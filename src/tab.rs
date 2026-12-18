@@ -2363,13 +2363,17 @@ impl Tab {
 
         }
 
-        if rt.focus_changed {
+        let initial_focus_changed = if rt.focus_changed {
             rt.focus_changed = false;
-            self.interaction.focused = rt.focused_node;
+            self.interaction.focused = rt.focused_node_in_main_doc();
+            true
         } else if let Some(af) = autofocus_node {
             self.interaction.focused = Some(af);
             rt.focused_node = Some(af);
-        }
+            false
+        } else {
+            false
+        };
 
         self.title = rt
             .doc
@@ -2406,6 +2410,12 @@ impl Tab {
         }
 
         self.discover_frames(storage);
+        if initial_focus_changed
+            && let Some(js) = &mut self.js
+        {
+            js.focus_changed = true;
+            let _ = self.sync_focus_from_js();
+        }
         if self.js_enabled {
             self.flush_ordered_scripts();
             self.spawn_pending_dynamic_scripts();
@@ -3173,18 +3183,6 @@ impl Tab {
                 }
             }
             storage.flush_local_storage();
-            if js.focus_changed {
-                js.focus_changed = false;
-                let main_focused = js.focused_node_in_main_doc();
-                if self.interaction.focused != main_focused {
-                    self.interaction.focused = main_focused;
-                    self.layout_deferrable = false;
-                    self.needs_style_and_layout = true;
-                    self.video_only_nodes.clear();
-                    bump_epoch = true;
-                    self.needs_repaint = true;
-                }
-            }
             if std::mem::take(&mut js.dom_mutated) {
                 dom_mutated_in_tick = true;
                 if defer_hydration_dom {
@@ -3240,6 +3238,7 @@ impl Tab {
                 js_reload = true;
             }
         }
+        let _ = self.sync_focus_from_js();
         if dom_mutated_in_tick {
             self.scan_eager_images();
             self.sync_rendered_image_animations(std::time::Instant::now());
@@ -3380,18 +3379,6 @@ impl Tab {
                 bump_epoch = true;
             }
             storage.flush_local_storage();
-            if js.focus_changed {
-                js.focus_changed = false;
-                let main_focused = js.focused_node_in_main_doc();
-                if self.interaction.focused != main_focused {
-                    self.interaction.focused = main_focused;
-                    self.layout_deferrable = false;
-                    self.needs_style_and_layout = true;
-                    self.video_only_nodes.clear();
-                    bump_epoch = true;
-                    self.needs_repaint = true;
-                }
-            }
             if std::mem::take(&mut js.dom_mutated) {
                 dom_mutated_in_scroll = true;
                 self.layout_deferrable = false;
@@ -3434,6 +3421,7 @@ impl Tab {
             js.release_disconnected_pointer_captures();
             js_scroll = js.pending_scroll.take();
         }
+        let _ = self.sync_focus_from_js();
         self.sync_select_popup();
         if self.apply_scroll_dirty_media(scroll_dirty_media, allow_scroll_overlay_only) {
             bump_epoch_media = true;

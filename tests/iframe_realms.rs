@@ -4625,3 +4625,462 @@ fn child_custom_element_defined_state_preserved_and_invalidated_in_visual_mirror
     );
     drop(root_srv);
 }
+
+#[test]
+fn child_keyboard_space_enter_activates_checkbox_submit_and_summary() {
+    let submitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let submitted_srv = std::sync::Arc::clone(&submitted);
+    let (base, root_srv) = server(6, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let line = req.lines().next().unwrap_or("");
+        if line.starts_with("GET /child-act?") {
+            let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+            submitted_srv.lock().unwrap().push(path);
+            return response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><body><p id='done'>SUBMITTED</p></body>",
+            );
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:300px;height:220px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <input id="cb" type="checkbox" style="display:block;width:24px;height:24px">
+                <details id="det">
+                  <summary id="sum" style="display:block;height:24px">Toggle</summary>
+                  <div>Expanded</div>
+                </details>
+                <form id="frm" action="/child-act" method="get">
+                  <input type="hidden" name="k" value="v">
+                  <button id="sub" type="submit" style="display:block;width:80px;height:28px">Go</button>
+                </form>
+                <script>
+                  window.__cbChanges = 0;
+                  window.__detToggles = 0;
+                  document.getElementById('cb').addEventListener('change', () => window.__cbChanges++);
+                  document.getElementById('det').addEventListener('toggle', () => window.__detToggles++);
+                <\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    // Focus checkbox via script and press Space -> toggles checked and fires change.
+    page.eval("document.getElementById('f').contentDocument.getElementById('cb').focus()");
+    page.press_key(Key::Space, "Space", 32);
+    page.tick();
+    assert_eq!(
+        page.eval("(() => { const f = document.getElementById('f'); return f.contentDocument.getElementById('cb').checked + '|' + f.contentWindow.__cbChanges; })()"),
+        "true|1",
+        "Space on focused child checkbox must toggle checked and fire change"
+    );
+
+    // Focus <summary> and press Enter -> opens <details> and fires toggle.
+    page.eval("document.getElementById('f').contentDocument.getElementById('sum').focus()");
+    page.press_key(Key::Enter, "Enter", 13);
+    page.tick();
+    assert_eq!(
+        page.eval("(() => { const f = document.getElementById('f'); return f.contentDocument.getElementById('det').hasAttribute('open') + '|' + f.contentWindow.__detToggles; })()"),
+        "true|1",
+        "Enter on focused child <summary> must toggle <details open>"
+    );
+
+    // Programmatic click() from parent toggles checkbox back off.
+    page.eval("document.getElementById('f').contentDocument.getElementById('cb').click()");
+    assert_eq!(
+        page.eval("document.getElementById('f').contentDocument.getElementById('cb').checked"),
+        "false",
+        "programmatic click() on live in-heap child checkbox must perform native activation"
+    );
+
+    // Focus submit button and press Enter -> submits form inside the child iframe.
+    page.eval("document.getElementById('f').contentDocument.getElementById('sub').focus()");
+    page.press_key(Key::Enter, "Enter", 13);
+    page.tick();
+    assert_eq!(
+        submitted.lock().unwrap().as_slice(),
+        &[String::from("/child-act?k=v")],
+        "Enter on focused child submit button must submit the child form"
+    );
+    assert!(
+        page.app.cur_tab().url.to_string().starts_with(&base),
+        "parent tab URL must remain unchanged when child form submits"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_mirror_tab_and_shift_tab_navigate_focus_order() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <input id="p1" style="display:block;width:120px;height:24px">
+            <iframe id="f" style="display:block;width:240px;height:160px;border:0"></iframe>
+            <input id="p2" style="display:block;width:120px;height:24px">
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <input id="c1" style="display:block;width:120px;height:24px">
+                <button id="c2" style="display:block;width:80px;height:24px">B</button>
+                <input id="c3" disabled style="display:block;width:120px;height:24px">
+                <input id="c4" tabindex="1" style="display:block;width:120px;height:24px">
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    // Click c4 (tabindex="1" -> first in child sequential focus order).
+    let (cx, cy) = page.frame_point("f", 30.0, 84.0);
+    page.click_at(cx, cy);
+    assert_eq!(
+        page.eval("document.getElementById('f').contentDocument.activeElement.id"),
+        "c4"
+    );
+
+    // Tab forward: c4 -> c1 -> c2 (skipping disabled c3) -> exits to parent p2.
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let send_tab = |p: &mut Page, mods: Modifiers| {
+        for e in [
+            WindowEvent::KeyDown {
+                key: Key::Tab,
+                code: "Tab".into(),
+                key_code: 9,
+                repeat: false,
+                modifiers: mods,
+            },
+            WindowEvent::KeyUp {
+                key: Key::Tab,
+                code: "Tab".into(),
+                key_code: 9,
+                modifiers: mods,
+            },
+        ] {
+            p.app.handle_event(e, &mut p.win);
+        }
+    };
+
+    send_tab(&mut page, Modifiers::default());
+    assert_eq!(
+        page.eval("document.getElementById('f').contentDocument.activeElement.id"),
+        "c1",
+        "Tab from tabindex=1 control must move to next focusable child control"
+    );
+    send_tab(&mut page, Modifiers::default());
+    assert_eq!(
+        page.eval("document.getElementById('f').contentDocument.activeElement.id"),
+        "c2",
+        "Tab must advance to button c2"
+    );
+    send_tab(&mut page, shift);
+    assert_eq!(
+        page.eval("document.getElementById('f').contentDocument.activeElement.id"),
+        "c1",
+        "Shift+Tab must reverse focus back to c1"
+    );
+    send_tab(&mut page, shift);
+    assert_eq!(
+        page.eval("document.getElementById('f').contentDocument.activeElement.id"),
+        "c4",
+        "Shift+Tab must reverse back to tabindex=1 control c4"
+    );
+    // Shift+Tab from first control in child exits to parent control before iframe (p1).
+    send_tab(&mut page, shift);
+    assert_eq!(
+        page.eval("document.activeElement.id"),
+        "p1",
+        "Shift+Tab from start of child document must step out to preceding parent control"
+    );
+
+    // Focus last child control c2 and press Tab -> exits to parent control after iframe (p2).
+    page.eval("document.getElementById('f').contentDocument.getElementById('c2').focus()");
+    send_tab(&mut page, Modifiers::default());
+    assert_eq!(
+        page.eval("document.activeElement.id"),
+        "p2",
+        "Tab from end of child document must step out to following parent control"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn scripted_child_focus_and_sibling_switch_route_keyboard_input() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <input id="p" style="display:block;width:120px;height:24px">
+            <iframe id="f1" style="display:block;width:200px;height:60px;border:0"></iframe>
+            <iframe id="f2" style="display:block;width:200px;height:60px;border:0"></iframe>
+            <script>
+              document.getElementById('f1').srcdoc = '<!doctype html><body style="margin:0"><input id="a" style="width:140px;height:24px"></body>';
+              document.getElementById('f2').srcdoc = '<!doctype html><body style="margin:0"><input id="b" style="width:140px;height:24px"></body>';
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    // Programmatically focus f1's input without clicking, then type directly.
+    page.eval("document.getElementById('f1').contentDocument.getElementById('a').focus()");
+    page.tick();
+    page.type_char('h');
+    page.type_char('i');
+    page.tick();
+    assert_eq!(
+        page.eval("document.getElementById('f1').contentDocument.getElementById('a').value"),
+        "hi",
+        "programmatically focused child input must receive keyboard typing without a prior click"
+    );
+
+    // Click inside f1, then move focus via script to sibling f2 -> typing must go to f2!
+    let (x1, y1) = page.frame_point("f1", 30.0, 12.0);
+    page.click_at(x1, y1);
+    page.eval("document.getElementById('f2').contentDocument.getElementById('b').focus()");
+    page.tick();
+    page.type_char('o');
+    page.type_char('k');
+    page.tick();
+    assert_eq!(
+        page.eval("document.getElementById('f1').contentDocument.getElementById('a').value + '|' + document.getElementById('f2').contentDocument.getElementById('b').value"),
+        "hi|ok",
+        "scripted focus transfer to a sibling iframe must reroute keyboard input to the new realm"
+    );
+
+    // Move focus via script back to parent input -> typing must go to parent!
+    page.eval("document.getElementById('p').focus()");
+    page.type_char('z');
+    assert_eq!(
+        page.eval("document.getElementById('p').value + '|' + document.getElementById('f2').contentDocument.getElementById('b').value"),
+        "z|ok",
+        "scripted focus transfer back to parent input must clear child keyboard routing"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_form_resolves_external_form_attribute_in_owning_document() {
+    let submitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let submitted_srv = std::sync::Arc::clone(&submitted);
+    let (base, root_srv) = server(5, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let line = req.lines().next().unwrap_or("");
+        if line.starts_with("GET /child-ext-form?") {
+            let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+            submitted_srv.lock().unwrap().push(path);
+            return response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><body>OK</body>",
+            );
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <form id="shared"><input name="parent_only" value="bad"></form>
+            <input id="extcb" type="checkbox">
+            <iframe id="f" style="display:block;width:240px;height:120px;border:0"></iframe>
+            <script>
+              document.getElementById('f').srcdoc = `<!doctype html><body>
+                <form id="shared" action="/child-ext-form" method="get">
+                  <input form="shared" name="inside" value="ok">
+                </form>
+                <input id="ext" form="shared" name="external" value="yes">
+                <label id="lbl" for="extcb">L</label>
+                <input id="extcb" type="checkbox">
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const f = document.getElementById('f');
+                const cd = f.contentDocument;
+                const form = cd.getElementById('shared');
+                const ext = cd.getElementById('ext');
+                const fd = new f.contentWindow.FormData(form);
+                cd.getElementById('lbl').click();
+                return [
+                    ext.form === form,
+                    form.elements.length,
+                    fd.get('inside'),
+                    fd.get('external'),
+                    fd.get('parent_only') === null,
+                    cd.getElementById('extcb').checked,
+                    document.getElementById('extcb').checked,
+                ].join('|');
+            })()
+            "#
+        ),
+        "true|2|ok|yes|true|true|false",
+        "child form owner, form.elements, FormData, and label[for] must resolve within the child document"
+    );
+
+    page.eval("document.getElementById('f').contentDocument.getElementById('shared').submit()");
+    page.tick();
+    assert_eq!(
+        submitted.lock().unwrap().as_slice(),
+        &[String::from("/child-ext-form?inside=ok&external=yes")],
+        "submitting child form must include controls linked via form=\"id\" in the child document"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn nested_in_heap_iframe_viewport_syncs_from_parent_realm_layout() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="outer" style="display:block;width:420px;height:300px;border:0"></iframe>
+            <script>
+              const outer = document.getElementById('outer');
+              outer.srcdoc = `<!doctype html><head><style>
+                body { margin: 0; }
+                iframe.inner { display: block; width: 200px; height: 110px; border: 0; }
+              </style></head><body>
+                <iframe id="inner" class="inner"></iframe>
+                <script>
+                  document.getElementById('inner').srcdoc = '<!doctype html><head><style>' +
+                    'body { margin: 0; } #box { width: 50px; height: 20px; } ' +
+                    '@media (max-width: 220px) { #box { width: 180px; } }' +
+                    '</style></head><body><div id="box"></div></body>';
+                <\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const inner = document.getElementById('outer').contentDocument.getElementById('inner');
+                const iw = inner.contentWindow;
+                const box = inner.contentDocument.getElementById('box');
+                return [
+                    iw.innerWidth,
+                    iw.innerHeight,
+                    iw.matchMedia('(max-width: 220px)').matches,
+                    iw.getComputedStyle(box).width,
+                ].join('|');
+            })()
+            "#
+        ),
+        "200|110|true|180px",
+        "nested in-heap iframe must inherit its laid-out CSS dimensions from its parent realm layout"
+    );
+
+    // Resize the nested iframe via CSS in the outer child realm and confirm live sync.
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const inner = document.getElementById('outer').contentDocument.getElementById('inner');
+                inner.style.width = '260px';
+                const iw = inner.contentWindow;
+                const box = inner.contentDocument.getElementById('box');
+                return [
+                    iw.innerWidth,
+                    iw.matchMedia('(max-width: 220px)').matches,
+                    iw.getComputedStyle(box).width,
+                ].join('|');
+            })()
+            "#
+        ),
+        "260|false|50px",
+        "resizing a nested in-heap iframe must immediately update its viewport, matchMedia, and layout"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_css_animation_progress_and_completion_survive_unrelated_dom_mutations() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:240px;height:140px;border:0"></iframe>
+            <script>
+              document.getElementById('f').srcdoc = `<!doctype html><head><style>
+                body { margin: 0; background: #ffffff; }
+                @keyframes enter { from { background-color: rgb(255, 0, 0); } to { background-color: rgb(0, 200, 0); } }
+                @keyframes drift { from { background-color: rgb(0, 0, 255); } to { background-color: rgb(255, 0, 0); } }
+                #entrance { width: 80px; height: 60px; background: rgb(0, 0, 200); animation: enter 80ms linear 1 forwards; }
+                #ongoing { width: 80px; height: 60px; background: rgb(0, 0, 255); animation: drift 900ms linear 1 forwards; }
+              </style></head><body>
+                <div id="entrance"></div>
+                <div id="ongoing"></div>
+                <span id="clock">0</span>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    // Advance time while triggering repeated unrelated DOM mutations in the child
+    // (each of which rebuilds the visual mirror snapshot via discover_frames()).
+    let mut red_samples = Vec::new();
+    for i in 1..=6 {
+        std::thread::sleep(Duration::from_millis(65));
+        page.eval(&format!(
+            "document.getElementById('f').contentDocument.getElementById('clock').textContent = '{i}';"
+        ));
+        page.app.tick(&mut page.win);
+        page.app.render_and_present(&mut page.win);
+        let px = page.frame_pixel("f", 20.0, 80.0);
+        red_samples.push((px >> 16) & 0xff);
+    }
+
+    // By now (~390ms), the 80ms entrance animation must have completed and MUST NOT
+    // have restarted back to red on the latest clock DOM mutation.
+    let entrance_px = page.frame_pixel("f", 20.0, 20.0);
+    let entrance_r = (entrance_px >> 16) & 0xff;
+    let entrance_g = (entrance_px >> 8) & 0xff;
+    assert!(
+        entrance_g >= 180 && entrance_r <= 20,
+        "completed 80ms CSS entrance animation must not restart on unrelated DOM mutations (got {entrance_px:#06x})"
+    );
+
+    // The 900ms drift animation must have progressed monotonically past start without resetting.
+    assert!(
+        *red_samples.last().unwrap() > red_samples[0] + 30 && *red_samples.last().unwrap() >= 60,
+        "ongoing CSS animation must advance monotonically across mirror snapshot updates (red samples: {red_samples:?})"
+    );
+    for pair in red_samples.windows(2) {
+        assert!(
+            pair[1] + 2 >= pair[0],
+            "ongoing CSS animation must never reset backward on DOM mutation (red samples: {red_samples:?})"
+        );
+    }
+    drop(root_srv);
+}

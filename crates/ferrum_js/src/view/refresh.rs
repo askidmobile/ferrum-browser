@@ -389,6 +389,7 @@ impl JsRuntime {
                 }
             }
         }
+        crate::realms::sync_in_heap_frame_viewports(self);
     }
 
     /// Remaps and stores loaded external stylesheets from a visual mirror `Tab`
@@ -463,25 +464,67 @@ impl JsRuntime {
         self.publish_mirror_layout_inner(realm, mirror_doc, mirror_to_live, tree, styles, Some(ver));
     }
 
+    pub(crate) fn ensure_realm_viewport_fresh(&mut self, realm: u16) {
+        if realm == 0 || ferrum_platform::stack_is_low() {
+            return;
+        }
+        let Some((frame_node, parent_realm)) = self
+            .realms
+            .meta(realm)
+            .filter(|m| m.active)
+            .and_then(|m| m.frame_node.map(|f| (f, m.parent_realm.unwrap_or(0))))
+        else {
+            return;
+        };
+        if parent_realm == 0 {
+            if crate::web_apis::is_connected_to_main_doc(&self.doc, frame_node)
+                && (!self.node_bounds.contains_key(&frame_node) || self.pending_layout())
+            {
+                self.reflow(Some(frame_node), false);
+            }
+            self.sync_in_heap_frame_viewports();
+        } else {
+            self.flush_child_realm_layout(parent_realm);
+            self.sync_in_heap_frame_viewports();
+        }
+    }
+
+    pub fn ensure_child_layout(&mut self, realm: u16) {
+        self.flush_child_realm_layout(realm);
+    }
+
     pub(crate) fn flush_child_realm_layout(&mut self, realm: u16) {
         if realm == 0 || ferrum_platform::stack_is_low() {
             return;
         }
-        let Some((frame_node, sub_doc, scripts_allowed)) = self
+        let Some((frame_node, parent_realm, sub_doc, scripts_allowed)) = self
             .realms
             .meta(realm)
             .filter(|m| m.active)
-            .and_then(|m| m.frame_node.map(|f| (f, m.document_root, m.scripts_allowed)))
+            .and_then(|m| {
+                m.frame_node.map(|f| {
+                    (
+                        f,
+                        m.parent_realm.unwrap_or(0),
+                        m.document_root,
+                        m.scripts_allowed,
+                    )
+                })
+            })
         else {
             return;
         };
-        // If the host `<iframe>` is in the main document and has not been laid out yet,
-        // flush the parent first so we pick up its real CSS box size for the child viewport.
-        if crate::web_apis::is_connected_to_main_doc(&self.doc, frame_node)
-            && !self.node_bounds.contains_key(&frame_node)
-        {
-            self.reflow(Some(frame_node), false);
-            self.sync_in_heap_frame_viewports();
+        // Ensure the owning parent document (main doc or enclosing child realm) has
+        // been laid out so this child picks up its real CSS `<iframe>` box size.
+        if parent_realm == 0 {
+            if crate::web_apis::is_connected_to_main_doc(&self.doc, frame_node)
+                && (!self.node_bounds.contains_key(&frame_node) || self.pending_layout())
+            {
+                self.reflow(Some(frame_node), false);
+                self.sync_in_heap_frame_viewports();
+            }
+        } else {
+            self.flush_child_realm_layout(parent_realm);
         }
         let vp_size = self.realms.viewport_size_resolved(realm, self.viewport_size);
         let ver = self.child_layout_version(sub_doc, vp_size);

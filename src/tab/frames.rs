@@ -142,9 +142,19 @@ impl Host {
         let child = self.children.get_mut(&self.focus?)?;
         (!child.tab.frames.denied && !child.is_visual_mirror()).then_some(&mut child.tab)
     }
-    pub(super) fn mirror_keyboard_realm(&self) -> Option<u16> {
+    pub(super) fn mirror_keyboard_realm(&self, js: Option<&JsRuntime>) -> Option<u16> {
         let id = self.focus?;
-        self.is_visual_mirror(id).then_some(self.mirror_focus_realm?)
+        let realm = self.mirror_focus_realm?;
+        (self.is_visual_mirror(id) || js.is_some_and(|j| j.owns_in_heap_frame(id))).then_some(realm)
+    }
+    pub(super) fn sync_mirror_focus(&mut self, js: &JsRuntime) -> bool {
+        let mut changed = false;
+        for child in self.children.values_mut() {
+            if child.is_visual_mirror() {
+                changed |= sync_mirror_focus_recursive(js, child);
+            }
+        }
+        changed
     }
     pub(super) fn child_tabs(&self) -> impl Iterator<Item = &Tab> {
         self.children.values().map(|c| c.tab.as_ref())
@@ -465,8 +475,14 @@ impl Tab {
                     .as_ref()
                     .and_then(|js| js.clone_in_heap_frame_doc(id))
                 {
-                    let (realm, to_live, remote_slots) =
-                        install_mirror_doc(&mut tab, mirror, &self.url, self.csp.as_ref(), storage);
+                    let (realm, to_live, remote_slots) = install_mirror_doc(
+                        &mut tab,
+                        mirror,
+                        &self.url,
+                        self.csp.as_ref(),
+                        storage,
+                        None,
+                    );
                     mirror_realm = realm;
                     mirror_to_live = to_live;
                     mirror_remote_slots = remote_slots;
@@ -699,6 +715,7 @@ impl Tab {
         let mirror_updated = !mirror_updates.is_empty();
         for (id, spec, mirror) in mirror_updates {
             if let Some(child) = self.frames.children.get_mut(&id) {
+                let preserved = snapshot_mirror_css_tree(child);
                 child.spec = spec;
                 let (realm, to_live, remote_slots) = install_mirror_doc(
                     &mut child.tab,
@@ -706,6 +723,7 @@ impl Tab {
                     &self.url,
                     self.csp.as_ref(),
                     storage,
+                    Some(preserved),
                 );
                 child.mirror_realm = realm;
                 child.mirror_to_live = to_live;
@@ -1908,13 +1926,66 @@ impl Tab {
     }
 }
 
+struct PreservedMirrorTree {
+    css: Option<ferrum_js::PreservedMirrorCssState>,
+    children: HashMap<NodeId, PreservedMirrorTree>,
+}
+
+fn snapshot_mirror_css_tree(child: &Child) -> PreservedMirrorTree {
+    let css = child
+        .tab
+        .js
+        .as_ref()
+        .map(|js| js.snapshot_mirror_css_animations(&child.mirror_to_live));
+    let mut children = HashMap::new();
+    for (&dst_f, nested) in &child.tab.frames.children {
+        if nested.is_visual_mirror()
+            && let Some(&live_f) = child.mirror_to_live.get(&dst_f)
+        {
+            children.insert(live_f, snapshot_mirror_css_tree(nested));
+        }
+    }
+    PreservedMirrorTree { css, children }
+}
+
+fn sync_mirror_focus_recursive(js: &JsRuntime, child: &mut Child) -> bool {
+    let mut changed = false;
+    let target_focused = js
+        .realm_doc_root(child.mirror_realm)
+        .and_then(|sub_doc| js.focused_node_for_root(sub_doc))
+        .and_then(|live_id| {
+            child
+                .mirror_to_live
+                .iter()
+                .find_map(|(&m, &l)| (l == live_id).then_some(m))
+        });
+    if child.tab.interaction.focused != target_focused {
+        child.tab.interaction.focused = target_focused;
+        child.tab.needs_style_and_layout = true;
+        child.tab.needs_repaint = true;
+        changed = true;
+    }
+    for nested in child.tab.frames.children.values_mut() {
+        if nested.is_visual_mirror() && sync_mirror_focus_recursive(js, nested) {
+            child.tab.needs_repaint = true;
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn install_mirror_doc(
     tab: &mut Tab,
     mirror: ferrum_js::MirrorDoc,
     url: &Url,
     fallback_csp: Option<&CspPolicy>,
     storage: &mut BrowserStorage,
+    preserved: Option<PreservedMirrorTree>,
 ) -> (u16, HashMap<NodeId, NodeId>, Vec<(NodeId, NodeId)>) {
+    let (preserved_css, mut preserved_children) = match preserved {
+        Some(p) => (p.css, p.children),
+        None => (None, HashMap::new()),
+    };
     let csp = mirror.csp.or_else(|| fallback_csp.cloned());
     tab.frames.is_visual_mirror = true;
     tab.install_document(
@@ -1927,6 +1998,9 @@ fn install_mirror_doc(
     );
     tab.interaction.focused = mirror.focused;
     if let Some(js) = tab.js.as_mut() {
+        if let Some(css_state) = preserved_css {
+            js.restore_mirror_css_animations(css_state, &mirror.mirror_to_live);
+        }
         js.set_mirrored_animations(mirror.animations);
     }
     let zoom = tab.zoom.max(0.1);
@@ -1934,7 +2008,8 @@ fn install_mirror_doc(
     tab.scroll_y = (mirror.scroll_pos.1 * zoom).max(0.0);
     tab.elem_scroll_x = mirror.elem_scroll_x;
     tab.elem_scroll_y = mirror.elem_scroll_y;
-    for (dst_f, _src_f, nested_mirror) in mirror.nested_mirrors {
+    for (dst_f, src_f, nested_mirror) in mirror.nested_mirrors {
+        let nested_preserved = preserved_children.remove(&src_f);
         let mut nested_tab = Box::new(Tab::empty(
             tab.id,
             url.clone(),
@@ -1950,8 +2025,14 @@ fn install_mirror_doc(
         nested_tab.dark_mode = tab.dark_mode;
         nested_tab.reduced_motion = tab.reduced_motion;
         nested_tab.language = tab.language;
-        let (n_realm, n_to_live, n_remote_slots) =
-            install_mirror_doc(&mut nested_tab, nested_mirror, url, csp.as_ref(), storage);
+        let (n_realm, n_to_live, n_remote_slots) = install_mirror_doc(
+            &mut nested_tab,
+            nested_mirror,
+            url,
+            csp.as_ref(),
+            storage,
+            nested_preserved,
+        );
         let loaded = Some(nested_tab.nav_generation);
         tab.frames.children.insert(
             dst_f,

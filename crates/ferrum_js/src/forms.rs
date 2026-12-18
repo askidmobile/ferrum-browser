@@ -6,11 +6,31 @@ use crate::{
 use ferrum_html::{Document, ElementData, NodeId};
 use ferrum_net::{HttpRequest, url::encode_form_component};
 
+fn is_document_or_shadow_root(doc: &Document, id: NodeId) -> bool {
+    matches!(doc.nodes[id.0].kind, ferrum_html::NodeKind::Document) || doc.shadow(id).is_some()
+}
+
+fn find_element_by_id_in_tree(doc: &Document, tree_root: NodeId, target_id: &str) -> Option<NodeId> {
+    if target_id.is_empty() {
+        return None;
+    }
+    if tree_root == doc.root() {
+        return doc.get_element_by_id(target_id);
+    }
+    doc.descendants(tree_root).into_iter().find(|&n| {
+        doc.as_element(n)
+            .is_some_and(|e| e.id.as_deref() == Some(target_id))
+    })
+}
+
 pub fn owner(doc: &Document, id: NodeId) -> Option<NodeId> {
     if let Some(form) = doc.as_element(id)?.get_attr("form") {
-        return doc
-            .get_element_by_id(form)
-            .filter(|&f| doc.as_element(f).is_some_and(|e| e.tag_name == "form"));
+        let root = doc.tree_root(id);
+        if is_document_or_shadow_root(doc, root) {
+            return find_element_by_id_in_tree(doc, root, form)
+                .filter(|&f| doc.as_element(f).is_some_and(|e| e.tag_name == "form"));
+        }
+        return None;
     }
     doc.ancestors(id)
         .into_iter()
@@ -42,8 +62,9 @@ pub fn disabled(doc: &Document, id: NodeId) -> bool {
     false
 }
 pub(crate) fn controls(doc: &Document, form: NodeId) -> Vec<NodeId> {
-    let root = if doc.ancestors(form).contains(&doc.root()) {
-        doc.root()
+    let tree_root = doc.tree_root(form);
+    let root = if is_document_or_shadow_root(doc, tree_root) {
+        tree_root
     } else {
         form
     };
@@ -480,7 +501,11 @@ fn labelled_control(doc: &Document, label: NodeId) -> Option<NodeId> {
         })
     };
     if let Some(name) = doc.get_attribute(label, "for") {
-        return doc.get_element_by_id(&name).filter(|&i| allowed(i));
+        let root = doc.tree_root(label);
+        if is_document_or_shadow_root(doc, root) {
+            return find_element_by_id_in_tree(doc, root, &name).filter(|&i| allowed(i));
+        }
+        return None;
     }
     doc.descendants(label).into_iter().find(|&id| allowed(id))
 }
@@ -510,7 +535,7 @@ pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
     if kind == "radio" && !checked {
         let name = rt.doc.get_attribute(node, "name");
         let form = owner(&rt.doc, node);
-        let root = rt.doc.nodes[node.0].owner_doc;
+        let root = rt.doc.tree_root(node);
         previous = rt.doc.descendants(root).into_iter().find(|&n| {
             rt.doc.as_element(n).is_some_and(|e| {
                 e.checked

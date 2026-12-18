@@ -1136,6 +1136,34 @@ pub(crate) fn document_has_focus(rt: &JsRuntime, doc_nid: NodeId) -> bool {
     focused_node_for_root(rt, doc_nid).is_some()
 }
 
+/// Returns the top-level main-document `<iframe>` `NodeId` enclosing `realm`.
+pub(crate) fn top_in_heap_frame_for_realm(rt: &JsRuntime, mut realm: RealmId) -> Option<NodeId> {
+    if realm == 0 {
+        return None;
+    }
+    for _ in 0..=MAX_REALM_DEPTH {
+        let meta = rt.realms.meta(realm)?;
+        let frame = meta.frame_node?;
+        match meta.parent_realm {
+            Some(0) | None => return Some(frame),
+            Some(parent) => realm = parent,
+        }
+    }
+    None
+}
+
+/// If `rt.focused_node` resides inside an active in-heap child realm, returns
+/// `(top_iframe_in_main_doc, focused_realm_id)`.
+pub(crate) fn focused_in_heap_frame_chain(rt: &JsRuntime) -> Option<(NodeId, RealmId)> {
+    let focused = rt.focused_node?;
+    let realm = active_realm_for_node(rt, focused)?;
+    if realm == 0 {
+        return None;
+    }
+    let top_frame = top_in_heap_frame_for_realm(rt, realm)?;
+    Some((top_frame, realm))
+}
+
 /// Returns whether `nid` is connected to either the main document or an active
 /// in-heap child document (piercing shadow boundaries).
 pub(crate) fn is_connected_in_active_doc(rt: &JsRuntime, nid: NodeId) -> bool {
@@ -1751,50 +1779,69 @@ fn initial_iframe_viewport(rt: &JsRuntime, frame: NodeId) -> (f32, f32) {
     (w, h)
 }
 
-/// Synchronizes every active in-heap child realm's viewport dimensions from the
-/// host layout tree (`rt.view.layout`) so `innerWidth`/`innerHeight`/`matchMedia`
-/// reflect the actual laid-out `<iframe>` box size.
+/// Synchronizes every active in-heap child realm's viewport dimensions from its
+/// parent layout tree (the main document's `rt.view.layout` for top-level children,
+/// and the parent realm's remapped mirror `layout_tree` / `rt.node_bounds` for
+/// nested iframes) so `innerWidth`/`innerHeight`/`matchMedia` and synchronous child
+/// layout reflect the actual laid-out `<iframe>` box size at every nesting depth.
 pub(crate) fn sync_in_heap_frame_viewports(rt: &mut JsRuntime) {
     if !rt.realms.has_children() {
         return;
     }
-    let updates: Vec<(RealmId, (f32, f32))> = {
-        let Some(layout) = rt.view.layout.as_ref() else {
-            return;
+    let mut active: Vec<(u8, RealmId, NodeId, RealmId)> = rt
+        .realms
+        .slots
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(idx, slot)| {
+            let slot = slot.as_ref()?;
+            if !slot.meta.active {
+                return None;
+            }
+            let frame = slot.meta.frame_node?;
+            let parent = slot.meta.parent_realm.unwrap_or(0);
+            Some((slot.meta.depth, idx as RealmId, frame, parent))
+        })
+        .collect();
+    active.sort_by_key(|&(depth, realm, _, _)| (depth, realm));
+
+    for (_, realm, frame, parent_realm) in active {
+        let size = if parent_realm == 0 {
+            rt.view
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.node_bounds.get(&frame))
+                .map(|r| (r.width, r.height))
+                .or_else(|| rt.node_bounds.get(&frame).map(|&(_, _, w, h)| (w, h)))
+        } else {
+            rt.realms
+                .meta(parent_realm)
+                .filter(|m| m.active)
+                .and_then(|pm| {
+                    let mirror_frame = pm.live_to_mirror.get(&frame)?;
+                    let r = pm.layout_tree.as_ref()?.node_bounds.get(mirror_frame)?;
+                    Some((r.width, r.height))
+                })
+                .or_else(|| rt.node_bounds.get(&frame).map(|&(_, _, w, h)| (w, h)))
         };
-        rt.realms
-            .slots
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter_map(|(idx, slot)| {
-                let slot = slot.as_ref()?;
-                if !slot.meta.active {
-                    return None;
-                }
-                let frame = slot.meta.frame_node?;
-                let rect = layout.node_bounds.get(&frame)?;
-                if rect.width.is_finite() && rect.height.is_finite() {
-                    Some((idx as RealmId, (rect.width, rect.height)))
-                } else {
-                    None
-                }
-            })
-            .collect()
-    };
-    for (realm, size) in updates {
+        let Some((w, h)) = size.filter(|(w, h)| w.is_finite() && h.is_finite()) else {
+            continue;
+        };
+        let next_size = (w, h);
         let mut resized = false;
         if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) {
-            if slot.meta.viewport_size != size {
+            if slot.meta.viewport_size != next_size {
                 resized = true;
+                slot.meta.layout_version = None;
             }
-            slot.meta.viewport_size = size;
+            slot.meta.viewport_size = next_size;
             if let Some(saved) = slot.saved.as_mut() {
-                saved.viewport_size = size;
+                saved.viewport_size = next_size;
             }
         }
         if rt.realms.current == realm {
-            rt.viewport_size = size;
+            rt.viewport_size = next_size;
         }
         if resized {
             rt.view.observers.dirty = true;

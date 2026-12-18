@@ -114,6 +114,16 @@ impl Effect {
         self.owner
     }
 }
+/// Preserved CSS animation/transition playback state and prior computed styles
+/// extracted from a visual mirror before snapshot refresh, keyed by live `NodeId`
+/// so unrelated child DOM mutations never restart running or completed CSS
+/// animations/transitions.
+pub struct PreservedMirrorCssState {
+    start_instant: std::time::Instant,
+    tracks: Vec<css::PreservedTrack>,
+    prev_styles: HashMap<NodeId, ComputedStyle>,
+}
+
 /// Evaluated snapshot of a live Web Animation effect remapped to a mirror
 /// document's `NodeId` so scriptless visual mirrors render child animations
 /// (including persistent `fill: 'forwards'` results) accurately.
@@ -865,6 +875,53 @@ impl JsRuntime {
     /// Installs remapped child-realm Web Animation samples on a visual mirror's runtime.
     pub fn set_mirrored_animations(&mut self, animations: Vec<MirroredAnimation>) {
         self.animations.mirrored = animations;
+    }
+    /// Snapshots CSS animation/transition playback tracks and prior computed styles
+    /// from an existing visual mirror `JsRuntime`, keyed by live `NodeId`.
+    pub fn snapshot_mirror_css_animations(
+        &self,
+        mirror_to_live: &HashMap<NodeId, NodeId>,
+    ) -> PreservedMirrorCssState {
+        let tracks = self.animations.css.snapshot(self, mirror_to_live);
+        let mut prev_styles = HashMap::with_capacity(self.view.styles.len());
+        for (&mirror_id, style) in self.view.styles.iter() {
+            if let Some(&live_id) = mirror_to_live.get(&mirror_id) {
+                prev_styles.insert(live_id, style.clone());
+            }
+        }
+        PreservedMirrorCssState {
+            start_instant: self.start_instant,
+            tracks,
+            prev_styles,
+        }
+    }
+    /// Restores preserved CSS animation/transition playback tracks and prior computed
+    /// styles onto a freshly installed visual mirror `JsRuntime`, remapping them from
+    /// live `NodeId`s to the new mirror `NodeId`s.
+    pub fn restore_mirror_css_animations(
+        &mut self,
+        state: PreservedMirrorCssState,
+        mirror_to_live: &HashMap<NodeId, NodeId>,
+    ) {
+        self.start_instant = state.start_instant;
+        let live_to_mirror: HashMap<NodeId, NodeId> = mirror_to_live
+            .iter()
+            .map(|(&mirror, &live)| (live, mirror))
+            .collect();
+        if !state.prev_styles.is_empty() {
+            let mut remapped = HashMap::with_capacity(state.prev_styles.len());
+            for (live_id, style) in state.prev_styles {
+                if let Some(&mirror_id) = live_to_mirror.get(&live_id) {
+                    remapped.insert(mirror_id, style);
+                }
+            }
+            self.view.styles = std::rc::Rc::new(remapped);
+        }
+        if !state.tracks.is_empty() {
+            let mut tracks = std::mem::take(&mut self.animations.css);
+            tracks.restore(self, state.tracks, &live_to_mirror);
+            self.animations.css = tracks;
+        }
     }
     /// Collects currently active/forwards Web Animation samples targeting nodes inside
     /// `sub_doc`, remapped through `mirror_to_live` to the mirror document's `NodeId`s.

@@ -320,10 +320,18 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     rt.set_hidden(proto, "onchange", JsVal::Null);
     let matches = rt.alloc_native_fn("get matches", |rt, this, _| {
         if let JsVal::Object(id) = this
-            && let Some(q) = rt.queries.changes.iter().find(|q| q.id == id)
+            && let Some((realm, text)) = rt
+                .queries
+                .changes
+                .iter()
+                .find(|q| q.id == id)
+                .map(|q| (q.realm, q.text.clone()))
         {
-            let vp = viewport_for_realm(rt, q.realm);
-            return Ok(JsVal::Bool(matches_media_query(&q.text, vp)));
+            if realm != 0 {
+                rt.ensure_realm_viewport_fresh(realm);
+            }
+            let vp = viewport_for_realm(rt, realm);
+            return Ok(JsVal::Bool(matches_media_query(&text, vp)));
         }
         Err(rt.throw_str("TypeError: expected MediaQueryList"))
     });
@@ -362,6 +370,9 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             .first()
             .map(|v| rt.val_to_string(v))
             .unwrap_or_default();
+        if rt.realms.current != 0 {
+            rt.ensure_realm_viewport_fresh(rt.realms.current);
+        }
         let last = matches_media_query(&text, viewport(rt));
         let id = rt.alloc_obj(
             Some(rt.dom_interfaces["MediaQueryList"]),

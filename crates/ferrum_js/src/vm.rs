@@ -883,6 +883,18 @@ impl JsRuntime {
         crate::realms::focused_node_for_root(self, self.doc.root())
     }
 
+    pub fn focused_node_for_root(&self, doc_root: NodeId) -> Option<NodeId> {
+        crate::realms::focused_node_for_root(self, doc_root)
+    }
+
+    pub fn focused_in_heap_frame_chain(&self) -> Option<(NodeId, u16)> {
+        crate::realms::focused_in_heap_frame_chain(self)
+    }
+
+    pub fn active_realm_for_node(&self, nid: NodeId) -> Option<u16> {
+        crate::realms::active_realm_for_node(self, nid)
+    }
+
     /// Resumes any in-heap child realms waiting on load-blocking visual mirror
     /// images or stylesheets once their mirrors settle.
     pub fn reconcile_mirror_resources(
@@ -4211,6 +4223,14 @@ impl JsRuntime {
                 }
 
                 if let Some(realm) = self.realms.realm_for_global(obj_id) {
+                    if realm != 0
+                        && matches!(
+                            key,
+                            "innerWidth" | "innerHeight" | "outerWidth" | "outerHeight"
+                        )
+                    {
+                        self.ensure_realm_viewport_fresh(realm);
+                    }
                     if let Some(v) = self.viewport_value(obj_id, key) {
                         return Ok(v);
                     }
