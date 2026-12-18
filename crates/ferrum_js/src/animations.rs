@@ -114,6 +114,19 @@ impl Effect {
         self.owner
     }
 }
+/// Evaluated snapshot of a live Web Animation effect remapped to a mirror
+/// document's `NodeId` so scriptless visual mirrors render child animations
+/// (including persistent `fill: 'forwards'` results) accurately.
+#[derive(Clone)]
+pub struct MirroredAnimation {
+    pub(crate) target: NodeId,
+    pub(crate) pseudo: PseudoTarget,
+    pub(crate) frames: std::sync::Arc<[Frame]>,
+    pub(crate) transition: Option<(String, ferrum_css::motion::Value, ferrum_css::motion::Value)>,
+    pub(crate) interval_easing: Option<String>,
+    pub(crate) progress: f64,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     css: css::Tracks,
@@ -122,6 +135,7 @@ pub(crate) struct State {
     compositable: bool,
     timeline: Option<ObjId>,
     active: Vec<ObjId>,
+    mirrored: Vec<MirroredAnimation>,
     running: bool,
     notices: VecDeque<(ObjId, &'static str)>,
 }
@@ -131,6 +145,15 @@ impl State {
     }
     pub(crate) fn busy(&self) -> bool {
         self.running || self.css.busy() || !self.notices.is_empty()
+    }
+    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+        if realm == 0 {
+            return;
+        }
+        self.active
+            .retain(|id| heap.get(id.0).is_none_or(|o| o.realm != realm));
+        self.notices
+            .retain(|(id, _)| heap.get(id.0).is_none_or(|o| o.realm != realm));
     }
     pub(crate) fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.timeline
@@ -355,6 +378,9 @@ fn keyframes(rt: &mut JsRuntime, v: &JsVal) -> Result<Vec<Frame>, JsVal> {
 fn invalidate(rt: &mut JsRuntime) {
     rt.view.invalidate();
     rt.animations.dirty = true;
+    if rt.realms.has_children() {
+        rt.doc.mark_dirty();
+    }
 }
 
 pub(crate) fn is_paint_only_property(name: &str) -> bool {
@@ -654,6 +680,9 @@ fn complete(rt: &mut JsRuntime, id: ObjId, mut a: Playback, time: f64) {
     set(rt, id, a);
     rt.settle_promise(pid, JsVal::Object(id), false);
     rt.animations.notices.push_back((id, "finish"));
+    if rt.realms.has_children() {
+        rt.doc.mark_dirty();
+    }
 }
 fn control(rt: &mut JsRuntime, t: JsVal, action: &str) -> V {
     let id = playback_id(rt, t)?;
@@ -829,6 +858,108 @@ impl JsRuntime {
         }
         self.animations.underlying = underlying;
         self.animations.compositable = self.apply_effects(styles);
+        if !self.animations.mirrored.is_empty() {
+            apply_mirrored_list(&self.animations.mirrored, self.viewport_size, styles);
+        }
+    }
+    /// Installs remapped child-realm Web Animation samples on a visual mirror's runtime.
+    pub fn set_mirrored_animations(&mut self, animations: Vec<MirroredAnimation>) {
+        self.animations.mirrored = animations;
+    }
+    /// Collects currently active/forwards Web Animation samples targeting nodes inside
+    /// `sub_doc`, remapped through `mirror_to_live` to the mirror document's `NodeId`s.
+    pub(crate) fn collect_mirrored_animations(
+        &self,
+        sub_doc: NodeId,
+        mirror_to_live: &HashMap<NodeId, NodeId>,
+    ) -> Vec<MirroredAnimation> {
+        if self.animations.active.is_empty() {
+            return Vec::new();
+        }
+        let live_to_mirror: HashMap<NodeId, NodeId> = mirror_to_live
+            .iter()
+            .map(|(&mirror, &live)| (live, mirror))
+            .collect();
+        let now = self.now_ms();
+        let mut out = Vec::new();
+        for &id in &self.animations.active {
+            let Some(anim) = animation(self, id) else {
+                continue;
+            };
+            let Some(e) = effect(self, anim.effect) else {
+                continue;
+            };
+            let Some(live_target) = e.target else {
+                continue;
+            };
+            if self
+                .doc
+                .nodes
+                .get(live_target.0)
+                .is_none_or(|n| n.owner_doc != sub_doc)
+            {
+                continue;
+            }
+            let Some(&mirror_target) = live_to_mirror.get(&live_target) else {
+                continue;
+            };
+            let Some((progress, _)) = e.timing.sample(anim.time(now)) else {
+                continue;
+            };
+            out.push(MirroredAnimation {
+                target: mirror_target,
+                pseudo: e.pseudo,
+                frames: e.frames.clone(),
+                transition: e.transition.clone(),
+                interval_easing: e.interval_easing.clone(),
+                progress,
+            });
+        }
+        out
+    }
+    /// Returns a deterministic fingerprint of active/forwards Web Animation samples
+    /// targeting `sub_doc` so visual mirrors invalidate whenever child animations advance.
+    pub(crate) fn child_animation_hash(&self, sub_doc: NodeId) -> u64 {
+        if self.animations.active.is_empty() {
+            return 0;
+        }
+        let now = self.now_ms();
+        let mut h: u64 = 0;
+        for &id in &self.animations.active {
+            let Some(anim) = animation(self, id) else {
+                continue;
+            };
+            let Some(e) = effect(self, anim.effect) else {
+                continue;
+            };
+            let Some(target) = e.target else {
+                continue;
+            };
+            if self
+                .doc
+                .nodes
+                .get(target.0)
+                .is_none_or(|n| n.owner_doc != sub_doc)
+            {
+                continue;
+            }
+            let Some((progress, _)) = e.timing.sample(anim.time(now)) else {
+                continue;
+            };
+            let q = (progress * 10_000.0).round() as i64 as u64;
+            h = h.rotate_left(9)
+                ^ ((target.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                ^ ((e.pseudo as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+                ^ q.wrapping_mul(0x94d0_49bb_1331_11eb);
+        }
+        h
+    }
+    pub(crate) fn apply_mirrored_effects_for(
+        animations: &[MirroredAnimation],
+        viewport_size: (f32, f32),
+        styles: &mut HashMap<NodeId, ComputedStyle>,
+    ) {
+        apply_mirrored_list(animations, viewport_size, styles);
     }
     pub fn animation_changed(&self) -> bool {
         self.animations.dirty
@@ -993,11 +1124,47 @@ impl JsRuntime {
         layers
     }
 }
+fn apply_mirrored_list(
+    animations: &[MirroredAnimation],
+    viewport_size: (f32, f32),
+    styles: &mut HashMap<NodeId, ComputedStyle>,
+) {
+    for anim in animations {
+        let Some(host_style) = styles.get_mut(&anim.target) else {
+            continue;
+        };
+        let Some(style) = anim.pseudo.style_mut(host_style) else {
+            continue;
+        };
+        let ctx = UnitContext {
+            font_size: style.font_size,
+            viewport_w: viewport_size.0,
+            viewport_h: viewport_size.1,
+            ..Default::default()
+        };
+        if let Some((key, from, to)) = &anim.transition {
+            from.clone()
+                .interpolate(to.clone(), anim.progress as f32)
+                .apply(key, style);
+        } else {
+            for (key, val) in ferrum_css::motion::sample(
+                &anim.frames,
+                anim.progress,
+                style,
+                ctx,
+                anim.interval_easing.as_deref(),
+            ) {
+                val.apply(&key, style);
+            }
+        }
+    }
+}
 pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
     if !rt.animations.busy() {
         return false;
     }
     rt.animations.running = false;
+    let mut child_changed = false;
     for id in rt.animations.active.clone() {
         let Some(a) = animation(rt, id).cloned() else {
             continue;
@@ -1005,15 +1172,26 @@ pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
         if a.status != Status::Playing || a.rate == 0. {
             continue;
         }
+        let realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
+        if realm != 0 && !rt.realms.is_active(realm) {
+            rt.animations.active.retain(|&i| i != id);
+            continue;
+        }
         let t = a.time(now);
         let e = effect(rt, a.effect).unwrap();
+        let is_child = e
+            .target
+            .is_some_and(|n| rt.realms.is_connected_node(&rt.doc, n));
         let end = e.timing.end();
         if a.rate > 0. && t >= end || a.rate < 0. && t <= 0. {
             let boundary = if a.rate > 0. { end } else { 0. };
             let visible = e.timing.sample(boundary).is_some();
-            complete(rt, id, a, boundary);
+            rt.with_realm(realm, |rt| complete(rt, id, a, boundary));
             if !visible {
                 rt.animations.active.retain(|&i| i != id);
+            }
+            if is_child {
+                child_changed = true;
             }
         } else {
             if (!e.frames.is_empty() || e.transition.is_some()) && t >= e.timing.delay {
@@ -1022,9 +1200,15 @@ pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
                 } else {
                     rt.animations.dirty = true;
                 }
+                if is_child {
+                    child_changed = true;
+                }
             }
             rt.animations.running = true;
         }
+    }
+    if child_changed {
+        rt.doc.mark_dirty();
     }
     rt.drain_microtasks();
     css::tick(rt, now);
@@ -1033,12 +1217,18 @@ pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
         let Some((id, ty)) = rt.animations.notices.pop_front() else {
             break;
         };
-        let ev = events::create(rt, ty, true);
-        let time = property(rt, id, "currentTime").unwrap_or(JsVal::Null);
-        rt.set_prop_raw(ev, "currentTime", time);
-        rt.set_prop_raw(ev, "timelineTime", JsVal::Number(now));
-        events::dispatch(rt, id, ev);
-        rt.drain_microtasks();
+        let realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
+        if realm != 0 && !rt.realms.is_active(realm) {
+            continue;
+        }
+        rt.with_realm(realm, |rt| {
+            let ev = events::create(rt, ty, true);
+            let time = property(rt, id, "currentTime").unwrap_or(JsVal::Null);
+            rt.set_prop_raw(ev, "currentTime", time);
+            rt.set_prop_raw(ev, "timelineTime", JsVal::Number(now));
+            events::dispatch(rt, id, ev);
+            rt.drain_microtasks();
+        });
     }
     true
 }

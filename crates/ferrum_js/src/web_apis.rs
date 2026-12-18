@@ -3374,6 +3374,11 @@ pub(crate) fn compute_element_style_for_js(
             sheets.push(sheet);
         }
     }
+    if let Some(child_realm) = rt.realms.active_realm_for_doc(owner_root) {
+        for (_, ext) in rt.realms.external_stylesheets_for(child_realm) {
+            sheets.push(ext.as_ref().clone());
+        }
+    }
     let (mut vp_w, mut vp_h) = (rt.viewport_size.0, rt.viewport_size.1);
     if owner_root != rt.doc.root()
         && let Some((&iframe_nid, _)) = rt

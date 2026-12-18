@@ -252,6 +252,7 @@ pub struct MirrorDoc {
     pub csp: Option<CspPolicy>,
     pub focused: Option<NodeId>,
     pub scroll_pos: (f32, f32),
+    pub animations: Vec<crate::animations::MirroredAnimation>,
     pub mirror_to_live: HashMap<NodeId, NodeId>,
     pub nested_mirrors: Vec<(NodeId, NodeId, MirrorDoc)>,
     pub remote_slots: Vec<(NodeId, NodeId)>,
@@ -290,11 +291,13 @@ pub(crate) struct RealmMeta {
     pub content_size: (f32, f32),
     pub layout_version: Option<u64>,
     pub layout_nodes: Vec<NodeId>,
+    pub external_stylesheets: Vec<(usize, std::rc::Rc<ferrum_css::Stylesheet>)>,
     pub doc_url: String,
     pub pending_parser_scripts: VecDeque<ChildParserScript>,
     pub awaiting_script: Option<NodeId>,
     pub pending_async_scripts: HashSet<NodeId>,
     pub pending_remote_frames: HashSet<NodeId>,
+    pub pending_in_heap_children: HashSet<NodeId>,
     pub defer_finish_frame: Option<(NodeId, RealmId)>,
 }
 
@@ -387,11 +390,13 @@ impl RealmTable {
                 content_size: (0.0, 0.0),
                 layout_version: None,
                 layout_nodes: Vec::new(),
+                external_stylesheets: Vec::new(),
                 doc_url: String::new(),
                 pending_parser_scripts: VecDeque::new(),
                 awaiting_script: None,
                 pending_async_scripts: HashSet::new(),
                 pending_remote_frames: HashSet::new(),
+                pending_in_heap_children: HashSet::new(),
                 defer_finish_frame: None,
             },
             saved: None,
@@ -587,8 +592,37 @@ impl RealmTable {
                 && (s.meta.awaiting_script.is_some()
                     || !s.meta.pending_parser_scripts.is_empty()
                     || !s.meta.pending_async_scripts.is_empty()
-                    || !s.meta.pending_remote_frames.is_empty())
+                    || !s.meta.pending_remote_frames.is_empty()
+                    || !s.meta.pending_in_heap_children.is_empty())
         })
+    }
+
+    pub(crate) fn active_child_doc_roots(&self) -> Vec<NodeId> {
+        self.slots
+            .iter()
+            .skip(1)
+            .flatten()
+            .filter(|s| s.meta.active)
+            .map(|s| s.meta.document_root)
+            .collect()
+    }
+
+    pub(crate) fn external_stylesheets_for(
+        &self,
+        realm: RealmId,
+    ) -> &[(usize, std::rc::Rc<ferrum_css::Stylesheet>)] {
+        self.meta(realm)
+            .map_or(&[], |m| m.external_stylesheets.as_slice())
+    }
+
+    pub(crate) fn set_external_stylesheets(
+        &mut self,
+        realm: RealmId,
+        sheets: Vec<(usize, std::rc::Rc<ferrum_css::Stylesheet>)>,
+    ) {
+        if let Some(Some(slot)) = self.slots.get_mut(realm as usize) {
+            slot.meta.external_stylesheets = sheets;
+        }
     }
 
     #[inline]
@@ -1385,7 +1419,7 @@ fn detach_realm_by_id(rt: &mut JsRuntime, realm: RealmId, frame: Option<NodeId>)
         detach_realm_by_id(rt, child_realm, Some(child_frame));
     }
 
-    let (global_obj, doc_obj, doc_root) = {
+    let (global_obj, doc_obj, doc_root, parent_realm, frame_node) = {
         let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) else {
             return;
         };
@@ -1397,9 +1431,17 @@ fn detach_realm_by_id(rt: &mut JsRuntime, realm: RealmId, frame: Option<NodeId>)
         slot.meta.awaiting_script = None;
         slot.meta.pending_async_scripts.clear();
         slot.meta.pending_remote_frames.clear();
+        slot.meta.pending_in_heap_children.clear();
+        slot.meta.external_stylesheets.clear();
         slot.meta.defer_finish_frame = None;
         rt.realms.active_child_count = rt.realms.active_child_count.saturating_sub(1);
-        (slot.meta.global_obj, slot.meta.document_obj, slot.meta.document_root)
+        (
+            slot.meta.global_obj,
+            slot.meta.document_obj,
+            slot.meta.document_root,
+            slot.meta.parent_realm,
+            slot.meta.frame_node,
+        )
     };
 
     if let Some(f) = frame
@@ -1408,6 +1450,11 @@ fn detach_realm_by_id(rt: &mut JsRuntime, realm: RealmId, frame: Option<NodeId>)
         rt.iframe_docs.remove(&f);
     }
     rt.clear_child_layout_metrics(realm);
+    if let (Some(pr), Some(f)) = (parent_realm, frame.or(frame_node))
+        && pr != 0
+    {
+        notify_parent_in_heap_child_done(rt, pr, f);
+    }
     // Mark window.closed = true and document.defaultView = null.
     rt.set_prop_raw(global_obj, "closed", JsVal::Bool(true));
     if let Some(env) = rt.realms.meta(realm).map(|m| m.global_env) {
@@ -1746,11 +1793,13 @@ fn create_child_realm(
             content_size: (0.0, 0.0),
             layout_version: None,
             layout_nodes: Vec::new(),
+            external_stylesheets: Vec::new(),
             doc_url: doc_url.to_owned(),
             pending_parser_scripts: VecDeque::new(),
             awaiting_script: None,
             pending_async_scripts: HashSet::new(),
             pending_remote_frames: HashSet::new(),
+            pending_in_heap_children: HashSet::new(),
             defer_finish_frame: None,
         },
         saved: Some(Box::new(RealmIntrinsics::empty(child_base, initial_vp, child_csp))),
@@ -1971,6 +2020,28 @@ pub(crate) fn reconcile_pending_remote_frames(rt: &mut JsRuntime, active_pending
     }
 }
 
+fn notify_parent_in_heap_child_done(rt: &mut JsRuntime, parent_realm: RealmId, frame: NodeId) {
+    if parent_realm == 0 {
+        return;
+    }
+    let should_resume = {
+        let Some(Some(slot)) = rt.realms.slots.get_mut(parent_realm as usize) else {
+            return;
+        };
+        if !slot.meta.active {
+            return;
+        }
+        slot.meta.pending_in_heap_children.remove(&frame)
+            && slot.meta.dcl_completed
+            && !slot.meta.load_completed
+            && slot.meta.awaiting_script.is_none()
+            && slot.meta.pending_parser_scripts.is_empty()
+    };
+    if should_resume {
+        let _ = finish_child_document_lifecycle(rt, parent_realm);
+    }
+}
+
 /// Completes a child document's load lifecycle in two HTML5 phases:
 /// 1. `DOMContentLoaded` (`readyState = "interactive"`, `DOMContentLoaded` on the
 ///    child document, draining nested in-heap iframe navigations) — never blocked
@@ -2027,15 +2098,21 @@ pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId
         }
         if !slot.meta.pending_async_scripts.is_empty()
             || !slot.meta.pending_remote_frames.is_empty()
+            || !slot.meta.pending_in_heap_children.is_empty()
             || slot.meta.awaiting_script.is_some()
             || !slot.meta.pending_parser_scripts.is_empty()
         {
             return false;
         }
         slot.meta.load_completed = true;
-        (slot.meta.document_obj, slot.meta.defer_finish_frame.take())
+        (
+            slot.meta.document_obj,
+            slot.meta.defer_finish_frame.take(),
+            slot.meta.parent_realm,
+            slot.meta.frame_node,
+        )
     };
-    let (doc_obj, finish_frame) = load_target;
+    let (doc_obj, finish_frame, parent_realm, frame_node) = load_target;
     rt.with_realm(realm, |rt| {
         if doc_obj.0 != 0 {
             rt.set_prop_raw(doc_obj, "readyState", JsVal::str("complete"));
@@ -2051,11 +2128,11 @@ pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId
         );
     });
     rt.doc.mark_dirty();
-    if let Some((frame, parent_realm)) = finish_frame
+    if let Some((frame, pr)) = finish_frame
         && rt.realms.realm_for_frame(frame) == Some(realm)
-        && rt.realms.is_active(parent_realm)
+        && rt.realms.is_active(pr)
     {
-        rt.with_realm(parent_realm, |rt| {
+        rt.with_realm(pr, |rt| {
             dispatch_dom_event(
                 rt,
                 Some(frame),
@@ -2065,6 +2142,11 @@ pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId
                 },
             );
         });
+    }
+    if let (Some(pr), Some(f)) = (parent_realm, frame_node)
+        && pr != 0
+    {
+        notify_parent_in_heap_child_done(rt, pr, f);
     }
     true
 }
@@ -2186,6 +2268,29 @@ fn drain_subdoc_pending_navs(rt: &mut JsRuntime, parent_realm: RealmId) {
             break;
         }
         let _ = process_pending_nav(rt, frame, seq, nav);
+    }
+    // Track any nested in-heap child iframes in `doc_root` that are still loading
+    // (e.g. awaiting external scripts, remote descendants, or deeper in-heap children)
+    // so `parent_realm`'s `window.load` and `iframe.load` wait until they finish.
+    if rt.realms.is_active(parent_realm) {
+        let unfinished: Vec<NodeId> = connected_iframes_in(&rt.doc, doc_root)
+            .into_iter()
+            .filter(|&frame| {
+                rt.realms.pending_nav_seq.contains_key(&frame)
+                    || rt
+                        .realms
+                        .realm_for_frame(frame)
+                        .and_then(|r| rt.realms.meta(r))
+                        .is_some_and(|m| m.active && !m.load_completed)
+            })
+            .collect();
+        if !unfinished.is_empty()
+            && let Some(Some(slot)) = rt.realms.slots.get_mut(parent_realm as usize)
+            && slot.meta.active
+            && !slot.meta.load_completed
+        {
+            slot.meta.pending_in_heap_children.extend(unfinished);
+        }
     }
 }
 
@@ -2473,6 +2578,10 @@ pub(crate) fn live_subdoc_version(rt: &JsRuntime, sub_doc: NodeId, depth: u8) ->
         }
         hash = hash.rotate_left(5) ^ h;
     }
+    let anim_hash = rt.child_animation_hash(sub_doc);
+    if anim_hash != 0 {
+        hash = hash.rotate_left(11) ^ anim_hash;
+    }
     if depth >= MAX_REALM_DEPTH {
         return hash;
     }
@@ -2568,12 +2677,14 @@ fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Op
             .find_map(|(&m, &l)| (l == live).then_some(m))
     });
     let scroll_pos = rt.realms.scroll_pos_for(realm, rt.scroll_pos);
+    let animations = rt.collect_mirrored_animations(meta.document_root, &mirror_to_live);
     Some(MirrorDoc {
         realm,
         doc: out,
         csp,
         focused,
         scroll_pos,
+        animations,
         mirror_to_live,
         nested_mirrors,
         remote_slots,

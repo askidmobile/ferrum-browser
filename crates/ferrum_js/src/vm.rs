@@ -1363,10 +1363,7 @@ impl JsRuntime {
                 mark_tree(node, &mut obj_marked, &mut obj_work);
             });
         }
-        for &w in self.canvas_contexts.values().map(|(id,_)| id)
-            .chain(self.style_sheets.values())
-            .chain(self.frames.proxies.values())
-        {
+        for &w in self.frames.proxies.values() {
             mark_obj(w, &mut obj_marked, &mut obj_work);
         }
         crate::frames::live::trace_functions(&mut self.frames, |id| {
@@ -1384,8 +1381,11 @@ impl JsRuntime {
         for id in self.events.roots().chain(self.trusted.roots()) {
             mark_obj(id, &mut obj_marked, &mut obj_work);
         }
-        for l in self.node_listeners.values().chain(self.doc_listeners.values())
-            .chain(self.win_listeners.values()).flatten()
+        for l in self
+            .doc_listeners
+            .values()
+            .chain(self.win_listeners.values())
+            .flatten()
         {
             mark_obj(l.callback, &mut obj_marked, &mut obj_work);
             if let Some(id) = l.signal {
@@ -1468,6 +1468,82 @@ impl JsRuntime {
             } else {
                 edges[owner.0] |= WEAK;
                 weak_values.entry(owner).or_default().push(view);
+            }
+        }
+        // Trace DOM node listeners, canvas contexts, and stylesheets unconditionally
+        // ONLY while their backing node belongs to the live main document or an active
+        // child realm; for detached nodes (including discarded child documents), trace
+        // them only if the target node's wrapper is reachable so dead child realms are
+        // fully reclaimed by GC.
+        let is_live_node = |nid: NodeId| {
+            let root = self.doc.host_including_root(nid);
+            root == self.doc.root()
+                || self.realms.is_connected_doc(root)
+                || crate::frames::live::connected(self, nid)
+        };
+        for (&(nid, _), listeners) in &self.node_listeners {
+            if is_live_node(nid) {
+                for l in listeners {
+                    mark_obj(l.callback, &mut obj_marked, &mut obj_work);
+                    if let Some(id) = l.signal {
+                        mark_obj(id, &mut obj_marked, &mut obj_work);
+                    }
+                }
+            } else if let Some(&owner) = self.dom_wrappers.get(&nid) {
+                if obj_marked[owner.0] {
+                    for l in listeners {
+                        mark_obj(l.callback, &mut obj_marked, &mut obj_work);
+                        if let Some(id) = l.signal {
+                            mark_obj(id, &mut obj_marked, &mut obj_work);
+                        }
+                    }
+                } else {
+                    edges[owner.0] |= WEAK;
+                    let slot = weak_values.entry(owner).or_default();
+                    for l in listeners {
+                        slot.push(l.callback);
+                        if let Some(id) = l.signal {
+                            slot.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        for (&nid, &(ctx_id, _)) in &self.canvas_contexts {
+            if is_live_node(nid) {
+                mark_obj(ctx_id, &mut obj_marked, &mut obj_work);
+            } else if let Some(&owner) = self.dom_wrappers.get(&nid) {
+                if obj_marked[owner.0] {
+                    mark_obj(ctx_id, &mut obj_marked, &mut obj_work);
+                } else {
+                    edges[owner.0] |= WEAK;
+                    weak_values.entry(owner).or_default().push(ctx_id);
+                }
+            }
+        }
+        if !self.style_sheets.is_empty() {
+            let mut adopted_live: std::collections::HashSet<NodeId> = self
+                .doc
+                .all_adopted_stylesheets()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            for doc_root in self.realms.active_child_doc_roots() {
+                for (id, _) in self.doc.adopted_stylesheets_in(doc_root) {
+                    adopted_live.insert(id);
+                }
+            }
+            for (&nid, &sheet_id) in &self.style_sheets {
+                if is_live_node(nid) || adopted_live.contains(&nid) {
+                    mark_obj(sheet_id, &mut obj_marked, &mut obj_work);
+                } else if let Some(&owner) = self.dom_wrappers.get(&nid) {
+                    if obj_marked[owner.0] {
+                        mark_obj(sheet_id, &mut obj_marked, &mut obj_work);
+                    } else {
+                        edges[owner.0] |= WEAK;
+                        weak_values.entry(owner).or_default().push(sheet_id);
+                    }
+                }
             }
         }
 
@@ -1712,6 +1788,8 @@ impl JsRuntime {
         self.requests.xhr.retain(|id, _| obj_marked[id.0]);
         self.requests.targets.retain(|id,_|obj_marked[id.0]);
         self.dom_wrappers.retain(|_, id| obj_marked[id.0]);
+        self.canvas_contexts.retain(|_, (id, _)| obj_marked[id.0]);
+        self.style_sheets.retain(|_, id| obj_marked[id.0]);
         crate::frames::live::sweep_functions(&mut self.frames, &obj_marked);
         self.attributes.retain(|_, id| obj_marked[id.0]);
         self.attribute_maps.retain(|_, id| obj_marked[id.0]);
@@ -1721,6 +1799,7 @@ impl JsRuntime {
                 || self.realms.is_connected_node(&self.doc, *nid)
                 || self.dom_wrappers.get(nid).is_some_and(|id| obj_marked[id.0])
         });
+        self.custom.sweep_realms(&realm_marked);
         self.modules.sweep_realms(&realm_marked);
         self.realms.sweep(&realm_marked, &mut self.doc, &mut self.open_doc_buffers);
         self.events.sweep(&obj_marked);

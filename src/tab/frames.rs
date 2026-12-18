@@ -1591,6 +1591,9 @@ fn install_mirror_doc(
     );
     tab.frames.is_visual_mirror = true;
     tab.interaction.focused = mirror.focused;
+    if let Some(js) = tab.js.as_mut() {
+        js.set_mirrored_animations(mirror.animations);
+    }
     let zoom = tab.zoom.max(0.1);
     tab.scroll_x = (mirror.scroll_pos.0 * zoom).max(0.0);
     tab.scroll_y = (mirror.scroll_pos.1 * zoom).max(0.0);
@@ -1680,13 +1683,16 @@ fn sync_mirror_scroll_recursive(js: &mut JsRuntime, child: &Child) {
 fn publish_mirror_layouts_recursive(js: &mut JsRuntime, child: &mut Child) {
     if let Some(layout) = child.tab.layout.clone() {
         let zoom = child.tab.zoom.max(0.1);
-        if let Some(doc) = child.tab.doc() {
+        let mirror_loading = child.tab.is_loading();
+        if let Some(mirror_js) = child.tab.js.as_ref() {
             js.publish_mirror_layout(
                 child.mirror_realm,
-                doc,
+                &mirror_js.doc,
                 &child.mirror_to_live,
                 &layout,
                 &child.tab.styles,
+                &mirror_js.view.sources.external,
+                mirror_loading,
             );
         }
         child.tab.clamp_scroll();

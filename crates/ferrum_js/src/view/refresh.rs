@@ -381,8 +381,9 @@ impl JsRuntime {
         }
     }
 
-    /// Publishes layout metrics computed by a visual mirror `Tab` back onto the
-    /// corresponding live nodes of an active in-heap child realm.
+    /// Publishes layout metrics and loaded external stylesheets computed by a
+    /// visual mirror `Tab` back onto the corresponding live nodes of an active
+    /// in-heap child realm.
     pub fn publish_mirror_layout(
         &mut self,
         realm: u16,
@@ -390,6 +391,8 @@ impl JsRuntime {
         mirror_to_live: &HashMap<NodeId, NodeId>,
         tree: &LayoutTree,
         styles: &HashMap<NodeId, ComputedStyle>,
+        external_sheets: &[(usize, Rc<Stylesheet>)],
+        mirror_loading: bool,
     ) {
         let Some(sub_doc) = self
             .realms
@@ -399,6 +402,22 @@ impl JsRuntime {
         else {
             return;
         };
+        if !external_sheets.is_empty() || !mirror_loading {
+            let remapped: Vec<(usize, Rc<Stylesheet>)> = external_sheets
+                .iter()
+                .filter_map(|(order, sheet)| {
+                    let (mirror_nid, href) = sheet.owner.as_ref()?;
+                    let &live_nid = mirror_to_live.get(mirror_nid)?;
+                    let mut copy = sheet.as_ref().clone();
+                    copy.owner = Some((live_nid, href.clone()));
+                    if let Some(scope) = copy.scope {
+                        copy.scope = mirror_to_live.get(&scope).copied();
+                    }
+                    Some((*order, Rc::new(copy)))
+                })
+                .collect();
+            self.realms.set_external_stylesheets(realm, remapped);
+        }
         let vp = self.realms.viewport_size_resolved(realm, self.viewport_size);
         let ver = self.child_layout_version(sub_doc, vp);
         self.publish_mirror_layout_inner(realm, mirror_doc, mirror_to_live, tree, styles, Some(ver));
@@ -439,6 +458,27 @@ impl JsRuntime {
             reduced_motion: self.reduced_motion,
         };
         let mut sources = StyleSources::default();
+        let saved_ext = self.realms.external_stylesheets_for(realm);
+        if !saved_ext.is_empty() {
+            let live_to_mirror: HashMap<NodeId, NodeId> = mirror
+                .mirror_to_live
+                .iter()
+                .map(|(&m, &l)| (l, m))
+                .collect();
+            sources.external = saved_ext
+                .iter()
+                .filter_map(|(order, sheet)| {
+                    let (live_nid, href) = sheet.owner.as_ref()?;
+                    let &mirror_nid = live_to_mirror.get(live_nid)?;
+                    let mut copy = sheet.as_ref().clone();
+                    copy.owner = Some((mirror_nid, href.clone()));
+                    if let Some(scope) = copy.scope {
+                        copy.scope = live_to_mirror.get(&scope).copied();
+                    }
+                    Some((*order, Rc::new(copy)))
+                })
+                .collect();
+        }
         let sheets = sources.collect_at(
             &mirror.doc,
             self.scripting_enabled && scripts_allowed,
@@ -451,6 +491,9 @@ impl JsRuntime {
             ..Default::default()
         };
         let mut styles = cascade.compute(&mirror.doc, &sheets, vp, &interaction);
+        if !mirror.animations.is_empty() {
+            Self::apply_mirrored_effects_for(&mirror.animations, vp_size, &mut styles);
+        }
         ferrum_layout::resolve_line_heights(&mut styles, &mut self.fonts);
         let styles = Rc::new(styles);
         let tree = build_layout_tree(LayoutContext {

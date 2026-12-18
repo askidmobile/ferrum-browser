@@ -2875,3 +2875,289 @@ fn child_document_cookie_assignment_updates_shared_cookie_jar_and_requests() {
     );
     drop(root_srv);
 }
+
+#[test]
+fn nested_in_heap_srcdoc_with_external_script_delays_outer_load() {
+    let (base, root_srv) = server(4, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /inner-script.js ") {
+            std::thread::sleep(Duration::from_millis(25));
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript; charset=utf-8\r\n",
+                "window.__innerReady = true; top.__events.push('inner-script');",
+            );
+        }
+        let html = r#"<!doctype html><body>
+            <iframe id="outer"></iframe>
+            <script>
+              window.__events = [];
+              const outer = document.getElementById('outer');
+              outer.addEventListener('load', () => {
+                  window.__events.push('outer-iframe-load');
+              });
+              outer.srcdoc = `<!doctype html><body>
+                <iframe id="inner" srcdoc='<!doctype html><script src="/inner-script.js"><\/script><script>window.addEventListener("load", () => top.__events.push("inner-window-load"));<\/script>'></iframe>
+                <script>
+                  window.addEventListener('load', () => {
+                      const inner = document.getElementById('inner');
+                      top.__events.push('outer-window-load:' + !!(inner && inner.contentWindow && inner.contentWindow.__innerReady));
+                  });
+                <\/script>
+              </body>`;
+            </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    let start = Instant::now();
+    while !page.eval("window.__events.includes('outer-iframe-load')").eq("true")
+        && start.elapsed() < Duration::from_secs(5)
+    {
+        page.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        page.eval("window.__events.join(',')"),
+        "inner-script,inner-window-load,outer-window-load:true,outer-iframe-load",
+        "outer in-heap window.load and iframe.load must wait for nested in-heap documents to finish loading"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn adopted_custom_element_preserves_original_definition_and_callbacks() {
+    let mut rt = runtime("<!doctype html><body></body>");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const log = [];
+            let childCalls = 0;
+
+            class ParentBadge extends HTMLElement {
+                static get observedAttributes() { return ['label']; }
+                connectedCallback() { log.push('parent:connected'); }
+                disconnectedCallback() { log.push('parent:disconnected'); }
+                adoptedCallback(oldDoc, newDoc) {
+                    log.push('parent:adopted:' + (oldDoc === document) + ':' + (newDoc === f.contentDocument));
+                }
+                attributeChangedCallback(name, oldVal, newVal) {
+                    log.push('parent:attr:' + name + ':' + oldVal + '->' + newVal);
+                }
+            }
+            customElements.define('x-badge', ParentBadge);
+
+            const f = document.createElement('iframe');
+            document.body.appendChild(f);
+            const cw = f.contentWindow;
+            const cd = f.contentDocument;
+
+            // Define a distinct <x-badge> in the child realm's registry.
+            cw.__onChild = () => { childCalls++; };
+            cw.eval(`
+                class ChildBadge extends HTMLElement {
+                    static get observedAttributes() { return ['label']; }
+                    constructor() { super(); window.__onChild(); }
+                    connectedCallback() { window.__onChild(); }
+                    disconnectedCallback() { window.__onChild(); }
+                    attributeChangedCallback() { window.__onChild(); }
+                }
+                customElements.define('x-badge', ChildBadge);
+                window.ChildBadge = ChildBadge;
+            `);
+
+            // Create and connect in parent -> upgraded with ParentBadge.
+            const el = document.createElement('x-badge');
+            document.body.appendChild(el);
+
+            // Adopt & move into child document -> must keep ParentBadge definition & callbacks!
+            cd.body.appendChild(el);
+            el.setAttribute('label', 'v2');
+            el.remove();
+
+            return [
+                el instanceof ParentBadge,
+                !(el instanceof cw.ChildBadge),
+                childCalls === 0,
+                log.join(','),
+            ].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res,
+        "true|true|true|parent:connected,parent:disconnected,parent:adopted:true:true,parent:connected,parent:attr:label:null->v2,parent:disconnected",
+        "already-upgraded custom element adopted into an in-heap iframe must retain its original definition and callbacks"
+    );
+}
+
+#[test]
+fn child_synchronous_layout_retains_loaded_external_stylesheets() {
+    let (base, root_srv) = server(4, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /child.css ") {
+            return response(
+                "200 OK",
+                "Content-Type: text/css; charset=utf-8\r\n",
+                ".box { width: 184px; height: 72px; padding: 8px; background: #2288aa; }",
+            );
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:320px;height:200px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = '<!doctype html><head><link rel="stylesheet" href="/child.css"></head><body style="margin:0"><div id="box" class="box"></div><div id="sib"></div></body>';
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    let start = Instant::now();
+    while page.eval("document.getElementById('f').contentDocument.getElementById('box').offsetWidth")
+        != "200"
+        && start.elapsed() < Duration::from_secs(5)
+    {
+        page.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Mutate child DOM (invalidating layout cache) and synchronously read geometry BEFORE next paint.
+    let sync_after_mutation = page.eval(
+        r#"
+        (() => {
+            const cd = document.getElementById('f').contentDocument;
+            cd.getElementById('sib').textContent = 'mutated-before-paint';
+            const b = cd.getElementById('box');
+            const r = b.getBoundingClientRect();
+            return [b.offsetWidth, b.offsetHeight, b.clientWidth, Math.round(r.width)].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        sync_after_mutation,
+        "200|88|200|200",
+        "synchronous child reflow after DOM mutation must preserve loaded external stylesheets"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_web_animations_render_and_persist_forwards_in_visual_mirror() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:160px;height:160px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = '<!doctype html><body style="margin:0"><div id="box" style="width:120px;height:120px;background:#cc2222"></div></body>';
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    assert_eq!(page.frame_pixel("f", 60.0, 60.0), 0xcc2222);
+
+    page.eval(
+        r##"
+        (() => {
+            const cw = document.getElementById('f').contentWindow;
+            const box = document.getElementById('f').contentDocument.getElementById('box');
+            cw.__anim = box.animate(
+                [{ backgroundColor: '#cc2222' }, { backgroundColor: '#22aa55' }],
+                { duration: 25, fill: 'forwards' }
+            );
+        })()
+        "##,
+    );
+    let start = Instant::now();
+    while page.eval("document.getElementById('f').contentWindow.__anim.playState") != "finished"
+        && start.elapsed() < Duration::from_secs(5)
+    {
+        page.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    page.tick();
+    assert_eq!(
+        page.eval("document.getElementById('f').contentWindow.__anim.playState"),
+        "finished"
+    );
+    assert_eq!(
+        page.frame_pixel("f", 60.0, 60.0),
+        0x22aa55,
+        "finished fill:forwards Web Animation in child realm must paint in visual mirror"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn gc_reclaims_discarded_child_realms_even_with_dom_listeners_canvas_and_animations() {
+    let mut rt = runtime("<!doctype html><body></body>");
+    eval(
+        &mut rt,
+        r#"
+        for (let i = 0; i < 20; i++) {
+            const f = document.createElement('iframe');
+            document.body.appendChild(f);
+            const cw = f.contentWindow;
+            const cd = f.contentDocument;
+            cw.eval(`
+                document.addEventListener('DOMContentLoaded', () => {});
+                document.body.addEventListener('click', () => {});
+                window.addEventListener('message', () => {});
+                const c = document.createElement('canvas');
+                c.width = 16; c.height = 16;
+                document.body.appendChild(c);
+                const ctx = c.getContext('2d');
+                ctx.fillRect(0, 0, 10, 10);
+                const sh = new CSSStyleSheet();
+                sh.replaceSync('body { color: red; }');
+                document.adoptedStyleSheets = [sh];
+                document.body.animate([{ opacity: 1 }, { opacity: 0.5 }], { duration: 5000, fill: 'forwards' });
+            `);
+            f.remove();
+        }
+        "#,
+    );
+    rt.collect_garbage();
+    assert_eq!(rt.active_child_realm_count(), 0);
+    assert_eq!(
+        rt.live_realm_count(),
+        1,
+        "discarded child realms with DOM listeners, canvas contexts, adopted stylesheets, and animations must be GC-reclaimed"
+    );
+
+    // Verify a genuinely retained detached child element still keeps its listener alive across GC,
+    // and releasing that reference lets GC reclaim the realm cleanly.
+    eval(
+        &mut rt,
+        r#"
+        window.__detachedClicks = 0;
+        (() => {
+            const f = document.createElement('iframe');
+            document.body.appendChild(f);
+            const btn = f.contentDocument.createElement('button');
+            f.contentDocument.body.appendChild(btn);
+            btn.addEventListener('click', () => { window.__detachedClicks++; });
+            window.__keptBtn = btn;
+            f.remove();
+        })();
+        "#,
+    );
+    rt.collect_garbage();
+    assert_eq!(rt.live_realm_count(), 2);
+    assert_eq!(
+        eval(&mut rt, "window.__keptBtn.dispatchEvent(new Event('click')); window.__detachedClicks"),
+        "1"
+    );
+    eval(&mut rt, "window.__keptBtn = null;");
+    rt.collect_garbage();
+    assert_eq!(rt.live_realm_count(), 1);
+}
