@@ -550,3 +550,525 @@ fn tab_blank_iframe_realms_and_document_write_visual_rendering_work_end_to_end()
     page.tick();
     assert_eq!(page.eval("window.__wptDone + '|' + window.__wptPass"), "true|true");
 }
+
+#[test]
+fn visual_mirror_reflects_script_mutations_and_subsequent_dom_updates() {
+    let (base, root_srv) = server(1, move |_| {
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="blank" style="display:block;width:160px;height:120px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('blank');
+              f.contentDocument.open();
+              f.contentDocument.write('<!doctype html><body style="margin:0;background:#112233"><script>document.body.style.background = "#22cc66";<\/script></body>');
+              f.contentDocument.close();
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    root_srv.join().unwrap();
+
+    let sample_iframe_pixel = |page: &Page| -> u32 {
+        let tab = page.app.cur_tab();
+        let id = tab.doc().unwrap().get_element_by_id("blank").unwrap();
+        let rect = tab.layout.as_ref().unwrap().node_bounds[&id];
+        let vp = page.app.chrome_layout.webpage_viewport;
+        let x = (vp.x + rect.x + 50.0) as usize;
+        let y = (vp.y + rect.y + 50.0) as usize;
+        page.app.painter.pixels[y * (page.app.painter.width as usize) + x] & 0xffffff
+    };
+
+    // Script-generated DOM change during document.write() must be painted (#22cc66, not #112233).
+    assert_eq!(
+        sample_iframe_pixel(&page),
+        0x22cc66,
+        "inline script background update inside document.write must render in visual mirror"
+    );
+
+    // Subsequent DOM/style mutation after load must also synchronize into the visual mirror.
+    page.eval(r##"document.getElementById('blank').contentDocument.body.style.background = '#dd3344';"##);
+    page.tick();
+    assert_eq!(
+        sample_iframe_pixel(&page),
+        0xdd3344,
+        "subsequent DOM mutation to in-heap contentDocument must update visual mirror surface"
+    );
+
+    // Dynamic srcdoc inline script DOM mutation must also render live.
+    page.eval(
+        r##"
+        (() => {
+            const f = document.getElementById('blank');
+            f.srcdoc = '<!doctype html><body style="margin:0;background:#000000"><script>document.body.style.background = "#3366ee";<\/script></body>';
+        })();
+        "##,
+    );
+    page.tick();
+    assert_eq!(
+        sample_iframe_pixel(&page),
+        0x3366ee,
+        "dynamic srcdoc inline script DOM mutation must render in visual mirror"
+    );
+}
+
+#[test]
+fn child_location_navigation_handoff_reload_hash_and_errors() {
+    let (other, other_srv) = server(1, |_| {
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "<!doctype html><p>cross-origin-dest</p>",
+        )
+    });
+    let (base, root_srv) = server(3, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /dest ") {
+            return response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><p id=\"d\">loaded-from-assign</p><script>window.fromAssign = 'yes';</script>",
+            );
+        }
+        let html = format!(
+            r#"<!doctype html><body>
+            <iframe id="f1"></iframe>
+            <iframe id="f2"></iframe>
+            <iframe id="f3"></iframe>
+            <script>
+              window.__otherOrigin = "{other}/x";
+            </script></body>"#
+        );
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", &html)
+    });
+
+    let mut page = Page::open(&base);
+
+    // 1. Fragment navigation + hashchange + invalid URL SyntaxError on blank iframe.
+    page.eval(
+        r#"
+        (() => {
+            const f3 = document.getElementById('f3');
+            window.__hashLog = [];
+            f3.contentWindow.addEventListener('hashchange', e => {
+                window.__hashLog.push(e.oldURL + '->' + e.newURL);
+            });
+            f3.contentWindow.location.assign('#part1');
+            f3.contentWindow.location.hash = 'part2';
+            try {
+                f3.contentWindow.location.assign('http://[::invalid');
+                window.__badUrlErr = 'none';
+            } catch (e) {
+                window.__badUrlErr = e.name;
+            }
+            window.__f3Href = f3.contentWindow.location.href;
+            window.__f3Hash = f3.contentWindow.location.hash;
+        })();
+        "#,
+    );
+    assert_eq!(
+        page.eval("window.__f3Href + '|' + window.__f3Hash + '|' + window.__badUrlErr + '|' + window.__hashLog.join(',')"),
+        "about:blank#part2|#part2|SyntaxError|about:blank->about:blank#part1,about:blank#part1->about:blank#part2"
+    );
+
+    // 2. location.reload() on srcdoc replaces realm and re-runs inline script.
+    page.eval(
+        r#"
+        (() => {
+            window.__reloads = 0;
+            const f3 = document.getElementById('f3');
+            f3.srcdoc = '<!doctype html><script>parent.__reloads++; window.marker = parent.__reloads;<\/script>';
+        })();
+        "#,
+    );
+    page.tick();
+    page.eval(
+        r#"
+        (() => {
+            const f3 = document.getElementById('f3');
+            window.__beforeReloadWin = f3.contentWindow;
+            window.__beforeReloadMarker = f3.contentWindow.marker;
+            f3.contentWindow.location.reload();
+        })();
+        "#,
+    );
+    page.tick();
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const f3 = document.getElementById('f3');
+                return [
+                    window.__beforeReloadMarker,
+                    window.__reloads,
+                    f3.contentWindow !== window.__beforeReloadWin,
+                    window.__beforeReloadWin.closed,
+                    f3.contentWindow.marker
+                ].join('|');
+            })()
+            "#
+        ),
+        "1|2|true|true|2"
+    );
+
+    // 3. location.assign(sameOriginUrl) hands off to Tab and actually loads /dest without mutating src attr.
+    page.eval(
+        r#"
+        (() => {
+            window.__f1Result = '';
+            const f1 = document.getElementById('f1');
+            f1.addEventListener('load', () => {
+                window.__f1Result = [
+                    true,
+                    f1.getAttribute('src') === null,
+                    f1.contentDocument && f1.contentDocument.getElementById('d') && f1.contentDocument.getElementById('d').textContent,
+                    f1.contentWindow && f1.contentWindow.fromAssign
+                ].join('|');
+            });
+            f1.contentWindow.location.assign('/dest');
+        })();
+        "#,
+    );
+    page.tick();
+    assert_eq!(
+        page.eval("window.__f1Result"),
+        "true|true|loaded-from-assign|yes"
+    );
+
+    // 4. location.replace(crossOriginUrl) hands off and enforces SOP.
+    page.eval(
+        r#"
+        (() => {
+            const f2 = document.getElementById('f2');
+            f2.contentWindow.location.replace(window.__otherOrigin);
+        })();
+        "#,
+    );
+    page.tick();
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const f2 = document.getElementById('f2');
+                return (f2.contentDocument === null) + '|' + (!f2.contentWindow.document);
+            })()
+            "#
+        ),
+        "true|true"
+    );
+
+    root_srv.join().unwrap();
+    other_srv.join().unwrap();
+}
+
+#[test]
+fn removing_srcdoc_resets_to_fresh_blank_realm_and_cancels_timers() {
+    let mut rt = runtime("<!doctype html><body></body>");
+    rt.eval_script(
+        r#"
+        window.loadCount = 0;
+        window.timerTicks = 0;
+        const f = document.createElement('iframe');
+        document.body.appendChild(f);
+        f.srcdoc = '<!doctype html><p id="old">legacy</p><script>window.oldGlobal = 123; setInterval(() => { parent.timerTicks++; }, 0);<\/script>';
+        f.addEventListener('load', () => { window.loadCount++; });
+        window.__f = f;
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 8);
+
+    rt.eval_script(
+        r#"
+        window.__oldWin = window.__f.contentWindow;
+        window.__oldDoc = window.__f.contentDocument;
+        window.__beforeUrl = window.__oldWin.location.href;
+        window.__beforeGlobal = window.__oldWin.oldGlobal;
+        window.__f.removeAttribute('srcdoc');
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 8);
+    let ticks_after_reset = eval(&mut rt, "window.timerTicks");
+    tick_rt(&mut rt, 8);
+
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const f = window.__f;
+            const w = f.contentWindow;
+            const d = f.contentDocument;
+            return [
+                window.__beforeUrl,
+                window.__beforeGlobal,
+                window.loadCount >= 2,
+                w !== window.__oldWin,
+                d !== window.__oldDoc,
+                window.__oldWin.closed,
+                window.__oldDoc.defaultView === null,
+                w.oldGlobal === undefined,
+                w.location.href,
+                d.URL,
+                d.getElementById('old') === null,
+                d.body.textContent
+            ].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res,
+        "about:srcdoc|123|true|true|true|true|true|true|about:blank|about:blank|true|"
+    );
+    assert_eq!(
+        eval(&mut rt, "window.timerTicks"),
+        ticks_after_reset,
+        "timers from the discarded srcdoc realm must stop firing after srcdoc removal"
+    );
+}
+
+#[test]
+fn child_history_is_isolated_from_parent_and_tab_url() {
+    let (base, root_srv) = server(1, |_| {
+        let html = r#"<!doctype html><body><script>
+            history.pushState({ p: 1 }, '', '/parent-step');
+            window.__parentLenBefore = history.length;
+            const f = document.createElement('iframe');
+            document.body.appendChild(f);
+            window.__parentLenAfterAttach = history.length;
+            window.__f = f;
+            const cw = f.contentWindow;
+            window.__childPop = [];
+            cw.addEventListener('popstate', e => window.__childPop.push(JSON.stringify(e.state) + '@' + cw.location.href));
+            window.__parentPop = 0;
+            window.addEventListener('popstate', () => { window.__parentPop++; });
+            cw.history.pushState({ c: 1 }, '', '#step1');
+            cw.history.replaceState({ c: 2 }, '', '#step2');
+            try {
+                cw.history.pushState({ bad: true }, '', 'https://example.com/cross');
+                window.__childBadErr = 'none';
+            } catch (e) {
+                window.__childBadErr = e.name;
+            }
+            window.__childStateAfterPush = cw.history.length + ':' + cw.history.state.c + ':' + cw.location.href;
+            cw.history.back();
+        </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    root_srv.join().unwrap();
+    page.tick();
+
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const cw = window.__f.contentWindow;
+                return [
+                    window.__parentLenBefore,
+                    window.__parentLenAfterAttach,
+                    history.length,
+                    history.state.p,
+                    location.pathname,
+                    window.__parentPop,
+                    window.__childBadErr,
+                    window.__childStateAfterPush,
+                    cw.history.length,
+                    cw.history.state === null,
+                    cw.location.href,
+                    window.__childPop.join(',')
+                ].join('|');
+            })()
+            "#
+        ),
+        "2|2|2|1|/parent-step|0|SecurityError|2:2:about:blank#step2|2|true|about:blank|null@about:blank"
+    );
+    assert!(
+        page.app.cur_tab().url.path == "/parent-step",
+        "child history.pushState/replaceState/back must not alter top-level Tab URL, got {}",
+        page.app.cur_tab().url
+    );
+}
+
+#[test]
+fn child_timer_receiver_and_in_heap_storage_events_work_across_windows() {
+    use ferrum_js::StorageNamespace;
+
+    let profile = StorageNamespace::default();
+    let tab_store = StorageNamespace::default();
+    let url = Url::parse("https://example.test/page.html").unwrap();
+
+    let mut rt = runtime("<!doctype html><body></body>");
+    rt.connect_storage(&profile, &tab_store, &url);
+
+    let mut external = runtime("<!doctype html><body></body>");
+    external.connect_storage(&profile, &tab_store, &url);
+
+    // 1. Timer callback receiver (`this`) in child realm (no extra args AND string code).
+    rt.eval_script(
+        r#"
+        const f = document.createElement('iframe');
+        document.body.appendChild(f);
+        window.__f = f;
+        const cw = f.contentWindow;
+        cw.eval(`
+            setTimeout(function() {
+                window.__thisIsSelf = (this === window);
+                window.__thisNotParent = (this !== parent);
+                this.__writtenViaThis = 42;
+            }, 0);
+            setTimeout("window.__strTimerThis = (this === window);", 0);
+        `);
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 8);
+
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            (() => {
+                const cw = window.__f.contentWindow;
+                return [
+                    cw.__thisIsSelf,
+                    cw.__thisNotParent,
+                    cw.__writtenViaThis,
+                    window.__writtenViaThis === undefined,
+                    cw.__strTimerThis
+                ].join('|');
+            })()
+            "#
+        ),
+        "true|true|42|true|true"
+    );
+
+    // 2. StorageEvent delivery between parent <-> in-heap iframe and from external runtime.
+    rt.eval_script(
+        r#"
+        (() => {
+            window.__pEvents = [];
+            window.addEventListener('storage', e => {
+                window.__pEvents.push([
+                    e instanceof window.StorageEvent,
+                    e.storageArea === window.localStorage,
+                    e.key,
+                    e.oldValue,
+                    e.newValue,
+                    e.url
+                ].join(':'));
+            });
+            const cw = window.__f.contentWindow;
+            cw.__cEvents = [];
+            cw.addEventListener('storage', e => {
+                cw.__cEvents.push([
+                    e instanceof cw.StorageEvent,
+                    e.storageArea === cw.localStorage,
+                    e.key,
+                    e.oldValue,
+                    e.newValue,
+                    e.url
+                ].join(':'));
+            });
+            // Write from parent -> only child receives StorageEvent.
+            localStorage.setItem('fromParent', 'v1');
+        })();
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 8);
+    assert_eq!(eval(&mut rt, "window.__pEvents.length"), "0");
+    assert_eq!(
+        eval(&mut rt, "window.__f.contentWindow.__cEvents.join('|')"),
+        "true:true:fromParent::v1:https://example.test/page.html"
+    );
+
+    // Write from child -> only parent receives StorageEvent.
+    rt.eval_script(r#"window.__f.contentWindow.localStorage.setItem('fromChild', 'v2');"#)
+        .unwrap();
+    tick_rt(&mut rt, 8);
+    assert_eq!(eval(&mut rt, "window.__f.contentWindow.__cEvents.length"), "1");
+    assert_eq!(
+        eval(&mut rt, "window.__pEvents.join('|')"),
+        "true:true:fromChild::v2:about:blank"
+    );
+
+    // Write from external runtime -> BOTH parent and child receive StorageEvent.
+    external
+        .eval_script(r#"localStorage.setItem('fromExt', 'v3');"#)
+        .unwrap();
+    tick_rt(&mut rt, 8);
+    assert_eq!(eval(&mut rt, "window.__pEvents.length"), "2");
+    assert_eq!(eval(&mut rt, "window.__f.contentWindow.__cEvents.length"), "2");
+    assert!(eval(&mut rt, "window.__pEvents[1]").contains(":fromExt::v3:"));
+    assert!(eval(&mut rt, "window.__f.contentWindow.__cEvents[1]").contains(":fromExt::v3:"));
+}
+
+#[test]
+fn nested_srcdoc_and_child_lifecycle_events_run_before_iframe_load() {
+    let (base, root_srv) = server(1, |_| {
+        let html = r#"<!doctype html><body><script>
+            window.__order = [];
+            window.__nestedResult = '';
+            window.__done = false;
+            const outer = document.createElement('iframe');
+            outer.addEventListener('load', () => {
+                window.__order.push('iframe-load');
+                const inner = outer.contentDocument.getElementById('inner');
+                window.__nestedResult = [
+                    inner !== null,
+                    inner && inner.contentWindow !== null,
+                    inner && inner.contentWindow && inner.contentWindow.innerVal,
+                    inner && inner.contentDocument && inner.contentDocument.getElementById('m') && inner.contentDocument.getElementById('m').textContent,
+                    inner && inner.contentWindow && inner.contentWindow.location.href
+                ].join('|');
+                window.__done = true;
+            });
+            document.body.appendChild(outer);
+            outer.srcdoc =
+                '<!doctype html><body onload="parent.__order.push(\'body-onload:\' + document.readyState)">' +
+                '<script>' +
+                'parent.__order.push("inline:" + document.readyState);' +
+                'document.addEventListener("DOMContentLoaded", () => parent.__order.push("child-dcl:" + document.readyState));' +
+                'window.addEventListener("load", () => parent.__order.push("child-load:" + document.readyState));' +
+                '<\/script>' +
+                '<iframe id="inner" srcdoc="<!doctype html><p id=m>nested-ok</p><script>window.innerVal = 77;<\/script>"></iframe>' +
+                '</body>';
+            window.__outer = outer;
+        </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    root_srv.join().unwrap();
+    page.tick();
+
+    assert_eq!(page.eval("window.__done"), "true");
+    assert_eq!(
+        page.eval("window.__order.join(',')"),
+        "inline:loading,child-dcl:interactive,body-onload:complete,child-load:complete,iframe-load"
+    );
+    assert_eq!(
+        page.eval("window.__nestedResult"),
+        "true|true|77|nested-ok|about:srcdoc"
+    );
+
+    // Also verify nested srcdoc inside document.open()/write()/close() in Tab.
+    page.eval(
+        r#"
+        const f = document.createElement('iframe');
+        document.body.appendChild(f);
+        f.contentDocument.open();
+        f.contentDocument.write('<!doctype html><body><iframe id="in2" srcdoc="<!doctype html><script>window.v = 99;<\/script>"></iframe></body>');
+        f.contentDocument.close();
+        window.__f2 = f;
+        "#,
+    );
+    page.tick();
+    assert_eq!(
+        page.eval("window.__f2.contentDocument.getElementById('in2').contentWindow.v"),
+        "99"
+    );
+}

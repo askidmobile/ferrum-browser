@@ -199,7 +199,7 @@ impl JsRuntime {
                 ObjectKind::ModuleNamespace{..}=>return Ok(false),
                 ObjectKind::Storage { persistent } if !key.starts_with("@@")
                     && matches!(receiver,JsVal::Object(dst) if *dst==id) => {
-                    self.write_storage_item(persistent,key,&value)?;
+                    self.write_storage_item(id, persistent, key, &value)?;
                     return Ok(true);
                 }
                 ObjectKind::TypedArray { ref view,.. } if binary::numeric_key(key) => {

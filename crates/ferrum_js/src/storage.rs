@@ -282,11 +282,22 @@ impl Area {
         key: Option<String>,
         new: Option<String>,
     ) -> Result<(), ()> {
+        self.edit_with_url(sender, &url.to_string(), persistent, key, new)
+            .map(|_| ())
+    }
+    fn edit_with_url(
+        &self,
+        sender: &Arc<Mutex<Inbox>>,
+        url: &str,
+        persistent: bool,
+        key: Option<String>,
+        new: Option<String>,
+    ) -> Result<Option<Change>, ()> {
         let mut store = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
         let old = match (&key, &new) {
             (Some(key), Some(value)) => {
                 if store.values.get(key) == Some(value) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let previous = store.values.get(key).map_or(0, |v| v.len() + key.len());
                 let size = store.bytes - previous + key.len() + value.len();
@@ -299,14 +310,14 @@ impl Area {
             }
             (Some(k), None) => {
                 let Some(old) = store.values.remove(k) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 store.bytes -= old.len() + k.len();
                 Some(old)
             }
             (None, None) => {
                 if store.values.is_empty() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 store.values.clear();
                 store.bytes = 0;
@@ -314,18 +325,15 @@ impl Area {
             }
             (None, Some(_)) => return Err(()),
         };
-        self.notify(
-            &mut store,
-            sender,
-            Change {
-                key,
-                old,
-                new,
-                url: url.to_string(),
-                persistent,
-            },
-        );
-        Ok(())
+        let change = Change {
+            key,
+            old,
+            new,
+            url: url.to_owned(),
+            persistent,
+        };
+        self.notify(&mut store, sender, change.clone());
+        Ok(Some(change))
     }
     fn subscribe(&self, inbox: &Arc<Mutex<Inbox>>) {
         let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
@@ -356,6 +364,9 @@ pub(crate) struct State {
     local: Area,
     session: Area,
     inbox: Arc<Mutex<Inbox>>,
+    /// In-heap storage change events `(sender_realm, change)` to be delivered
+    /// to every other active same-origin realm inside this runtime.
+    local_queue: VecDeque<(u16, Change)>,
     objects: Option<[ObjId; 2]>,
 }
 impl State {
@@ -363,12 +374,13 @@ impl State {
         std::mem::swap(&mut self.objects, objects);
     }
     pub(crate) fn busy(&self) -> bool {
-        !self
-            .inbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .queue
-            .is_empty()
+        !self.local_queue.is_empty()
+            || !self
+                .inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .queue
+                .is_empty()
     }
     pub(crate) fn usage(&self) -> usize {
         self.local
@@ -399,32 +411,14 @@ fn storage_global(rt: &mut JsRuntime, persistent: bool) -> Result<JsVal, JsVal> 
     Ok(rt.web_storage.get(persistent))
 }
 
-pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
-    if let Some(link) = &rt.web_storage.remote {
-        link.poll(&rt.web_storage);
+fn dispatch_storage_event(rt: &mut JsRuntime, target_realm: u16, m: &Change) {
+    if !rt.realms.is_active(target_realm) {
+        return;
     }
-    let count = rt
-        .web_storage
-        .inbox
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .queue
-        .len()
-        .min(128);
-    if count == 0 {
-        return false;
-    }
-    let start = rt.now_ms();
-    for _ in 0..count {
-        let Some(m) = rt
-            .web_storage
-            .inbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop()
-        else {
-            break;
-        };
+    rt.with_realm(target_realm, |rt| {
+        if rt.web_storage.objects.is_none() {
+            return;
+        }
         let ev = events::create_as(rt, "StorageEvent", "storage", true);
         let value = |s: &Option<String>| s.as_deref().map(text).unwrap_or(JsVal::Null);
         rt.events.storage.insert(
@@ -438,13 +432,65 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
             },
         );
         rt.step_budget = rt.task_budget();
-        events::dispatch(rt, rt.global_obj, ev);
+        let target = rt.global_obj;
+        events::dispatch(rt, target, ev);
         rt.drain_microtasks();
+    });
+}
+
+pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
+    if let Some(link) = &rt.web_storage.remote {
+        link.poll(&rt.web_storage);
+    }
+    let ext_count = rt
+        .web_storage
+        .inbox
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .queue
+        .len()
+        .min(128);
+    let local_count = rt.web_storage.local_queue.len().min(128);
+    if ext_count == 0 && local_count == 0 {
+        return false;
+    }
+    let start = rt.now_ms();
+    let mut ran = false;
+    for _ in 0..ext_count {
+        let Some(m) = rt
+            .web_storage
+            .inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+        else {
+            break;
+        };
+        ran = true;
+        let targets = rt.realms.active_realm_ids();
+        for realm in targets {
+            dispatch_storage_event(rt, realm, &m);
+        }
+        if rt.now_ms() - start >= 16. {
+            return ran;
+        }
+    }
+    for _ in 0..local_count {
+        let Some((sender_realm, m)) = rt.web_storage.local_queue.pop_front() else {
+            break;
+        };
+        ran = true;
+        let targets = rt.realms.active_realm_ids();
+        for realm in targets {
+            if realm != sender_realm {
+                dispatch_storage_event(rt, realm, &m);
+            }
+        }
         if rt.now_ms() - start >= 16. {
             break;
         }
     }
-    true
+    ran
 }
 pub(crate) fn partition_key(top: &Url, url: &Url) -> String {
     if top.is_same_site(url) {
@@ -546,30 +592,47 @@ impl JsRuntime {
     }
     pub(crate) fn write_storage_item(
         &mut self,
+        obj_id: ObjId,
         persistent: bool,
         key: &str,
         value: &JsVal,
     ) -> Result<(), JsVal> {
+        let sender_realm = self.heap[obj_id.0].realm;
         let value = field(self.checked_text(value)?);
-        self.store_item(persistent, key.to_owned(), value)
+        self.store_item(sender_realm, persistent, key.to_owned(), value)
     }
     pub(crate) fn storage_keys(&self, persistent: bool) -> Vec<String> {
         let mut keys = self.storage(persistent).keys().cloned().collect::<Vec<_>>();
         keys.sort_unstable();
         keys
     }
-    fn store_item(&mut self, persistent: bool, key: String, value: String) -> Result<(), JsVal> {
-        if self.edit_item(persistent, Some(key), Some(value)).is_err() {
+    fn store_item(
+        &mut self,
+        sender_realm: u16,
+        persistent: bool,
+        key: String,
+        value: String,
+    ) -> Result<(), JsVal> {
+        if self
+            .edit_item(sender_realm, persistent, Some(key), Some(value))
+            .is_err()
+        {
             return Err(throw_dom_exception(self, 22, "QuotaExceededError"));
         }
         Ok(())
     }
     fn edit_item(
-        &self,
+        &mut self,
+        sender_realm: u16,
         persistent: bool,
         key: Option<String>,
         value: Option<String>,
     ) -> Result<(), ()> {
+        let doc_url = self
+            .realms
+            .doc_url_for(sender_realm)
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.base_url.to_string());
         let state = &self.web_storage;
         if let Some(link) = &state.remote {
             link.edit(
@@ -584,12 +647,23 @@ impl JsRuntime {
         {
             return Err(());
         }
-        state
-            .area(persistent)
-            .edit(&state.inbox, &self.base_url, persistent, key, value)
+        let change = state.area(persistent).edit_with_url(
+            &state.inbox,
+            &doc_url,
+            persistent,
+            key,
+            value,
+        )?;
+        if let Some(change) = change
+            && self.realms.has_children()
+            && self.web_storage.local_queue.len() < QUEUE_ITEMS
+        {
+            self.web_storage.local_queue.push_back((sender_realm, change));
+        }
+        Ok(())
     }
-    fn remove_item(&self, persistent: bool, key: Option<&str>) {
-        let _ = self.edit_item(persistent, key.map(str::to_owned), None);
+    fn remove_item(&mut self, sender_realm: u16, persistent: bool, key: Option<&str>) {
+        let _ = self.edit_item(sender_realm, persistent, key.map(str::to_owned), None);
     }
     pub(crate) fn delete_property(&mut self, id: ObjId, key: &str) -> bool {
         if self.heap[id.0].dom_proto {
@@ -618,7 +692,8 @@ impl JsRuntime {
             && !key.starts_with("@@")
         {
             if self.storage_visible(id, key) {
-                self.remove_item(persistent, Some(key));
+                let sender_realm = self.heap[id.0].realm;
+                self.remove_item(sender_realm, persistent, Some(key));
             }
         } else {
             if let Some(index) = self.heap[id.0].deferred_key(key) {
@@ -638,11 +713,11 @@ impl JsRuntime {
         true
     }
 }
-fn receiver(rt: &mut JsRuntime, this: JsVal) -> Result<bool, JsVal> {
+fn receiver(rt: &mut JsRuntime, this: JsVal) -> Result<(ObjId, bool), JsVal> {
     if let JsVal::Object(id) = this
         && let ObjectKind::Storage { persistent } = rt.heap[id.0].kind
     {
-        return Ok(persistent);
+        return Ok((id, persistent));
     }
     Err(rt.throw_str("TypeError: invalid Storage receiver"))
 }
@@ -654,11 +729,11 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         false,
     );
     rt.native_getter(proto, "length", "get length", |rt, this, _| {
-        let persistent = receiver(rt, this)?;
+        let (_, persistent) = receiver(rt, this)?;
         Ok(JsVal::Number(rt.storage(persistent).len() as f64))
     });
     rt.set_native_method(proto, "getItem", |rt, this, args| {
-        let persistent = receiver(rt, this)?;
+        let (_, persistent) = receiver(rt, this)?;
         let Some(arg) = args.first() else {
             return Err(rt.throw_str("TypeError: Storage key required"));
         };
@@ -670,30 +745,32 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             .unwrap_or(JsVal::Null))
     });
     rt.set_native_method(proto, "setItem", |rt, this, args| {
-        let persistent = receiver(rt, this)?;
+        let (obj_id, persistent) = receiver(rt, this)?;
         let [key, value, ..] = args else {
             return Err(rt.throw_str("TypeError: setItem requires two arguments"));
         };
         let key = field(rt.checked_text(key)?);
-        rt.write_storage_item(persistent, &key, value)?;
+        rt.write_storage_item(obj_id, persistent, &key, value)?;
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(proto, "removeItem", |rt, this, args| {
-        let persistent = receiver(rt, this)?;
+        let (obj_id, persistent) = receiver(rt, this)?;
         let Some(arg) = args.first() else {
             return Err(rt.throw_str("TypeError: Storage key required"));
         };
         let key = field(rt.checked_text(arg)?);
-        rt.remove_item(persistent, Some(&key));
+        let sender_realm = rt.heap[obj_id.0].realm;
+        rt.remove_item(sender_realm, persistent, Some(&key));
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(proto, "clear", |rt, this, _| {
-        let persistent = receiver(rt, this)?;
-        rt.remove_item(persistent, None);
+        let (obj_id, persistent) = receiver(rt, this)?;
+        let sender_realm = rt.heap[obj_id.0].realm;
+        rt.remove_item(sender_realm, persistent, None);
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(proto, "key", |rt, this, args| {
-        let persistent = receiver(rt, this)?;
+        let (_, persistent) = receiver(rt, this)?;
         let Some(index) = args.first() else {
             return Err(rt.throw_str("TypeError: Storage index required"));
         };

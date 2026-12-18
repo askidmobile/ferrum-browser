@@ -174,9 +174,9 @@ struct Spec {
 enum Source {
     Inline(String),
     Written(u64, String),
-    /// Scriptless visual surface mirror for an in-heap child realm.
-    VisualMirror(u64, String),
-    Remote(Url),
+    /// Live scriptless visual surface mirror for an in-heap child realm `(sub_doc, live_gen)`.
+    VisualMirror(NodeId, u64),
+    Remote(u64, Url),
     Blocked,
 }
 impl Spec {
@@ -185,6 +185,8 @@ impl Spec {
         id: NodeId,
         base: &Url,
         written: Option<&(u64, String)>,
+        live_mirror: Option<(NodeId, u64)>,
+        nav_override: Option<&(u64, Url)>,
         in_heap: bool,
     ) -> Option<Self> {
         let e = doc.as_element(id)?;
@@ -192,14 +194,16 @@ impl Spec {
             return None;
         }
         if in_heap {
-            let (seq, html) = written?;
+            let (sub_doc, live_gen) = live_mirror?;
             return Some(Self {
-                source: Source::VisualMirror(*seq, html.clone()),
+                source: Source::VisualMirror(sub_doc, live_gen),
                 sandbox: e.get_attr("sandbox").map(str::to_owned),
                 referrer: e.get_attr("referrerpolicy").and_then(ReferrerPolicy::parse),
             });
         }
-        let source = if let Some(html) = e.get_attr("srcdoc") {
+        let source = if let Some((seq, url)) = nav_override {
+            Source::Remote(*seq, url.clone())
+        } else if let Some(html) = e.get_attr("srcdoc") {
             Source::Inline(html.to_string())
         } else {
             let src = e.get_attr("src").unwrap_or("").trim();
@@ -213,7 +217,7 @@ impl Spec {
                 }
             } else {
                 base.join_subresource(src)
-                    .map(Source::Remote)
+                    .map(|u| Source::Remote(0, u))
                     .unwrap_or(Source::Blocked)
             }
         };
@@ -362,10 +366,16 @@ impl Tab {
             bridge::set_document(js, id, None);
         }
         match &spec.source {
-            Source::VisualMirror(_, contents) => {
-                tab.install_html_document(
+            Source::VisualMirror(_, _) => {
+                let doc = self
+                    .js
+                    .as_ref()
+                    .and_then(|js| js.clone_in_heap_frame_doc(id))
+                    .unwrap_or_default();
+                tab.install_document(
                     self.url.clone(),
-                    contents.clone(),
+                    String::new(),
+                    doc,
                     None,
                     self.csp.clone(),
                     storage,
@@ -382,7 +392,7 @@ impl Tab {
                     )
                 });
             }
-            Source::Remote(url)
+            Source::Remote(_, url)
                 if tab.frames.context.as_ref().unwrap().policy.allows(url)
                     && !tab
                         .frames
@@ -404,7 +414,7 @@ impl Tab {
                     && js.console.len() < 512
                 {
                     let detail = match &spec.source {
-                        Source::Remote(url) => format!("Blocked iframe navigation: {url}"),
+                        Source::Remote(_, url) => format!("Blocked iframe navigation: {url}"),
                         _ => String::from("Blocked iframe with invalid or disallowed source"),
                     };
                     js.console.push(ConsoleEntry {
@@ -454,18 +464,43 @@ impl Tab {
                 id,
                 &self.resolve_base_url,
                 js.frames.written_docs.get(&id),
+                js.in_heap_frame_live_version(id),
+                js.frames.nav_overrides.get(&id),
                 js.owns_in_heap_frame(id),
             ) {
                 specs.push((id, spec));
             }
         }
-        let stale = self
-            .frames
-            .children
-            .iter()
-            .filter(|(id, child)| !specs.iter().any(|(n, s)| n == *id && *s == child.spec))
-            .map(|(&id, child)| (id, child.is_visual_mirror()))
-            .collect::<Vec<_>>();
+        let mut mirror_updates: Vec<(NodeId, Spec, Document)> = Vec::new();
+        let mut stale = Vec::new();
+        for (&id, child) in &self.frames.children {
+            if let Some((_, new_spec)) = specs.iter().find(|(n, _)| *n == id) {
+                if *new_spec == child.spec {
+                    continue;
+                }
+                if child.is_visual_mirror()
+                    && matches!(new_spec.source, Source::VisualMirror(..))
+                    && child.spec.sandbox == new_spec.sandbox
+                    && child.spec.referrer == new_spec.referrer
+                    && let Some(live_doc) = js.clone_in_heap_frame_doc(id)
+                {
+                    mirror_updates.push((
+                        id,
+                        Spec {
+                            source: match new_spec.source {
+                                Source::VisualMirror(d, g) => Source::VisualMirror(d, g),
+                                _ => unreachable!(),
+                            },
+                            sandbox: new_spec.sandbox.clone(),
+                            referrer: new_spec.referrer,
+                        },
+                        live_doc,
+                    ));
+                    continue;
+                }
+            }
+            stale.push((id, child.is_visual_mirror()));
+        }
         for (id, was_mirror) in stale {
             self.frames.children.remove(&id);
             self.frames.surfaces.remove(&id);
@@ -489,6 +524,25 @@ impl Tab {
             .values()
             .filter(|f| f.loaded.is_none())
             .count();
+        let mirror_updated = !mirror_updates.is_empty();
+        for (id, spec, live_doc) in mirror_updates {
+            if let Some(child) = self.frames.children.get_mut(&id) {
+                child.spec = spec;
+                child.tab.install_document(
+                    self.url.clone(),
+                    String::new(),
+                    live_doc,
+                    None,
+                    self.csp.clone(),
+                    storage,
+                );
+                child.loaded = Some(child.tab.nav_generation);
+            }
+        }
+        if mirror_updated {
+            self.needs_repaint = true;
+            self.bump_paint_epoch();
+        }
         for (id, spec) in specs {
             if !self.frames.children.contains_key(&id) {
                 self.embed(id, spec, storage);

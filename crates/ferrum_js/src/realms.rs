@@ -78,7 +78,7 @@ pub(crate) struct RealmIntrinsics {
     pub indexed_buckets_handles: [Option<ObjId>; 3],
     pub indexed_cache_global: Option<ObjId>,
     pub storage_objects: Option<[ObjId; 2]>,
-    pub history_object: Option<ObjId>,
+    pub history: crate::history::Session,
     pub animations_timeline: Option<ObjId>,
     pub queries_orientation: Option<ObjId>,
     pub perf_handles: [Option<ObjId>; 4],
@@ -129,7 +129,7 @@ impl RealmIntrinsics {
             indexed_buckets_handles: [None; 3],
             indexed_cache_global: None,
             storage_objects: None,
-            history_object: None,
+            history: Default::default(),
             animations_timeline: None,
             queries_orientation: None,
             perf_handles: [None; 4],
@@ -196,7 +196,7 @@ impl RealmIntrinsics {
             self.indexed_buckets_handles[1],
             self.indexed_buckets_handles[2],
             self.indexed_cache_global,
-            self.history_object,
+            self.history.object,
             self.animations_timeline,
             self.queries_orientation,
             self.perf_handles[0],
@@ -228,10 +228,13 @@ pub(crate) struct RealmMeta {
     pub location: ObjId,
     pub document_root: NodeId,
     pub document_obj: ObjId,
+    pub frame_node: Option<NodeId>,
     pub parent_realm: Option<RealmId>,
     pub depth: u8,
     pub active: bool,
     pub scripts_allowed: bool,
+    pub lifecycle_completed: bool,
+    pub initial_doc_gen: u64,
     pub doc_url: String,
 }
 
@@ -243,6 +246,7 @@ pub(crate) struct RealmSlot {
 
 enum PendingNav {
     BlankLoad,
+    ResetToBlank(String),
     Srcdoc(String),
 }
 
@@ -267,6 +271,7 @@ pub(crate) struct RealmTable {
     pending_nav_seq: HashMap<NodeId, u64>,
     next_nav_seq: u64,
     pending_messages: VecDeque<InHeapMessage>,
+    pending_history: VecDeque<(RealmId, i32)>,
     active_child_count: usize,
 }
 
@@ -285,6 +290,7 @@ impl Default for RealmTable {
             pending_nav_seq: HashMap::new(),
             next_nav_seq: 0,
             pending_messages: VecDeque::new(),
+            pending_history: VecDeque::new(),
             active_child_count: 0,
         }
     }
@@ -309,10 +315,13 @@ impl RealmTable {
                 location,
                 document_root,
                 document_obj,
+                frame_node: None,
                 parent_realm: None,
                 depth: 0,
                 active: true,
                 scripts_allowed: true,
+                lifecycle_completed: true,
+                initial_doc_gen: 0,
                 doc_url: String::new(),
             },
             saved: None,
@@ -381,6 +390,12 @@ impl RealmTable {
     }
 
     #[inline]
+    pub(crate) fn doc_url_for(&self, realm: RealmId) -> Option<&str> {
+        let url = &self.meta(realm)?.doc_url;
+        (!url.is_empty()).then_some(url.as_str())
+    }
+
+    #[inline]
     pub(crate) fn is_global_or_location(&self, id: ObjId, cur_global: ObjId, cur_loc: ObjId) -> bool {
         if id == cur_global || id == cur_loc {
             return true;
@@ -392,6 +407,11 @@ impl RealmTable {
     #[inline]
     pub(crate) fn realm_for_global(&self, id: ObjId) -> Option<RealmId> {
         self.global_by_obj.get(&id).copied()
+    }
+
+    #[inline]
+    pub(crate) fn realm_for_location(&self, id: ObjId) -> Option<RealmId> {
+        self.location_by_obj.get(&id).copied()
     }
 
     #[inline]
@@ -472,12 +492,30 @@ impl RealmTable {
 
     #[inline]
     pub(crate) fn busy(&self) -> bool {
-        !self.pending_nav_seq.is_empty() || !self.pending_messages.is_empty()
+        !self.pending_nav_seq.is_empty()
+            || !self.pending_messages.is_empty()
+            || !self.pending_history.is_empty()
     }
 
     #[inline]
     pub(crate) fn has_pending_nav(&self) -> bool {
         !self.pending_nav_seq.is_empty()
+    }
+
+    pub(crate) fn queue_history_delta(&mut self, realm: RealmId, delta: i32) {
+        if self.pending_history.len() < MAX_IN_HEAP_MESSAGES {
+            self.pending_history.push_back((realm, delta));
+        }
+    }
+
+    pub(crate) fn active_realm_ids(&self) -> Vec<RealmId> {
+        self.active_realms().collect()
+    }
+
+    pub(crate) fn mark_lifecycle_open(&mut self, realm: RealmId) {
+        if let Some(Some(slot)) = self.slots.get_mut(realm as usize) {
+            slot.meta.lifecycle_completed = false;
+        }
     }
 
     pub(crate) fn enqueue_message(&mut self, msg: InHeapMessage) -> bool {
@@ -606,6 +644,10 @@ pub(crate) fn is_restricted_iframe(rt: &JsRuntime, frame: NodeId) -> bool {
     if !sandbox_allows(&rt.doc, frame, "allow-same-origin") {
         return true;
     }
+    if let Some((_, resolved)) = rt.frames.nav_overrides.get(&frame) {
+        return !matches!(resolved.scheme.as_str(), "http" | "https")
+            || !rt.base_url.same_origin(resolved);
+    }
     if el.get_attr("srcdoc").is_some() {
         return false;
     }
@@ -705,6 +747,9 @@ pub(crate) fn ensure_blank_iframe(
     if let Some(existing) = rt.realms.realm_for_frame(frame) {
         return BlankOutcome::Realm(existing);
     }
+    if rt.frames.nav_overrides.contains_key(&frame) {
+        return BlankOutcome::NotInHeap;
+    }
     if rt
         .iframe_docs
         .get(&frame)
@@ -713,7 +758,7 @@ pub(crate) fn ensure_blank_iframe(
         // Already owned by a Tab live mirror.
         return BlankOutcome::NotInHeap;
     }
-    if !rt.frames.host_managed
+    if (!rt.frames.host_managed || parent_realm != 0)
         && let Some(html) = rt.doc.get_attribute(frame, "srcdoc")
     {
         if rt.frames.opaque || !sandbox_allows(&rt.doc, frame, "allow-same-origin") {
@@ -721,17 +766,18 @@ pub(crate) fn ensure_blank_iframe(
             return BlankOutcome::NotInHeap;
         }
         let scripts_allowed = sandbox_allows(&rt.doc, frame, "allow-scripts");
-        return match create_child_realm(
+        let Some(realm) = create_child_realm(
             rt,
             frame,
             parent_realm,
             "about:srcdoc",
             scripts_allowed,
             Some(&html),
-        ) {
-            Some(realm) => BlankOutcome::Realm(realm),
-            None => BlankOutcome::DepthBlocked,
+        ) else {
+            return BlankOutcome::DepthBlocked;
         };
+        finish_child_document_lifecycle(rt, realm);
+        return BlankOutcome::Realm(realm);
     }
     if !is_blank_iframe_spec(&rt.doc, frame) {
         return BlankOutcome::NotInHeap;
@@ -812,9 +858,11 @@ pub(crate) fn on_iframe_attr_changed(rt: &mut JsRuntime, frame: NodeId, attr_nam
     }
 
     if attr_name.eq_ignore_ascii_case("srcdoc") {
+        rt.frames.nav_overrides.remove(&frame);
         if let Some(html) = rt.doc.get_attribute(frame, "srcdoc") {
-            // If this frame is already managed in-heap OR there is no Tab host,
-            // perform an asynchronous in-heap srcdoc navigation.
+            // If this frame is already managed in-heap OR there is no Tab host
+            // OR it lives inside an in-heap child realm, perform an asynchronous
+            // in-heap srcdoc navigation.
             if rt.realms.owns_frame(frame) || !rt.frames.host_managed || parent_realm != 0 {
                 if rt.realms.realm_for_frame(frame).is_none() {
                     let scripts_allowed = sandbox_allows(&rt.doc, frame, "allow-scripts");
@@ -833,9 +881,22 @@ pub(crate) fn on_iframe_attr_changed(rt: &mut JsRuntime, frame: NodeId, attr_nam
                 }
                 rt.realms.queue_nav(frame, PendingNav::Srcdoc(html));
             }
-        } else if rt.realms.owns_frame(frame) && is_blank_iframe_spec(&rt.doc, frame) {
-            // srcdoc removed on an in-heap frame -> reset to about:blank asynchronously.
-            rt.realms.queue_nav(frame, PendingNav::BlankLoad);
+        } else if rt.realms.owns_frame(frame) {
+            if is_blank_iframe_spec(&rt.doc, frame) {
+                // srcdoc removed on an in-heap frame with no remote src ->
+                // replace the document with a fresh about:blank realm asynchronously.
+                rt.realms
+                    .queue_nav(frame, PendingNav::ResetToBlank(String::from("about:blank")));
+            } else {
+                // srcdoc removed while a remote src is present -> hand off to Tab.
+                detach_frame_realm(rt, frame);
+                if is_restricted_iframe(rt, frame) {
+                    rt.frames.restricted.insert(frame);
+                } else {
+                    rt.frames.restricted.remove(&frame);
+                }
+                rt.doc.mark_dirty();
+            }
         }
         return;
     }
@@ -845,8 +906,9 @@ pub(crate) fn on_iframe_attr_changed(rt: &mut JsRuntime, frame: NodeId, attr_nam
             // Per HTML spec, srcdoc takes precedence over src.
             return;
         }
+        rt.frames.nav_overrides.remove(&frame);
         if is_blank_iframe_spec(&rt.doc, frame) {
-            if rt.realms.owns_frame(frame) || !rt.frames.host_managed {
+            if rt.realms.owns_frame(frame) || !rt.frames.host_managed || parent_realm != 0 {
                 detach_frame_realm(rt, frame);
                 let scripts_allowed = sandbox_allows(&rt.doc, frame, "allow-scripts");
                 if create_child_realm(rt, frame, parent_realm, "about:blank", scripts_allowed, None)
@@ -860,7 +922,10 @@ pub(crate) fn on_iframe_attr_changed(rt: &mut JsRuntime, frame: NodeId, attr_nam
             detach_frame_realm(rt, frame);
             if is_restricted_iframe(rt, frame) {
                 rt.frames.restricted.insert(frame);
+            } else {
+                rt.frames.restricted.remove(&frame);
             }
+            rt.doc.mark_dirty();
         }
     }
 }
@@ -868,7 +933,10 @@ pub(crate) fn on_iframe_attr_changed(rt: &mut JsRuntime, frame: NodeId, attr_nam
 /// Detaches any in-heap child realms contained in `root` (or `root` itself if it
 /// is an `<iframe>`) when `root` is removed from a connected document.
 pub(crate) fn detach_subtree(rt: &mut JsRuntime, root: NodeId) {
-    if !rt.realms.has_children() && rt.realms.pending_nav_seq.is_empty() {
+    if !rt.realms.has_children()
+        && rt.realms.pending_nav_seq.is_empty()
+        && rt.frames.nav_overrides.is_empty()
+    {
         return;
     }
     let mut frames = Vec::new();
@@ -881,6 +949,7 @@ pub(crate) fn detach_subtree(rt: &mut JsRuntime, root: NodeId) {
         }
     }
     for frame in frames {
+        rt.frames.nav_overrides.remove(&frame);
         detach_frame_realm(rt, frame);
     }
 }
@@ -944,8 +1013,9 @@ fn detach_realm_by_id(rt: &mut JsRuntime, realm: RealmId, frame: Option<NodeId>)
         }
     }
     rt.set_prop_raw(doc_obj, "defaultView", JsVal::Null);
-    // Cancel pending timers belonging to the discarded browsing context.
-    rt.timers.retain(|_, task| task.realm != realm);
+    // Cancel pending timers, rAF, idle, and history tasks belonging to the discarded context.
+    rt.discard_realm_tasks(realm);
+    rt.realms.pending_history.retain(|(r, _)| *r != realm);
 }
 
 fn create_child_realm(
@@ -1000,6 +1070,8 @@ fn create_child_realm(
     let frame_el = wrap_dom_node(rt, frame);
     let inherited_base = rt.with_realm(parent_realm, |rt| rt.document_base_url.clone());
 
+    let initial_doc_gen = rt.doc.tree_mutation_generation(sub_doc);
+
     // Install placeholder slot for new_id before switching into it.
     rt.realms.slots[new_id as usize] = Some(RealmSlot {
         meta: RealmMeta {
@@ -1008,10 +1080,13 @@ fn create_child_realm(
             location: ObjId::new(0),
             document_root: sub_doc,
             document_obj: ObjId::new(0),
+            frame_node: Some(frame),
             parent_realm: Some(parent_realm),
             depth: parent_depth.saturating_add(1),
             active: true,
             scripts_allowed,
+            lifecycle_completed: false,
+            initial_doc_gen,
             doc_url: doc_url.to_owned(),
         },
         saved: Some(Box::new(RealmIntrinsics::empty(inherited_base))),
@@ -1039,6 +1114,9 @@ fn create_child_realm(
     };
     if doc_obj.0 != 0 {
         rt.set_prop_raw(doc_obj, "defaultView", JsVal::Object(global_obj));
+        if initial_html.is_some() {
+            rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
+        }
     }
 
     if let Some(Some(slot)) = rt.realms.slots.get_mut(new_id as usize) {
@@ -1055,19 +1133,531 @@ fn create_child_realm(
     rt.frames.restricted.remove(&frame);
     rt.call_depth -= 1;
 
-    // Connect nested iframes and execute inline scripts in newly parsed srcdoc.
+    // Connect nested blank and srcdoc iframes and execute inline scripts in newly parsed srcdoc.
     if initial_html.is_some() {
-        let nested_iframes = connected_iframes_in(&rt.doc, sub_doc);
-        for nested in nested_iframes {
-            if is_blank_iframe_spec(&rt.doc, nested) {
-                let _ = ensure_blank_iframe(rt, nested, new_id);
-            }
-        }
+        connect_subdoc_iframes(rt, sub_doc, new_id);
         run_parsed_subdoc_scripts(rt, sub_doc, new_id);
     }
 
     rt.switch_realm(saved_realm);
     Some(new_id)
+}
+
+/// Connects both blank (`about:blank` / empty `src`) and nested `srcdoc` `<iframe>`
+/// elements inside an in-heap child document (used during `srcdoc` parsing and `document.close()`).
+pub(crate) fn connect_subdoc_iframes(rt: &mut JsRuntime, sub_doc: NodeId, parent_realm: RealmId) {
+    let nested_iframes = connected_iframes_in(&rt.doc, sub_doc);
+    for nested in nested_iframes {
+        if rt.frames.opaque || !sandbox_allows(&rt.doc, nested, "allow-same-origin") {
+            rt.frames.restricted.insert(nested);
+            continue;
+        }
+        if let Some(html) = rt.doc.get_attribute(nested, "srcdoc") {
+            if rt.realms.realm_for_frame(nested).is_none() {
+                let scripts_allowed = sandbox_allows(&rt.doc, nested, "allow-scripts");
+                if create_child_realm(rt, nested, parent_realm, "about:blank", scripts_allowed, None)
+                    .is_some()
+                {
+                    rt.realms.queue_nav(nested, PendingNav::Srcdoc(html));
+                }
+            }
+        } else if is_blank_iframe_spec(&rt.doc, nested) {
+            let _ = ensure_blank_iframe(rt, nested, parent_realm);
+        }
+    }
+}
+
+/// Completes a child document's load lifecycle (`readyState = "interactive"`,
+/// `DOMContentLoaded` on the child document, any nested in-heap iframe loads,
+/// `readyState = "complete"`, and `load` on the child window including
+/// `window.onload` / `<body onload>`).
+pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId) {
+    let (doc_root, doc_obj) = {
+        let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) else {
+            return;
+        };
+        if !slot.meta.active || slot.meta.lifecycle_completed {
+            return;
+        }
+        slot.meta.lifecycle_completed = true;
+        (slot.meta.document_root, slot.meta.document_obj)
+    };
+    rt.with_realm(realm, |rt| {
+        if doc_obj.0 != 0 {
+            rt.set_prop_raw(doc_obj, "readyState", JsVal::str("interactive"));
+        }
+        let _ = dispatch_dom_event(
+            rt,
+            Some(doc_root),
+            DomEventInit {
+                event_type: String::from("DOMContentLoaded"),
+                bubbles: true,
+                ..Default::default()
+            },
+        );
+    });
+    if !rt.realms.is_active(realm) {
+        return;
+    }
+    drain_subdoc_pending_navs(rt, realm);
+    if !rt.realms.is_active(realm) {
+        return;
+    }
+    rt.with_realm(realm, |rt| {
+        if doc_obj.0 != 0 {
+            rt.set_prop_raw(doc_obj, "readyState", JsVal::str("complete"));
+        }
+        let _ = dispatch_dom_event(
+            rt,
+            None,
+            DomEventInit {
+                event_type: String::from("load"),
+                bubbles: false,
+                ..Default::default()
+            },
+        );
+    });
+}
+
+fn process_pending_nav(rt: &mut JsRuntime, frame: NodeId, seq: u64, nav: PendingNav) -> bool {
+    if rt.realms.pending_nav_seq.get(&frame) != Some(&seq) {
+        return false;
+    }
+    rt.realms.pending_nav_seq.remove(&frame);
+    let Some(parent_realm) = connected_active_realm(rt, frame) else {
+        return false;
+    };
+    if rt.frames.opaque || !sandbox_allows(&rt.doc, frame, "allow-same-origin") {
+        detach_frame_realm(rt, frame);
+        rt.frames.restricted.insert(frame);
+        return false;
+    }
+    match nav {
+        PendingNav::BlankLoad => {
+            let Some(child_realm) = rt.realms.realm_for_frame(frame) else {
+                return false;
+            };
+            finish_child_document_lifecycle(rt, child_realm);
+            if rt.realms.realm_for_frame(frame) == Some(child_realm)
+                && rt.realms.is_active(parent_realm)
+            {
+                rt.with_realm(parent_realm, |rt| {
+                    dispatch_dom_event(
+                        rt,
+                        Some(frame),
+                        DomEventInit {
+                            event_type: String::from("load"),
+                            ..Default::default()
+                        },
+                    );
+                });
+            }
+            true
+        }
+        PendingNav::ResetToBlank(doc_url) => {
+            detach_frame_realm(rt, frame);
+            let scripts_allowed = sandbox_allows(&rt.doc, frame, "allow-scripts");
+            if let Some(child_realm) =
+                create_child_realm(rt, frame, parent_realm, &doc_url, scripts_allowed, None)
+            {
+                rt.doc.mark_dirty();
+                finish_child_document_lifecycle(rt, child_realm);
+                if rt.realms.realm_for_frame(frame) == Some(child_realm)
+                    && rt.realms.is_active(parent_realm)
+                {
+                    rt.with_realm(parent_realm, |rt| {
+                        dispatch_dom_event(
+                            rt,
+                            Some(frame),
+                            DomEventInit {
+                                event_type: String::from("load"),
+                                ..Default::default()
+                            },
+                        );
+                    });
+                }
+                return true;
+            }
+            false
+        }
+        PendingNav::Srcdoc(html) => {
+            detach_frame_realm(rt, frame);
+            let scripts_allowed = sandbox_allows(&rt.doc, frame, "allow-scripts");
+            if let Some(child_realm) = create_child_realm(
+                rt,
+                frame,
+                parent_realm,
+                "about:srcdoc",
+                scripts_allowed,
+                Some(&html),
+            ) {
+                rt.doc.mark_dirty();
+                finish_child_document_lifecycle(rt, child_realm);
+                rt.doc.mark_dirty();
+                if rt.realms.realm_for_frame(frame) == Some(child_realm)
+                    && rt.realms.is_active(parent_realm)
+                {
+                    rt.with_realm(parent_realm, |rt| {
+                        dispatch_dom_event(
+                            rt,
+                            Some(frame),
+                            DomEventInit {
+                                event_type: String::from("load"),
+                                ..Default::default()
+                            },
+                        );
+                    });
+                }
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn drain_subdoc_pending_navs(rt: &mut JsRuntime, parent_realm: RealmId) {
+    if rt.realms.pending_navs.is_empty() || ferrum_platform::stack_is_low() {
+        return;
+    }
+    let Some(doc_root) = rt.realms.meta(parent_realm).map(|m| m.document_root) else {
+        return;
+    };
+    let mut deferred = VecDeque::new();
+    let mut matching = Vec::new();
+    while let Some(item) = rt.realms.pending_navs.pop_front() {
+        if rt.doc.composed_root(item.0) == doc_root {
+            matching.push(item);
+        } else {
+            deferred.push_back(item);
+        }
+    }
+    rt.realms.pending_navs = deferred;
+    for (frame, seq, nav) in matching {
+        if !rt.realms.is_active(parent_realm) {
+            break;
+        }
+        let _ = process_pending_nav(rt, frame, seq, nav);
+    }
+}
+
+/// Updates the document URL metadata and `Location` properties for an in-heap child realm.
+pub(crate) fn set_child_doc_url(rt: &mut JsRuntime, realm: RealmId, url: String) {
+    let loc = {
+        let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) else {
+            return;
+        };
+        slot.meta.doc_url = url.clone();
+        slot.meta.location
+    };
+    if loc.0 == 0 {
+        return;
+    }
+    let (without_hash, hash) = match url.split_once('#') {
+        Some((b, f)) => (b, format!("#{f}")),
+        None => (url.as_str(), String::new()),
+    };
+    let (base_part, search) = match without_hash.split_once('?') {
+        Some((b, q)) => (b, format!("?{q}")),
+        None => (without_hash, String::new()),
+    };
+    let pathname = base_part.strip_prefix("about:").unwrap_or(base_part);
+    rt.set_prop_raw(loc, "href", JsVal::str(&url));
+    rt.set_prop_raw(loc, "origin", JsVal::str("null"));
+    rt.set_prop_raw(loc, "protocol", JsVal::str("about:"));
+    rt.set_prop_raw(loc, "host", JsVal::str(""));
+    rt.set_prop_raw(loc, "hostname", JsVal::str(""));
+    rt.set_prop_raw(loc, "pathname", JsVal::str(pathname));
+    rt.set_prop_raw(loc, "search", JsVal::str(search));
+    rt.set_prop_raw(loc, "hash", JsVal::str(hash));
+    rt.set_prop_raw(loc, "port", JsVal::str(""));
+}
+
+/// Reloads an in-heap child browsing context (`location.reload()` / `history.go(0)`).
+pub(crate) fn reload_location(rt: &mut JsRuntime, realm: RealmId) -> Result<(), JsVal> {
+    if realm == 0 {
+        rt.pending_reload = true;
+        return Ok(());
+    }
+    let Some((frame, doc_url)) = rt
+        .realms
+        .meta(realm)
+        .filter(|m| m.active)
+        .and_then(|m| m.frame_node.map(|f| (f, m.doc_url.clone())))
+    else {
+        return Ok(());
+    };
+    if doc_url.starts_with("about:srcdoc")
+        && let Some(html) = rt.doc.get_attribute(frame, "srcdoc")
+    {
+        rt.realms.queue_nav(frame, PendingNav::Srcdoc(html));
+    } else {
+        rt.realms
+            .queue_nav(frame, PendingNav::ResetToBlank(String::from("about:blank")));
+    }
+    Ok(())
+}
+
+/// Navigates an in-heap child browsing context via `Location` (`assign`, `replace`,
+/// `location.href = ...`, `window.location = ...`, `document.location = ...`).
+pub(crate) fn navigate_location(
+    rt: &mut JsRuntime,
+    realm: RealmId,
+    raw_url: String,
+    replace: bool,
+) -> Result<(), JsVal> {
+    if realm == 0 {
+        rt.pending_navigation = Some(raw_url);
+        rt.replace_navigation = replace;
+        return Ok(());
+    }
+    let Some((frame, current_url, scripts_allowed)) = rt
+        .realms
+        .meta(realm)
+        .filter(|m| m.active)
+        .and_then(|m| m.frame_node.map(|f| (f, m.doc_url.clone(), m.scripts_allowed)))
+    else {
+        return Ok(());
+    };
+    let trimmed = raw_url.trim();
+    if trimmed.len() >= 11 && trimmed[..11].eq_ignore_ascii_case("javascript:") {
+        if rt.scripting_enabled
+            && scripts_allowed
+            && rt.csp.as_ref().is_none_or(|p| p.allows_eval())
+        {
+            let code = &trimmed[11..];
+            let _ = rt.with_realm(realm, |rt| rt.eval_script(code));
+        }
+        return Ok(());
+    }
+    if trimmed.starts_with('#') {
+        let base_no_hash = current_url
+            .split_once('#')
+            .map_or(current_url.as_str(), |(b, _)| b);
+        let new_url = format!("{base_no_hash}{trimmed}");
+        if new_url != current_url {
+            set_child_doc_url(rt, realm, new_url.clone());
+            rt.with_realm(realm, |rt| {
+                let ev = crate::events::create(rt, "hashchange", true);
+                rt.set_prop_raw(ev, "oldURL", JsVal::str(&current_url));
+                rt.set_prop_raw(ev, "newURL", JsVal::str(&new_url));
+                crate::events::dispatch_dom(rt, None, ev);
+            });
+        }
+        return Ok(());
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank")
+        || trimmed
+            .get(..11)
+            .is_some_and(|p| p.eq_ignore_ascii_case("about:blank"))
+            && matches!(trimmed.as_bytes().get(11), Some(b'#' | b'?'))
+    {
+        let normalized = format!("about:blank{}", &trimmed[11..]);
+        rt.realms
+            .queue_nav(frame, PendingNav::ResetToBlank(normalized));
+        return Ok(());
+    }
+    if trimmed.eq_ignore_ascii_case("about:srcdoc") {
+        if let Some(html) = rt.doc.get_attribute(frame, "srcdoc") {
+            rt.realms.queue_nav(frame, PendingNav::Srcdoc(html));
+        } else {
+            rt.realms
+                .queue_nav(frame, PendingNav::ResetToBlank(String::from("about:blank")));
+        }
+        return Ok(());
+    }
+    let base = rt.with_realm(realm, |rt| rt.document_base_url.clone());
+    let resolved = Url::parse_web(trimmed, Some(&base))
+        .map_err(|_| crate::web_apis::throw_dom_exception(rt, 12, "SyntaxError"))?;
+    if resolved.scheme == "about" && resolved.path == "blank" {
+        rt.realms
+            .queue_nav(frame, PendingNav::ResetToBlank(resolved.to_string()));
+        return Ok(());
+    }
+    // Hand off external navigation to the host frame pipeline without mutating
+    // the iframe's DOM `src` attribute.
+    detach_frame_realm(rt, frame);
+    rt.frames.nav_seq = rt.frames.nav_seq.wrapping_add(1).max(1);
+    let seq = rt.frames.nav_seq;
+    let restricted = rt.frames.opaque
+        || !sandbox_allows(&rt.doc, frame, "allow-same-origin")
+        || !matches!(resolved.scheme.as_str(), "http" | "https")
+        || !rt.base_url.same_origin(&resolved);
+    rt.frames.nav_overrides.insert(frame, (seq, resolved));
+    if restricted {
+        rt.frames.restricted.insert(frame);
+    } else {
+        rt.frames.restricted.remove(&frame);
+    }
+    rt.doc.mark_dirty();
+    Ok(())
+}
+
+/// Handles property writes on a child realm's `Location` object (`href`, `hash`, etc.).
+pub(crate) fn location_set_prop(
+    rt: &mut JsRuntime,
+    realm: RealmId,
+    key: &str,
+    val: &JsVal,
+) -> Result<bool, JsVal> {
+    if !matches!(
+        key,
+        "href" | "protocol" | "host" | "hostname" | "port" | "pathname" | "search" | "hash"
+    ) {
+        return Ok(false);
+    }
+    let s = rt.val_to_string(val);
+    if key == "href" {
+        navigate_location(rt, realm, s, false)?;
+        return Ok(true);
+    }
+    let current = rt
+        .realms
+        .doc_url_for(realm)
+        .unwrap_or("about:blank")
+        .to_owned();
+    if key == "hash" {
+        let base_no_hash = current.split_once('#').map_or(current.as_str(), |(b, _)| b);
+        let target = if s.is_empty() {
+            base_no_hash.to_owned()
+        } else if s.starts_with('#') {
+            format!("{base_no_hash}{s}")
+        } else {
+            format!("{base_no_hash}#{s}")
+        };
+        if target != current {
+            set_child_doc_url(rt, realm, target.clone());
+            rt.with_realm(realm, |rt| {
+                let ev = crate::events::create(rt, "hashchange", true);
+                rt.set_prop_raw(ev, "oldURL", JsVal::str(&current));
+                rt.set_prop_raw(ev, "newURL", JsVal::str(&target));
+                crate::events::dispatch_dom(rt, None, ev);
+            });
+        }
+        return Ok(true);
+    }
+    if let Ok(mut parsed) = Url::parse(&current) {
+        match key {
+            "search" => {
+                parsed.query = if s.is_empty() {
+                    None
+                } else {
+                    Some(s.strip_prefix('?').unwrap_or(&s).to_owned())
+                };
+            }
+            "pathname" => parsed.path = s,
+            "protocol" => {
+                if let Some(scheme) = s.trim_end_matches(':').strip_prefix("")
+                    && !scheme.is_empty()
+                {
+                    parsed.scheme = scheme.to_ascii_lowercase();
+                }
+            }
+            "hostname" => parsed.host = s,
+            "host" => {
+                if let Some((h, p)) = s.rsplit_once(':') {
+                    parsed.host = h.to_owned();
+                    parsed.port = p.parse().ok();
+                } else {
+                    parsed.host = s;
+                    parsed.port = None;
+                }
+            }
+            "port" => parsed.port = s.parse().ok(),
+            _ => {}
+        }
+        let next = parsed.to_string();
+        if next != current {
+            navigate_location(rt, realm, next, false)?;
+        }
+    }
+    Ok(true)
+}
+
+fn live_subdoc_version(rt: &JsRuntime, sub_doc: NodeId, depth: u8) -> u64 {
+    let mut hash = rt.doc.tree_mutation_generation(sub_doc);
+    if depth >= MAX_REALM_DEPTH {
+        return hash;
+    }
+    for nested in connected_iframes_in(&rt.doc, sub_doc) {
+        if let Some(nested_realm) = rt.realms.realm_for_frame(nested)
+            && let Some(meta) = rt.realms.meta(nested_realm)
+            && meta.active
+        {
+            let child_v = live_subdoc_version(rt, meta.document_root, depth + 1);
+            hash = hash
+                .rotate_left(7)
+                ^ ((meta.document_root.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                ^ child_v.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+    }
+    hash
+}
+
+/// Returns `(sub_doc, live_generation)` for an active in-heap iframe that has
+/// renderable or script-mutated DOM content needing a live visual mirror in `Tab`.
+pub(crate) fn in_heap_frame_live_version(rt: &JsRuntime, frame: NodeId) -> Option<(NodeId, u64)> {
+    let realm = rt.realms.realm_for_frame(frame)?;
+    let meta = rt.realms.meta(realm)?;
+    if !meta.active {
+        return None;
+    }
+    let version = live_subdoc_version(rt, meta.document_root, 0);
+    let has_content = meta.doc_url != "about:blank"
+        || rt.frames.written_docs.contains_key(&frame)
+        || version != meta.initial_doc_gen;
+    has_content.then_some((meta.document_root, version))
+}
+
+/// Clones the live DOM tree of an active in-heap child document into a standalone
+/// `ferrum_html::Document` for scriptless visual rendering in `Tab`.
+pub(crate) fn clone_in_heap_frame_doc(rt: &JsRuntime, frame: NodeId) -> Option<Document> {
+    clone_in_heap_frame_doc_depth(rt, frame, 0)
+}
+
+fn clone_in_heap_frame_doc_depth(
+    rt: &JsRuntime,
+    frame: NodeId,
+    depth: u8,
+) -> Option<Document> {
+    if depth > MAX_REALM_DEPTH {
+        return None;
+    }
+    let realm = rt.realms.realm_for_frame(frame)?;
+    let meta = rt.realms.meta(realm)?;
+    if !meta.active {
+        return None;
+    }
+    let skip_noscript = rt.scripting_enabled && meta.scripts_allowed;
+    let src_iframes = connected_iframes_in(&rt.doc, meta.document_root);
+    let mut out = Document::new();
+    for c in rt.doc.children(meta.document_root) {
+        let imp = out.import_subtree(&rt.doc, c);
+        out.append_child(out.root(), imp);
+    }
+    // Mirror nested active in-heap iframes into their cloned elements' `srcdoc`.
+    let dst_iframes = connected_iframes_in(&out, out.root());
+    for (src_f, dst_f) in src_iframes.into_iter().zip(dst_iframes.into_iter()) {
+        if let Some(nested_doc) = clone_in_heap_frame_doc_depth(rt, src_f, depth + 1) {
+            let html = nested_doc.inner_html(nested_doc.root());
+            out.remove_attribute(dst_f, "src");
+            out.set_attribute(dst_f, "srcdoc", &html);
+        }
+    }
+    // Strip `<script>` (already executed in the real realm) and `<noscript>` when
+    // scripting is enabled in the child realm so the scriptless visual mirror matches.
+    let strip: Vec<NodeId> = out
+        .descendant_ids(out.root())
+        .filter(|&id| {
+            out.as_element(id).is_some_and(|el| {
+                el.namespace == ferrum_html::Namespace::Html
+                    && (el.tag_name == "script" || (skip_noscript && el.tag_name == "noscript"))
+            })
+        })
+        .collect();
+    for nid in strip {
+        out.detach(nid);
+    }
+    Some(out)
 }
 
 /// Runs inline classic `<script>` elements inside an in-heap child document
@@ -1138,71 +1728,23 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         let Some((frame, seq, nav)) = rt.realms.pending_navs.pop_front() else {
             break;
         };
-        if rt.realms.pending_nav_seq.get(&frame) != Some(&seq) {
-            continue;
-        }
-        rt.realms.pending_nav_seq.remove(&frame);
-        let Some(parent_realm) = connected_active_realm(rt, frame) else {
-            continue;
-        };
-        if rt.frames.opaque || !sandbox_allows(&rt.doc, frame, "allow-same-origin") {
-            detach_frame_realm(rt, frame);
-            rt.frames.restricted.insert(frame);
-            continue;
-        }
-        match nav {
-            PendingNav::BlankLoad => {
-                if rt.realms.realm_for_frame(frame).is_none() {
-                    continue;
-                }
-                ran_any = true;
-                rt.with_realm(parent_realm, |rt| {
-                    dispatch_dom_event(
-                        rt,
-                        Some(frame),
-                        DomEventInit {
-                            event_type: String::from("load"),
-                            ..Default::default()
-                        },
-                    );
-                });
-            }
-            PendingNav::Srcdoc(html) => {
-                detach_frame_realm(rt, frame);
-                let scripts_allowed = sandbox_allows(&rt.doc, frame, "allow-scripts");
-                if create_child_realm(
-                    rt,
-                    frame,
-                    parent_realm,
-                    "about:srcdoc",
-                    scripts_allowed,
-                    Some(&html),
-                )
-                .is_some()
-                {
-                    if rt.frames.host_managed && parent_realm == 0 {
-                        rt.frames.write_seq = rt.frames.write_seq.wrapping_add(1).max(1);
-                        let wseq = rt.frames.write_seq;
-                        rt.frames.written_docs.insert(frame, (wseq, html));
-                        rt.doc.mark_dirty();
-                    }
-                    ran_any = true;
-                    rt.with_realm(parent_realm, |rt| {
-                        dispatch_dom_event(
-                            rt,
-                            Some(frame),
-                            DomEventInit {
-                                event_type: String::from("load"),
-                                ..Default::default()
-                            },
-                        );
-                    });
-                }
-            }
-        }
+        ran_any |= process_pending_nav(rt, frame, seq, nav);
     }
 
-    // 2. Drain current batch of pending in-heap postMessage deliveries.
+    // 2. Drain pending in-heap child history traversals (`back`/`forward`/`go`).
+    let hist_count = rt.realms.pending_history.len();
+    for _ in 0..hist_count {
+        let Some((realm, delta)) = rt.realms.pending_history.pop_front() else {
+            break;
+        };
+        if !rt.realms.is_active(realm) {
+            continue;
+        }
+        ran_any = true;
+        rt.with_realm(realm, |rt| rt.traverse_child_history(delta));
+    }
+
+    // 3. Drain current batch of pending in-heap postMessage deliveries.
     let msg_count = rt.realms.pending_messages.len();
     for _ in 0..msg_count {
         let Some(msg) = rt.realms.pending_messages.pop_front() else {

@@ -373,7 +373,7 @@ impl JsRuntime {
             if d.accessor() || (d.value.is_none() && d.writable.is_none()) {
                 return Ok(false);
             }
-            self.write_storage_item(persistent,k,d.value.as_ref().unwrap_or(&JsVal::Undefined))?;
+            self.write_storage_item(id, persistent, k, d.value.as_ref().unwrap_or(&JsVal::Undefined))?;
             return Ok(true);
         }
         if matches!(self.heap[id.0].kind, ObjectKind::TypedArray { .. }) && binary::numeric_key(k) {

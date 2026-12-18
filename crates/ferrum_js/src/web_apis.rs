@@ -1357,20 +1357,55 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
     rt.heap[loc.0].invalidate_shape();
     rt.location = loc;
     if let Some(doc_url) = rt.realms.current_doc_url().map(str::to_owned) {
-        let pathname = doc_url.strip_prefix("about:").unwrap_or("");
+        let (without_hash, hash) = match doc_url.split_once('#') {
+            Some((b, f)) => (b, format!("#{f}")),
+            None => (doc_url.as_str(), String::new()),
+        };
+        let (base_part, search) = match without_hash.split_once('?') {
+            Some((b, q)) => (b, format!("?{q}")),
+            None => (without_hash, String::new()),
+        };
+        let pathname = base_part.strip_prefix("about:").unwrap_or(base_part);
         rt.set_prop_raw(loc, "href", JsVal::str(&doc_url));
         rt.set_prop_raw(loc, "origin", JsVal::str("null"));
         rt.set_prop_raw(loc, "protocol", JsVal::str("about:"));
         rt.set_prop_raw(loc, "host", JsVal::str(""));
         rt.set_prop_raw(loc, "hostname", JsVal::str(""));
         rt.set_prop_raw(loc, "pathname", JsVal::str(pathname));
-        rt.set_prop_raw(loc, "search", JsVal::str(""));
-        rt.set_prop_raw(loc, "hash", JsVal::str(""));
+        rt.set_prop_raw(loc, "search", JsVal::str(search));
+        rt.set_prop_raw(loc, "hash", JsVal::str(hash));
         rt.set_prop_raw(loc, "port", JsVal::str(""));
         rt.set_native_method(loc, "toString", |rt, this, _| rt.get_prop(&this, "href"));
-        rt.set_native_method(loc, "assign", |_, _, _| Ok(JsVal::Undefined));
-        rt.set_native_method(loc, "replace", |_, _, _| Ok(JsVal::Undefined));
-        rt.set_native_method(loc, "reload", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(loc, "assign", |rt, this, args| {
+            let realm = match this {
+                JsVal::Object(o) => rt.realms.realm_for_location(o).unwrap_or(rt.realms.current),
+                _ => rt.realms.current,
+            };
+            if let Some(u) = args.first() {
+                let raw = rt.val_to_string(u);
+                crate::realms::navigate_location(rt, realm, raw, false)?;
+            }
+            Ok(JsVal::Undefined)
+        });
+        rt.set_native_method(loc, "replace", |rt, this, args| {
+            let realm = match this {
+                JsVal::Object(o) => rt.realms.realm_for_location(o).unwrap_or(rt.realms.current),
+                _ => rt.realms.current,
+            };
+            if let Some(u) = args.first() {
+                let raw = rt.val_to_string(u);
+                crate::realms::navigate_location(rt, realm, raw, true)?;
+            }
+            Ok(JsVal::Undefined)
+        });
+        rt.set_native_method(loc, "reload", |rt, this, _| {
+            let realm = match this {
+                JsVal::Object(o) => rt.realms.realm_for_location(o).unwrap_or(rt.realms.current),
+                _ => rt.realms.current,
+            };
+            crate::realms::reload_location(rt, realm)?;
+            Ok(JsVal::Undefined)
+        });
     } else {
         let url_str = rt.base_url.to_string();
         let origin_str = rt.base_url.origin();
@@ -2916,6 +2951,12 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             for c in rt.doc.children(doc_nid) {
                 crate::realms::detach_subtree(rt, c);
             }
+            if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
+                rt.realms.mark_lifecycle_open(realm);
+                if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid) {
+                    rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
+                }
+            }
             rt.open_doc_buffers.insert(doc_nid, String::new());
             rt.doc.clear_children(doc_nid);
             rt.dom_mutated = true;
@@ -2939,22 +2980,20 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 rt.doc.append_child(doc_nid, imp);
             }
             if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
-                let nested = crate::realms::connected_iframes_in(&rt.doc, doc_nid);
-                for nf in nested {
-                    if crate::realms::is_blank_iframe_spec(&rt.doc, nf) {
-                        let _ = crate::realms::ensure_blank_iframe(rt, nf, realm);
-                    }
-                }
+                crate::realms::connect_subdoc_iframes(rt, doc_nid, realm);
                 crate::realms::run_parsed_subdoc_scripts(rt, doc_nid, realm);
+                crate::realms::finish_child_document_lifecycle(rt, realm);
             }
             if let Some(iframe_nid) = rt
                 .iframe_docs
                 .iter()
                 .find_map(|(&fid, &did)| (did == doc_nid).then_some(fid))
             {
-                rt.frames.write_seq = rt.frames.write_seq.wrapping_add(1).max(1);
-                let seq = rt.frames.write_seq;
-                rt.frames.written_docs.insert(iframe_nid, (seq, buf));
+                if !rt.realms.owns_frame(iframe_nid) {
+                    rt.frames.write_seq = rt.frames.write_seq.wrapping_add(1).max(1);
+                    let seq = rt.frames.write_seq;
+                    rt.frames.written_docs.insert(iframe_nid, (seq, buf));
+                }
                 rt.doc.mark_dirty();
             }
             rt.dom_mutated = true;
@@ -4923,30 +4962,39 @@ pub fn set_dom_node_prop(
         }
     }
 
-    if matches!(rt.doc.nodes[nid.0].kind, NodeKind::Document) && key == "title" && nid != rt.doc.root() {
-        let s = rt.val_to_string(&val);
-        let title_el = rt
-            .doc
-            .descendant_ids(nid)
-            .find(|&id| rt.doc.as_element(id).is_some_and(|e| e.tag_name == "title"));
-        if let Some(title_el) = title_el {
-            rt.doc.set_text_content(title_el, &s);
-        } else {
-            let head_el = rt
+    if matches!(rt.doc.nodes[nid.0].kind, NodeKind::Document) && nid != rt.doc.root() {
+        if key == "location" {
+            if let Some(realm) = rt.realms.active_realm_for_doc(nid) {
+                let raw = rt.val_to_string(&val);
+                crate::realms::navigate_location(rt, realm, raw, false)?;
+            }
+            return Ok(true);
+        }
+        if key == "title" {
+            let s = rt.val_to_string(&val);
+            let title_el = rt
                 .doc
                 .descendant_ids(nid)
-                .find(|&id| rt.doc.as_element(id).is_some_and(|e| e.tag_name == "head"));
-            if let Some(head_el) = head_el {
-                let title_el = rt.doc.create_element("title", Namespace::Html, Vec::new());
-                rt.doc.nodes[title_el.0].owner_doc = nid;
-                let tn = rt.doc.create_text(&s);
-                rt.doc.nodes[tn.0].owner_doc = nid;
-                rt.doc.append_child(title_el, tn);
-                rt.doc.append_child(head_el, title_el);
+                .find(|&id| rt.doc.as_element(id).is_some_and(|e| e.tag_name == "title"));
+            if let Some(title_el) = title_el {
+                rt.doc.set_text_content(title_el, &s);
+            } else {
+                let head_el = rt
+                    .doc
+                    .descendant_ids(nid)
+                    .find(|&id| rt.doc.as_element(id).is_some_and(|e| e.tag_name == "head"));
+                if let Some(head_el) = head_el {
+                    let title_el = rt.doc.create_element("title", Namespace::Html, Vec::new());
+                    rt.doc.nodes[title_el.0].owner_doc = nid;
+                    let tn = rt.doc.create_text(&s);
+                    rt.doc.nodes[tn.0].owner_doc = nid;
+                    rt.doc.append_child(title_el, tn);
+                    rt.doc.append_child(head_el, title_el);
+                }
             }
+            rt.dom_mutated = true;
+            return Ok(true);
         }
-        rt.dom_mutated = true;
-        return Ok(true);
     }
 
     if let Some(attr) = reflected_attribute(rt, nid, key) {

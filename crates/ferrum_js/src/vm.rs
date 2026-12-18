@@ -759,7 +759,7 @@ impl JsRuntime {
             &mut other.indexed_cache_global,
         );
         self.web_storage.swap_realm_handles(&mut other.storage_objects);
-        std::mem::swap(&mut self.history.object, &mut other.history_object);
+        std::mem::swap(&mut self.history, &mut other.history);
         self.animations.swap_realm_handles(&mut other.animations_timeline);
         self.queries.swap_realm_handles(&mut other.queries_orientation);
         self.timeline.swap_realm_handles(&mut other.perf_handles);
@@ -802,6 +802,18 @@ impl JsRuntime {
     /// Returns `true` if the `<iframe>` node is owned by an in-heap child realm.
     pub fn owns_in_heap_frame(&self, frame: NodeId) -> bool {
         self.realms.owns_frame(frame)
+    }
+
+    /// Returns `(sub_doc, live_generation)` when an active in-heap iframe has
+    /// renderable or mutated DOM content that needs live visual mirroring in `Tab`.
+    pub fn in_heap_frame_live_version(&self, frame: NodeId) -> Option<(NodeId, u64)> {
+        crate::realms::in_heap_frame_live_version(self, frame)
+    }
+
+    /// Clones the live DOM tree of an active in-heap iframe for scriptless
+    /// visual rendering in `Tab`.
+    pub fn clone_in_heap_frame_doc(&self, frame: NodeId) -> Option<Document> {
+        crate::realms::clone_in_heap_frame_doc(self, frame)
     }
 
     /// Returns `true` if any in-heap iframe navigation or `load` task is pending.
@@ -4030,16 +4042,27 @@ impl JsRuntime {
             return Ok(());
         }
         if let ObjectKind::Storage { persistent } = self.heap[obj_id.0].kind && !key.starts_with("@@") {
-            return self.write_storage_item(persistent, key, &val);
+            return self.write_storage_item(obj_id, persistent, key, &val);
         }
-        if self.realms.meta(0).is_some_and(|m| m.location == obj_id)
-            && crate::url_api::location_target(self, key, &val)
+        if let Some(loc_realm) = self.realms.realm_for_location(obj_id) {
+            if loc_realm == 0 {
+                if crate::url_api::location_target(self, key, &val) {
+                    return Ok(());
+                }
+            } else if crate::realms::location_set_prop(self, loc_realm, key, &val)? {
+                return Ok(());
+            }
+        }
+        if key == "location"
+            && let Some(win_realm) = self.realms.realm_for_global(obj_id)
         {
-            return Ok(());
-        }
-        if obj_id == self.realms.main_global_obj() && key == "location" {
-            self.pending_navigation = Some(self.val_to_string(&val));
-            self.replace_navigation = false;
+            if win_realm == 0 {
+                self.pending_navigation = Some(self.val_to_string(&val));
+                self.replace_navigation = false;
+            } else {
+                let raw = self.val_to_string(&val);
+                crate::realms::navigate_location(self, win_realm, raw, false)?;
+            }
             return Ok(());
         }
         if !self.can_set(obj_id,key){

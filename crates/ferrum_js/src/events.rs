@@ -457,8 +457,11 @@ fn property(rt: &mut JsRuntime, id: ObjId, name: &str, event: ObjId) {
             && rt.is_callable(f)
         {
             call(rt, f, id, event, true);
+            return;
         }
-        return;
+        if !(name == "load" && rt.realms.realm_for_global(id).is_some()) {
+            return;
+        }
     }
     let node = if name == "load" && rt.realms.realm_for_global(id).is_some() {
         let doc_root = rt
