@@ -511,8 +511,54 @@ impl Tab {
         false
     }
 
+    fn parent_has_definite_width(&self, js: &JsRuntime, node_id: NodeId) -> bool {
+        use ferrum_css::{Display, FloatMode, IntrinsicSize, LengthVal, Position};
+        let mut cur = node_id;
+        for _ in 0..js.doc.nodes.len() {
+            let Some(parent) = js
+                .doc
+                .assigned_slot(cur)
+                .or(js.doc.nodes[cur.0].parent)
+                .or_else(|| js.doc.shadow(cur).map(|root| root.host))
+            else {
+                return false;
+            };
+            if parent == js.doc.root() {
+                return true;
+            }
+            let Some(pstyle) = self.styles.get(&parent) else {
+                return false;
+            };
+            if pstyle.width_intrinsic != IntrinsicSize::None
+                || pstyle.min_width_intrinsic != IntrinsicSize::None
+                || pstyle.max_width_intrinsic != IntrinsicSize::None
+            {
+                return false;
+            }
+            match &pstyle.width {
+                LengthVal::Px(_) => return true,
+                LengthVal::Calc { percent, .. } if *percent == 0.0 => return true,
+                LengthVal::Auto | LengthVal::None => {
+                    // Only a normal-flow block container fills its parent's
+                    // width without shrink-to-fit sizing.
+                    if pstyle.display != Display::Block
+                        || pstyle.float != FloatMode::None
+                        || matches!(pstyle.position, Position::Absolute | Position::Fixed)
+                    {
+                        return false;
+                    }
+                    cur = parent;
+                }
+                _ => {
+                    cur = parent;
+                }
+            }
+        }
+        false
+    }
+
     fn img_has_definite_box(&self, js: &JsRuntime, node_id: NodeId, style: &ComputedStyle) -> bool {
-        use ferrum_css::{Display, FloatMode, IntrinsicSize, LengthVal};
+        use ferrum_css::{IntrinsicSize, LengthVal};
         if style.min_width_intrinsic != IntrinsicSize::None
             || style.max_width_intrinsic != IntrinsicSize::None
         {
@@ -523,24 +569,7 @@ impl Tab {
                 LengthVal::Px(_) => true,
                 LengthVal::Calc { percent, .. } if *percent == 0.0 => true,
                 LengthVal::Auto | LengthVal::None => false,
-                _ => {
-                    // Percentage/calc widths are definite unless an ancestor is
-                    // shrink-to-fit; check immediate parent for an explicit width
-                    // or standard non-floating block container.
-                    js.doc
-                        .assigned_slot(node_id)
-                        .or(js.doc.nodes[node_id.0].parent)
-                        .and_then(|p| self.styles.get(&p))
-                        .is_some_and(|ps| {
-                            !matches!(ps.width, LengthVal::Auto | LengthVal::None)
-                                || (ps.display == Display::Block
-                                    && ps.float == FloatMode::None
-                                    && !matches!(
-                                        ps.position,
-                                        ferrum_css::Position::Absolute | ferrum_css::Position::Fixed
-                                    ))
-                        })
-                }
+                _ => self.parent_has_definite_width(js, node_id),
             };
         let definite_h = style.height_intrinsic == IntrinsicSize::None
             && match &style.height {
