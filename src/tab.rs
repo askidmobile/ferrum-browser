@@ -1321,7 +1321,7 @@ impl Tab {
             is_webfont,
             self.csp.is_some(),
         );
-        if let Some(entry) = self.preloaded_resources.get_mut(&key)
+        if let Some(entry) = self.preloaded_resources.get(&key)
             && entry.ok
             && let Some(resp) = &entry.response
         {
@@ -1346,6 +1346,9 @@ impl Tab {
                 && (resp.final_url == req.url || check_url(&resp.final_url));
             let integrity_ok = req.integrity.is_empty()
                 || ferrum_net::verify_integrity(&req.integrity, &resp.body);
+            // HTML "consume a preloaded resource": remove the entry once claimed
+            // so later loads follow normal HTTP caching (e.g. `Cache-Control: no-store`).
+            let mut entry = self.preloaded_resources.remove(&key).unwrap();
             if !policy_ok || !integrity_ok {
                 self.enqueue_cached_net_msg(
                     req.method,
@@ -1359,20 +1362,20 @@ impl Tab {
                 );
                 return Ok(());
             }
-            let mut cached_resp = resp.clone();
+            let mut cached_resp = entry.response.take().unwrap();
             cached_resp.from_cache = true;
             let stylesheet = if as_kind == PreloadAs::Style {
-                entry.stylesheet.clone()
+                entry.stylesheet.take()
             } else {
                 None
             };
             let decoded = if as_kind == PreloadAs::Image {
-                entry.decoded_image.clone()
+                entry.decoded_image.take()
             } else {
                 None
             };
             let font = if as_kind == PreloadAs::Font {
-                entry.decoded_font.clone()
+                entry.decoded_font.take()
             } else {
                 None
             };

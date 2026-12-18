@@ -291,7 +291,9 @@ fn context_is_html_document(rt: &JsRuntime, context_node: &XPathNode) -> bool {
     {
         return ct.eq_ignore_ascii_case("text/html");
     }
-    doc_id == rt.doc.root()
+    // Main documents and HTML iframe subdocuments default to HTML unless explicitly
+    // marked with an XML `contentType` (via `createDocument` or `DOMParser`).
+    true
 }
 
 fn eval_compiled(

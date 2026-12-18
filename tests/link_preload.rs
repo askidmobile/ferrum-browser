@@ -683,3 +683,42 @@ fn preload_preserves_per_waiter_integrity_and_does_not_delay_window_load() {
         "p1-bad:error|p1-good:load|p2-bad:error|p2-good:load|slow:load|win:load:complete"
     );
 }
+
+#[test]
+fn preload_entry_is_consumed_once_and_subsequent_script_fetches_fresh_no_store_response() {
+    use std::sync::atomic::AtomicUsize;
+    let version = Arc::new(AtomicUsize::new(0));
+    let ver_srv = version.clone();
+    let srv = TestServer::start(move |path, _| match path {
+        "/" => http_response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><html><head>
+            <script>
+            window.__versions = [];
+            function loadScript(cb) {
+                const s = document.createElement('script');
+                s.src = '/ver.js';
+                s.onload = cb;
+                document.head.appendChild(s);
+            }
+            </script>
+            <link rel="preload" as="script" href="/ver.js" onload="loadScript(() => loadScript(() => {}))">
+            </head><body>ok</body></html>"#,
+        ),
+        "/ver.js" => {
+            let n = ver_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            http_response(
+                "200 OK",
+                "Content-Type: application/javascript\r\nCache-Control: no-store\r\n",
+                &format!("window.__versions.push({n});"),
+            )
+        }
+        _ => http_response("404 Not Found", "Content-Type: text/plain\r\n", "nope"),
+    });
+
+    let mut page = TestPage::open(&format!("{}/", srv.base));
+    page.wait_until("window.__versions.join(',')", "1,2", Duration::from_secs(5));
+    // First script consumed the preload (hit 1); second script fetched fresh version 2 (hit 2).
+    assert_eq!(srv.hits("/ver.js"), 2);
+}

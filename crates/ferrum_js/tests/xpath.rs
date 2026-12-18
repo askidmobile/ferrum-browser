@@ -514,6 +514,14 @@ fn xpath_resolver_errors_limits_and_subdocuments() {
         if (tdoc.evaluate('count(//div/text())', tdoc, null, XPathResult.NUMBER_TYPE, null).numberValue !== 0)
             throw new Error('empty text node must not be exposed as XPath text node');
 
+        // 7. Connected blank iframe contentDocument preserves HTML classification
+        const ifr = document.createElement('iframe');
+        document.body.appendChild(ifr);
+        const idoc = ifr.contentDocument;
+        if (!idoc) throw new Error('expected iframe contentDocument');
+        if (idoc.evaluate('count(/html)', idoc, null, XPathResult.NUMBER_TYPE, null).numberValue !== 1)
+            throw new Error('blank iframe contentDocument must classify as HTML for unprefixed /html');
+
         'ok';
         "#,
     );

@@ -3784,6 +3784,9 @@ pub(crate) fn wrap_sub_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
     let JsVal::Object(obj) = wrap_dom_node(rt, doc_id) else {
         return JsVal::Null;
     };
+    if !rt.heap[obj.0].props.contains_key("contentType") {
+        rt.set_prop_raw(obj, "contentType", JsVal::str("text/html"));
+    }
     if rt.heap[obj.0].props.contains_key("defaultView"){return JsVal::Object(obj);}
     let view=if rt.doc.inert_owner(doc_id){JsVal::Null}else{JsVal::Object(rt.global_obj)};
     rt.set_prop_raw(obj, "defaultView",view);
