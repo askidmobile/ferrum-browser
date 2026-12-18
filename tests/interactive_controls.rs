@@ -1166,3 +1166,52 @@ fn range_distant_step_base_preserves_odd_values_and_validity() {
         "100|1|false|3|false|1|false|1|false|4|false"
     );
 }
+
+#[test]
+fn pointer_capture_in_reflected_iframe_preserves_inverse_transform_coordinates() {
+    let mut p = Page::new_sized(
+        r##"<!doctype html><body style="margin:0">
+        <iframe id="f" style="position:absolute;left:0;top:0;width:160px;height:100px;border:0;transform:scaleX(-1)"
+            srcdoc="<!doctype html><body style='margin:0'><div id='box' style='width:160px;height:100px;background:#3b82f6'></div>
+            <script>
+            const box = document.getElementById('box');
+            box.addEventListener('pointerdown', e => {
+                box.setPointerCapture(e.pointerId);
+                parent.postMessage('down:' + Math.round(e.clientX), '*');
+            });
+            box.addEventListener('pointermove', e => {
+                parent.postMessage('move:' + Math.round(e.clientX), '*');
+            });
+            box.addEventListener('pointerup', e => {
+                parent.postMessage('up:' + Math.round(e.clientX), '*');
+            });
+            </script></body>"></iframe>
+        <script>
+        window.__events = [];
+        window.addEventListener('message', e => window.__events.push(String(e.data)));
+        </script>
+        </body>"##,
+        400,
+        300,
+    );
+    let vp = p.vp();
+    // Wait for srcdoc child frame to commit and paint its surface.
+    for _ in 0..20 {
+        p.app.tick(&mut p.window);
+        p.app.render_and_present(&mut p.window);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // 160px iframe reflected via scaleX(-1): screen x=40 -> child x=120, screen x=50 -> child x=110,
+    // screen x=180 (outside iframe) -> child x=-20.
+    p.mouse_down(vp.x + 40.0, vp.y + 50.0);
+    p.mouse_move(vp.x + 50.0, vp.y + 50.0);
+    p.mouse_move(vp.x + 180.0, vp.y + 50.0);
+    p.mouse_up(vp.x + 50.0, vp.y + 50.0);
+    for _ in 0..5 {
+        p.app.tick(&mut p.window);
+    }
+    assert_eq!(
+        p.eval("window.__events.join('|')"),
+        "down:120|move:110|move:-20|up:110"
+    );
+}

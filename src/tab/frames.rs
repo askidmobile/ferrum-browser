@@ -702,27 +702,23 @@ impl Tab {
         let rect = layout.node_bounds.get(&id)?;
         let scale = self.zoom.max(0.1);
         let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
-        let border = layout.node_border_box_in_viewport(
+        let vx = (sx - vp.x) / scale;
+        let vy = (sy - vp.y) / scale;
+        let (offset_x, offset_y) = layout.viewport_point_to_node_offset(
             id,
+            vx,
+            vy,
             self.scroll_x / scale,
             self.scroll_y / scale,
             Some(&offsets),
         )?;
-        let vx = (sx - vp.x) / scale;
-        let vy = (sy - vp.y) / scale;
-        let sx_ratio = if border.width > 1e-3 { rect.width / border.width } else { 1.0 };
-        let sy_ratio = if border.height > 1e-3 { rect.height / border.height } else { 1.0 };
         let viewport = Rect {
             x: 0.,
             y: 0.,
             width: rect.width * self.zoom,
             height: rect.height * self.zoom,
         };
-        Some((
-            viewport,
-            (vx - border.x) * sx_ratio * self.zoom,
-            (vy - border.y) * sy_ratio * self.zoom,
-        ))
+        Some((viewport, offset_x * self.zoom, offset_y * self.zoom))
     }
     pub(super) fn child(&mut self, id: NodeId) -> &mut Tab {
         &mut self.frames.children.get_mut(&id).unwrap().tab
