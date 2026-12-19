@@ -17,6 +17,118 @@ pub struct LayoutContext<'a> {
     pub viewport_h: f32,
 }
 
+#[derive(Clone)]
+pub(super) struct InheritedTypoPseudo {
+    pseudo: ComputedStyle,
+    base: ComputedStyle,
+    blocked: u16,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct TypoPropagation {
+    first_line: Vec<InheritedTypoPseudo>,
+    first_letter: Vec<InheritedTypoPseudo>,
+}
+
+impl TypoPropagation {
+    fn is_empty(&self) -> bool {
+        self.first_line.is_empty() && self.first_letter.is_empty()
+    }
+}
+
+/// Returns `true` for Unicode punctuation categories `Ps` (Open), `Pe` (Close),
+/// `Pi` (Initial quote), `Pf` (Final quote), and `Po` (Other) included in
+/// `::first-letter` per CSS Pseudo-Elements Level 4 §2.2.1.
+fn is_first_letter_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        // ASCII Ps / Pe / Po (excludes Pd '-' and Pc '_')
+        '!' | '"' | '#' | '%' | '&' | '\'' | '(' | ')' | '*' | ',' | '.' | '/'
+            | ':' | ';' | '?' | '@' | '[' | '\\' | ']' | '{' | '}'
+            // Latin-1 Ps / Pe / Pi / Pf / Po
+            | '\u{00A1}' | '\u{00A7}' | '\u{00AB}' | '\u{00B6}' | '\u{00B7}'
+            | '\u{00BB}' | '\u{00BF}'
+            // General Punctuation: quotes (Pi/Pf/Ps/Pe) & Po (excludes Pd dashes)
+            | '\u{2016}'..='\u{2027}'
+            | '\u{2030}'..='\u{203E}'
+            | '\u{2041}'..='\u{2043}'
+            | '\u{2045}'..='\u{2051}'
+            | '\u{2053}'
+            | '\u{2055}'..='\u{205E}'
+            // Brackets & supplemental punctuation
+            | '\u{207D}' | '\u{207E}' | '\u{208D}' | '\u{208E}'
+            | '\u{2308}'..='\u{230B}'
+            | '\u{2329}' | '\u{232A}'
+            | '\u{2768}'..='\u{2775}'
+            | '\u{27C5}' | '\u{27C6}'
+            | '\u{27E6}'..='\u{27EF}'
+            | '\u{2983}'..='\u{2998}'
+            | '\u{29D8}'..='\u{29DB}'
+            | '\u{29FC}' | '\u{29FD}'
+            | '\u{2E00}'..='\u{2E16}'
+            | '\u{2E18}'..='\u{2E19}'
+            | '\u{2E1B}' | '\u{2E1E}'..='\u{2E29}'
+            | '\u{2E2A}'..='\u{2E39}'
+            | '\u{2E3C}'..='\u{2E3F}'
+            | '\u{2E41}'..='\u{2E49}'
+            // CJK Symbols & Punctuation (Ps/Pe/Po)
+            | '\u{3001}'..='\u{3003}'
+            | '\u{3008}'..='\u{3011}'
+            | '\u{3014}'..='\u{301B}'
+            | '\u{301D}'..='\u{301F}'
+            | '\u{30FB}'
+            // Fullwidth & Halfwidth Ps / Pe / Po
+            | '\u{FE10}'..='\u{FE19}'
+            | '\u{FE35}'..='\u{FE44}'
+            | '\u{FE47}' | '\u{FE48}'
+            | '\u{FE50}'..='\u{FE52}'
+            | '\u{FE54}'..='\u{FE57}'
+            | '\u{FE59}'..='\u{FE61}'
+            | '\u{FE68}' | '\u{FE6A}' | '\u{FE6B}'
+            | '\u{FF01}'..='\u{FF03}'
+            | '\u{FF05}'..='\u{FF0A}'
+            | '\u{FF0C}' | '\u{FF0E}' | '\u{FF0F}'
+            | '\u{FF1A}' | '\u{FF1B}' | '\u{FF1F}' | '\u{FF20}'
+            | '\u{FF3B}'..='\u{FF3D}'
+            | '\u{FF5B}' | '\u{FF5D}'
+            | '\u{FF5F}'..='\u{FF65}'
+    )
+}
+
+/// Computes the byte end offset of the `::first-letter` selection within `s`
+/// per CSS Pseudo-Elements Level 4 §2.2.1: any leading `Ps/Pe/Pi/Pf/Po`
+/// punctuation, followed by one typographic letter unit (grapheme cluster),
+/// followed by any adjacent trailing `Ps/Pe/Pi/Pf/Po` punctuation.
+/// Returns `None` if `s` contains no non-punctuation grapheme cluster.
+fn first_letter_end_offset(s: &str) -> Option<usize> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut bounds: Vec<usize> = ferrum_render::text::grapheme_boundaries(s).collect();
+    if bounds.last().copied() != Some(s.len()) {
+        bounds.push(s.len());
+    }
+    if bounds.len() < 2 {
+        return None;
+    }
+    let is_punct_cluster = |start: usize, end: usize| {
+        s[start..end].chars().next().is_some_and(is_first_letter_punct)
+    };
+    let mut idx = 0usize;
+    let count = bounds.len() - 1;
+    while idx < count && is_punct_cluster(bounds[idx], bounds[idx + 1]) {
+        idx += 1;
+    }
+    if idx >= count {
+        return None;
+    }
+    idx += 1;
+    while idx < count && is_punct_cluster(bounds[idx], bounds[idx + 1]) {
+        idx += 1;
+    }
+    Some(bounds[idx])
+}
+
 struct LayoutSession<'a, 'b> {
     ctx: &'a mut LayoutContext<'b>,
     intrinsic_cache: HashMap<NodeId, f32>,
@@ -32,6 +144,13 @@ struct LayoutSession<'a, 'b> {
     depth: usize,
     flex_pass: u8,
     viewport_overflow: NodeId,
+    /// Typographic pseudo-elements (`::first-line` / `::first-letter`) propagated
+    /// from enclosing block containers down the first in-flow block path.
+    pending_typo: Option<TypoPropagation>,
+    /// Set when the current block subtree formats a first line or hits a
+    /// non-block-container in-flow child, preventing subsequent siblings from
+    /// inheriting ancestor `::first-line` / `::first-letter`.
+    consumed_first_line: bool,
 }
 
 /// Relative to the formatting parent's content box. The parent can still
@@ -101,6 +220,8 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
         positioned: HashMap::new(),
         flex_pass: 0,
         depth: 0,
+        pending_typo: None,
+        consumed_first_line: false,
     };
 
     let mut root_box = LayoutNode::new(Some(root_dom), root_style);
@@ -2454,6 +2575,7 @@ fn layout_normal_flow(
     pos_cb: Rect,
     shrink_to_fit: Option<f32>,
 ) {
+    let incoming_typo = ctx.pending_typo.take();
     let (pad, bdr, mut mar) = resolve_edges(&ln.style, containing_w);
 
     // Check if this is a replaced element (`<img>`, `<canvas>`, `<svg>`, `<input>`, etc.)
@@ -2461,6 +2583,7 @@ fn layout_normal_flow(
         if let Some((rw, rh)) =
             intrinsic_replaced_size(ctx, dom_id, &ln.style, containing_w, pos_cb.height)
         {
+            ctx.consumed_first_line = true;
             // Apply horizontal `margin: auto` centering for block-level replaced elements (`svg { display: block; margin: auto; }`)
             if ln.style.display.is_block_outside() && shrink_to_fit.is_none() {
                 let total_used = rw + pad.horizontal() + bdr.horizontal();
@@ -2615,10 +2738,19 @@ fn layout_normal_flow(
     // belongs to its spot in normal flow, not the end of the parent.
     // Dispatch formatting context based on `display`
     let auto_h = match ln.style.display {
-        Display::Flex | Display::InlineFlex => layout_flex_children(ctx, ln, child_pos_cb, own_definite_h, parent_cb_h),
-        Display::Grid | Display::InlineGrid => layout_grid_children(ctx, ln, child_pos_cb, own_definite_h),
-        Display::Table | Display::InlineTable => layout_table_children(ctx, ln, child_pos_cb),
-        _ => layout_block_and_inline_children(ctx, ln, child_pos_cb),
+        Display::Flex | Display::InlineFlex => {
+            ctx.consumed_first_line = true;
+            layout_flex_children(ctx, ln, child_pos_cb, own_definite_h, parent_cb_h)
+        }
+        Display::Grid | Display::InlineGrid => {
+            ctx.consumed_first_line = true;
+            layout_grid_children(ctx, ln, child_pos_cb, own_definite_h)
+        }
+        Display::Table | Display::InlineTable => {
+            ctx.consumed_first_line = true;
+            layout_table_children(ctx, ln, child_pos_cb)
+        }
+        _ => layout_block_and_inline_children(ctx, ln, child_pos_cb, incoming_typo),
     };
 
     // Size containment computes the principal box as though its contents
@@ -3546,6 +3678,7 @@ fn layout_block_and_inline_children(
     ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
     pos_cb: Rect,
+    incoming_typo: Option<TypoPropagation>,
 ) -> f32 {
     let Some(dom_id) = ln.dom_node else {
         return 0.0;
@@ -3553,6 +3686,35 @@ fn layout_block_and_inline_children(
     let cx = ln.dims.content.x;
     let cy = ln.dims.content.y;
     let cw = ln.dims.content.width;
+
+    // CSS Pseudo-Elements 4 §2.1 & §2.2: build the active `::first-line` and
+    // `::first-letter` stack by combining ancestor pseudos propagated down the
+    // first in-flow block path with this block container's own pseudos.
+    // Explicit text declarations on this block override ancestor `::first-line`,
+    // whereas `::first-letter` sits innermost around the first letter.
+    let mut active_typo = incoming_typo.unwrap_or_default();
+    if ln.style.own_text_props != 0 {
+        for entry in &mut active_typo.first_line {
+            entry.blocked |= ln.style.own_text_props;
+        }
+    }
+    if ln.style.display != Display::Contents {
+        if let Some(fl) = ln.style.first_line.as_deref() {
+            active_typo.first_line.push(InheritedTypoPseudo {
+                pseudo: fl.clone(),
+                base: ln.style.clone(),
+                blocked: 0,
+            });
+        }
+        if let Some(flet) = ln.style.first_letter.as_deref() {
+            active_typo.first_letter.push(InheritedTypoPseudo {
+                pseudo: flet.clone(),
+                base: ln.style.clone(),
+                blocked: 0,
+            });
+        }
+    }
+    let mut first_line_open = true;
 
     let mut raw_kids = Vec::new();
     collect_flow_items(ctx.doc, ctx.styles, dom_id, 0, &mut raw_kids);
@@ -3592,7 +3754,24 @@ fn layout_block_and_inline_children(
                 &mut right_float_x,
             );
         } else {
-            let pbox = generated::layout_block_pseudo(
+            let can_typo = first_line_open
+                && !active_typo.is_empty()
+                && matches!(
+                    b_st_cloned.display,
+                    Display::Block | Display::FlowRoot | Display::ListItem | Display::FlowRootListItem
+                );
+            let before_typo = can_typo.then(|| {
+                let mut t = active_typo.clone();
+                if b_st_cloned.own_text_props != 0 {
+                    for entry in &mut t.first_line {
+                        entry.blocked |= b_st_cloned.own_text_props;
+                    }
+                }
+                t
+            });
+            let prev_consumed = ctx.consumed_first_line;
+            ctx.consumed_first_line = false;
+            let pbox = generated::layout_block_pseudo_with_typo(
                 ctx,
                 dom_id,
                 &b_st_cloned,
@@ -3602,7 +3781,13 @@ fn layout_block_and_inline_children(
                 cw,
                 pos_cb,
                 None,
+                before_typo.as_ref(),
             );
+            let pseudo_consumed = ctx.consumed_first_line;
+            ctx.consumed_first_line = prev_consumed || pseudo_consumed;
+            if pseudo_consumed {
+                first_line_open = false;
+            }
             let pmb = pbox.dims.margin_box();
             prev_margin_bottom = pbox.dims.margin.bottom;
             cursor_y = (pmb.y - cy) + pmb.height;
@@ -3618,6 +3803,7 @@ fn layout_block_and_inline_children(
                         cur_y: &mut f32,
                         prev_mb: &mut f32,
                         has_prev: &mut bool,
+                        first_line_open: &mut bool,
                         left_fb: &mut f32,
                         right_fb: &mut f32,
                         left_fx: &mut f32,
@@ -3640,8 +3826,9 @@ fn layout_block_and_inline_children(
         if only_ws && !before && !after {
             return;
         }
-        let allow_first_line = !*has_prev;
         let before_children = ln.children.len();
+        let prev_consumed = ctx.consumed_first_line;
+        ctx.consumed_first_line = false;
         let used_h = layout_inline_flow_items_ex(
             ctx,
             ln,
@@ -3652,8 +3839,10 @@ fn layout_block_and_inline_children(
             pos_cb,
             before,
             after,
-            allow_first_line,
+            (*first_line_open && !active_typo.is_empty()).then_some(&active_typo),
         );
+        let inline_consumed = ctx.consumed_first_line;
+        ctx.consumed_first_line = prev_consumed || inline_consumed;
         let mut emitted_float = false;
         for fc in &ln.children[before_children..] {
             if fc.style.float == FloatMode::None {
@@ -3681,6 +3870,10 @@ fn layout_block_and_inline_children(
                 *right_fb = (*right_fb).max(fy_bot);
             }
         }
+        if inline_consumed || emitted_float {
+            *first_line_open = false;
+            ctx.consumed_first_line = true;
+        }
         if used_h == 0.0 {
             if emitted_float {
                 *has_prev = true;
@@ -3690,6 +3883,8 @@ fn layout_block_and_inline_children(
         *cur_y += used_h;
         *prev_mb = 0.0;
         *has_prev = true;
+        *first_line_open = false;
+        ctx.consumed_first_line = true;
     };
 
     let mut kid_idx = 0usize;
@@ -3737,6 +3932,7 @@ fn layout_block_and_inline_children(
                     &mut cursor_y,
                     &mut prev_margin_bottom,
                     &mut has_prev_block,
+                    &mut first_line_open,
                     &mut left_float_bottom,
                     &mut right_float_bottom,
                     &mut left_float_x,
@@ -3787,7 +3983,37 @@ fn layout_block_and_inline_children(
                 } else {
                     cursor_y
                 };
-                let pbox = generated::layout_block_pseudo(
+                let can_typo = first_line_open
+                    && !active_typo.is_empty()
+                    && matches!(
+                        p_st.display,
+                        Display::Block | Display::FlowRoot | Display::ListItem | Display::FlowRootListItem
+                    );
+                let pseudo_typo = can_typo.then(|| {
+                    let mut t = active_typo.clone();
+                    let mut extra_blocked = p_st.own_text_props;
+                    let mut cur = Some(owner);
+                    let mut steps = 0usize;
+                    while let Some(anc) = cur {
+                        if anc == dom_id || steps > 64 {
+                            break;
+                        }
+                        if let Some(st) = ctx.styles.get(&anc) {
+                            extra_blocked |= st.own_text_props;
+                        }
+                        cur = ctx.doc.nodes.get(anc.0).and_then(|n| n.parent);
+                        steps += 1;
+                    }
+                    if extra_blocked != 0 {
+                        for entry in &mut t.first_line {
+                            entry.blocked |= extra_blocked;
+                        }
+                    }
+                    t
+                });
+                let prev_consumed = ctx.consumed_first_line;
+                ctx.consumed_first_line = false;
+                let pbox = generated::layout_block_pseudo_with_typo(
                     ctx,
                     owner,
                     p_st,
@@ -3797,7 +4023,13 @@ fn layout_block_and_inline_children(
                     cw,
                     pos_cb,
                     None,
+                    pseudo_typo.as_ref(),
                 );
+                let pseudo_consumed = ctx.consumed_first_line;
+                ctx.consumed_first_line = prev_consumed || pseudo_consumed;
+                if pseudo_consumed {
+                    first_line_open = false;
+                }
                 let pmb = pbox.dims.margin_box();
                 prev_margin_bottom = pbox.dims.margin.bottom;
                 cursor_y = (pmb.y - cy) + pmb.height;
@@ -3819,6 +4051,7 @@ fn layout_block_and_inline_children(
                 &mut cursor_y,
                 &mut prev_margin_bottom,
                 &mut has_prev_block,
+                &mut first_line_open,
                 &mut left_float_bottom,
                 &mut right_float_bottom,
                 &mut left_float_x,
@@ -3861,6 +4094,8 @@ fn layout_block_and_inline_children(
             cursor_y = ((tmb.y + tmb.height) - cy).max(cursor_y);
             prev_margin_bottom = 0.0;
             has_prev_block = true;
+            first_line_open = false;
+            ctx.consumed_first_line = true;
             ln.children.push(table_box);
             continue;
         }
@@ -3940,6 +4175,7 @@ fn layout_block_and_inline_children(
             &mut cursor_y,
             &mut prev_margin_bottom,
             &mut has_prev_block,
+            &mut first_line_open,
             &mut left_float_bottom,
             &mut right_float_bottom,
             &mut left_float_x,
@@ -4106,7 +4342,42 @@ fn layout_block_and_inline_children(
                 }
             }
         }
+        let can_propagate_typo = first_line_open
+            && matches!(
+                cbox.style.display,
+                Display::Block | Display::FlowRoot | Display::ListItem | Display::FlowRootListItem
+            );
+        if can_propagate_typo && !active_typo.is_empty() {
+            let mut contents_blocked = 0u16;
+            let mut cur = ctx.doc.nodes.get(child_id.0).and_then(|n| n.parent);
+            let mut steps = 0usize;
+            while let Some(anc) = cur {
+                if anc == dom_id || steps > 64 {
+                    break;
+                }
+                if let Some(st) = ctx.styles.get(&anc) {
+                    contents_blocked |= st.own_text_props;
+                }
+                cur = ctx.doc.nodes.get(anc.0).and_then(|n| n.parent);
+                steps += 1;
+            }
+            let mut child_typo = active_typo.clone();
+            if contents_blocked != 0 {
+                for entry in &mut child_typo.first_line {
+                    entry.blocked |= contents_blocked;
+                }
+            }
+            ctx.pending_typo = Some(child_typo);
+        }
+        let prev_consumed = ctx.consumed_first_line;
+        ctx.consumed_first_line = false;
         layout_block_in_slot(ctx, &mut cbox, slot_x, cy + child_start_y, cw, slot_w, pos_cb);
+        ctx.pending_typo = None;
+        let child_consumed = ctx.consumed_first_line || !can_propagate_typo;
+        ctx.consumed_first_line = prev_consumed || child_consumed;
+        if child_consumed {
+            first_line_open = false;
+        }
 
         // CSS2.1 §9.5: propagate floats from non-BFC block children (e.g. Acid1 `<ul>`, `<dl>`)
         // up to the enclosing BFC so sibling floats and `clear` see them accurately.
@@ -4189,6 +4460,7 @@ fn layout_block_and_inline_children(
         &mut cursor_y,
         &mut prev_margin_bottom,
         &mut has_prev_block,
+        &mut first_line_open,
         &mut left_float_bottom,
         &mut right_float_bottom,
         &mut left_float_x,
@@ -4222,7 +4494,22 @@ fn layout_block_and_inline_children(
         } else {
             start_y
         };
-        let pbox = generated::layout_block_pseudo(
+        let can_typo = first_line_open
+            && !active_typo.is_empty()
+            && matches!(
+                a_st.display,
+                Display::Block | Display::FlowRoot | Display::ListItem | Display::FlowRootListItem
+            );
+        let after_typo = can_typo.then(|| {
+            let mut t = active_typo.clone();
+            if a_st.own_text_props != 0 {
+                for entry in &mut t.first_line {
+                    entry.blocked |= a_st.own_text_props;
+                }
+            }
+            t
+        });
+        let pbox = generated::layout_block_pseudo_with_typo(
             ctx,
             dom_id,
             a_st,
@@ -4232,6 +4519,7 @@ fn layout_block_and_inline_children(
             cw,
             pos_cb,
             None,
+            after_typo.as_ref(),
         );
         let pmb = pbox.dims.margin_box();
         cursor_y = (pmb.y - cy) + pmb.height;
@@ -5029,7 +5317,7 @@ fn layout_inline_flow_items(
     after: bool,
 ) -> f32 {
     layout_inline_flow_items_ex(
-        ctx, parent, items, start_x, start_y, avail_w, pos_cb, before, after, true,
+        ctx, parent, items, start_x, start_y, avail_w, pos_cb, before, after, None,
     )
 }
 
@@ -5044,7 +5332,7 @@ fn layout_inline_flow_items_ex(
     pos_cb: Rect,
     before: bool,
     after: bool,
-    allow_first_line: bool,
+    typo: Option<&TypoPropagation>,
 ) -> f32 {
     let parent_dom = parent.dom_node.unwrap_or(NodeId(0));
     let columns = multicol::Columns::new(parent, avail_w, pos_cb.height);
@@ -5097,7 +5385,7 @@ fn layout_inline_flow_items_ex(
         avail_w,
         pos_cb,
         columns,
-        allow_first_line,
+        typo,
     )
 }
 
@@ -5114,7 +5402,7 @@ fn layout_inline_atoms(
 ) -> f32 {
     let pos_cb = parent.dims.content;
     layout_inline_atoms_ex(
-        ctx, parent, parent_dom, atoms, start_x, start_y, avail_w, pos_cb, columns, true,
+        ctx, parent, parent_dom, atoms, start_x, start_y, avail_w, pos_cb, columns, None,
     )
 }
 
@@ -5129,7 +5417,7 @@ fn layout_inline_atoms_ex(
     avail_w: f32,
     pos_cb: Rect,
     columns: Option<multicol::Columns>,
-    allow_first_line: bool,
+    typo: Option<&TypoPropagation>,
 ) -> f32 {
     if atoms.is_empty() {
         return 0.0;
@@ -5234,12 +5522,8 @@ fn layout_inline_atoms_ex(
                 dst.visibility_hidden = pseudo.visibility_hidden;
             }
         };
-    let first_line_pseudo = (allow_first_line && parent.style.display != Display::Contents)
-        .then(|| parent.style.first_line.as_deref())
-        .flatten();
-    let first_letter_pseudo = (allow_first_line && parent.style.display != Display::Contents)
-        .then(|| parent.style.first_letter.as_deref())
-        .flatten();
+    let first_line_chain: &[InheritedTypoPseudo] = typo.map_or(&[], |t| &t.first_line);
+    let first_letter_chain: &[InheritedTypoPseudo] = typo.map_or(&[], |t| &t.first_letter);
     let mut applied_first_letter = false;
 
     let mut area = float_band(&floats, start_y, 1.);
@@ -5254,9 +5538,23 @@ fn layout_inline_atoms_ex(
     let mut had_break = false;
     let no_soft_wrap = |ws: WhiteSpace| matches!(ws, WhiteSpace::Nowrap | WhiteSpace::Pre);
     let strut = Strut::new(ctx.fonts, &parent.style);
-    let first_line_strut = first_line_pseudo
-        .map(|fl| Strut::new(ctx.fonts, fl))
-        .unwrap_or(strut);
+    let first_line_strut = if first_line_chain.is_empty() {
+        strut
+    } else {
+        let mut fl_strut_style = parent.style.clone();
+        let mut unused_bg = None;
+        for entry in first_line_chain {
+            apply_typographic_pseudo(
+                &mut fl_strut_style,
+                &mut unused_bg,
+                &entry.base,
+                &entry.pseudo,
+                entry.blocked,
+                true,
+            );
+        }
+        Strut::new(ctx.fonts, &fl_strut_style)
+    };
     let mut metrics = first_line_strut.metrics();
 
     let finish_line = |floats: &[(FloatMode, Rect)],
@@ -5346,26 +5644,31 @@ fn layout_inline_atoms_ex(
 
                 // Evaluate `::first-line` candidate metrics while still on line 0 so wrapping
                 // decides using the actual first-line width and wrapped words revert to base style.
-                let fl_cand = if lines.is_empty()
-                    && let Some(fl) = first_line_pseudo
-                {
+                let fl_cand = if lines.is_empty() && !first_line_chain.is_empty() {
                     use ferrum_css::style::text_prop_bits as tp;
                     let mut cs = style.clone();
                     let mut cbg = inline_bg;
-                    apply_typographic_pseudo(
-                        &mut cs,
-                        &mut cbg,
-                        &parent.style,
-                        fl,
-                        first_line_blocked,
-                        true,
-                    );
-                    let ctext = if (fl.own_text_props & tp::TEXT_TRANSFORM) != 0
-                        && (first_line_blocked & tp::TEXT_TRANSFORM) == 0
-                    {
-                        cs.text_transform = fl.text_transform;
+                    let mut fl_tt: Option<TextTransform> = None;
+                    for entry in first_line_chain {
+                        let eff_blocked = entry.blocked | first_line_blocked;
+                        apply_typographic_pseudo(
+                            &mut cs,
+                            &mut cbg,
+                            &entry.base,
+                            &entry.pseudo,
+                            eff_blocked,
+                            true,
+                        );
+                        if (entry.pseudo.own_text_props & tp::TEXT_TRANSFORM) != 0
+                            && (eff_blocked & tp::TEXT_TRANSFORM) == 0
+                        {
+                            fl_tt = Some(entry.pseudo.text_transform);
+                        }
+                    }
+                    let ctext = if let Some(tt) = fl_tt {
+                        cs.text_transform = tt;
                         let orig = raw_text.as_deref().unwrap_or(&text);
-                        apply_text_transform(orig, fl.text_transform).into_owned()
+                        apply_text_transform(orig, tt).into_owned()
                     } else {
                         text.clone()
                     };
@@ -5420,203 +5723,226 @@ fn layout_inline_atoms_ex(
                 pending_space_wrappable = false;
                 let active_strut = if lines.is_empty() { first_line_strut } else { strut };
 
-                if lines.is_empty()
-                    && !applied_first_letter
-                    && let Some(fl) = first_letter_pseudo
-                {
+                if lines.is_empty() && !applied_first_letter && !first_letter_chain.is_empty() {
                     use ferrum_css::style::text_prop_bits as tp;
                     applied_first_letter = true;
-                    let split_at = ferrum_render::text::grapheme_boundaries(&text)
-                        .nth(1)
-                        .unwrap_or(text.len());
-                    let orig_str = raw_text.as_deref().unwrap_or(&text);
-                    let orig_split_at = ferrum_render::text::grapheme_boundaries(orig_str)
-                        .nth(1)
-                        .unwrap_or(orig_str.len());
-                    let first_from_orig = &orig_str[..orig_split_at];
-                    let first_from_text = &text[..split_at];
-                    if fl.float != FloatMode::None {
-                        // CSS Pseudo-Elements 4 §2.2 / CSS 2.1 §9.5: floated `::first-letter`
-                        // forms an out-of-flow float box outside line 0's metrics, adding an
-                        // exclusion band so line 0 and subsequent lines wrap alongside it.
-                        let mut float_style = fl.clone();
-                        let fl_own = fl.own_text_props;
-                        if (fl_own & tp::COLOR) == 0 {
-                            float_style.color = style.color;
-                        }
-                        if (fl_own & tp::FONT_WEIGHT) == 0 {
-                            float_style.font_weight = style.font_weight;
-                        }
-                        if (fl_own & tp::FONT_STYLE) == 0 {
-                            float_style.italic = style.italic;
-                        }
-                        if (fl_own & tp::FONT_SIZE) == 0 {
-                            float_style.font_size = style.font_size;
-                            if (fl_own & tp::LINE_HEIGHT) == 0 {
-                                float_style.line_height = style.line_height;
+                    if let Some(split_at) = first_letter_end_offset(&text) {
+                        let orig_str = raw_text.as_deref().unwrap_or(&text);
+                        let orig_split_at = first_letter_end_offset(orig_str).unwrap_or(orig_str.len());
+                        let first_from_orig = &orig_str[..orig_split_at];
+                        let first_from_text = &text[..split_at];
+                        let float_idx = first_letter_chain
+                            .iter()
+                            .rposition(|e| e.pseudo.float != FloatMode::None);
+                        if let Some(fidx) = float_idx {
+                            // CSS Pseudo-Elements 4 §2.2 / CSS 2.1 §9.5: floated `::first-letter`
+                            // forms an out-of-flow float box outside line 0's metrics, adding an
+                            // exclusion band so line 0 and subsequent lines wrap alongside it.
+                            let fl = &first_letter_chain[fidx].pseudo;
+                            let mut float_style = fl.clone();
+                            let combined_own: u16 = first_letter_chain
+                                .iter()
+                                .fold(0u16, |acc, e| acc | e.pseudo.own_text_props);
+                            if (combined_own & tp::COLOR) == 0 {
+                                float_style.color = style.color;
                             }
-                        } else if (fl_own & tp::LINE_HEIGHT) == 0 && !style.has_normal_line_height()
-                        {
-                            float_style.line_height = fl.line_height;
-                        }
-                        if (fl_own & tp::FONT_FAMILY) == 0 {
-                            float_style.font_family = style.font_family.clone();
-                        }
-                        if (fl_own & tp::LETTER_SPACING) == 0 {
-                            float_style.letter_spacing = style.letter_spacing;
-                        }
-                        if (fl_own & tp::VISIBILITY) == 0 {
-                            float_style.visibility_hidden = style.visibility_hidden;
-                        }
-                        if (fl_own & tp::TEXT_DECORATION) == 0 {
-                            float_style.underline |= style.underline;
-                            float_style.line_through |= style.line_through;
-                        }
-                        let float_source = if (fl_own & tp::TEXT_TRANSFORM) != 0 {
-                            first_from_orig
-                        } else {
-                            float_style.text_transform = TextTransform::None;
-                            first_from_text
-                        };
-                        let (fpad, fbdr, fmar) = resolve_edges(&float_style, avail_w);
-                        let f_vis = apply_text_transform(float_source, float_style.text_transform);
-                        let f_text_w = ctx.fonts.measure_style(&f_vis, &float_style);
-                        let f_edges = fpad.horizontal() + fbdr.horizontal() + fmar.horizontal();
-                        let f_fit = if float_style.width.is_auto()
-                            && !float_style.width_intrinsic.is_intrinsic()
-                        {
-                            Some(f_text_w + f_edges)
-                        } else {
-                            None
-                        };
-                        let mut fbox = generated::layout_block_pseudo(
-                            ctx,
-                            parent_dom,
-                            &float_style,
-                            float_source,
-                            start_x,
-                            area.0,
-                            avail_w,
-                            pos_cb,
-                            f_fit,
-                        );
-                        let fmb = fbox.dims.margin_box();
-                        let (fy, band_x, band_w) = float_band(&floats, area.0, fmb.width);
-                        let target_x = if float_style.float == FloatMode::Left {
-                            band_x
-                        } else {
-                            (band_x + band_w - fmb.width).max(band_x)
-                        };
-                        fbox.translate_subtree(target_x - fmb.x, fy - fmb.y);
-                        let placed_mb = fbox.dims.margin_box();
-                        floats.push((float_style.float, placed_mb));
-                        parent.children.push(fbox);
-                        area = float_band(&floats, area.0, 1.);
-                        if split_at >= text.len() {
-                            continue;
-                        }
-                        text = text[split_at..].to_owned();
-                        raw_text = None;
-                        width = ctx.fonts.measure_style(&text, &style);
-                    } else {
-                        let mut first_style = style.clone();
-                        let mut first_bg = inline_bg;
-                        apply_typographic_pseudo(
-                            &mut first_style,
-                            &mut first_bg,
-                            &parent.style,
-                            fl,
-                            0,
-                            false,
-                        );
-                        let first_text = if (fl.own_text_props & tp::TEXT_TRANSFORM) != 0 {
-                            first_style.text_transform = fl.text_transform;
-                            apply_text_transform(first_from_orig, fl.text_transform).into_owned()
-                        } else {
-                            first_from_text.to_owned()
-                        };
-                        let first_w = ctx.fonts.measure_style(&first_text, &first_style);
-                        let first_asc = Strut::new(ctx.fonts, &first_style).baseline;
-                        let first_lh = first_style.line_height;
-                        let total_w = if split_at < text.len() {
-                            first_w + ctx.fonts.measure_style(&text[split_at..], &style)
-                        } else {
-                            first_w
-                        };
-                        if cur_line.is_empty() && total_w > area.2 && !floats.is_empty() {
-                            area = float_band(&floats, area.0, total_w);
-                        }
-                        let first_vert = if style_node == parent_dom
-                            || no_inline_box
-                            || first_style.display == Display::Contents
-                        {
-                            Placement::Baseline(first_asc)
-                        } else {
-                            active_strut.position(&first_style, first_asc, first_lh)
-                        };
-                        if !no_inline_box {
-                            metrics.include(first_vert, first_lh);
-                        }
-                        let first_x = pen_x;
-                        pen_x += first_w;
-                        cur_line.push(PlacedItem {
-                            x_rel: first_x,
-                            vertical: first_vert,
-                            atom: InlineAtom::Word {
-                                text_node,
-                                style_node,
-                                style: first_style,
-                                text: first_text,
-                                raw_text: None,
-                                width: first_w,
-                                ascent: first_asc,
-                                line_h: first_lh,
-                                leading_space,
-                                inline_bg: first_bg,
-                                no_inline_box,
-                                first_line_blocked: 0,
-                            },
-                            space_before: had_space,
-                            rtl_level: false,
-                        });
-                        if split_at < text.len() {
-                            let rest_text = text[split_at..].to_owned();
-                            let rest_w = ctx.fonts.measure_style(&rest_text, &style);
-                            let rest_vert = if style_node == parent_dom
-                                || no_inline_box
-                                || style.display == Display::Contents
+                            if (combined_own & tp::FONT_WEIGHT) == 0 {
+                                float_style.font_weight = style.font_weight;
+                            }
+                            if (combined_own & tp::FONT_STYLE) == 0 {
+                                float_style.italic = style.italic;
+                            }
+                            if (combined_own & tp::FONT_SIZE) == 0 {
+                                float_style.font_size = style.font_size;
+                                if (combined_own & tp::LINE_HEIGHT) == 0 {
+                                    float_style.line_height = style.line_height;
+                                }
+                            } else if (combined_own & tp::LINE_HEIGHT) == 0
+                                && !style.has_normal_line_height()
                             {
-                                Placement::Baseline(ascent)
+                                float_style.line_height = fl.line_height;
+                            }
+                            if (combined_own & tp::FONT_FAMILY) == 0 {
+                                float_style.font_family = style.font_family.clone();
+                            }
+                            if (combined_own & tp::LETTER_SPACING) == 0 {
+                                float_style.letter_spacing = style.letter_spacing;
+                            }
+                            if (combined_own & tp::VISIBILITY) == 0 {
+                                float_style.visibility_hidden = style.visibility_hidden;
+                            }
+                            if (combined_own & tp::TEXT_DECORATION) == 0 {
+                                float_style.underline |= style.underline;
+                                float_style.line_through |= style.line_through;
+                            }
+                            let mut unused_bg = None;
+                            let mut fl_tt: Option<TextTransform> = None;
+                            for entry in first_letter_chain {
+                                apply_typographic_pseudo(
+                                    &mut float_style,
+                                    &mut unused_bg,
+                                    &entry.base,
+                                    &entry.pseudo,
+                                    0,
+                                    false,
+                                );
+                                if (entry.pseudo.own_text_props & tp::TEXT_TRANSFORM) != 0 {
+                                    fl_tt = Some(entry.pseudo.text_transform);
+                                }
+                            }
+                            let float_source = if let Some(tt) = fl_tt {
+                                float_style.text_transform = tt;
+                                first_from_orig
                             } else {
-                                active_strut.position(&style, ascent, line_h)
+                                float_style.text_transform = TextTransform::None;
+                                first_from_text
+                            };
+                            let (fpad, fbdr, fmar) = resolve_edges(&float_style, avail_w);
+                            let f_vis = apply_text_transform(float_source, float_style.text_transform);
+                            let f_text_w = ctx.fonts.measure_style(&f_vis, &float_style);
+                            let f_edges = fpad.horizontal() + fbdr.horizontal() + fmar.horizontal();
+                            let f_fit = if float_style.width.is_auto()
+                                && !float_style.width_intrinsic.is_intrinsic()
+                            {
+                                Some(f_text_w + f_edges)
+                            } else {
+                                None
+                            };
+                            let mut fbox = generated::layout_block_pseudo(
+                                ctx,
+                                parent_dom,
+                                &float_style,
+                                float_source,
+                                start_x,
+                                area.0,
+                                avail_w,
+                                pos_cb,
+                                f_fit,
+                            );
+                            let fmb = fbox.dims.margin_box();
+                            let (fy, band_x, band_w) = float_band(&floats, area.0, fmb.width);
+                            let target_x = if float_style.float == FloatMode::Left {
+                                band_x
+                            } else {
+                                (band_x + band_w - fmb.width).max(band_x)
+                            };
+                            fbox.translate_subtree(target_x - fmb.x, fy - fmb.y);
+                            let placed_mb = fbox.dims.margin_box();
+                            floats.push((float_style.float, placed_mb));
+                            parent.children.push(fbox);
+                            area = float_band(&floats, area.0, 1.);
+                            if split_at >= text.len() {
+                                continue;
+                            }
+                            text = text[split_at..].to_owned();
+                            raw_text = None;
+                            width = ctx.fonts.measure_style(&text, &style);
+                        } else {
+                            let mut first_style = style.clone();
+                            let mut first_bg = inline_bg;
+                            let mut fl_tt: Option<TextTransform> = None;
+                            for entry in first_letter_chain {
+                                apply_typographic_pseudo(
+                                    &mut first_style,
+                                    &mut first_bg,
+                                    &entry.base,
+                                    &entry.pseudo,
+                                    0,
+                                    false,
+                                );
+                                if (entry.pseudo.own_text_props & tp::TEXT_TRANSFORM) != 0 {
+                                    fl_tt = Some(entry.pseudo.text_transform);
+                                }
+                            }
+                            let first_text = if let Some(tt) = fl_tt {
+                                first_style.text_transform = tt;
+                                apply_text_transform(first_from_orig, tt).into_owned()
+                            } else {
+                                first_from_text.to_owned()
+                            };
+                            let first_w = ctx.fonts.measure_style(&first_text, &first_style);
+                            let first_asc = Strut::new(ctx.fonts, &first_style).baseline;
+                            let first_lh = first_style.line_height;
+                            let total_w = if split_at < text.len() {
+                                first_w + ctx.fonts.measure_style(&text[split_at..], &style)
+                            } else {
+                                first_w
+                            };
+                            if cur_line.is_empty() && total_w > area.2 && !floats.is_empty() {
+                                area = float_band(&floats, area.0, total_w);
+                            }
+                            let first_vert = if style_node == parent_dom
+                                || no_inline_box
+                                || first_style.display == Display::Contents
+                            {
+                                Placement::Baseline(first_asc)
+                            } else {
+                                active_strut.position(&first_style, first_asc, first_lh)
                             };
                             if !no_inline_box {
-                                metrics.include(rest_vert, line_h);
+                                metrics.include(first_vert, first_lh);
                             }
-                            let rest_x = pen_x;
-                            pen_x += rest_w;
+                            let first_x = pen_x;
+                            pen_x += first_w;
                             cur_line.push(PlacedItem {
-                                x_rel: rest_x,
-                                vertical: rest_vert,
+                                x_rel: first_x,
+                                vertical: first_vert,
                                 atom: InlineAtom::Word {
                                     text_node,
                                     style_node,
-                                    style,
-                                    text: rest_text,
+                                    style: first_style,
+                                    text: first_text,
                                     raw_text: None,
-                                    width: rest_w,
-                                    ascent,
-                                    line_h,
-                                    leading_space: 0.0,
-                                    inline_bg,
+                                    width: first_w,
+                                    ascent: first_asc,
+                                    line_h: first_lh,
+                                    leading_space,
+                                    inline_bg: first_bg,
                                     no_inline_box,
-                                    first_line_blocked,
+                                    first_line_blocked: 0,
                                 },
-                                space_before: false,
+                                space_before: had_space,
                                 rtl_level: false,
                             });
+                            if split_at < text.len() {
+                                let rest_text = text[split_at..].to_owned();
+                                let rest_w = ctx.fonts.measure_style(&rest_text, &style);
+                                let rest_vert = if style_node == parent_dom
+                                    || no_inline_box
+                                    || style.display == Display::Contents
+                                {
+                                    Placement::Baseline(ascent)
+                                } else {
+                                    active_strut.position(&style, ascent, line_h)
+                                };
+                                if !no_inline_box {
+                                    metrics.include(rest_vert, line_h);
+                                }
+                                let rest_x = pen_x;
+                                pen_x += rest_w;
+                                cur_line.push(PlacedItem {
+                                    x_rel: rest_x,
+                                    vertical: rest_vert,
+                                    atom: InlineAtom::Word {
+                                        text_node,
+                                        style_node,
+                                        style,
+                                        text: rest_text,
+                                        raw_text: None,
+                                        width: rest_w,
+                                        ascent,
+                                        line_h,
+                                        leading_space: 0.0,
+                                        inline_bg,
+                                        no_inline_box,
+                                        first_line_blocked,
+                                    },
+                                    space_before: false,
+                                    rtl_level: false,
+                                });
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
 
@@ -6301,6 +6627,7 @@ fn layout_inline_atoms_ex(
     }
 
     let mut line_y = start_y;
+    let had_lines = !lines.is_empty();
     for Line { items: items_in_line, width: line_w, ascent: line_asc, height: line_h, area: (y, start_x, avail_w), bidi_reordered, .. } in lines {
         line_y = y;
         let align_offset = align_offset(avail_w, line_w);
@@ -6357,6 +6684,10 @@ fn layout_inline_atoms_ex(
             }
         }
         line_y += line_h;
+    }
+
+    if had_lines || applied_first_letter {
+        ctx.consumed_first_line = true;
     }
 
     fragmented.map_or(line_y - start_y, |(_, height)| height)
@@ -8169,5 +8500,133 @@ mod overlay_and_scroll_tests {
             r3.x >= 25.0,
             "non-empty display:contents ::before must create anonymous flex item + 20px gap: r3={r3:?}"
         );
+    }
+
+    #[test]
+    fn typographic_pseudos_propagate_into_first_in_flow_block_descendant() {
+        let (_doc, tree) = layout_for(
+            r#"<div id="outer"><div>hello world</div><div>second</div></div>
+               <div id="deep"><div><div>deep line</div></div></div>
+               <div id="ovr"><div style="color:blue">override</div></div>
+               <div id="flt"><div style="float:left">floated</div><div>inflow</div></div>
+               <div id="flx"><div style="display:flex"><div>flexitem</div></div><div>afterflex</div></div>"#,
+            "body{margin:0;color:black;font:16px/20px monospace}
+             #outer::first-line{color:red}
+             #deep::first-line{color:green}
+             #deep::first-letter{font-size:40px}
+             #ovr::first-line{color:red;font-size:28px}
+             #ovr::first-letter{color:green}
+             #flt::first-line{color:red}
+             #flx::first-line{color:red}",
+            400.0,
+            400.0,
+        );
+        fn collect_runs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a TextRun>) {
+            out.extend(node.text_runs.iter());
+            for ch in &node.children {
+                collect_runs(ch, out);
+            }
+        }
+        let mut runs = Vec::new();
+        collect_runs(&tree.root, &mut runs);
+        let run = |t: &str| {
+            runs.iter()
+                .find(|r| r.text == t)
+                .unwrap_or_else(|| panic!("missing run {t:?}, have {:?}", runs.iter().map(|r| &r.text).collect::<Vec<_>>()))
+        };
+        let black = ferrum_css::CssColor::rgb(0, 0, 0);
+        let red = ferrum_css::CssColor::rgb(255, 0, 0);
+        let green = ferrum_css::CssColor::rgb(0, 128, 0);
+        let blue = ferrum_css::CssColor::rgb(0, 0, 255);
+
+        // #outer: first block child receives ::first-line; second sibling does not.
+        assert_eq!(run("hello").style.color, red);
+        assert_eq!(run("world").style.color, red);
+        assert_eq!(run("second").style.color, black);
+
+        // #deep: nested block descendants receive both ::first-line and ::first-letter.
+        assert_eq!(run("d").style.color, green);
+        assert_eq!(run("d").style.font_size, 40.0);
+        assert_eq!(run("eep").style.color, green);
+        assert_eq!(run("eep").style.font_size, 16.0);
+        assert_eq!(run("line").style.color, green);
+
+        // #ovr: child explicit `color: blue` overrides #ovr::first-line color while
+        // inheriting #ovr::first-line font-size; #ovr::first-letter sits innermost (green).
+        assert_eq!(run("o").style.color, green);
+        assert_eq!(run("o").style.font_size, 28.0);
+        assert_eq!(run("verride").style.color, blue);
+        assert_eq!(run("verride").style.font_size, 28.0);
+
+        // #flt: float is out-of-flow so in-flow child still receives #flt::first-line.
+        assert_eq!(run("floated").style.color, black);
+        assert_eq!(run("inflow").style.color, red);
+
+        // #flx: flex container is not a block container, so neither flexitem nor afterflex gets ::first-line.
+        assert_eq!(run("flexitem").style.color, black);
+        assert_eq!(run("afterflex").style.color, black);
+    }
+
+    #[test]
+    fn first_letter_includes_adjacent_leading_and_trailing_punctuation() {
+        let (_doc, tree) = layout_for(
+            r#"<p id="p1">“Hello” world</p>
+               <p id="p2">“A” test</p>
+               <p id="p3">“(Bravo)” next</p>
+               <p id="p4">I'm fine</p>
+               <p id="p5">... end</p>
+               <div id="p6"><div>“Drop” cap</div></div>"#,
+            "body{margin:0;color:black;font:16px/20px monospace}
+             #p1::first-letter{float:left;font-size:60px}
+             #p2::first-letter{color:red}
+             #p3::first-letter{color:green}
+             #p4::first-letter{color:blue}
+             #p5::first-letter{color:red}
+             #p6::first-letter{float:left;font-size:50px}",
+            400.0,
+            600.0,
+        );
+        fn collect_runs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a TextRun>) {
+            out.extend(node.text_runs.iter());
+            for ch in &node.children {
+                collect_runs(ch, out);
+            }
+        }
+        let mut runs = Vec::new();
+        collect_runs(&tree.root, &mut runs);
+        let texts: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
+        let run = |t: &str| {
+            runs.iter()
+                .find(|r| r.text == t)
+                .unwrap_or_else(|| panic!("missing run {t:?}, have {texts:?}"))
+        };
+        let black = ferrum_css::CssColor::rgb(0, 0, 0);
+        let red = ferrum_css::CssColor::rgb(255, 0, 0);
+        let green = ferrum_css::CssColor::rgb(0, 128, 0);
+        let blue = ferrum_css::CssColor::rgb(0, 0, 255);
+
+        // #p1: floated drop cap includes opening quote + 'H', leaving "ello”".
+        assert_eq!(run("“H").style.font_size, 60.0);
+        assert_eq!(run("ello”").style.font_size, 16.0);
+
+        // #p2: single letter wrapped in quotes includes both leading and trailing quotes.
+        assert_eq!(run("“A”").style.color, red);
+        assert_eq!(run("test").style.color, black);
+
+        // #p3: multiple leading punctuation marks + first letter.
+        assert_eq!(run("“(B").style.color, green);
+        assert_eq!(run("ravo)”").style.color, black);
+
+        // #p4: trailing apostrophe included with first letter.
+        assert_eq!(run("I'").style.color, blue);
+        assert_eq!(run("m").style.color, black);
+
+        // #p5: punctuation-only first word does not match ::first-letter.
+        assert_eq!(run("...").style.color, black);
+        assert_eq!(run("end").style.color, black);
+
+        // #p6: propagated floated ::first-letter into first block child includes opening quote.
+        assert_eq!(run("“D").style.font_size, 50.0);
+        assert_eq!(run("rop”").style.font_size, 16.0);
     }
 }

@@ -226,6 +226,33 @@ pub(super) fn layout_block_pseudo(
     pos_cb: Rect,
     shrink_to_fit: Option<f32>,
 ) -> LayoutNode {
+    layout_block_pseudo_with_typo(
+        ctx,
+        owner,
+        pseudo,
+        text,
+        origin_x,
+        origin_y,
+        containing_w,
+        pos_cb,
+        shrink_to_fit,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn layout_block_pseudo_with_typo(
+    ctx: &mut LayoutSession<'_, '_>,
+    owner: NodeId,
+    pseudo: &ComputedStyle,
+    text: &str,
+    origin_x: f32,
+    origin_y: f32,
+    containing_w: f32,
+    pos_cb: Rect,
+    shrink_to_fit: Option<f32>,
+    typo: Option<&TypoPropagation>,
+) -> LayoutNode {
     let mut pbox = LayoutNode::new(None, pseudo.clone());
     layout_box_internal(ctx, &mut pbox, origin_x, origin_y, containing_w, pos_cb, shrink_to_fit);
     if !text.is_empty() && pbox.text_runs.is_empty() {
@@ -235,7 +262,7 @@ pub(super) fn layout_block_pseudo(
         let y = pbox.dims.content.y;
         let w = pbox.dims.content.width;
         text_atoms(ctx, owner, &text_style, text, None, w, 0, &mut atoms);
-        let h = layout_inline_atoms(ctx, &mut pbox, owner, atoms, x, y, w, None);
+        let h = layout_inline_atoms_ex(ctx, &mut pbox, owner, atoms, x, y, w, pos_cb, None, typo);
         let eff_h = if pseudo.height.is_auto() && pseudo.aspect_ratio.is_some() {
             h.max(pbox.dims.content.height)
         } else {
