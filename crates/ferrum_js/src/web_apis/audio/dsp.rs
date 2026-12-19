@@ -299,10 +299,12 @@ pub(super) fn cancel_and_hold(base_value: f64, events: &mut Vec<ParamEvent>, can
 
 #[inline]
 fn eval_target(t0: f64, v0: f64, target: f64, tau: f64, t: f64) -> f64 {
-    if t <= t0 {
+    if t < t0 {
         v0
     } else if tau <= 0.0 {
         target
+    } else if t == t0 {
+        v0
     } else {
         target + (v0 - target) * (-(t - t0) / tau).exp()
     }

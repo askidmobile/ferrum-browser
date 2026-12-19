@@ -2065,3 +2065,71 @@ fn offline_audio_loop_offset_clamp_param_nominal_clamp_and_osc_normalization() {
     assert_eq!(eval(&mut rt, "window.__r11.gainClamp"), "true|true|true");
     assert_eq!(eval(&mut rt, "window.__r11.oscNorm"), "true|true|true|true");
 }
+
+#[test]
+fn offline_audio_null_buffer_clears_acquired_and_zero_tau_target_at_start() {
+    let mut rt = page("https://audio.example/r12");
+    eval(
+        &mut rt,
+        r#"
+        window.__r12 = {};
+
+        // 1. Setting buffer = null after start() clears the acquired snapshot and renders silence;
+        //    re-assigning a non-null buffer afterwards still throws InvalidStateError.
+        var cNull = new OfflineAudioContext(1, 32, 3000);
+        var b1 = cNull.createBuffer(1, 32, 3000);
+        b1.getChannelData(0).fill(0.75);
+        var b2 = cNull.createBuffer(1, 32, 3000);
+        b2.getChannelData(0).fill(0.25);
+        var sNull = cNull.createBufferSource();
+        sNull.buffer = b1;
+        sNull.connect(cNull.destination);
+        sNull.start(0);
+        sNull.buffer = null;
+        var reassignErr = 'none';
+        try { sNull.buffer = b2; } catch (e) { reassignErr = e.name; }
+        cNull.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            var peak = 0;
+            for (var i = 0; i < d.length; i++) peak = Math.max(peak, Math.abs(d[i]));
+            window.__r12.nullBuf = [sNull.buffer === null, peak === 0, reassignErr].join('|');
+        });
+
+        // 2. setTargetAtTime(target, startTime, 0) applies target immediately at startTime
+        //    for both k-rate playbackRate and a-rate GainNode.gain.
+        var cTau = new OfflineAudioContext(1, 256, 3000);
+        var rampBuf = cTau.createBuffer(1, 256, 3000);
+        var rampCh = rampBuf.getChannelData(0);
+        for (var i = 0; i < 256; i++) rampCh[i] = i;
+        var sTau = cTau.createBufferSource();
+        sTau.buffer = rampBuf;
+        sTau.playbackRate.setTargetAtTime(0, 0, 0);
+        sTau.connect(cTau.destination);
+        sTau.start(0);
+        cTau.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            window.__r12.zeroTauKRate = [d[0], d[64], d[128], d[255]].join(',');
+        });
+
+        var cGain = new OfflineAudioContext(1, 8, 3000);
+        var oneBuf = cGain.createBuffer(1, 8, 3000);
+        oneBuf.getChannelData(0).fill(1.0);
+        var sGain = cGain.createBufferSource();
+        sGain.buffer = oneBuf;
+        var g = cGain.createGain();
+        g.gain.setValueAtTime(1.0, 0);
+        g.gain.setTargetAtTime(0.25, 2 / 3000, 0);
+        sGain.connect(g);
+        g.connect(cGain.destination);
+        sGain.start(0);
+        cGain.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            window.__r12.zeroTauARate = [d[0], d[1], d[2], d[3]].join(',');
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+    assert_eq!(eval(&mut rt, "window.__r12.nullBuf"), "true|true|InvalidStateError");
+    assert_eq!(eval(&mut rt, "window.__r12.zeroTauKRate"), "0,0,0,0");
+    assert_eq!(eval(&mut rt, "window.__r12.zeroTauARate"), "1,1,0.25,0.25");
+}

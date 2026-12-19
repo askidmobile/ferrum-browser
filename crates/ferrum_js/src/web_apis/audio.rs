@@ -72,6 +72,7 @@ enum NodeKind {
     },
     BufferSource {
         buffer: Option<ObjId>,
+        buffer_was_set: bool,
         acquired_buffer: Option<Arc<BufferSnapshot>>,
         playback_rate: ObjId,
         detune: ObjId,
@@ -578,6 +579,7 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
                 "AudioBufferSourceNode",
                 NodeKind::BufferSource {
                     buffer: None,
+                    buffer_was_set: false,
                     acquired_buffer: None,
                     playback_rate,
                     detune,
@@ -1246,6 +1248,7 @@ fn build_and_render_offline_graph(
             )),
             NodeKind::BufferSource {
                 buffer,
+                buffer_was_set,
                 acquired_buffer,
                 playback_rate,
                 detune,
@@ -1257,6 +1260,7 @@ fn build_and_render_offline_graph(
                 id,
                 NodeKind::BufferSource {
                     buffer: *buffer,
+                    buffer_was_set: *buffer_was_set,
                     acquired_buffer: acquired_buffer.clone(),
                     playback_rate: *playback_rate,
                     detune: *detune,
@@ -1290,6 +1294,7 @@ fn build_and_render_offline_graph(
                 start_offset,
                 start_duration,
                 stop_time,
+                ..
             } => {
                 let buf_meta = if let Some(snap) = acquired_buffer {
                     Some((
@@ -2029,9 +2034,9 @@ pub(super) fn install(rt: &mut JsRuntime) {
                     ));
                 }
             };
-            let (already_has_buffer, needs_acquire) = {
+            let (already_set, needs_acquire) = {
                 let NodeKind::BufferSource {
-                    buffer,
+                    buffer_was_set,
                     acquired_buffer,
                     start_time,
                     ..
@@ -2040,11 +2045,11 @@ pub(super) fn install(rt: &mut JsRuntime) {
                     return Err(rt.throw_str("TypeError: Illegal invocation"));
                 };
                 (
-                    buffer.is_some(),
+                    *buffer_was_set,
                     start_time.is_some() && acquired_buffer.is_none(),
                 )
             };
-            if already_has_buffer && new_buf.is_some() {
+            if already_set && new_buf.is_some() {
                 return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
             }
             let acquired = if needs_acquire {
@@ -2054,13 +2059,19 @@ pub(super) fn install(rt: &mut JsRuntime) {
             };
             if let NodeKind::BufferSource {
                 buffer,
+                buffer_was_set,
                 acquired_buffer,
                 ..
             } = &mut rt.web_audio.nodes.get_mut(&id).unwrap().kind
             {
                 *buffer = new_buf;
-                if acquired.is_some() {
-                    *acquired_buffer = acquired;
+                if new_buf.is_none() {
+                    *acquired_buffer = None;
+                } else {
+                    *buffer_was_set = true;
+                    if acquired.is_some() {
+                        *acquired_buffer = acquired;
+                    }
                 }
             }
             Ok(JsVal::Undefined)
