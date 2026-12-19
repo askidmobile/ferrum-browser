@@ -674,7 +674,7 @@ fn simple_cross_origin_fetch_triggers_no_options_preflight_or_viewport_hint() {
 #[test]
 fn queued_child_realm_fetch_uses_owning_realm_base_url_without_forging_cross_origin() {
     let (api_base, api_log, api_stop, api_srv) = spawn_capturing_server(|req| {
-        if req.path.starts_with("/queued/") {
+        if req.path.starts_with("/queued/") || req.path.starts_with("/main-queued/") {
             // Brief delay ensures requests 1..=6 occupy MAX_RUNNING_PER_ORIGIN so #7 and #8 wait in queue!
             thread::sleep(Duration::from_millis(40));
             return response(
@@ -698,6 +698,7 @@ fn queued_child_realm_fetch_uses_owning_realm_base_url_without_forging_cross_ori
         &format!(
             r#"
             window.__done = 0;
+            window.__mainDone = 0;
             window.__evilBlocked = false;
 
             const child = document.getElementById('child');
@@ -714,8 +715,18 @@ fn queued_child_realm_fetch_uses_owning_realm_base_url_without_forging_cross_ori
                     .then(() => {{ window.__done += 1; }});
             }}
 
-            // Mutate parent realm URL via history.pushState BEFORE queued child requests dispatch.
-            history.pushState(null, '', '/parent/mutated.html');
+            // Mutate BOTH child <base href> and parent history URL AFTER queuing.
+            // Snapshotted enqueue-time origin must still be sent for queued #7/#8!
+            baseEl.setAttribute('href', '{parent_origin}/child-dir/mutated-after-queue.html');
+            history.pushState(null, '', '/parent/before-main-queue.html');
+
+            // Also queue 8 fetches from realm 0, then mutate realm 0 URL before #7/#8 dispatch.
+            for (let i = 1; i <= 8; i++) {{
+                fetch('{api_base}/main-queued/' + i, {{ referrerPolicy: 'unsafe-url' }})
+                    .then(r => r.text())
+                    .then(() => {{ window.__mainDone += 1; }});
+            }}
+            history.pushState(null, '', '/parent/after-main-queue.html');
 
             // Security check: a cross-origin <base href> inside a child realm must NEVER forge Origin or bypass CORS.
             const evil = document.getElementById('evil');
@@ -735,6 +746,7 @@ fn queued_child_realm_fetch_uses_owning_realm_base_url_without_forging_cross_ori
     let _ = api_srv.join();
 
     assert_eq!(eval(&mut rt, "window.__done"), "8");
+    assert_eq!(eval(&mut rt, "window.__mainDone"), "8");
     assert_eq!(eval(&mut rt, "window.__evilBlocked"), "true");
 
     let reqs = api_log.lock().unwrap().clone();
@@ -752,7 +764,18 @@ fn queued_child_realm_fetch_uses_owning_realm_base_url_without_forging_cross_ori
         assert_eq!(
             req.headers.get("referer").map(String::as_str),
             Some(format!("{parent_origin}/child-dir/widget.html").as_str()),
-            "{path} (including queued #7/#8) must use owning child realm base_url, not mutated parent URL"
+            "{path} (including queued #7/#8) must preserve enqueue-time child realm base_url"
+        );
+
+        let mpath = format!("/main-queued/{i}");
+        let mreq = reqs
+            .iter()
+            .find(|r| r.path == mpath)
+            .unwrap_or_else(|| panic!("missing {mpath}"));
+        assert_eq!(
+            mreq.headers.get("referer").map(String::as_str),
+            Some(format!("{parent_origin}/parent/before-main-queue.html").as_str()),
+            "{mpath} (including queued #7/#8) must preserve enqueue-time main realm URL"
         );
     }
 
@@ -765,4 +788,133 @@ fn queued_child_realm_fetch_uses_owning_realm_base_url_without_forging_cross_ori
         Some(parent_origin),
         "cross-origin <base href> must never forge Origin header"
     );
+}
+
+#[test]
+fn child_realm_streamed_fetch_upload_preserves_realm_response_and_origin_snapshot() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let expected_referer = format!("{origin}/child-stream/init.html");
+    let expected_referer_srv = expected_referer.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+    let peer = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut preface = [0u8; 24];
+        socket.read_exact(&mut preface).unwrap();
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        // Empty server SETTINGS frame.
+        socket.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+        let mut header_block = Vec::new();
+        let mut posted = Vec::new();
+        loop {
+            let mut frame = [0u8; 9];
+            socket.read_exact(&mut frame).unwrap();
+            let len = u32::from_be_bytes([0, frame[0], frame[1], frame[2]]) as usize;
+            let mut data = vec![0u8; len];
+            socket.read_exact(&mut data).unwrap();
+            match frame[3] {
+                1 => header_block.extend_from_slice(&data),
+                0 => {
+                    posted.extend_from_slice(&data);
+                    if frame[4] & 1 != 0 {
+                        break;
+                    }
+                }
+                4 | 8 => {}
+                other => panic!("unexpected HTTP/2 frame {other}"),
+            }
+        }
+        assert_eq!(posted, b"stream-ok");
+        // HPACK literal header values appear verbatim (non-Huffman) in Ferrum's H2 encoder.
+        assert!(
+            header_block
+                .windows(expected_referer_srv.len())
+                .any(|w| w == expected_referer_srv.as_bytes()),
+            "streamed upload HEADERS must carry snapshotted child Referer '{expected_referer_srv}'"
+        );
+        assert!(
+            !header_block
+                .windows(b"after-start".len())
+                .any(|w| w == b"after-start"),
+            "streamed upload must not pick up post-fetch mutated child <base href>"
+        );
+        // Reply :status 200 (0x88) + DATA "done" with END_STREAM.
+        socket
+            .write_all(&[
+                0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88, // HEADERS (:status 200, END_HEADERS)
+                0, 0, 4, 0, 1, 0, 0, 0, 1, b'd', b'o', b'n', b'e', // DATA (END_STREAM)
+            ])
+            .unwrap();
+        let _ = socket.flush();
+        // Keep socket alive until the client finishes reading to avoid a Windows TCP RST
+        // when unread SETTINGS ACK frames remain in the server receive buffer.
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let mut rt = JsRuntime::new(
+        parse_html("<!doctype html><body><iframe id='child'></iframe></body>"),
+        Url::parse(&format!("{origin}/parent.html")).unwrap(),
+        HttpClient {
+            force_version: Some(ferrum_net::HttpVersion::Http2),
+            ..Default::default()
+        },
+    );
+    eval(
+        &mut rt,
+        &format!(
+            r#"
+            window.__streamRes = 'pending';
+            const child = document.getElementById('child');
+            const cd = child.contentDocument;
+            const cw = child.contentWindow;
+            const baseEl = cd.createElement('base');
+            baseEl.setAttribute('href', '{expected_referer}');
+            cd.head.appendChild(baseEl);
+
+            let ctrl;
+            const body = new cw.ReadableStream({{
+                start(c) {{ ctrl = c; }}
+            }});
+            cw.fetch('/upload', {{
+                method: 'POST',
+                body,
+                duplex: 'half',
+                referrerPolicy: 'unsafe-url'
+            }}).then(async r => {{
+                const text = await r.text();
+                window.__streamRes = [
+                    r instanceof cw.Response,
+                    !(r instanceof window.Response),
+                    r.status,
+                    text
+                ].join('|');
+            }}, e => {{
+                window.__streamRes = 'ERR:' + e;
+            }});
+
+            // Mutate child <base href> and parent URL BEFORE closing the stream from realm 0!
+            baseEl.setAttribute('href', '{origin}/child-stream/after-start.html');
+            history.pushState(null, '', '/parent-after-start.html');
+            setTimeout(() => {{
+                ctrl.enqueue(new Uint8Array([115,116,114,101,97,109,45,111,107])); // "stream-ok"
+                ctrl.close();
+            }}, 5);
+            "#
+        ),
+    );
+
+    let start = Instant::now();
+    while eval(&mut rt, "window.__streamRes") == "pending" {
+        assert!(
+            start.elapsed() < Duration::from_secs(7),
+            "child-realm streamed upload timed out"
+        );
+        rt.tick_timers_and_raf();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(eval(&mut rt, "window.__streamRes"), "true|true|200|done");
+    let _ = done_tx.send(());
+    peer.join().unwrap();
 }

@@ -84,6 +84,8 @@ struct Job {
     id: u64,
     blob: Option<std::rc::Rc<crate::blob::Blob>>,
     req: HttpRequest,
+    origin: ferrum_net::Url,
+    csp: Option<ferrum_net::CspPolicy>,
     credentials: Credentials,
 }
 
@@ -268,7 +270,7 @@ pub(crate) fn sync(rt: &mut JsRuntime, req: HttpRequest, credentials: Credential
     let start = Instant::now();
     let origin = realm_origin_url(rt, rt.realms.current);
     let result = if req.url.scheme == "blob" {
-        blob_response(rt, &req, resolve_blob(rt, &req).as_deref())
+        blob_response(&origin, rt.csp.as_ref(), &req, resolve_blob(rt, &req).as_deref())
     } else {
         rt.http_client
             .send_for_script(req, &origin, rt.csp.as_ref(), credentials)
@@ -288,6 +290,20 @@ pub(crate) fn enqueue(
     credentials: Credentials,
     timeout_ms: Option<u32>,
     signal: Option<ObjId>,
+) -> Result<(), String> {
+    enqueue_with_snapshot(rt, id, owner, req, credentials, timeout_ms, signal, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_with_snapshot(
+    rt: &mut JsRuntime,
+    id: u64,
+    owner: ObjId,
+    req: HttpRequest,
+    credentials: Credentials,
+    timeout_ms: Option<u32>,
+    signal: Option<ObjId>,
+    snapshot: Option<(ferrum_net::Url, Option<ferrum_net::CspPolicy>)>,
 ) -> Result<(), String> {
     if rt.requests.pending.len() >= MAX_PENDING {
         return Err("Too many pending requests".into());
@@ -314,6 +330,12 @@ pub(crate) fn enqueue(
         .map(|n| start + Duration::from_millis(u64::from(n)));
     let info = Transfer::new(&req);
     let realm = rt.heap[owner.0].realm;
+    let (origin, csp) = snapshot.unwrap_or_else(|| {
+        (
+            realm_origin_url(rt, realm),
+            rt.realms.csp_for(realm, &rt.csp).cloned(),
+        )
+    });
     rt.requests.pending.insert(
         id,
         Pending {
@@ -335,6 +357,8 @@ pub(crate) fn enqueue(
         id,
         blob: resolve_blob(rt, &req),
         req,
+        origin,
+        csp,
         credentials,
     };
     if keepalive_bytes.is_some() {
@@ -366,6 +390,8 @@ fn run_queue(rt: &mut JsRuntime) {
             id,
             blob,
             req,
+            origin,
+            csp,
             credentials,
         } = job;
         if !rt.requests.pending.contains_key(&id) {
@@ -381,7 +407,7 @@ fn run_queue(rt: &mut JsRuntime) {
         let tx = rt.requests.sender.clone();
         let waker = rt.requests.net_waker.clone();
         if req.url.scheme == "blob" {
-            let response = blob_response(rt, &req, blob.as_deref());
+            let response = blob_response(&origin, csp.as_ref(), &req, blob.as_deref());
             let _ = rt.requests.pending[&id].done.set(Instant::now());
             let _ = tx.send((id, response));
             if let Some(wake) = &waker {
@@ -390,9 +416,6 @@ fn run_queue(rt: &mut JsRuntime) {
             continue;
         }
         let client = rt.http_client.clone();
-        let realm = rt.requests.pending[&id].realm;
-        let origin = realm_origin_url(rt, realm);
-        let csp = rt.realms.csp_for(realm, &rt.csp).cloned();
         let pending = rt.requests.pending.get_mut(&id).unwrap();
         let done = pending.done.clone();
         let alive = Arc::downgrade(&pending.alive);
@@ -732,7 +755,11 @@ pub(crate) fn prepare_fetch(
 pub(crate) fn fetch(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     let parsed = match prepare_fetch(rt, args, false) {
         Ok((req, credentials, signal, Some(stream))) => {
-            let target = crate::streams::Target::Upload(Box::new(req), credentials, signal);
+            let realm = rt.realms.current;
+            let origin = realm_origin_url(rt, realm);
+            let csp = rt.realms.csp_for(realm, &rt.csp).cloned();
+            let target =
+                crate::streams::Target::Upload(Box::new(req), credentials, signal, origin, csp);
             return match crate::streams::consume(rt, stream, target) {
                 Ok(v) => Ok(v),
                 Err(e) => crate::blob::promise(rt, Err(e)),
@@ -747,6 +774,13 @@ pub(crate) fn submit(
     rt: &mut JsRuntime,
     parsed: Result<(HttpRequest, Credentials, Option<ObjId>), JsVal>,
 ) -> ObjId {
+    submit_with_snapshot(rt, parsed, None)
+}
+pub(crate) fn submit_with_snapshot(
+    rt: &mut JsRuntime,
+    parsed: Result<(HttpRequest, Credentials, Option<ObjId>), JsVal>,
+    snapshot: Option<(ferrum_net::Url, Option<ferrum_net::CspPolicy>)>,
+) -> ObjId {
     let p = rt.create_promise(PromiseState::Pending);
     let id = rt.requests.next_id();
     let result = parsed.and_then(|(req, credentials, signal)| {
@@ -756,7 +790,8 @@ pub(crate) fn submit(
         if req.same_origin_only && req.url.scheme != "blob" && !rt.base_url.same_origin(&req.url) {
             return Err(rt.throw_str("TypeError: Cross-origin request"));
         }
-        enqueue(rt, id, p, req, credentials, None, signal).map_err(|e| rt.throw_str(e))
+        enqueue_with_snapshot(rt, id, p, req, credentials, None, signal, snapshot)
+            .map_err(|e| rt.throw_str(e))
     });
     if let Err(e) = result {
         rt.settle_promise(p, e, true);
@@ -773,7 +808,8 @@ pub(crate) fn beacon(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsV
         .ok()
         .filter(|u| !u.includes_credentials() && matches!(u.scheme.as_str(), "http" | "https"))
         .ok_or_else(|| rt.throw_str("TypeError: Invalid beacon URL"))?;
-    let mut req = HttpRequest::subresource_get(url, &rt.base_url);
+    let initiator = realm_origin_url(rt, rt.realms.current);
+    let mut req = HttpRequest::subresource_get(url, &initiator);
     req.method = "POST".into();
     req.keepalive = true;
     if let Some(body) = args.get(1) {
@@ -799,13 +835,18 @@ fn resolve_blob(rt: &JsRuntime, req: &HttpRequest) -> Option<std::rc::Rc<crate::
     }
     crate::media::lookup_blob(rt, &req.url.to_string())
 }
-fn blob_response(rt: &JsRuntime, req: &HttpRequest, blob: Option<&crate::blob::Blob>) -> Response {
+fn blob_response(
+    origin: &ferrum_net::Url,
+    csp: Option<&ferrum_net::CspPolicy>,
+    req: &HttpRequest,
+    blob: Option<&crate::blob::Blob>,
+) -> Response {
     let blob = blob.ok_or("Unknown or revoked object URL")?;
     if req.method != "GET" {
         return Err("Object URLs only allow GET".into());
     }
-    if let Some(policy) = &rt.csp
-        && !policy.allows_url("connect-src", &rt.base_url, &req.url)
+    if let Some(policy) = csp
+        && !policy.allows_url("connect-src", origin, &req.url)
     {
         return Err("Blocked by Content Security Policy".into());
     }

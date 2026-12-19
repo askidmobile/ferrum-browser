@@ -462,16 +462,15 @@ impl HttpClient {
             push("Sec-Fetch-Storage-Access", "active");
         }
         // WICG User-Agent Client Hints §3.1: send only the three low-entropy
-        // headers, and only over HTTPS (never on insecure HTTP or unsolicited
-        // high-entropy / deprecated hints).
-        if req.url.is_https() {
+        // headers over HTTPS when advertising a Ferrum User-Agent (never on
+        // insecure HTTP, non-Ferrum custom UAs, or unsolicited high-entropy hints).
+        if req.url.is_https()
+            && let Some(major) = ferrum_ua_major(&self.user_agent)
+        {
             if !has("sec-ch-ua") {
                 push(
                     "Sec-CH-UA",
-                    &format!(
-                        "\"Not.A/Brand\";v=\"99\", \"Ferrum\";v=\"{}\"",
-                        crate::http::FERRUM_MAJOR_VERSION
-                    ),
+                    &format!("\"Not.A/Brand\";v=\"99\", \"Ferrum\";v=\"{major}\""),
                 );
             }
             if !has("sec-ch-ua-mobile") {
@@ -835,6 +834,18 @@ impl HttpClient {
     }
 }
 
+fn ferrum_ua_major(user_agent: &str) -> Option<&str> {
+    for token in user_agent.split_ascii_whitespace() {
+        if let Some(rest) = token.strip_prefix("Ferrum/") {
+            let major = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+            if !major.is_empty() {
+                return Some(major);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod identity_and_metadata_tests {
     use super::*;
@@ -902,6 +913,40 @@ mod identity_and_metadata_tests {
                 !lower.starts_with("sec-ch-") && lower != "device-memory",
                 "Insecure HTTP request must not send client hint header {k}"
             );
+        }
+
+        // Custom Ferrum/<major> UA aligns Sec-CH-UA brand major version.
+        let mut custom_ferrum = HttpClient::new();
+        custom_ferrum.user_agent =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Ferrum/2.7.1".into();
+        let custom_ferrum_fields = custom_ferrum.request_fields(&https_req).unwrap();
+        assert_eq!(
+            field(&custom_ferrum_fields, "sec-ch-ua"),
+            Some("\"Not.A/Brand\";v=\"99\", \"Ferrum\";v=\"2\"")
+        );
+        assert_eq!(field(&custom_ferrum_fields, "sec-ch-ua-mobile"), Some("?0"));
+        assert_eq!(
+            field(&custom_ferrum_fields, "sec-ch-ua-platform"),
+            Some("\"Windows\"")
+        );
+
+        // Non-Ferrum or malformed custom UAs omit automatic Sec-CH-UA* on HTTPS.
+        for custom_ua in [
+            "CustomClient/1.0",
+            "NotFerrum/2.0",
+            "Mozilla/5.0 Ferrum/",
+            "Mozilla/5.0 Ferrum/dev",
+        ] {
+            let mut custom_client = HttpClient::new();
+            custom_client.user_agent = custom_ua.into();
+            let custom_fields = custom_client.request_fields(&https_req).unwrap();
+            for (k, _) in &custom_fields {
+                let lower = k.to_ascii_lowercase();
+                assert!(
+                    !lower.starts_with("sec-ch-") && lower != "device-memory",
+                    "Custom UA '{custom_ua}' must not emit automatic client hint {k}"
+                );
+            }
         }
     }
 
