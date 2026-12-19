@@ -1823,3 +1823,54 @@ fn infinite_waapi_display_animation_is_not_culled_during_display_none_phase() {
     );
     app.shutdown();
 }
+
+#[test]
+fn offscreen_animated_box_shadow_from_none_is_not_culled() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;background:#ffffff;}
+        @keyframes castshadow {
+            0%   { box-shadow: none; }
+            40%  { box-shadow: none; }
+            50%  { box-shadow: -2000px 0 0 0 rgb(239, 68, 68); }
+            100% { box-shadow: -2000px 0 0 0 rgb(239, 68, 68); }
+        }
+        #caster{
+            position:absolute;left:2000px;top:20px;width:40px;height:40px;
+            background:#3b82f6;
+            animation:castshadow 240ms linear infinite;
+        }
+    </style></head><body>
+        <div id="caster"></div>
+    </body></html>"#;
+    let (mut app, mut win, vp) = open_isolated(html, 200, 120);
+    app.set_reduced_motion(ReducedMotionPreference::Off);
+    let mut fonts = FontSystem::new();
+    let mut painter = Painter::new(200, 120);
+    app.tick(&mut win);
+    app.cur_tab_mut().paint(&mut painter, &mut fonts, vp, false);
+
+    // During the initial `box-shadow: none` phase, the offscreen element must NOT
+    // be culled so its later `-2000px` shadow visibly paints into the viewport.
+    let mut saw_shadow = false;
+    let mut storage = BrowserStorage::in_memory();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(600) {
+        app.cur_tab_mut().js.as_mut().unwrap().acknowledge_animation();
+        let _ = app.cur_tab_mut().tick_input(&mut storage);
+        assert!(
+            app.cur_tab().js.as_ref().unwrap().animation_changed(),
+            "offscreen infinite box-shadow animation starting from none must NOT be culled"
+        );
+        app.cur_tab_mut().paint(&mut painter, &mut fonts, vp, false);
+        if painter.pixels[40 * 200 + 20] == 0xFF_EF_44_44 {
+            saw_shadow = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    assert!(
+        saw_shadow,
+        "offscreen element's animated box-shadow must visibly paint into the viewport"
+    );
+    app.shutdown();
+}

@@ -790,7 +790,14 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
     // Offscreen culling is only sound when the animated target (and any
     // descendants / pseudo-elements affected by the animation) cannot paint
     // outside `box_target`'s own border box into the visible viewport.
-    if tree.node_has_filter_in_chain(box_target) {
+    // Animated `box-shadow` / `filter` can project arbitrary outset paint
+    // into the viewport on later keyframes even when starting from `none`.
+    if tree.node_has_filter_in_chain(box_target)
+        || effect_animates_property(e, "box-shadow")
+        || effect_animates_property(e, "-webkit-box-shadow")
+        || effect_animates_property(e, "filter")
+        || effect_animates_property(e, "-webkit-filter")
+    {
         return false;
     }
     let paints_within_box = if e.pseudo != PseudoTarget::None {
@@ -802,7 +809,7 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
         !tree.node_has_outset_paint(box_target)
     } else {
         style.after_positioned.is_none()
-            && style.display != ferrum_css::Display::ListItem
+            && !style.display.is_list_item()
             && tree.node_is_leaf_or_clipped(box_target)
     };
     if !paints_within_box {
