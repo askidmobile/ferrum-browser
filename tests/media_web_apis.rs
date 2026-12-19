@@ -2976,3 +2976,67 @@ fn offline_audio_param_same_timestamp_interleaved_events() {
         "1,3,3|1,3,3|0,10,16.32"
     );
 }
+
+#[test]
+fn offline_audio_biquad_gain_uses_w3c_nominal_range() {
+    let mut rt = page("https://audio.example/r28");
+    eval(
+        &mut rt,
+        r#"
+        window.__r28 = {};
+        function renderLowshelf(gainDb) {
+            var ctx = new OfflineAudioContext(1, 512, 48000);
+            var buf = ctx.createBuffer(1, 512, 48000);
+            buf.getChannelData(0).fill(1.0);
+            var src = ctx.createBufferSource();
+            src.buffer = buf;
+            var f = ctx.createBiquadFilter();
+            f.type = 'lowshelf';
+            f.frequency.value = 3000;
+            f.gain.value = gainDb;
+            src.connect(f).connect(ctx.destination);
+            src.start(0);
+            return ctx.startRendering().then(function(out) {
+                return {
+                    minV: f.gain.minValue,
+                    maxV: f.gain.maxValue,
+                    tail: out.getChannelData(0)[511]
+                };
+            });
+        }
+        // Extreme negative peaking gain (-20000 dB) must stay finite (no Inf/NaN).
+        var ctxPeak = new OfflineAudioContext(1, 64, 48000);
+        var bufP = ctxPeak.createBuffer(1, 64, 48000);
+        bufP.getChannelData(0).fill(1.0);
+        var srcP = ctxPeak.createBufferSource();
+        srcP.buffer = bufP;
+        var fP = ctxPeak.createBiquadFilter();
+        fP.type = 'peaking';
+        fP.frequency.value = 1000;
+        fP.gain.value = -20000;
+        srcP.connect(fP).connect(ctxPeak.destination);
+        srcP.start(0);
+
+        Promise.all([
+            renderLowshelf(-60),
+            renderLowshelf(60),
+            ctxPeak.startRendering()
+        ]).then(function(res) {
+            var rNeg = res[0], rPos = res[1], pOut = res[2].getChannelData(0);
+            var peakAllFinite = true;
+            for (var i = 0; i < pOut.length; i++) {
+                if (!Number.isFinite(pOut[i])) peakAllFinite = false;
+            }
+            window.__r28.res = [
+                rNeg.minV < -3.4e38,
+                rNeg.maxV > 1541.2 && rNeg.maxV < 1541.3,
+                Math.abs(rNeg.tail - 0.001) < 1e-4,
+                Math.abs(rPos.tail - 1000.0) < 1.0,
+                peakAllFinite
+            ].join('|');
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+    assert_eq!(eval(&mut rt, "window.__r28.res"), "true|true|true|true|true");
+}

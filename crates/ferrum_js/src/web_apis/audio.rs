@@ -751,12 +751,13 @@ fn make_audio_node_into(
                 false,
                 true,
             );
+            let biquad_gain_max = 40.0 * flt_max.log10();
             let gain = make_audio_param(
                 rt,
                 ctx_id,
                 0.0,
-                -40.0,
-                40.0,
+                -flt_max,
+                biquad_gain_max,
                 AutomationRate::ARate,
                 false,
                 true,

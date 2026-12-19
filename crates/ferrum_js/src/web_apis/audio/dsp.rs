@@ -1497,12 +1497,12 @@ fn biquad_coeffs(
             let q = q.max(1e-6);
             let alpha = sin_w / (2.0 * q);
             (
-                1.0 + alpha * a_lin,
-                -2.0 * cos_w,
-                1.0 - alpha * a_lin,
-                1.0 + alpha / a_lin,
-                -2.0 * cos_w,
-                1.0 - alpha / a_lin,
+                a_lin + alpha * a_lin * a_lin,
+                -2.0 * cos_w * a_lin,
+                a_lin - alpha * a_lin * a_lin,
+                a_lin + alpha,
+                -2.0 * cos_w * a_lin,
+                a_lin - alpha,
             )
         }
         FilterType::Notch => {
