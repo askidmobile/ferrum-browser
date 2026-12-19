@@ -238,6 +238,18 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
             type: 'file',
             video: { contentType: 'video/ogg; codecs="theora"', width: 640, height: 360, bitrate: 800000, framerate: 24 }
         }));
+        recordInfo('appOggAudio', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            audio: { contentType: 'application/ogg; codecs="vorbis"' }
+        }));
+        recordInfo('appMp4Video', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            video: { contentType: 'application/mp4; codecs="avc1.42E01E"', width: 640, height: 360, bitrate: 800000, framerate: 24 }
+        }));
+        expectTypeError('appMultiCodec', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            video: { contentType: 'application/ogg; codecs="theora, vorbis"', width: 640, height: 360, bitrate: 800000, framerate: 24 }
+        }));
         recordInfo('drmUnsupported', navigator.mediaCapabilities.decodingInfo({
             type: 'media-source',
             video: { contentType: 'video/webm; codecs="vp09.00.10.08"', width: 1280, height: 720, bitrate: 2000000, framerate: 30 },
@@ -306,6 +318,7 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
         "badChannels",
         "badSampleRate",
         "ksEmpty",
+        "appMultiCodec",
     ] {
         assert_eq!(
             eval(&mut rt, &format!("results.{key}")),
@@ -322,6 +335,14 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
     );
     assert_eq!(
         eval(&mut rt, "results.theoraUnsupported"),
+        "false,false,false,true"
+    );
+    assert_eq!(
+        eval(&mut rt, "results.appOggAudio"),
+        "false,false,false,true"
+    );
+    assert_eq!(
+        eval(&mut rt, "results.appMp4Video"),
         "false,false,false,true"
     );
     assert_eq!(

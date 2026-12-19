@@ -109,7 +109,7 @@ fn validate_media_mime(raw: &str, expected_type: &str) -> bool {
         || sub.is_empty()
         || !ty.bytes().all(is_mime_token_byte)
         || !sub.bytes().all(is_mime_token_byte)
-        || !ty.eq_ignore_ascii_case(expected_type)
+        || !(ty.eq_ignore_ascii_case(expected_type) || ty.eq_ignore_ascii_case("application"))
     {
         return false;
     }
