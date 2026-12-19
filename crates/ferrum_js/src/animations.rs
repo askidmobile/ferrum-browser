@@ -581,16 +581,17 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
     let (Some(tree), Some(style)) = (rt.view.layout.as_ref(), rt.view.styles.get(&target)) else {
         return false;
     };
-    // Never cull layout/transform animations on targets directly observed by an
-    // active ResizeObserver or IntersectionObserver (pseudo-elements do not move
-    // the originating DOM element's observed box).
+    // Never cull layout/transform animations on targets that affect any element
+    // observed by an active ResizeObserver or IntersectionObserver (including
+    // observed descendants or IntersectionObserver roots, even under `opacity: 0`
+    // or `visibility: hidden`).
     let animates_transform = effect_animates_transform(e);
     let affects_geometry =
         e.pseudo == PseudoTarget::None && (animates_transform || effect_needs_layout(rt, e));
     if affects_geometry && !rt.view.observers.active.is_empty() {
         for &obs_id in &rt.view.observers.active {
             if let ObjectKind::LayoutObserver(o) = &rt.heap[obs_id.0].kind
-                && o.observes(target)
+                && o.observes_subtree(&rt.doc, target)
             {
                 return false;
             }

@@ -1584,3 +1584,42 @@ fn invisible_layout_animation_still_moves_visible_sibling() {
     );
     app.shutdown();
 }
+
+#[test]
+fn opacity_zero_parent_transform_still_triggers_child_intersection_observer() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;background:#ffffff;}
+        @keyframes slide { 0% { transform: translateX(-300px); } 50% { transform: translateX(40px); } 100% { transform: translateX(-300px); } }
+        #parent{position:fixed;top:20px;left:0;width:80px;height:80px;opacity:0;
+                animation:slide 200ms linear infinite;}
+        #child{width:60px;height:60px;}
+    </style></head><body>
+        <div id="parent"><div id="child"></div></div>
+        <script>
+            window.__seenIn = false;
+            new IntersectionObserver(entries => {
+                for (const e of entries) {
+                    if (e.isIntersecting) window.__seenIn = true;
+                }
+            }).observe(document.getElementById('child'));
+        </script>
+    </body></html>"#;
+    let (mut app, mut win, _vp) = open_isolated(html, 260, 200);
+    app.set_reduced_motion(ReducedMotionPreference::Off);
+    let mut fonts = FontSystem::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(450) {
+        app.tick(&mut win);
+        app.cur_tab_mut().ensure_layout(&mut fonts);
+        if eval(&mut app, "String(window.__seenIn)") == "true" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    assert_eq!(
+        eval(&mut app, "String(window.__seenIn)"),
+        "true",
+        "IntersectionObserver on a child of an opacity:0 transform-animated parent must observe it crossing into the viewport"
+    );
+    app.shutdown();
+}

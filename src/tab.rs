@@ -11468,4 +11468,60 @@ mod scroll_blit_tests {
             "busy rAF should have executed during the scroll loop"
         );
     }
+
+    #[test]
+    fn round_robin_worker_delivery_prevents_starvation_during_scroll() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;height:4000px;background:#fff;}
+        </style></head><body>
+            <script>
+                window.__w1 = 0;
+                window.__w2 = 0;
+                const noisy = new Worker(URL.createObjectURL(new Blob([
+                    "for (let i = 0; i < 64; i++) self.postMessage(i);"
+                ], { type: 'application/javascript' })));
+                noisy.onmessage = () => { window.__w1++; };
+                const peer = new Worker(URL.createObjectURL(new Blob([
+                    "self.postMessage('peer-ok');"
+                ], { type: 'application/javascript' })));
+                peer.onmessage = e => { if (e.data === 'peer-ok') window.__w2++; };
+            </script>
+        </body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/rr-workers-scroll").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 400.0, height: 300.0 };
+        let mut tab = Tab::empty(86, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        tab.ensure_layout(&mut fonts);
+
+        // Let both worker threads enqueue their output before the first budgeted scroll tick.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let read_usize = |tab: &mut Tab, expr: &str| -> usize {
+            let js = tab.js.as_mut().unwrap();
+            let v = js.eval_script(expr).unwrap();
+            js.val_to_string(&v).parse().unwrap()
+        };
+        let mut saw_peer_before_noisy_finished = false;
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(3) {
+            tab.scroll_at(vp, 100.0, 100.0, 0.0, 20.0);
+            let _ = tab.tick_input(&mut storage);
+            let w1 = read_usize(&mut tab, "String(window.__w1)");
+            let w2 = read_usize(&mut tab, "String(window.__w2)");
+            if w2 >= 1 && w1 < 64 {
+                saw_peer_before_noisy_finished = true;
+                break;
+            }
+            if w2 >= 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            saw_peer_before_noisy_finished,
+            "round-robin budgeted worker drain must deliver second worker's message before noisy first worker drains all 64 messages"
+        );
+    }
 }

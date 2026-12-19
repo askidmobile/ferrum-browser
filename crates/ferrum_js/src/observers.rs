@@ -15,6 +15,8 @@ pub(crate) struct Observations {
     pub dirty: bool,
     /// Scroll offsets or IntersectionObserver registration changed (box sizes unchanged).
     pub scroll_dirty: bool,
+    /// Round-robin cursor so budgeted scroll frames never starve later observers.
+    rr_cursor: usize,
 }
 impl Observations {
     pub fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
@@ -124,8 +126,40 @@ pub struct Observer {
 
 impl Observer {
     #[inline]
-    pub(crate) fn observes(&self, node: NodeId) -> bool {
-        self.targets.iter().any(|t| t.node == node)
+    /// Returns `true` when this observer observes `ancestor` itself, any
+    /// descendant of `ancestor` (including across shadow/slot trees), or uses
+    /// `ancestor` / a descendant as its `IntersectionObserver` root.
+    pub(crate) fn observes_subtree(&self, doc: &ferrum_html::Document, ancestor: NodeId) -> bool {
+        let has_shadows = doc.has_shadow_trees();
+        let is_within = |mut cur: NodeId| -> bool {
+            if cur == ancestor {
+                return true;
+            }
+            if has_shadows {
+                return doc.event_path(cur, true).contains(&ancestor);
+            }
+            let mut hops = 0usize;
+            while let Some(p) = doc.nodes.get(cur.0).and_then(|n| n.parent) {
+                if p == ancestor {
+                    return true;
+                }
+                hops += 1;
+                if hops >= 256 {
+                    return false;
+                }
+                cur = p;
+            }
+            false
+        };
+        if self
+            .intersection
+            .as_ref()
+            .and_then(|i| i.root)
+            .is_some_and(is_within)
+        {
+            return true;
+        }
+        self.targets.iter().any(|t| is_within(t.node))
     }
 }
 fn receiver(rt: &mut JsRuntime, this: &JsVal) -> Result<ObjId, JsVal> {
@@ -614,7 +648,15 @@ fn broadcast(
     }
     let mut ran = false;
     let mut deferred = false;
-    for (obs_realm, id, callback) in callbacks {
+    let n_cb = callbacks.len();
+    let start = if deadline.is_some() && n_cb > 1 {
+        rt.view.observers.rr_cursor % n_cb
+    } else {
+        0
+    };
+    for step in 0..n_cb {
+        let idx = (start + step) % n_cb;
+        let (obs_realm, id, callback) = callbacks[idx];
         if crate::interrupt::requested() {
             break;
         }
@@ -631,6 +673,9 @@ fn broadcast(
         }
         if !matches!(&rt.heap[id.0].kind, ObjectKind::LayoutObserver(o) if !o.pending.is_empty()) {
             continue;
+        }
+        if deadline.is_some() && n_cb > 1 {
+            rt.view.observers.rr_cursor = (idx + 1) % n_cb;
         }
         rt.with_realm(obs_realm, |rt| {
             let this = JsVal::Object(id);
