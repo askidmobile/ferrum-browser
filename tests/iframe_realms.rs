@@ -747,12 +747,19 @@ fn child_location_navigation_handoff_reload_hash_and_errors() {
             }
             window.__f3Href = f3.contentWindow.location.href;
             window.__f3Hash = f3.contentWindow.location.hash;
+            window.__syncHashCount = window.__hashLog.length;
         })();
         "#,
     );
     assert_eq!(
-        page.eval("window.__f3Href + '|' + window.__f3Hash + '|' + window.__badUrlErr + '|' + window.__hashLog.join(',')"),
-        "about:blank#part2|#part2|SyntaxError|about:blank->about:blank#part1,about:blank#part1->about:blank#part2"
+        page.eval("window.__f3Href + '|' + window.__f3Hash + '|' + window.__badUrlErr + '|' + window.__syncHashCount"),
+        "about:blank#part2|#part2|SyntaxError|0",
+        "location.assign/hash must update Location synchronously while queuing hashchange for a later task"
+    );
+    page.tick();
+    assert_eq!(
+        page.eval("window.__hashLog.join(',')"),
+        "about:blank->about:blank#part1,about:blank#part1->about:blank#part2"
     );
 
     // 2. location.reload() on srcdoc replaces realm and re-runs inline script.
@@ -8501,5 +8508,230 @@ fn discarding_child_iframe_revokes_child_created_blob_urls_and_reclaims_realm() 
         rt.live_realm_count(),
         1,
         "revoking the remaining parent-owned Blob URL must allow GC to reclaim f2's realm"
+    );
+}
+
+#[test]
+fn child_readable_stream_internal_reactions_use_child_realm_prototypes() {
+    let mut rt = runtime("<!doctype html><body><iframe id=\"f\"></iframe></body>");
+
+    rt.eval_script(
+        r#"
+        const f = document.getElementById('f');
+        const cw = f.contentWindow;
+        window.__fromRes = 'pending';
+        window.__iterRes = 'pending';
+        window.__pullRes = 'pending';
+        window.__crossRes = 'pending';
+
+        // 1. ReadableStream.from([1]).getReader().read() entirely inside child realm.
+        cw.eval(`
+            ReadableStream.from([1, 2]).getReader().read().then(r => {
+                parent.__fromRes = [
+                    r.value,
+                    r.done,
+                    r instanceof Object,
+                    !(r instanceof parent.Object),
+                ].join(',');
+            });
+        `);
+
+        // 2. Async iterator values().next() inside child realm.
+        cw.eval(`
+            ReadableStream.from([42]).values().next().then(r => {
+                parent.__iterRes = [
+                    r.value,
+                    r.done,
+                    r instanceof Object,
+                    !(r instanceof parent.Object),
+                ].join(',');
+            });
+        `);
+
+        // 3. Underlying source async pull() inside child realm.
+        cw.eval(`
+            new ReadableStream({
+                pull(c) {
+                    return Promise.resolve().then(() => {
+                        c.enqueue('ok');
+                        c.close();
+                    });
+                }
+            }).getReader().read().then(r => {
+                parent.__pullRes = [
+                    r.value,
+                    r.done,
+                    r instanceof Object,
+                    !(r instanceof parent.Object),
+                ].join(',');
+            });
+        `);
+
+        // 4. Child reader reading from a parent stream must still construct { value, done } in reader's realm.
+        const parentStream = ReadableStream.from([7]);
+        new cw.ReadableStreamDefaultReader(parentStream).read().then(r => {
+            window.__crossRes = [
+                r.value,
+                r.done,
+                r instanceof cw.Object,
+                !(r instanceof window.Object),
+            ].join(',');
+        });
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 8);
+
+    assert_eq!(
+        eval(&mut rt, "window.__fromRes"),
+        "1,false,true,true",
+        "ReadableStream.from().getReader().read() in a child iframe must allocate {{ value, done }} in the child realm"
+    );
+    assert_eq!(
+        eval(&mut rt, "window.__iterRes"),
+        "42,false,true,true",
+        "ReadableStream.values().next() in a child iframe must allocate its result in the child realm"
+    );
+    assert_eq!(
+        eval(&mut rt, "window.__pullRes"),
+        "ok,false,true,true",
+        "async pull() stream reactions in a child iframe must execute in the stream's realm"
+    );
+    assert_eq!(
+        eval(&mut rt, "window.__crossRes"),
+        "7,false,true,true",
+        "cross-realm ReadableStreamDefaultReader.read() must allocate {{ value, done }} in the reader's realm"
+    );
+}
+
+#[test]
+fn child_location_hash_and_assign_queue_hashchange_asynchronously() {
+    let mut rt = runtime("<!doctype html><body><iframe id=\"f\"></iframe><iframe id=\"f2\"></iframe></body>");
+
+    rt.eval_script(
+        r#"
+        const f = document.getElementById('f');
+        const cw = f.contentWindow;
+        cw.__events = [];
+        cw.addEventListener('hashchange', (e) => {
+            cw.__events.push(
+                'hash:' + e.oldURL + '->' + e.newURL + ':' + (e instanceof cw.Event) + ':' + !(e instanceof window.Event)
+            );
+        });
+
+        // 1. location.hash assignment updates Location synchronously and queues hashchange asynchronously.
+        cw.__events.push('before:' + cw.location.hash);
+        cw.location.hash = '#alpha';
+        cw.__events.push('after-hash:' + cw.location.hash);
+        cw.location.assign('#beta');
+        cw.__events.push('after-assign:' + cw.location.hash);
+        cw.location.replace('about:blank#gamma');
+        cw.__events.push('after-replace:' + cw.location.hash);
+        window.__syncLog = cw.__events.join('|');
+
+        // 2. Removing an iframe before its queued hashchange task runs cancels delivery cleanly.
+        const f2 = document.getElementById('f2');
+        const cw2 = f2.contentWindow;
+        window.__detachedHash = 0;
+        cw2.addEventListener('hashchange', () => { window.__detachedHash++; });
+        cw2.location.hash = '#drop';
+        f2.remove();
+        "#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        eval(&mut rt, "window.__syncLog"),
+        "before:|after-hash:#alpha|after-assign:#beta|after-replace:#gamma",
+        "child location.hash, assign(#...), and replace(about:blank#...) must NOT dispatch hashchange synchronously"
+    );
+
+    tick_rt(&mut rt, 5);
+    assert_eq!(
+        eval(&mut rt, "document.getElementById('f').contentWindow.__events.join('|')"),
+        "before:|after-hash:#alpha|after-assign:#beta|after-replace:#gamma|hash:about:blank->about:blank#alpha:true:true|hash:about:blank#alpha->about:blank#beta:true:true|hash:about:blank#beta->about:blank#gamma:true:true",
+        "queued child hashchange events must fire in order on the next task with child Event prototype"
+    );
+    assert_eq!(
+        eval(&mut rt, "String(window.__detachedHash)"),
+        "0",
+        "queued hashchange for a removed iframe must not fire after teardown"
+    );
+}
+
+#[test]
+fn discarding_child_iframe_cancels_pending_indexeddb_opens_and_blocks_inactive_work() {
+    let mut rt = runtime("<!doctype html><body><iframe id=\"f1\"></iframe><iframe id=\"f2\"></iframe></body>");
+
+    rt.eval_script(
+        r#"
+        window.__cbLog = [];
+
+        // f1 opens a database and is removed BEFORE the open job runs on the next tick.
+        (() => {
+            const f1 = document.getElementById('f1');
+            const cw1 = f1.contentWindow;
+            const req = cw1.indexedDB.open('discarded_before_open_db', 1);
+            req.onupgradeneeded = () => window.__cbLog.push('f1-upgrade');
+            req.onsuccess = () => window.__cbLog.push('f1-success');
+            req.onerror = () => window.__cbLog.push('f1-error');
+            f1.remove();
+        })();
+
+        // Retain f2's IDBFactory across removal to verify inactive realms cannot start new DB work.
+        const f2 = document.getElementById('f2');
+        window.__detachedIdb = f2.contentWindow.indexedDB;
+        f2.remove();
+
+        window.__openErr = 'none';
+        try {
+            window.__detachedIdb.open('after_detach_db', 1);
+        } catch (e) {
+            window.__openErr = e.name;
+        }
+        window.__delErr = 'none';
+        try {
+            window.__detachedIdb.deleteDatabase('after_detach_db');
+        } catch (e) {
+            window.__delErr = e.name;
+        }
+        window.__listErr = 'pending';
+        window.__detachedIdb.databases().then(
+            () => { window.__listErr = 'resolved'; },
+            (e) => { window.__listErr = e.name; }
+        );
+        "#,
+    )
+    .unwrap();
+
+    tick_rt(&mut rt, 12);
+    rt.collect_garbage();
+
+    assert_eq!(
+        eval(&mut rt, "window.__cbLog.join(',')"),
+        "",
+        "pending indexedDB.open() in a removed iframe must be canceled and must not fire upgradeneeded/success"
+    );
+    assert_eq!(
+        eval(&mut rt, "window.__openErr + '|' + window.__delErr + '|' + window.__listErr"),
+        "InvalidStateError|InvalidStateError|InvalidStateError",
+        "detached child IDBFactory must reject new open/deleteDatabase/databases calls with InvalidStateError"
+    );
+
+    // Confirm neither discarded database was created in the shared origin catalog.
+    rt.eval_script(
+        r#"
+        window.__parentDbs = 'pending';
+        indexedDB.databases().then(list => {
+            window.__parentDbs = list.map(d => d.name).sort().join(',');
+        });
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 8);
+    assert_eq!(
+        eval(&mut rt, "window.__parentDbs"),
+        "",
+        "canceled child indexedDB.open() must not create a database visible in the parent catalog"
     );
 }

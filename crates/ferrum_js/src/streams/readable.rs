@@ -453,7 +453,8 @@ fn pair(rt: &mut JsRuntime, reader: ObjId, v: JsVal, done: bool) -> JsVal {
         rt.set_prop_raw(o, "done", JsVal::Bool(done));
         JsVal::Object(o)
     } else {
-        result_object(rt, v, done)
+        let realm = rt.heap.get(reader.0).map_or(rt.realms.current, |o| o.realm);
+        rt.with_realm(realm, |rt| result_object(rt, v, done))
     }
 }
 pub(super) fn outcome(rt: &JsRuntime, r: ObjId) -> Option<ResultVal> {

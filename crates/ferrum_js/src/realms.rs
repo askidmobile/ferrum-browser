@@ -358,6 +358,7 @@ pub(crate) struct RealmTable {
     next_nav_seq: u64,
     pending_messages: VecDeque<InHeapMessage>,
     pending_history: VecDeque<(RealmId, i32)>,
+    pending_hashchanges: VecDeque<(RealmId, String, String)>,
     pending_resizes: VecDeque<RealmId>,
     active_child_count: usize,
 }
@@ -378,6 +379,7 @@ impl Default for RealmTable {
             next_nav_seq: 0,
             pending_messages: VecDeque::new(),
             pending_history: VecDeque::new(),
+            pending_hashchanges: VecDeque::new(),
             pending_resizes: VecDeque::new(),
             active_child_count: 0,
         }
@@ -616,6 +618,7 @@ impl RealmTable {
         !self.pending_nav_seq.is_empty()
             || !self.pending_messages.is_empty()
             || !self.pending_history.is_empty()
+            || !self.pending_hashchanges.is_empty()
             || !self.pending_resizes.is_empty()
             || self.has_pending_child_scripts()
     }
@@ -1032,11 +1035,18 @@ impl RealmTable {
         }
     }
 
+    pub(crate) fn queue_hashchange(&mut self, realm: RealmId, old_url: String, new_url: String) {
+        if self.pending_hashchanges.len() < MAX_IN_HEAP_MESSAGES {
+            self.pending_hashchanges.push_back((realm, old_url, new_url));
+        }
+    }
+
     pub(crate) fn active_realm_ids(&self) -> Vec<RealmId> {
         self.active_realms().collect()
     }
 
     pub(crate) fn mark_lifecycle_open(&mut self, realm: RealmId) {
+        self.pending_hashchanges.retain(|(r, _, _)| *r != realm);
         if let Some(Some(slot)) = self.slots.get_mut(realm as usize) {
             slot.meta.dcl_completed = false;
             slot.meta.load_completed = false;
@@ -1924,6 +1934,7 @@ fn detach_realm_by_id(rt: &mut JsRuntime, realm: RealmId, frame: Option<NodeId>)
         saved.web_faces.clear();
     }
     rt.realms.pending_history.retain(|(r, _)| *r != realm);
+    rt.realms.pending_hashchanges.retain(|(r, _, _)| *r != realm);
     rt.realms.pending_resizes.retain(|&r| r != realm);
 }
 
@@ -3291,11 +3302,8 @@ pub(crate) fn navigate_location_with_referrer(
             set_child_doc_url(rt, realm, new_url.clone());
             rt.with_realm(realm, |rt| {
                 rt.record_child_fragment(&current_url, &new_url, replace);
-                let ev = crate::events::create(rt, "hashchange", true);
-                rt.set_prop_raw(ev, "oldURL", JsVal::str(&current_url));
-                rt.set_prop_raw(ev, "newURL", JsVal::str(&new_url));
-                crate::events::dispatch_dom(rt, None, ev);
             });
+            rt.realms.queue_hashchange(realm, current_url, new_url);
         }
         return Ok(());
     }
@@ -3310,11 +3318,8 @@ pub(crate) fn navigate_location_with_referrer(
                 set_child_doc_url(rt, realm, new_url.clone());
                 rt.with_realm(realm, |rt| {
                     rt.record_child_fragment(&current_url, &new_url, replace);
-                    let ev = crate::events::create(rt, "hashchange", true);
-                    rt.set_prop_raw(ev, "oldURL", JsVal::str(&current_url));
-                    rt.set_prop_raw(ev, "newURL", JsVal::str(&new_url));
-                    crate::events::dispatch_dom(rt, None, ev);
                 });
+                rt.realms.queue_hashchange(realm, current_url, new_url);
             }
             return Ok(());
         }
@@ -3428,11 +3433,8 @@ pub(crate) fn location_set_prop(
             set_child_doc_url(rt, realm, target.clone());
             rt.with_realm(realm, |rt| {
                 rt.record_child_fragment(&current, &target, false);
-                let ev = crate::events::create(rt, "hashchange", true);
-                rt.set_prop_raw(ev, "oldURL", JsVal::str(&current));
-                rt.set_prop_raw(ev, "newURL", JsVal::str(&target));
-                crate::events::dispatch_dom(rt, None, ev);
             });
+            rt.realms.queue_hashchange(realm, current, target);
         }
         return Ok(true);
     }
@@ -4142,6 +4144,24 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         }
         ran_any = true;
         rt.with_realm(realm, |rt| rt.traverse_child_history(delta));
+    }
+
+    // 2a. Deliver queued fragment-navigation `hashchange` events for in-heap child windows.
+    let hash_count = rt.realms.pending_hashchanges.len();
+    for _ in 0..hash_count {
+        let Some((realm, old_url, new_url)) = rt.realms.pending_hashchanges.pop_front() else {
+            break;
+        };
+        if !rt.realms.is_active(realm) {
+            continue;
+        }
+        ran_any = true;
+        rt.with_realm(realm, |rt| {
+            let ev = crate::events::create(rt, "hashchange", true);
+            rt.set_prop_raw(ev, "oldURL", JsVal::str(&old_url));
+            rt.set_prop_raw(ev, "newURL", JsVal::str(&new_url));
+            crate::events::dispatch_dom(rt, None, ev);
+        });
     }
 
     // 2b. Deliver queued viewport `resize` events for in-heap child windows.

@@ -127,14 +127,17 @@ impl JsRuntime {
         self.promise_resolve_checked(value).unwrap_or_else(|error| self.create_promise(PromiseState::Rejected(error)))
     }
     pub(super) fn run_executor(&mut self, promise: ObjId, executor: ObjId, receiver: JsVal) {
-        let cap = Capability::for_promise(self, promise);
-        if let Err(e) = self.call_function(
-            executor,
-            receiver,
-            &[JsVal::Object(cap.resolve), JsVal::Object(cap.reject)],
-        ) {
-            let _ = self.call_function(cap.reject, JsVal::Undefined, &[e]);
-        }
+        let realm = self.heap.get(promise.0).map_or(self.realms.current, |o| o.realm);
+        self.with_realm(realm, |rt| {
+            let cap = Capability::for_promise(rt, promise);
+            if let Err(e) = rt.call_function(
+                executor,
+                receiver,
+                &[JsVal::Object(cap.resolve), JsVal::Object(cap.reject)],
+            ) {
+                let _ = rt.call_function(cap.reject, JsVal::Undefined, &[e]);
+            }
+        });
     }
     pub(super) fn assimilate_thenable(&mut self, promise: ObjId, receiver: ObjId) -> bool {
         let getter = self.get_prop(&JsVal::Object(receiver), "then");
@@ -177,11 +180,17 @@ impl JsRuntime {
             None => Ok(task.arg),
         };
         match task.target {
-            ReactionTarget::Stream(id,step)=>crate::streams::react(self,id,step,result),
-            ReactionTarget::Promise(p) => match result {
-                Ok(v) => self.settle_promise(p, v, false),
-                Err(e) => self.settle_promise(p, e, true),
-            },
+            ReactionTarget::Stream(id, step) => {
+                let realm = self.heap.get(id.0).map_or(self.realms.current, |o| o.realm);
+                self.with_realm(realm, |rt| crate::streams::react(rt, id, step, result));
+            }
+            ReactionTarget::Promise(p) => {
+                let realm = self.heap.get(p.0).map_or(self.realms.current, |o| o.realm);
+                self.with_realm(realm, |rt| match result {
+                    Ok(v) => rt.settle_promise(p, v, false),
+                    Err(e) => rt.settle_promise(p, e, true),
+                });
+            }
             ReactionTarget::Callbacks(ok, err) => {
                 let (cb, v) = match result {
                     Ok(v) => (ok, v),

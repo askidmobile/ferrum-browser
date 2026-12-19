@@ -36,6 +36,26 @@ impl Observers {
     pub(super) fn sweep(&mut self, live: &[bool]) {
         self.listeners.retain(|i, _| live[*i])
     }
+    pub(super) fn discard_realm(
+        &mut self,
+        realm: u16,
+        heap: &[crate::value::JsObject],
+        client: Option<&Client>,
+    ) {
+        let mut cleared = false;
+        for (&id, sub) in &mut self.listeners {
+            if !sub.scopes.is_empty() && heap.get(id).is_some_and(|o| o.realm == realm) {
+                sub.scopes.clear();
+                cleared = true;
+            }
+        }
+        if cleared
+            && self.len() == 0
+            && let Some(c) = client
+        {
+            c.issue("", 0, Op::File(Action::Disconnect));
+        }
+    }
     fn len(&self) -> usize {
         self.listeners.values().map(|l| l.scopes.len()).sum()
     }

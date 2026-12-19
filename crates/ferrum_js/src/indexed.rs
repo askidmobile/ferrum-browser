@@ -477,15 +477,65 @@ impl State {
             return;
         }
         let client = self.client.as_ref();
+        self.files.discard_realm(realm, heap, client);
+        for (&tx_id, tx) in &mut self.transactions {
+            if !tx.finished && heap.get(tx_id.0).is_some_and(|o| o.realm == realm) {
+                tx.active = false;
+                tx.aborting = true;
+                tx.finished = true;
+                tx.queue.clear();
+                if let Some(client) = client
+                    && let Some(c) = self.connections.get(&tx.db)
+                {
+                    if tx.upgrade.is_some() {
+                        client.issue(&c.name.label, c.name.bucket, Op::FinishUpgrade(tx.ticket, None));
+                    } else {
+                        client.issue(&c.name.label, c.name.bucket, Op::Finish(tx.ticket, None));
+                    }
+                }
+            }
+        }
         for (&id, c) in &mut self.connections {
             if !c.closed && heap.get(id.0).is_some_and(|o| o.realm == realm) {
                 c.closing = true;
                 c.closed = true;
+                c.upgrade = None;
                 if let Some(client) = client {
                     client.issue(&c.name.label, c.name.bucket, Op::Close(c.ticket));
                 }
             }
         }
+        let connections = &mut self.connections;
+        self.jobs.retain(|job| {
+            let owner_obj = match job {
+                Job::Open { request, .. } => *request,
+                Job::Transaction(id) => *id,
+                Job::List(p, _) => *p,
+                Job::Adding(batch) => batch.promise,
+                Job::Resolve(p, _) => *p,
+                Job::OpenResult(req, _) => *req,
+            };
+            let belongs = heap.get(owner_obj.0).is_some_and(|o| o.realm == realm);
+            if belongs && let Some(client) = client {
+                match job {
+                    Job::Open { name, ticket, .. } => {
+                        client.issue(&name.label, name.bucket, Op::Close(*ticket));
+                    }
+                    Job::OpenResult(_, Some(db_id)) => {
+                        if let Some(c) = connections.get_mut(db_id)
+                            && !c.closed
+                        {
+                            c.closing = true;
+                            c.closed = true;
+                            c.upgrade = None;
+                            client.issue(&c.name.label, c.name.bucket, Op::Close(c.ticket));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            !belongs
+        });
     }
     pub(crate) fn ancestors(&self, id: ObjId, path: &mut Vec<ObjId>) {
         let mut target = id;
@@ -581,7 +631,12 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
             Job::OpenResult(req, _) => *req,
         };
         let realm = rt.heap.get(owner_obj.0).map_or(0, |o| o.realm);
-        if rt.realms.meta(realm).is_none() {
+        if realm != 0 && !rt.realms.is_active(realm) {
+            if let Job::Open { name, ticket, .. } = job
+                && let Some(client) = &rt.indexed.client
+            {
+                client.issue(&name.label, name.bucket, Op::Close(ticket));
+            }
             continue;
         }
         let progressed = rt.with_realm(realm, |rt| match job {

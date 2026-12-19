@@ -73,6 +73,14 @@ impl Handles {
         self.observers.sweep(live);
         self.writes.sweep(live, c);
     }
+    pub(super) fn discard_realm(
+        &mut self,
+        realm: u16,
+        heap: &[crate::value::JsObject],
+        c: Option<&Client>,
+    ) {
+        self.observers.discard_realm(realm, heap, c);
+    }
 }
 fn issue(rt: &mut JsRuntime, bucket: u64, a: Action) -> Result<Answer, JsVal> {
     factory::attach(rt)?;
