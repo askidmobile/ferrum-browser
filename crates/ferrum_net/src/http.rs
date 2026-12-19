@@ -57,9 +57,17 @@ impl CacheMode {
     }
 }
 
-/// Full Chrome build version reported in User-Agent Client Hints. The
-/// reduced User-Agent carries only the major version, matching Chromium.
-pub const CHROME_FULL_VERSION: &str = "158.0.8127.108";
+/// Full Ferrum browser version reported in `User-Agent` and User-Agent Client Hints.
+pub const FERRUM_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Major Ferrum browser version reported in low-entropy User-Agent Client Hints.
+pub const FERRUM_MAJOR_VERSION: &str = env!("CARGO_PKG_VERSION_MAJOR");
+
+/// Default `User-Agent` header value used by a fresh [`HttpClient`].
+pub const DEFAULT_USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Ferrum/",
+    env!("CARGO_PKG_VERSION")
+);
 
 /// Default `Accept-Language` header value used by a fresh [`HttpClient`].
 pub const DEFAULT_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
@@ -294,9 +302,7 @@ impl Default for HttpClient {
             cookies: CookieJar::new(),
             cache: HttpCache::new(),
             hsts: HstsStore::new(),
-            user_agent: String::from(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
-            ),
+            user_agent: String::from(DEFAULT_USER_AGENT),
             accept_language: Arc::new(RwLock::new(String::from(DEFAULT_ACCEPT_LANGUAGE))),
             force_version: None,
             resolver: Default::default(),

@@ -1022,7 +1022,7 @@ fn webidl_url_uadata_trusted_tojson_and_non_standard_omissions() {
                 Object.prototype.toString.call(uad),
                 uadCtorThrows,
                 Object.keys(uadJson2).join(','),
-                uad.brands.length === 3 && uadJson2.brands.length === 3,
+                uad.brands.length === 2 && uadJson2.brands.length === 2,
                 uadJson2.mobile,
                 uadJson2.platform,
                 JSON.stringify(uad) === JSON.stringify(uadJson2),

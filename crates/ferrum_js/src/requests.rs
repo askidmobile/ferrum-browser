@@ -237,14 +237,41 @@ pub(crate) fn set_body(
     Ok(())
 }
 
+fn realm_origin_url(rt: &JsRuntime, realm: crate::realms::RealmId) -> ferrum_net::Url {
+    if realm == 0 {
+        return rt.base_url.clone();
+    }
+    if let Some(raw) = rt.realms.doc_url_for(realm)
+        && let Ok(parsed) = ferrum_net::Url::parse(raw)
+        && matches!(parsed.scheme.as_str(), "http" | "https")
+        && parsed.same_origin(&rt.base_url)
+    {
+        return parsed;
+    }
+    let base = rt
+        .realms
+        .document_base_url_for(realm, &rt.document_base_url);
+    let same_origin = if matches!(rt.base_url.scheme.as_str(), "http" | "https") {
+        matches!(base.scheme.as_str(), "http" | "https") && base.same_origin(&rt.base_url)
+    } else {
+        base.scheme == rt.base_url.scheme && base == &rt.base_url
+    };
+    if same_origin {
+        base.clone()
+    } else {
+        rt.base_url.clone()
+    }
+}
+
 pub(crate) fn sync(rt: &mut JsRuntime, req: HttpRequest, credentials: Credentials) -> Response {
     let info = Transfer::new(&req);
     let start = Instant::now();
+    let origin = realm_origin_url(rt, rt.realms.current);
     let result = if req.url.scheme == "blob" {
         blob_response(rt, &req, resolve_blob(rt, &req).as_deref())
     } else {
         rt.http_client
-            .send_for_script(req, &rt.base_url, rt.csp.as_ref(), credentials)
+            .send_for_script(req, &origin, rt.csp.as_ref(), credentials)
     };
     if let Ok(response) = &result {
         rt.record_resource(&info.url, response, "xmlhttprequest");
@@ -363,8 +390,8 @@ fn run_queue(rt: &mut JsRuntime) {
             continue;
         }
         let client = rt.http_client.clone();
-        let origin = rt.base_url.clone();
         let realm = rt.requests.pending[&id].realm;
+        let origin = realm_origin_url(rt, realm);
         let csp = rt.realms.csp_for(realm, &rt.csp).cloned();
         let pending = rt.requests.pending.get_mut(&id).unwrap();
         let done = pending.done.clone();
@@ -542,8 +569,9 @@ pub(crate) fn prepare_fetch(
             if url.includes_credentials() {
                 return Err(rt.throw_str("TypeError: URL must not contain credentials"));
             }
+            let initiator = realm_origin_url(rt, rt.realms.current);
             (
-                HttpRequest::subresource_get(url, &rt.base_url),
+                HttpRequest::subresource_get(url, &initiator),
                 Credentials::SameOrigin,
                 None,
                 None,
@@ -698,19 +726,6 @@ pub(crate) fn prepare_fetch(
                 rt, stream, true,
             )?))
         }
-    }
-    if !constructing
-        && !req
-            .headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("sec-ch-viewport-width"))
-        && rt.viewport_size.0.is_finite()
-        && rt.viewport_size.0 >= 1.0
-    {
-        req.headers.push((
-            "Sec-CH-Viewport-Width".into(),
-            (rt.viewport_size.0.round() as u32).to_string(),
-        ));
     }
     Ok((req, credentials, signal, supplied))
 }
