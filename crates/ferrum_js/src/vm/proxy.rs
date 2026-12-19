@@ -152,14 +152,20 @@ impl JsRuntime {
                 {
                     return Ok(true);
                 }
+                ObjectKind::DomNode(nid) if crate::web_apis::has_dom_node_prop(self, *nid, key) => {
+                    return Ok(true);
+                }
                 _ => {}
             }
             if self.own_slot(id, key).is_some() {
                 return Ok(true);
             }
             if self.realms.realm_for_global(id).is_some()
-                && let Some(idx) = array::index(key)
-                && idx < crate::realms::window_frame_count(self, id)
+                && ((array::index(key)
+                    .is_some_and(|idx| idx < crate::realms::window_frame_count(self, id)))
+                    || (!key.is_empty()
+                        && !key.starts_with("@@")
+                        && crate::realms::window_has_named_frame(self, id, key)))
             {
                 return Ok(true);
             }

@@ -210,6 +210,7 @@ pub(super) fn poll(rt: &JsRuntime) {
         {
             let mut queue = rt.channels.inbox.lock().unwrap_or_else(|e| e.into_inner());
             if !queue.push(Message {
+                seq: 0,
                 receiver: sub.receiver,
                 data: Arc::new(value),
                 subscription: Some(Arc::downgrade(sub)),

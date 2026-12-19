@@ -423,8 +423,8 @@ fn descriptors(rt: &mut JsRuntime) {
     mutable!(el, "id", "className", "classList", "innerHTML", "outerHTML", "slot");
     let script=rt.dom_interfaces["HTMLScriptElement"];
     mutable!(script, "src", "text", "innerText", "textContent", "async", "defer", "noModule");
-    let frame=rt.dom_interfaces["HTMLIFrameElement"];
-    mutable!(frame, "srcdoc");
+    let frame = rt.dom_interfaces["HTMLIFrameElement"];
+    mutable!(frame, "srcdoc", "allow", "allowFullscreen");
     mutable!(html, "innerText", "style", "hidden");
     read!(doc, "all", "hidden", "visibilityState");
     read!(html, "dataset");
