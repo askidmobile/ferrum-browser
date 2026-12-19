@@ -1386,4 +1386,128 @@ fn css_supports_compat_mode_svg_dompoint_and_discrete_display_transitions() {
         eval(&mut rev_rt, "getComputedStyle(document.getElementById('child')).opacity + ',' + getComputedStyle(document.getElementById('leaf')).opacity"),
         "0.25,0.4"
     );
+
+    // 7. CSS animations on an element and its descendants must remain active throughout
+    //    a discrete `display` exit transition (`allow-discrete`) and only cancel once
+    //    the exit transition finishes and the subtree actually becomes `display: none`.
+    let exit_css = r#"
+        @keyframes pulse { from { opacity: 0.4; } to { opacity: 0.4; } }
+        @keyframes fadechild { from { opacity: 0.3; } to { opacity: 0.3; } }
+        @keyframes fadeleaf { from { opacity: 0.2; } to { opacity: 0.2; } }
+        #parent {
+            display: block;
+            transition: display 1s allow-discrete;
+            animation: pulse 2s infinite;
+        }
+        #parent.gone { display: none; }
+        #desc { animation: fadechild 2s infinite; }
+        #desc.hide { display: none; }
+        #leaf { animation: fadeleaf 2s infinite; }
+    "#;
+    let exit_sheet = std::rc::Rc::new(ferrum_css::parse_stylesheet(exit_css));
+    let mut exit_rt = JsRuntime::new(
+        parse_html(&format!(
+            "<!doctype html><style>{exit_css}</style><div id='parent'><div id='desc'><span id='leaf'>hi</span></div></div>"
+        )),
+        Url::parse("https://event.test/").unwrap(),
+        HttpClient::new(),
+    );
+    let p_id = exit_rt.doc.get_element_by_id("parent").unwrap();
+    let d_id = exit_rt.doc.get_element_by_id("desc").unwrap();
+    let l_id = exit_rt.doc.get_element_by_id("leaf").unwrap();
+    let sheets = [exit_sheet.clone()];
+    let mut s0 = ferrum_css::compute_styles(
+        &exit_rt.doc,
+        &[(*exit_sheet).clone()],
+        vp,
+        &ferrum_css::InteractionState::default(),
+    );
+    exit_rt.sample_animations(&mut s0, &sheets);
+    assert!((s0[&p_id].opacity - 0.4).abs() < 0.01);
+    assert!((s0[&d_id].opacity - 0.3).abs() < 0.01);
+    assert!((s0[&l_id].opacity - 0.2).abs() < 0.01);
+    exit_rt.view.styles = s0.into();
+
+    // Switch `#parent` to `display: none` with `transition: display 1s allow-discrete`.
+    eval(&mut exit_rt, "document.getElementById('parent').className = 'gone';");
+    let mut s1 = ferrum_css::compute_styles(
+        &exit_rt.doc,
+        &[(*exit_sheet).clone()],
+        vp,
+        &ferrum_css::InteractionState::default(),
+    );
+    assert_eq!(s1[&p_id].display, ferrum_css::Display::None);
+    assert!(!s1.contains_key(&d_id));
+    assert!(!s1.contains_key(&l_id));
+    exit_rt.sample_animations(&mut s1, &sheets);
+    assert_eq!(s1[&p_id].display, ferrum_css::Display::Block, "exit transition keeps parent visible");
+    assert!(
+        (s1[&p_id].opacity - 0.4).abs() < 0.01,
+        "parent CSS animation must NOT snap back during display exit transition, got {}",
+        s1[&p_id].opacity
+    );
+    assert!(
+        (s1[&d_id].opacity - 0.3).abs() < 0.01,
+        "descendant CSS animation must stay active during parent display exit transition, got {}",
+        s1[&d_id].opacity
+    );
+    assert!(
+        (s1[&l_id].opacity - 0.2).abs() < 0.01,
+        "grandchild CSS animation must stay active during parent display exit transition, got {}",
+        s1[&l_id].opacity
+    );
+    exit_rt.view.styles = s1.into();
+    assert_eq!(
+        eval(
+            &mut exit_rt,
+            "document.getElementById('parent').getAnimations().length + ',' + document.getElementById('desc').getAnimations().length + ',' + document.getElementById('leaf').getAnimations().length"
+        ),
+        "2,1,1"
+    );
+    assert_eq!(
+        eval(
+            &mut exit_rt,
+            "getComputedStyle(document.getElementById('parent')).display + ',' + getComputedStyle(document.getElementById('parent')).opacity + ',' + getComputedStyle(document.getElementById('desc')).opacity + ',' + getComputedStyle(document.getElementById('leaf')).opacity"
+        ),
+        "block,0.4,0.3,0.2"
+    );
+
+    // If descendant explicitly hides itself without allow-discrete while parent is still exiting,
+    // descendant and grandchild CSS animations cancel immediately while parent's stays active.
+    eval(&mut exit_rt, "document.getElementById('desc').className = 'hide';");
+    assert_eq!(
+        eval(
+            &mut exit_rt,
+            "document.getElementById('parent').getAnimations().length + ',' + document.getElementById('desc').getAnimations().length + ',' + document.getElementById('leaf').getAnimations().length"
+        ),
+        "2,0,0"
+    );
+    assert_eq!(
+        eval(
+            &mut exit_rt,
+            "getComputedStyle(document.getElementById('parent')).opacity + ',' + getComputedStyle(document.getElementById('desc')).display"
+        ),
+        "0.4,none"
+    );
+
+    // Restore `#desc`, then finish `#parent`'s display exit transition: all CSS animations cancel cleanly.
+    eval(&mut exit_rt, "document.getElementById('desc').className = '';");
+    assert_eq!(
+        eval(
+            &mut exit_rt,
+            "getComputedStyle(document.getElementById('desc')).opacity + ',' + getComputedStyle(document.getElementById('leaf')).opacity"
+        ),
+        "0.3,0.2"
+    );
+    eval(
+        &mut exit_rt,
+        "document.getElementById('parent').getAnimations().filter(a => a.transitionProperty === 'display').forEach(a => a.finish());",
+    );
+    assert_eq!(
+        eval(
+            &mut exit_rt,
+            "getComputedStyle(document.getElementById('parent')).display + ',' + document.getElementById('parent').getAnimations().length + ',' + document.getElementById('desc').getAnimations().length + ',' + document.getElementById('leaf').getAnimations().length"
+        ),
+        "none,0,0,0"
+    );
 }

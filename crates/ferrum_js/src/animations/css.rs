@@ -432,16 +432,24 @@ fn transitions(
 // CSS Animations §2: display:none ends CSS animations on the entire
 // subtree. The cascade also contains styles for descendants without boxes.
 // Follow the flattened tree so slots and shadow hosts obey the same rule.
-fn displayed(
+// Nodes in `visible_overrides` are currently kept visible by an active
+// transition/animation on `display` (e.g. `transition-behavior: allow-discrete`).
+fn displayed_with_overrides(
     doc: &ferrum_html::Document,
     styles: &HashMap<NodeId, ComputedStyle>,
+    visible_overrides: &std::collections::HashSet<NodeId>,
     mut node: NodeId,
 ) -> bool {
     for _ in 0..doc.nodes.len() {
-        if styles.get(&node).is_some_and(|style| style.display == Display::None) {
+        if styles
+            .get(&node)
+            .is_some_and(|style| style.display == Display::None)
+            && !visible_overrides.contains(&node)
+        {
             return false;
         }
-        let Some(parent) = doc.assigned_slot(node)
+        let Some(parent) = doc
+            .assigned_slot(node)
             .or(doc.nodes[node.0].parent)
             .or_else(|| doc.shadow(node).map(|root| root.host))
         else {
@@ -452,9 +460,10 @@ fn displayed(
     false
 }
 
-fn parent_displayed(
+fn parent_displayed_with_overrides(
     doc: &ferrum_html::Document,
     styles: &HashMap<NodeId, ComputedStyle>,
+    visible_overrides: &std::collections::HashSet<NodeId>,
     node: NodeId,
 ) -> bool {
     let Some(parent) = doc
@@ -464,35 +473,87 @@ fn parent_displayed(
     else {
         return true;
     };
-    displayed(doc, styles, parent)
+    displayed_with_overrides(doc, styles, visible_overrides, parent)
+}
+
+fn has_visible_override_ancestor(
+    doc: &ferrum_html::Document,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    visible_overrides: &std::collections::HashSet<NodeId>,
+    mut node: NodeId,
+) -> bool {
+    if visible_overrides.is_empty() {
+        return false;
+    }
+    let mut saw_override = false;
+    for _ in 0..doc.nodes.len() {
+        let Some(parent) = doc
+            .assigned_slot(node)
+            .or(doc.nodes[node.0].parent)
+            .or_else(|| doc.shadow(node).map(|root| root.host))
+        else {
+            return saw_override && node == doc.root();
+        };
+        if visible_overrides.contains(&parent) {
+            saw_override = true;
+        } else if styles
+            .get(&parent)
+            .is_some_and(|style| style.display == Display::None)
+        {
+            return false;
+        }
+        node = parent;
+    }
+    false
+}
+
+fn is_active_display_exit_track(rt: &JsRuntime, t: &Track) -> bool {
+    if t.ended {
+        return false;
+    }
+    let Some(a) = animation(rt, t.id) else {
+        return false;
+    };
+    if matches!(a.status, Status::Idle | Status::Finished) {
+        return false;
+    }
+    let Some(e) = effect(rt, a.effect) else {
+        return false;
+    };
+    let Some((_, from, to)) = &e.transition else {
+        return false;
+    };
+    let Some((progress, _)) = e.timing.sample(a.time(rt.now_ms())) else {
+        return false;
+    };
+    matches!(
+        from.clone().interpolate(to.clone(), progress as f32),
+        Value::Display(d) if d != Display::None
+    )
 }
 
 fn can_transition_display_to_none(
     rt: &JsRuntime,
     styles: &HashMap<NodeId, ComputedStyle>,
     prev: &HashMap<Key, Track>,
+    visible_overrides: &std::collections::HashSet<NodeId>,
     node: NodeId,
     s: &ComputedStyle,
     motion: &ferrum_css::motion::Declarations,
 ) -> bool {
-    if s.display != Display::None || !parent_displayed(&rt.doc, styles, node) {
+    if s.display != Display::None
+        || !parent_displayed_with_overrides(&rt.doc, styles, visible_overrides, node)
+    {
         return false;
     }
-    let allows_display = motion
-        .transitions()
-        .into_iter()
-        .rev()
-        .find_map(|spec| {
-            let low = spec.name.to_ascii_lowercase();
-            let named = low.strip_prefix("-webkit-").unwrap_or(&low);
-            if named == "display" || named == "all" {
-                Some(spec.allow_discrete && spec.timing.duration + spec.timing.delay > 0.)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(false);
-    if !allows_display {
+    let Some(spec) = motion.transitions().into_iter().rev().find(|spec| {
+        let low = spec.name.to_ascii_lowercase();
+        let named = low.strip_prefix("-webkit-").unwrap_or(&low);
+        named == "display" || named == "all"
+    }) else {
+        return false;
+    };
+    if !spec.allow_discrete || spec.timing.duration + spec.timing.delay <= 0. {
         return false;
     }
     let key = Key {
@@ -503,26 +564,163 @@ fn can_transition_display_to_none(
         transition: true,
     };
     match prev.get(&key) {
-        Some(t) if t.destination.as_ref() == Some(&Value::Display(Display::None)) => !t.ended,
+        Some(t) if t.destination.as_ref() == Some(&Value::Display(Display::None)) => {
+            is_active_display_exit_track(rt, t)
+        }
         _ => rt
             .view
             .styles
             .get(&node)
-            .is_some_and(|before| before.display != Display::None),
+            .filter(|before| before.display != Display::None)
+            .is_some_and(|before| {
+                spec.timing.sample(0.).is_some_and(|(progress, _)| {
+                    matches!(
+                        Value::Display(before.display)
+                            .interpolate(Value::Display(Display::None), progress as f32),
+                        Value::Display(d) if d != Display::None
+                    )
+                })
+            }),
     }
 }
 
-pub(super) fn sync(
+fn sampled_waapi_display(
+    rt: &JsRuntime,
+    css_ids: &std::collections::HashSet<ObjId>,
+    node: NodeId,
+    style: &ComputedStyle,
+) -> Option<Display> {
+    let now = rt.now_ms();
+    let ctx = ferrum_css::UnitContext {
+        font_size: style.font_size,
+        viewport_w: rt.viewport_size.0,
+        viewport_h: rt.viewport_size.1,
+        ..Default::default()
+    };
+    let mut sampled = None;
+    for &id in &rt.animations.active {
+        if css_ids.contains(&id) {
+            continue;
+        }
+        let Some(anim) = animation(rt, id) else {
+            continue;
+        };
+        if anim.status == Status::Idle {
+            continue;
+        }
+        let Some(e) = effect(rt, anim.effect) else {
+            continue;
+        };
+        if e.target != Some(node) || e.pseudo != PseudoTarget::None {
+            continue;
+        }
+        let Some((progress, _)) = e.timing.sample(anim.time(now)) else {
+            continue;
+        };
+        for (key, val) in ferrum_css::motion::sample(
+            &e.frames,
+            progress,
+            style,
+            ctx,
+            e.interval_easing.as_deref(),
+        ) {
+            if key == "display"
+                && let Value::Display(d) = val
+            {
+                sampled = Some(d);
+            }
+        }
+    }
+    for anim in &rt.animations.mirrored {
+        if anim.target != node || anim.pseudo != PseudoTarget::None {
+            continue;
+        }
+        if let Some((key, from, to)) = &anim.transition {
+            if key == "display"
+                && let Value::Display(d) = from.clone().interpolate(to.clone(), anim.progress as f32)
+            {
+                sampled = Some(d);
+            }
+        } else {
+            for (key, val) in ferrum_css::motion::sample(
+                &anim.frames,
+                anim.progress,
+                style,
+                ctx,
+                anim.interval_easing.as_deref(),
+            ) {
+                if key == "display"
+                    && let Value::Display(d) = val
+                {
+                    sampled = Some(d);
+                }
+            }
+        }
+    }
+    sampled
+}
+
+fn collect_visible_overrides(
+    rt: &JsRuntime,
+    tracks: &Tracks,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    prev: &HashMap<Key, Track>,
+    scope_root: Option<NodeId>,
+) -> std::collections::HashSet<NodeId> {
+    let css_ids: std::collections::HashSet<ObjId> = prev
+        .values()
+        .chain(tracks.tracked.values())
+        .map(|t| t.id)
+        .collect();
+    let mut candidates: Vec<(usize, NodeId, &ComputedStyle)> = styles
+        .iter()
+        .filter(|&(&node, s)| {
+            s.display == Display::None
+                && scope_root.is_none_or(|root| {
+                    node != root && super::is_flat_descendant_of(&rt.doc, root, node)
+                })
+        })
+        .map(|(&node, s)| (super::flat_depth_of(&rt.doc, node), node, s))
+        .collect();
+    candidates.sort_unstable_by_key(|&(depth, node, _)| (depth, node.0));
+    let mut visible_overrides = std::collections::HashSet::new();
+    for (_, node, s) in candidates {
+        let waapi_disp = if parent_displayed_with_overrides(&rt.doc, styles, &visible_overrides, node)
+        {
+            sampled_waapi_display(rt, &css_ids, node, s)
+        } else {
+            None
+        };
+        let keeps_visible = match waapi_disp {
+            Some(Display::None) => false,
+            Some(_) => true,
+            None => s.motion.as_deref().is_some_and(|m| {
+                can_transition_display_to_none(rt, styles, prev, &visible_overrides, node, s, m)
+            }),
+        };
+        if keeps_visible {
+            visible_overrides.insert(node);
+        }
+    }
+    visible_overrides
+}
+
+fn sync_scope(
     rt: &mut JsRuntime,
+    tracks: &mut Tracks,
+    prev: &mut HashMap<Key, Track>,
     styles: &HashMap<NodeId, ComputedStyle>,
     sheets: &[Rc<Stylesheet>],
+    scope_root: Option<NodeId>,
 ) {
-    let mut tracks = std::mem::take(&mut rt.animations.css);
-    let mut prev = std::mem::take(&mut tracks.tracked);
-    let dirty = rt.animations.dirty;
+    let visible_overrides = collect_visible_overrides(rt, tracks, styles, prev, scope_root);
     let mut nodes = Vec::new();
-    let mut discrete_none_nodes = Vec::new();
     for (&node, s) in styles {
+        if let Some(root) = scope_root
+            && (node == root || !super::is_flat_descendant_of(&rt.doc, root, node))
+        {
+            continue;
+        }
         let self_m = s.motion.as_deref();
         let before_m = s
             .before_block
@@ -537,12 +735,7 @@ pub(super) fn sync(
         if self_m.is_none() && before_m.is_none() && after_m.is_none() {
             continue;
         }
-        if !displayed(&rt.doc, styles, node) {
-            if let Some(m) = self_m
-                && can_transition_display_to_none(rt, styles, &prev, node, s, m)
-            {
-                discrete_none_nodes.push((node, s, m));
-            }
+        if !displayed_with_overrides(&rt.doc, styles, &visible_overrides, node) {
             continue;
         }
         if let Some(m) = self_m {
@@ -553,22 +746,6 @@ pub(super) fn sync(
         }
         if let Some((a, m)) = after_m {
             nodes.push((node, PseudoTarget::After, a, m));
-        }
-    }
-    if !discrete_none_nodes.is_empty() {
-        discrete_none_nodes.sort_unstable_by_key(|e| e.0.0);
-        for (n, s, motion) in discrete_none_nodes {
-            // Pass the full transition list unfiltered so concurrent transitions (e.g.
-            // `opacity` fade-out alongside `display 0.3s allow-discrete`) run together.
-            transitions(
-                rt,
-                &mut tracks,
-                &mut prev,
-                n,
-                PseudoTarget::None,
-                s,
-                motion.transitions(),
-            );
         }
     }
     if !nodes.is_empty() {
@@ -628,12 +805,59 @@ pub(super) fn sync(
                 }
                 tracks.add(rt, key, spec, Some(frames.clone()), None);
             }
-            transitions(rt, &mut tracks, &mut prev, n, pseudo, s, motion.transitions());
+            transitions(rt, tracks, prev, n, pseudo, s, motion.transitions());
         }
     }
-    for (key, entry) in prev {
-        tracks.stop(rt, &key, entry);
+    for (key, entry) in std::mem::take(prev) {
+        // Descendants of a `display: none` ancestor kept visible by an active
+        // display transition/animation are omitted from the initial cascade until
+        // `sample_animations` materializes their subtree. Retain their tracks
+        // here so `sync_subtree` reconciles them against real styles without
+        // prematurely canceling running animations or transitions.
+        if !styles.contains_key(&key.node)
+            && has_visible_override_ancestor(&rt.doc, styles, &visible_overrides, key.node)
+        {
+            tracks.tracked.insert(key, entry);
+        } else {
+            tracks.stop(rt, &key, entry);
+        }
     }
+}
+
+pub(super) fn sync(
+    rt: &mut JsRuntime,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    sheets: &[Rc<Stylesheet>],
+) {
+    let mut tracks = std::mem::take(&mut rt.animations.css);
+    let mut prev = std::mem::take(&mut tracks.tracked);
+    let dirty = rt.animations.dirty;
+    sync_scope(rt, &mut tracks, &mut prev, styles, sheets, None);
+    rt.animations.css = tracks;
+    rt.animations.dirty = dirty;
+}
+
+/// Reconciles CSS animations and transitions for descendants of `root` after
+/// `compute_subtree_styles` materializes a subtree kept visible or revealed by
+/// a `display` transition/animation.
+pub(super) fn sync_subtree(
+    rt: &mut JsRuntime,
+    root: NodeId,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    sheets: &[Rc<Stylesheet>],
+) {
+    let mut tracks = std::mem::take(&mut rt.animations.css);
+    let all_prev = std::mem::take(&mut tracks.tracked);
+    let dirty = rt.animations.dirty;
+    let mut sub_prev = HashMap::new();
+    for (key, entry) in all_prev {
+        if key.node != root && super::is_flat_descendant_of(&rt.doc, root, key.node) {
+            sub_prev.insert(key, entry);
+        } else {
+            tracks.tracked.insert(key, entry);
+        }
+    }
+    sync_scope(rt, &mut tracks, &mut sub_prev, styles, sheets, Some(root));
     rt.animations.css = tracks;
     rt.animations.dirty = dirty;
 }

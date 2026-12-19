@@ -1029,6 +1029,22 @@ impl JsRuntime {
                         &self.view.sources.interaction,
                         styles,
                     );
+                    // Reconcile CSS animations and transitions for descendants inside
+                    // the freshly materialized subtree (preserving running tracks during
+                    // discrete display exits and starting/stopping newly visible tracks).
+                    css::sync_subtree(self, n, styles, sheets);
+                    active_targets.clear();
+                    seen_targets.clear();
+                    for &id in &self.animations.active {
+                        if let Some(target) = animation(self, id)
+                            .and_then(|a| effect(self, a.effect))
+                            .and_then(|e| e.target)
+                            && seen_targets.insert(target)
+                        {
+                            active_targets.push(target);
+                        }
+                    }
+                    active_targets.sort_by_key(|&t| flat_depth_of(&self.doc, t));
                     // Sample active animations targeting descendants inside the recomputed
                     // subtree, including newly materialized descendants of revealed parents.
                     for &desc in &active_targets {
