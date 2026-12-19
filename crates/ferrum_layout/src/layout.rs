@@ -5474,7 +5474,8 @@ fn layout_inline_atoms_ex(
     // rather than computed-value equality so explicit descendant declarations matching
     // the originating block's value still take precedence over `::first-line`.
     let apply_typographic_pseudo =
-        |dst: &mut ComputedStyle,
+        |fonts: &mut FontSystem,
+         dst: &mut ComputedStyle,
          dst_bg: &mut Option<[u8; 4]>,
          base: &ComputedStyle,
          pseudo: &ComputedStyle,
@@ -5482,6 +5483,7 @@ fn layout_inline_atoms_ex(
          is_first_line: bool| {
             use ferrum_css::style::text_prop_bits as tp;
             let p_own = pseudo.own_text_props;
+            let mut font_changed = false;
             if (p_own & tp::COLOR) != 0 && (blocked & tp::COLOR) == 0 {
                 dst.color = pseudo.color;
             }
@@ -5493,23 +5495,41 @@ fn layout_inline_atoms_ex(
             }
             if (p_own & tp::FONT_WEIGHT) != 0 && (blocked & tp::FONT_WEIGHT) == 0 {
                 dst.font_weight = pseudo.font_weight;
+                font_changed = true;
             }
             if (p_own & tp::FONT_STYLE) != 0 && (blocked & tp::FONT_STYLE) == 0 {
                 dst.italic = pseudo.italic;
-            }
-            if (p_own & tp::FONT_SIZE) != 0 && (blocked & tp::FONT_SIZE) == 0 {
-                dst.font_size = pseudo.font_size;
-                if (blocked & tp::LINE_HEIGHT) == 0
-                    && ((p_own & tp::LINE_HEIGHT) != 0 || dst.has_normal_line_height())
-                {
-                    dst.line_height = pseudo.line_height;
-                }
-            }
-            if (p_own & tp::LINE_HEIGHT) != 0 && (blocked & tp::LINE_HEIGHT) == 0 {
-                dst.line_height = pseudo.line_height;
+                font_changed = true;
             }
             if (p_own & tp::FONT_FAMILY) != 0 && (blocked & tp::FONT_FAMILY) == 0 {
                 dst.font_family = pseudo.font_family.clone();
+                font_changed = true;
+            }
+            if (p_own & tp::FONT_SIZE) != 0 && (blocked & tp::FONT_SIZE) == 0 {
+                dst.font_size = pseudo.font_size;
+                font_changed = true;
+            }
+            if (p_own & tp::LINE_HEIGHT) != 0 && (blocked & tp::LINE_HEIGHT) == 0 {
+                dst.copy_line_height_from(pseudo);
+                if dst.has_normal_line_height() {
+                    dst.line_height = fonts.normal_line_height(
+                        &dst.font_family,
+                        dst.font_size,
+                        dst.font_weight,
+                        dst.italic,
+                    );
+                }
+            } else if font_changed {
+                if let Some(ratio) = dst.line_height_ratio() {
+                    dst.line_height = dst.font_size * ratio;
+                } else if dst.has_normal_line_height() {
+                    dst.line_height = fonts.normal_line_height(
+                        &dst.font_family,
+                        dst.font_size,
+                        dst.font_weight,
+                        dst.italic,
+                    );
+                }
             }
             if (p_own & tp::TEXT_DECORATION) != 0 && (blocked & tp::TEXT_DECORATION) == 0 {
                 dst.underline = pseudo.underline;
@@ -5545,6 +5565,7 @@ fn layout_inline_atoms_ex(
         let mut unused_bg = None;
         for entry in first_line_chain {
             apply_typographic_pseudo(
+                ctx.fonts,
                 &mut fl_strut_style,
                 &mut unused_bg,
                 &entry.base,
@@ -5652,6 +5673,7 @@ fn layout_inline_atoms_ex(
                     for entry in first_line_chain {
                         let eff_blocked = entry.blocked | first_line_blocked;
                         apply_typographic_pseudo(
+                            ctx.fonts,
                             &mut cs,
                             &mut cbg,
                             &entry.base,
@@ -5726,9 +5748,25 @@ fn layout_inline_atoms_ex(
                 if lines.is_empty() && !applied_first_letter && !first_letter_chain.is_empty() {
                     use ferrum_css::style::text_prop_bits as tp;
                     applied_first_letter = true;
-                    if let Some(split_at) = first_letter_end_offset(&text) {
-                        let orig_str = raw_text.as_deref().unwrap_or(&text);
-                        let orig_split_at = first_letter_end_offset(orig_str).unwrap_or(orig_str.len());
+                    let orig_str = raw_text.as_deref().unwrap_or(&text);
+                    if let Some(orig_split_at) = first_letter_end_offset(orig_str) {
+                        // Map the original first-letter boundary through `style.text_transform`
+                        // so expanding transforms (e.g. `ß` -> `SS`, `ﬃ` -> `FFI`) consume the
+                        // entire transformed cluster instead of duplicating tail characters.
+                        let split_at = if raw_text.is_some() {
+                            let mapped = apply_text_transform(
+                                &orig_str[..orig_split_at],
+                                style.text_transform,
+                            )
+                            .len();
+                            if mapped <= text.len() && text.is_char_boundary(mapped) {
+                                mapped
+                            } else {
+                                first_letter_end_offset(&text).unwrap_or(text.len())
+                            }
+                        } else {
+                            orig_split_at
+                        };
                         let first_from_orig = &orig_str[..orig_split_at];
                         let first_from_text = &text[..split_at];
                         let float_idx = first_letter_chain
@@ -5752,18 +5790,22 @@ fn layout_inline_atoms_ex(
                             if (combined_own & tp::FONT_STYLE) == 0 {
                                 float_style.italic = style.italic;
                             }
-                            if (combined_own & tp::FONT_SIZE) == 0 {
-                                float_style.font_size = style.font_size;
-                                if (combined_own & tp::LINE_HEIGHT) == 0 {
-                                    float_style.line_height = style.line_height;
-                                }
-                            } else if (combined_own & tp::LINE_HEIGHT) == 0
-                                && !style.has_normal_line_height()
-                            {
-                                float_style.line_height = fl.line_height;
-                            }
                             if (combined_own & tp::FONT_FAMILY) == 0 {
                                 float_style.font_family = style.font_family.clone();
+                            }
+                            if (combined_own & tp::FONT_SIZE) == 0 {
+                                float_style.font_size = style.font_size;
+                            }
+                            if (combined_own & tp::LINE_HEIGHT) == 0 {
+                                float_style.copy_line_height_from(&style);
+                                if float_style.has_normal_line_height() {
+                                    float_style.line_height = ctx.fonts.normal_line_height(
+                                        &float_style.font_family,
+                                        float_style.font_size,
+                                        float_style.font_weight,
+                                        float_style.italic,
+                                    );
+                                }
                             }
                             if (combined_own & tp::LETTER_SPACING) == 0 {
                                 float_style.letter_spacing = style.letter_spacing;
@@ -5779,6 +5821,7 @@ fn layout_inline_atoms_ex(
                             let mut fl_tt: Option<TextTransform> = None;
                             for entry in first_letter_chain {
                                 apply_typographic_pseudo(
+                                    ctx.fonts,
                                     &mut float_style,
                                     &mut unused_bg,
                                     &entry.base,
@@ -5843,6 +5886,7 @@ fn layout_inline_atoms_ex(
                             let mut fl_tt: Option<TextTransform> = None;
                             for entry in first_letter_chain {
                                 apply_typographic_pseudo(
+                                    ctx.fonts,
                                     &mut first_style,
                                     &mut first_bg,
                                     &entry.base,
@@ -8628,5 +8672,125 @@ mod overlay_and_scroll_tests {
         // #p6: propagated floated ::first-letter into first block child includes opening quote.
         assert_eq!(run("“D").style.font_size, 50.0);
         assert_eq!(run("rop”").style.font_size, 16.0);
+    }
+
+    #[test]
+    fn first_line_recomputes_inherited_unitless_leading_but_preserves_fixed_leading() {
+        let (doc, tree) = layout_for(
+            r#"<p id="unitless">hello nextline</p>
+               <p id="fixed">alpha beta</p>
+               <p id="pct">gamma delta</p>
+               <p id="fl_ratio"><span style="font-size:40px">big</span></p>"#,
+            "body{margin:0;font-family:monospace}
+             #unitless{width:130px;font-size:16px;line-height:2}
+             #unitless::first-line{font-size:32px}
+             #fixed{width:130px;font-size:16px;line-height:20px}
+             #fixed::first-line{font-size:32px}
+             #pct{width:130px;font-size:16px;line-height:150%}
+             #pct::first-line{font-size:32px}
+             #fl_ratio{font-size:16px;line-height:1}
+             #fl_ratio::first-line{line-height:2}",
+            400.0,
+            600.0,
+        );
+        fn find<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a LayoutNode> {
+            if node.dom_node == Some(id) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|c| find(c, id))
+        }
+
+        // #unitless: `line-height: 2` inherits as ratio -> 32px * 2 = 64px on line 0; line 1 starts 64px below line 0.
+        let unitless = find(&tree.root, doc.get_element_by_id("unitless").unwrap()).unwrap();
+        let hello = unitless.text_runs.iter().find(|r| r.text == "hello").expect("hello");
+        let next = unitless.text_runs.iter().find(|r| r.text == "nextline").expect("nextline");
+        assert_eq!(hello.style.font_size, 32.0);
+        assert_eq!(hello.style.line_height, 64.0);
+        assert_eq!(next.style.font_size, 16.0);
+        assert_eq!(next.style.line_height, 32.0);
+        assert!(
+            (next.rect.y - hello.rect.y - 64.0).abs() < 1.0,
+            "expected line 1 to start 64px below line 0 (unitless line-height: 2 * 32px), got hello={:?} next={:?}",
+            hello.rect,
+            next.rect
+        );
+
+        // #fixed: `line-height: 20px` is fixed length -> stays 20px even with 32px ::first-line font-size.
+        let fixed = find(&tree.root, doc.get_element_by_id("fixed").unwrap()).unwrap();
+        let alpha = fixed.text_runs.iter().find(|r| r.text == "alpha").expect("alpha");
+        let beta = fixed.text_runs.iter().find(|r| r.text == "beta").expect("beta");
+        assert_eq!(alpha.style.font_size, 32.0);
+        assert_eq!(alpha.style.line_height, 20.0);
+        assert!(
+            (beta.rect.y - alpha.rect.y - 20.0).abs() < 1.0,
+            "expected fixed 20px line-height to stay 20px: alpha={:?} beta={:?}",
+            alpha.rect,
+            beta.rect
+        );
+
+        // #pct: `line-height: 150%` computes to 24px on <p> and inherits as fixed 24px length.
+        let pct = find(&tree.root, doc.get_element_by_id("pct").unwrap()).unwrap();
+        let gamma = pct.text_runs.iter().find(|r| r.text == "gamma").expect("gamma");
+        assert_eq!(gamma.style.font_size, 32.0);
+        assert_eq!(gamma.style.line_height, 24.0);
+
+        // #fl_ratio: unitless `::first-line { line-height: 2 }` scales with 40px child span -> 80px.
+        let fl_ratio = find(&tree.root, doc.get_element_by_id("fl_ratio").unwrap()).unwrap();
+        let big = fl_ratio.text_runs.iter().find(|r| r.text == "big").expect("big");
+        assert_eq!(big.style.font_size, 40.0);
+        assert_eq!(big.style.line_height, 80.0);
+    }
+
+    #[test]
+    fn first_letter_maps_boundaries_through_expanding_text_transforms() {
+        let (_doc, tree) = layout_for(
+            r#"<p id="p1">ßabc</p>
+               <p id="p2">ßdef</p>
+               <p id="p3">ßghi</p>
+               <p id="p4">ﬃjkl</p>
+               <p id="p5">ßmno</p>"#,
+            "body{margin:0;color:black;font:16px/20px monospace}
+             #p1,#p2,#p3,#p4{text-transform:uppercase}
+             #p1::first-letter{text-transform:none}
+             #p2::first-letter{float:left;text-transform:none}
+             #p3::first-letter{color:red}
+             #p4::first-letter{text-transform:none}
+             #p5{text-transform:capitalize}
+             #p5::first-letter{text-transform:none}",
+            400.0,
+            400.0,
+        );
+        fn collect_runs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a TextRun>) {
+            out.extend(node.text_runs.iter());
+            for ch in &node.children {
+                collect_runs(ch, out);
+            }
+        }
+        let mut runs = Vec::new();
+        collect_runs(&tree.root, &mut runs);
+        let texts: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
+        let run = |t: &str| {
+            runs.iter()
+                .find(|r| r.text == t)
+                .unwrap_or_else(|| panic!("missing run {t:?}, have {texts:?}"))
+        };
+
+        // #p1 (inline) & #p2 (floated): `ß` -> `SS` expansion must NOT leave behind a duplicate `S`.
+        assert!(texts.contains(&"ABC"), "expected 'ABC' without duplicated 'S', got {texts:?}");
+        assert!(!texts.contains(&"SABC"), "unexpected duplicated 'S' in 'SABC': {texts:?}");
+        assert!(texts.contains(&"DEF"), "expected floated tail 'DEF' without duplicated 'S', got {texts:?}");
+        assert!(!texts.contains(&"SDEF"), "unexpected duplicated 'S' in floated 'SDEF': {texts:?}");
+        assert_eq!(texts.iter().filter(|&&t| t == "ß").count(), 3, "expected 3 'ß' first-letters (#p1,#p2,#p5), got {texts:?}");
+
+        // #p3: without text-transform override, both expanded `SS` belong to ::first-letter (red), tail is `GHI` (black).
+        assert_eq!(run("SS").style.color, ferrum_css::CssColor::rgb(255, 0, 0));
+        assert_eq!(run("GHI").style.color, ferrum_css::CssColor::rgb(0, 0, 0));
+
+        // #p4: 3-char expansion `ﬃ` -> `FFI` leaves `JKL`, not `FIJKL`.
+        assert!(texts.contains(&"ﬃ"), "expected 'ﬃ' first-letter, got {texts:?}");
+        assert!(texts.contains(&"JKL"), "expected 'JKL' tail, got {texts:?}");
+
+        // #p5: `text-transform: capitalize` on `ßmno` with `::first-letter { text-transform: none }` -> `ß` + `mno`.
+        assert!(texts.contains(&"mno"), "expected lowercase 'mno' tail, got {texts:?}");
     }
 }

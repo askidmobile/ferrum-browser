@@ -1076,6 +1076,24 @@ impl ComputedStyle {
         matches!(self.leading, FontLineHeight::Normal)
     }
 
+    /// Returns the unitless `line-height` factor when `line-height` is a number.
+    pub fn line_height_ratio(&self) -> Option<f32> {
+        match self.leading {
+            FontLineHeight::Ratio(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Copies the computed `line-height` specification (`leading` + resolved `line_height`)
+    /// from `src`, scaling `line_height` by `self.font_size` for unitless ratios.
+    pub fn copy_line_height_from(&mut self, src: &ComputedStyle) {
+        self.leading = src.leading;
+        self.line_height = match src.leading {
+            FontLineHeight::Ratio(n) => self.font_size * n,
+            FontLineHeight::Normal | FontLineHeight::Px(_) => src.line_height,
+        };
+    }
+
     // Numbers inherit as factors. Lengths, including percentages and em,
     // inherit as computed lengths. Font metrics replace only the fallback
     // for normal once the set of active web fonts has been selected.
