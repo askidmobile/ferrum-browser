@@ -879,7 +879,9 @@ pub(super) fn detect_buffer_source_ended(
 }
 
 /// Computes W3C Web Audio `AudioBufferSourceNode` loop bounds `(loop_lo, loop_hi)`
-/// in source-buffer samples.
+/// in source-buffer samples per `#playback-AudioBufferSourceNode`:
+/// custom bounds apply only when `loopStart >= 0`, `loopEnd > 0`, and
+/// `loopStart < loopEnd`; otherwise both bounds revert to the full buffer.
 #[inline]
 fn compute_loop_bounds(
     loop_playback: bool,
@@ -892,15 +894,14 @@ fn compute_loop_bounds(
     if !loop_playback || src_len == 0 {
         return (0.0, dur);
     }
-    let ls = (loop_start.max(0.0) * buf_sample_rate).clamp(0.0, dur);
-    let le = (loop_end.max(0.0) * buf_sample_rate).clamp(0.0, dur);
-    if le > ls {
-        (ls, le)
-    } else if loop_end == 0.0 && ls < dur {
-        (ls, dur)
-    } else {
-        (0.0, dur)
+    if loop_start >= 0.0 && loop_end > 0.0 && loop_start < loop_end {
+        let ls = (loop_start * buf_sample_rate).clamp(0.0, dur);
+        let le = (loop_end * buf_sample_rate).clamp(0.0, dur);
+        if le > ls {
+            return (ls, le);
+        }
     }
+    (0.0, dur)
 }
 
 /// Direction-aware exhaustion check for a non-looping `AudioBufferSourceNode`

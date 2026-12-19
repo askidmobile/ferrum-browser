@@ -2491,3 +2491,49 @@ fn offline_audio_compressor_knee_starts_at_threshold_and_joins_continuously() {
         "true|true|true|true|true|true"
     );
 }
+
+#[test]
+fn offline_audio_loop_bounds_reset_when_loop_end_unset_or_invalid() {
+    let mut rt = page("https://audio.example/r19");
+    eval(
+        &mut rt,
+        r#"
+        window.__r19 = {};
+        function runLoop(loopStartSamples, loopEndSamples) {
+            var ctx = new OfflineAudioContext(1, 6, 3000);
+            var buf = ctx.createBuffer(1, 4, 3000);
+            buf.getChannelData(0).set([1, 2, 3, 4]);
+            var src = ctx.createBufferSource();
+            src.buffer = buf;
+            src.loop = true;
+            src.loopStart = loopStartSamples / 3000;
+            src.loopEnd = loopEndSamples / 3000;
+            src.connect(ctx.destination);
+            src.start(0);
+            return ctx.startRendering().then(function(out) {
+                return Array.from(out.getChannelData(0)).map(x => Math.round(x)).join(',');
+            });
+        }
+        // Per W3C `#playback-AudioBufferSourceNode`:
+        // - loopStart=2, loopEnd=0 (unset) => full buffer [1,2,3,4,1,2]
+        // - loopStart=-1, loopEnd=2 (negative start) => full buffer [1,2,3,4,1,2]
+        // - loopStart=3, loopEnd=1 (inverted) => full buffer [1,2,3,4,1,2]
+        // - loopStart=0, loopEnd=2 (valid) => [1,2,1,2,1,2]
+        // - loopStart=1, loopEnd=10 (clamped to buffer.duration) => [1,2,3,4,2,3]
+        Promise.all([
+            runLoop(2, 0),
+            runLoop(-1, 2),
+            runLoop(3, 1),
+            runLoop(0, 2),
+            runLoop(1, 10)
+        ]).then(function(res) {
+            window.__r19.res = res.join('|');
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+    assert_eq!(
+        eval(&mut rt, "window.__r19.res"),
+        "1,2,3,4,1,2|1,2,3,4,1,2|1,2,3,4,1,2|1,2,1,2,1,2|1,2,3,4,2,3"
+    );
+}
