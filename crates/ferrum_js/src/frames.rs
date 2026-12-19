@@ -944,11 +944,7 @@ fn remote_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
     let ep = decode_endpoint(rt, handler)
         .ok_or_else(|| rt.throw_str("TypeError: invalid WindowProxy receiver"))?;
     let key = trap_key(rt, args.get(1));
-    let receiver = args.get(2).cloned().unwrap_or(JsVal::Undefined);
-    let proxy_val = match &receiver {
-        JsVal::Object(_) => receiver.clone(),
-        _ => proxy(rt, ep),
-    };
+    let proxy_val = proxy(rt, ep);
     // Cross-origin safelisted WindowProxy properties (WHATWG HTML §7.2.3.1).
     match key.as_str() {
         "window" | "self" | "frames" => return Ok(proxy_val),
@@ -1349,19 +1345,15 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
         _ => return Ok(JsVal::Undefined),
     };
     let key = trap_key(rt, args.get(1));
-    let receiver = args.get(2).cloned().unwrap_or(JsVal::Object(handler));
     let Some(frame) = current_frame(rt, handler) else {
         return Ok(if key == "closed" { JsVal::Bool(true) } else { JsVal::Undefined });
     };
-    let proxy_val = match &receiver {
-        JsVal::Object(_) => receiver.clone(),
-        _ => rt
-            .frames
-            .proxies
-            .get(&Endpoint::Child(frame))
-            .map(|&id| JsVal::Object(id))
-            .unwrap_or(JsVal::Undefined),
-    };
+    let proxy_val = rt
+        .frames
+        .proxies
+        .get(&Endpoint::Child(frame))
+        .map(|&id| JsVal::Object(id))
+        .unwrap_or_else(|| args.get(2).cloned().unwrap_or(JsVal::Undefined));
     let restricted =
         rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame);
     match key.as_str() {
@@ -1647,6 +1639,17 @@ fn child_window_gopd(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
         }
         return Ok(JsVal::Undefined);
     };
+    let proxy_val = rt
+        .frames
+        .proxies
+        .get(&Endpoint::Child(frame))
+        .map(|&id| JsVal::Object(id))
+        .unwrap_or(JsVal::Undefined);
+    let get_args = [
+        args.first().cloned().unwrap_or(JsVal::Undefined),
+        args.get(1).cloned().unwrap_or(JsVal::Undefined),
+        proxy_val,
+    ];
     let restricted =
         rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame);
     if restricted {
@@ -1669,7 +1672,7 @@ fn child_window_gopd(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
                 | "focus"
                 | "blur"
         ) {
-            let val = frame_window_get(rt, this, args)?;
+            let val = frame_window_get(rt, this, &get_args)?;
             return Ok(make_descriptor(rt, val, false, false, true));
         }
         return Err(security_error(rt));
@@ -1717,7 +1720,7 @@ fn child_window_gopd(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
     if !is_std && !on_child {
         return Ok(JsVal::Undefined);
     }
-    let val = frame_window_get(rt, this, args)?;
+    let val = frame_window_get(rt, this, &get_args)?;
     Ok(make_descriptor(rt, val, true, on_child, true))
 }
 

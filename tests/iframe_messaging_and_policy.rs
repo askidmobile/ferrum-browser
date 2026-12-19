@@ -578,6 +578,7 @@ fn same_origin_iframe_content_document_exposed_immediately_on_commit_before_onlo
                 sec(() => void w.document),
                 sec(() => Object.getOwnPropertyDescriptor(w, 'staleSecret')),
                 typeof Object.getOwnPropertyDescriptor(w, 'postMessage').value === 'function',
+                Object.getOwnPropertyDescriptor(w, 'self').value === w,
                 Object.getOwnPropertyDescriptor(w, 'then') === undefined,
                 !keys.includes('staleSecret'),
                 keys.includes('postMessage'),
@@ -588,7 +589,7 @@ fn same_origin_iframe_content_document_exposed_immediately_on_commit_before_onlo
                 spLocBad === false
             ].join('|');
         })()"#),
-        "true|true|SecurityError|SecurityError|true|true|true|true|true|true|true|true|true"
+        "true|true|SecurityError|SecurityError|true|true|true|true|true|true|true|true|true|true"
     );
 
     root_srv.join().unwrap();
@@ -1209,6 +1210,11 @@ fn codex_regressions_same_origin_nav_define_delete_broadcast_fairness_and_three_
     assert_eq!(
         page.eval(r#"(() => {
             const w = document.getElementById('nav').contentWindow;
+            const gopdSelf = Object.getOwnPropertyDescriptor(w, 'self').value === w;
+            const gopdWin = Object.getOwnPropertyDescriptor(w, 'window').value === w;
+            const gopdFrames = Object.getOwnPropertyDescriptor(w, 'frames').value === w;
+            const gopdDoc = Object.getOwnPropertyDescriptor(w, 'document').value;
+            const gopdDocOk = (gopdDoc === w.document && gopdDoc.defaultView === w && w.document.defaultView === w);
             w.foo = 1;
             const d1 = delete w.foo;
             const afterDel = (w.foo === undefined && !('foo' in w));
@@ -1220,9 +1226,9 @@ fn codex_regressions_same_origin_nav_define_delete_broadcast_fairness_and_three_
             const accOk = (w.acc === 'g' && delete w.acc && w.acc === undefined);
             Object.defineProperty(w, 'locked', { value: 9, configurable: false });
             const lockOk = (Reflect.deleteProperty(w, 'locked') === false && w.locked === 9);
-            return [d1, afterDel, dynOk, d2, afterDel2, accOk, lockOk].join('|');
+            return [gopdSelf, gopdWin, gopdFrames, gopdDocOk, d1, afterDel, dynOk, d2, afterDel2, accOk, lockOk].join('|');
         })()"#),
-        "true|true|true|true|true|true|true"
+        "true|true|true|true|true|true|true|true|true|true|true"
     );
 
     // Trigger same-origin navigation from inside child1 -> child2 (commits during child tab.tick()).
