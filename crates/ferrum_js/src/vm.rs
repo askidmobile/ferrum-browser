@@ -2847,23 +2847,29 @@ impl JsRuntime {
                 dispatch!(crate::observers::tick_with_budget(self, Some(obs_budget)));
             }
             dispatch!(crate::media_query::tick(self));
-            // 3. Strictly bounded background fetch/channel/timer slice (`<= 1.5ms`)
-            //    only when >= 2ms of frame budget remains, so hydration bursts
-            //    and fetch microtask chains never hitch active wheel scrolling.
-            if self.now_ms() + 2.0 < frame_cap && !crate::interrupt::yield_requested() {
+            // 3. Strictly bounded dedicated-worker, fetch, channel, and timer slice
+            //    (`<= 1.5ms`) so worker-driven media/page updates never starve during
+            //    sustained scrolling while hydration bursts never hitch active scroll.
+            if self.workers.busy() && !crate::interrupt::yield_requested() {
+                let worker_deadline = (self.now_ms() + 1.5).min(frame_cap.max(self.now_ms() + 0.5));
+                dispatch!(crate::workers::tick_budgeted(self, worker_deadline, 8));
+            }
+            if self.now_ms() + 1.0 < frame_cap && !crate::interrupt::yield_requested() {
                 let bg_deadline = (self.now_ms() + 1.5).min(frame_cap);
                 let prev_inner = self.scroll_deadline;
                 self.scroll_deadline = Some(bg_deadline);
                 let req_ran = crate::requests::drain(self);
                 self.scroll_deadline = prev_inner;
                 ran_any |= req_ran;
-                if self.checkpoint_pending || crate::interrupt::requested() {
+                if self.agent_checkpoint_pending() || crate::interrupt::requested() {
                     self.scroll_deadline = prev_deadline;
                     return true;
                 }
             }
-            if self.now_ms() + 2.0 < frame_cap && !crate::interrupt::yield_requested() {
-                let timer_deadline = (self.now_ms() + 1.5).min(frame_cap);
+            if (self.now_ms() + 1.0 < frame_cap || self.has_playing_media())
+                && !crate::interrupt::yield_requested()
+            {
+                let timer_deadline = (self.now_ms() + 1.5).min(frame_cap.max(self.now_ms() + 0.5));
                 dispatch!(crate::channels::tick(self, timer_deadline));
                 if self.now_ms() < timer_deadline && !crate::interrupt::yield_requested() {
                     dispatch!(self.run_timers_bounded(now, timer_deadline, 1, false));
@@ -3003,6 +3009,10 @@ impl JsRuntime {
 
     pub fn has_pending_requests(&self) -> bool {
         self.requests.busy() || self.modules.busy() || self.streams.consuming()
+    }
+
+    pub fn has_busy_workers(&self) -> bool {
+        self.workers.busy()
     }
 
     /// Returns the remaining duration until the earliest pending JS timer fires,

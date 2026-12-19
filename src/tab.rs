@@ -723,7 +723,10 @@ pub struct Tab {
     last_js_tick_cost: std::time::Duration,
     layout_deferrable: bool,
     last_img_scan_len: usize,
-    pending_passive_wheel: Option<PendingPassiveWheel>,
+    /// Queued passive `wheel` event batches coalesced per contiguous `(mods, target)`
+    /// run and delivered in arrival order on frame tick without losing batches when a
+    /// microtask checkpoint defers flushing.
+    pending_passive_wheel: std::collections::VecDeque<PendingPassiveWheel>,
     smooth_wheel_enabled: bool,
     pub(super) smooth_scroll: SmoothWheelAnimator,
     net_waker: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -876,7 +879,7 @@ impl Tab {
             last_js_tick_cost: std::time::Duration::ZERO,
             layout_deferrable: false,
             last_img_scan_len: 0,
-            pending_passive_wheel: None,
+            pending_passive_wheel: std::collections::VecDeque::new(),
             smooth_wheel_enabled: false,
             smooth_scroll: SmoothWheelAnimator::default(),
             net_waker: None,
@@ -1085,7 +1088,7 @@ impl Tab {
         const IMMINENT_TIMER_WINDOW: std::time::Duration = std::time::Duration::from_millis(120);
         self.is_loading()
             || self.pending_preload_requests > 0
-            || self.pending_passive_wheel.is_some()
+            || !self.pending_passive_wheel.is_empty()
             || (self.page_visible && self.smooth_scroll.is_active())
             || !self.pending_link_events.is_empty()
             || self.deferred_tick_work
@@ -1461,7 +1464,7 @@ impl Tab {
         self.last_js_tick_cost = std::time::Duration::ZERO;
         self.layout_deferrable = false;
         self.last_img_scan_len = 0;
-        self.pending_passive_wheel = None;
+        self.pending_passive_wheel.clear();
         self.smooth_scroll.cancel();
         self.bump_paint_epoch();
         self.styles = Rc::default();
@@ -2279,7 +2282,7 @@ impl Tab {
         self.last_js_tick_cost = std::time::Duration::ZERO;
         self.layout_deferrable = false;
         self.last_img_scan_len = 0;
-        self.pending_passive_wheel = None;
+        self.pending_passive_wheel.clear();
         self.smooth_scroll.cancel();
         self.bump_paint_epoch();
         self.fetched_bg_urls.clear();
@@ -3777,6 +3780,7 @@ impl Tab {
             || playing_media
             || self.js.as_ref().is_some_and(|js| {
                 js.has_pending_requests()
+                    || js.has_busy_workers()
                     || js
                         .next_timer_delay()
                         .is_some_and(|d| d <= std::time::Duration::from_millis(60))
@@ -4168,6 +4172,13 @@ impl Tab {
                 let Some(old_st) = self.styles.get(&nid) else {
                     return false;
                 };
+                if js.doc.as_element(nid).is_some_and(|el| {
+                    matches!(el.tag_name.as_str(), "html" | "body")
+                }) {
+                    // `<html>`/`<body>` backgrounds can propagate across the entire
+                    // viewport canvas beyond the element's own border box.
+                    return false;
+                }
                 if let Some(svg_root) = svg_root_of(&js.doc, nid)
                     && svg_root != nid
                 {
@@ -4625,6 +4636,11 @@ impl Tab {
                 .iter()
                 .all(|e| e.pending_damage_nodes.len() + changed.len() <= 32)
             && changed.iter().all(|(&nid, new_st)| {
+                if js.doc.as_element(nid).is_some_and(|el| {
+                    matches!(el.tag_name.as_str(), "html" | "body")
+                }) {
+                    return false;
+                }
                 let old_ok = self.styles.get(&nid).is_some_and(|old_st| {
                     !old_st.transforms.active()
                         && old_st.filters.is_none()
@@ -5813,37 +5829,38 @@ impl Tab {
                     }
                 } else {
                     // All wheel listeners on the hit path are passive (`preventDefault()`
-                    // is a no-op): apply native scroll immediately and coalesce passive
-                    // `wheel` delivery to one budgeted dispatch per frame.
-                    let can_merge = self
+                    // is a no-op): apply native scroll immediately and queue passive
+                    // `wheel` delivery in arrival order (coalescing contiguous runs on
+                    // the same `(mods, target)` without overwriting deferred batches).
+                    if let Some(prev) = self
                         .pending_passive_wheel
-                        .as_ref()
-                        .is_some_and(|p| p.mods == mods && p.target == target);
-                    if can_merge {
-                        if let Some(prev) = &mut self.pending_passive_wheel {
-                            prev.client_x = client_x;
-                            prev.client_y = client_y;
-                            prev.offset_x = offset_x;
-                            prev.offset_y = offset_y;
-                            prev.buttons = self.mouse_buttons_mask;
-                            prev.delta_x += dx / zoom;
-                            prev.delta_y += dy / zoom;
-                        }
+                        .back_mut()
+                        .filter(|p| p.mods == mods && p.target == target)
+                    {
+                        prev.client_x = client_x;
+                        prev.client_y = client_y;
+                        prev.offset_x = offset_x;
+                        prev.offset_y = offset_y;
+                        prev.buttons = self.mouse_buttons_mask;
+                        prev.delta_x += dx / zoom;
+                        prev.delta_y += dy / zoom;
                     } else {
-                        if self.pending_passive_wheel.is_some() {
+                        if self.pending_passive_wheel.len() >= 64 {
                             self.flush_pending_passive_wheel(Some(2.0));
                         }
-                        self.pending_passive_wheel = Some(PendingPassiveWheel {
-                            target,
-                            client_x,
-                            client_y,
-                            offset_x,
-                            offset_y,
-                            buttons: self.mouse_buttons_mask,
-                            mods,
-                            delta_x: dx / zoom,
-                            delta_y: dy / zoom,
-                        });
+                        if self.pending_passive_wheel.len() < 256 {
+                            self.pending_passive_wheel.push_back(PendingPassiveWheel {
+                                target,
+                                client_x,
+                                client_y,
+                                offset_x,
+                                offset_y,
+                                buttons: self.mouse_buttons_mask,
+                                mods,
+                                delta_x: dx / zoom,
+                                delta_y: dy / zoom,
+                            });
+                        }
                     }
                 }
             }
@@ -5956,44 +5973,64 @@ impl Tab {
     }
 
     fn flush_pending_passive_wheel(&mut self, budget_ms: Option<f64>) {
-        if self.pending_passive_wheel.is_none()
-            || self
-                .js
-                .as_ref()
-                .is_none_or(JsRuntime::has_pending_microtask_checkpoint)
-        {
+        if self.pending_passive_wheel.is_empty() || self.js.is_none() {
             return;
         }
-        let Some(pw) = self.pending_passive_wheel.take() else {
-            return;
-        };
-        let Some(js) = &mut self.js else {
-            return;
-        };
-        let init = DomEventInit {
-            event_type: String::from("wheel"),
-            client_x: pw.client_x,
-            client_y: pw.client_y,
-            offset_x: pw.offset_x,
-            offset_y: pw.offset_y,
-            buttons: pw.buttons,
-            ctrl_key: pw.mods.ctrl,
-            shift_key: pw.mods.shift,
-            alt_key: pw.mods.alt,
-            delta_x: pw.delta_x,
-            delta_y: pw.delta_y,
-            delta_z: 0.0,
-            delta_mode: 0,
-            bubbles: true,
-            cancelable: true,
-            ..Default::default()
-        };
-        if let Some(budget) = budget_ms {
-            js.with_scroll_budget(budget, |rt| {
-                let _ = dispatch_dom_event(rt, pw.target, init);
-            });
-        } else {
-            let _ = dispatch_dom_event(js, pw.target, init);
+        let deadline = budget_ms.map(|ms| {
+            std::time::Instant::now() + std::time::Duration::from_secs_f64((ms / 1000.0).max(0.0))
+        });
+        let mut dispatched = 0usize;
+        while !self.pending_passive_wheel.is_empty() {
+            if ferrum_js::Interrupt::requested()
+                || self
+                    .js
+                    .as_ref()
+                    .is_none_or(JsRuntime::has_pending_microtask_checkpoint)
+            {
+                break;
+            }
+            if dispatched > 0
+                && (ferrum_js::Interrupt::yield_requested()
+                    || deadline.is_some_and(|d| std::time::Instant::now() >= d))
+            {
+                break;
+            }
+            let Some(pw) = self.pending_passive_wheel.pop_front() else {
+                break;
+            };
+            let Some(js) = &mut self.js else {
+                break;
+            };
+            let init = DomEventInit {
+                event_type: String::from("wheel"),
+                client_x: pw.client_x,
+                client_y: pw.client_y,
+                offset_x: pw.offset_x,
+                offset_y: pw.offset_y,
+                buttons: pw.buttons,
+                ctrl_key: pw.mods.ctrl,
+                shift_key: pw.mods.shift,
+                alt_key: pw.mods.alt,
+                delta_x: pw.delta_x,
+                delta_y: pw.delta_y,
+                delta_z: 0.0,
+                delta_mode: 0,
+                bubbles: true,
+                cancelable: true,
+                ..Default::default()
+            };
+            if let Some(d) = deadline {
+                let rem_ms = d
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_secs_f64()
+                    * 1000.0;
+                js.with_scroll_budget(rem_ms.max(0.25), |rt| {
+                    let _ = dispatch_dom_event(rt, pw.target, init);
+                });
+            } else {
+                let _ = dispatch_dom_event(js, pw.target, init);
+            }
+            dispatched += 1;
         }
     }
 
@@ -10826,6 +10863,96 @@ mod scroll_blit_tests {
         assert_eq!(
             fast_p.pixels, ref_p.pixels,
             "inner scroll inside a filtered ancestor must match fresh full paint bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn propagated_body_background_animation_updates_full_canvas() {
+        let html = r#"<!doctype html><html><head><style>
+            html{margin:0;padding:0;background:transparent;}
+            @keyframes bg { 0% { background-color: rgb(0,0,255); } 50% { background-color: rgb(255,0,0); } 100% { background-color: rgb(0,0,255); } }
+            body{margin:0;padding:0;height:30px;animation:bg 160ms linear infinite;}
+        </style></head><body></body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/body-bg-anim").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 200.0, height: 120.0 };
+        let mut tab = Tab::empty(80, url.clone(), http, &storage, vp.width, vp.height);
+        tab.reduced_motion = false;
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(200, 120);
+        let mut ref_p = Painter::new(200, 120);
+
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let _ = tab.tick_input(&mut storage);
+        tab.ensure_layout(&mut fonts);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let below_body_before = fast_p.pixels[90 * 200 + 100];
+
+        std::thread::sleep(std::time::Duration::from_millis(65));
+        let _ = tab.tick_input(&mut storage);
+        tab.ensure_layout(&mut fonts);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+
+        let saved = std::mem::take(&mut tab.retained_scroll_bufs);
+        tab.paint(&mut ref_p, &mut fonts, vp, false);
+        tab.retained_scroll_bufs = saved;
+        assert_eq!(
+            fast_p.pixels, ref_p.pixels,
+            "animated propagated <body> background must match fresh full paint across whole canvas"
+        );
+        assert_ne!(
+            fast_p.pixels[90 * 200 + 100],
+            below_body_before,
+            "canvas pixels below 30px <body> border box must update with animated background"
+        );
+    }
+
+    #[test]
+    fn dedicated_worker_messages_progress_during_sustained_scroll_ticks() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;height:4000px;background:#fff;}
+        </style></head><body>
+            <script>
+                window.__msgs = [];
+                const blob = new Blob([
+                    "self.postMessage('from-worker-1'); self.postMessage('from-worker-2');"
+                ], { type: 'application/javascript' });
+                const w = new Worker(URL.createObjectURL(blob));
+                w.onmessage = e => { window.__msgs.push(e.data); };
+            </script>
+        </body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/worker-scroll").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 400.0, height: 300.0 };
+        let mut tab = Tab::empty(81, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        tab.ensure_layout(&mut fonts);
+
+        let read_msgs = |tab: &mut Tab| -> String {
+            let js = tab.js.as_mut().unwrap();
+            let v = js.eval_script("window.__msgs.join(',')").unwrap();
+            js.val_to_string(&v)
+        };
+        let start = std::time::Instant::now();
+        let mut i = 0usize;
+        while start.elapsed() < std::time::Duration::from_secs(3) {
+            let dy = if i % 2 == 0 { 40.0 } else { -20.0 };
+            i += 1;
+            tab.scroll_at(vp, 100.0, 100.0, 0.0, dy);
+            let _ = tab.tick_input(&mut storage);
+            if read_msgs(&mut tab) == "from-worker-1,from-worker-2" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            read_msgs(&mut tab),
+            "from-worker-1,from-worker-2",
+            "dedicated worker messages must keep progressing during sustained tick_input scrolling"
         );
     }
 }

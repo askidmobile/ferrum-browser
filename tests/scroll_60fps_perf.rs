@@ -1299,3 +1299,66 @@ fn visibility_hidden_parent_with_visible_child_is_not_culled() {
     );
     app.shutdown();
 }
+
+#[test]
+fn deferred_passive_wheel_batches_preserved_across_microtask_checkpoint() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;height:3000px;}
+        #left{position:absolute;left:0;top:0;width:160px;height:180px;overflow-y:auto;background:#e2e8f0;}
+        #right{position:absolute;left:180px;top:0;width:160px;height:180px;background:#cbd5e1;}
+        .tall{height:900px;}
+    </style></head><body>
+        <div id="left"><div class="tall"></div></div>
+        <div id="right"></div>
+        <script>
+            window.__wlog = [];
+            document.getElementById('left').addEventListener('scroll', () => {
+                Promise.resolve().then(() => {
+                    const t0 = performance.now();
+                    while (performance.now() - t0 < 8) {}
+                }).then(() => {
+                    const t0 = performance.now();
+                    while (performance.now() - t0 < 8) {}
+                }).then(() => {
+                    window.__wlog.push('micro-end');
+                });
+            });
+            document.getElementById('left').addEventListener('wheel', e => {
+                window.__wlog.push('L:' + Math.round(e.deltaY));
+            }, { passive: true });
+            document.getElementById('right').addEventListener('wheel', e => {
+                window.__wlog.push('R:' + Math.round(e.deltaY));
+            }, { passive: true });
+        </script>
+    </body></html>"#;
+    let (mut app, mut win, vp) = open_isolated(html, 420, 260);
+    app.render_and_present(&mut win);
+
+    // First wheel over #left scrolls #left and queues its `scroll` event + passive `wheel` batch.
+    app.cur_tab_mut()
+        .scroll_at(vp, vp.x + 60.0, vp.y + 60.0, 0.0, 60.0);
+    // Run budgeted scroll flush so `has_pending_microtask_checkpoint()` becomes true while
+    // #left's passive wheel batch is still pending.
+    {
+        let js = app.cur_tab_mut().js.as_mut().unwrap();
+        js.with_scroll_budget(4.0, ferrum_js::JsRuntime::flush_scroll_events);
+        assert!(js.has_pending_microtask_checkpoint());
+    }
+    // While the microtask checkpoint is pending, wheel over #right (distinct target!).
+    // The earlier #left passive wheel batch MUST NOT be overwritten/dropped!
+    app.cur_tab_mut()
+        .scroll_at(vp, vp.x + 240.0, vp.y + 60.0, 0.0, 80.0);
+
+    for _ in 0..8 {
+        app.tick(&mut win);
+        if eval(&mut app, "window.__wlog.join(',')").contains("R:80") {
+            break;
+        }
+    }
+    let log = eval(&mut app, "window.__wlog.join(',')");
+    assert_eq!(
+        log, "micro-end,L:60,R:80",
+        "both passive wheel batches must be preserved and delivered after checkpoint finishes, got: {log}"
+    );
+    app.shutdown();
+}

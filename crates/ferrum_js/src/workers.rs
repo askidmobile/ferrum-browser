@@ -295,7 +295,11 @@ pub(crate) fn propagate_error(rt: &JsRuntime, message: &str) -> bool {
     }
 }
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
-    if !rt.workers.busy() {
+    tick_budgeted(rt, f64::INFINITY, 128)
+}
+
+pub(crate) fn tick_budgeted(rt: &mut JsRuntime, deadline: f64, max_msgs: usize) -> bool {
+    if !rt.workers.busy() || rt.agent_checkpoint_pending() || crate::interrupt::requested() {
         return false;
     }
     let handles: Vec<_> = rt
@@ -306,11 +310,25 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         .collect();
     let mut count = 0;
     for (id, realm, out) in handles {
+        if rt.agent_checkpoint_pending()
+            || crate::interrupt::requested()
+            || count >= max_msgs
+            || (count > 0 && (crate::interrupt::yield_requested() || rt.now_ms() >= deadline))
+        {
+            break;
+        }
         if realm != 0 && !rt.realms.is_active(realm) {
             rt.workers.children.insert(id, None);
             continue;
         }
-        for _ in 0..32 {
+        for _ in 0..32.min(max_msgs.saturating_sub(count)) {
+            if rt.agent_checkpoint_pending()
+                || crate::interrupt::requested()
+                || (count > 0
+                    && (crate::interrupt::yield_requested() || rt.now_ms() >= deadline))
+            {
+                return count != 0;
+            }
             let Some(task) = out.receive() else { break };
             if realm != 0 && !rt.realms.is_active(realm) {
                 rt.workers.children.insert(id, None);
@@ -318,7 +336,7 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
             }
             rt.with_realm(realm, |rt| deliver(rt, id, task));
             count += 1;
-            if count >= 128 || crate::interrupt::requested() {
+            if count >= max_msgs || rt.agent_checkpoint_pending() || crate::interrupt::requested() {
                 return true;
             }
         }
