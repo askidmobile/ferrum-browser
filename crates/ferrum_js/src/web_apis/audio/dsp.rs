@@ -62,10 +62,6 @@ impl ParamEvent {
         matches!(self, Self::LinearRamp { .. } | Self::ExponentialRamp { .. })
     }
 
-    pub(super) fn same_kind(&self, other: &Self) -> bool {
-        std::mem::discriminant(self) == std::mem::discriminant(other)
-    }
-
     /// Returns `true` if `cancelScheduledValues(cancel_time)` removes this event,
     /// including any `SetValueCurve` whose active interval spans `cancel_time`.
     pub(super) fn cancelled_by(&self, cancel_time: f64) -> bool {

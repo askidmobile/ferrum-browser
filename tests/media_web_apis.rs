@@ -2894,3 +2894,63 @@ fn offline_audio_node_constructors_and_options_render_graph() {
     );
     assert_eq!(eval(&mut rt, "window.__r23.rendered"), "true|true");
 }
+
+#[test]
+fn offline_audio_param_same_timestamp_interleaved_events() {
+    let mut rt = page("https://audio.example/r26");
+    eval(
+        &mut rt,
+        r#"
+        window.__r26 = {};
+        function probeTimeline(setup) {
+            var ctx = new OfflineAudioContext(1, 6000, 3000);
+            var buf = ctx.createBuffer(1, 6000, 3000);
+            buf.getChannelData(0).fill(1.0);
+            var src = ctx.createBufferSource();
+            src.buffer = buf;
+            var g = ctx.createGain();
+            setup(g.gain);
+            src.connect(g).connect(ctx.destination);
+            src.start(0);
+            return ctx.startRendering().then(function(out) {
+                var d = out.getChannelData(0);
+                // t=0.5s (1500), t=1.0s (3000), t=1.5s (4500)
+                return [d[1500], d[3000], d[4500]]
+                    .map(x => Math.round(x * 100) / 100)
+                    .join(',');
+            });
+        }
+        // 1. Interleaved setValueAtTime(0, 1) -> linearRamp(2, 1) -> setValueAtTime(3, 1):
+        //    t=0.5 stays at intrinsic 1.0 (NOT ramped to 1.5!), t>=1.0 is 3.0.
+        // 2. Interleaved linearRamp(2, 1) -> setValueAtTime(5, 1) -> linearRamp(3, 1) from (0, 0):
+        //    t=0.5 ramps along first ramp to 1.0, t>=1.0 is 3.0.
+        // 3. Same-time setTargetAtTime(10, 1, 0) -> setTargetAtTime(20, 1, 0.5) from 0:
+        //    t=0.5 is 0, t=1.0 jumps to 10, t=1.5 approaches 20 from 10 (~16.32).
+        Promise.all([
+            probeTimeline(p => {
+                p.setValueAtTime(0, 1);
+                p.linearRampToValueAtTime(2, 1);
+                p.setValueAtTime(3, 1);
+            }),
+            probeTimeline(p => {
+                p.setValueAtTime(0, 0);
+                p.linearRampToValueAtTime(2, 1);
+                p.setValueAtTime(5, 1);
+                p.linearRampToValueAtTime(3, 1);
+            }),
+            probeTimeline(p => {
+                p.setValueAtTime(0, 0);
+                p.setTargetAtTime(10, 1, 0);
+                p.setTargetAtTime(20, 1, 0.5);
+            })
+        ]).then(function(res) {
+            window.__r26.res = res.join('|');
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+    assert_eq!(
+        eval(&mut rt, "window.__r26.res"),
+        "1,3,3|1,3,3|0,10,16.32"
+    );
+}

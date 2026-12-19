@@ -557,12 +557,22 @@ fn insert_param_event(rt: &mut JsRuntime, param_id: ObjId, ev: ParamEvent) -> Re
     let events = &mut rt.web_audio.params.get_mut(&param_id).unwrap().events;
     let t = ev.time();
     let pos = events.partition_point(|existing| existing.time() <= t);
-    let mut scan = pos;
-    while scan > 0 && events[scan - 1].time() == t {
-        scan -= 1;
-        if events[scan].same_kind(&ev) {
-            events.remove(scan);
-            events.insert(pos - 1, ev);
+    // Preserve earlier interleaved events at the same timestamp (so e.g.
+    // `setValueAtTime(0, 1); linearRamp(2, 1); setValueAtTime(3, 1)` keeps
+    // `SetValue(1, 0)` ahead of `LinearRamp(1, 2)` and does not ramp before t=1),
+    // while still coalescing directly adjacent same-kind SetValue/ramp events at `t`.
+    if pos > 0 && events[pos - 1].time() == t {
+        let replace_adjacent = matches!(
+            (&events[pos - 1], &ev),
+            (ParamEvent::SetValue { .. }, ParamEvent::SetValue { .. })
+                | (ParamEvent::LinearRamp { .. }, ParamEvent::LinearRamp { .. })
+                | (
+                    ParamEvent::ExponentialRamp { .. },
+                    ParamEvent::ExponentialRamp { .. }
+                )
+        );
+        if replace_adjacent {
+            events[pos - 1] = ev;
             return Ok(());
         }
     }
