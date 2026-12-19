@@ -2734,9 +2734,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let Some(el) = rt.doc.as_element(nid) else {
             return false;
         };
+        let has_src = el.get_attr("src").is_some();
         if el.get_attr("nomodule").is_some()
-            || el.get_attr("async").is_some()
-            || el.get_attr("defer").is_some()
+            || (has_src && (el.get_attr("async").is_some() || el.get_attr("defer").is_some()))
         {
             return false;
         }

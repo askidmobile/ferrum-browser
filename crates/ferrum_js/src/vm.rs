@@ -705,6 +705,12 @@ impl JsRuntime {
     /// Clear any `document.write()` insertion cursor tracked for `script_nid`.
     pub fn clear_write_cursor(&mut self, script_nid: NodeId) {
         self.write_cursors.remove(&script_nid);
+        if let Some(owner_doc) = self.doc.nodes.get(script_nid.0).map(|n| n.owner_doc)
+            && owner_doc != self.doc.root()
+            && let Some(r) = self.realms.active_realm_for_doc(owner_doc)
+        {
+            crate::realms::finish_executing_awaited_script(self, r, script_nid);
+        }
     }
 
     pub(crate) fn init_realm_intrinsics(&mut self) {
@@ -1182,7 +1188,7 @@ impl JsRuntime {
             if !self.realms.scripts_allowed(r) {
                 return None;
             }
-            crate::realms::reset_child_write_insert_pos_for_script(self, r, script_nid);
+            crate::realms::begin_executing_awaited_script(self, r, script_nid);
             r
         };
         let prev = self.realms.current;

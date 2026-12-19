@@ -311,6 +311,7 @@ pub(crate) struct RealmMeta {
     pub pending_parser_scripts: VecDeque<ChildParserScript>,
     pub written_insert_pos: usize,
     pub awaiting_script: Option<NodeId>,
+    pub executing_awaited_script: bool,
     pub pending_async_scripts: HashSet<NodeId>,
     pub pending_remote_frames: HashSet<NodeId>,
     pub pending_in_heap_children: HashSet<NodeId>,
@@ -430,6 +431,7 @@ impl RealmTable {
                 pending_parser_scripts: VecDeque::new(),
                 written_insert_pos: 0,
                 awaiting_script: None,
+                executing_awaited_script: false,
                 pending_async_scripts: HashSet::new(),
                 pending_remote_frames: HashSet::new(),
                 pending_in_heap_children: HashSet::new(),
@@ -1056,6 +1058,7 @@ impl RealmTable {
             slot.meta.pending_parser_scripts.clear();
             slot.meta.written_insert_pos = 0;
             slot.meta.awaiting_script = None;
+            slot.meta.executing_awaited_script = false;
             slot.meta.pending_async_scripts.clear();
             slot.meta.pending_remote_frames.clear();
             slot.meta.pending_in_heap_children.clear();
@@ -1946,6 +1949,7 @@ fn detach_realm_by_id(rt: &mut JsRuntime, realm: RealmId, frame: Option<NodeId>)
         slot.meta.pending_parser_scripts.clear();
         slot.meta.written_insert_pos = 0;
         slot.meta.awaiting_script = None;
+        slot.meta.executing_awaited_script = false;
         slot.meta.pending_async_scripts.clear();
         slot.meta.pending_remote_frames.clear();
         slot.meta.pending_in_heap_children.clear();
@@ -2400,6 +2404,7 @@ fn create_child_realm_named(
             pending_parser_scripts: VecDeque::new(),
             written_insert_pos: 0,
             awaiting_script: None,
+            executing_awaited_script: false,
             pending_async_scripts: HashSet::new(),
             pending_remote_frames: HashSet::new(),
             pending_in_heap_children: HashSet::new(),
@@ -4029,6 +4034,7 @@ pub(crate) fn run_parsed_subdoc_scripts(
         slot.meta.pending_parser_scripts = blocking;
         slot.meta.written_insert_pos = 0;
         slot.meta.awaiting_script = None;
+        slot.meta.executing_awaited_script = false;
     }
     advance_child_parser_scripts(rt, realm)
 }
@@ -4070,7 +4076,7 @@ pub(crate) fn queue_child_written_scripts(
     }
 }
 
-pub(crate) fn reset_child_write_insert_pos_for_script(
+pub(crate) fn begin_executing_awaited_script(
     rt: &mut JsRuntime,
     realm: RealmId,
     script_nid: NodeId,
@@ -4079,18 +4085,34 @@ pub(crate) fn reset_child_write_insert_pos_for_script(
         && slot.meta.awaiting_script == Some(script_nid)
     {
         slot.meta.written_insert_pos = 0;
+        slot.meta.executing_awaited_script = true;
     }
 }
 
-/// Returns whether `realm` currently has a pending or awaiting parser-blocking
-/// script (so newly written inline scripts must queue behind it rather than run early).
+pub(crate) fn finish_executing_awaited_script(
+    rt: &mut JsRuntime,
+    realm: RealmId,
+    script_nid: NodeId,
+) {
+    if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize)
+        && slot.meta.awaiting_script == Some(script_nid)
+    {
+        slot.meta.executing_awaited_script = false;
+    }
+}
+
+/// Returns whether `realm` currently has a pending external script ahead of the
+/// current insertion point (excluding the currently executing awaited script
+/// itself and any later original parser scripts after `written_insert_pos`).
 pub(crate) fn child_has_blocking_parser_script(rt: &JsRuntime, realm: RealmId) -> bool {
     rt.realms.meta(realm).is_some_and(|m| {
-        m.active
-            && (m.awaiting_script.is_some()
-                || m.pending_parser_scripts
-                    .iter()
-                    .any(|s| matches!(s, ChildParserScript::External(_))))
+        let awaiting_fetch = m.awaiting_script.is_some() && !m.executing_awaited_script;
+        let written_prefix_has_external = m
+            .pending_parser_scripts
+            .iter()
+            .take(m.written_insert_pos)
+            .any(|s| matches!(s, ChildParserScript::External(_)));
+        m.active && (awaiting_fetch || written_prefix_has_external)
     })
 }
 
@@ -4164,6 +4186,7 @@ fn advance_child_parser_scripts(rt: &mut JsRuntime, realm: RealmId) -> bool {
                     });
                     if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) {
                         slot.meta.awaiting_script = Some(sid);
+                        slot.meta.executing_awaited_script = false;
                     }
                     rt.pending_scripts.push(crate::vm::PendingDynamicScript {
                         node: sid,
@@ -4223,6 +4246,7 @@ fn advance_child_parser_scripts(rt: &mut JsRuntime, realm: RealmId) -> bool {
                 if !rt.execute_deferred_module(sid) {
                     if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) {
                         slot.meta.awaiting_script = Some(sid);
+                        slot.meta.executing_awaited_script = false;
                     }
                     return false;
                 }
@@ -4275,6 +4299,7 @@ pub(crate) fn on_child_external_script_done(rt: &mut JsRuntime, nid: NodeId) {
         let awaited = if slot.meta.awaiting_script == Some(nid) {
             slot.meta.awaiting_script = None;
             slot.meta.written_insert_pos = 0;
+            slot.meta.executing_awaited_script = false;
             true
         } else {
             false

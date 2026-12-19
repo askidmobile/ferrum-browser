@@ -1876,3 +1876,92 @@ fn codex_round5_grandparent_proxy_top_remote_path_nav_and_empty_src_write() {
     );
     srv.join().unwrap();
 }
+
+#[test]
+fn codex_round6_executing_child_write_sync_and_inline_async_defer_order() {
+    // 1. An in-heap child's parser-loaded external script writing an inline script
+    //    must execute that inline script synchronously (so immediate reads right
+    //    after `document.write()` observe its side effects), even when later
+    //    original parser external scripts follow it. If that external writer then
+    //    writes an external dependency followed by an inline script, the second
+    //    inline script must still queue behind the written external dependency.
+    // 2. Main-document `document.write()` inserting `<script src="/dep.js"></script>`
+    //    followed by inline classic `<script defer>` and `<script async>` must
+    //    ignore `defer`/`async` on inline classic scripts and run them strictly
+    //    after `/dep.js`.
+    let (base, srv) = server(6, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>
+                <script>
+                window.__mainSeq = [];
+                document.write(
+                    '<script src="/main-dep.js"><\/script>' +
+                    '<script defer>window.__mainSeq.push("inline-defer:" + window.__mainDep);<\/script>' +
+                    '<script async>window.__mainSeq.push("inline-async:" + window.__mainDep);<\/script>'
+                );
+                </script>
+                <iframe id="cw"></iframe>
+                <script>
+                const cw = document.getElementById('cw');
+                void cw.contentWindow;
+                cw.srcdoc = [
+                    '<script>',
+                    'window.__cSeq = [];',
+                    'document.write("<script>window.__earlyInline = 7;<\\/script>");',
+                    'window.__cSeq.push("early-sync:" + window.__earlyInline);',
+                    '<\/script>',
+                    '<script src="/child-ext1.js"><\/script>',
+                    '<script src="/child-later.js"><\/script>'
+                ].join('');
+                </script></body>"#,
+            ),
+            "/main-dep.js" => response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                "window.__mainDep = 99; window.__mainSeq.push('main-dep');",
+            ),
+            "/child-ext1.js" => response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                r#"
+                document.write('<script>window.__ready = true;<\/script>');
+                window.__cSeq.push('ext1-sync:' + window.__ready);
+                document.write('<script src="/child-written-dep.js"><\/script>');
+                document.write('<script>window.__cSeq.push("after-wdep:" + window.__wdep);<\/script>');
+                "#,
+            ),
+            "/child-written-dep.js" => response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                "window.__wdep = 55; window.__cSeq.push('wdep');",
+            ),
+            "/child-later.js" => response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                "window.__cSeq.push('later');",
+            ),
+            "/favicon.ico" => response("204 No Content", "", ""),
+            other => panic!("unexpected path: {other}"),
+        }
+    });
+
+    let mut page = Page::open_nowait(&format!("{base}/"));
+    page.wait_until(
+        "Boolean(window.__mainSeq.length === 3 && document.getElementById('cw').contentWindow.__cSeq && document.getElementById('cw').contentWindow.__cSeq.length === 5)",
+        "true",
+        Duration::from_secs(6),
+    );
+    assert_eq!(
+        page.eval("window.__mainSeq.join(',')"),
+        "main-dep,inline-defer:99,inline-async:99"
+    );
+    assert_eq!(
+        page.eval("document.getElementById('cw').contentWindow.__cSeq.join(',')"),
+        "early-sync:7,ext1-sync:true,wdep,after-wdep:55,later"
+    );
+    srv.join().unwrap();
+}
