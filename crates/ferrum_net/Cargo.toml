@@ -1,6 +1,6 @@
 [package]
 name = "ferrum_net"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 description = "Scratch-built URL parser, DEFLATE/Gzip/Zlib decompressor, HTTP/1.1 & HTTPS client, Cookies, Charsets"
 

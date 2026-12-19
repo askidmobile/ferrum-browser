@@ -816,21 +816,6 @@ fn collection_named_item(
     Ok(JsVal::Null)
 }
 
-fn make_mime_type_list(rt: &mut JsRuntime) -> Vec<JsVal> {
-    let mut out = Vec::new();
-    for (kind, desc) in [
-        ("application/pdf", "Portable Document Format"),
-        ("text/pdf", "Portable Document Format"),
-    ] {
-        let m = rt.alloc_plain_obj();
-        rt.set_prop_raw(m, "type", JsVal::str(kind));
-        rt.set_prop_raw(m, "suffixes", JsVal::str("pdf"));
-        rt.set_prop_raw(m, "description", JsVal::str(desc));
-        out.push(JsVal::Object(m));
-    }
-    out
-}
-
 fn resolved(rt: &mut JsRuntime, value: JsVal) -> JsVal {
     JsVal::Object(rt.create_promise(PromiseState::Fulfilled(value)))
 }
@@ -846,10 +831,9 @@ fn native_getter_enum(
     rt.heap[proto.0].accessor(key, getter, true, true);
 }
 fn ua_brands_array(rt: &mut JsRuntime) -> ObjId {
-    let b1 = ua_brand(rt, "Chromium", "158");
-    let b2 = ua_brand(rt, "Not.A/Brand", "24");
-    let b3 = ua_brand(rt, "Google Chrome", "158");
-    rt.alloc_array(vec![b1, b2, b3])
+    let b1 = ua_brand(rt, "Not.A/Brand", "99");
+    let b2 = ua_brand(rt, "Ferrum", ferrum_net::http::FERRUM_MAJOR_VERSION);
+    rt.alloc_array(vec![b1, b2])
 }
 
 fn uadata_brand(rt: &JsRuntime, this: &JsVal) -> bool {
@@ -892,10 +876,9 @@ fn uadata_high_entropy(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Resu
                 rt.set_prop_raw(o, "formFactors", JsVal::Object(forms));
             }
             "fullVersionList" if !rt.heap[o.0].props.contains_key("fullVersionList") => {
-                let f1 = ua_brand(rt, "Chromium", "158.0.8127.108");
-                let f2 = ua_brand(rt, "Not.A/Brand", "24.0.0.0");
-                let f3 = ua_brand(rt, "Google Chrome", "158.0.8127.108");
-                let full = rt.alloc_array(vec![f1, f2, f3]);
+                let f1 = ua_brand(rt, "Not.A/Brand", "99.0.0.0");
+                let f2 = ua_brand(rt, "Ferrum", ferrum_net::http::FERRUM_VERSION);
+                let full = rt.alloc_array(vec![f1, f2]);
                 rt.set_prop_raw(o, "fullVersionList", JsVal::Object(full));
             }
             "model" if !rt.heap[o.0].props.contains_key("model") => {
@@ -905,7 +888,11 @@ fn uadata_high_entropy(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Resu
                 rt.set_prop_raw(o, "platformVersion", JsVal::str("19.0.0"));
             }
             "uaFullVersion" if !rt.heap[o.0].props.contains_key("uaFullVersion") => {
-                rt.set_prop_raw(o, "uaFullVersion", JsVal::str("158.0.8127.108"));
+                rt.set_prop_raw(
+                    o,
+                    "uaFullVersion",
+                    JsVal::str(ferrum_net::http::FERRUM_VERSION),
+                );
             }
             "wow64" if !rt.heap[o.0].props.contains_key("wow64") => {
                 rt.set_prop_raw(o, "wow64", JsVal::Bool(false));
@@ -990,7 +977,7 @@ fn install_navigator(rt: &mut JsRuntime) {
         Ok(JsVal::Object(navigator_languages_array(rt)))
     });
     rt.set_prop_raw(nav, "platform", JsVal::str("Win32"));
-    rt.set_prop_raw(nav, "vendor", JsVal::str("Google Inc."));
+    rt.set_prop_raw(nav, "vendor", JsVal::str(""));
     rt.set_prop_raw(nav, "vendorSub", JsVal::str(""));
     rt.set_prop_raw(nav, "appName", JsVal::str("Netscape"));
     rt.set_prop_raw(nav, "appVersion", JsVal::str(rt.http_client.user_agent.strip_prefix("Mozilla/").unwrap_or(&rt.http_client.user_agent)));
@@ -1009,85 +996,83 @@ fn install_navigator(rt: &mut JsRuntime) {
         Ok(JsVal::Bool(false))
     });
     rt.set_prop_raw(nav, "doNotTrack", JsVal::Null);
-    rt.set_prop_raw(nav, "pdfViewerEnabled", JsVal::Bool(true));
+    rt.set_prop_raw(nav, "pdfViewerEnabled", JsVal::Bool(false));
     rt.set_prop_raw(nav, "globalPrivacyControl", JsVal::Bool(false));
-    let (_, uad_proto) = crate::channels::interface(
-        rt,
-        "NavigatorUAData",
-        |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor")),
-        false,
-    );
-    let uad = rt.alloc_obj(Some(uad_proto), ObjectKind::Ordinary);
-    rt.dom_interfaces.insert("@nav.userAgentData", uad);
-    let brands = ua_brands_array(rt);
-    {
-        let obj = &mut rt.heap[brands.0];
-        obj.extensible = false;
-        obj.sealed_elements = true;
-        obj.frozen_elements = true;
-        obj.length_readonly = true;
-    }
-    rt.dom_interfaces.insert("@nav.uaBrands", brands);
-    native_getter_enum(rt, uad_proto, "brands", "get brands", |rt, this, _| {
-        if !uadata_brand(rt, &this) {
-            return Err(rt.throw_str("TypeError: Illegal invocation"));
-        }
-        match rt.dom_interfaces.get("@nav.uaBrands").copied() {
-            Some(id) => Ok(JsVal::Object(id)),
-            None => Err(rt.throw_str("TypeError: Illegal invocation")),
-        }
-    });
-    native_getter_enum(rt, uad_proto, "mobile", "get mobile", |rt, this, _| {
-        if !uadata_brand(rt, &this) {
-            return Err(rt.throw_str("TypeError: Illegal invocation"));
-        }
-        Ok(JsVal::Bool(false))
-    });
-    native_getter_enum(rt, uad_proto, "platform", "get platform", |rt, this, _| {
-        if !uadata_brand(rt, &this) {
-            return Err(rt.throw_str("TypeError: Illegal invocation"));
-        }
-        Ok(JsVal::str("Windows"))
-    });
-    rt.set_native_method(uad_proto, "getHighEntropyValues", |rt, this, args| {
-        match uadata_high_entropy(rt, &this, args) {
-            Ok(val) => Ok(resolved(rt, val)),
-            Err(err) => Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err)))),
-        }
-    });
-    rt.set_native_method(uad_proto, "toJSON", |rt, this, _| {
-        if !uadata_brand(rt, &this) {
-            return Err(rt.throw_str("TypeError: Illegal invocation"));
-        }
-        let o = rt.alloc_plain_obj();
+    if crate::webcrypto::is_secure_context(rt) {
+        let (_, uad_proto) = crate::channels::interface(
+            rt,
+            "NavigatorUAData",
+            |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor")),
+            false,
+        );
+        let uad = rt.alloc_obj(Some(uad_proto), ObjectKind::Ordinary);
+        rt.dom_interfaces.insert("@nav.userAgentData", uad);
         let brands = ua_brands_array(rt);
-        rt.set_prop_raw(o, "brands", JsVal::Object(brands));
-        rt.set_prop_raw(o, "mobile", JsVal::Bool(false));
-        rt.set_prop_raw(o, "platform", JsVal::str("Windows"));
-        Ok(JsVal::Object(o))
-    });
-    idl::finish(rt, "NavigatorUAData", None, 0, "getHighEntropyValues", "");
-    native_getter_enum(
-        rt,
-        proto,
-        "userAgentData",
-        "get userAgentData",
-        |rt, this, _| {
-            if !navigator_brand(rt, &this) {
+        {
+            let obj = &mut rt.heap[brands.0];
+            obj.extensible = false;
+            obj.sealed_elements = true;
+            obj.frozen_elements = true;
+            obj.length_readonly = true;
+        }
+        rt.dom_interfaces.insert("@nav.uaBrands", brands);
+        native_getter_enum(rt, uad_proto, "brands", "get brands", |rt, this, _| {
+            if !uadata_brand(rt, &this) {
                 return Err(rt.throw_str("TypeError: Illegal invocation"));
             }
-            match rt.dom_interfaces.get("@nav.userAgentData").copied() {
+            match rt.dom_interfaces.get("@nav.uaBrands").copied() {
                 Some(id) => Ok(JsVal::Object(id)),
                 None => Err(rt.throw_str("TypeError: Illegal invocation")),
             }
-        },
-    );
-    let mimes = make_mime_type_list(rt);
-    let mime_arr = rt.alloc_plain_obj();
-    rt.set_prop_raw(mime_arr, "length", JsVal::Number(mimes.len() as f64));
-    for (i, m) in mimes.iter().enumerate() {
-        rt.set_prop_raw(mime_arr, &i.to_string(), m.clone());
+        });
+        native_getter_enum(rt, uad_proto, "mobile", "get mobile", |rt, this, _| {
+            if !uadata_brand(rt, &this) {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            Ok(JsVal::Bool(false))
+        });
+        native_getter_enum(rt, uad_proto, "platform", "get platform", |rt, this, _| {
+            if !uadata_brand(rt, &this) {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            Ok(JsVal::str("Windows"))
+        });
+        rt.set_native_method(uad_proto, "getHighEntropyValues", |rt, this, args| {
+            match uadata_high_entropy(rt, &this, args) {
+                Ok(val) => Ok(resolved(rt, val)),
+                Err(err) => Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err)))),
+            }
+        });
+        rt.set_native_method(uad_proto, "toJSON", |rt, this, _| {
+            if !uadata_brand(rt, &this) {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            let o = rt.alloc_plain_obj();
+            let brands = ua_brands_array(rt);
+            rt.set_prop_raw(o, "brands", JsVal::Object(brands));
+            rt.set_prop_raw(o, "mobile", JsVal::Bool(false));
+            rt.set_prop_raw(o, "platform", JsVal::str("Windows"));
+            Ok(JsVal::Object(o))
+        });
+        idl::finish(rt, "NavigatorUAData", None, 0, "getHighEntropyValues", "");
+        native_getter_enum(
+            rt,
+            proto,
+            "userAgentData",
+            "get userAgentData",
+            |rt, this, _| {
+                if !navigator_brand(rt, &this) {
+                    return Err(rt.throw_str("TypeError: Illegal invocation"));
+                }
+                match rt.dom_interfaces.get("@nav.userAgentData").copied() {
+                    Some(id) => Ok(JsVal::Object(id)),
+                    None => Err(rt.throw_str("TypeError: Illegal invocation")),
+                }
+            },
+        );
     }
+    let mime_arr = rt.alloc_plain_obj();
+    rt.set_prop_raw(mime_arr, "length", JsVal::Number(0.0));
     rt.set_native_method(mime_arr, "item", |rt, this, args| collection_item(rt, &this, args));
     rt.set_native_method(mime_arr, "namedItem", |rt, this, args| collection_named_item(rt, &this, args, "type"));
     rt.dom_interfaces.insert("@nav.mimeTypes", mime_arr);
@@ -1100,33 +1085,8 @@ fn install_navigator(rt: &mut JsRuntime) {
             None => Err(rt.throw_str("TypeError: Illegal invocation")),
         }
     });
-    let plugin_names = [
-        "PDF Viewer",
-        "Chrome PDF Viewer",
-        "Chromium PDF Viewer",
-        "Microsoft Edge PDF Viewer",
-        "WebKit built-in PDF",
-    ];
-    let mut plugins = Vec::new();
-    for name in plugin_names {
-        let p = rt.alloc_plain_obj();
-        rt.set_prop_raw(p, "name", JsVal::str(name));
-        rt.set_prop_raw(p, "filename", JsVal::str("internal-pdf-viewer"));
-        rt.set_prop_raw(p, "description", JsVal::str("Portable Document Format"));
-        rt.set_prop_raw(p, "length", JsVal::Number(mimes.len() as f64));
-        for (i, m) in mimes.iter().enumerate() {
-            rt.set_prop_raw(p, &i.to_string(), m.clone());
-        }
-        rt.set_native_method(p, "item", |rt, this, args| collection_item(rt, &this, args));
-        rt.set_native_method(p, "namedItem", |rt, this, args| collection_named_item(rt, &this, args, "type"));
-        event_target_stub(rt, p);
-        plugins.push(JsVal::Object(p));
-    }
     let plug_arr = rt.alloc_plain_obj();
-    rt.set_prop_raw(plug_arr, "length", JsVal::Number(plugins.len() as f64));
-    for (i, p) in plugins.iter().enumerate() {
-        rt.set_prop_raw(plug_arr, &i.to_string(), p.clone());
-    }
+    rt.set_prop_raw(plug_arr, "length", JsVal::Number(0.0));
     rt.set_native_method(plug_arr, "item", |rt, this, args| collection_item(rt, &this, args));
     rt.set_native_method(plug_arr, "namedItem", |rt, this, args| collection_named_item(rt, &this, args, "name"));
     rt.set_native_method(plug_arr, "refresh", |_, _, _| Ok(JsVal::Undefined));
@@ -1295,47 +1255,6 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
     rt.heap[len_set.0].constructible = false;
     rt.heap[g.0].accessor("length", len_get, true, true);
     rt.heap[g.0].accessor("length", len_set, false, true);
-    let chrome = rt.alloc_plain_obj();
-    rt.set_native_method(chrome, "loadTimes", |rt, _, _| Ok(JsVal::Object(rt.alloc_plain_obj())));
-    rt.set_native_method(chrome, "csi", |rt, _, _| Ok(JsVal::Object(rt.alloc_plain_obj())));
-    let capp = rt.alloc_plain_obj();
-    rt.set_prop_raw(capp, "isInstalled", JsVal::Bool(false));
-    rt.set_native_method(capp, "getDetails", |_, _, _| Ok(JsVal::Null));
-    rt.set_native_method(capp, "getIsInstalled", |_, _, _| Ok(JsVal::Bool(false)));
-    rt.set_native_method(capp, "installState", |_, _, _| Ok(JsVal::str("disabled")));
-    rt.set_native_method(capp, "runningState", |_, _, _| Ok(JsVal::str("cannot_run")));
-    rt.set_prop_raw(chrome, "app", JsVal::Object(capp));
-    let cast = rt.alloc_plain_obj();
-    rt.set_prop_raw(cast, "isAvailable", JsVal::Bool(false));
-    for name in [
-        "addReceiverActionListener",
-        "removeReceiverActionListener",
-        "setPageContext",
-        "logMessage",
-        "initialize",
-        "joinSession",
-        "endSession",
-    ] {
-        rt.set_native_method(cast, name, |_, _, _| Ok(JsVal::Undefined));
-    }
-    rt.set_native_method(cast, "getSessions", |rt, _, _| Ok(JsVal::Object(rt.alloc_array(vec![]))));
-    rt.set_native_method(cast, "requestSession", |rt, _, _| {
-        let err = rt.alloc_plain_obj();
-        rt.set_prop_raw(err, "code", JsVal::str("session_error"));
-        rt.set_prop_raw(err, "description", JsVal::str("Cast is not available"));
-        Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(JsVal::Object(err)))))
-    });
-    rt.set_native_method(cast, "requestSessionById", |rt, _, _| {
-        let err = rt.alloc_plain_obj();
-        rt.set_prop_raw(err, "code", JsVal::str("session_error"));
-        rt.set_prop_raw(err, "description", JsVal::str("Cast is not available"));
-        Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(JsVal::Object(err)))))
-    });
-    let cast_media = rt.alloc_plain_obj();
-    rt.set_prop_raw(cast, "media", JsVal::Object(cast_media));
-    rt.set_prop_raw(cast, "VERSION", JsVal::str("3.0.0"));
-    rt.set_prop_raw(chrome, "cast", JsVal::Object(cast));
-    rt.set_global("chrome", JsVal::Object(chrome));
     let vv = rt.alloc_plain_obj();
     rt.native_getter(vv, "width", "get width", |rt, _, _| Ok(JsVal::Number(rt.viewport_size.0 as f64)));
     rt.native_getter(vv, "height", "get height", |rt, _, _| Ok(JsVal::Number(rt.viewport_size.1 as f64)));
@@ -4211,6 +4130,13 @@ impl JsRuntime {
             req.integrity=el.get_attr("integrity").unwrap_or_default().to_owned();
             req.referrer_policy=el.get_attr("referrerpolicy").and_then(ferrum_net::ReferrerPolicy::parse);
         }
+        req.no_cors = policy.cors.is_none()
+            && matches!(
+                kind,
+                ferrum_net::ResourceKind::Script
+                    | ferrum_net::ResourceKind::Style
+                    | ferrum_net::ResourceKind::Image
+            );
         req.resource=Some(policy);
         req
     }
@@ -6131,13 +6057,26 @@ fn install_webgl_prototype(rt: &mut JsRuntime) {
     });
     rt.set_native_method(gp, "getParameter", |rt, this, a| {
         let pname = u_arg(a, 0);
+        let is_webgl2 = unwrap_gl(rt, &this).is_some_and(|nid| {
+            rt.canvas_contexts
+                .get(&nid)
+                .is_some_and(|&(_, kind)| kind == "webgl2")
+        });
         match pname {
-            ferrum_webgl::VENDOR => Ok(JsVal::str("WebKit")),
-            ferrum_webgl::RENDERER => Ok(JsVal::str("WebKit WebGL")),
-            ferrum_webgl::VERSION => Ok(JsVal::str("WebGL 1.0 (OpenGL ES 2.0 Chromium)")),
-            ferrum_webgl::SHADING_LANGUAGE_VERSION => Ok(JsVal::str("WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)")),
-            0x9245 => Ok(JsVal::str("Google Inc. (NVIDIA)")),
-            0x9246 => Ok(JsVal::str("ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)")),
+            ferrum_webgl::VENDOR => Ok(JsVal::str("Ferrum")),
+            ferrum_webgl::RENDERER => Ok(JsVal::str("Ferrum WebGL")),
+            ferrum_webgl::VERSION => Ok(JsVal::str(if is_webgl2 {
+                "WebGL 2.0 (Ferrum)"
+            } else {
+                "WebGL 1.0 (Ferrum)"
+            })),
+            ferrum_webgl::SHADING_LANGUAGE_VERSION => Ok(JsVal::str(if is_webgl2 {
+                "WebGL GLSL ES 3.00 (Ferrum)"
+            } else {
+                "WebGL GLSL ES 1.0 (Ferrum)"
+            })),
+            0x9245 => Ok(JsVal::str("Ferrum")),
+            0x9246 => Ok(JsVal::str("Ferrum Software Rasterizer")),
             ferrum_webgl::MAX_TEXTURE_SIZE => Ok(JsVal::Number(4096.0)),
             ferrum_webgl::MAX_VERTEX_ATTRIBS => Ok(JsVal::Number(16.0)),
             ferrum_webgl::MAX_TEXTURE_IMAGE_UNITS => Ok(JsVal::Number(32.0)),

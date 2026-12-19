@@ -1372,6 +1372,7 @@ impl Tab {
             && policy.cors.is_none()
         {
             policy.cors = Some(ferrum_net::Credentials::SameOrigin);
+            req.no_cors = false;
         }
         req
     }
@@ -1462,7 +1463,9 @@ impl Tab {
         req: HttpRequest,
         kind: NetResourceKind,
     ) -> Result<(), (HttpRequest, NetResourceKind)> {
-        if req.no_cors || req.same_origin_only {
+        if req.same_origin_only
+            || (req.no_cors && req.resource.as_ref().and_then(|p| p.cors).is_some())
+        {
             return Err((req, kind));
         }
         let (as_kind, is_webfont) = match &kind {
@@ -1702,10 +1705,12 @@ impl Tab {
                     req=js.element_request(id,req.url,ResourceKind::Style,true);
                 } else {
                     req.resource=Some(ResourcePolicy::new(ResourceKind::Style,self.csp.clone()));
+                    req.no_cors = true;
                 }
             }
             NetResourceKind::Image{..}|NetResourceKind::Favicon if req.resource.is_none()=>{
                 req.resource=Some(ResourcePolicy::new(ResourceKind::Image,self.csp.clone()));
+                req.no_cors = true;
             }
             _=>{}
         }
