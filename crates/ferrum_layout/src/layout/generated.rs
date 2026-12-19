@@ -59,6 +59,11 @@ pub(super) fn append(
         || pseudo.content_url.is_some()
     {
         let mut pbox = LayoutNode::new(None, pseudo.clone());
+        pbox.pseudo_origin = Some(if before {
+            PseudoOrigin::Before(owner)
+        } else {
+            PseudoOrigin::After(owner)
+        });
         let (pad, bdr, mut mar) = resolve_edges(pseudo, width);
         let natural_w = if text.is_empty() {
             0.0
@@ -264,6 +269,13 @@ pub(super) fn layout_block_pseudo_with_typo(
     typo: Option<&TypoPropagation>,
 ) -> LayoutNode {
     let mut pbox = LayoutNode::new(None, pseudo.clone());
+    pbox.pseudo_origin = before.map(|b| {
+        if b {
+            PseudoOrigin::Before(owner)
+        } else {
+            PseudoOrigin::After(owner)
+        }
+    });
     layout_box_internal(ctx, &mut pbox, origin_x, origin_y, containing_w, pos_cb, shrink_to_fit);
     if !text.is_empty() && pbox.text_runs.is_empty() {
         let mut atoms = Vec::new();
@@ -324,6 +336,16 @@ pub(super) fn flex_box(
         resolve_box_width(&style, cw, containing_height, &pad, &border, &mut margin, Some(natural + edges), IntrinsicWidths::default(), false)
     };
     let mut node = LayoutNode::new(None, style);
+    node.pseudo_origin = match item {
+        FlexChild::Pseudo { owner, before } => (*owner).or(parent.dom_node).map(|id| {
+            if *before {
+                PseudoOrigin::Before(id)
+            } else {
+                PseudoOrigin::After(id)
+            }
+        }),
+        FlexChild::Node(_) | FlexChild::TextRun(_) => None,
+    };
     node.bfc_item = true;
     node.dims.padding = pad;
     node.dims.border = border;

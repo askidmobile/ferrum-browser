@@ -32,7 +32,7 @@ impl Endpoint {
 }
 
 #[derive(Default)]
-pub(crate) struct State(HashMap<ObjId, Endpoint>);
+pub(crate) struct State(HashMap<ObjId, Endpoint>, usize);
 impl State {
     pub fn busy(&self) -> bool {
         self.0.values().any(Endpoint::live)
@@ -359,16 +359,33 @@ fn dispatch(rt: &mut JsRuntime, id: ObjId, item: Event) {
 }
 
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
-    let ids = rt
+    let start = rt.now_ms();
+    tick_inner(rt, start + 12.0, 64, false)
+}
+
+/// Bounded realtime drain used during active scroll frames so WebSocket and
+/// EventSource connection establishment and live message delivery make steady
+/// interleaved round-robin progress without stalling wheel input.
+pub(crate) fn tick_budgeted(rt: &mut JsRuntime, deadline: f64, max_events: usize) -> bool {
+    tick_inner(rt, deadline, max_events.max(1), true)
+}
+
+fn tick_inner(rt: &mut JsRuntime, deadline: f64, max_events: usize, interleaved: bool) -> bool {
+    let mut ids = rt
         .realtime
         .0
         .iter()
         .filter(|(_, ep)| ep.live())
         .map(|(&id, _)| id)
         .collect::<Vec<_>>();
-    let start = rt.now_ms();
+    if ids.is_empty() {
+        return false;
+    }
+    ids.sort_unstable_by_key(|id| id.0);
     let mut ran = false;
-    for id in ids {
+    // Start pending connections and discard inactive child realms for all live
+    // endpoints first so a noisy socket can never block a peer from connecting.
+    for &id in &ids {
         let realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
         if realm != 0 && !rt.realms.is_active(realm) {
             if let Some(ep) = rt.realtime.0.get_mut(&id) {
@@ -378,14 +395,68 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
             }
             continue;
         }
-        let Some(ep) = rt.realtime.0.get_mut(&id) else {
-            continue;
-        };
-        if let Some(request) = ep.pending.take() {
+        if let Some(ep) = rt.realtime.0.get_mut(&id)
+            && let Some(request) = ep.pending.take()
+        {
             ep.connection = Connection::start(rt.http_client.clone(), request).ok();
+            ran = true;
         }
         update_buffered(rt, id);
-        for _ in 0..64 {
+    }
+    if interleaved {
+        let len = ids.len();
+        let mut cursor = rt.realtime.1 % len;
+        let mut events_dispatched = 0usize;
+        let mut idle_streak = 0usize;
+        while events_dispatched < max_events && idle_streak < len {
+            if rt.agent_checkpoint_pending()
+                || crate::interrupt::requested()
+                || (events_dispatched > 0
+                    && (crate::interrupt::yield_requested() || rt.now_ms() >= deadline))
+            {
+                break;
+            }
+            let id = ids[cursor];
+            cursor = (cursor + 1) % len;
+            let realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
+            if realm != 0 && !rt.realms.is_active(realm) {
+                idle_streak += 1;
+                continue;
+            }
+            let item = {
+                let Some(ep) = rt.realtime.0.get(&id) else {
+                    idle_streak += 1;
+                    continue;
+                };
+                if !ep.live() {
+                    idle_streak += 1;
+                    continue;
+                }
+                if let Some(conn) = &ep.connection {
+                    let Some(item) = conn.poll() else {
+                        idle_streak += 1;
+                        continue;
+                    };
+                    item
+                } else {
+                    Event::Failed
+                }
+            };
+            idle_streak = 0;
+            rt.step_budget = rt.task_budget();
+            rt.with_realm(realm, |rt| dispatch(rt, id, item));
+            ran = true;
+            events_dispatched += 1;
+        }
+        rt.realtime.1 = cursor;
+        return ran;
+    }
+    for id in ids {
+        let realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
+        for _ in 0..max_events {
+            if rt.agent_checkpoint_pending() || crate::interrupt::requested() {
+                return ran;
+            }
             if realm != 0 && !rt.realms.is_active(realm) {
                 break;
             }
@@ -406,7 +477,7 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
             rt.step_budget = rt.task_budget();
             rt.with_realm(realm, |rt| dispatch(rt, id, item));
             ran = true;
-            if rt.now_ms() - start > 12. {
+            if rt.now_ms() >= deadline {
                 return true;
             }
         }

@@ -9,7 +9,7 @@ use crate::{JsRuntime, JsVal, ObjId, channels, declarations, events};
 use ferrum_css::motion::{Easing, Frame, Timing};
 use ferrum_css::{ComputedStyle, UnitContext};
 use ferrum_html::NodeId;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 type V = Result<JsVal, JsVal>;
 const MAX_FRAMES: usize = 4096;
@@ -147,6 +147,7 @@ pub(crate) struct State {
     compositable: bool,
     timeline: Option<ObjId>,
     active: Vec<ObjId>,
+    culled: HashSet<ObjId>,
     mirrored: Vec<MirroredAnimation>,
     running: bool,
     notices: VecDeque<(ObjId, &'static str)>,
@@ -163,6 +164,8 @@ impl State {
             return;
         }
         self.active
+            .retain(|id| heap.get(id.0).is_none_or(|o| o.realm != realm));
+        self.culled
             .retain(|id| heap.get(id.0).is_none_or(|o| o.realm != realm));
         self.notices
             .retain(|(id, _)| heap.get(id.0).is_none_or(|o| o.realm != realm));
@@ -421,6 +424,13 @@ pub(crate) fn is_paint_only_property(name: &str) -> bool {
             | "box-shadow"
             | "filter"
             | "clip-path"
+            | "fill"
+            | "stroke"
+            | "fill-opacity"
+            | "stroke-opacity"
+            | "stroke-width"
+            | "stroke-dashoffset"
+            | "stroke-dasharray"
     )
 }
 
@@ -512,6 +522,504 @@ fn effect_animates_filter(e: &Effect) -> bool {
         .any(|f| f.values.iter().any(|(k, _)| is_filter(k)))
 }
 
+fn effect_animates_property(e: &Effect, prop: &str) -> bool {
+    if let Some((key, _, _)) = &e.transition {
+        return key == prop;
+    }
+    e.frames
+        .iter()
+        .any(|f| f.values.iter().any(|(k, _)| k == prop))
+}
+
+/// Returns `true` only when `target` (for `pseudo`) and every non-`display: none`
+/// descendant or pseudo-element in its affected subtree has `visibility: hidden`
+/// (CSS `visibility` is inherited and overridable by descendants/pseudo-elements,
+/// so hiding a parent alone does not guarantee its children are invisible).
+fn target_subtree_visibility_hidden(
+    rt: &JsRuntime,
+    target: NodeId,
+    pseudo: PseudoTarget,
+    style: &ComputedStyle,
+) -> bool {
+    match pseudo {
+        PseudoTarget::Before => {
+            return style
+                .before_block
+                .as_deref()
+                .map_or(style.visibility_hidden, |p| p.visibility_hidden);
+        }
+        PseudoTarget::After => {
+            return style.after_positioned.is_none()
+                && style
+                    .after_block
+                    .as_deref()
+                    .map_or(style.visibility_hidden, |p| p.visibility_hidden);
+        }
+        PseudoTarget::None => {}
+    }
+    if !style.visibility_hidden {
+        return false;
+    }
+    let has_visible_pseudo = |st: &ComputedStyle| -> bool {
+        st.after_positioned.is_some()
+            || st
+                .before_block
+                .as_deref()
+                .is_some_and(|p| p.display != ferrum_css::Display::None && !p.visibility_hidden)
+            || st
+                .after_block
+                .as_deref()
+                .is_some_and(|p| p.display != ferrum_css::Display::None && !p.visibility_hidden)
+    };
+    let is_slot_or_shadow_host = |nid: NodeId| -> bool {
+        rt.doc.shadow_root(nid).is_some()
+            || rt
+                .doc
+                .as_element(nid)
+                .is_some_and(|el| el.tag_name == "slot")
+    };
+    if has_visible_pseudo(style) || is_slot_or_shadow_host(target) {
+        return false;
+    }
+    let mut stack = Vec::new();
+    let mut child = rt.doc.nodes.get(target.0).and_then(|n| n.first_child);
+    while let Some(c) = child {
+        stack.push(c);
+        child = rt.doc.nodes.get(c.0).and_then(|n| n.next_sibling);
+    }
+    let mut visited = 0usize;
+    while let Some(nid) = stack.pop() {
+        visited += 1;
+        if visited > 256 {
+            return false;
+        }
+        let Some(node) = rt.doc.nodes.get(nid.0) else {
+            continue;
+        };
+        if matches!(node.kind, ferrum_html::NodeKind::Element(_)) {
+            let Some(st) = rt.view.styles.get(&nid) else {
+                return false;
+            };
+            if st.display == ferrum_css::Display::None {
+                continue;
+            }
+            if !st.visibility_hidden
+                || has_visible_pseudo(st)
+                || is_slot_or_shadow_host(nid)
+            {
+                return false;
+            }
+            let mut c = node.first_child;
+            while let Some(k) = c {
+                stack.push(k);
+                c = rt.doc.nodes.get(k.0).and_then(|n| n.next_sibling);
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` when an infinite CSS/WAAPI animation targets an element that is
+/// currently guaranteed invisible (`visibility: hidden`, `opacity: 0` on self or an
+/// ancestor) or outside `viewport ± 128px` so ticking it would waste layout/paint work.
+/// Elapsed time is always computed from `a.time(now)`, so the moment the target becomes
+/// visible or scrolls back into view it resumes seamlessly at the exact elapsed phase.
+fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
+    if e.timing.end().is_finite() {
+        return false;
+    }
+    let Some(target) = e.target else {
+        return false;
+    };
+    if rt
+        .doc
+        .nodes
+        .get(target.0)
+        .is_none_or(|n| n.owner_doc != rt.doc.root())
+    {
+        return false;
+    }
+    let (Some(tree), Some(style)) = (rt.view.layout.as_ref(), rt.view.styles.get(&target)) else {
+        return false;
+    };
+    // Never cull layout/transform animations on targets that affect any element
+    // observed by an active ResizeObserver or IntersectionObserver (including
+    // observed descendants or IntersectionObserver roots, even under `opacity: 0`
+    // or `visibility: hidden`).
+    let animates_transform = effect_animates_transform(e);
+    let affects_geometry =
+        e.pseudo == PseudoTarget::None && (animates_transform || effect_needs_layout(rt, e));
+    if affects_geometry && !rt.view.observers.active.is_empty() {
+        for &obs_id in &rt.view.observers.active {
+            if let ObjectKind::LayoutObserver(o) = &rt.heap[obs_id.0].kind
+                && o.observes_subtree(&rt.doc, target)
+            {
+                return false;
+            }
+        }
+    }
+    // 1. Display / visibility / zero-opacity check (self and ancestors).
+    let target_is_svg = rt
+        .doc
+        .as_element(target)
+        .is_some_and(|el| el.namespace == ferrum_html::Namespace::Svg);
+    let mut svg_ref_candidate = target_is_svg
+        && rt
+            .doc
+            .as_element(target)
+            .is_some_and(|el| el.get_attr("id").is_some_and(|v| !v.is_empty()));
+    let mut anc = rt.doc.nodes[target.0].parent;
+    let mut svg_root = None;
+    let mut in_svg_defs = false;
+    let mut anc_display_none = false;
+    let mut anc_opacity_zero = false;
+    let mut hops = 0usize;
+    while let Some(p) = anc {
+        if hops >= 256 {
+            break;
+        }
+        hops += 1;
+        if let Some(el) = rt.doc.as_element(p) {
+            if el.tag_name == "svg" {
+                svg_root = Some(p);
+                if target_is_svg && el.get_attr("id").is_some_and(|v| !v.is_empty()) {
+                    svg_ref_candidate = true;
+                }
+            } else if el.namespace == ferrum_html::Namespace::Svg {
+                if matches!(
+                    el.tag_name.as_str(),
+                    "defs"
+                        | "symbol"
+                        | "clippath"
+                        | "mask"
+                        | "pattern"
+                        | "lineargradient"
+                        | "radialgradient"
+                        | "filter"
+                        | "marker"
+                ) {
+                    in_svg_defs = true;
+                }
+                if target_is_svg && el.get_attr("id").is_some_and(|v| !v.is_empty()) {
+                    svg_ref_candidate = true;
+                }
+            }
+        }
+        if let Some(ps) = rt.view.styles.get(&p) {
+            if ps.display == ferrum_css::Display::None && !in_svg_defs && !svg_ref_candidate {
+                anc_display_none = true;
+            }
+            if ps.opacity <= 0.001 && !in_svg_defs && !svg_ref_candidate {
+                anc_opacity_zero = true;
+            }
+        }
+        anc = rt.doc.nodes.get(p.0).and_then(|n| n.parent);
+    }
+    // Elements inside SVG resource containers (`<defs>`, `<symbol>`, etc.) or
+    // any SVG-namespace target whose self or SVG ancestor carries an `id` may
+    // be rendered onscreen via `<use href="#id">` / `url(#id)` independently of
+    // its source SVG's bounds or ancestor visibility.
+    if in_svg_defs || svg_ref_candidate {
+        return false;
+    }
+    // Never cull effects that animate `display` (e.g. an infinite WAAPI/CSS
+    // animation alternating `display: none` with a visible display value).
+    if effect_animates_display(e) {
+        return false;
+    }
+    if style.display == ferrum_css::Display::None || anc_display_none {
+        return true;
+    }
+    // `<html>` and `<body>` backgrounds propagate across the entire visible
+    // viewport canvas regardless of their own border-box location or visibility.
+    if e.pseudo == PseudoTarget::None
+        && rt
+            .doc
+            .as_element(target)
+            .is_some_and(|el| matches!(el.tag_name.as_str(), "html" | "body"))
+    {
+        return false;
+    }
+    // Layout-affecting animations (`height`, `margin`, `width`, `top`, etc.)
+    // on in-flow elements with `opacity: 0`, `visibility: hidden`, or offscreen
+    // bounds still shift visible siblings and scrollable geometry: only `display: none`
+    // removes them from document flow.
+    if effect_needs_layout(rt, e) {
+        return false;
+    }
+    if (style.opacity <= 0.001 && !effect_animates_property(e, "opacity")) || anc_opacity_zero {
+        return true;
+    }
+    if !effect_animates_property(e, "visibility")
+        && target_subtree_visibility_hidden(rt, target, e.pseudo, style)
+    {
+        return true;
+    }
+    // 2. Offscreen viewport check (with generous ±128px margin).
+    // Use `node_border_box_in_viewport` (unclipped, works under CSS `filter`/transforms)
+    // so offscreen elements aren't collapsed to `Rect::default()` at `(0, 0)`.
+    // For descendants inside an inline `<svg>` (e.g. `<circle>`, `<path>`, `<g>`),
+    // `LayoutTree` only has a box for the outermost `<svg>` element — resolve to that
+    // `<svg>` root so visible animated SVG spinners are never falsely culled!
+    let box_target = svg_root.unwrap_or(target);
+    let axes = ferrum_layout::ScrollAxes {
+        x: &rt.view.offsets_x,
+        y: &rt.view.offsets,
+    };
+    let Some(vr) = tree.node_border_box_in_viewport(
+        box_target,
+        rt.scroll_pos.0,
+        rt.scroll_pos.1,
+        Some(&axes),
+    ) else {
+        // `display: none` is already handled above; missing layout boxes (e.g.
+        // flattened `display: inline` / `display: contents`) must not be culled.
+        return false;
+    };
+    let (vw, vh) = rt.viewport_size;
+    let margin = 128.0;
+    let rect_offscreen = |r: ferrum_layout::Rect| -> bool {
+        r.right() < -margin
+            || r.x > vw + margin
+            || r.bottom() < -margin
+            || r.y > vh + margin
+    };
+    if !rect_offscreen(vr) {
+        return false;
+    }
+    // Offscreen culling is only sound when the animated target (and any
+    // descendants / pseudo-elements affected by the animation) cannot paint
+    // outside `box_target`'s own border box into the visible viewport.
+    // Animated `box-shadow` / `filter` can project arbitrary outset paint
+    // into the viewport on later keyframes even when starting from `none`.
+    if tree.node_has_filter_in_chain(box_target)
+        || effect_animates_property(e, "box-shadow")
+        || effect_animates_property(e, "-webkit-box-shadow")
+        || effect_animates_property(e, "filter")
+        || effect_animates_property(e, "-webkit-filter")
+    {
+        return false;
+    }
+    let paints_within_box = if e.pseudo != PseudoTarget::None {
+        (e.pseudo != PseudoTarget::After || style.after_positioned.is_none())
+            && (tree.node_clips_pseudo_children(box_target)
+                || (!animates_transform && tree.node_is_leaf_or_clipped(box_target)))
+    } else if svg_root.is_some() {
+        // Inline `<svg>` rasterization clips its internal primitives strictly to its box.
+        !tree.node_has_outset_paint(box_target)
+    } else {
+        style.after_positioned.is_none()
+            && !style.display.is_list_item()
+            && tree.node_is_leaf_or_clipped(box_target)
+    };
+    if !paints_within_box {
+        return false;
+    }
+    // For infinite transform animations on the element itself (e.g. a repeating
+    // horizontal marquee or a brief keyframe pass entering the viewport), prove
+    // conservatively that EVERY keyframe interval stays offscreen before culling.
+    if animates_transform && e.pseudo == PseudoTarget::None && box_target == target {
+        let easing_unit_bounded = |raw: &str| match ferrum_css::motion::Easing::parse(raw) {
+            Some(ferrum_css::motion::Easing::Bezier(_, y1, _, y2)) => {
+                (0.0..=1.0).contains(&y1) && (0.0..=1.0).contains(&y2)
+            }
+            _ => true,
+        };
+        if !easing_unit_bounded(&e.timing.easing)
+            || e.interval_easing
+                .as_deref()
+                .is_some_and(|raw| !easing_unit_bounded(raw))
+            || e.frames.iter().any(|f| !easing_unit_bounded(&f.easing))
+        {
+            return false;
+        }
+        // Multiple concurrent transform animations on the same node compose
+        // together; decline to cull independently when another is active.
+        let concurrent_transform_anims = rt
+            .animations
+            .active
+            .iter()
+            .filter(|&&other_id| {
+                animation(rt, other_id)
+                    .and_then(|a| effect(rt, a.effect))
+                    .is_some_and(|oe| {
+                        oe.target == Some(target)
+                            && oe.pseudo == PseudoTarget::None
+                            && effect_animates_transform(oe)
+                    })
+            })
+            .count();
+        if concurrent_transform_anims > 1 {
+            return false;
+        }
+        let Some((border, parent_world)) = tree.node_border_box_and_parent_world(
+            box_target,
+            rt.scroll_pos.0,
+            rt.scroll_pos.1,
+            Some(&axes),
+        ) else {
+            return false;
+        };
+        let map_affine = |r: ferrum_layout::Rect, m: ferrum_css::matrix::Affine| -> ferrum_layout::Rect {
+            if m == ferrum_css::matrix::Affine::IDENTITY {
+                return r;
+            }
+            let (x, y) = m.point(r.x, r.y);
+            let (ax, ay) = (m.a * r.width, m.b * r.width);
+            let (cx, cy) = (m.c * r.height, m.d * r.height);
+            let xs = [x, x + ax, x + cx, x + ax + cx];
+            let ys = [y, y + ay, y + cy, y + ay + cy];
+            let x0 = xs.into_iter().fold(f32::INFINITY, f32::min);
+            let y0 = ys.into_iter().fold(f32::INFINITY, f32::min);
+            let x1 = xs.into_iter().fold(f32::NEG_INFINITY, f32::max);
+            let y1 = ys.into_iter().fold(f32::NEG_INFINITY, f32::max);
+            ferrum_layout::Rect {
+                x: x0,
+                y: y0,
+                width: (x1 - x0).max(0.0),
+                height: (y1 - y0).max(0.0),
+            }
+        };
+        let cur_m = style.transforms.resolve(border.width, border.height);
+        let untranslated = ferrum_layout::Rect {
+            x: border.x - cur_m.e,
+            y: border.y - cur_m.f,
+            width: border.width,
+            height: border.height,
+        };
+        if !rect_offscreen(map_affine(untranslated, parent_world)) {
+            return false;
+        }
+        let mut offsets: Vec<f64> = Vec::with_capacity(e.frames.len() + 2);
+        offsets.push(0.0);
+        if e.transition.is_none() {
+            let mut prev_frame_off: Option<f64> = None;
+            for f in e.frames.iter() {
+                if !f.offset.is_finite() || !(0.0..=1.0).contains(&f.offset) {
+                    return false;
+                }
+                if prev_frame_off.is_some_and(|p| f.offset <= p) {
+                    // Duplicate/unsorted keyframe offsets introduce step discontinuities.
+                    return false;
+                }
+                prev_frame_off = Some(f.offset);
+                if f.offset > 0.0 && f.offset < 1.0 {
+                    offsets.push(f.offset);
+                }
+            }
+        }
+        offsets.push(1.0);
+        let base_style = rt.animations.underlying.get(&target).unwrap_or(style);
+        let ctx = UnitContext {
+            font_size: base_style.font_size,
+            viewport_w: vw,
+            viewport_h: vh,
+            ..Default::default()
+        };
+        let mut sample_st = base_style.clone();
+        let mut states = Vec::with_capacity(offsets.len());
+        for &p in &offsets {
+            sample_st.transforms = base_style.transforms.clone();
+            if let Some((key, from, to)) = &e.transition {
+                from.clone()
+                    .interpolate(to.clone(), p as f32)
+                    .apply(key, &mut sample_st);
+            } else {
+                for (key, val) in ferrum_css::motion::sample(
+                    &e.frames,
+                    p,
+                    base_style,
+                    ctx,
+                    e.interval_easing.as_deref(),
+                ) {
+                    if is_transform_property(&key) {
+                        val.apply(&key, &mut sample_st);
+                    }
+                }
+            }
+            states.push(sample_st.transforms.clone());
+        }
+        for pair in states.windows(2) {
+            let Some((min_x, min_y, max_x, max_y)) =
+                ferrum_css::transform::Transforms::interval_bounds(
+                    &pair[0],
+                    &pair[1],
+                    untranslated.width,
+                    untranslated.height,
+                )
+            else {
+                return false;
+            };
+            let interval_rect = ferrum_layout::Rect {
+                x: untranslated.x + min_x,
+                y: untranslated.y + min_y,
+                width: (max_x - min_x).max(0.0),
+                height: (max_y - min_y).max(0.0),
+            };
+            if !rect_offscreen(map_affine(interval_rect, parent_world)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn pseudo_has_layout_box(host: &ComputedStyle, pseudo: PseudoTarget) -> bool {
+    let (p, text) = match pseudo {
+        PseudoTarget::None => return true,
+        PseudoTarget::Before => (
+            host.before_block.as_deref(),
+            host.before_content.as_deref().unwrap_or(""),
+        ),
+        PseudoTarget::After => {
+            if host.after_positioned.is_some() {
+                return false;
+            }
+            (
+                host.after_block.as_deref(),
+                host.after_content.as_deref().unwrap_or(""),
+            )
+        }
+    };
+    if matches!(
+        host.display,
+        ferrum_css::Display::None | ferrum_css::Display::Inline | ferrum_css::Display::Contents
+    ) {
+        return false;
+    }
+    let Some(p) = p else {
+        return false;
+    };
+    if p.display == ferrum_css::Display::None {
+        return false;
+    }
+    let out_of_flow = matches!(
+        p.position,
+        ferrum_css::Position::Absolute | ferrum_css::Position::Fixed
+    );
+    let is_block = matches!(
+        p.display,
+        ferrum_css::Display::Block
+            | ferrum_css::Display::Flex
+            | ferrum_css::Display::Grid
+            | ferrum_css::Display::ListItem
+            | ferrum_css::Display::Table
+    ) || p.mask_image_url.is_some()
+        || p.content_url.is_some()
+        || (p.display == ferrum_css::Display::InlineBlock
+            && (p.background_image_url.is_some()
+                || !p.background_layers.is_empty()
+                || p.background_gradient.is_some()
+                || p.background_color.a > 0
+                || !matches!(p.width, ferrum_css::LengthVal::Auto | ferrum_css::LengthVal::None)
+                || !matches!(p.height, ferrum_css::LengthVal::Auto | ferrum_css::LengthVal::None)));
+    let is_flex_item = matches!(
+        host.display,
+        ferrum_css::Display::Flex | ferrum_css::Display::InlineFlex
+    );
+    out_of_flow || is_block || is_flex_item || text.is_empty()
+}
+
 fn effect_needs_layout(rt: &JsRuntime, e: &Effect) -> bool {
     let Some(target) = e.target else {
         return false;
@@ -519,13 +1027,37 @@ fn effect_needs_layout(rt: &JsRuntime, e: &Effect) -> bool {
     let Some(current) = rt.view.styles.get(&target) else {
         return false;
     };
-    if e.pseudo != PseudoTarget::None || !rt.animations.underlying.contains_key(&target) {
+    if !rt.animations.underlying.contains_key(&target) {
         return true;
+    }
+    if e.pseudo != PseudoTarget::None {
+        if !pseudo_has_layout_box(current, e.pseudo) {
+            return true;
+        }
+        let Some(pstyle) = e.pseudo.style(current) else {
+            return true;
+        };
+        if effect_animates_filter(e) && pstyle.filters.is_none() {
+            return true;
+        }
+        if let Some((key, _, _)) = &e.transition {
+            return !is_paint_only_property(key);
+        }
+        return e
+            .frames
+            .iter()
+            .any(|f| f.values.iter().any(|(k, _)| !is_paint_only_property(k)));
     }
     if effect_animates_filter(e) && current.filters.is_none() {
         return true;
     }
-    if effect_animates_transform(e) && !current.transforms.active() {
+    if effect_animates_transform(e)
+        && !current.transforms.active()
+        && rt.doc.nodes.get(target.0).is_none_or(|n| n.first_child.is_some())
+            || (effect_animates_transform(e)
+                && !current.transforms.active()
+                && rt.doc.shadow_root(target).is_some())
+    {
         return true;
     }
     if let Some((key, _, _)) = &e.transition {
@@ -971,7 +1503,7 @@ impl JsRuntime {
             }
         }
         self.animations.underlying = underlying;
-        self.animations.compositable = self.apply_effects(styles);
+        self.animations.compositable = self.apply_effects_inner(styles, true);
         if !self.animations.mirrored.is_empty() {
             apply_mirrored_list(&self.animations.mirrored, self.viewport_size, styles);
         }
@@ -1315,12 +1847,26 @@ impl JsRuntime {
     pub fn animation_changed(&self) -> bool {
         self.animations.dirty
     }
+    pub(crate) fn has_active_animation_targets(&self) -> bool {
+        !self.animations.active.is_empty()
+    }
+    pub(crate) fn has_culled_animations(&self) -> bool {
+        !self.animations.culled.is_empty()
+    }
     pub fn acknowledge_animation(&mut self) {
         self.animations.dirty = false;
     }
     /// Resample properties which can reuse existing line breaks, containing
     /// blocks and resources. Other effects need the full layout pipeline.
     pub fn animation_sample(&self) -> Option<(HashMap<NodeId, ComputedStyle>,bool)> {
+        self.animation_sample_inner(false)
+    }
+
+    pub(crate) fn animation_sample_including_culled(&self) -> Option<(HashMap<NodeId, ComputedStyle>, bool)> {
+        self.animation_sample_inner(true)
+    }
+
+    fn animation_sample_inner(&self, include_culled: bool) -> Option<(HashMap<NodeId, ComputedStyle>, bool)> {
         // If an effect was just added to a rendered node, or any active effect
         // animates `display` (which can alter descendant box blockification /
         // visibility), fall back to the full cascade + `sample_animations` pass.
@@ -1337,8 +1883,34 @@ impl JsRuntime {
                 }
             }
         }
-        let mut samples = self.animations.underlying.clone();
-        let mut paint_only=self.apply_effects(&mut samples) && self.animations.compositable;
+        let mut samples = if include_culled || self.animations.culled.is_empty() {
+            self.animations.underlying.clone()
+        } else {
+            let mut active_visible: HashSet<NodeId> = HashSet::new();
+            let mut active_any: HashSet<NodeId> = HashSet::new();
+            for &id in &self.animations.active {
+                if let Some(n) = animation(self, id)
+                    .and_then(|a| effect(self, a.effect))
+                    .and_then(|e| e.target)
+                {
+                    active_any.insert(n);
+                    if !self.animations.culled.contains(&id) {
+                        active_visible.insert(n);
+                    }
+                }
+            }
+            let mut out = HashMap::with_capacity(active_visible.len());
+            for (&n, st) in &self.animations.underlying {
+                // Skip nodes whose ONLY active animations are culled offscreen/hidden;
+                // retain nodes with visible animations or recently stopped animations.
+                if active_visible.contains(&n) || !active_any.contains(&n) {
+                    out.insert(n, st.clone());
+                }
+            }
+            out
+        };
+        let mut paint_only = self.apply_effects_inner(&mut samples, include_culled)
+            && self.animations.compositable;
         if samples.iter().any(|(id, st)| {
             self.view
                 .styles
@@ -1350,8 +1922,22 @@ impl JsRuntime {
         if paint_only
             && samples.iter().any(|(id, st)| {
                 self.view.styles.get(id).is_none_or(|old| {
-                    old.transforms.active() != st.transforms.active()
+                    let is_leaf = self
+                        .doc
+                        .nodes
+                        .get(id.0)
+                        .is_some_and(|n| n.first_child.is_none())
+                        && self.doc.shadow_root(*id).is_none();
+                    let pseudo_filter_changed = old
+                        .before_block
+                        .as_deref()
+                        .map(|p| p.filters.is_some())
+                        != st.before_block.as_deref().map(|p| p.filters.is_some())
+                        || old.after_block.as_deref().map(|p| p.filters.is_some())
+                            != st.after_block.as_deref().map(|p| p.filters.is_some());
+                    (!is_leaf && old.transforms.active() != st.transforms.active())
                         || old.filters.is_some() != st.filters.is_some()
+                        || pseudo_filter_changed
                 })
             })
         {
@@ -1360,11 +1946,17 @@ impl JsRuntime {
         Some((samples,paint_only))
     }
     pub(crate) fn needs_transform_sync_for(&self, target: Option<NodeId>) -> bool {
-        if !self.animations.dirty || self.animations.active.is_empty() {
+        if self.animations.active.is_empty() {
+            return false;
+        }
+        if !self.animations.dirty && self.animations.culled.is_empty() {
             return false;
         }
         let mut transform_targets = Vec::new();
         for &id in &self.animations.active {
+            if !self.animations.dirty && !self.animations.culled.contains(&id) {
+                continue;
+            }
             let Some(anim) = animation(self, id) else {
                 continue;
             };
@@ -1453,12 +2045,35 @@ impl JsRuntime {
     }
 
     pub(crate) fn sample_node_animation(&self, node: NodeId) -> Option<ComputedStyle> {
+        self.sample_node_animation_inner(node, 0, false)
+    }
+
+    pub(crate) fn sample_node_animation_for_pseudo(
+        &self,
+        node: NodeId,
+        pseudo: i8,
+    ) -> Option<ComputedStyle> {
+        self.sample_node_animation_inner(node, pseudo, true)
+    }
+
+    fn sample_node_animation_inner(
+        &self,
+        node: NodeId,
+        pseudo: i8,
+        require_match: bool,
+    ) -> Option<ComputedStyle> {
         let base = self
             .animations
             .underlying
             .get(&node)
             .or_else(|| self.view.styles.get(&node))?;
+        let want_pseudo = match pseudo {
+            -1 => PseudoTarget::Before,
+            1 => PseudoTarget::After,
+            _ => PseudoTarget::None,
+        };
         let mut style = base.clone();
+        let mut matched = false;
         let time = self.now_ms();
         for &id in &self.animations.active {
             let Some(anim) = animation(self, id) else {
@@ -1467,14 +2082,18 @@ impl JsRuntime {
             let Some(e) = effect(self, anim.effect) else {
                 continue;
             };
-            if e.target != Some(node) || e.pseudo != PseudoTarget::None {
+            if e.target != Some(node) || e.pseudo != want_pseudo {
                 continue;
             }
             let Some((progress, _)) = e.timing.sample(anim.time(time)) else {
                 continue;
             };
+            matched = true;
+            let Some(dst) = want_pseudo.style_mut(&mut style) else {
+                continue;
+            };
             let ctx = UnitContext {
-                font_size: style.font_size,
+                font_size: dst.font_size,
                 viewport_w: self.viewport_size.0,
                 viewport_h: self.viewport_size.1,
                 ..Default::default()
@@ -1482,20 +2101,23 @@ impl JsRuntime {
             if let Some((key, from, to)) = &e.transition {
                 from.clone()
                     .interpolate(to.clone(), progress as f32)
-                    .apply(key, &mut style);
+                    .apply(key, dst);
             } else {
                 for (key, val) in ferrum_css::motion::sample(
                     &e.frames,
                     progress,
-                    &style,
+                    dst,
                     ctx,
                     e.interval_easing.as_deref(),
                 ) {
-                    val.apply(&key, &mut style);
+                    val.apply(&key, dst);
                 }
             }
         }
-        if style.display != base.display {
+        if require_match && !matched {
+            return None;
+        }
+        if want_pseudo == PseudoTarget::None && style.display != base.display {
             let vp = ferrum_css::MediaViewport {
                 width: self.viewport_size.0,
                 height: self.viewport_size.1,
@@ -1559,10 +2181,17 @@ impl JsRuntime {
         }
     }
 
-    fn apply_effects(&self, styles: &mut HashMap<NodeId, ComputedStyle>) -> bool {
+    fn apply_effects_inner(
+        &self,
+        styles: &mut HashMap<NodeId, ComputedStyle>,
+        include_culled: bool,
+    ) -> bool {
         let mut layers = true;
         let time = self.now_ms();
         for &id in &self.animations.active {
+            if !include_culled && self.animations.culled.contains(&id) {
+                continue;
+            }
             let Some(anim) = animation(self, id) else {
                 continue;
             };
@@ -1576,12 +2205,12 @@ impl JsRuntime {
                 // Detached and non-rendered targets have no layout to invalidate.
                 continue;
             };
+            if e.pseudo != PseudoTarget::None && !pseudo_has_layout_box(host_style, e.pseudo) {
+                layers = false;
+            }
             let Some(style) = e.pseudo.style_mut(host_style) else {
                 continue;
             };
-            if e.pseudo != PseudoTarget::None {
-                layers = false;
-            }
             let ctx = UnitContext {
                 font_size: style.font_size,
                 viewport_w: self.viewport_size.0,
@@ -1648,16 +2277,21 @@ pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
     }
     rt.animations.running = false;
     let mut child_changed = false;
+    let mut any_visible_updated = false;
+    let mut any_completed = false;
     for id in rt.animations.active.clone() {
         let Some(a) = animation(rt, id).cloned() else {
+            rt.animations.culled.remove(&id);
             continue;
         };
         if a.status != Status::Playing || a.rate == 0. {
+            rt.animations.culled.remove(&id);
             continue;
         }
         let realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
         if realm != 0 && !rt.realms.is_active(realm) {
             rt.animations.active.retain(|&i| i != id);
+            rt.animations.culled.remove(&id);
             continue;
         }
         let t = a.time(now);
@@ -1669,22 +2303,31 @@ pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
         if a.rate > 0. && t >= end || a.rate < 0. && t <= 0. {
             let boundary = if a.rate > 0. { end } else { 0. };
             let visible = e.timing.sample(boundary).is_some();
+            rt.animations.culled.remove(&id);
             rt.with_realm(realm, |rt| complete(rt, id, a, boundary));
             if !visible {
                 rt.animations.active.retain(|&i| i != id);
             }
+            any_completed = true;
             if is_child {
                 child_changed = true;
             }
         } else {
             if (!e.frames.is_empty() || e.transition.is_some()) && t >= e.timing.delay {
-                if effect_needs_layout(rt, e) {
-                    invalidate(rt);
+                if !is_child && is_infinite_animation_culled(rt, e) {
+                    rt.animations.culled.insert(id);
                 } else {
-                    rt.animations.dirty = true;
-                }
-                if is_child {
-                    child_changed = true;
+                    let needs_layout = effect_needs_layout(rt, e);
+                    rt.animations.culled.remove(&id);
+                    any_visible_updated = true;
+                    if needs_layout {
+                        invalidate(rt);
+                    } else {
+                        rt.animations.dirty = true;
+                    }
+                    if is_child {
+                        child_changed = true;
+                    }
                 }
             }
             rt.animations.running = true;
@@ -1693,10 +2336,24 @@ pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
     if child_changed {
         rt.doc.mark_dirty();
     }
-    rt.drain_microtasks();
-    css::tick(rt, now);
+    if any_completed || child_changed {
+        rt.drain_microtasks();
+    }
+    let css_dispatched = css::tick(rt, now);
     let count = rt.animations.notices.len();
+    let notice_cap = rt
+        .scroll_deadline
+        .map(|d| (d - 2.0).max(rt.now_ms() + 0.5).min(rt.now_ms() + 1.0));
+    let mut notice_ran = false;
     for _ in 0..count.min(1024) {
+        if rt.agent_checkpoint_pending()
+            || crate::interrupt::requested()
+            || (notice_ran
+                && (crate::interrupt::yield_requested()
+                    || notice_cap.is_some_and(|d| rt.now_ms() >= d)))
+        {
+            break;
+        }
         let Some((id, ty)) = rt.animations.notices.pop_front() else {
             break;
         };
@@ -1712,8 +2369,9 @@ pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
             events::dispatch(rt, id, ev);
             rt.drain_microtasks();
         });
+        notice_ran = true;
     }
-    true
+    any_visible_updated || any_completed || child_changed || css_dispatched || notice_ran
 }
 
 pub(crate) fn install(rt: &mut JsRuntime) {

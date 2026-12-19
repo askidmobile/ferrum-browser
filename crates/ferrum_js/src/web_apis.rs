@@ -3297,14 +3297,29 @@ pub(crate) fn compute_element_style_for_js(
         if rt.doc.composed_root(nid) != rt.doc.root() {
             return None;
         }
-        rt.view.sources.interaction.focused = rt.focused_node_in_main_doc();
+        let focused = rt.focused_node_in_main_doc();
+        rt.view.sources.interaction.focused = focused;
         if !rt.pending_layout() && rt.view.cascade.has_viewport() {
-            return rt.view.cascade.compute_one_with_current(
+            let key = (rt.doc.visual_generation, focused);
+            if rt.view.fallback_key != Some(key) {
+                rt.view.fallback_styles.clear();
+                rt.view.fallback_key = Some(key);
+            }
+            if let Some(cached) = rt.view.fallback_styles.get(&nid) {
+                return Some(cached.clone());
+            }
+            let computed = rt.view.cascade.compute_one_with_current(
                 &rt.doc,
                 nid,
                 &rt.view.sources.interaction,
                 &rt.view.styles,
             );
+            if let Some(ref st) = computed
+                && rt.view.fallback_styles.len() < 512
+            {
+                rt.view.fallback_styles.insert(nid, st.clone());
+            }
+            return computed;
         }
         let vp = ferrum_css::MediaViewport {
             width: rt.viewport_size.0.max(120.),
@@ -3587,7 +3602,7 @@ pub(crate) fn stylesheet_insert_rule(
     blocks.insert(idx, rule_txt);
     crate::realms::detach_children(rt, snid);
     rt.doc.set_text_content(snid, &blocks.join("\n"));
-    rt.doc.dirty_generation = rt.doc.dirty_generation.wrapping_add(1);
+    rt.doc.mark_dirty();
     rt.dom_mutated = true;
     Ok(JsVal::Number(idx as f64))
 }
@@ -3607,7 +3622,7 @@ pub(crate) fn stylesheet_delete_rule(
     blocks.remove(idx);
     crate::realms::detach_children(rt, snid);
     rt.doc.set_text_content(snid, &blocks.join("\n"));
-    rt.doc.dirty_generation = rt.doc.dirty_generation.wrapping_add(1);
+    rt.doc.mark_dirty();
     rt.dom_mutated = true;
     Ok(JsVal::Undefined)
 }
@@ -3621,7 +3636,7 @@ pub(crate) fn stylesheet_replace_sync(
     let css = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
     crate::realms::detach_children(rt, snid);
     rt.doc.set_text_content(snid, &css);
-    rt.doc.dirty_generation = rt.doc.dirty_generation.wrapping_add(1);
+    rt.doc.mark_dirty();
     rt.dom_mutated = true;
     Ok(JsVal::Undefined)
 }

@@ -40,6 +40,24 @@ fn compound(part: &CompoundSelector) -> Mask {
     result
 }
 
+/// Compact dynamic bitset of `:has()` relation match outcomes per cached element.
+/// Uses zero heap allocation when no `:has()` rules are active in the stylesheet.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub(super) struct RelationBits(Vec<u64>);
+
+impl RelationBits {
+    #[inline]
+    fn set(&mut self, idx: usize) {
+        let word = idx >> 6;
+        if word >= self.0.len() {
+            self.0.resize(word + 1, 0);
+        }
+        self.0[word] |= 1u64 << (idx & 63);
+    }
+}
+
+pub(super) const MAX_RELATIONAL: usize = 512;
+
 /// Only a changed relational test can make an otherwise unchanged ancestor
 /// match differently. The feature mask is solely a cheap negative test.
 /// No hash collisions can authorize reuse.
@@ -71,7 +89,7 @@ impl Relation {
                     0
                 };
             for pseudo in &part.pseudos {
-                if out.len() > 128 {
+                if out.len() > MAX_RELATIONAL {
                     return;
                 }
                 match pseudo {
@@ -98,17 +116,17 @@ impl Relation {
         doc: &Document,
         id: NodeId,
         interaction: &InteractionState,
-    ) -> u128 {
-        debug_assert!(all.len() <= 128);
+    ) -> RelationBits {
+        debug_assert!(all.len() <= MAX_RELATIONAL);
         let anchor = Filter::element(Filter::default(), doc.as_element(id).unwrap());
-        let mut matches = 0;
+        let mut matches = RelationBits::default();
         for (i, r) in all.iter().enumerate() {
             if anchor.permits(r.anchor)
                 && r.selectors
                     .iter()
                     .any(|s| s.matches(doc, id, interaction, Scope::default()))
             {
-                matches |= 1u128 << i;
+                matches.set(i);
             }
         }
         matches

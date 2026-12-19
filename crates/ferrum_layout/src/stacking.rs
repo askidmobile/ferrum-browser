@@ -40,16 +40,23 @@ pub(crate) struct StaticNode {
     pub has_filter: bool,
     pub has_deferred_replaced: bool,
     pub has_overflow_hidden: bool,
+    pub clips_both_axes: bool,
     pub has_curved_overflow: bool,
     pub has_self_clip: bool,
     pub has_shape_clip: bool,
     pub defer_clip_after_filter: bool,
     pub is_top_layer: bool,
     pub has_children: bool,
+    pub text_within_border: bool,
+    pub has_outset_paint: bool,
+    pub has_list_marker: bool,
     pub dom_node: Option<NodeId>,
     pub border_box: Rect,
     pub padding_box: Rect,
     pub content_box: Rect,
+    /// Whether horizontal / vertical wheel scrolling is allowed on this box.
+    pub wheel_scroll_x: bool,
+    pub wheel_scroll_y: bool,
     /// Signed horizontal range and nonnegative vertical range in CSS pixels.
     pub scroll_limits: (f32, f32),
 }
@@ -136,9 +143,8 @@ impl Planner<'_> {
         let has_transform = style.transforms.active();
         let has_filter = style.filters.is_some();
         let has_overflow_hidden = style.overflow_hidden;
-        let has_curved_overflow = has_overflow_hidden
-            && !single_axis_clip(style)
-            && style.has_border_radius();
+        let clips_both_axes = has_overflow_hidden && !single_axis_clip(style);
+        let has_curved_overflow = clips_both_axes && style.has_border_radius();
         let has_self_clip = style.clip_inset.is_some()
             || style.clip_path.is_some()
             || (style.clip_rect.is_some()
@@ -159,6 +165,19 @@ impl Planner<'_> {
             }
         };
         let border_box = node.dims.border_box();
+        let text_within_border = node.text_bounds.is_none_or(|tb| {
+            tb.x >= border_box.x - 1.0
+                && tb.y >= border_box.y - 1.0
+                && tb.right() <= border_box.right() + 1.0
+                && tb.bottom() <= border_box.bottom() + 1.0
+        });
+        let has_list_marker = node.list_marker.is_some();
+        let has_outset_paint = style.box_shadows.iter().any(|sh| !sh.inset)
+            || (style.outline_visible && style.outline_width > 0.0)
+            || style.text_shadow.is_some()
+            || has_list_marker
+            || ((border_box.width <= 0.5 || border_box.height <= 0.5)
+                && (style.mask_image_url.is_some() || style.content_url.is_some()));
         let padding_box = node.dims.padding_box();
         let content_box = node.dims.content;
         if let Some(id) = node.dom_node {
@@ -221,16 +240,23 @@ impl Planner<'_> {
             has_filter,
             has_deferred_replaced,
             has_overflow_hidden,
+            clips_both_axes,
             has_curved_overflow,
             has_self_clip,
             has_shape_clip,
             defer_clip_after_filter,
             is_top_layer,
             has_children: !node.children.is_empty(),
+            text_within_border,
+            has_outset_paint,
+            has_list_marker,
             dom_node: node.dom_node,
             border_box,
             padding_box,
             content_box,
+            wheel_scroll_x: has_overflow_hidden
+                && matches!(style.overflow_x, Overflow::Auto | Overflow::Scroll),
+            wheel_scroll_y: style.overflow_y_scrollable,
             scroll_limits: (0., 0.),
         });
 
@@ -249,9 +275,9 @@ impl Planner<'_> {
         } else {
             let mut mt = 4.0f32;
             let mut mb = 4.0f32;
-            if node.list_marker.is_some() {
-                mt = mt.max(32.0);
-                mb = mb.max(32.0);
+            if let Some(lmr) = node.list_marker_rect() {
+                mt = mt.max((border_box.y - lmr.y).max(32.0));
+                mb = mb.max((lmr.bottom() - border_box.bottom()).max(32.0));
             }
             if style.outline_visible && style.outline_width > 0.0 {
                 let oe = style.outline_width + style.outline_offset.max(0.0) + 2.0;
@@ -1248,12 +1274,86 @@ impl LayoutTree {
         elem_scroll_y: Option<&dyn ElementScroll>,
     ) -> Option<Rect> {
         let &index = self.dom_to_index.get(&node_id)?;
-        let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
-        let it = placed.item(index);
+        let xb = scroll_x.to_bits();
+        let yb = scroll_y.to_bits();
+        let cached = {
+            let cache = self.placement_cache.borrow();
+            let hit = cache.valid
+                && cache.items.len() == self.static_nodes.len()
+                && cache.scroll_x_bits == xb
+                && cache.scroll_y_bits == yb
+                && scroll_matches(
+                    &cache.horizontal_entries,
+                    elem_scroll_y.and_then(ElementScroll::horizontal),
+                )
+                && scroll_matches(&cache.scroll_entries, elem_scroll_y.map(ElementScroll::vertical));
+            if hit { Some(cache.items[index]) } else { None }
+        };
+        let it = match cached {
+            Some(it) => it,
+            None => self.placements(scroll_x, scroll_y, elem_scroll_y).item(index),
+        };
         let mut border = self.static_nodes[index].border_box;
         border.x -= it.x_scroll;
         border.y -= it.y_scroll;
         Some(mapped(border, it.world))
+    }
+
+    /// Returns `(border_box_in_parent_scroll_plane, parent_world_transform)` for
+    /// `node_id` so animation culling can evaluate the union of all keyframe
+    /// transforms without getting trapped offscreen by a transient transform pass.
+    pub fn node_border_box_and_parent_world(
+        &self,
+        node_id: NodeId,
+        scroll_x: f32,
+        scroll_y: f32,
+        elem_scroll_y: Option<&dyn ElementScroll>,
+    ) -> Option<(Rect, Affine)> {
+        let &index = self.dom_to_index.get(&node_id)?;
+        let sn = self.static_nodes[index];
+        let parent_plane = if sn.is_top_layer {
+            None
+        } else if sn.node_is_fixed {
+            sn.fixed_cb
+        } else if sn.position == Position::Absolute {
+            sn.abs_cb
+        } else {
+            sn.parent
+        };
+        let xb = scroll_x.to_bits();
+        let yb = scroll_y.to_bits();
+        let cached = {
+            let cache = self.placement_cache.borrow();
+            let hit = cache.valid
+                && cache.items.len() == self.static_nodes.len()
+                && cache.scroll_x_bits == xb
+                && cache.scroll_y_bits == yb
+                && scroll_matches(
+                    &cache.horizontal_entries,
+                    elem_scroll_y.and_then(ElementScroll::horizontal),
+                )
+                && scroll_matches(&cache.scroll_entries, elem_scroll_y.map(ElementScroll::vertical));
+            if hit {
+                let it = cache.items[index];
+                let pw = parent_plane.map_or(Affine::IDENTITY, |pi| cache.items[pi].world);
+                Some((it, pw))
+            } else {
+                None
+            }
+        };
+        let (it, parent_world) = match cached {
+            Some(v) => v,
+            None => {
+                let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
+                let it = placed.item(index);
+                let pw = parent_plane.map_or(Affine::IDENTITY, |pi| placed.item(pi).world);
+                (it, pw)
+            }
+        };
+        let mut border = sn.border_box;
+        border.x -= it.x_scroll;
+        border.y -= it.y_scroll;
+        Some((border, parent_world))
     }
 
     /// Exact local content box (scrolled in layout plane), node style, and world
@@ -1313,7 +1413,7 @@ impl LayoutTree {
     ) -> Option<Rect> {
         let &index = self.dom_to_index.get(&node_id)?;
         let sn = self.static_nodes.get(index)?;
-        if !sn.has_overflow_hidden {
+        if !sn.has_overflow_hidden || self.node_has_filter_in_chain(node_id) {
             return None;
         }
         let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);

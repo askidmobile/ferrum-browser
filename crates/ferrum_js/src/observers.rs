@@ -15,6 +15,8 @@ pub(crate) struct Observations {
     pub dirty: bool,
     /// Scroll offsets or IntersectionObserver registration changed (box sizes unchanged).
     pub scroll_dirty: bool,
+    /// Round-robin cursor so budgeted scroll frames never starve later observers.
+    rr_cursor: usize,
 }
 impl Observations {
     pub fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
@@ -120,6 +122,45 @@ pub struct Observer {
     intersection: Option<Intersection>,
     targets: Vec<Target>,
     pending: Vec<Entry>,
+}
+
+impl Observer {
+    #[inline]
+    /// Returns `true` when this observer observes `ancestor` itself, any
+    /// descendant of `ancestor` (including across shadow/slot trees), or uses
+    /// `ancestor` / a descendant as its `IntersectionObserver` root.
+    pub(crate) fn observes_subtree(&self, doc: &ferrum_html::Document, ancestor: NodeId) -> bool {
+        let has_shadows = doc.has_shadow_trees();
+        let is_within = |mut cur: NodeId| -> bool {
+            if cur == ancestor {
+                return true;
+            }
+            if has_shadows {
+                return doc.event_path(cur, true).contains(&ancestor);
+            }
+            let mut hops = 0usize;
+            while let Some(p) = doc.nodes.get(cur.0).and_then(|n| n.parent) {
+                if p == ancestor {
+                    return true;
+                }
+                hops += 1;
+                if hops >= 256 {
+                    return false;
+                }
+                cur = p;
+            }
+            false
+        };
+        if self
+            .intersection
+            .as_ref()
+            .and_then(|i| i.root)
+            .is_some_and(is_within)
+        {
+            return true;
+        }
+        self.targets.iter().any(|t| is_within(t.node))
+    }
 }
 fn receiver(rt: &mut JsRuntime, this: &JsVal) -> Result<ObjId, JsVal> {
     if let JsVal::Object(id) = this
@@ -475,7 +516,12 @@ fn take(rt: &mut JsRuntime, id: ObjId) -> JsVal {
         .collect();
     JsVal::Object(rt.alloc_array(entries))
 }
-fn broadcast(rt: &mut JsRuntime, intersection: bool, pass: &mut ResizePass) -> bool {
+fn broadcast(
+    rt: &mut JsRuntime,
+    intersection: bool,
+    pass: &mut ResizePass,
+    deadline: Option<f64>,
+) -> (bool, bool) {
     let mut main_nodes = Vec::new();
     let mut child_nodes: HashMap<u16, Vec<NodeId>> = HashMap::new();
     for &id in &rt.view.observers.active {
@@ -506,7 +552,7 @@ fn broadcast(rt: &mut JsRuntime, intersection: bool, pass: &mut ResizePass) -> b
         }
     }
     if main_nodes.is_empty() && child_nodes.is_empty() {
-        return false;
+        return (false, false);
     }
     // Ensure every child realm with observed targets has an up-to-date layout tree.
     let child_realms: Vec<u16> = child_nodes.keys().copied().collect();
@@ -600,13 +646,36 @@ fn broadcast(rt: &mut JsRuntime, intersection: bool, pass: &mut ResizePass) -> b
             }
         }
     }
-    let ran = !callbacks.is_empty();
-    for (obs_realm, id, callback) in callbacks {
+    let mut ran = false;
+    let mut deferred = false;
+    let n_cb = callbacks.len();
+    let start = if deadline.is_some() && n_cb > 1 {
+        rt.view.observers.rr_cursor % n_cb
+    } else {
+        0
+    };
+    for step in 0..n_cb {
+        let idx = (start + step) % n_cb;
+        let (obs_realm, id, callback) = callbacks[idx];
+        if crate::interrupt::requested() {
+            break;
+        }
+        if rt.agent_checkpoint_pending()
+            || (ran
+                && (crate::interrupt::yield_requested()
+                    || deadline.is_some_and(|d| rt.now_ms() >= d)))
+        {
+            deferred = true;
+            break;
+        }
         if obs_realm != 0 && !rt.realms.is_active(obs_realm) {
             continue;
         }
         if !matches!(&rt.heap[id.0].kind, ObjectKind::LayoutObserver(o) if !o.pending.is_empty()) {
             continue;
+        }
+        if deadline.is_some() && n_cb > 1 {
+            rt.view.observers.rr_cursor = (idx + 1) % n_cb;
         }
         rt.with_realm(obs_realm, |rt| {
             let this = JsVal::Object(id);
@@ -621,13 +690,24 @@ fn broadcast(rt: &mut JsRuntime, intersection: bool, pass: &mut ResizePass) -> b
             }
             rt.drain_microtasks();
         });
+        ran = true;
     }
-    ran
+    (ran, deferred)
 }
 /// Run after animation callbacks, before presentation. A mutation in a
 /// callback invalidates the snapshot used to compute intersection entries.
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
-    if rt.view.observers.active.is_empty() {
+    tick_with_budget(rt, None)
+}
+
+/// Budgeted variant used during active scroll gestures (`budget_ms = Some(4.0)`):
+/// delivers ready ResizeObserver / IntersectionObserver callbacks within the frame
+/// budget and cleanly defers remaining pending observer queues to the next frame.
+pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bool {
+    if rt.view.observers.active.is_empty()
+        || crate::interrupt::requested()
+        || rt.agent_checkpoint_pending()
+    {
         return false;
     }
     if rt.animation_changed() && !rt.pending_layout() {
@@ -650,11 +730,19 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         return false;
     }
     let start = std::time::Instant::now();
+    let deadline = budget_ms.map(|b| rt.now_ms() + b);
     let mut ran = false;
     let mut after = 0;
     // Also bound pathological trees and long callback chains. Deferred
     // changes stay dirty and will be considered on the next frame.
     for _ in 0..32 {
+        if crate::interrupt::requested() {
+            return ran;
+        }
+        if rt.agent_checkpoint_pending() || (ran && crate::interrupt::yield_requested()) {
+            rt.view.observers.dirty = true;
+            return ran;
+        }
         let layout_pending = rt.pending_layout();
         if layout_pending || rt.view.layout.is_none() {
             rt.flush_for_observers();
@@ -670,13 +758,26 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
             ..Default::default()
         };
         if check_resize {
-            ran |= broadcast(rt, false, &mut pass);
+            let (r_ran, r_def) = broadcast(rt, false, &mut pass, deadline);
+            ran |= r_ran;
+            if r_def {
+                rt.view.observers.dirty = true;
+                rt.view.observers.scroll_dirty = true;
+                return ran;
+            }
             if let Some(depth) = pass.shallowest {
                 after = depth;
                 if !rt.pending_layout() && !rt.view.observers.dirty {
-                    return broadcast(rt, true, &mut pass) || ran;
+                    let (i_ran, i_def) = broadcast(rt, true, &mut pass, deadline);
+                    if i_def {
+                        rt.view.observers.scroll_dirty = true;
+                    }
+                    return i_ran || ran;
                 }
-                if start.elapsed().as_millis() > 80 {
+                let exceeded = deadline.is_some_and(|d| rt.now_ms() >= d)
+                    || start.elapsed().as_millis() > 80
+                    || crate::interrupt::yield_requested();
+                if exceeded {
                     break;
                 }
                 continue;
@@ -701,7 +802,11 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
                 }
             }
         }
-        return broadcast(rt, true, &mut pass) || ran;
+        let (i_ran, i_def) = broadcast(rt, true, &mut pass, deadline);
+        if i_def {
+            rt.view.observers.scroll_dirty = true;
+        }
+        return i_ran || ran;
     }
     rt.view.observers.dirty = true;
     ran

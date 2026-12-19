@@ -169,6 +169,7 @@ pub(crate) struct State {
     scope: Option<Scope>,
     // Terminated handles still accept postMessage, but never deliver it.
     children: HashMap<ObjId, Option<Pipe>>,
+    rr_cursor: usize,
     pub(crate) isolated: bool,
 }
 impl State {
@@ -309,35 +310,66 @@ pub(crate) fn propagate_error(rt: &JsRuntime, message: &str) -> bool {
     }
 }
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
-    if !rt.workers.busy() {
+    tick_budgeted(rt, f64::INFINITY, 128)
+}
+
+pub(crate) fn tick_budgeted(rt: &mut JsRuntime, deadline: f64, max_msgs: usize) -> bool {
+    if !rt.workers.busy() || rt.agent_checkpoint_pending() || crate::interrupt::requested() {
         return false;
     }
-    let handles: Vec<_> = rt
+    let mut handles: Vec<_> = rt
         .workers
         .children
         .iter()
         .filter_map(|(id, p)| p.as_ref().map(|p| (*id, p.realm, p.output.clone())))
         .collect();
-    let mut count = 0;
-    for (id, realm, out) in handles {
-        if realm != 0 && !rt.realms.is_active(realm) {
-            rt.workers.children.insert(id, None);
-            continue;
-        }
-        for _ in 0..32 {
-            let Some(task) = out.receive() else { break };
+    if handles.is_empty() {
+        return false;
+    }
+    handles.sort_by_key(|(id, _, _)| id.0);
+    let len = handles.len();
+    let start = rt.workers.rr_cursor % len;
+    let mut count = 0usize;
+    let mut per_worker = vec![0usize; len];
+    // Interleaved round-robin across workers so a noisy worker hitting `max_msgs`
+    // or `deadline` never starves other active workers during sustained scrolling.
+    loop {
+        let mut progressed = false;
+        for step in 0..len {
+            if rt.agent_checkpoint_pending()
+                || crate::interrupt::requested()
+                || count >= max_msgs
+                || (count > 0 && (crate::interrupt::yield_requested() || rt.now_ms() >= deadline))
+            {
+                return count != 0;
+            }
+            let idx = (start + step) % len;
+            let (id, realm, ref out) = handles[idx];
             if realm != 0 && !rt.realms.is_active(realm) {
                 rt.workers.children.insert(id, None);
-                break;
+                continue;
             }
-            rt.with_realm(realm, |rt| deliver(rt, id, task));
-            count += 1;
-            if count >= 128 || crate::interrupt::requested() {
-                return true;
+            if per_worker[idx] >= 32 {
+                continue;
+            }
+            if let Some(task) = out.receive() {
+                rt.workers.rr_cursor = (idx + 1) % len;
+                rt.with_realm(realm, |rt| deliver(rt, id, task));
+                count += 1;
+                per_worker[idx] += 1;
+                progressed = true;
+                if count >= max_msgs
+                    || rt.agent_checkpoint_pending()
+                    || crate::interrupt::requested()
+                {
+                    return true;
+                }
+            } else if out.finished() {
+                rt.workers.children.insert(id, None);
             }
         }
-        if out.finished() {
-            rt.workers.children.insert(id, None);
+        if !progressed {
+            break;
         }
     }
     count != 0

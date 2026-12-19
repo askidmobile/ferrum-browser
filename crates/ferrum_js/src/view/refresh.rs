@@ -186,6 +186,9 @@ fn visit(view: &mut View, doc: &Document, node: &LayoutNode, fonts: &mut FontSys
 impl View {
     pub fn invalidate(&mut self) {
         self.generation = None;
+        self.visual_generation = None;
+        self.fallback_styles.clear();
+        self.fallback_key = None;
         self.prepared = false;
     }
 
@@ -200,7 +203,7 @@ impl View {
         interaction: &InteractionState,
     ) -> Option<Rc<LayoutTree>> {
         if std::mem::take(&mut self.prepared)
-            && self.generation == Some(doc.dirty_generation)
+            && self.visual_generation == Some(doc.visual_generation)
             && self.cascade.covers(sheets, viewport)
             && &self.sources.interaction == interaction
         {
@@ -230,10 +233,13 @@ impl View {
                 .map(|(&id, r)| (id, (r.x, r.y, r.width, r.height))),
         );
         self.generation = Some(doc.dirty_generation);
+        self.visual_generation = Some(doc.visual_generation);
         self.capture_epoch = self.capture_epoch.wrapping_add(1).max(1);
         self.prepared = false;
         self.observers.dirty = true;
         self.styles = styles;
+        self.fallback_styles.clear();
+        self.fallback_key = None;
         self.boxes.clear();
         let extent = visit(self, doc, &tree.root, fonts);
         self.content_size = (extent.right, tree.content_height);
@@ -677,8 +683,11 @@ impl JsRuntime {
             self.node_bounds.remove(&id);
             return;
         }
-        if self.view.generation == Some(self.doc.dirty_generation) && !force_display_anim {
-            return;
+        if self.view.visual_generation == Some(self.doc.visual_generation) && !force_display_anim {
+            if !self.needs_transform_sync_for(Some(id)) || self.sync_animated_layers(Some(id)) {
+                return;
+            }
+            self.view.visual_generation = None;
         }
         self.reflow_ex(Some(id), false, force_display_anim);
     }
@@ -721,7 +730,7 @@ impl JsRuntime {
     }
 
     pub(crate) fn pending_layout(&self) -> bool {
-        self.view.generation != Some(self.doc.dirty_generation)
+        self.view.visual_generation != Some(self.doc.visual_generation)
     }
 
     /// A rendering opportunity needs a current snapshot independently of the
@@ -759,7 +768,12 @@ impl JsRuntime {
         if !self.needs_transform_sync_for(target) {
             return false;
         }
-        let Some((layers, true)) = self.animation_sample() else {
+        let sample = if self.has_culled_animations() {
+            self.animation_sample_including_culled()
+        } else {
+            self.animation_sample()
+        };
+        let Some((layers, true)) = sample else {
             return false;
         };
         let Some(tree) = self.view.layout.as_mut() else {
@@ -792,11 +806,14 @@ impl JsRuntime {
             self.with_realm(0, |rt| rt.reflow_ex(target, rendering, force_display_anim));
             return;
         }
-        if self.view.generation == Some(self.doc.dirty_generation) && !force_display_anim {
-            if !rendering {
-                self.sync_animated_layers(target);
+        if self.view.visual_generation == Some(self.doc.visual_generation) && !force_display_anim {
+            if rendering {
+                return;
             }
-            return;
+            if !self.needs_transform_sync_for(target) || self.sync_animated_layers(target) {
+                return;
+            }
+            self.view.visual_generation = None;
         }
         // A script may interleave mutations and geometry reads in a loop.
         // Bound forced reflows per event turn. The next paint always

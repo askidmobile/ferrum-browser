@@ -29,6 +29,7 @@ pub struct View {
     pub sources: StyleSources,
     pub cascade: ferrum_css::style::StyleCache,
     generation: Option<u64>,
+    visual_generation: Option<u64>,
     pub(crate) capture_epoch: u64,
     prepared: bool,
     layout_cost: std::time::Duration,
@@ -40,6 +41,8 @@ pub struct View {
     projected: std::cell::RefCell<Option<Projection>>,
     child_projected: std::cell::RefCell<HashMap<u16, Projection>>,
     pub styles: Rc<HashMap<NodeId, ComputedStyle>>,
+    pub(crate) fallback_styles: HashMap<NodeId, ComputedStyle>,
+    pub(crate) fallback_key: Option<(u64, Option<NodeId>)>,
     pub svg_sprites: Rc<ferrum_image::svg::SvgSprites>,
     pub boxes: HashMap<NodeId, BoxMetrics>,
     pub offsets_x: HashMap<NodeId, f32>,
@@ -67,9 +70,13 @@ impl View {
         &mut self,
         styles: Rc<HashMap<NodeId, ComputedStyle>>,
         generation: u64,
+        visual_generation: u64,
     ) {
         self.styles = styles;
+        self.fallback_styles.clear();
+        self.fallback_key = None;
         self.generation = Some(generation);
+        self.visual_generation = Some(visual_generation);
     }
 
     pub(crate) fn scroll_axes(&self) -> ferrum_layout::ScrollAxes<'_> {
@@ -261,6 +268,16 @@ fn projected_rect(rt: &JsRuntime, id: NodeId, realm: u16) -> Option<(f32, f32, f
     let scroll = rt.realms.scroll_pos_for(realm, rt.scroll_pos);
     if realm == 0 {
         let tree = rt.view.layout.as_ref()?;
+        // Fast O(1) path via `placement_cache`: avoids walking all nodes and
+        // allocating a full `HashMap<NodeId, ClientBox>` on every scroll frame.
+        if let Some(b) = tree.node_border_box_in_viewport(
+            id,
+            scroll.0,
+            scroll.1,
+            Some(&rt.view.scroll_axes()),
+        ) {
+            return Some((b.x, b.y, b.width, b.height));
+        }
         let mut cache = rt.view.projected.borrow_mut();
         if cache.as_ref().is_none_or(|v| {
             v.scroll != scroll

@@ -13,7 +13,7 @@ mod motion;
 mod network;
 mod paint;
 pub use menu::{BrowserCommand, MenuPage};
-pub use paint::paint_browser_chrome;
+pub use paint::{paint_browser_chrome, paint_hovered_link_pill, paint_scrollbar};
 pub use motion::has_active_ui_animation;
 pub(crate) mod site_info;
 use crate::assets::FONT_UI;
@@ -473,6 +473,25 @@ impl ChromeLayout {
             self.webpage_viewport.width += self.scrollbar_track.width;
             if tab.page_height().is_none_or(|h| h * tab.zoom <= self.webpage_viewport.height + 1.) {
                 self.scrollbar_track = Rect::default();
+            }
+        }
+        let sb_track = self.scrollbar_track;
+        if sb_track.width > 0.0
+            && let Some(content_height) = tab.page_height()
+        {
+            let total_h = (content_height * tab.zoom).max(sb_track.height);
+            if total_h > sb_track.height + 1.0 {
+                let ratio = sb_track.height / total_h;
+                let thumb_h = (sb_track.height * ratio).clamp(28.0, sb_track.height);
+                let max_scroll = (total_h - sb_track.height).max(1.0);
+                let scroll_frac = (tab.scroll_y / max_scroll).clamp(0.0, 1.0);
+                let thumb_y = sb_track.y + scroll_frac * (sb_track.height - thumb_h);
+                self.scrollbar_thumb = Rect {
+                    x: sb_track.x + 2.0,
+                    y: thumb_y,
+                    width: sb_track.width - 4.0,
+                    height: thumb_h,
+                };
             }
         }
         self

@@ -1092,17 +1092,33 @@ impl JsRuntime {
                     rt.modules.entries[id].error = Some(msg);
                 }
             });
+            if self.agent_checkpoint_pending()
+                || crate::interrupt::requested()
+                || (self.scroll_deadline.is_some()
+                    && (crate::interrupt::yield_requested()
+                        || self.scroll_deadline.is_some_and(|d| self.now_ms() >= d)))
+            {
+                break;
+            }
         }
         self.pump_modules();
         // Imports made by an evaluating module are scheduled for a later turn.
+        let mut jobs_done = false;
         for _ in 0..self.modules.jobs.len() {
-            if crate::interrupt::requested() {
+            if self.agent_checkpoint_pending()
+                || crate::interrupt::requested()
+                || (jobs_done
+                    && self.scroll_deadline.is_some()
+                    && (crate::interrupt::yield_requested()
+                        || self.scroll_deadline.is_some_and(|d| self.now_ms() >= d)))
+            {
                 break;
             }
             let Some((target, id)) = self.modules.jobs.pop_front() else {
                 break;
             };
             if self.finish_module(target, id) {
+                jobs_done = true;
                 changed = true;
                 if let Target::Script(nid) = target
                     && self.modules.entries[id].realm != 0

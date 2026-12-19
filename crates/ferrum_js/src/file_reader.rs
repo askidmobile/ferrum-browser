@@ -153,13 +153,29 @@ pub(crate) fn discard_realm(rt: &mut JsRuntime, realm: u16) {
         .retain(|r| rt.heap.get(r.id.0).map_or(0, |o| o.realm) != realm);
 }
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
+    let deadline = rt.now_ms() + 16.0;
+    tick_inner(rt, deadline, 32, false)
+}
+
+pub(crate) fn tick_budgeted(rt: &mut JsRuntime, deadline: f64, max_reads: usize) -> bool {
+    tick_inner(rt, deadline, max_reads.max(1), true)
+}
+
+fn tick_inner(rt: &mut JsRuntime, deadline: f64, max_reads: usize, respect_yield: bool) -> bool {
     let batch = rt.reads.len();
     if batch == 0 {
         return false;
     }
-    let start = rt.now_ms();
     let mut ran = false;
-    for _ in 0..batch.min(32) {
+    for _ in 0..batch.min(max_reads) {
+        if rt.agent_checkpoint_pending()
+            || crate::interrupt::requested()
+            || (ran
+                && ((respect_yield && crate::interrupt::yield_requested())
+                    || rt.now_ms() >= deadline))
+        {
+            break;
+        }
         let Some(task) = rt.reads.pop_front() else {
             break;
         };
@@ -170,9 +186,6 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         ran = true;
         rt.step_budget = rt.task_budget();
         rt.with_realm(realm, |rt| finish(rt, task));
-        if rt.now_ms() - start >= 16. {
-            break;
-        }
     }
     ran
 }

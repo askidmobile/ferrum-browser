@@ -609,14 +609,30 @@ pub(crate) fn install(rt: &mut JsRuntime) {
 /// Fairly service small bursts. Blocked requests must not keep the event loop
 /// spinning or prevent the other connection from closing.
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
+    let deadline = rt.now_ms() + 5.0;
+    tick_inner(rt, deadline, 64, false)
+}
+
+/// Bounded IndexedDB drain used during active scroll frames so database opens,
+/// transactions, and request completions make steady progress without hitching.
+pub(crate) fn tick_budgeted(rt: &mut JsRuntime, deadline: f64, max_jobs: usize) -> bool {
+    tick_inner(rt, deadline, max_jobs.max(1), true)
+}
+
+fn tick_inner(rt: &mut JsRuntime, deadline: f64, max_jobs: usize, respect_yield: bool) -> bool {
     if !rt.indexed.busy() {
         return false;
     }
-    let began = Instant::now();
     let mut ran = factory::poll(rt);
+    let mut progressed_jobs = 0usize;
     let mut waits = 0;
-    for _ in 0..64 {
-        if crate::interrupt::requested() || began.elapsed() >= Duration::from_millis(5) {
+    for _ in 0..max_jobs {
+        if rt.agent_checkpoint_pending()
+            || crate::interrupt::requested()
+            || (progressed_jobs > 0
+                && ((respect_yield && crate::interrupt::yield_requested())
+                    || rt.now_ms() >= deadline))
+        {
             break;
         }
         let Some(job) = rt.indexed.jobs.pop_front() else {
@@ -670,6 +686,7 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         });
         if progressed {
             ran = true;
+            progressed_jobs += 1;
             waits = 0;
         } else {
             waits += 1;

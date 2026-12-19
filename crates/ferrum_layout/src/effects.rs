@@ -105,6 +105,12 @@ fn extent(plan: &[Step], placed: &PlacedView<'_>, vp: Rect, z: f32) -> ClipRect 
                 &mut out,
                 rect(mapped(bounds, relative), z, vp, scale * (pad + 1.)).intersect(clip),
             );
+            if let Some(mr) = node.list_marker_rect() {
+                include(
+                    &mut out,
+                    rect(mapped(p.client_rect(mr), relative), z, vp, scale * 2.).intersect(clip),
+                );
+            }
             if let Some(effects) = &node.style.filters {
                 expansion += spread(effects) * scale
             }

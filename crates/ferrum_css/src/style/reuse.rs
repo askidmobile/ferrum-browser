@@ -2,7 +2,7 @@
 //! by script and layout. No global keys or pointers into a previous document.
 use super::{
     RuleIndex, adjust_box, cascade, compute_element_style_with_index, compute_node, flat_parent,
-    filter::{Filter, Relation},
+    filter::{Filter, MAX_RELATIONAL, Relation, RelationBits},
     ua_stylesheet,
 };
 use crate::selector::{Combinator, ComplexSelector, CompoundSelector, PseudoClass, Specificity};
@@ -192,17 +192,31 @@ pub struct StyleCache {
     hover: HoverIndex,
     nodes: Elements,
     sizes: crate::container::Sizes,
+    dirty_containers: HashSet<NodeId>,
 }
 
 impl StyleCache {
-    /// Store only content sizes. A changed measurement can affect non-local
-    /// descendants, aliases of custom properties, and pseudo elements.
+    /// Store container content sizes and record ONLY containers whose `(w, h)`
+    /// actually changed (added, removed, or resized) so the next cascade
+    /// invalidates only their descendant subtrees instead of wiping the whole cache.
     pub fn update_sizes(&mut self, sizes: crate::container::Sizes) -> bool {
-        if self.sizes == sizes {return false}
+        if self.sizes == sizes {
+            return false;
+        }
+        for (&id, &sz) in &self.sizes {
+            if sizes.get(&id) != Some(&sz) {
+                self.dirty_containers.insert(id);
+            }
+        }
+        for (&id, &sz) in &sizes {
+            if self.sizes.get(&id) != Some(&sz) {
+                self.dirty_containers.insert(id);
+            }
+        }
         self.sizes = sizes;
-        self.nodes = Elements::default();
         true
     }
+    pub fn sizes(&self) -> &crate::container::Sizes { &self.sizes }
     pub fn has_sizes(&self) -> bool { !self.sizes.is_empty() }
     pub fn has_viewport(&self) -> bool { self.viewport.is_some() }
 
@@ -308,9 +322,11 @@ impl StyleCache {
             self.sheets = author.to_vec();
             self.viewport = Some(key);
             self.nodes = Elements::default();
+            self.dirty_containers.clear();
         }
-        if self.index.relational.len() > 128 {
+        if self.index.relational.len() > MAX_RELATIONAL {
             self.nodes = Elements::default();
+            self.dirty_containers.clear();
             return cascade(
                 doc,
                 doc.root(),
@@ -325,6 +341,7 @@ impl StyleCache {
         // On cold start, cascade first so `display: none` subtrees (such as a
         // 130K-option `<datalist>`) are never materialized into `Elements`.
         if self.nodes.entries.is_empty() {
+            self.dirty_containers.clear();
             let styles = cascade(
                 doc,
                 doc.root(),
@@ -343,7 +360,8 @@ impl StyleCache {
         // Shadow hosts, shadow-scoped nodes, and slotted light-DOM children
         // always recompute fresh (never_reuse), while pure light-DOM subtrees
         // safely reuse cached styles even when the document has shadow roots.
-        let cache = if self.nodes.prepare(doc, interaction, &self.index.relational) {
+        let dirty_containers = std::mem::take(&mut self.dirty_containers);
+        let cache = if self.nodes.prepare(doc, interaction, &self.index.relational, &dirty_containers) {
             Some(&mut self.nodes)
         } else {
             self.nodes = Elements::default();
@@ -785,7 +803,7 @@ struct Entry {
     own_changed: bool,
     subtree_changed: bool,
     later_changed: bool,
-    relations: u128,
+    relations: RelationBits,
     order_changed: bool,
     never_reuse: bool,
     svg_descendants: Option<bool>,
@@ -804,7 +822,7 @@ impl Entry {
             own_changed: true,
             subtree_changed: true,
             later_changed: false,
-            relations: 0,
+            relations: RelationBits::default(),
             order_changed: true,
             never_reuse: false,
             svg_descendants: None,
@@ -952,7 +970,7 @@ impl Elements {
                 doc.element_children(node)
             };
             let relations = if relational.is_empty() {
-                0
+                RelationBits::default()
             } else {
                 Relation::evaluate(relational, doc, node, interaction)
             };
@@ -978,6 +996,7 @@ impl Elements {
         doc: &Document,
         interaction: &InteractionState,
         relational: &[Relation],
+        dirty_containers: &HashSet<NodeId>,
     ) -> bool {
         let Some(root) = doc.document_element() else {
             return false;
@@ -1055,6 +1074,7 @@ impl Elements {
             }
             let skip_children = relational.is_empty()
                 && !changed
+                && !dirty_containers.contains(&node)
                 && e.svg_descendants == Some(false)
                 && e.style.as_ref().is_some_and(|s| s.display == Display::None);
             let children = if skip_children {
@@ -1074,6 +1094,32 @@ impl Elements {
             visit.extend(e.children.iter().rev().copied());
         }
         self.entries.retain(|_, e| std::mem::take(&mut e.seen));
+        // Mark descendants of containers whose measured `(w, h)` changed without
+        // invalidating unrelated sibling subtrees or wiping the entire StyleCache.
+        for &cid in dirty_containers {
+            if let Some(entry) = self.entries.get_mut(&cid) {
+                entry.order_changed = true;
+                entry.subtree_changed = true;
+            } else if cid == doc.root()
+                && let Some(entry) = self.entries.get_mut(&root)
+            {
+                entry.own_changed = true;
+                entry.subtree_changed = true;
+            } else {
+                // If a changed container isn't directly in light-DOM entries
+                // (e.g. shadow host / detached), walk up to its nearest cached ancestor
+                // so any descendant querying it recomputes cleanly.
+                let mut cur = flat_parent(doc, cid);
+                while let Some(anc) = cur {
+                    if let Some(entry) = self.entries.get_mut(&anc) {
+                        entry.order_changed = true;
+                        entry.subtree_changed = true;
+                        break;
+                    }
+                    cur = flat_parent(doc, anc);
+                }
+            }
+        }
         if !relational.is_empty() {
             let check_siblings = relational.iter().any(Relation::crosses_siblings);
             for &id in order.iter().rev() {
@@ -1124,6 +1170,14 @@ impl Elements {
                     return false;
                 };
                 invalid = update(k, child, invalid);
+            }
+        }
+        // Also recompute each resized container itself so `@container` rules or
+        // container-query units on `cid::before` / `cid::after` refresh without
+        // invalidating `cid`'s following siblings.
+        for &cid in dirty_containers {
+            if let Some(entry) = self.entries.get_mut(&cid) {
+                entry.invalid = true;
             }
         }
         true
@@ -1697,5 +1751,100 @@ mod tests {
         assert_eq!(cached[&wrap].display, Display::None);
         assert_eq!(cached.len(), fresh.len());
         assert_eq!(cached[&p].fill.rgba(cached[&p].color), Some([12, 34, 56, 255]));
+    }
+
+    #[test]
+    fn update_sizes_invalidates_only_changed_container_descendants() {
+        let mut html = String::from(
+            "<body><div id='c1'><span id='k1' class='inner'>A</span></div>\
+             <div id='c2'><span id='k2' class='inner'>B</span></div><section id='outside'>",
+        );
+        for i in 0..64 {
+            html.push_str(&format!("<p id='p{i}'>Row {i}</p>"));
+        }
+        html.push_str("</section></body>");
+        let doc = parse_html(&html);
+        let c1 = doc.get_element_by_id("c1").unwrap();
+        let c2 = doc.get_element_by_id("c2").unwrap();
+        let k1 = doc.get_element_by_id("k1").unwrap();
+        let k2 = doc.get_element_by_id("k2").unwrap();
+        let outside = doc.get_element_by_id("outside").unwrap();
+        let p0 = doc.get_element_by_id("p0").unwrap();
+        let sheets = [Rc::new(parse_stylesheet(
+            "#c1, #c2 { container-type: inline-size; }\
+             .inner { color: rgb(10, 20, 30); }\
+             @container (min-width: 300px) { .inner { color: rgb(220, 30, 40); } }",
+        ))];
+        let vp = MediaViewport::default();
+        let interaction = InteractionState::default();
+        let mut cache = StyleCache::default();
+
+        let mut sizes = crate::container::Sizes::new();
+        sizes.insert(c1, (200.0, 100.0));
+        sizes.insert(c2, (200.0, 100.0));
+        assert!(cache.update_sizes(sizes.clone()));
+        let s0 = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(s0[&k1].color, crate::CssColor::rgb(10, 20, 30));
+        assert_eq!(s0[&k2].color, crate::CssColor::rgb(10, 20, 30));
+        assert!(!cache.nodes.entries.is_empty());
+
+        // Resize ONLY `#c1` past 300px; `#c2` and `#outside` remain unchanged!
+        sizes.insert(c1, (420.0, 100.0));
+        assert!(cache.update_sizes(sizes.clone()));
+        // Cache must NOT have been globally wiped.
+        assert!(!cache.nodes.entries.is_empty());
+        // Seed a sentinel color on cached `#c1` and `#c2` to verify `#c1` itself
+        // recomputes (for `cid::before`/`cid::after`) while `#c2` is reused!
+        let sentinel = crate::CssColor::rgb(77, 88, 99);
+        cache.nodes.entries.get_mut(&c1).unwrap().style.as_mut().unwrap().color = sentinel;
+        cache.nodes.entries.get_mut(&c2).unwrap().style.as_mut().unwrap().color = sentinel;
+        let s1 = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(s1[&k1].color, crate::CssColor::rgb(220, 30, 40));
+        assert_eq!(s1[&k2].color, crate::CssColor::rgb(10, 20, 30));
+        assert_ne!(
+            s1[&c1].color, sentinel,
+            "resized container #c1 itself (for ::before/::after) must recompute"
+        );
+        assert_eq!(
+            s1[&c2].color, sentinel,
+            "unrelated sibling container #c2 must be reused directly from cache"
+        );
+        assert!(
+            !cache.nodes.entries[&c2].invalid
+                && !cache.nodes.entries[&k2].invalid
+                && !cache.nodes.entries[&outside].invalid
+                && !cache.nodes.entries[&p0].invalid,
+            "unrelated container #c2 and #outside must stay cached without invalidation"
+        );
+        // Updating with identical sizes is a no-op.
+        assert!(!cache.update_sizes(sizes));
+    }
+
+    #[test]
+    fn relational_has_above_128_preserves_style_cache() {
+        let mut css = String::new();
+        for i in 0..160 {
+            css.push_str(&format!(".box{i}:has(.flag{i}) {{ color: rgb(1, 2, 3); }}\n"));
+        }
+        let doc = parse_html(
+            "<body><div id='a' class='box150'><span class='flag150'>X</span></div>\
+             <div id='b' class='box10'><span>Y</span></div></body>",
+        );
+        let a = doc.get_element_by_id("a").unwrap();
+        let b = doc.get_element_by_id("b").unwrap();
+        let sheets = [Rc::new(parse_stylesheet(&css))];
+        let vp = MediaViewport::default();
+        let interaction = InteractionState::default();
+        let mut cache = StyleCache::default();
+
+        let s0 = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(s0[&a].color, crate::CssColor::rgb(1, 2, 3));
+        assert!(
+            !cache.nodes.entries.is_empty(),
+            "StyleCache must stay active above 128 :has() selectors"
+        );
+        let s1 = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(s1[&a].color, crate::CssColor::rgb(1, 2, 3));
+        assert!(!cache.nodes.entries[&b].invalid);
     }
 }

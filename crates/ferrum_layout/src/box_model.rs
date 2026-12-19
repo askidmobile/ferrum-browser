@@ -142,9 +142,19 @@ pub struct TextRun {
     pub has_typographic_pseudo: bool,
 }
 
+/// Identifies the originating DOM element of a generated `::before` or `::after`
+/// anonymous `LayoutNode` so paint-only animations (e.g., skeleton shimmers) can
+/// update the pseudo-element box in place without rebuilding the layout tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PseudoOrigin {
+    Before(NodeId),
+    After(NodeId),
+}
+
 #[derive(Debug, Clone)]
 pub struct LayoutNode {
     pub dom_node: Option<NodeId>,
+    pub pseudo_origin: Option<PseudoOrigin>,
     pub style: ComputedStyle,
     pub dims: Dimensions,
     pub children: Vec<LayoutNode>,
@@ -171,6 +181,7 @@ impl LayoutNode {
         let is_fixed = style.position == ferrum_css::Position::Fixed;
         Self {
             dom_node,
+            pseudo_origin: None,
             style,
             dims: Dimensions::default(),
             children: Vec::new(),
@@ -268,6 +279,27 @@ impl LayoutNode {
             right: if clip_x { border.right() } else { extent.right.max(border.right()) },
             bottom: if clip_y { border.bottom() } else { extent.bottom.max(border.bottom()) },
         }
+    }
+
+    /// Conservative page-coordinate bounding box of this node's outside list marker,
+    /// if any. Covers glyph ascenders, descenders, and horizontal extent for any
+    /// font size and marker string length.
+    pub(crate) fn list_marker_rect(&self) -> Option<Rect> {
+        let (mx, my, _) = self.list_marker.as_ref()?;
+        let fs = self.style.font_size.max(2.0);
+        let bb = self.dims.border_box();
+        // `attach_list_marker` places `mx = border_box.x - mw - 7.0` and `my = baseline_y`.
+        let pad_x = fs * 0.25 + 4.0;
+        let x0 = *mx - pad_x;
+        let x1 = bb.x.max(*mx + fs) + 4.0;
+        let y0 = *my - fs * 1.4 - 4.0;
+        let y1 = *my + fs * 0.6 + 4.0;
+        Some(Rect {
+            x: x0,
+            y: y0,
+            width: (x1 - x0).max(0.0),
+            height: (y1 - y0).max(0.0),
+        })
     }
 
     pub fn translate_subtree(&mut self, dx: f32, dy: f32) {

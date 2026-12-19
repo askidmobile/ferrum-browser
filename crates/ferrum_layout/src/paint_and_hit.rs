@@ -13,13 +13,17 @@ use ferrum_render::{FontSystem, Painter};
 use std::collections::HashMap;
 mod background;
 
+/// Cache key for rasterized inline `<svg>` elements:
+/// `(node, pixel_w, pixel_h, current_color, css_viewport_w_bits, css_viewport_h_bits)`.
+pub type SvgCacheKey = (NodeId, u32, u32, [u8; 4], u32, u32);
+
 pub struct PaintWebpageParams<'a> {
     pub doc: &'a Document,
     pub layout: &'a LayoutTree,
     pub styles: &'a HashMap<NodeId, ComputedStyle>,
     pub images: &'a HashMap<String, ferrum_image::ImageResource>,
     pub frame_surfaces: Option<&'a HashMap<NodeId, RgbaImage>>,
-    pub svg_cache: &'a mut HashMap<(NodeId, u32, u32), RgbaImage>,
+    pub svg_cache: &'a mut HashMap<SvgCacheKey, RgbaImage>,
     pub viewport_rect: Rect,
     pub scroll_x: f32,
     pub scroll_y: f32,
@@ -283,10 +287,11 @@ pub fn paint_with_sprites(
                 let sw = bb.width * scale;
                 let sh = bb.height * scale;
                 let (mut ml, mut mr, mut mt, mut mb) = (4.0f32, 4.0f32, 4.0f32, 4.0f32);
-                if ln.list_marker.is_some() {
-                    ml = ml.max(128.0 * scale);
-                    mt = mt.max(32.0 * scale);
-                    mb = mb.max(32.0 * scale);
+                if let Some(lmr) = ln.list_marker_rect() {
+                    ml = ml.max((bb.x - lmr.x).max(128.0) * scale);
+                    mr = mr.max((lmr.right() - bb.right()).max(0.0) * scale);
+                    mt = mt.max((bb.y - lmr.y).max(32.0) * scale);
+                    mb = mb.max((lmr.bottom() - bb.bottom()).max(32.0) * scale);
                 }
                 if ln.style.outline_visible && ln.style.outline_width > 0.0 {
                     let oe = (ln.style.outline_width + ln.style.outline_offset.max(0.0)) * scale + 2.0;
@@ -381,10 +386,11 @@ pub fn paint_with_sprites(
                     let sw = bb.width * scale;
                     let sh = bb.height * scale;
                     let (mut ml, mut mr, mut mt, mut mb) = (4.0f32, 4.0f32, 4.0f32, 4.0f32);
-                    if ln.list_marker.is_some() {
-                        ml = ml.max(128.0 * scale);
-                        mt = mt.max(32.0 * scale);
-                        mb = mb.max(32.0 * scale);
+                    if let Some(lmr) = ln.list_marker_rect() {
+                        ml = ml.max((bb.x - lmr.x).max(128.0) * scale);
+                        mr = mr.max((lmr.right() - bb.right()).max(0.0) * scale);
+                        mt = mt.max((bb.y - lmr.y).max(32.0) * scale);
+                        mb = mb.max((lmr.bottom() - bb.bottom()).max(32.0) * scale);
                     }
                     if ln.style.outline_visible && ln.style.outline_width > 0.0 {
                         let oe = (ln.style.outline_width + ln.style.outline_offset.max(0.0)) * scale + 2.0;
@@ -1054,10 +1060,19 @@ fn paint_replaced_element(
         "svg" => {
             let tw = (cw.round() as u32).clamp(1, 1024);
             let th = (ch.round() as u32).clamp(1, 1024);
-            let key = (dom_id, tw, th);
+            let current_color = ln.style.color.to_rgba_array();
+            let norm_bits = |v: f32| if v == 0.0 { 0.0_f32.to_bits() } else { v.to_bits() };
+            let key = (
+                dom_id,
+                tw,
+                th,
+                current_color,
+                norm_bits(cb.width),
+                norm_bits(cb.height),
+            );
             if !params.svg_cache.contains_key(&key)
                 && let Some(img) = svg.image_for_viewport(
-                    dom_id, tw, th, ln.style.color.to_rgba_array(), (cb.width, cb.height),
+                    dom_id, tw, th, current_color, (cb.width, cb.height),
                 )
             {
                 // Bound retained RGBA across an arbitrarily long scroll.
@@ -1826,6 +1841,18 @@ impl LayoutTree {
 
     /// Resolve both wheel axes with one hit test. An exhausted inner axis
     /// can bubble to a scrollable ancestor without moving the other axis.
+    /// Returns wheel-scrollable limits `(max_x, max_y)` for `id`, matching
+    /// `wheel_targets_from_index` (`0.0` on axes whose overflow is not wheel-scrollable).
+    pub fn node_wheel_scroll_limits(&self, id: NodeId) -> Option<(f32, f32)> {
+        let &index = self.dom_to_index.get(&id)?;
+        let sn = &self.static_nodes[index];
+        let (lim_x, lim_y) = sn.scroll_limits;
+        Some((
+            if sn.wheel_scroll_x { lim_x } else { 0.0 },
+            if sn.wheel_scroll_y { lim_y } else { 0.0 },
+        ))
+    }
+
     pub fn wheel_targets(
         &self,
         viewport: Rect,

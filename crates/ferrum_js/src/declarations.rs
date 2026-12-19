@@ -359,8 +359,8 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
     } else {
         rt.flush_element_style(n);
     }
-    let animated_style = if rt.animation_changed() && pseudo == 0 {
-        rt.sample_node_animation(n)
+    let animated_style = if rt.has_active_animation_targets() && matches!(pseudo, -1 | 0 | 1) {
+        rt.sample_node_animation_for_pseudo(n, pseudo)
     } else {
         None
     };

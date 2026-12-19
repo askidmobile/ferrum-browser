@@ -78,6 +78,120 @@ impl Transforms {
         let steps = self.lists.iter().flat_map(|l| l.ops());
         Affine::flatten(compose(steps, w, h))
     }
+    /// Computes a conservative axis-aligned bounding box `(min_x, min_y, max_x, max_y)`
+    /// relative to the untranslated element border box `[0, w] x [0, h]` that encloses
+    /// the element for EVERY interpolation factor `t in [0, 1]` between `a` and `b`.
+    /// Returns `None` when any operation cannot be bounded soundly (e.g. `skew`,
+    /// `matrix`, mismatched op lists falling back to matrix decomposition, 3D axes,
+    /// differing `transform-origin`, or non-finite values).
+    pub fn interval_bounds(a: &Self, b: &Self, w: f32, h: f32) -> Option<(f32, f32, f32, f32)> {
+        if !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0 {
+            return None;
+        }
+        let (ox_a, oy_a) = a.pivot(w, h);
+        let (ox_b, oy_b) = b.pivot(w, h);
+        if !ox_a.is_finite()
+            || !oy_a.is_finite()
+            || !ox_b.is_finite()
+            || !oy_b.is_finite()
+            || (ox_a - ox_b).abs() > 1e-3
+            || (oy_a - oy_b).abs() > 1e-3
+        {
+            return None;
+        }
+        let (ox, oy) = (ox_a as f64, oy_a as f64);
+        let mut xmin = -ox;
+        let mut xmax = w as f64 - ox;
+        let mut ymin = -oy;
+        let mut ymax = h as f64 - oy;
+        for slot_idx in (0..4).rev() {
+            let la = a.lists[slot_idx].ops();
+            let lb = b.lists[slot_idx].ops();
+            let n = la.len().max(lb.len());
+            for i in (0..n).rev() {
+                let (op_a, op_b) = match (la.get(i), lb.get(i)) {
+                    (Some(x), Some(y)) => (x.clone(), y.clone()),
+                    (Some(x), None) => (x.clone(), x.neutral()),
+                    (None, Some(y)) => (y.neutral(), y.clone()),
+                    (None, None) => unreachable!(),
+                };
+                match (op_a, op_b) {
+                    (
+                        Operation::Translate(xa, ya, za),
+                        Operation::Translate(xb, yb, zb),
+                    ) => {
+                        if za != 0.0 || zb != 0.0 {
+                            return None;
+                        }
+                        let txa = xa.resolve_or(w, 0.0) as f64;
+                        let txb = xb.resolve_or(w, 0.0) as f64;
+                        let tya = ya.resolve_or(h, 0.0) as f64;
+                        let tyb = yb.resolve_or(h, 0.0) as f64;
+                        if !(txa.is_finite()
+                            && txb.is_finite()
+                            && tya.is_finite()
+                            && tyb.is_finite())
+                        {
+                            return None;
+                        }
+                        xmin += txa.min(txb);
+                        xmax += txa.max(txb);
+                        ymin += tya.min(tyb);
+                        ymax += tya.max(tyb);
+                    }
+                    (Operation::Scale(sa), Operation::Scale(sb)) => {
+                        if !(sa[0].is_finite()
+                            && sb[0].is_finite()
+                            && sa[1].is_finite()
+                            && sb[1].is_finite())
+                        {
+                            return None;
+                        }
+                        let sx0 = sa[0].min(sb[0]);
+                        let sx1 = sa[0].max(sb[0]);
+                        let sy0 = sa[1].min(sb[1]);
+                        let sy1 = sa[1].max(sb[1]);
+                        let xs = [xmin * sx0, xmin * sx1, xmax * sx0, xmax * sx1];
+                        let ys = [ymin * sy0, ymin * sy1, ymax * sy0, ymax * sy1];
+                        xmin = xs.into_iter().fold(f64::INFINITY, f64::min);
+                        xmax = xs.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                        ymin = ys.into_iter().fold(f64::INFINITY, f64::min);
+                        ymax = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                    }
+                    (Operation::Rotate(aa, da), Operation::Rotate(ab, db)) => {
+                        if aa[0] != 0.0
+                            || aa[1] != 0.0
+                            || ab[0] != 0.0
+                            || ab[1] != 0.0
+                            || !da.is_finite()
+                            || !db.is_finite()
+                        {
+                            return None;
+                        }
+                        // Any 2D rotation preserves Euclidean distance from the pivot,
+                        // so `[-r, r] x [-r, r]` conservatively bounds every angle in `[da, db]`.
+                        let r = xmin.abs().max(xmax.abs()).hypot(ymin.abs().max(ymax.abs()));
+                        if !r.is_finite() {
+                            return None;
+                        }
+                        xmin = -r;
+                        xmax = r;
+                        ymin = -r;
+                        ymax = r;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        let out = (
+            (xmin + ox) as f32,
+            (ymin + oy) as f32,
+            (xmax + ox) as f32,
+            (ymax + oy) as f32,
+        );
+        (out.0.is_finite() && out.1.is_finite() && out.2.is_finite() && out.3.is_finite())
+            .then_some(out)
+    }
     pub fn css_transform(&self, w: f32, h: f32) -> String {
         let l = self.get("transform");
         if l.0.is_none() {

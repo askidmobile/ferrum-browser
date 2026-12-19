@@ -334,6 +334,97 @@ fn hovered_control(
     None
 }
 
+/// Repaints ONLY the vertical scrollbar track & thumb, allowing scroll frames
+/// with clean top chrome to skip redrawing the tab bar, toolbar, omnibox, and bookmarks.
+pub fn paint_scrollbar(
+    painter: &mut Painter,
+    layout: &mut ChromeLayout,
+    active: &Tab,
+    mouse_pos: (f32, f32),
+    dark: bool,
+) {
+    let pal = UiPalette::for_theme(dark);
+    let (mx, my) = mouse_pos;
+    let sb_track = layout.scrollbar_track;
+    if sb_track.width > 0.0 && sb_track.x >= layout.webpage_viewport.right() {
+        painter.fill_rect(sb_track.x, sb_track.y, sb_track.width, sb_track.height, pal.page_bg);
+    }
+    if sb_track.width > 0.0 && let Some(content_height) = active.page_height() {
+        let total_h = (content_height * active.zoom).max(sb_track.height);
+        if total_h > sb_track.height + 1.0 {
+            let ratio = sb_track.height / total_h;
+            let thumb_h = (sb_track.height * ratio).clamp(28.0, sb_track.height);
+            let max_scroll = (total_h - sb_track.height).max(1.0);
+            let scroll_frac = (active.scroll_y / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = sb_track.y + scroll_frac * (sb_track.height - thumb_h);
+            let thumb_rect = Rect {
+                x: sb_track.x + 2.0,
+                y: thumb_y,
+                width: sb_track.width - 4.0,
+                height: thumb_h,
+            };
+            layout.scrollbar_thumb = thumb_rect;
+            let hov = thumb_rect.contains(mx, my);
+            painter.fill_rounded_rect(
+                thumb_rect.x + 1.0,
+                thumb_rect.y,
+                (thumb_rect.width - 2.0).max(4.0),
+                thumb_rect.height,
+                [3.0; 4],
+                if hov { pal.muted } else { pal.border },
+            );
+        }
+    }
+}
+
+/// Repaints ONLY the bottom-left hovered-link status pill over the webpage viewport
+/// without forcing a full top-chrome redraw or full-window texture upload.
+pub fn paint_hovered_link_pill(
+    painter: &mut Painter,
+    fonts: &mut FontSystem,
+    layout: &ChromeLayout,
+    active: &Tab,
+    dark: bool,
+    lang: crate::i18n::Language,
+) {
+    let Some(raw) = &active.hovered_link else {
+        return;
+    };
+    let pal = UiPalette::for_theme(dark);
+    let win_h = painter.height as f32;
+    let preview = address::preview(raw, fonts, (layout.webpage_viewport.width - 32.0).max(1.0), lang);
+    let link = preview.as_str();
+    let tw = fonts
+        .measure_text(link, FONT_UI, 12.0, 400, false, 0.0)
+        .min(layout.webpage_viewport.width - 32.0);
+    let pw = tw + 20.0;
+    let py = win_h - 28.0;
+    painter.fill_rounded_rect(6.0, py, pw, 22.0, [6.0; 4], pal.panel_bg);
+    painter.stroke_rounded_border(
+        6.0,
+        py,
+        pw,
+        22.0,
+        [6.0; 4],
+        [1.0; 4],
+        [pal.border; 4],
+    );
+    painter.push_clip(12.0, py, pw - 12.0, 22.0);
+    painter.draw_text(
+        fonts,
+        14.0,
+        py + 15.0,
+        link,
+        FONT_UI,
+        12.0,
+        400,
+        false,
+        0.0,
+        pal.muted,
+    );
+    painter.pop_clip();
+}
+
 pub fn paint_browser_chrome(
     painter: &mut Painter,
     fonts: &mut FontSystem,
@@ -348,7 +439,6 @@ pub fn paint_browser_chrome(
     let (mx, my) = state.mouse_pos;
     let active = &state.tabs[state.active_tab];
     let win_w = painter.width as f32;
-    let win_h = painter.height as f32;
 
     // 1. Ряд вкладок (38 px)
     painter.fill_rect(0.0, 0.0, win_w, TAB_BAR_H, pal.tab_strip_bg);
@@ -889,36 +979,7 @@ pub fn paint_browser_chrome(
     }
 
     // 7. Вертикальная полоса прокрутки
-    let sb_track = layout.scrollbar_track;
-    if sb_track.width > 0.0 && sb_track.x >= layout.webpage_viewport.right() {
-        painter.fill_rect(sb_track.x, sb_track.y, sb_track.width, sb_track.height, pal.page_bg);
-    }
-    if sb_track.width > 0.0 && let Some(content_height) = active.page_height() {
-        let total_h = (content_height * active.zoom).max(sb_track.height);
-        if total_h > sb_track.height + 1.0 {
-            let ratio = sb_track.height / total_h;
-            let thumb_h = (sb_track.height * ratio).clamp(28.0, sb_track.height);
-            let max_scroll = (total_h - sb_track.height).max(1.0);
-            let scroll_frac = (active.scroll_y / max_scroll).clamp(0.0, 1.0);
-            let thumb_y = sb_track.y + scroll_frac * (sb_track.height - thumb_h);
-            let thumb_rect = Rect {
-                x: sb_track.x + 2.0,
-                y: thumb_y,
-                width: sb_track.width - 4.0,
-                height: thumb_h,
-            };
-            layout.scrollbar_thumb = thumb_rect;
-            let hov = thumb_rect.contains(mx, my);
-            painter.fill_rounded_rect(
-                thumb_rect.x + 1.0,
-                thumb_rect.y,
-                (thumb_rect.width - 2.0).max(4.0),
-                thumb_rect.height,
-                [3.0; 4],
-                if hov { pal.muted } else { pal.border },
-            );
-        }
-    }
+    paint_scrollbar(painter, layout, active, (mx, my), dark);
 
     // 8. Док-панель инструментов разработчика
     if state.show_devtools && layout.devtools_rect.width > 0.0 {
@@ -1032,39 +1093,7 @@ pub fn paint_browser_chrome(
     }
 
     // 10. Плавающая подсказка ссылки внизу слева
-    if let Some(raw) = &active.hovered_link {
-        let preview = address::preview(raw, fonts, (layout.webpage_viewport.width - 32.0).max(1.0), lang);
-        let link = preview.as_str();
-        let tw = fonts
-            .measure_text(link, FONT_UI, 12.0, 400, false, 0.0)
-            .min(layout.webpage_viewport.width - 32.0);
-        let pw = tw + 20.0;
-        let py = win_h - 28.0;
-        painter.fill_rounded_rect(6.0, py, pw, 22.0, [6.0; 4], pal.panel_bg);
-        painter.stroke_rounded_border(
-            6.0,
-            py,
-            pw,
-            22.0,
-            [6.0; 4],
-            [1.0; 4],
-            [pal.border; 4],
-        );
-        painter.push_clip(12.0, py, pw - 12.0, 22.0);
-        painter.draw_text(
-            fonts,
-            14.0,
-            py + 15.0,
-            link,
-            FONT_UI,
-            12.0,
-            400,
-            false,
-            0.0,
-            pal.muted,
-        );
-        painter.pop_clip();
-    }
+    paint_hovered_link_pill(painter, fonts, layout, active, dark, lang);
 
     // 11. Выпадающий список подсказок адресной строки
     if omni_focused && !layout.suggestion_rows.is_empty() {

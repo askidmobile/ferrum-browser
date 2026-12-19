@@ -710,6 +710,7 @@ impl Tab {
         } else {
             false
         };
+        let aliases_for_damage = aliases.clone();
         for alias in aliases {
             if let Some(image) = image.as_ref() {
                 self.images.insert(alias.clone(), image.clone());
@@ -742,7 +743,193 @@ impl Tab {
                 self.needs_style_and_layout = true;
             }
             self.video_only_nodes.clear();
-            self.bump_paint_epoch();
+            // When an image decodes into an already-sized box (`!needs_layout`),
+            // record localized damage rects for the referencing nodes in EVERY
+            // retained buffer slot instead of clearing `retained_scroll_bufs` globally.
+            let mut localized_image_damage = false;
+            if !needs_layout && !self.retained_scroll_bufs.is_empty() {
+                let mut keys: Vec<&str> = Vec::with_capacity(1 + aliases_for_damage.len());
+                keys.push(&raw_src);
+                for alias in &aliases_for_damage {
+                    keys.push(alias.as_str());
+                }
+                let style_uses_key = |s: &ComputedStyle| -> bool {
+                    s.background_image_urls().into_iter().any(|u| keys.contains(&u))
+                        || s.mask_image_url.as_deref().is_some_and(|u| keys.contains(&u))
+                        || s.content_url.as_deref().is_some_and(|u| keys.contains(&u))
+                };
+                let mut targets: Vec<NodeId> = Vec::new();
+                let mut svg_roots: Vec<NodeId> = Vec::new();
+                let mut overflowed = false;
+                if let Some(js) = self.js.as_ref() {
+                    let push_target = |targets: &mut Vec<NodeId>, overflowed: &mut bool, id: NodeId| {
+                        if !targets.contains(&id) {
+                            targets.push(id);
+                            if targets.len() > 32 {
+                                *overflowed = true;
+                            }
+                        }
+                    };
+                    for (&nid, sel) in &js.doc.image_sources {
+                        if keys.contains(&sel.key()) {
+                            push_target(&mut targets, &mut overflowed, nid);
+                            if overflowed {
+                                break;
+                            }
+                        }
+                    }
+                    if !overflowed {
+                        for (&nid, st) in self.styles.iter() {
+                            if st.display == ferrum_css::Display::None {
+                                continue;
+                            }
+                            let before_uses = st.before_block.as_deref().is_some_and(|b| {
+                                b.display != ferrum_css::Display::None && style_uses_key(b)
+                            });
+                            let after_uses = st.after_block.as_deref().is_some_and(|a| {
+                                a.display != ferrum_css::Display::None && style_uses_key(a)
+                            });
+                            if before_uses || after_uses {
+                                let pseudo_contained = |p: Option<&ComputedStyle>| -> bool {
+                                    let Some(p) = p else { return true };
+                                    if p.display == ferrum_css::Display::None || !style_uses_key(p)
+                                    {
+                                        return true;
+                                    }
+                                    if p.position == ferrum_css::Position::Fixed {
+                                        return false;
+                                    }
+                                    if !st.overflow_hidden
+                                        || st.overflow_x == ferrum_css::style::Overflow::Visible
+                                        || st.overflow_y == ferrum_css::style::Overflow::Visible
+                                        || !self
+                                            .layout
+                                            .as_ref()
+                                            .is_some_and(|lt| lt.node_clips_pseudo_children(nid))
+                                    {
+                                        return false;
+                                    }
+                                    if p.position == ferrum_css::Position::Absolute
+                                        && st.position == ferrum_css::Position::Static
+                                        && !st.establishes_containing_block()
+                                    {
+                                        return false;
+                                    }
+                                    true
+                                };
+                                if !pseudo_contained(st.before_block.as_deref())
+                                    || !pseudo_contained(st.after_block.as_deref())
+                                {
+                                    // Unclipped `::before`/`::after` (e.g. abspos outside
+                                    // host border box) cannot be localized to host rect.
+                                    overflowed = true;
+                                    break;
+                                }
+                            }
+                            let mut uses_key = style_uses_key(st) || before_uses || after_uses;
+                            let mut damage_id = nid;
+                            if !uses_key && let Some(el) = js.doc.as_element(nid) {
+                                match el.tag_name.as_str() {
+                                    "img" => {
+                                        uses_key = el
+                                            .get_attr("src")
+                                            .is_some_and(|u| keys.contains(&u));
+                                    }
+                                    "input"
+                                        if el
+                                            .get_attr("type")
+                                            .is_some_and(|t| t.eq_ignore_ascii_case("image")) =>
+                                    {
+                                        uses_key = el
+                                            .get_attr("src")
+                                            .is_some_and(|u| keys.contains(&u));
+                                    }
+                                    "object" => {
+                                        uses_key = el
+                                            .get_attr("data")
+                                            .is_some_and(|u| keys.contains(&u));
+                                    }
+                                    "video" => {
+                                        uses_key = el
+                                            .get_attr("poster")
+                                            .is_some_and(|u| keys.contains(&u));
+                                    }
+                                    "image" if el.namespace == ferrum_html::Namespace::Svg => {
+                                        let href = el
+                                            .get_attr("href")
+                                            .or_else(|| el.get_attr("xlink:href"));
+                                        if href.is_some_and(|u| keys.contains(&u)) {
+                                            let mut cur = js.doc.nodes.get(nid.0).and_then(|n| n.parent);
+                                            let mut root_svg = None;
+                                            while let Some(p) = cur {
+                                                if js.doc.as_element(p).is_some_and(|e| e.tag_name == "svg") {
+                                                    root_svg = Some(p);
+                                                    break;
+                                                }
+                                                cur = js.doc.nodes.get(p.0).and_then(|n| n.parent);
+                                            }
+                                            if let Some(svg_root) = root_svg {
+                                                uses_key = true;
+                                                damage_id = svg_root;
+                                                if !svg_roots.contains(&svg_root) {
+                                                    svg_roots.push(svg_root);
+                                                }
+                                            } else {
+                                                overflowed = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if uses_key {
+                                if js.doc.as_element(nid).is_some_and(|el| {
+                                    matches!(el.tag_name.as_str(), "html" | "body")
+                                }) {
+                                    // `<html>` / `<body>` backgrounds can propagate across
+                                    // the entire viewport canvas beyond the element's border box.
+                                    overflowed = true;
+                                    break;
+                                }
+                                push_target(&mut targets, &mut overflowed, damage_id);
+                                if overflowed {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if overflowed {
+                    self.svg_cache.clear();
+                    self.svg_cache_fingerprints.clear();
+                } else if !svg_roots.is_empty() {
+                    self.svg_cache
+                        .retain(|k, _| !svg_roots.contains(&k.0));
+                    self.svg_cache_fingerprints
+                        .retain(|svg_id, _| !svg_roots.contains(svg_id));
+                }
+                if !overflowed
+                    && self
+                        .retained_scroll_bufs
+                        .iter()
+                        .all(|entry| entry.pending_damage_nodes.len() + targets.len() <= 128)
+                {
+                    let images_len = self.images.len();
+                    for entry in &mut self.retained_scroll_bufs {
+                        for &nid in &targets {
+                            if !entry.pending_damage_nodes.contains(&nid) {
+                                entry.pending_damage_nodes.push(nid);
+                            }
+                        }
+                        entry.images_len = images_len;
+                    }
+                    localized_image_damage = true;
+                }
+            }
+            if !localized_image_damage {
+                self.bump_paint_epoch();
+            }
             self.needs_repaint = true;
             self.image_queue.failed.remove(&raw_src);
             if let Some(js) = &mut self.js {

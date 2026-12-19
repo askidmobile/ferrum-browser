@@ -447,6 +447,7 @@ impl JsRuntime {
             self.envs[target_env.0].bindings.remove(k);
         }
         self.heap[id.0].put(k, slot);
+        crate::events::note_defined_property(self, k);
         if crate::events::is_event(self, id) {
             crate::events::expose_event_field(self, id, k);
         }

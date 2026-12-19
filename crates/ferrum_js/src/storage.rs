@@ -370,6 +370,9 @@ pub(crate) struct State {
     objects: Option<[ObjId; 2]>,
 }
 impl State {
+    pub(crate) fn has_pending_or_remote(&self) -> bool {
+        self.remote.is_some() || self.busy()
+    }
     pub(crate) fn swap_realm_handles(&mut self, objects: &mut Option<[ObjId; 2]>) {
         std::mem::swap(&mut self.objects, objects);
     }
@@ -439,6 +442,15 @@ fn dispatch_storage_event(rt: &mut JsRuntime, target_realm: u16, m: &Change) {
 }
 
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
+    let deadline = rt.now_ms() + 16.0;
+    tick_inner(rt, deadline, 128, false)
+}
+
+pub(crate) fn tick_budgeted(rt: &mut JsRuntime, deadline: f64, max_events: usize) -> bool {
+    tick_inner(rt, deadline, max_events.max(1), true)
+}
+
+fn tick_inner(rt: &mut JsRuntime, deadline: f64, max_events: usize, respect_yield: bool) -> bool {
     if let Some(link) = &rt.web_storage.remote {
         link.poll(&rt.web_storage);
     }
@@ -449,14 +461,23 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .queue
         .len()
-        .min(128);
-    let local_count = rt.web_storage.local_queue.len().min(128);
+        .min(max_events);
+    let local_count = rt.web_storage.local_queue.len().min(max_events);
     if ext_count == 0 && local_count == 0 {
         return false;
     }
-    let start = rt.now_ms();
     let mut ran = false;
+    let mut dispatched = 0usize;
     for _ in 0..ext_count {
+        if rt.agent_checkpoint_pending()
+            || crate::interrupt::requested()
+            || (ran
+                && ((respect_yield && crate::interrupt::yield_requested())
+                    || rt.now_ms() >= deadline
+                    || dispatched >= max_events))
+        {
+            return ran;
+        }
         let Some(m) = rt
             .web_storage
             .inbox
@@ -467,27 +488,32 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
             break;
         };
         ran = true;
+        dispatched += 1;
         let targets = rt.realms.active_realm_ids();
         for realm in targets {
             dispatch_storage_event(rt, realm, &m);
         }
-        if rt.now_ms() - start >= 16. {
-            return ran;
-        }
     }
     for _ in 0..local_count {
+        if rt.agent_checkpoint_pending()
+            || crate::interrupt::requested()
+            || (ran
+                && ((respect_yield && crate::interrupt::yield_requested())
+                    || rt.now_ms() >= deadline
+                    || dispatched >= max_events))
+        {
+            break;
+        }
         let Some((sender_realm, m)) = rt.web_storage.local_queue.pop_front() else {
             break;
         };
         ran = true;
+        dispatched += 1;
         let targets = rt.realms.active_realm_ids();
         for realm in targets {
             if realm != sender_realm {
                 dispatch_storage_event(rt, realm, &m);
             }
-        }
-        if rt.now_ms() - start >= 16. {
-            break;
         }
     }
     ran
