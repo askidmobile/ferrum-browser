@@ -521,8 +521,20 @@ impl Scene {
                 } else if hit::is_display_none(child) {
                     continue;
                 }
+                let is_contents = child
+                    .css
+                    .box_style
+                    .as_ref()
+                    .is_some_and(|s| s.display == ferrum_css::Display::Contents)
+                    || child
+                        .attr("display")
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("contents"));
                 let mut child_style = apply_style_attrs(parent, &child.attrs, &child.css);
-                let op = (parent_opacity * child_style.opacity).clamp(0.0, 1.0);
+                let op = if is_contents {
+                    parent_opacity
+                } else {
+                    (parent_opacity * child_style.opacity).clamp(0.0, 1.0)
+                };
                 child_style.opacity = 1.0;
                 if filter_invisible && op <= 0.0 {
                     continue;
@@ -532,10 +544,16 @@ impl Scene {
                     Some("default") => false,
                     _ => preserve,
                 };
-                let abs_x = first_length(child, "x", vw);
-                let abs_y = first_length(child, "y", vh);
-                let dx = first_length(child, "dx", vw).unwrap_or(0.0);
-                let dy = first_length(child, "dy", vh).unwrap_or(0.0);
+                let (abs_x, abs_y, dx, dy) = if is_contents {
+                    (None, None, 0.0, 0.0)
+                } else {
+                    (
+                        first_length(child, "x", vw),
+                        first_length(child, "y", vh),
+                        first_length(child, "dx", vw).unwrap_or(0.0),
+                        first_length(child, "dy", vh).unwrap_or(0.0),
+                    )
+                };
                 let before_len = out.len();
                 self.collect_text_spans(
                     child_id,

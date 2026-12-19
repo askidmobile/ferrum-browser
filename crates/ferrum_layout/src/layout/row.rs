@@ -83,145 +83,155 @@ pub(super) fn arrange(
     }
     let mut items = Vec::with_capacity(item_ids.len());
     for child in item_ids {
-        let FlexChild::Node(id) = child else {
-            let (style, text) = child.generated(&ln.style).unwrap();
-            let (pad, border, margin) = resolve_edges(style, cw);
-            let edges = pad.horizontal() + border.horizontal() + margin.horizontal();
-            let outer = |w: f32| {
-                if style.box_sizing == BoxSizing::BorderBox {
-                    (w + margin.horizontal()).max(edges)
+        match &child {
+            FlexChild::Pseudo { .. } => {
+                let (style, text) = child.generated(ctx.styles, &ln.style).unwrap();
+                let style_owned = style.clone();
+                let text = apply_text_transform(text, style_owned.text_transform).into_owned();
+                let (pad, border, margin) = resolve_edges(&style_owned, cw);
+                let edges = pad.horizontal() + border.horizontal() + margin.horizontal();
+                let outer = |w: f32| {
+                    if style_owned.box_sizing == BoxSizing::BorderBox {
+                        (w + margin.horizontal()).max(edges)
+                    } else {
+                        w.max(0.) + edges
+                    }
+                };
+                let natural = ctx.fonts.measure_style(&text, &style_owned) + edges;
+                let specified = style_owned.width.resolve(cw).map(outer);
+                let base = style_owned.flex_basis.resolve(cw).map(outer).or(specified).unwrap_or(natural);
+                let max = style_owned.max_width.resolve(cw).map(outer).unwrap_or(f32::INFINITY);
+                let min = style_owned.min_width.resolve(cw).map(outer).unwrap_or_else(|| {
+                    if style_owned.overflow_hidden || style_owned.overflow_y_scrollable {
+                        edges
+                    } else {
+                        let word = min_content_text_width(ctx.fonts, &text, &style_owned);
+                        (word + edges).min(specified.unwrap_or(f32::INFINITY)).min(max)
+                    }
+                });
+                items.push(RowItem {
+                    child,
+                    size: crate::flex::Size {
+                        base,
+                        edges,
+                        min,
+                        max,
+                        grow: style_owned.flex_grow,
+                        shrink: style_owned.flex_shrink,
+                    },
+                    style: style_owned,
+                });
+            }
+            FlexChild::TextRun(run) => {
+                let tw = measure_flow_items_intrinsic_width(ctx, run, &ln.style);
+                items.push(RowItem {
+                    child,
+                    style: ComputedStyle::inherit_from(&ln.style),
+                    size: crate::flex::Size {
+                        base: tw,
+                        edges: 0.,
+                        min: 0.,
+                        max: f32::INFINITY,
+                        grow: 0.,
+                        shrink: 1.,
+                    },
+                });
+            }
+            FlexChild::Node(id) => {
+                let id = *id;
+                let cst = ctx.styles[&id].clone();
+                let (pad, bdr, mar) = resolve_edges(&cst, cw);
+                let pb_m = pad.horizontal() + bdr.horizontal() + mar.horizontal();
+                let outer = |width: f32| {
+                    if cst.box_sizing == BoxSizing::BorderBox {
+                        (width + mar.horizontal()).max(pb_m)
+                    } else {
+                        width.max(0.) + pb_m
+                    }
+                };
+                let avail_c = (cw - pb_m).max(0.);
+                let specified = cst.width.resolve(cw).map(outer).or_else(|| {
+                    (cst.width.is_auto() && cst.width_intrinsic.is_intrinsic()).then(|| {
+                        resolve_intrinsic_content_width(ctx, id, &cst, cst.width_intrinsic, avail_c, false)
+                            + pb_m
+                    })
+                });
+                // Flex base size uses a definite cross size before falling back
+                // to max-content. Replaced elements may supply a natural ratio
+                // even if the author did not specify an aspect-ratio.
+                let transferred = if specified.is_none()
+                    && cst.flex_basis.is_auto()
+                    && resolve_height_len(&cst.height, definite_height.unwrap_or(0.)).is_some()
+                {
+                    let h = definite_height.unwrap_or(0.);
+                    transferred_width(&cst, h, &pad, &bdr)
+                        .map(outer)
+                        .or_else(|| {
+                            let name = ctx.doc.as_element(id)?.tag_name.as_str();
+                            if !matches!(name, "img" | "svg" | "video" | "canvas" | "object") {
+                                return None;
+                            }
+                            intrinsic_replaced_size(ctx, id, &cst, cw, h).map(|(w, _)| w + pb_m)
+                        })
                 } else {
-                    w.max(0.) + edges
-                }
-            };
-            let text = apply_text_transform(text, style.text_transform);
-            let natural = ctx.fonts.measure_style(&text, style) + edges;
-            let specified = style.width.resolve(cw).map(outer);
-            let base = style.flex_basis.resolve(cw).map(outer).or(specified).unwrap_or(natural);
-            let max = style.max_width.resolve(cw).map(outer).unwrap_or(f32::INFINITY);
-            let min = style.min_width.resolve(cw).map(outer).unwrap_or_else(|| {
-                if style.overflow_hidden || style.overflow_y_scrollable {
-                    edges
-                } else {
-                    let word = min_content_text_width(ctx.fonts, &text, style);
-                    (word + edges).min(specified.unwrap_or(f32::INFINITY)).min(max)
-                }
-            });
-            items.push(RowItem {
-                child,
-                style: style.clone(),
-                size: crate::flex::Size { base, edges, min, max, grow: style.flex_grow, shrink: style.flex_shrink },
-            });
-            continue;
-        };
-        if matches!(ctx.doc.nodes[id.0].kind, NodeKind::Text(_)) {
-            let txt = collapse_whitespace(&ctx.doc.text_content(id));
-            let tw = ctx.fonts.measure_style(&txt, &ln.style);
-            items.push(RowItem {
-                child,
-                style: ComputedStyle::inherit_from(&ln.style),
-                size: crate::flex::Size {
-                    base: tw,
-                    edges: 0.,
-                    min: 0.,
-                    max: f32::INFINITY,
-                    grow: 0.,
-                    shrink: 1.,
-                },
-            });
-        } else {
-            let cst = ctx.styles[&id].clone();
-            let (pad, bdr, mar) = resolve_edges(&cst, cw);
-            let pb_m = pad.horizontal() + bdr.horizontal() + mar.horizontal();
-            let outer = |width: f32| {
-                if cst.box_sizing == BoxSizing::BorderBox {
-                    (width + mar.horizontal()).max(pb_m)
-                } else {
-                    width.max(0.) + pb_m
-                }
-            };
-            let avail_c = (cw - pb_m).max(0.);
-            let specified = cst.width.resolve(cw).map(outer).or_else(|| {
-                (cst.width.is_auto() && cst.width_intrinsic.is_intrinsic()).then(|| {
-                    resolve_intrinsic_content_width(ctx, id, &cst, cst.width_intrinsic, avail_c, false)
-                        + pb_m
-                })
-            });
-            // Flex base size uses a definite cross size before falling back
-            // to max-content. Replaced elements may supply a natural ratio
-            // even if the author did not specify an aspect-ratio.
-            let transferred = if specified.is_none()
-                && cst.flex_basis.is_auto()
-                && resolve_height_len(&cst.height, definite_height.unwrap_or(0.)).is_some()
-            {
-                let h = definite_height.unwrap_or(0.);
-                transferred_width(&cst, h, &pad, &bdr)
+                    None
+                };
+                let base = cst
+                    .flex_basis
+                    .resolve(cw)
+                    .map(outer)
+                    .or(specified)
+                    .or(transferred)
+                    .unwrap_or_else(|| measure_intrinsic_width(ctx, id));
+                let max = cst
+                    .max_width
+                    .resolve(cw)
                     .map(outer)
                     .or_else(|| {
-                        let name = ctx.doc.as_element(id)?.tag_name.as_str();
-                        if !matches!(name, "img" | "svg" | "video" | "canvas" | "object") {
-                            return None;
-                        }
-                        intrinsic_replaced_size(ctx, id, &cst, cw, h).map(|(w, _)| w + pb_m)
+                        cst.max_width_intrinsic.is_intrinsic().then(|| {
+                            resolve_intrinsic_content_width(
+                                ctx,
+                                id,
+                                &cst,
+                                cst.max_width_intrinsic,
+                                avail_c,
+                                true,
+                            ) + pb_m
+                        })
                     })
-            } else {
-                None
-            };
-            let base = cst
-                .flex_basis
-                .resolve(cw)
-                .map(outer)
-                .or(specified)
-                .or(transferred)
-                .unwrap_or_else(|| measure_intrinsic_width(ctx, id));
-            let max = cst
-                .max_width
-                .resolve(cw)
-                .map(outer)
-                .or_else(|| {
-                    cst.max_width_intrinsic.is_intrinsic().then(|| {
-                        resolve_intrinsic_content_width(
-                            ctx,
-                            id,
-                            &cst,
-                            cst.max_width_intrinsic,
-                            avail_c,
-                            true,
-                        ) + pb_m
-                    })
-                })
-                .unwrap_or(f32::INFINITY);
-            let min = if let Some(w) = cst.min_width.resolve(cw) {
-                outer(w)
-            } else if cst.min_width_intrinsic.is_intrinsic() {
-                resolve_intrinsic_content_width(
-                    ctx,
-                    id,
-                    &cst,
-                    cst.min_width_intrinsic,
-                    avail_c,
-                    true,
-                ) + pb_m
-            } else if cst.overflow_hidden || cst.overflow_y_scrollable {
-                pb_m
-            } else {
-                flex_min_content_width(ctx, id)
-                    .min(specified.or(transferred).unwrap_or(f32::INFINITY))
-                    .min(max)
-                    .max(pb_m)
-            };
-            items.push(RowItem {
-                child,
-                size: crate::flex::Size {
-                    base,
-                    edges: pb_m,
-                    min,
-                    max,
-                    grow: cst.flex_grow,
-                    shrink: cst.flex_shrink,
-                },
-                style: cst,
-            });
+                    .unwrap_or(f32::INFINITY);
+                let min = if let Some(w) = cst.min_width.resolve(cw) {
+                    outer(w)
+                } else if cst.min_width_intrinsic.is_intrinsic() {
+                    resolve_intrinsic_content_width(
+                        ctx,
+                        id,
+                        &cst,
+                        cst.min_width_intrinsic,
+                        avail_c,
+                        true,
+                    ) + pb_m
+                } else if cst.overflow_hidden || cst.overflow_y_scrollable {
+                    pb_m
+                } else {
+                    flex_min_content_width(ctx, id)
+                        .min(specified.or(transferred).unwrap_or(f32::INFINITY))
+                        .min(max)
+                        .max(pb_m)
+                };
+                items.push(RowItem {
+                    child,
+                    size: crate::flex::Size {
+                        base,
+                        edges: pb_m,
+                        min,
+                        max,
+                        grow: cst.flex_grow,
+                        shrink: cst.flex_shrink,
+                    },
+                    style: cst,
+                });
+            }
         }
     }
 
@@ -256,51 +266,56 @@ pub(super) fn arrange(
         let mut line_cross_h = 0.0f32;
 
         for (item, target_outer_w) in fline.iter().zip(widths) {
-            let FlexChild::Node(id) = item.child else {
-                let node = generated::flex_box(ctx, ln, item.child, Some(target_outer_w), definite_height.unwrap_or(0.));
-                line_cross_h = line_cross_h.max(node.dims.margin_box().height);
-                line_boxes.push(node);
-                continue;
-            };
-            if matches!(ctx.doc.nodes[id.0].kind, NodeKind::Text(_)) {
-                let mut tbox = LayoutNode::new(None, item.style.clone());
-                let used_h = layout_inline_run_group(
-                    ctx,
-                    &mut tbox,
-                    &[id],
-                    0.0,
-                    0.0,
-                    target_outer_w.max(1.0),
-                    pos_cb,
-                );
-                if let Some(pdom) = ln.dom_node {
-                    for tr in &mut tbox.text_runs {
-                        if tr.style_node == NodeId(0) {
-                            tr.style_node = pdom;
+            match &item.child {
+                FlexChild::Pseudo { .. } => {
+                    let node = generated::flex_box(ctx, ln, &item.child, Some(target_outer_w), definite_height.unwrap_or(0.));
+                    line_cross_h = line_cross_h.max(node.dims.margin_box().height);
+                    line_boxes.push(node);
+                }
+                FlexChild::TextRun(run) => {
+                    let mut tbox = LayoutNode::new(None, item.style.clone());
+                    let used_h = layout_inline_flow_items(
+                        ctx,
+                        &mut tbox,
+                        run,
+                        0.0,
+                        0.0,
+                        target_outer_w.max(1.0),
+                        pos_cb,
+                        false,
+                        false,
+                    );
+                    if let Some(pdom) = ln.dom_node {
+                        for tr in &mut tbox.text_runs {
+                            if tr.style_node == NodeId(0) {
+                                tr.style_node = pdom;
+                            }
                         }
                     }
+                    tbox.dims.content.width = target_outer_w;
+                    tbox.dims.content.height = used_h;
+                    line_cross_h = line_cross_h.max(used_h);
+                    line_boxes.push(tbox);
                 }
-                tbox.dims.content.width = target_outer_w;
-                tbox.dims.content.height = used_h;
-                line_cross_h = line_cross_h.max(used_h);
-                line_boxes.push(tbox);
-            } else {
-                let height = if single && stretch(&item.style, &ln.style) {
-                    definite_height
-                } else {
-                    None
-                };
-                let node = lay_item(
-                    ctx,
-                    id,
-                    &item.style,
-                    target_outer_w,
-                    height,
-                    cw,
-                    pos_cb,
-                );
-                line_cross_h = line_cross_h.max(node.dims.margin_box().height);
-                line_boxes.push(node);
+                FlexChild::Node(id) => {
+                    let id = *id;
+                    let height = if single && stretch(&item.style, &ln.style) {
+                        definite_height
+                    } else {
+                        None
+                    };
+                    let node = lay_item(
+                        ctx,
+                        id,
+                        &item.style,
+                        target_outer_w,
+                        height,
+                        cw,
+                        pos_cb,
+                    );
+                    line_cross_h = line_cross_h.max(node.dims.margin_box().height);
+                    line_boxes.push(node);
+                }
             }
         }
         let mut ascent = 0_f32;

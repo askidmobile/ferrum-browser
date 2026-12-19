@@ -419,6 +419,30 @@ impl Scene {
             return;
         }
         let mut state = apply_style_attrs(parent, &e.attrs, &e.css);
+        let is_contents = e
+            .css
+            .box_style
+            .as_ref()
+            .is_some_and(|s| s.display == ferrum_css::Display::Contents)
+            || e.attr("display")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("contents"));
+        if is_contents {
+            // CSS Display 3 Appendix B: only <g>, <use>, <a>, <tspan>, and nested <svg>
+            // unbox their contents; all other SVG elements with `display: contents` act as `none`.
+            let unboxable = matches!(e.name.as_str(), "g" | "use" | "a" | "tspan")
+                || (e.name == "svg" && id != 0);
+            if !unboxable {
+                return;
+            }
+            // Boxless `display: contents` elements do not apply box-level effects
+            // (`opacity`, `transform`, `clip-path`, `mask`, `filter`, or nested `<svg>` viewport).
+            state.opacity = 1.0;
+            state.transform = parent.transform;
+            b.active.push(key);
+            self.content(id, &state, dst, b, mode);
+            b.active.pop();
+            return;
+        }
         if state.opacity <= 0. || state.transform.m.iter().any(|x| !x.is_finite()) {
             return;
         }

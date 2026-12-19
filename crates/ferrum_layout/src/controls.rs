@@ -625,13 +625,36 @@ fn option_is_disabled(doc: &ferrum_html::Document, opt_id: NodeId) -> bool {
     false
 }
 
-/// Returns the label of the currently selected `<option>` for a closed `<select>`.
-pub(crate) fn select_display_label(doc: &ferrum_html::Document, select_id: NodeId, el: &ElementData) -> String {
+/// Returns the label of the currently selected visible `<option>` for a closed `<select>`.
+pub(crate) fn select_display_label(
+    doc: &ferrum_html::Document,
+    styles: &std::collections::HashMap<NodeId, ferrum_css::ComputedStyle>,
+    select_id: NodeId,
+    el: &ElementData,
+) -> String {
     let mut selected_label: Option<String> = None;
     let mut first_enabled_label: Option<String> = None;
+    let is_hidden_option = |opt_id: NodeId, opt_el: &ElementData| -> bool {
+        if option_or_group_hidden(opt_el, styles.get(&opt_id)) {
+            return true;
+        }
+        for anc in doc.ancestors(opt_id) {
+            if anc == select_id {
+                break;
+            }
+            if let Some(anc_el) = doc.as_element(anc)
+                && anc_el.tag_name == "optgroup"
+                && option_or_group_hidden(anc_el, styles.get(&anc))
+            {
+                return true;
+            }
+        }
+        false
+    };
     for desc in doc.descendants(select_id) {
         if let Some(opt_el) = doc.as_element(desc)
             && opt_el.tag_name == "option"
+            && !is_hidden_option(desc, opt_el)
         {
             let label = option_label(doc, desc, opt_el);
             if first_enabled_label.is_none() && !option_is_disabled(doc, desc) {

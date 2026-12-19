@@ -71,6 +71,8 @@ pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, 
         reset.after_positioned = None;
         reset.before_block = None;
         reset.after_block = None;
+        reset.first_letter = None;
+        reset.first_line = None;
         *st = reset;
         return;
     }
@@ -81,12 +83,30 @@ pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, 
     }
 }
 
-fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
+pub(super) fn copy_all(st: &mut ComputedStyle, from: &ComputedStyle) {
+    let mut reset = from.clone();
+    reset.custom_props = st.custom_props.clone();
+    reset.direction_rtl = st.direction_rtl;
+    reset.before_content = st.before_content.take();
+    reset.after_content = st.after_content.take();
+    reset.before_out_of_flow = st.before_out_of_flow;
+    reset.after_out_of_flow = st.after_out_of_flow;
+    reset.after_positioned = None;
+    reset.before_block = None;
+    reset.after_block = None;
+    reset.first_letter = None;
+    reset.first_line = None;
+    *st = reset;
+}
+
+pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
     macro_rules! fields {
         ($($field:ident),+) => {{ $(st.$field=from.$field.clone();)+ }};
     }
     match name {
         "display" => fields!(display),
+        "reading-flow" => fields!(reading_flow),
+        "reading-order" => fields!(reading_order),
         "box-sizing" => fields!(box_sizing),
         "position" => fields!(position),
         "top" | "inset-block-start" => fields!(top),

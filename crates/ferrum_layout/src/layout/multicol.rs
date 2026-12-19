@@ -23,7 +23,14 @@ impl Columns {
         let style = &parent.style;
         let rule = style.multicol;
         if rule.count == 0 && rule.width.is_none()
-            || !matches!(style.display, Display::Block | Display::InlineBlock | Display::ListItem)
+            || !matches!(
+                style.display,
+                Display::Block
+                    | Display::FlowRoot
+                    | Display::InlineBlock
+                    | Display::ListItem
+                    | Display::FlowRootListItem
+            )
             || space <= 0.
             || !space.is_finite()
         {

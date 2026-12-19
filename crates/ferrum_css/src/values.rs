@@ -406,7 +406,7 @@ fn named_color(name: &str) -> Option<CssColor> {
     Some(CssColor::rgb(r, g, b))
 }
 
-mod math;
+pub(crate) mod math;
 pub use math::{Expression, number as parse_number};
 
 #[derive(Debug, Clone, PartialEq)]

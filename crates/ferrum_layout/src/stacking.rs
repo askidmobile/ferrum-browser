@@ -11,6 +11,7 @@ pub(crate) enum Phase {
     Box,
     Replaced,
     Text,
+    Outline,
     Scrollbar,
 }
 #[derive(Debug, Clone, Copy)]
@@ -187,12 +188,7 @@ impl Planner<'_> {
             Some((outer, layer))
         } else if !item && style.float != FloatMode::None {
             Some((flow, Layer::Float))
-        } else if item
-            || matches!(
-                style.display,
-                Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
-            )
-        {
+        } else if item || style.display.is_inline_outside() {
             Some((flow, Layer::Inline))
         } else {
             None
@@ -207,7 +203,10 @@ impl Planner<'_> {
             && node.dom_node.is_some()
             && node.children.is_empty()
             && node.natural_height.is_none()
-            && matches!(style.display, Display::Block | Display::ListItem);
+            && matches!(
+                style.display,
+                Display::Block | Display::FlowRoot | Display::ListItem | Display::FlowRootListItem
+            );
 
         self.static_nodes.push(StaticNode {
             parent,
@@ -254,6 +253,11 @@ impl Planner<'_> {
                 mt = mt.max(32.0);
                 mb = mb.max(32.0);
             }
+            if style.outline_visible && style.outline_width > 0.0 {
+                let oe = style.outline_width + style.outline_offset.max(0.0) + 2.0;
+                mt = mt.max(oe);
+                mb = mb.max(oe);
+            }
             for sh_spec in &style.box_shadows {
                 if !sh_spec.inset {
                     let p = sh_spec.blur.max(0.5) * 1.6 + sh_spec.spread.max(0.0) + 2.0;
@@ -291,6 +295,9 @@ impl Planner<'_> {
         }
         if !node.text_runs.is_empty() {
             self.paint(flow, index, Phase::Text, Layer::Inline);
+        }
+        if style.outline_visible && style.outline_width > 0. {
+            self.paint(flow, index, Phase::Outline, Layer::Inline);
         }
         let child_abs_cb = if positioned || establishes_cb {
             Some(index)

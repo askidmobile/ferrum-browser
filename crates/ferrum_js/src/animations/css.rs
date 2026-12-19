@@ -316,6 +316,7 @@ const COMMON: &[&str] = &[
     "stroke-opacity",
     "stroke-width",
     "stroke-dashoffset",
+    "display",
 ];
 
 fn expand_transition_property(name: &str) -> Option<&'static [&'static str]> {
@@ -376,6 +377,9 @@ fn transitions(
             std::slice::from_ref(&named)
         };
         for &name in names {
+            if name == "display" && !spec.allow_discrete {
+                continue;
+            }
             if !seen.insert(name.to_owned()) || spec.timing.duration + spec.timing.delay <= 0. {
                 continue;
             }
@@ -446,6 +450,58 @@ fn displayed(
     false
 }
 
+fn parent_displayed(
+    doc: &ferrum_html::Document,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    node: NodeId,
+) -> bool {
+    let Some(parent) = doc
+        .assigned_slot(node)
+        .or(doc.nodes[node.0].parent)
+        .or_else(|| doc.shadow(node).map(|root| root.host))
+    else {
+        return true;
+    };
+    displayed(doc, styles, parent)
+}
+
+fn can_transition_display_to_none(
+    rt: &JsRuntime,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    prev: &HashMap<Key, Track>,
+    node: NodeId,
+    s: &ComputedStyle,
+    motion: &ferrum_css::motion::Declarations,
+) -> bool {
+    if s.display != Display::None || !parent_displayed(&rt.doc, styles, node) {
+        return false;
+    }
+    let allows_display = motion.transitions().into_iter().any(|spec| {
+        spec.allow_discrete
+            && spec.timing.duration + spec.timing.delay > 0.
+            && {
+                let low = spec.name.to_ascii_lowercase();
+                low == "display" || low == "all"
+            }
+    });
+    if !allows_display {
+        return false;
+    }
+    let key = Key {
+        node,
+        pseudo: PseudoTarget::None,
+        name: "display".into(),
+        index: 0,
+        transition: true,
+    };
+    prev.contains_key(&key)
+        || rt
+            .view
+            .styles
+            .get(&node)
+            .is_some_and(|before| before.display != Display::None)
+}
+
 pub(super) fn sync(
     rt: &mut JsRuntime,
     styles: &HashMap<NodeId, ComputedStyle>,
@@ -455,6 +511,7 @@ pub(super) fn sync(
     let mut prev = std::mem::take(&mut tracks.tracked);
     let dirty = rt.animations.dirty;
     let mut nodes = Vec::new();
+    let mut discrete_none_nodes = Vec::new();
     for (&node, s) in styles {
         let self_m = s.motion.as_deref();
         let before_m = s
@@ -471,6 +528,11 @@ pub(super) fn sync(
             continue;
         }
         if !displayed(&rt.doc, styles, node) {
+            if let Some(m) = self_m
+                && can_transition_display_to_none(rt, styles, &prev, node, s, m)
+            {
+                discrete_none_nodes.push((node, s, m));
+            }
             continue;
         }
         if let Some(m) = self_m {
@@ -481,6 +543,26 @@ pub(super) fn sync(
         }
         if let Some((a, m)) = after_m {
             nodes.push((node, PseudoTarget::After, a, m));
+        }
+    }
+    if !discrete_none_nodes.is_empty() {
+        discrete_none_nodes.sort_unstable_by_key(|e| e.0.0);
+        for (n, s, motion) in discrete_none_nodes {
+            let list: Vec<Spec> = motion
+                .transitions()
+                .into_iter()
+                .filter(|spec| {
+                    spec.allow_discrete && {
+                        let low = spec.name.to_ascii_lowercase();
+                        low == "display" || low == "all"
+                    }
+                })
+                .map(|mut spec| {
+                    spec.name = "display".into();
+                    spec
+                })
+                .collect();
+            transitions(rt, &mut tracks, &mut prev, n, PseudoTarget::None, s, list);
         }
     }
     if !nodes.is_empty() {

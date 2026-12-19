@@ -36,6 +36,8 @@ pub enum PseudoElement {
     Before,
     After,
     Placeholder,
+    FirstLetter,
+    FirstLine,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,6 +385,16 @@ fn parse_compound(
                 }
                 if lname == "after" {
                     pseudo_el = Some(PseudoElement::After);
+                    i = next;
+                    continue;
+                }
+                if lname == "first-letter" {
+                    pseudo_el = Some(PseudoElement::FirstLetter);
+                    i = next;
+                    continue;
+                }
+                if lname == "first-line" {
+                    pseudo_el = Some(PseudoElement::FirstLine);
                     i = next;
                     continue;
                 }

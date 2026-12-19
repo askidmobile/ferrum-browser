@@ -257,11 +257,15 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
             css_supports_prop_val(&prop, &val)
         } else if let Some(first) = args.first() {
             let cond = rt.val_to_string(first);
-            let inner = cond.trim().trim_start_matches('(').trim_end_matches(')');
-            if let Some((p, v)) = inner.split_once(':') {
+            let trimmed = cond.trim();
+            let inner = trimmed.trim_start_matches('(').trim_end_matches(')');
+            if !inner.contains('(') && !inner.contains(')')
+                && !trimmed.to_ascii_lowercase().starts_with("not")
+                && let Some((p, v)) = inner.split_once(':')
+            {
                 css_supports_prop_val(p.trim(), v.trim())
             } else {
-                false
+                ferrum_css::eval_supports_condition(trimmed)
             }
         } else {
             false
@@ -589,6 +593,8 @@ pub fn is_supported_css_prop(prop: &str) -> bool {
     matches!(
         p.as_str(),
         "display"
+            | "reading-flow"
+            | "reading-order"
             | "position"
             | "top"
             | "right"
@@ -761,7 +767,7 @@ fn css_supports_prop_val(prop: &str, val: &str) -> bool {
         return false;
     }
     let decls = ferrum_css::parse_declarations(&format!("{p}: {v}"));
-    !decls.is_empty()
+    decls.len() == 1 && !decls[0].important && decls[0].property == p
 }
 
 // ============================================================================
@@ -2563,6 +2569,36 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let n = JsString::utf16_len_str(&rt.doc.text_content(nid));
         Ok(JsVal::Number(n as f64))
     });
+    rt.set_native_method(dp, "getStartPositionOfChar", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+        };
+        let text = rt.doc.text_content(nid);
+        let total = JsString::utf16_len_str(&text);
+        let raw_idx = args.first().map(|v| v.to_number()).unwrap_or(0.0);
+        if !raw_idx.is_finite() || raw_idx < 0.0 || (raw_idx as usize) >= total {
+            return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+        }
+        let idx = raw_idx as usize;
+        let (base_x, base_y) = rt.doc.as_element(nid).map_or((0.0, 0.0), |el| {
+            let parse_first = |attr: &str| {
+                el.get_attr(attr)
+                    .and_then(|s| s.split(|c: char| c.is_ascii_whitespace() || c == ',').next())
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0)
+            };
+            (parse_first("x"), parse_first("y"))
+        });
+        let font_size = rt
+            .view
+            .styles
+            .get(&nid)
+            .map_or(16.0, |st| st.font_size as f64);
+        let pt = rt.alloc_plain_obj();
+        rt.set_prop_raw(pt, "x", JsVal::Number(base_x + (idx as f64) * font_size * 0.6));
+        rt.set_prop_raw(pt, "y", JsVal::Number(base_y));
+        Ok(JsVal::Object(pt))
+    });
     rt.set_native_method(dp, "getRootNode", |rt, this, args| {
         let Some(nid) = unwrap_dom_node(rt, &this) else { return Ok(this); };
         let composed=matches!(args.first(), Some(v@JsVal::Object(_)) if rt.get_prop(v,"composed")?.to_bool());
@@ -2718,8 +2754,17 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     let JsVal::Object(doc_obj) = wrap_dom_node(rt, doc_root) else {
         unreachable!()
     };
+    let has_doctype = rt
+        .doc
+        .children(doc_root)
+        .into_iter()
+        .any(|c| matches!(rt.doc.nodes[c.0].kind, NodeKind::Doctype { .. }));
     rt.set_prop_raw(doc_obj, "readyState", JsVal::str("complete"));
-    rt.set_prop_raw(doc_obj, "compatMode", JsVal::str("CSS1Compat"));
+    rt.set_prop_raw(
+        doc_obj,
+        "compatMode",
+        JsVal::str(if has_doctype { "CSS1Compat" } else { "BackCompat" }),
+    );
     rt.set_prop_raw(doc_obj, "characterSet", JsVal::str("UTF-8"));
     rt.set_prop_raw(doc_obj, "defaultCharset", JsVal::str("UTF-8"));
     rt.set_prop_raw(doc_obj, "charset", JsVal::str("UTF-8"));
