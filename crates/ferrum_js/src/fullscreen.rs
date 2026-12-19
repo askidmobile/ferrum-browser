@@ -27,8 +27,9 @@ impl AllowList {
                 allow_self,
                 origins,
             } => {
-                (*allow_self && target_origin != "null" && target_origin == doc_origin)
-                    || origins.iter().any(|o| o == target_origin)
+                target_origin != "null"
+                    && ((*allow_self && target_origin == doc_origin)
+                        || origins.iter().any(|o| o == target_origin))
             }
         }
     }
@@ -184,11 +185,13 @@ fn unquote_rfc8941_string(token: &str) -> Option<String> {
     Some(out)
 }
 
-fn normalize_origin_token(raw: &str) -> String {
+fn normalize_origin_token(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    Url::parse(trimmed)
-        .map(|u| u.web_origin())
-        .unwrap_or_else(|_| trimmed.to_owned())
+    if trimmed.is_empty() {
+        return None;
+    }
+    let origin = Url::parse(trimmed).ok()?.web_origin();
+    (origin != "null").then_some(origin)
 }
 
 fn parse_allowlist_value(raw: &str) -> Option<AllowList> {
@@ -216,9 +219,10 @@ fn parse_allowlist_value(raw: &str) -> Option<AllowList> {
         });
     }
     if let Some(s) = unquote_rfc8941_string(val) {
+        let origins = normalize_origin_token(&s).into_iter().collect();
         return Some(AllowList::Origins {
             allow_self: false,
-            origins: vec![normalize_origin_token(&s)],
+            origins,
         });
     }
     if let Some(inner) = val.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
@@ -230,8 +234,9 @@ fn parse_allowlist_value(raw: &str) -> Option<AllowList> {
             }
             if item == "self" {
                 allow_self = true;
-            } else if let Some(s) = unquote_rfc8941_string(item) {
-                let norm = normalize_origin_token(&s);
+            } else if let Some(s) = unquote_rfc8941_string(item)
+                && let Some(norm) = normalize_origin_token(&s)
+            {
                 if !origins.contains(&norm) {
                     origins.push(norm);
                 }
@@ -270,6 +275,12 @@ fn find_unquoted_eq(member: &str) -> Option<usize> {
 }
 
 impl PermissionsPolicy {
+    /// Explicitly deny `feature` in this policy (used when an intermediate
+    /// in-heap iframe container restricts a feature before embedding a child Tab).
+    pub fn deny_feature(&mut self, feature: &str) {
+        self.inherited_denied.insert(feature.to_ascii_lowercase());
+    }
+
     /// Parse one HTTP `Permissions-Policy` header field value per RFC 8941.
     pub fn from_header(header: &str) -> Self {
         let mut policy = Self::default();
@@ -455,7 +466,7 @@ fn allow_tokens_match(
             return target_origin == src_ref;
         }
         let cleaned = t.trim_matches(|c| c == '"' || c == '\'');
-        normalize_origin_token(cleaned) == target_origin
+        normalize_origin_token(cleaned).as_deref() == Some(target_origin)
     })
 }
 

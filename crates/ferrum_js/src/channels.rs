@@ -19,6 +19,7 @@ const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 const MAX_QUEUE: usize = 16 * 1024 * 1024;
 const MAX_TASKS: usize = 2048;
 type ResultValue = Result<JsVal, JsVal>;
+type Waker = Arc<dyn Fn() + Send + Sync>;
 
 static NEXT_PORT_MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -82,6 +83,7 @@ struct SideQueue {
     queue: VecDeque<PortMessage>,
     bytes: usize,
     closed: bool,
+    waker: Option<Waker>,
 }
 
 #[derive(Default)]
@@ -122,6 +124,19 @@ impl PortPair {
         !guard.disentangled && !guard.sides[side.idx()].closed
     }
 
+    pub(crate) fn peer_alive(&self, side: PortSide) -> bool {
+        if self.is_disentangled() {
+            return false;
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !guard.disentangled && !guard.sides[side.peer().idx()].closed
+    }
+
+    pub(crate) fn set_waker(&self, side: PortSide, waker: Option<Waker>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.sides[side.idx()].waker = waker;
+    }
+
     pub(crate) fn can_enqueue_peer(&self, from: PortSide, size: usize) -> bool {
         if self.is_disentangled() {
             return true; // silent no-op on closed/disentangled port
@@ -154,6 +169,11 @@ impl PortPair {
         dst.bytes += data.size;
         dst.queue.push_back(PortMessage { seq, data, ports });
         self.pending[peer_idx].store(dst.queue.len(), Ordering::Release);
+        let waker = dst.waker.clone();
+        drop(guard);
+        if let Some(wake) = waker {
+            wake();
+        }
         true
     }
 
@@ -185,6 +205,7 @@ impl PortPair {
         q.closed = true;
         q.queue.clear();
         q.bytes = 0;
+        q.waker = None;
         self.pending[side.idx()].store(0, Ordering::Release);
     }
 
@@ -194,6 +215,7 @@ impl PortPair {
         q.closed = true;
         q.queue.clear();
         q.bytes = 0;
+        q.waker = None;
         self.pending[side.idx()].store(0, Ordering::Release);
     }
 }
@@ -272,8 +294,9 @@ pub(crate) struct State {
     subscriptions: Vec<ObjId>,
 }
 impl State {
-    fn register_port(&mut self, id: ObjId, pair: &Arc<PortPair>, side: PortSide) {
+    fn register_port(&mut self, id: ObjId, pair: &Arc<PortPair>, side: PortSide, waker: Option<Waker>) {
         let key = (Arc::as_ptr(pair) as usize, side);
+        pair.set_waker(side, waker);
         self.active_ports.insert(id, (Arc::downgrade(pair), side));
         self.by_pair.insert(key, id);
     }
@@ -281,12 +304,20 @@ impl State {
         self.started.remove(&id);
         if let Some((weak, side)) = self.active_ports.remove(&id) {
             if let Some(pair) = weak.upgrade() {
+                pair.set_waker(side, None);
                 let key = (Arc::as_ptr(&pair) as usize, side);
                 if self.by_pair.get(&key) == Some(&id) {
                     self.by_pair.remove(&key);
                 }
             } else {
                 self.by_pair.retain(|_, v| *v != id);
+            }
+        }
+    }
+    pub(crate) fn update_waker(&self, waker: &Waker) {
+        for (weak, side) in self.active_ports.values() {
+            if let Some(pair) = weak.upgrade() {
+                pair.set_waker(*side, Some(Arc::clone(waker)));
             }
         }
     }
@@ -330,7 +361,14 @@ impl State {
                 let peer_local = self
                     .by_pair
                     .contains_key(&(Arc::as_ptr(&pair) as usize, side.peer()));
-                if !peer_local && pair.can_receive(*side) && Arc::strong_count(&pair) > 1 {
+                // `pair` itself holds +1 strong count and `PortEndGuard` in this
+                // heap holds +1, so a live remote peer or in-flight transfer
+                // requires strong_count > 2 and an unclosed peer side.
+                if !peer_local
+                    && pair.can_receive(*side)
+                    && pair.peer_alive(*side)
+                    && Arc::strong_count(&pair) > 2
+                {
                     mark(id);
                 }
             }
@@ -423,7 +461,8 @@ pub(crate) fn adopt_port(rt: &mut JsRuntime, port: TransferredPort) -> ObjId {
             transferred: AtomicBool::new(false),
         });
         let id = rt.alloc_obj(proto, ObjectKind::MessagePort(PortState::Entangled(guard)));
-        rt.channels.register_port(id, &pair, side);
+        let waker = rt.requests.net_waker.clone();
+        rt.channels.register_port(id, &pair, side, waker);
         id
     } else {
         rt.alloc_obj(proto, ObjectKind::MessagePort(PortState::Closed))
@@ -445,8 +484,9 @@ fn channel(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> ResultValue {
     });
     let a = rt.alloc_obj(p, ObjectKind::MessagePort(PortState::Entangled(guard_a)));
     let b = rt.alloc_obj(p, ObjectKind::MessagePort(PortState::Entangled(guard_b)));
-    rt.channels.register_port(a, &pair, PortSide::A);
-    rt.channels.register_port(b, &pair, PortSide::B);
+    let waker = rt.requests.net_waker.clone();
+    rt.channels.register_port(a, &pair, PortSide::A, waker.clone());
+    rt.channels.register_port(b, &pair, PortSide::B, waker);
     let o = rt.alloc_obj(
         Some(rt.dom_interfaces["MessageChannel"]),
         ObjectKind::MessageChannel,

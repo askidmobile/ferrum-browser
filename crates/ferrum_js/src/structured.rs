@@ -578,37 +578,47 @@ pub(crate) fn prepare(
     let mut buffers = Vec::new();
     let mut ports = Vec::new();
     let mut port_indices = HashMap::new();
-    if let Some(opts @ JsVal::Object(_)) = options {
-        let list = if sequence
-            && !matches!(
-                rt.get_prop(opts, "@@iterator")?,
-                JsVal::Null | JsVal::Undefined
-            ) {
-            opts.clone()
-        } else {
-            rt.get_prop(opts, "transfer")?
-        };
-        if !matches!(list, JsVal::Undefined) {
-            if !matches!(list, JsVal::Object(_)) {
-                return Err(rt.throw_str("TypeError: expected transfer sequence"));
-            }
-            for entry in rt.collect_iterated(&list)? {
-                let JsVal::Object(id) = entry else {
-                    return Err(rt.throw_str("TypeError: expected transferable object"));
-                };
-                if !seen.insert(id) {
-                    return Err(invalid(rt));
+    match options {
+        None | Some(JsVal::Undefined) | Some(JsVal::Null) => {}
+        Some(opts @ JsVal::Object(_)) => {
+            let list = if sequence
+                && !matches!(
+                    rt.get_prop(opts, "@@iterator")?,
+                    JsVal::Null | JsVal::Undefined
+                ) {
+                opts.clone()
+            } else {
+                rt.get_prop(opts, "transfer")?
+            };
+            if !matches!(list, JsVal::Undefined) {
+                if !matches!(list, JsVal::Object(_)) {
+                    return Err(rt.throw_str("TypeError: expected transfer sequence"));
                 }
-                if rt.transferable(id) {
-                    buffers.push(id);
-                } else if crate::channels::is_transferable_port(rt, id) {
-                    let idx = ports.len();
-                    ports.push(id);
-                    port_indices.insert(id, idx);
-                } else {
-                    return Err(invalid(rt));
+                for entry in rt.collect_iterated(&list)? {
+                    let JsVal::Object(id) = entry else {
+                        return Err(rt.throw_str("TypeError: expected transferable object"));
+                    };
+                    if !seen.insert(id) {
+                        return Err(invalid(rt));
+                    }
+                    if rt.transferable(id) {
+                        buffers.push(id);
+                    } else if crate::channels::is_transferable_port(rt, id) {
+                        let idx = ports.len();
+                        ports.push(id);
+                        port_indices.insert(id, idx);
+                    } else {
+                        return Err(invalid(rt));
+                    }
                 }
             }
+        }
+        Some(_) => {
+            return Err(rt.throw_str(if sequence {
+                "TypeError: expected transfer sequence or options object"
+            } else {
+                "TypeError: expected options object"
+            }));
         }
     }
     let snapshot = Snapshot::capture_for(rt, value, limit, true, port_indices)?;

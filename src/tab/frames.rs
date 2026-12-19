@@ -186,6 +186,7 @@ impl Host {
                     }
                     child.doc_exposed = None;
                     child.tab.doc_committed_gen = None;
+                    child.tab.synced_parent_doc_gen = None;
                 }
                 if child.loaded != Some(child.tab.nav_generation) {
                     child.loaded = Some(child.tab.nav_generation);
@@ -195,6 +196,7 @@ impl Host {
     }
 }
 pub(super) struct Context {
+    pub frame_id: NodeId,
     pub policy: EmbedPolicy,
     pub opaque: bool,
     pub no_forms: bool,
@@ -477,8 +479,22 @@ impl Tab {
             _ => None,
         };
         let parent_origin = self.url.web_origin();
+        let mut parent_permissions = self.permissions_policy.clone();
+        if inherit.parent_realm != 0
+            && self
+                .js
+                .as_ref()
+                .is_some_and(|js| !js.realm_allows_fullscreen(inherit.parent_realm))
+        {
+            parent_permissions.deny_feature("fullscreen");
+        }
         let initial_parent_frames = self.build_parent_frame_entries(inherit.parent_realm, id);
-        let initial_top_frames = self.build_top_frame_entries(&initial_parent_frames);
+        let initial_top_frames = self.build_top_frame_entries(
+            inherit.parent_realm,
+            inherit.mirror_host,
+            inherit.extra_depth,
+            &initial_parent_frames,
+        );
         let mut tab = Box::new(Tab::empty(
             self.id,
             self.url.clone(),
@@ -498,12 +514,13 @@ impl Tab {
         tab.page_visible = self.page_visible;
         tab.page_focused = self.page_focused && self.frames.focus == Some(id);
         tab.frames.context = Some(Context {
+            frame_id: id,
             policy,
             opaque,
             no_forms,
             extra_depth,
             frame_name,
-            parent_permissions: self.permissions_policy.clone(),
+            parent_permissions: parent_permissions.clone(),
             parent_origin: parent_origin.clone(),
             container_allow: container_allow.clone(),
             container_allow_fullscreen,
@@ -567,7 +584,7 @@ impl Tab {
             }
             Source::Inline(contents) | Source::Written(_, contents) => {
                 let child_policy = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
-                    &self.permissions_policy,
+                    &parent_permissions,
                     &parent_origin,
                     container_allow.as_deref(),
                     container_allow_fullscreen,
@@ -651,7 +668,11 @@ impl Tab {
             }
         }
         let loaded = is_visual_mirror.then_some(tab.nav_generation);
-        let doc_exposed = is_visual_mirror.then_some(tab.nav_generation);
+        let doc_exposed = if is_visual_mirror {
+            Some(tab.nav_generation)
+        } else {
+            tab.synced_parent_doc_gen
+        };
         self.frames.children.insert(
             id,
             Child {
@@ -845,14 +866,28 @@ impl Tab {
             return Vec::new();
         };
         let connected = bridge::connected_iframes_in_realm(js, parent_realm);
+        let parent_non_opaque = self.frames.context.as_ref().is_none_or(|c| !c.opaque);
+        let parent_http = matches!(self.url.scheme.as_str(), "http" | "https");
         let mut out = Vec::with_capacity(connected.len());
         for nid in connected {
             let name = if let Some(child) = self.frames.children.get(&nid)
                 && !child.is_visual_mirror()
-                && let Some(rt) = child.tab.js.as_ref()
             {
-                bridge::window_name(rt)
-            } else if let Some(realm) = bridge::active_realm_for_frame(js, nid) {
+                let same_origin_child = !child.tab.frames.denied
+                    && parent_non_opaque
+                    && parent_http
+                    && child.tab.frames.context.as_ref().is_none_or(|c| !c.opaque)
+                    && self.url.same_origin(&child.tab.url);
+                if same_origin_child
+                    && let Some(rt) = child.tab.js.as_ref()
+                {
+                    bridge::window_name(rt)
+                } else {
+                    js.doc.get_attribute(nid, "name").unwrap_or_default()
+                }
+            } else if !js.frames.restricted.contains(&nid)
+                && let Some(realm) = bridge::active_realm_for_frame(js, nid)
+            {
                 bridge::window_name_for_realm(js, realm).unwrap_or_else(|| {
                     js.doc.get_attribute(nid, "name").unwrap_or_default()
                 })
@@ -885,12 +920,39 @@ impl Tab {
 
     fn build_top_frame_entries(
         &self,
+        parent_realm: u16,
+        mirror_host: Option<NodeId>,
+        extra_depth: usize,
         parent_entries: &[bridge::FrameEntry],
     ) -> Vec<bridge::FrameEntry> {
         let Some(ctx) = &self.frames.context else {
-            return parent_entries.to_vec();
+            if parent_realm == 0 {
+                return parent_entries.to_vec();
+            }
+            let root_frame = mirror_host.unwrap_or(NodeId(0));
+            return self
+                .build_parent_frame_entries(0, root_frame)
+                .into_iter()
+                .map(|e| bridge::FrameEntry {
+                    name: e.name,
+                    target: match e.target {
+                        bridge::ChildTarget::SelfWindow => {
+                            if extra_depth <= 1 {
+                                bridge::ChildTarget::ParentWindow
+                            } else {
+                                bridge::ChildTarget::TopChild(root_frame)
+                            }
+                        }
+                        bridge::ChildTarget::ParentWindow => bridge::ChildTarget::ParentWindow,
+                        bridge::ChildTarget::Sibling(n) | bridge::ChildTarget::TopChild(n) => {
+                            bridge::ChildTarget::TopChild(n)
+                        }
+                    },
+                    child_count: e.child_count,
+                })
+                .collect();
         };
-        let source = if ctx.policy.ancestors.len() <= 1 {
+        let source = if ctx.policy.ancestors.len().saturating_add(ctx.extra_depth) <= 1 {
             &ctx.initial_parent_frames
         } else {
             &ctx.initial_top_frames
@@ -915,11 +977,18 @@ impl Tab {
         if self.frames.children.is_empty() {
             return;
         }
-        let child_ids: Vec<(NodeId, u16)> = self
+        let child_ids: Vec<(NodeId, u16, Option<NodeId>, usize)> = self
             .frames
             .children
             .iter()
-            .filter_map(|(&id, c)| (!c.is_visual_mirror()).then_some((id, c.parent_realm)))
+            .filter_map(|(&id, c)| {
+                (!c.is_visual_mirror()).then_some((
+                    id,
+                    c.parent_realm,
+                    c.mirror_host,
+                    c.inherit.extra_depth,
+                ))
+            })
             .collect();
         if child_ids.is_empty() {
             return;
@@ -927,9 +996,10 @@ impl Tab {
         let parent_opaque = self.frames.context.as_ref().is_some_and(|c| c.opaque);
         let parent_http = matches!(self.url.scheme.as_str(), "http" | "https");
         let mut updates = Vec::with_capacity(child_ids.len());
-        for (id, parent_realm) in child_ids {
+        for (id, parent_realm, mirror_host, extra_depth) in child_ids {
             let parent_entries = self.build_parent_frame_entries(parent_realm, id);
-            let top_entries = self.build_top_frame_entries(&parent_entries);
+            let top_entries =
+                self.build_top_frame_entries(parent_realm, mirror_host, extra_depth, &parent_entries);
             let (fe_info, container_allow, container_allow_fs) = self
                 .js
                 .as_ref()
@@ -1027,9 +1097,27 @@ impl Tab {
                 Endpoint::Child(id) => {
                     if let Some(child) = self.frames.children.get_mut(&id) {
                         let parent_realm = child.parent_realm;
+                        let source_ep = if message.from_realm != 0 && message.from_realm != parent_realm
+                        {
+                            self.js
+                                .as_ref()
+                                .and_then(|js| bridge::frame_for_realm(js, message.from_realm))
+                                .map(|(sender_frame, sender_parent)| {
+                                    if sender_parent == parent_realm {
+                                        Endpoint::Sibling(sender_frame)
+                                    } else if sender_parent == 0 {
+                                        Endpoint::TopChild(sender_frame)
+                                    } else {
+                                        Endpoint::Parent
+                                    }
+                                })
+                                .unwrap_or(Endpoint::Parent)
+                        } else {
+                            Endpoint::Parent
+                        };
                         child.tab.with_parent_in_realm(parent_realm, &mut self.js, |tab| {
                             if let Some(rt) = &mut tab.js {
-                                bridge::deliver(rt, Endpoint::Parent, message);
+                                bridge::deliver(rt, source_ep, message);
                             }
                         });
                     }
@@ -1152,9 +1240,14 @@ impl Tab {
                 }
             } else if tab.doc_committed_gen == Some(tab.nav_generation) && tab.js.is_some() {
                 if child.doc_exposed != Some(tab.nav_generation) {
-                    let same_origin = !tab.frames.context.as_ref().unwrap().opaque
-                        && self.url.same_origin(&tab.url);
-                    bridge::set_document(js, id, if same_origin { tab.doc() } else { None });
+                    if tab.synced_parent_doc_gen != Some(tab.nav_generation) {
+                        let same_origin = !tab.frames.context.as_ref().unwrap().opaque
+                            && self.url.same_origin(&tab.url);
+                        bridge::set_document(js, id, if same_origin { tab.doc() } else { None });
+                        tab.synced_parent_doc_gen = Some(tab.nav_generation);
+                    } else if let Some(rt) = &tab.js {
+                        bridge::refresh_child(js, id, rt);
+                    }
                     child.doc_exposed = Some(tab.nav_generation);
                 } else if let Some(rt) = &tab.js {
                     bridge::refresh_child(js, id, rt);

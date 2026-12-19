@@ -2691,16 +2691,33 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     });
     rt.set_prop_raw(doc_obj, "getSelection", JsVal::Object(get_sel_fn));
     rt.set_global("getSelection", JsVal::Object(get_sel_fn));
+    fn write_insert_target(rt: &JsRuntime, sid: NodeId) -> Option<(NodeId, Option<NodeId>)> {
+        let anchor = rt
+            .write_cursors
+            .get(&sid)
+            .copied()
+            .filter(|&c| rt.doc.nodes.get(c.0).and_then(|n| n.parent).is_some())
+            .unwrap_or(sid);
+        rt.doc
+            .nodes
+            .get(anchor.0)
+            .and_then(|n| n.parent.map(|p| (p, n.next_sibling)))
+    }
+    fn advance_write_cursor(rt: &mut JsRuntime, sid: NodeId, last: NodeId) {
+        let prev = rt.write_cursors.insert(sid, last);
+        let to_advance = prev.unwrap_or(sid);
+        for (&k, v) in &mut rt.write_cursors {
+            if k != sid && *v == to_advance {
+                *v = last;
+            }
+        }
+    }
     fn insert_child_write(rt: &mut JsRuntime, doc_nid: NodeId, sid: NodeId, html: &str) {
         if html.is_empty() {
             return;
         }
         let frag = ferrum_html::parse_fragment(html, Namespace::Html);
-        let insert_target = rt
-            .doc
-            .nodes
-            .get(sid.0)
-            .and_then(|n| n.parent.map(|p| (p, n.next_sibling)));
+        let insert_target = write_insert_target(rt, sid);
         let mut inserted = Vec::new();
         for c in frag.children(frag.root()) {
             let imp = rt.doc.import_subtree(&frag, c);
@@ -2711,6 +2728,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 rt.doc.append_child(doc_nid, imp);
             }
             inserted.push(imp);
+        }
+        if let Some(&last) = inserted.last() {
+            advance_write_cursor(rt, sid, last);
         }
         for imp in inserted {
             for nid in std::iter::once(imp).chain(rt.doc.descendant_ids(imp)) {
@@ -2730,12 +2750,8 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             return;
         }
         let frag = ferrum_html::parse_fragment(html, Namespace::Html);
-        let insert_target = rt.current_script.and_then(|sid| {
-            rt.doc
-                .nodes
-                .get(sid.0)
-                .and_then(|n| n.parent.map(|p| (p, n.next_sibling)))
-        });
+        let active_sid = rt.current_script;
+        let insert_target = active_sid.and_then(|sid| write_insert_target(rt, sid));
         let mut inserted = Vec::new();
         for c in frag.children(frag.root()) {
             let imp = rt.doc.import_subtree(&frag, c);
@@ -2746,6 +2762,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 rt.doc.append_child(target, imp);
             }
             inserted.push(imp);
+        }
+        if let (Some(sid), Some(&last)) = (active_sid, inserted.last()) {
+            advance_write_cursor(rt, sid, last);
         }
         for imp in inserted {
             for nid in std::iter::once(imp).chain(rt.doc.descendant_ids(imp)) {
@@ -3641,6 +3660,7 @@ fn prepare_created_script(rt: &mut JsRuntime, nid: NodeId) {
             let previous = rt.current_script.replace(nid);
             let _ = rt.eval_script(&code);
             rt.current_script = previous;
+            rt.clear_write_cursor(nid);
         });
     }
 }
@@ -4025,7 +4045,17 @@ pub(crate) fn wrap_sub_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
         rt.set_prop_raw(obj, "implementation", JsVal::Object(impl_obj));
     }
     if rt.heap[obj.0].props.contains_key("defaultView"){return JsVal::Object(obj);}
-    let view=if rt.doc.inert_owner(doc_id){JsVal::Null}else{JsVal::Object(rt.global_obj)};
+    let view = if rt.doc.inert_owner(doc_id) {
+        JsVal::Null
+    } else if let Some((&fid, _)) = rt.iframe_docs.iter().find(|&(_, &d)| d == doc_id) {
+        if rt.doc.as_element(fid).is_some_and(|e| e.tag_name == "iframe") {
+            crate::frames::proxy(rt, crate::frames::Endpoint::Child(fid))
+        } else {
+            JsVal::Object(rt.global_obj)
+        }
+    } else {
+        JsVal::Null
+    };
     rt.set_prop_raw(obj, "defaultView",view);
     rt.set_prop_raw(obj, "compatMode", JsVal::str("CSS1Compat"));
     rt.set_native_method(obj, "getElementById", selectors::get_by_id);

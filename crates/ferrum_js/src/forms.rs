@@ -23,6 +23,18 @@ fn find_element_by_id_in_tree(doc: &Document, tree_root: NodeId, target_id: &str
     })
 }
 
+/// WHATWG HTML §4.10.18.3: only form-associated HTML elements have a form owner
+/// for inline event handler lexical scope (§8.1.7.1).
+pub(crate) fn is_form_associated(doc: &Document, id: NodeId) -> bool {
+    doc.as_element(id).is_some_and(|el| {
+        el.namespace == ferrum_html::Namespace::Html
+            && matches!(
+                el.tag_name.as_str(),
+                "button" | "fieldset" | "input" | "img" | "object" | "output" | "select" | "textarea"
+            )
+    })
+}
+
 pub fn owner(doc: &Document, id: NodeId) -> Option<NodeId> {
     if let Some(form) = doc.as_element(id)?.get_attr("form") {
         let root = doc.tree_root(id);

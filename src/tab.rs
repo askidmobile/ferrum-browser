@@ -404,6 +404,7 @@ pub struct Tab {
     queue: VecDeque<(HttpRequest, NetResourceKind)>,
     pub nav_generation: u64,
     pub(super) doc_committed_gen: Option<u64>,
+    pub(super) synced_parent_doc_gen: Option<u64>,
     fetch_generation: u64,
     allow_fullscreen: bool,
     pub(super) permissions_policy: ferrum_js::fullscreen::PermissionsPolicy,
@@ -565,6 +566,7 @@ impl Tab {
             queue: VecDeque::new(),
             nav_generation: 0,
             doc_committed_gen: None,
+            synced_parent_doc_gen: None,
             fetch_generation: 0,
             allow_fullscreen: true,
             permissions_policy: Default::default(),
@@ -1195,6 +1197,14 @@ impl Tab {
 
         self.nav_generation = self.nav_generation.wrapping_add(1);
         self.doc_committed_gen = None;
+        self.synced_parent_doc_gen = None;
+        if !self.frames.is_visual_mirror
+            && let Some(ctx) = &self.frames.context
+            && let Some(parent_cell) = self.frames.parent.upgrade()
+            && let Ok(mut outer) = parent_cell.try_borrow_mut()
+        {
+            ferrum_js::frames::set_document(&mut outer, ctx.frame_id, None);
+        }
         self.fetch_generation = self.fetch_generation.wrapping_add(1);
         self.pending_requests = 0;
         self.pending_css_requests = 0;
@@ -2400,7 +2410,7 @@ impl Tab {
         {
             ferrum_js::frames::embedded(
                 &mut rt,
-                context.policy.ancestors.len(),
+                context.policy.ancestors.len().saturating_add(context.extra_depth),
                 context.opaque,
                 context.no_forms,
                 &context.frame_name,
@@ -2422,6 +2432,16 @@ impl Tab {
                     .then(|| context.initial_frame_element.clone())
                     .flatten(),
             );
+            if let Some(parent_cell) = self.frames.parent.upgrade()
+                && let Ok(mut outer) = parent_cell.try_borrow_mut()
+            {
+                ferrum_js::frames::set_document(
+                    &mut outer,
+                    context.frame_id,
+                    if same_origin_parent { Some(&rt.doc) } else { None },
+                );
+                self.synced_parent_doc_gen = Some(self.nav_generation);
+            }
         }
         if !opaque_frame {
             rt.connect_storage(&storage.origin_storage, &self.session_storage, top);
@@ -2531,6 +2551,7 @@ impl Tab {
                     rt.current_script = Some(script_nid);
                     let _ = rt.eval_script(&inline_code);
                     rt.current_script = None;
+                    rt.clear_write_cursor(script_nid);
                 } else {
                     let pre_parsed = if inline_code.len() >= 4096 {
                         let (tx, rx) = mpsc::channel();
@@ -2573,6 +2594,14 @@ impl Tab {
         rt.view.svg_sprites = Rc::clone(&self.svg_sprites);
         self.js = Some(rt);
         self.doc_committed_gen = Some(self.nav_generation);
+        if !self.frames.is_visual_mirror
+            && let Some(context) = &self.frames.context
+            && let Some(rt) = &self.js
+            && let Some(parent_cell) = self.frames.parent.upgrade()
+            && let Ok(mut outer) = parent_cell.try_borrow_mut()
+        {
+            ferrum_js::frames::refresh_child(&mut outer, context.frame_id, rt);
+        }
 
         // Concurrent subresource fetches (respecting SameSite cookie policy via `subresource_get`)
         for req in sprite_requests {
@@ -2790,9 +2819,17 @@ impl Tab {
                         && (!context.policy.check_response(&resp)
                             || resp.header("content-disposition").is_some_and(|v| v.to_ascii_lowercase().contains("attachment")))
                     {
+                        let frame_id = context.frame_id;
                         self.frames.denied = true;
                         self.js = None;
                         self.doc_committed_gen = None;
+                        self.synced_parent_doc_gen = None;
+                        if !self.frames.is_visual_mirror
+                            && let Some(parent_cell) = self.frames.parent.upgrade()
+                            && let Ok(mut outer) = parent_cell.try_borrow_mut()
+                        {
+                            ferrum_js::frames::set_document(&mut outer, frame_id, None);
+                        }
                         self.needs_repaint = true;
                         continue;
                     }
@@ -2903,10 +2940,18 @@ impl Tab {
                     *action = TabAction::TitleOrUrlChanged;
                 }
                 (NetResourceKind::MainDocument, Err(err)) => {
-                    if self.frames.context.is_some() {
+                    if let Some(context) = &self.frames.context {
+                        let frame_id = context.frame_id;
                         self.frames.denied = true;
                         self.js = None;
                         self.doc_committed_gen = None;
+                        self.synced_parent_doc_gen = None;
+                        if !self.frames.is_visual_mirror
+                            && let Some(parent_cell) = self.frames.parent.upgrade()
+                            && let Ok(mut outer) = parent_cell.try_borrow_mut()
+                        {
+                            ferrum_js::frames::set_document(&mut outer, frame_id, None);
+                        }
                         self.needs_repaint = true;
                         continue;
                     }
@@ -4696,6 +4741,7 @@ impl Tab {
                 let previous = js.current_script.replace(nid);
                 let _ = js.eval_pre_parsed_result(parsed);
                 js.current_script = previous;
+                js.clear_write_cursor(nid);
                 if !ferrum_js::Interrupt::requested() {
                     let _ = dispatch_dom_event(
                         js,
@@ -4712,6 +4758,7 @@ impl Tab {
                 let previous = js.current_script.replace(nid);
                 let _ = js.eval_script(&code);
                 js.current_script = previous;
+                js.clear_write_cursor(nid);
                 if !ferrum_js::Interrupt::requested() {
                     let _ = dispatch_dom_event(
                         js,
@@ -4795,6 +4842,7 @@ impl Tab {
                         let _ = js.eval_script(&code);
                     }
                     js.current_script = None;
+                    js.clear_write_cursor(nid);
                     ran_any = true;
                 }
                 PendingScript::External { seq, nid } => {

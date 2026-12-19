@@ -342,7 +342,7 @@ pub(crate) struct InHeapMessage {
     pub data: crate::structured::Snapshot,
     pub ports: Vec<crate::channels::TransferredPort>,
     pub origin: String,
-    pub destination: Option<String>,
+    pub destination: crate::frames::TargetOrigin,
 }
 
 pub(crate) struct RealmTable {
@@ -1405,6 +1405,20 @@ pub(crate) fn document_allows_fullscreen(rt: &JsRuntime, doc_nid: NodeId) -> boo
     false
 }
 
+impl JsRuntime {
+    /// Returns whether an active realm (including its ancestor in-heap iframe
+    /// chain) permits `fullscreen` via container `allow`/`allowfullscreen`.
+    pub fn realm_allows_fullscreen(&self, realm: u16) -> bool {
+        if realm == 0 {
+            return true;
+        }
+        let Some(meta) = self.realms.meta(realm).filter(|m| m.active) else {
+            return false;
+        };
+        document_allows_fullscreen(self, meta.document_root)
+    }
+}
+
 /// Returns `true` if `frame` is an `<iframe>` that MUST NOT grant same-origin
 /// DOM/Window access (either opaque sandbox, opaque parent, or cross-origin `src`).
 pub(crate) fn is_restricted_iframe(rt: &JsRuntime, frame: NodeId) -> bool {
@@ -1529,12 +1543,17 @@ pub(crate) fn named_iframe_for_realm(rt: &JsRuntime, realm: RealmId, name: &str)
         return None;
     }
     for nid in connected_iframes_in(&rt.doc, meta.document_root) {
-        if rt
-            .doc
-            .as_element(nid)
-            .and_then(|e| e.get_attr("name"))
-            == Some(name)
+        let matched = if let Some(child_realm) = rt.realms.realm_for_frame(nid)
+            && rt.realms.is_active(child_realm)
+            && !rt.frames.restricted.contains(&nid)
+            && !is_restricted_iframe(rt, nid)
+            && let Some(wname) = crate::frames::window_name_for_realm(rt, child_realm)
         {
+            wname == name
+        } else {
+            rt.doc.as_element(nid).and_then(|e| e.get_attr("name")) == Some(name)
+        };
+        if matched {
             return Some(nid);
         }
     }
@@ -1935,11 +1954,15 @@ fn detach_realm_by_id(rt: &mut JsRuntime, realm: RealmId, frame: Option<NodeId>)
     {
         notify_parent_in_heap_child_done(rt, pr, f);
     }
-    // Mark window.closed = true and document.defaultView = null.
+    // Mark window.closed = true, window.frameElement = null, and document.defaultView = null.
     rt.set_prop_raw(global_obj, "closed", JsVal::Bool(true));
+    rt.set_prop_raw(global_obj, "frameElement", JsVal::Null);
     if let Some(env) = rt.realms.meta(realm).map(|m| m.global_env) {
         if let Some(entry) = rt.envs[env.0].bindings.get_mut("closed") {
             entry.val = JsVal::Bool(true);
+        }
+        if let Some(entry) = rt.envs[env.0].bindings.get_mut("frameElement") {
+            entry.val = JsVal::Null;
         }
     }
     rt.set_prop_raw(doc_obj, "defaultView", JsVal::Null);
@@ -3987,6 +4010,7 @@ fn advance_child_parser_scripts(rt: &mut JsRuntime, realm: RealmId) -> bool {
                     let prev = rt.current_script.replace(sid);
                     let _ = rt.eval_script(&code);
                     rt.current_script = prev;
+                    rt.clear_write_cursor(sid);
                 });
             }
             ChildParserScript::External(sid) => {
@@ -4219,8 +4243,9 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
             continue;
         }
         let target_origin = crate::frames::origin_string(rt);
-        if let Some(dest) = &msg.destination
-            && (dest != &target_origin || (dest == "null" && msg.from_realm != msg.to_realm))
+        if !msg
+            .destination
+            .matches(&target_origin, msg.from_realm == msg.to_realm)
         {
             continue;
         }

@@ -111,7 +111,7 @@ fn eval_rt(rt: &mut JsRuntime, src: &str) -> String {
 #[test]
 fn message_port_transfer_validation_and_in_heap_realms() {
     let mut rt = JsRuntime::new(
-        parse_html("<!doctype html><body><iframe id='f'></iframe></body>"),
+        parse_html("<!doctype html><body><iframe id='f' name='orig-inheap'></iframe></body>"),
         Url::parse("https://example.test/page.html").unwrap(),
         HttpClient::new(),
     );
@@ -123,9 +123,10 @@ fn message_port_transfer_validation_and_in_heap_realms() {
         const log = [];
         const f = document.getElementById('f');
         const cw = f.contentWindow;
+        const cdoc = f.contentDocument;
 
         // 1. Validation errors: duplicate transfer, non-transferable, port in message without transfer,
-        //    non-iterable 3rd arg, self/peer transfer on MessagePort.
+        //    non-iterable 3rd arg, self/peer transfer on MessagePort, WebIDL 0/3-arg & primitive options.
         const badCh = new MessageChannel();
         const tryErr = fn => { try { fn(); return 'ok'; } catch (e) { return e.name; } };
         log.push(tryErr(() => cw.postMessage('x', '*', [badCh.port1, badCh.port1])));
@@ -134,6 +135,33 @@ fn message_port_transfer_validation_and_in_heap_realms() {
         log.push(tryErr(() => cw.postMessage('x', '*', 123)));
         log.push(tryErr(() => badCh.port1.postMessage('self', [badCh.port1])));
         log.push(tryErr(() => badCh.port1.postMessage('peer', [badCh.port2])));
+        log.push(tryErr(() => window.postMessage()));
+        log.push(tryErr(() => window.postMessage('x', undefined, [])));
+        log.push(tryErr(() => badCh.port1.postMessage('x', 123)));
+        log.push(tryErr(() => structuredClone('x', 123)));
+        log.push(tryErr(() => structuredClone('x', 'str')));
+
+        // 1b. Non-browsing-context subdocuments must have defaultView === null.
+        log.push(document.implementation.createHTMLDocument('d').defaultView === null);
+        log.push(document.implementation.createDocument(null, 'r', null).defaultView === null);
+        log.push(new DOMParser().parseFromString('<p>x</p>', 'text/html').defaultView === null);
+
+        // 1c. Same-origin in-heap iframe window.name update reflects on parent named lookup.
+        cw.name = 'renamed-inheap';
+        log.push(window['renamed-inheap'] === cw);
+        log.push(window['orig-inheap'] === undefined);
+
+        // 1d. postMessage(msg, null) selects dictionary overload ("/"), blob: uses web_origin,
+        //     and explicit opaque URLs (data:/about:blank) never match even self.
+        window.__selfMsgs = [];
+        window.addEventListener('message', e => {
+            if (typeof e.data === 'string' && e.data.startsWith('self:')) {
+                window.__selfMsgs.push(e.data);
+            }
+        });
+        window.postMessage('self:null-opts', null);
+        window.postMessage('self:blob-ok', 'blob:https://example.test/1234');
+        window.postMessage('self:data-never', 'data:text/html,x');
 
         // 2. structuredClone transfers a MessagePort and neuters the source.
         const cloneCh = new MessageChannel();
@@ -189,17 +217,26 @@ fn message_port_transfer_validation_and_in_heap_realms() {
         ch2.port1.onmessage = e => window.__parentReplies.push(e.data);
         ch2.port1.postMessage('ping');
 
+        window.__savedChildWin = cw;
+        window.__savedChildDoc = cdoc;
         log.join('|');
         "#,
     );
     assert_eq!(
         res,
-        "DataCloneError|DataCloneError|DataCloneError|TypeError|DataCloneError|DataCloneError|true|DataCloneError|0|DataCloneError"
+        "DataCloneError|DataCloneError|DataCloneError|TypeError|DataCloneError|DataCloneError|TypeError|SyntaxError|TypeError|TypeError|TypeError|true|true|true|true|true|true|DataCloneError|0|DataCloneError"
     );
 
+    while let Some(m) = rt.frames.outbox.pop_front() {
+        ferrum_js::frames::deliver(&mut rt, ferrum_js::frames::Endpoint::Local, m);
+    }
     for _ in 0..8 {
         rt.tick_timers_and_raf();
     }
+    assert_eq!(
+        eval_rt(&mut rt, "window.__selfMsgs.join(',')"),
+        "self:null-opts,self:blob-ok"
+    );
     // Before child calls __heldPort.start(), queued messages on ch1 must NOT have delivered yet.
     assert_eq!(eval_rt(&mut rt, "window.__cloneSeen.join(',')"), "via-cloned-port");
     assert_eq!(
@@ -221,6 +258,39 @@ fn message_port_transfer_validation_and_in_heap_realms() {
         eval_rt(&mut rt, "window.__parentReplies.join('|')"),
         "opts:ping|child-ack"
     );
+
+    // Detaching in-heap iframe clears frameElement and defaultView.
+    assert_eq!(
+        eval_rt(
+            &mut rt,
+            "document.getElementById('f').remove(); String(window.__savedChildWin.frameElement === null) + '|' + String(window.__savedChildDoc.defaultView === null)"
+        ),
+        "true|true"
+    );
+
+    // Opaque origin page: "/" matches self, whereas explicit "data:..." / "about:blank" never match.
+    let mut opaque_rt = JsRuntime::new(
+        parse_html("<!doctype html><body>opaque</body>"),
+        Url::parse("data:text/html,opaque").unwrap(),
+        HttpClient::new(),
+    );
+    eval_rt(
+        &mut opaque_rt,
+        r#"
+        window.__seen = [];
+        window.addEventListener('message', e => window.__seen.push(e.data));
+        window.postMessage('slash-ok', '/');
+        window.postMessage('data-no', 'data:text/html,opaque');
+        window.postMessage('blank-no', 'about:blank');
+        "#,
+    );
+    while let Some(m) = opaque_rt.frames.outbox.pop_front() {
+        ferrum_js::frames::deliver(&mut opaque_rt, ferrum_js::frames::Endpoint::Local, m);
+    }
+    for _ in 0..4 {
+        opaque_rt.tick_timers_and_raf();
+    }
+    assert_eq!(eval_rt(&mut opaque_rt, "window.__seen.join(',')"), "slash-ok");
 }
 
 #[test]
@@ -409,12 +479,24 @@ fn same_origin_iframe_content_document_exposed_immediately_on_commit_before_onlo
                 <iframe id="f" src="/child"></iframe>
                 <script>
                 window.__iframeLoadFired = false;
+                window.__syncCommitCheck = '';
                 window.__preLoadCheck = '';
                 window.__sameIdentityAfterLoad = false;
                 const f = document.getElementById('f');
+                function syncCommitCheck() {
+                    const doc = f.contentDocument;
+                    window.__syncDoc = doc;
+                    window.__syncCommitCheck = [
+                        doc !== null,
+                        doc ? doc.getElementById('probe').textContent : 'missing'
+                    ].join('|');
+                }
                 f.onload = () => {
                     window.__iframeLoadFired = true;
-                    window.__sameIdentityAfterLoad = (f.contentDocument === window.__savedDoc);
+                    window.__sameIdentityAfterLoad = (
+                        f.contentDocument === window.__savedDoc &&
+                        f.contentDocument === window.__syncDoc
+                    );
                 };
                 window.addEventListener('message', e => {
                     if (e.data === 'fox') {
@@ -424,8 +506,10 @@ fn same_origin_iframe_content_document_exposed_immediately_on_commit_before_onlo
                         window.__preLoadCheck = [
                             !window.__iframeLoadFired,
                             doc !== null,
+                            doc === window.__syncDoc,
                             doc ? doc.getElementById('probe').textContent : 'missing',
-                            sub ? sub.title : 'no-sub'
+                            sub ? sub.title : 'no-sub',
+                            sub ? String(sub.defaultView === null) : 'no-sub'
                         ].join('|');
                     }
                 });
@@ -435,7 +519,7 @@ fn same_origin_iframe_content_document_exposed_immediately_on_commit_before_onlo
                 "200 OK",
                 "Content-Type: text/html; charset=utf-8\r\n",
                 r#"<!doctype html><body><div id="probe">committed-early</div>
-                <script>parent.postMessage('fox', '*');</script>
+                <script>parent.syncCommitCheck(); parent.postMessage('fox', '*');</script>
                 <link rel="stylesheet" href="/slow.css"></body>"#,
             ),
             "/slow.css" => {
@@ -453,7 +537,12 @@ fn same_origin_iframe_content_document_exposed_immediately_on_commit_before_onlo
 
     let mut page = Page::open_nowait(&format!("{base}/"));
     // Wait until the pre-onload message handler ran while /slow.css is still blocked!
-    page.wait_until("window.__preLoadCheck", "true|true|committed-early|moved", Duration::from_secs(5));
+    page.wait_until(
+        "window.__preLoadCheck",
+        "true|true|true|committed-early|moved|true",
+        Duration::from_secs(5),
+    );
+    assert_eq!(page.eval("window.__syncCommitCheck"), "true|committed-early");
     let css_wait = Instant::now();
     while !css_started.load(Ordering::Acquire) {
         assert!(css_wait.elapsed() < Duration::from_secs(5), "/slow.css never started");
@@ -467,12 +556,39 @@ fn same_origin_iframe_content_document_exposed_immediately_on_commit_before_onlo
     page.wait_until("String(window.__iframeLoadFired)", "true", Duration::from_secs(5));
     assert_eq!(page.eval("String(window.__sameIdentityAfterLoad)"), "true");
 
-    // Navigating the same iframe cross-origin must clear contentDocument & enforce SecurityError.
+    // Write a same-origin expando onto contentWindow BEFORE cross-origin navigation, then
+    // verify cross-origin navigation clears target.props, defaultView, and enforces all Proxy traps.
+    page.eval("document.getElementById('f').contentWindow.staleSecret = 999;");
     page.eval(&format!("document.getElementById('f').src = '{cross_origin}/x';"));
     page.tick();
     assert_eq!(
-        page.eval("(() => { const f = document.getElementById('f'); try { void f.contentWindow.document; return 'leaked'; } catch (e) { return (f.contentDocument === null) + ':' + e.name; } })()"),
-        "true:SecurityError"
+        page.eval(r#"(() => {
+            const f = document.getElementById('f');
+            const w = f.contentWindow;
+            const sec = fn => { try { fn(); return 'no-throw'; } catch (e) { return e.name; } };
+            const peWin = Reflect.preventExtensions(w);
+            const spWinBad = Reflect.setPrototypeOf(w, {});
+            const spWinNull = Reflect.setPrototypeOf(w, null);
+            const peLoc = Reflect.preventExtensions(w.location);
+            const spLocBad = Reflect.setPrototypeOf(w.location, {});
+            const keys = Reflect.ownKeys(w);
+            return [
+                f.contentDocument === null,
+                window.__savedDoc.defaultView === null,
+                sec(() => void w.document),
+                sec(() => Object.getOwnPropertyDescriptor(w, 'staleSecret')),
+                typeof Object.getOwnPropertyDescriptor(w, 'postMessage').value === 'function',
+                Object.getOwnPropertyDescriptor(w, 'then') === undefined,
+                !keys.includes('staleSecret'),
+                keys.includes('postMessage'),
+                peWin === false,
+                spWinBad === false,
+                spWinNull === true,
+                peLoc === false,
+                spLocBad === false
+            ].join('|');
+        })()"#),
+        "true|true|SecurityError|SecurityError|true|true|true|true|true|true|true|true|true"
     );
 
     root_srv.join().unwrap();
@@ -492,8 +608,9 @@ fn main_doc_document_write_scripts_inline_scope_and_script_warnings() {
                 <script>
                     var globalVal = 'from-win';
                     window.__writeSeq = [];
-                    document.write('<script>window.__writeSeq.push("inline1");<\/script><script src="/written.js"><\/script>');
-                    document.writeln('<script>window.__writeSeq.push("inline2");<\/script>');
+                    document.write('<p class="w">1</p><script>window.__writeSeq.push("inline1");<\/script><script src="/written.js"><\/script>');
+                    document.write('<p class="w">2</p><script>document.write(\'<p class="w">2a</p>\'); document.write(\'<p class="w">2b</p>\');<\/script>');
+                    document.writeln('<p class="w">3</p><script>window.__writeSeq.push("inline2");<\/script>');
                 </script>
                 <script src="/missing-404.js"></script>
                 <script src="https://blocked.invalid/csp.js"></script>
@@ -502,6 +619,8 @@ fn main_doc_document_write_scripts_inline_scope_and_script_warnings() {
                            onclick="window.__inpScope = value + '|' + id + '|' + elements.length + '|' + getElementById('inp').name">
                     <button type="button" id="btn"
                             onclick="window.__btnScope = user.value + '|' + globalVal">go</button>
+                    <div id="divInForm"
+                         onclick="window.__divInForm = typeof elements + '|' + typeof user + '|' + id">inside-form</div>
                 </form>
                 <div id="plain" title="div-tip" onclick="window.__divScope = globalVal + '|' + title + '|' + body.tagName">box</div>
                 </body>"#,
@@ -524,11 +643,16 @@ fn main_doc_document_write_scripts_inline_scope_and_script_warnings() {
         page.eval("window.__writeSeq.join(',')"),
         "inline1,inline2,ext-written"
     );
+    assert_eq!(
+        page.eval("Array.from(document.querySelectorAll('.w')).map(e => e.textContent).join(',')"),
+        "1,2,2a,2b,3"
+    );
     assert_eq!(page.eval("window.__bodyScope"), "ScopeTitle:from-win");
 
-    page.eval("document.getElementById('inp').click(); document.getElementById('btn').click(); document.getElementById('plain').click();");
+    page.eval("document.getElementById('inp').click(); document.getElementById('btn').click(); document.getElementById('divInForm').click(); document.getElementById('plain').click();");
     assert_eq!(page.eval("window.__inpScope"), "ferrum|inp|2|user");
     assert_eq!(page.eval("window.__btnScope"), "ferrum|from-win");
+    assert_eq!(page.eval("window.__divInForm"), "undefined|undefined|divInForm");
     assert_eq!(page.eval("window.__divScope"), "from-win|div-tip|BODY");
 
     let warns: Vec<String> = page
@@ -572,6 +696,20 @@ fn permissions_policy_rfc8941_reflection_and_child_tab_inheritance() {
         &self_url
     ));
     assert!(!ferrum_js::fullscreen::allowed_by_header("fullscreen=(), camera=*", &self_url));
+    // Opaque "null" or non-HTTP(S) origin tokens must never match opaque target origins.
+    let opaque_hdr =
+        ferrum_js::fullscreen::PermissionsPolicy::from_header(r#"fullscreen=("null" "data:text/html,x")"#);
+    assert!(!opaque_hdr.allows_feature("fullscreen", "https://app.example", "null"));
+    let opaque_child = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
+        &ferrum_js::fullscreen::PermissionsPolicy::default(),
+        "https://app.example",
+        Some("fullscreen null data:text/html,x"),
+        false,
+        None,
+        "null",
+        true,
+    );
+    assert!(!opaque_child.allows_self("fullscreen", "null"));
 
     // 2. End-to-end WebIDL reflection + child Tab Permissions-Policy inheritance.
     let (other_origin, other_srv) = server(3, |req| {
@@ -668,4 +806,255 @@ fn permissions_policy_rfc8941_reflection_and_child_tab_inheritance() {
     let mut denied_page = Page::open_nowait(&format!("{denied_base}/"));
     denied_page.wait_until("window.__deniedChild", "child:false", Duration::from_secs(5));
     denied_server.join().unwrap();
+}
+
+#[test]
+fn cross_origin_window_name_sop_then_fallback_and_worker_messageport_gc_wakeup() {
+    // 1. Cross-origin child mutating `window.name` must NOT leak into `Reflect.ownKeys(window.parent)`
+    //    or `window.parent[secret]`, and `<iframe name="then">` must NOT turn cross-origin WindowProxy
+    //    into a thenable (`get`/`has`/`gopd` must all agree).
+    let (other_origin, other_srv) = server(3, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/mutator" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                window.name = 'secret-cross-name';
+                parent.postMessage('mutator-ready', '*');
+                </script>"#,
+            ),
+            "/then-frame" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><body>then-frame</body>",
+            ),
+            "/probe" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                window.addEventListener('message', e => {
+                    if (e.data !== 'run-probe') return;
+                    const sec = fn => { try { fn(); return 'no-throw'; } catch (err) { return err.name; } };
+                    const keys = Reflect.ownKeys(window.parent);
+                    const res = [
+                        !keys.includes('secret-cross-name'),
+                        sec(() => void window.parent['secret-cross-name']),
+                        window.parent.then === undefined,
+                        !('then' in window.parent),
+                        Object.getOwnPropertyDescriptor(window.parent, 'then') === undefined,
+                        Reflect.preventExtensions(window.parent) === false,
+                        Reflect.setPrototypeOf(window.parent, {}) === false,
+                        Reflect.setPrototypeOf(window.parent, null) === true,
+                        Reflect.preventExtensions(window.parent.location) === false,
+                        Reflect.setPrototypeOf(window.parent.location, {}) === false,
+                        Reflect.setPrototypeOf(window.parent.location, null) === true,
+                        Reflect.ownKeys(window.parent).includes('postMessage')
+                    ].join('|');
+                    parent.postMessage({ probeRes: res }, '*');
+                });
+                parent.postMessage('probe-ready', '*');
+                </script>"#,
+            ),
+            other => panic!("unexpected other path: {other}"),
+        }
+    });
+
+    let other_clone = other_origin.clone();
+    let (base, root_srv) = server(3, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!(
+                    r#"<!doctype html><body>
+                    <iframe name="orig-attr" src="{other_clone}/mutator"></iframe>
+                    <iframe name="then" src="{other_clone}/then-frame"></iframe>
+                    <iframe id="probe" name="probe" src="{other_clone}/probe"></iframe>
+                    <script>
+                    let mutReady = false, probeReady = false;
+                    window.__probeRes = '';
+                    function maybeRun() {{
+                        if (mutReady && probeReady) {{
+                            document.getElementById('probe').contentWindow.postMessage('run-probe', '*');
+                        }}
+                    }}
+                    window.addEventListener('message', e => {{
+                        if (e.data === 'mutator-ready') {{ mutReady = true; maybeRun(); }}
+                        if (e.data === 'probe-ready') {{ probeReady = true; maybeRun(); }}
+                        if (e.data && e.data.probeRes) {{ window.__probeRes = e.data.probeRes; }}
+                    }});
+                    </script></body>"#
+                ),
+            ),
+            "/worker.js" => response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                r#"
+                onmessage = e => {
+                    const p = e.ports[0];
+                    p.onmessage = pe => {
+                        p.postMessage('worker-pong:' + pe.data);
+                    };
+                    p.postMessage('worker-port-ready');
+                };
+                "#,
+            ),
+            "/favicon.ico" => response("204 No Content", "", ""),
+            other => panic!("unexpected root path: {other}"),
+        }
+    });
+
+    let mut page = Page::open_nowait(&format!("{base}/"));
+    page.wait_until(
+        "window.__probeRes",
+        "true|SecurityError|true|true|true|true|true|true|true|true|true|true",
+        Duration::from_secs(6),
+    );
+    other_srv.join().unwrap();
+
+    // 2. Worker <-> Window MessagePort wakeup + GC collection after worker termination.
+    page.eval(
+        r#"
+        window.__workerMsgs = [];
+        (() => {
+            const w = new Worker('/worker.js');
+            const ch = new MessageChannel();
+            window.__portRef = new WeakRef(ch.port1);
+            window.__worker = w;
+            ch.port1.onmessage = e => {
+                window.__workerMsgs.push(e.data);
+                if (e.data === 'worker-port-ready') {
+                    e.target.postMessage('hello-worker');
+                }
+            };
+            w.postMessage('init', [ch.port2]);
+        })();
+        "#,
+    );
+    page.wait_until(
+        "window.__workerMsgs.join('|')",
+        "worker-port-ready|worker-pong:hello-worker",
+        Duration::from_secs(6),
+    );
+    root_srv.join().unwrap();
+
+    // Terminate worker so the remote MessagePort drops, then verify GC reclaims the local port.
+    page.eval("window.__worker.terminate(); window.__worker = null;");
+    let gc_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        page.app.tick(&mut page.win);
+        if let Some(rt) = page.app.cur_tab_mut().js.as_mut() {
+            rt.collect_garbage();
+        }
+        if page.eval("String(window.__portRef.deref() === undefined)") == "true" {
+            break;
+        }
+        assert!(
+            Instant::now() < gc_deadline,
+            "transferred MessagePort leaked after remote worker terminated"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn nested_remote_child_in_in_heap_realm_and_in_heap_sibling_source() {
+    let (other_origin, other_srv) = server(2, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/sib" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                window.addEventListener('message', e => {
+                    if (e.data === 'hi-from-inheap') {
+                        const srcOk = (e.source === window.parent.frames['inheap'] && e.source !== window.parent);
+                        e.source.postMessage('sib-reply:' + srcOk, '*');
+                    } else if (e.data === 'from-nested-sib') {
+                        window.parent.postMessage({ sibGotNested: true }, '*');
+                    }
+                });
+                window.parent.postMessage('sib-ready', '*');
+                </script>"#,
+            ),
+            "/nested" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                const info = [
+                    window.top !== window.parent,
+                    window.top.length,
+                    document.fullscreenEnabled
+                ].join('|');
+                window.top.postMessage({ nestedTop: info }, '*');
+                window.parent.postMessage({ nestedParent: true }, '*');
+                window.top.frames['remote-sib'].postMessage('from-nested-sib', '*');
+                </script>"#,
+            ),
+            other => panic!("unexpected other path: {other}"),
+        }
+    });
+
+    let other_clone = other_origin.clone();
+    let (base, root_srv) = server(2, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!(
+                    r#"<!doctype html><body>
+                    <iframe id="ih" name="inheap" allow="fullscreen 'none'"></iframe>
+                    <iframe id="rs" name="remote-sib" src="{other_clone}/sib"></iframe>
+                    <script>
+                    window.__nestedTop = '';
+                    window.__sibGotNested = false;
+                    window.__inheapGotParent = false;
+                    window.__inheapGotSibReply = '';
+                    const ihWin = document.getElementById('ih').contentWindow;
+                    ihWin.eval(`
+                        window.addEventListener('message', e => {{
+                            if (e.data && e.data.nestedParent) window.parent.__inheapGotParent = true;
+                            if (typeof e.data === 'string' && e.data.startsWith('sib-reply:')) {{
+                                window.parent.__inheapGotSibReply = e.data;
+                            }}
+                        }});
+                    `);
+                    window.addEventListener('message', e => {{
+                        if (e.data === 'sib-ready') {{
+                            ihWin.eval(`
+                                const nf = document.createElement('iframe');
+                                nf.name = 'nested';
+                                nf.allowFullscreen = true;
+                                nf.src = '{other_clone}/nested';
+                                document.body.appendChild(nf);
+                                window.parent.frames['remote-sib'].postMessage('hi-from-inheap', '*');
+                            `);
+                        }} else if (e.data && e.data.nestedTop) {{
+                            window.__nestedTop = e.data.nestedTop;
+                        }} else if (e.data && e.data.sibGotNested) {{
+                            window.__sibGotNested = true;
+                        }}
+                    }});
+                    </script></body>"#
+                ),
+            ),
+            "/favicon.ico" => response("204 No Content", "", ""),
+            other => panic!("unexpected root path: {other}"),
+        }
+    });
+
+    let mut page = Page::open_nowait(&format!("{base}/"));
+    page.wait_until(
+        "Boolean(window.__nestedTop && window.__sibGotNested && window.__inheapGotParent && window.__inheapGotSibReply)",
+        "true",
+        Duration::from_secs(6),
+    );
+    other_srv.join().unwrap();
+    root_srv.join().unwrap();
+
+    assert_eq!(page.eval("window.__nestedTop"), "true|2|false");
+    assert_eq!(page.eval("window.__inheapGotSibReply"), "sib-reply:true");
 }

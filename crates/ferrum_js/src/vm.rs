@@ -223,6 +223,7 @@ pub struct JsRuntime {
     pub loaded_frame_urls: HashMap<NodeId, String>,
     pub pending_frame_count: usize,
     pub current_script: Option<NodeId>,
+    pub(crate) write_cursors: HashMap<NodeId, NodeId>,
     reporting_error: bool,
     pub open_doc_buffers: HashMap<NodeId, String>,
     pub node_iterators: Vec<crate::dom_traversal_range::NodeIteratorState>,
@@ -564,6 +565,7 @@ impl JsRuntime {
             loaded_frame_urls: HashMap::new(),
             pending_frame_count: 0,
             current_script: None,
+            write_cursors: HashMap::new(),
             reporting_error: false,
             open_doc_buffers: HashMap::new(),
             node_iterators: Vec::new(),
@@ -684,6 +686,11 @@ impl JsRuntime {
         let doc_obj = rt.dom_wrappers.get(&doc_root).copied().unwrap_or(ObjId::new(0));
         rt.realms.init_main(rt.global_obj, rt.global_env, rt.location, doc_root, doc_obj);
         rt
+    }
+
+    /// Clear any `document.write()` insertion cursor tracked for `script_nid`.
+    pub fn clear_write_cursor(&mut self, script_nid: NodeId) {
+        self.write_cursors.remove(&script_nid);
     }
 
     pub(crate) fn init_realm_intrinsics(&mut self) {

@@ -621,7 +621,9 @@ fn property(rt: &mut JsRuntime, id: ObjId, name: &str, event: ObjId) {
             if !is_window_handler
                 && let Some(elem_nid) = node
             {
-                if let Some(form_nid) = crate::forms::owner(&rt.doc, elem_nid) {
+                if crate::forms::is_form_associated(&rt.doc, elem_nid)
+                    && let Some(form_nid) = crate::forms::owner(&rt.doc, elem_nid)
+                {
                     scopes.push(wrap_dom_node(rt, form_nid));
                 }
                 scopes.push(wrap_dom_node(rt, elem_nid));

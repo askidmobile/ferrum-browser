@@ -61,6 +61,7 @@ struct Queue {
     tasks: VecDeque<Task>,
     bytes: usize,
     pending_languages: Option<Vec<String>>,
+    woken: bool,
     closed: bool,
 }
 #[derive(Default)]
@@ -112,14 +113,20 @@ impl Mailbox {
         let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.closed && q.tasks.is_empty()
     }
+    fn wake_up(&self) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.woken = true;
+        self.wake.notify_one();
+    }
     fn wait(&self, ms: u64) {
         let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        drop(
-            self.wake
-                .wait_timeout_while(q, Duration::from_millis(ms), |q| {
-                    !q.closed && q.tasks.is_empty() && q.pending_languages.is_none()
-                }),
-        );
+        let (mut q, _) = self
+            .wake
+            .wait_timeout_while(q, Duration::from_millis(ms), |q| {
+                !q.closed && q.tasks.is_empty() && q.pending_languages.is_none() && !q.woken
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        q.woken = false;
     }
     fn close(&self, discard: bool) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -367,6 +374,8 @@ fn run(init: loader::Init, scope: Scope) {
         state,
     );
     rt.set_languages(loaded.languages);
+    let worker_wake = input.clone();
+    rt.set_net_waker(Arc::new(move || worker_wake.wake_up()));
     if let Some(langs) = input.take_languages() {
         rt.set_languages(langs);
     }
@@ -413,7 +422,7 @@ fn run(init: loader::Init, scope: Scope) {
             out.send(Task::Log(entry));
         }
         rt.transfers.clear();
-        if !rt.workers.closing() {
+        if !rt.workers.closing() && !rt.channels.busy() {
             input.wait(if rt.has_active_animations() { 4 } else { 32 });
         }
     }
