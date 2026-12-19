@@ -2712,6 +2712,58 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             }
         }
     }
+    fn is_blocking_written_classic_script(rt: &JsRuntime, nid: NodeId) -> bool {
+        if !rt.scripting_enabled || !is_html_script(rt, nid) {
+            return false;
+        }
+        if rt.doc.ancestors(nid).iter().any(|&a| {
+            rt.doc
+                .as_element(a)
+                .is_some_and(|e| matches!(e.tag_name.as_str(), "noscript" | "template"))
+        }) {
+            return false;
+        }
+        let Some(el) = rt.doc.as_element(nid) else {
+            return false;
+        };
+        if el.get_attr("nomodule").is_some()
+            || el.get_attr("async").is_some()
+            || el.get_attr("defer").is_some()
+        {
+            return false;
+        }
+        let kind = el.get_attr("type").unwrap_or("").trim().to_ascii_lowercase();
+        kind.is_empty() || crate::vm::javascript_mime(&kind)
+    }
+    fn run_inline_written_script(rt: &mut JsRuntime, target_realm: u16, nid: NodeId) {
+        let code = rt.doc.text_content(nid);
+        if code.trim().is_empty() {
+            return;
+        }
+        let nonce = rt.doc.get_attribute(nid, "nonce");
+        rt.with_realm(target_realm, |rt| {
+            let Ok(code) = crate::trusted::prepare(rt, nid, code) else {
+                return;
+            };
+            if rt
+                .csp
+                .as_ref()
+                .is_some_and(|p| !p.allows_script_source(nonce.as_deref(), &code))
+            {
+                if rt.console.len() < 512 {
+                    rt.console.push(crate::ConsoleEntry {
+                        level: crate::LogLevel::Warn,
+                        text: String::from("Blocked inline script by Content-Security-Policy"),
+                    });
+                }
+                return;
+            }
+            let previous = rt.current_script.replace(nid);
+            let _ = rt.eval_script(&code);
+            rt.current_script = previous;
+            rt.clear_write_cursor(nid);
+        });
+    }
     fn insert_child_write(rt: &mut JsRuntime, doc_nid: NodeId, sid: NodeId, html: &str) {
         if html.is_empty() {
             return;
@@ -2732,16 +2784,55 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         if let Some(&last) = inserted.last() {
             advance_write_cursor(rt, sid, last);
         }
+        let realm_opt = rt.realms.active_realm_for_doc(doc_nid);
+        let mut child_queued: Vec<(NodeId, bool)> = Vec::new();
+        let mut blocking_seen = realm_opt
+            .is_some_and(|r| crate::realms::child_has_blocking_parser_script(rt, r));
         for imp in inserted {
+            let mut deferred_scripts = Vec::new();
             for nid in std::iter::once(imp).chain(rt.doc.descendant_ids(imp)) {
-                if is_html_script(rt, nid) {
+                if !is_html_script(rt, nid) {
+                    continue;
+                }
+                if is_blocking_written_classic_script(rt, nid) {
+                    let has_src = rt
+                        .doc
+                        .get_attribute(nid, "src")
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if has_src {
+                        blocking_seen = true;
+                        child_queued.push((nid, true));
+                    } else if blocking_seen {
+                        child_queued.push((nid, false));
+                    } else {
+                        deferred_scripts.push(nid);
+                    }
+                } else {
                     rt.created_scripts.insert(nid);
                 }
             }
-            if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
+            if let Some(realm) = realm_opt {
                 rt.with_realm(realm, |rt| crate::components::upgrade_tree(rt, imp));
             }
             process_connected_nodes(rt, imp);
+            if let Some(realm) = realm_opt
+                && rt.realms.scripts_allowed(realm)
+            {
+                for nid in deferred_scripts {
+                    if blocking_seen || crate::realms::child_has_blocking_parser_script(rt, realm) {
+                        blocking_seen = true;
+                        child_queued.push((nid, false));
+                    } else {
+                        run_inline_written_script(rt, realm, nid);
+                    }
+                }
+            }
+        }
+        if let Some(realm) = realm_opt
+            && !child_queued.is_empty()
+            && rt.realms.scripts_allowed(realm)
+        {
+            crate::realms::queue_child_written_scripts(rt, realm, child_queued);
         }
         rt.dom_mutated = true;
     }
@@ -2767,13 +2858,97 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             advance_write_cursor(rt, sid, last);
         }
         for imp in inserted {
+            let mut blocking_scripts = Vec::new();
             for nid in std::iter::once(imp).chain(rt.doc.descendant_ids(imp)) {
-                if is_html_script(rt, nid) {
+                if !is_html_script(rt, nid) {
+                    continue;
+                }
+                if is_blocking_written_classic_script(rt, nid) {
+                    blocking_scripts.push(nid);
+                } else {
                     rt.created_scripts.insert(nid);
                 }
             }
             crate::components::upgrade_tree(rt, imp);
             process_connected_nodes(rt, imp);
+            for nid in blocking_scripts {
+                let src_opt = rt
+                    .doc
+                    .get_attribute(nid, "src")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                if let Some(src) = src_opt {
+                    if let Ok(url) = rt.document_base_url.join(&src) {
+                        let nonce = rt.doc.get_attribute(nid, "nonce");
+                        let integrity = rt.doc.get_attribute(nid, "integrity").unwrap_or_default();
+                        if rt.csp.as_ref().is_some_and(|p| {
+                            !p.allows_script(&rt.base_url, &url, nonce.as_deref(), &integrity, true)
+                        }) {
+                            if rt.console.len() < 512 {
+                                rt.console.push(crate::ConsoleEntry {
+                                    level: crate::LogLevel::Warn,
+                                    text: format!(
+                                        "Blocked external script '{url}' by Content-Security-Policy"
+                                    ),
+                                });
+                            }
+                            let _ = dispatch_dom_event(
+                                rt,
+                                Some(nid),
+                                DomEventInit {
+                                    event_type: String::from("error"),
+                                    bubbles: false,
+                                    ..Default::default()
+                                },
+                            );
+                            continue;
+                        }
+                        if rt.written_scripts.len() < 128 {
+                            let req = rt.element_request(
+                                nid,
+                                url,
+                                ferrum_net::ResourceKind::Script,
+                                true,
+                            );
+                            rt.written_scripts
+                                .push_back(crate::vm::PendingWrittenScript::External {
+                                    node: nid,
+                                    request: req,
+                                });
+                        }
+                    }
+                } else if !rt.written_scripts.is_empty() {
+                    let code = rt.doc.text_content(nid);
+                    if code.trim().is_empty() {
+                        continue;
+                    }
+                    let nonce = rt.doc.get_attribute(nid, "nonce");
+                    let Ok(code) = crate::trusted::prepare(rt, nid, code) else {
+                        continue;
+                    };
+                    if rt
+                        .csp
+                        .as_ref()
+                        .is_some_and(|p| !p.allows_script_source(nonce.as_deref(), &code))
+                    {
+                        if rt.console.len() < 512 {
+                            rt.console.push(crate::ConsoleEntry {
+                                level: crate::LogLevel::Warn,
+                                text: String::from(
+                                    "Blocked inline script by Content-Security-Policy",
+                                ),
+                            });
+                        }
+                        continue;
+                    }
+                    if rt.written_scripts.len() < 128 {
+                        rt.written_scripts
+                            .push_back(crate::vm::PendingWrittenScript::Inline { node: nid, code });
+                    }
+                } else {
+                    run_inline_written_script(rt, 0, nid);
+                }
+            }
         }
         rt.dom_mutated = true;
     }

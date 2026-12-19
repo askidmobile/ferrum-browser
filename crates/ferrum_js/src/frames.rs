@@ -5,7 +5,7 @@ use crate::{
     value::{JsFunction, ObjectKind},
     web_apis::{create_blank_html_subdoc, throw_dom_exception, wrap_dom_node, wrap_sub_document},
 };
-use ferrum_html::{Document, Namespace, NodeId, NodeKind};
+use ferrum_html::{Document, NodeId, NodeKind};
 use ferrum_net::Url;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::{
@@ -15,6 +15,62 @@ use std::{
 pub(crate) mod live;
 pub use live::{link_child, refresh_child};
 
+/// Fixed-depth path of `<iframe>` `NodeId`s from the top-level document down
+/// to a nested remote browsing context (covers up to depth 4 without allocation).
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
+pub struct FramePath {
+    pub nodes: [NodeId; 4],
+    pub len: u8,
+}
+
+impl Default for FramePath {
+    fn default() -> Self {
+        Self {
+            nodes: [NodeId(0); 4],
+            len: 0,
+        }
+    }
+}
+
+impl FramePath {
+    pub fn push_front(&mut self, id: NodeId) {
+        let n = (self.len as usize).min(3);
+        for i in (0..n).rev() {
+            self.nodes[i + 1] = self.nodes[i];
+        }
+        self.nodes[0] = id;
+        self.len = (n + 1) as u8;
+    }
+
+    pub fn pop_front(&mut self) -> Option<NodeId> {
+        if self.len == 0 {
+            return None;
+        }
+        let head = self.nodes[0];
+        let n = (self.len as usize).min(4);
+        for i in 1..n {
+            self.nodes[i - 1] = self.nodes[i];
+        }
+        self.nodes[n - 1] = NodeId(0);
+        self.len -= 1;
+        Some(head)
+    }
+
+    pub fn parent_prefix(self) -> Option<Self> {
+        if self.len <= 1 {
+            return None;
+        }
+        let mut p = self;
+        p.len -= 1;
+        p.nodes[p.len as usize] = NodeId(0);
+        Some(p)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
 pub enum Endpoint {
     Local,
@@ -23,6 +79,7 @@ pub enum Endpoint {
     Child(NodeId),
     Sibling(NodeId),
     TopChild(NodeId),
+    RemotePath(FramePath),
 }
 
 /// Pure-data target of a child browsing context inside an ancestor window.
@@ -44,11 +101,13 @@ pub struct FrameEntry {
     pub child_count: usize,
 }
 
-/// Pure-data attribute snapshot of the embedding `<iframe>` element for a
-/// same-origin remote child `Tab` (`window.frameElement`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FrameElementInfo {
-    pub attrs: Vec<(String, String)>,
+/// Remote browsing-context navigation request queued by a `WindowProxy` / `Location`
+/// proxy (`location.href = ...`, `location.replace(...)`, `win.location = ...`).
+#[derive(Clone, Debug)]
+pub struct RemoteNav {
+    pub to: Endpoint,
+    pub url: Url,
+    pub replace: bool,
 }
 
 /// Host-facing navigation override for an `<iframe>` initiated by a child
@@ -74,6 +133,7 @@ pub struct FrameState {
     pub(crate) proxies: HashMap<Endpoint, ObjId>,
     pub(crate) location_proxies: HashMap<Endpoint, ObjId>,
     pub outbox: VecDeque<Message>,
+    pub nav_outbox: VecDeque<RemoteNav>,
     pub opaque: bool,
     pub forms_disabled: bool,
     pub host_managed: bool,
@@ -85,9 +145,8 @@ pub struct FrameState {
     pub top_frames: Vec<FrameEntry>,
     pub parent_frames_synced: bool,
     pub child_frame_counts: HashMap<NodeId, usize>,
-    pub frame_element_info: Option<FrameElementInfo>,
+    pub(crate) parent_frame_node: Option<NodeId>,
     pub(crate) frame_element_proxy: Option<ObjId>,
-    pub(crate) frame_element_node: Option<NodeId>,
     pub written_docs: HashMap<NodeId, (u64, String)>,
     pub write_seq: u64,
     pub nav_overrides: HashMap<NodeId, (u64, FrameNav)>,
@@ -138,6 +197,7 @@ impl TargetOrigin {
 pub struct Message {
     pub to: Endpoint,
     pub from_realm: u16,
+    pub source_path: FramePath,
     data: crate::structured::Snapshot,
     ports: Vec<crate::channels::TransferredPort>,
     origin: String,
@@ -359,6 +419,7 @@ fn post(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal>
     rt.frames.outbox.push_back(Message {
         to,
         from_realm: rt.realms.caller,
+        source_path: FramePath::default(),
         data,
         ports,
         origin: sender,
@@ -422,6 +483,14 @@ fn encode_endpoint(rt: &mut JsRuntime, handler: ObjId, ep: Endpoint) {
         Endpoint::Child(n) => (3.0, n.0 as f64),
         Endpoint::Sibling(n) => (4.0, n.0 as f64),
         Endpoint::TopChild(n) => (5.0, n.0 as f64),
+        Endpoint::RemotePath(path) => {
+            rt.set_hidden(handler, "__ep_kind", JsVal::Number(6.0));
+            rt.set_hidden(handler, "__ep_id", JsVal::Number(path.len as f64));
+            for (i, key) in ["__ep_p0", "__ep_p1", "__ep_p2", "__ep_p3"].iter().enumerate() {
+                rt.set_hidden(handler, key, JsVal::Number(path.nodes[i].0 as f64));
+            }
+            return;
+        }
     };
     rt.set_hidden(handler, "__ep_kind", JsVal::Number(kind));
     rt.set_hidden(handler, "__ep_id", JsVal::Number(id));
@@ -442,8 +511,139 @@ fn decode_endpoint(rt: &JsRuntime, handler: ObjId) -> Option<Endpoint> {
         3 => Endpoint::Child(id),
         4 => Endpoint::Sibling(id),
         5 => Endpoint::TopChild(id),
+        6 => {
+            let mut nodes = [NodeId(0); 4];
+            for (i, key) in ["__ep_p0", "__ep_p1", "__ep_p2", "__ep_p3"].iter().enumerate() {
+                if let Some(JsVal::Number(n)) = rt.heap[handler.0].props.get(*key).map(|s| &s.value) {
+                    nodes[i] = NodeId(*n as usize);
+                }
+            }
+            Endpoint::RemotePath(FramePath {
+                nodes,
+                len: (id.0 as u8).min(4),
+            })
+        }
         _ => return None,
     })
+}
+
+pub fn schedule_child_nav(rt: &mut JsRuntime, frame: NodeId, url: Url) {
+    crate::realms::detach_frame_realm(rt, frame);
+    rt.frames.nav_seq = rt.frames.nav_seq.wrapping_add(1).max(1);
+    let seq = rt.frames.nav_seq;
+    let restricted = rt.frames.opaque
+        || !crate::realms::sandbox_allows(&rt.doc, frame, "allow-same-origin")
+        || !matches!(url.scheme.as_str(), "http" | "https")
+        || !rt.base_url.same_origin(&url);
+    rt.frames
+        .nav_overrides
+        .insert(frame, (seq, FrameNav::Url(url, None)));
+    if restricted {
+        rt.frames.restricted.insert(frame);
+    } else {
+        rt.frames.restricted.remove(&frame);
+    }
+    rt.doc.mark_dirty();
+}
+
+fn schedule_remote_navigation(
+    rt: &mut JsRuntime,
+    ep: Endpoint,
+    raw_url: &str,
+    replace: bool,
+) -> Result<(), JsVal> {
+    let trimmed = raw_url.trim();
+    if trimmed
+        .as_bytes()
+        .get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"javascript:"))
+    {
+        return Err(security_error(rt));
+    }
+    let resolved = Url::parse_web(trimmed, Some(&rt.document_base_url))
+        .map_err(|_| throw_dom_exception(rt, 12, "SyntaxError"))?;
+    if resolved.scheme.eq_ignore_ascii_case("javascript") {
+        return Err(security_error(rt));
+    }
+    match ep {
+        Endpoint::Local => {
+            rt.pending_navigation = Some(resolved.to_string());
+            rt.replace_navigation = replace;
+        }
+        Endpoint::Child(frame) => {
+            schedule_child_nav(rt, frame, resolved);
+        }
+        Endpoint::Parent
+        | Endpoint::Top
+        | Endpoint::Sibling(_)
+        | Endpoint::TopChild(_)
+        | Endpoint::RemotePath(_) => {
+            if rt.frames.nav_outbox.len() < 64 {
+                rt.frames.nav_outbox.push_back(RemoteNav {
+                    to: ep,
+                    url: resolved,
+                    replace,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn location_endpoint_for_this(rt: &JsRuntime, this: &JsVal) -> Option<Endpoint> {
+    let JsVal::Object(obj) = this else {
+        return None;
+    };
+    rt.frames
+        .location_proxies
+        .iter()
+        .find_map(|(&ep, &id)| (id == *obj).then_some(ep))
+}
+
+fn remote_location_replace(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let ep = location_endpoint_for_this(rt, &this)
+        .ok_or_else(|| rt.throw_str("TypeError: Illegal invocation"))?;
+    let Some(val) = args.first() else {
+        return Err(rt.throw_str("TypeError: 1 argument required, but only 0 present."));
+    };
+    let raw = rt.val_to_string(val);
+    schedule_remote_navigation(rt, ep, &raw, true)?;
+    Ok(JsVal::Undefined)
+}
+
+fn remote_location_assign(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let ep = location_endpoint_for_this(rt, &this)
+        .ok_or_else(|| rt.throw_str("TypeError: Illegal invocation"))?;
+    if ep != Endpoint::Parent || same_origin_parent(rt).is_none() {
+        return Err(security_error(rt));
+    }
+    let Some(val) = args.first() else {
+        return Err(rt.throw_str("TypeError: 1 argument required, but only 0 present."));
+    };
+    let raw = rt.val_to_string(val);
+    schedule_remote_navigation(rt, ep, &raw, false)?;
+    Ok(JsVal::Undefined)
+}
+
+fn remote_location_reload(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let ep = location_endpoint_for_this(rt, &this)
+        .ok_or_else(|| rt.throw_str("TypeError: Illegal invocation"))?;
+    if ep == Endpoint::Parent
+        && let Some(p) = same_origin_parent(rt)
+        && let Ok(mut outer) = p.try_borrow_mut()
+    {
+        outer.pending_reload = true;
+        return Ok(JsVal::Undefined);
+    }
+    Err(security_error(rt))
+}
+
+fn remote_location_set_href(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let ep = location_endpoint_for_this(rt, &this)
+        .ok_or_else(|| rt.throw_str("TypeError: Illegal invocation"))?;
+    let raw = rt.val_to_string(args.first().unwrap_or(&JsVal::Undefined));
+    schedule_remote_navigation(rt, ep, &raw, false)?;
+    Ok(JsVal::Undefined)
 }
 
 fn location_proxy(rt: &mut JsRuntime, ep: Endpoint) -> JsVal {
@@ -513,14 +713,20 @@ fn remote_location_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Resul
             "toString" => {
                 return cached_method(rt, handler, "__toString", "toString", remote_location_to_string);
             }
-            "replace" => return cached_method(rt, handler, "__replace", "replace", noop_window_method),
-            "assign" => return cached_method(rt, handler, "__assign", "assign", noop_window_method),
-            "reload" => return cached_method(rt, handler, "__reload", "reload", noop_window_method),
+            "replace" => {
+                return cached_method(rt, handler, "__replace", "replace", remote_location_replace);
+            }
+            "assign" => {
+                return cached_method(rt, handler, "__assign", "assign", remote_location_assign);
+            }
+            "reload" => {
+                return cached_method(rt, handler, "__reload", "reload", remote_location_reload);
+            }
             _ => return Ok(JsVal::Undefined),
         }
     }
     if key == "replace" {
-        return cached_method(rt, handler, "__replace", "replace", noop_window_method);
+        return cached_method(rt, handler, "__replace", "replace", remote_location_replace);
     }
     if is_cross_origin_fallback_key(&key) {
         return Ok(JsVal::Undefined);
@@ -528,9 +734,15 @@ fn remote_location_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Resul
     Err(security_error(rt))
 }
 
-fn remote_location_set(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+fn remote_location_set(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Err(security_error(rt));
+    };
+    let ep = decode_endpoint(rt, handler).ok_or_else(|| security_error(rt))?;
     let key = trap_key(rt, args.get(1));
     if key == "href" {
+        let raw = rt.val_to_string(args.get(2).unwrap_or(&JsVal::Undefined));
+        schedule_remote_navigation(rt, ep, &raw, false)?;
         return Ok(JsVal::Bool(true));
     }
     Err(security_error(rt))
@@ -580,7 +792,7 @@ fn remote_location_gopd(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Resu
     }
     if key == "href" {
         let d = rt.alloc_plain_obj();
-        let setter = rt.alloc_native_fn("set href", noop_window_method);
+        let setter = rt.alloc_native_fn("set href", remote_location_set_href);
         rt.set_prop_raw(d, "get", JsVal::Undefined);
         rt.set_prop_raw(d, "set", JsVal::Object(setter));
         rt.set_prop_raw(d, "enumerable", JsVal::Bool(false));
@@ -683,6 +895,20 @@ fn remote_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
                     };
                     proxy(rt, top_ep)
                 }
+                Endpoint::RemotePath(path) => {
+                    if path.len <= 1 {
+                        let top_ep = if rt.frames.depth <= 1 {
+                            Endpoint::Parent
+                        } else {
+                            Endpoint::Top
+                        };
+                        proxy(rt, top_ep)
+                    } else if path.len == 2 {
+                        proxy(rt, Endpoint::TopChild(path.nodes[0]))
+                    } else {
+                        proxy(rt, Endpoint::RemotePath(path.parent_prefix().unwrap()))
+                    }
+                }
                 _ => proxy_val,
             });
         }
@@ -776,6 +1002,8 @@ fn remote_window_set(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
     let key = trap_key(rt, args.get(1));
     let val = args.get(2).cloned().unwrap_or(JsVal::Undefined);
     if key == "location" {
+        let raw = rt.val_to_string(&val);
+        schedule_remote_navigation(rt, ep, &raw, false)?;
         return Ok(JsVal::Bool(true));
     }
     if ep == Endpoint::Parent
@@ -1110,19 +1338,21 @@ fn frame_window_set(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
     let JsVal::Object(handler) = this else { return Ok(JsVal::Bool(false)) };
     let Some(frame) = current_frame(rt, handler) else { return Ok(JsVal::Bool(false)) };
     let key = trap_key(rt, args.get(1));
+    let val = args.get(2).cloned().unwrap_or(JsVal::Undefined);
+    if key == "location" {
+        let raw = rt.val_to_string(&val);
+        schedule_remote_navigation(rt, Endpoint::Child(frame), &raw, false)?;
+        return Ok(JsVal::Bool(true));
+    }
     if rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame) {
-        if key == "location" {
-            return Ok(JsVal::Bool(true));
-        }
         return Err(security_error(rt));
     }
     let Some(JsVal::Object(target)) = args.first() else {
         return Ok(JsVal::Bool(true));
     };
-    let val = args.get(2).cloned().unwrap_or(JsVal::Undefined);
     if matches!(
         key.as_str(),
-        "window" | "self" | "frames" | "top" | "parent" | "closed" | "postMessage" | "document" | "location"
+        "window" | "self" | "frames" | "top" | "parent" | "closed" | "postMessage" | "document"
     ) {
         return Ok(JsVal::Bool(true));
     }
@@ -1477,47 +1707,231 @@ fn child_window_proxy(rt: &mut JsRuntime, frame: NodeId) -> JsVal {
     JsVal::Object(win)
 }
 
-fn sync_frame_element_attrs(doc: &mut Document, nid: NodeId, info: &FrameElementInfo) {
-    if let Some(el) = doc.as_element_mut(nid) {
-        el.attributes.clear();
-        el.id = None;
-        for (k, v) in &info.attrs {
-            if k.eq_ignore_ascii_case("id") {
-                el.id = Some(v.clone());
-            }
-            el.attributes.push((k.clone(), v.clone()));
-        }
-        el.attribute_generation = el.attribute_generation.wrapping_add(1);
+fn frame_element_call_parent_method(
+    rt: &mut JsRuntime,
+    name: JsVal,
+    args: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let Some(frame_id) = rt.frames.parent_frame_node else {
+        return Err(security_error(rt));
+    };
+    let Some(p) = same_origin_parent(rt) else {
+        return Err(security_error(rt));
+    };
+    let JsVal::Str(method) = name else {
+        return Err(rt.throw_str("TypeError: Invalid frameElement method"));
+    };
+    let mut parent = p
+        .try_borrow_mut()
+        .map_err(|_| rt.throw_str("InvalidStateError: Parent is busy"))?;
+    let el_val = wrap_dom_node(&mut parent, frame_id);
+    let func_val = parent
+        .get_prop(&el_val, method.as_ref())
+        .map_err(|err| rt.throw_str(parent.format_console_val(&err, 0)))?;
+    let JsVal::Object(func_id) = func_val else {
+        return Err(rt.throw_str("TypeError: frameElement method unavailable"));
+    };
+    let mut limit = 1_048_576;
+    let mut params = Vec::with_capacity(args.len());
+    for v in args {
+        let data = copy_data(rt, v, 0, &mut limit, &mut HashSet::new())
+            .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))?;
+        params.push(restore(&mut parent, data));
     }
+    let result = parent
+        .call_function(func_id, el_val, &params)
+        .map_err(|err| rt.throw_str(parent.format_console_val(&err, 0)))?;
+    let data = copy_data(&parent, &result, 0, &mut limit, &mut HashSet::new())
+        .unwrap_or(Data::Undefined);
+    Ok(restore(rt, data))
+}
+
+fn frame_element_bound_method(
+    rt: &mut JsRuntime,
+    handler: ObjId,
+    method: &str,
+) -> Result<JsVal, JsVal> {
+    if let Ok(JsVal::Object(methods)) = rt.get_prop(&JsVal::Object(handler), "__methods")
+        && let Some(slot) = rt.heap[methods.0].props.get(method)
+    {
+        return Ok(slot.value.clone());
+    }
+    let bound = rt.with_realm(0, |rt| {
+        let target = rt.alloc_native_fn("HTMLIFrameElement", frame_element_call_parent_method);
+        rt.alloc_obj(
+            Some(rt.function_proto),
+            ObjectKind::Function(JsFunction::bound(target, JsVal::str(method), Vec::new())),
+        )
+    });
+    if let Ok(JsVal::Object(methods)) = rt.get_prop(&JsVal::Object(handler), "__methods") {
+        rt.set_prop_raw(methods, method, JsVal::Object(bound));
+    }
+    Ok(JsVal::Object(bound))
+}
+
+fn is_frame_element_method(key: &str) -> bool {
+    matches!(
+        key,
+        "getAttribute"
+            | "setAttribute"
+            | "removeAttribute"
+            | "hasAttribute"
+            | "toggleAttribute"
+            | "getAttributeNames"
+            | "remove"
+            | "matches"
+            | "getBoundingClientRect"
+            | "focus"
+            | "blur"
+    )
+}
+
+fn is_frame_element_bridged_prop(key: &str) -> bool {
+    matches!(
+        key,
+        "tagName"
+            | "nodeName"
+            | "localName"
+            | "nodeType"
+            | "namespaceURI"
+            | "id"
+            | "name"
+            | "src"
+            | "srcdoc"
+            | "allow"
+            | "allowFullscreen"
+            | "className"
+            | "title"
+            | "width"
+            | "height"
+            | "tabIndex"
+            | "isConnected"
+            | "referrerPolicy"
+            | "loading"
+            | "scrolling"
+            | "frameBorder"
+            | "innerHTML"
+            | "outerHTML"
+            | "textContent"
+            | "clientWidth"
+            | "clientHeight"
+            | "offsetWidth"
+            | "offsetHeight"
+            | "scrollWidth"
+            | "scrollHeight"
+    )
+}
+
+fn frame_element_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Err(security_error(rt));
+    };
+    let key = trap_key(rt, args.get(1));
+    match key.as_str() {
+        "contentWindow" => return Ok(JsVal::Object(rt.global_obj)),
+        "contentDocument" => return Ok(JsVal::Object(rt.realms.main_doc_obj())),
+        _ => {}
+    }
+    if is_frame_element_method(&key) {
+        return frame_element_bound_method(rt, handler, &key);
+    }
+    if is_frame_element_bridged_prop(&key)
+        && let Some(frame_id) = rt.frames.parent_frame_node
+        && let Some(p) = same_origin_parent(rt)
+        && let Ok(mut parent) = p.try_borrow_mut()
+    {
+        let el_val = wrap_dom_node(&mut parent, frame_id);
+        let val = parent
+            .get_prop(&el_val, &key)
+            .map_err(|err| rt.throw_str(parent.format_console_val(&err, 0)))?;
+        let mut limit = 1_048_576;
+        if let Some(data) = copy_data(&parent, &val, 0, &mut limit, &mut HashSet::new()) {
+            drop(parent);
+            return Ok(restore(rt, data));
+        }
+        return Ok(JsVal::Undefined);
+    }
+    if let Some(JsVal::Object(target)) = args.first() {
+        return rt.get_prop(&JsVal::Object(*target), &key);
+    }
+    Ok(JsVal::Undefined)
+}
+
+fn frame_element_set(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let key = trap_key(rt, args.get(1));
+    let val = args.get(2).cloned().unwrap_or(JsVal::Undefined);
+    if is_frame_element_bridged_prop(&key) {
+        let Some(frame_id) = rt.frames.parent_frame_node else {
+            return Err(security_error(rt));
+        };
+        let Some(p) = same_origin_parent(rt) else {
+            return Err(security_error(rt));
+        };
+        let mut parent = p
+            .try_borrow_mut()
+            .map_err(|_| rt.throw_str("InvalidStateError: Parent is busy"))?;
+        let mut limit = 1_048_576;
+        let data = copy_data(rt, &val, 0, &mut limit, &mut HashSet::new())
+            .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))?;
+        let restored = restore(&mut parent, data);
+        let el_val = wrap_dom_node(&mut parent, frame_id);
+        parent
+            .set_prop(&el_val, &key, restored)
+            .map_err(|err| rt.throw_str(parent.format_console_val(&err, 0)))?;
+        return Ok(JsVal::Bool(true));
+    }
+    if let Some(JsVal::Object(target)) = args.first() {
+        rt.set_prop_raw(*target, &key, val);
+    }
+    Ok(JsVal::Bool(true))
+}
+
+fn frame_element_has(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let key = trap_key(rt, args.get(1));
+    if matches!(key.as_str(), "contentWindow" | "contentDocument")
+        || is_frame_element_method(&key)
+        || is_frame_element_bridged_prop(&key)
+    {
+        return Ok(JsVal::Bool(true));
+    }
+    if let Some(JsVal::Object(target)) = args.first() {
+        return rt.has_property(*target, &key).map(JsVal::Bool);
+    }
+    Ok(JsVal::Bool(false))
 }
 
 fn get_frame_element(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
-    if rt.frames.opaque || !rt.frames.same_origin_parent {
+    if rt.frames.opaque || !rt.frames.same_origin_parent || rt.frames.parent_frame_node.is_none() {
         return Ok(JsVal::Null);
     }
     if let Some(id) = rt.frames.frame_element_proxy {
         return Ok(JsVal::Object(id));
     }
-    let attrs = rt
-        .frames
-        .frame_element_info
-        .as_ref()
-        .map(|i| i.attrs.clone())
-        .unwrap_or_default();
-    let nid = rt.doc.create_element("iframe", Namespace::Html, attrs);
-    let wrapped = wrap_dom_node(rt, nid);
-    if let JsVal::Object(obj) = wrapped {
-        rt.set_prop_raw(obj, "contentWindow", JsVal::Object(rt.global_obj));
-        rt.set_prop_raw(
-            obj,
-            "contentDocument",
-            JsVal::Object(rt.realms.main_doc_obj()),
-        );
-        rt.frames.frame_element_node = Some(nid);
-        rt.frames.frame_element_proxy = Some(obj);
-        return Ok(JsVal::Object(obj));
-    }
-    Ok(JsVal::Null)
+    let obj = rt.with_realm(0, |rt| {
+        let proto = rt
+            .dom_interfaces
+            .get("HTMLIFrameElement")
+            .copied()
+            .unwrap_or(rt.dom_proto);
+        let target = rt.alloc_obj(Some(proto), ObjectKind::Ordinary);
+        let handler = rt.alloc_plain_obj();
+        let methods = rt.alloc_plain_obj();
+        rt.set_hidden(handler, "__methods", JsVal::Object(methods));
+        rt.set_native_method(handler, "get", frame_element_get);
+        rt.set_native_method(handler, "set", frame_element_set);
+        rt.set_native_method(handler, "has", frame_element_has);
+        rt.set_native_method(handler, "getPrototypeOf", |rt, _, _| {
+            let p = rt
+                .dom_interfaces
+                .get("HTMLIFrameElement")
+                .copied()
+                .unwrap_or(rt.dom_proto);
+            Ok(JsVal::Object(p))
+        });
+        rt.alloc_obj(Some(proto), ObjectKind::Proxy { target, handler })
+    });
+    rt.frames.frame_element_proxy = Some(obj);
+    Ok(JsVal::Object(obj))
 }
 
 pub fn embedded(
@@ -1526,11 +1940,13 @@ pub fn embedded(
     opaque: bool,
     disable_forms: bool,
     frame_name: &str,
+    parent_frame_node: NodeId,
 ) {
     rt.frames.depth = depth;
     rt.frames.opaque = opaque;
     rt.frames.forms_disabled = disable_forms;
     rt.frames.frame_name = frame_name.to_owned();
+    rt.frames.parent_frame_node = Some(parent_frame_node);
     rt.realms.set_main_depth(depth.min(u8::MAX as usize) as u8);
     let parent = proxy(rt, Endpoint::Parent);
     let top = if depth <= 1 {
@@ -1551,23 +1967,13 @@ pub fn sync_remote_state(
     parent_frames: Vec<FrameEntry>,
     top_frames: Vec<FrameEntry>,
     same_origin_parent: bool,
-    frame_element_info: Option<FrameElementInfo>,
 ) {
     rt.frames.parent_frames = parent_frames;
     rt.frames.top_frames = top_frames;
     rt.frames.parent_frames_synced = true;
     rt.frames.same_origin_parent = same_origin_parent && !rt.frames.opaque;
     if !rt.frames.same_origin_parent {
-        rt.frames.frame_element_info = None;
         rt.frames.frame_element_proxy = None;
-        rt.frames.frame_element_node = None;
-    } else if let Some(info) = frame_element_info {
-        if let Some(nid) = rt.frames.frame_element_node
-            && rt.frames.frame_element_info.as_ref() != Some(&info)
-        {
-            sync_frame_element_attrs(&mut rt.doc, nid, &info);
-        }
-        rt.frames.frame_element_info = Some(info);
     }
 }
 

@@ -610,8 +610,9 @@ fn main_doc_document_write_scripts_inline_scope_and_script_warnings() {
                     window.__writeSeq = [];
                     document.write('<p class="w">1</p><script>window.__writeSeq.push("inline1");<\/script><script src="/written.js"><\/script>');
                     document.write('<p class="w">2</p><script>document.write(\'<p class="w">2a</p>\'); document.write(\'<p class="w">2b</p>\');<\/script>');
-                    document.writeln('<p class="w">3</p><script>window.__writeSeq.push("inline2");<\/script>');
+                    document.writeln('<p class="w">3</p><script>window.__writeSeq.push("inline2"); window.__depCalc = window.__fromWritten + 1;<\/script>');
                 </script>
+                <script>window.__writeSeq.push("after-parser");</script>
                 <script src="/missing-404.js"></script>
                 <script src="https://blocked.invalid/csp.js"></script>
                 <form id="fm">
@@ -628,7 +629,7 @@ fn main_doc_document_write_scripts_inline_scope_and_script_warnings() {
             "/written.js" => response(
                 "200 OK",
                 "Content-Type: application/javascript\r\n",
-                "window.__writeSeq.push('ext-written');",
+                "window.__fromWritten = 41; window.__writeSeq.push('ext-written');",
             ),
             "/missing-404.js" => response("404 Not Found", "Content-Type: text/plain\r\n", "not found"),
             "/favicon.ico" => response("204 No Content", "", ""),
@@ -641,8 +642,9 @@ fn main_doc_document_write_scripts_inline_scope_and_script_warnings() {
 
     assert_eq!(
         page.eval("window.__writeSeq.join(',')"),
-        "inline1,inline2,ext-written"
+        "inline1,ext-written,inline2,after-parser"
     );
+    assert_eq!(page.eval("String(window.__depCalc)"), "42");
     assert_eq!(
         page.eval("Array.from(document.querySelectorAll('.w')).map(e => e.textContent).join(',')"),
         "1,2,2a,2b,3"
@@ -1235,4 +1237,168 @@ fn codex_regressions_same_origin_nav_define_delete_broadcast_fairness_and_three_
         "second"
     );
     srv.join().unwrap();
+}
+
+#[test]
+fn codex_round2_remote_location_nav_bridged_frame_element_and_topchild_reply_path() {
+    // 1. Cross-origin remote Location writes (`location.href = ...`, `location.replace(...)`)
+    //    must genuinely navigate the child frame.
+    // 2. Same-origin `window.frameElement` must bridge to the ACTUAL parent `<iframe>` element
+    //    (`setAttribute('data-mut', ...)` + `setAttribute('src', ...)` + `remove()`).
+    // 3. Relayed `TopChild` message from nested child `B` (inside `A`) to top-level sibling `D`
+    //    must preserve `B`'s identity so `D`'s `e.source.postMessage(...)` delivers back to `B`, not `A`.
+    let (other_origin, other_srv) = server(3, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/xo1" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><script>parent.postMessage('xo:1', '*');</script>",
+            ),
+            "/xo2" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><script>parent.postMessage('xo:2', '*');</script>",
+            ),
+            "/xo3" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><script>parent.postMessage('xo:3', '*');</script>",
+            ),
+            other => panic!("unexpected other path: {other}"),
+        }
+    });
+
+    let other_clone = other_origin.clone();
+    let (base, root_srv) = server(7, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!(
+                    r#"<!doctype html><body>
+                    <iframe id="xo" name="xo" src="{other_clone}/xo1"></iframe>
+                    <iframe id="fe" name="fe" src="/fe1"></iframe>
+                    <iframe id="fd" name="D" src="/d"></iframe>
+                    <script>
+                    window.__xoLog = [];
+                    window.__feLog = [];
+                    window.__aStray = 0;
+                    window.__bReply = '';
+                    window.__dSrcNotA = false;
+                    window.addEventListener('message', e => {{
+                        if (e.data === 'd-ready') {{
+                            const fa = document.createElement('iframe');
+                            fa.id = 'fa';
+                            fa.name = 'A';
+                            fa.src = '/a';
+                            document.body.appendChild(fa);
+                        }} else if (typeof e.data === 'string' && e.data.startsWith('xo:')) {{
+                            window.__xoLog.push(e.data);
+                        }} else if (typeof e.data === 'string' && e.data.startsWith('fe:')) {{
+                            window.__feLog.push(e.data);
+                        }} else if (e.data && e.data.aStray) {{
+                            window.__aStray += 1;
+                        }} else if (e.data && e.data.bReply) {{
+                            window.__bReply = e.data.bReply;
+                        }} else if (e.data && e.data.dSrcNotA) {{
+                            window.__dSrcNotA = e.data.dSrcNotA === 'true';
+                        }}
+                    }});
+                    </script></body>"#
+                ),
+            ),
+            "/fe1" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                window.frameElement.setAttribute('data-mut', 'from-child');
+                window.frameElement.setAttribute('src', '/fe2');
+                parent.postMessage('fe:1', '*');
+                </script>"#,
+            ),
+            "/fe2" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                const wasConn = window.frameElement.isConnected;
+                const mutAttr = window.frameElement.getAttribute('data-mut');
+                window.frameElement.remove();
+                const afterConn = window.frameElement.isConnected;
+                parent.postMessage('fe:2:' + wasConn + ':' + mutAttr + ':' + afterConn, '*');
+                </script>"#,
+            ),
+            "/a" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>
+                <iframe id="fb" name="B" src="/b"></iframe>
+                <script>
+                window.addEventListener('message', e => {
+                    if (e.data === 'pong-from-D') window.top.postMessage({ aStray: true }, '*');
+                });
+                </script></body>"#,
+            ),
+            "/b" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                window.addEventListener('message', e => {
+                    if (e.data === 'pong-from-D') {
+                        const srcIsD = (e.source === window.top.frames['D']);
+                        window.top.postMessage({ bReply: 'B-got-pong:' + srcIsD }, '*');
+                    }
+                });
+                window.top.frames['D'].postMessage('ping-from-B', '*');
+                </script>"#,
+            ),
+            "/d" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                window.addEventListener('message', e => {
+                    if (e.data === 'ping-from-B') {
+                        const notA = (e.source !== window.parent.frames['A'] && e.source !== window.parent);
+                        window.parent.postMessage({ dSrcNotA: String(notA) }, '*');
+                        e.source.postMessage('pong-from-D', '*');
+                    }
+                });
+                window.parent.postMessage('d-ready', '*');
+                </script>"#,
+            ),
+            "/favicon.ico" => response("204 No Content", "", ""),
+            other => panic!("unexpected root path: {other}"),
+        }
+    });
+
+    let mut page = Page::open_nowait(&format!("{base}/"));
+    page.wait_until(
+        "Boolean(window.__xoLog.includes('xo:1') && window.__feLog.some(s => s.startsWith('fe:2:')) && window.__bReply)",
+        "true",
+        Duration::from_secs(6),
+    );
+    // Verify frameElement.remove() genuinely removed `#fe` from the parent DOM!
+    assert_eq!(page.eval("String(document.getElementById('fe') === null)"), "true");
+    assert_eq!(
+        page.eval("window.__feLog.find(s => s.startsWith('fe:2:'))"),
+        "fe:2:true:from-child:false"
+    );
+    // Verify TopChild relay reply reached B (with e.source === top.frames['D']) and NOT A!
+    assert_eq!(page.eval("String(window.__dSrcNotA)"), "true");
+    assert_eq!(page.eval("window.__bReply"), "B-got-pong:true");
+    assert_eq!(page.eval("String(window.__aStray)"), "0");
+
+    // Verify cross-origin location.href = ... and location.replace(...) both navigate!
+    page.eval(&format!(
+        "document.getElementById('xo').contentWindow.location.href = '{other_origin}/xo2';"
+    ));
+    page.wait_until("String(window.__xoLog.includes('xo:2'))", "true", Duration::from_secs(5));
+    page.eval(&format!(
+        "document.getElementById('xo').contentWindow.location.replace('{other_origin}/xo3');"
+    ));
+    page.wait_until("String(window.__xoLog.includes('xo:3'))", "true", Duration::from_secs(5));
+
+    other_srv.join().unwrap();
+    root_srv.join().unwrap();
 }

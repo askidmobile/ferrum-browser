@@ -3975,6 +3975,48 @@ pub(crate) fn run_parsed_subdoc_scripts(
     advance_child_parser_scripts(rt, realm)
 }
 
+/// Prepend parser-blocking classic scripts inserted via `document.write()` in an
+/// in-heap child realm so subsequent inline scripts wait for preceding written
+/// external `<script src>` dependencies.
+pub(crate) fn queue_child_written_scripts(
+    rt: &mut JsRuntime,
+    realm: RealmId,
+    scripts: Vec<(NodeId, bool)>,
+) {
+    if scripts.is_empty() || !rt.realms.is_active(realm) {
+        return;
+    }
+    let awaiting = {
+        let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) else {
+            return;
+        };
+        for (nid, is_external) in scripts.into_iter().rev() {
+            let item = if is_external {
+                ChildParserScript::External(nid)
+            } else {
+                ChildParserScript::Inline(nid)
+            };
+            slot.meta.pending_parser_scripts.push_front(item);
+        }
+        slot.meta.awaiting_script.is_some()
+    };
+    if !awaiting {
+        let _ = advance_child_parser_scripts(rt, realm);
+    }
+}
+
+/// Returns whether `realm` currently has a pending or awaiting parser-blocking
+/// script (so newly written inline scripts must queue behind it rather than run early).
+pub(crate) fn child_has_blocking_parser_script(rt: &JsRuntime, realm: RealmId) -> bool {
+    rt.realms.meta(realm).is_some_and(|m| {
+        m.active
+            && (m.awaiting_script.is_some()
+                || m.pending_parser_scripts
+                    .iter()
+                    .any(|s| matches!(s, ChildParserScript::External(_))))
+    })
+}
+
 /// Advances a child realm's parser script queue until either all scripts finish
 /// (returning `true`) or a blocking external `<script src>` / deferred module is
 /// pending (returning `false`).

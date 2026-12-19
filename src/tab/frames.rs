@@ -209,7 +209,6 @@ pub(super) struct Context {
     pub src_origin: Option<String>,
     pub initial_parent_frames: Vec<bridge::FrameEntry>,
     pub initial_top_frames: Vec<bridge::FrameEntry>,
-    pub initial_frame_element: Option<bridge::FrameElementInfo>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct InheritPolicy {
@@ -460,7 +459,7 @@ impl Tab {
         } else {
             client.cookies = client.cookies.for_top_level(&self.url);
         }
-        let (frame_name, container_allow, container_allow_fullscreen, initial_frame_element) = self
+        let (frame_name, container_allow, container_allow_fullscreen) = self
             .js
             .as_ref()
             .and_then(|js| js.doc.as_element(id))
@@ -468,12 +467,9 @@ impl Tab {
                 let name = el.get_attr("name").unwrap_or("").to_owned();
                 let allow = el.get_attr("allow").map(str::to_owned);
                 let allow_fs = el.get_attr("allowfullscreen").is_some();
-                let info = bridge::FrameElementInfo {
-                    attrs: el.attributes.clone(),
-                };
-                (name, allow, allow_fs, Some(info))
+                (name, allow, allow_fs)
             })
-            .unwrap_or_else(|| (String::new(), None, false, None));
+            .unwrap_or_else(|| (String::new(), None, false));
         let src_origin = match &spec.source {
             Source::Remote(_, u) | Source::RemoteForm(_, u) => Some(u.web_origin()),
             _ => None,
@@ -527,7 +523,6 @@ impl Tab {
             src_origin: src_origin.clone(),
             initial_parent_frames,
             initial_top_frames,
-            initial_frame_element,
         });
         tab.frames.is_visual_mirror = is_visual_mirror;
         tab.frames.tree = self.frames.tree.clone();
@@ -1015,20 +1010,17 @@ impl Tab {
             let parent_entries = self.build_parent_frame_entries(parent_realm, id);
             let top_entries =
                 self.build_top_frame_entries(parent_realm, mirror_host, extra_depth, &parent_entries);
-            let (fe_info, container_allow, container_allow_fs) = self
+            let (container_allow, container_allow_fs) = self
                 .js
                 .as_ref()
                 .and_then(|js| js.doc.as_element(id))
                 .map(|el| {
                     (
-                        Some(bridge::FrameElementInfo {
-                            attrs: el.attributes.clone(),
-                        }),
                         el.get_attr("allow").map(str::to_owned),
                         el.get_attr("allowfullscreen").is_some(),
                     )
                 })
-                .unwrap_or((None, None, false));
+                .unwrap_or((None, false));
             let child_count = self
                 .frames
                 .children
@@ -1039,7 +1031,6 @@ impl Tab {
                 id,
                 parent_entries,
                 top_entries,
-                fe_info,
                 container_allow,
                 container_allow_fs,
                 child_count,
@@ -1049,7 +1040,6 @@ impl Tab {
             id,
             parent_entries,
             top_entries,
-            fe_info,
             container_allow,
             container_allow_fs,
             child_count,
@@ -1073,7 +1063,6 @@ impl Tab {
                 if let Some(ctx) = child.tab.frames.context.as_mut() {
                     ctx.initial_parent_frames = parent_entries.clone();
                     ctx.initial_top_frames = top_entries.clone();
-                    ctx.initial_frame_element = fe_info.clone();
                     ctx.container_allow = container_allow;
                     ctx.container_allow_fullscreen = container_allow_fs;
                 }
@@ -1083,10 +1072,77 @@ impl Tab {
                         parent_entries,
                         top_entries,
                         same_origin_parent,
-                        same_origin_parent.then_some(fe_info).flatten(),
                     );
                 }
             }
+        }
+    }
+
+    fn deliver_along_path(
+        &mut self,
+        mut target_path: bridge::FramePath,
+        source_path: bridge::FramePath,
+        msg: Message,
+    ) {
+        let Some(next_id) = target_path.pop_front() else {
+            return;
+        };
+        if let Some(child) = self.frames.children.get_mut(&next_id)
+            && !child.is_visual_mirror()
+        {
+            if target_path.is_empty() {
+                let parent_realm = child.parent_realm;
+                let source_ep = if source_path.is_empty() {
+                    Endpoint::Top
+                } else if source_path.len == 1 {
+                    Endpoint::TopChild(source_path.nodes[0])
+                } else {
+                    Endpoint::RemotePath(source_path)
+                };
+                child.tab.with_parent_in_realm(parent_realm, &mut self.js, |tab| {
+                    if let Some(rt) = &mut tab.js {
+                        bridge::deliver(rt, source_ep, msg);
+                    }
+                });
+            } else {
+                child.tab.deliver_along_path(target_path, source_path, msg);
+            }
+        } else if target_path.is_empty()
+            && let Some(target_realm) = self
+                .js
+                .as_ref()
+                .and_then(|js| bridge::active_realm_for_frame(js, next_id))
+        {
+            let source_ep = if source_path.is_empty() {
+                Endpoint::Local
+            } else if source_path.len == 1 {
+                Endpoint::Child(source_path.nodes[0])
+            } else {
+                Endpoint::RemotePath(source_path)
+            };
+            if let Some(js) = self.js.as_mut()
+                && let Some(prev) = js.enter_active_realm(target_realm)
+            {
+                bridge::deliver(js, source_ep, msg);
+                js.leave_realm(prev);
+            }
+        }
+    }
+
+    fn navigate_along_path(&mut self, mut target_path: bridge::FramePath, url: Url) {
+        let Some(next_id) = target_path.pop_front() else {
+            return;
+        };
+        if target_path.is_empty() {
+            if let Some(js) = self.js.as_mut() {
+                bridge::schedule_child_nav(js, next_id, url);
+            }
+            return;
+        }
+        if let Some(child) = self.frames.children.get_mut(&next_id)
+            && !child.is_visual_mirror()
+        {
+            child.tab.navigate_along_path(target_path, url);
         }
     }
 
@@ -1099,14 +1155,20 @@ impl Tab {
         // Drain only the current batch. Messages sent from listeners are tasks
         // for a later turn and must not recursively invoke the receiver.
         let mut inbox: Vec<(u16, Endpoint, Message)> = Vec::new();
-        let mut sibling_msgs: Vec<(NodeId, NodeId, Message)> = Vec::new();
+        let mut sibling_msgs: Vec<(Endpoint, NodeId, Message)> = Vec::new();
+        let mut path_msgs: Vec<(bridge::FramePath, bridge::FramePath, Message)> = Vec::new();
+        let mut path_navs: Vec<(bridge::FramePath, Url)> = Vec::new();
         for message in std::mem::take(&mut js.frames.outbox) {
             match message.to {
                 Endpoint::Local => inbox.push((0, Endpoint::Local, message)),
+                Endpoint::RemotePath(path) if self.frames.context.is_none() => {
+                    path_msgs.push((path, bridge::FramePath::default(), message));
+                }
                 Endpoint::Parent
                 | Endpoint::Top
                 | Endpoint::Sibling(_)
-                | Endpoint::TopChild(_) => {
+                | Endpoint::TopChild(_)
+                | Endpoint::RemotePath(_) => {
                     self.js.as_mut().unwrap().frames.outbox.push_back(message)
                 }
                 Endpoint::Child(id) => {
@@ -1231,21 +1293,88 @@ impl Tab {
             }
             if let Some(rt) = &mut tab.js {
                 let batch = std::mem::take(&mut rt.frames.outbox);
-                for m in batch {
+                for mut m in batch {
                     match m.to {
                         Endpoint::Parent => inbox.push((parent_realm, Endpoint::Child(id), m)),
-                        Endpoint::Top if self.frames.context.is_none() => {
-                            inbox.push((0, Endpoint::Child(id), m))
+                        Endpoint::Top => {
+                            m.source_path.push_front(id);
+                            if self.frames.context.is_none() {
+                                let src = if m.source_path.len <= 1 {
+                                    Endpoint::Child(id)
+                                } else {
+                                    Endpoint::RemotePath(m.source_path)
+                                };
+                                inbox.push((0, src, m));
+                            } else {
+                                js.frames.outbox.push_back(m);
+                            }
                         }
-                        Endpoint::Top => js.frames.outbox.push_back(m),
                         Endpoint::Sibling(target_id) => {
-                            sibling_msgs.push((id, target_id, m));
+                            sibling_msgs.push((Endpoint::Sibling(id), target_id, m));
+                        }
+                        Endpoint::TopChild(target_id) => {
+                            m.source_path.push_front(id);
+                            if self.frames.context.is_none() {
+                                let src = if m.source_path.len <= 1 {
+                                    Endpoint::Sibling(id)
+                                } else {
+                                    Endpoint::RemotePath(m.source_path)
+                                };
+                                sibling_msgs.push((src, target_id, m));
+                            } else {
+                                js.frames.outbox.push_back(m);
+                            }
+                        }
+                        Endpoint::RemotePath(target_path) => {
+                            m.source_path.push_front(id);
+                            if self.frames.context.is_none() {
+                                let src_path = m.source_path;
+                                path_msgs.push((target_path, src_path, m));
+                            } else {
+                                js.frames.outbox.push_back(m);
+                            }
+                        }
+                        _ => rt.frames.outbox.push_back(m),
+                    }
+                }
+                let nav_batch = std::mem::take(&mut rt.frames.nav_outbox);
+                let allows_top_nav = child.spec.allows("allow-top-navigation");
+                for nav in nav_batch {
+                    match nav.to {
+                        Endpoint::Parent => {
+                            if parent_realm != 0 {
+                                if let Some((parent_frame, _)) =
+                                    bridge::frame_for_realm(js, parent_realm)
+                                {
+                                    bridge::schedule_child_nav(js, parent_frame, nav.url);
+                                }
+                            } else if self.frames.context.is_some() || allows_top_nav {
+                                js.pending_navigation = Some(nav.url.to_string());
+                                js.replace_navigation = nav.replace;
+                            }
+                        }
+                        Endpoint::Top => {
+                            if allows_top_nav {
+                                if self.frames.context.is_none() {
+                                    js.pending_navigation = Some(nav.url.to_string());
+                                    js.replace_navigation = nav.replace;
+                                } else {
+                                    js.frames.nav_outbox.push_back(nav);
+                                }
+                            }
+                        }
+                        Endpoint::Sibling(target_id) => {
+                            bridge::schedule_child_nav(js, target_id, nav.url);
                         }
                         Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
-                            sibling_msgs.push((id, target_id, m));
+                            bridge::schedule_child_nav(js, target_id, nav.url);
                         }
-                        Endpoint::TopChild(_) => js.frames.outbox.push_back(m),
-                        _ => rt.frames.outbox.push_back(m),
+                        Endpoint::TopChild(_) => js.frames.nav_outbox.push_back(nav),
+                        Endpoint::RemotePath(path) if self.frames.context.is_none() => {
+                            path_navs.push((path, nav.url));
+                        }
+                        Endpoint::RemotePath(_) => js.frames.nav_outbox.push_back(nav),
+                        _ => rt.frames.nav_outbox.push_back(nav),
                     }
                 }
             }
@@ -1309,8 +1438,8 @@ impl Tab {
             }
             self.needs_repaint = true;
         }
-        // Route sibling-to-sibling messages (`window.parent.frames[name].postMessage(...)`).
-        for (from_id, target_id, msg) in sibling_msgs {
+        // Route sibling-to-sibling and relayed TopChild messages.
+        for (source_ep, target_id, msg) in sibling_msgs {
             if let Some(target_child) = self.frames.children.get_mut(&target_id)
                 && !target_child.is_visual_mirror()
             {
@@ -1320,7 +1449,7 @@ impl Tab {
                     &mut self.js,
                     |tab| {
                         if let Some(rt) = &mut tab.js {
-                            bridge::deliver(rt, Endpoint::Sibling(from_id), msg);
+                            bridge::deliver(rt, source_ep, msg);
                         }
                     },
                 );
@@ -1329,8 +1458,19 @@ impl Tab {
                 .as_ref()
                 .and_then(|js| bridge::active_realm_for_frame(js, target_id))
             {
-                inbox.push((target_realm, Endpoint::Child(from_id), msg));
+                let in_heap_src = match source_ep {
+                    Endpoint::Sibling(fid) => Endpoint::Child(fid),
+                    other => other,
+                };
+                inbox.push((target_realm, in_heap_src, msg));
             }
+        }
+        // Deliver path-addressed replies and navigations down nested remote trees.
+        for (target_path, source_path, msg) in path_msgs {
+            self.deliver_along_path(target_path, source_path, msg);
+        }
+        for (target_path, url) in path_navs {
+            self.navigate_along_path(target_path, url);
         }
         for host_id in dirty_mirrors {
             if let Some(host) = self.frames.children.get_mut(&host_id) {

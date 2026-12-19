@@ -2414,6 +2414,7 @@ impl Tab {
                 context.opaque,
                 context.no_forms,
                 &context.frame_name,
+                context.frame_id,
             );
             ferrum_js::frames::link_parent(&mut rt, &self.frames.parent);
             let same_origin_parent = !context.opaque
@@ -2428,9 +2429,6 @@ impl Tab {
                 context.initial_parent_frames.clone(),
                 context.initial_top_frames.clone(),
                 same_origin_parent,
-                same_origin_parent
-                    .then(|| context.initial_frame_element.clone())
-                    .flatten(),
             );
             if let Some(parent_cell) = self.frames.parent.upgrade()
                 && let Ok(mut outer) = parent_cell.try_borrow_mut()
@@ -2552,6 +2550,35 @@ impl Tab {
                     let _ = rt.eval_script(&inline_code);
                     rt.current_script = None;
                     rt.clear_write_cursor(script_nid);
+                    if !rt.written_scripts.is_empty() {
+                        has_blocking_ext = true;
+                        for ws in std::mem::take(&mut rt.written_scripts) {
+                            match ws {
+                                ferrum_js::vm::PendingWrittenScript::External { node, request } => {
+                                    let seq = self.next_script_seq;
+                                    self.next_script_seq += 1;
+                                    self.ordered_scripts.push_back(PendingScript::External {
+                                        seq,
+                                        nid: node,
+                                    });
+                                    self.spawn_net_task(
+                                        request,
+                                        NetResourceKind::ExternalScript {
+                                            order_id: Some(seq),
+                                            script_nid: node,
+                                        },
+                                    );
+                                }
+                                ferrum_js::vm::PendingWrittenScript::Inline { node, code } => {
+                                    self.ordered_scripts.push_back(PendingScript::Inline {
+                                        nid: node,
+                                        code,
+                                        pre_parsed: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 } else {
                     let pre_parsed = if inline_code.len() >= 4096 {
                         let (tx, rx) = mpsc::channel();
@@ -4697,6 +4724,35 @@ impl Tab {
         if !self.js_enabled {
             return;
         }
+        let written = self
+            .js
+            .as_mut()
+            .map(|js| std::mem::take(&mut js.written_scripts))
+            .unwrap_or_default();
+        for ws in written {
+            match ws {
+                ferrum_js::vm::PendingWrittenScript::External { node, request } => {
+                    let seq = self.next_script_seq;
+                    self.next_script_seq += 1;
+                    self.ordered_scripts
+                        .push_back(PendingScript::External { seq, nid: node });
+                    self.spawn_net_task(
+                        request,
+                        NetResourceKind::ExternalScript {
+                            order_id: Some(seq),
+                            script_nid: node,
+                        },
+                    );
+                }
+                ferrum_js::vm::PendingWrittenScript::Inline { node, code } => {
+                    self.ordered_scripts.push_back(PendingScript::Inline {
+                        nid: node,
+                        code,
+                        pre_parsed: None,
+                    });
+                }
+            }
+        }
         let dynamic = self
             .js
             .as_mut()
@@ -4805,56 +4861,98 @@ impl Tab {
     }
 
     fn flush_ordered_scripts_budgeted(&mut self, deadline: Option<std::time::Instant>) {
-        let Some(js) = &mut self.js else {
+        if self.js.is_none() {
             return;
-        };
+        }
         let mut ran_any = false;
-        while let Some(front) = self.ordered_scripts.front() {
-            if ferrum_js::Interrupt::requested() {
+        let mut written_net: Vec<(HttpRequest, NetResourceKind)> = Vec::new();
+        {
+            let Some(js) = &mut self.js else {
                 return;
-            }
-            let ready = match front {
-                PendingScript::WaitForStyles(through) => !self.blocking_styles.iter()
-                    .any(|&(order, id)| order <= *through && Self::blocks_scripts(js, id)),
-                PendingScript::Inline { .. } => true,
-                PendingScript::External { seq, .. } => self.scripts_ready.contains_key(seq),
             };
-            if !ready {
-                break;
-            }
-            if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                self.deferred_tick_work = true;
-                break;
-            }
-            match self.ordered_scripts.pop_front().unwrap() {
-                PendingScript::WaitForStyles(_) => continue,
-                PendingScript::Inline {
-                    nid,
-                    code,
-                    pre_parsed,
-                } => {
-                    js.current_script = Some(nid);
-                    if let Some(rx) = pre_parsed
-                        && let Ok(parsed) = rx.recv()
-                    {
-                        let _ = js.eval_pre_parsed_result(parsed);
-                    } else {
-                        let _ = js.eval_script(&code);
-                    }
-                    js.current_script = None;
-                    js.clear_write_cursor(nid);
-                    ran_any = true;
+            while let Some(front) = self.ordered_scripts.front() {
+                if ferrum_js::Interrupt::requested() {
+                    break;
                 }
-                PendingScript::External { seq, nid } => {
-                    let ready = self
-                        .scripts_ready
-                        .remove(&seq)
-                        .unwrap_or(ReadyScript::Failed(None));
-                    Self::run_external_script(js, nid, ready);
-                    ran_any = true;
+                let ready = match front {
+                    PendingScript::WaitForStyles(through) => !self.blocking_styles.iter()
+                        .any(|&(order, id)| order <= *through && Self::blocks_scripts(js, id)),
+                    PendingScript::Inline { .. } => true,
+                    PendingScript::External { seq, .. } => self.scripts_ready.contains_key(seq),
+                };
+                if !ready {
+                    break;
+                }
+                if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    self.deferred_tick_work = true;
+                    break;
+                }
+                match self.ordered_scripts.pop_front().unwrap() {
+                    PendingScript::WaitForStyles(_) => continue,
+                    PendingScript::Inline {
+                        nid,
+                        code,
+                        pre_parsed,
+                    } => {
+                        js.current_script = Some(nid);
+                        if let Some(rx) = pre_parsed
+                            && let Ok(parsed) = rx.recv()
+                        {
+                            let _ = js.eval_pre_parsed_result(parsed);
+                        } else {
+                            let _ = js.eval_script(&code);
+                        }
+                        js.current_script = None;
+                        js.clear_write_cursor(nid);
+                        ran_any = true;
+                    }
+                    PendingScript::External { seq, nid } => {
+                        let ready = self
+                            .scripts_ready
+                            .remove(&seq)
+                            .unwrap_or(ReadyScript::Failed(None));
+                        Self::run_external_script(js, nid, ready);
+                        ran_any = true;
+                    }
+                }
+                if !js.written_scripts.is_empty() {
+                    let newly_written = std::mem::take(&mut js.written_scripts);
+                    let mut prepended = Vec::with_capacity(newly_written.len());
+                    for ws in newly_written {
+                        match ws {
+                            ferrum_js::vm::PendingWrittenScript::External { node, request } => {
+                                let seq = self.next_script_seq;
+                                self.next_script_seq += 1;
+                                prepended.push(PendingScript::External { seq, nid: node });
+                                written_net.push((
+                                    request,
+                                    NetResourceKind::ExternalScript {
+                                        order_id: Some(seq),
+                                        script_nid: node,
+                                    },
+                                ));
+                            }
+                            ferrum_js::vm::PendingWrittenScript::Inline { node, code } => {
+                                prepended.push(PendingScript::Inline {
+                                    nid: node,
+                                    code,
+                                    pre_parsed: None,
+                                });
+                            }
+                        }
+                    }
+                    for item in prepended.into_iter().rev() {
+                        self.ordered_scripts.push_front(item);
+                    }
                 }
             }
         }
+        for (req, kind) in written_net {
+            self.spawn_net_task(req, kind);
+        }
+        let Some(js) = &mut self.js else {
+            return;
+        };
 
         if ferrum_js::Interrupt::requested() {
             return;
@@ -4960,6 +5058,7 @@ impl Tab {
 
         if self.ordered_scripts.is_empty()
             && self.defer_scripts.is_empty()
+            && js.written_scripts.is_empty()
             && !self.dom_load_events_fired
         {
             self.dom_load_events_fired = true;
@@ -4982,6 +5081,7 @@ impl Tab {
             && self.pending_requests == 0
             && !self.pending_link_events.iter().any(|(_, _, k)| k.is_none())
             && js.pending_scripts.is_empty()
+            && js.written_scripts.is_empty()
             && self.dynamic_ordered_scripts.is_empty() && !js.modules_pending()
             && js.frames.waiting == 0 && js.pending_frame_count == 0
             && !js.has_pending_iframe_nav()

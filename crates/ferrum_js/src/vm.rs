@@ -155,6 +155,18 @@ pub struct PendingDynamicScript {
     pub ordered: bool,
 }
 
+#[derive(Debug, Clone)]
+pub enum PendingWrittenScript {
+    External {
+        node: NodeId,
+        request: ferrum_net::HttpRequest,
+    },
+    Inline {
+        node: NodeId,
+        code: String,
+    },
+}
+
 pub struct JsRuntime {
     pub heap: Vec<JsObject>,
     pub envs: Vec<LexEnv>,
@@ -194,6 +206,7 @@ pub struct JsRuntime {
     pub(crate) created_scripts: std::collections::HashSet<NodeId>,
     pub(crate) force_async_scripts: std::collections::HashSet<NodeId>,
     pub pending_scripts: Vec<PendingDynamicScript>,
+    pub written_scripts: VecDeque<PendingWrittenScript>,
     pub http_client: HttpClient,
     pub fonts: FontSystem,
     pub images: HashMap<String, ImageResource>,
@@ -537,6 +550,7 @@ impl JsRuntime {
             created_scripts: Default::default(),
             force_async_scripts: Default::default(),
             pending_scripts: Vec::new(),
+            written_scripts: VecDeque::new(),
             http_client,
             fonts: FontSystem::new(),
             images: HashMap::new(),
@@ -2993,7 +3007,9 @@ impl JsRuntime {
             || self.waiters_ready()
             || self.workers.busy()
             || self.channels.busy()
-            || (self.frames.host_managed && !self.frames.outbox.is_empty())
+            || !self.written_scripts.is_empty()
+            || (self.frames.host_managed
+                && (!self.frames.outbox.is_empty() || !self.frames.nav_outbox.is_empty()))
             || self.indexed.busy()
             || self.web_storage.busy()
             || self.realtime.busy()
