@@ -167,8 +167,15 @@ impl Tab {
             self.interaction.focused = main_focused;
             changed = true;
         }
+        let mut blurred_remote: Option<NodeId> = None;
         match in_heap_chain {
             Some((top_frame, child_realm)) => {
+                if let Some(prev) = self.frames.focus
+                    && prev != top_frame
+                    && !self.frames.is_visual_mirror(prev)
+                {
+                    blurred_remote = Some(prev);
+                }
                 if self.frames.focus != Some(top_frame)
                     || self.frames.mirror_focus_realm != Some(child_realm)
                 {
@@ -184,7 +191,12 @@ impl Tab {
                         && main_focused == Some(f)
                 });
                 if !keep_remote && self.frames.focus.is_some() {
-                    self.frames.focus = None;
+                    let prev = self.frames.focus.take();
+                    if let Some(p) = prev
+                        && !self.frames.is_visual_mirror(p)
+                    {
+                        blurred_remote = Some(p);
+                    }
                     changed = true;
                 }
                 if self.frames.mirror_focus_realm.is_some() {
@@ -192,6 +204,9 @@ impl Tab {
                     changed = true;
                 }
             }
+        }
+        if let Some(old_id) = blurred_remote {
+            self.focus_remote_child(old_id, false);
         }
         if let Some(js) = self.js.as_ref() {
             changed |= self.frames.sync_mirror_focus(js);

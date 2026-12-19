@@ -43,14 +43,14 @@ impl Drop for Slot {
     }
 }
 enum Task {
-    Data(Snapshot),
+    Data(Snapshot, Vec<crate::channels::TransferredPort>),
     Error(String, String),
     Log(ConsoleEntry),
 }
 impl Task {
     fn size(&self) -> usize {
         match self {
-            Self::Data(data) => data.size,
+            Self::Data(data, _) => data.size,
             Self::Error(msg, url) => msg.len() + url.len(),
             Self::Log(entry) => entry.text.len(),
         }
@@ -61,6 +61,7 @@ struct Queue {
     tasks: VecDeque<Task>,
     bytes: usize,
     pending_languages: Option<Vec<String>>,
+    woken: bool,
     closed: bool,
 }
 #[derive(Default)]
@@ -69,6 +70,10 @@ struct Mailbox {
     wake: Condvar,
 }
 impl Mailbox {
+    fn can_accept(&self, size: usize) -> bool {
+        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed || (q.tasks.len() < MAX_TASKS && size <= MAX_QUEUE.saturating_sub(q.bytes))
+    }
     fn send(&self, task: Task) -> bool {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.closed {
@@ -108,14 +113,20 @@ impl Mailbox {
         let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.closed && q.tasks.is_empty()
     }
+    fn wake_up(&self) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.woken = true;
+        self.wake.notify_one();
+    }
     fn wait(&self, ms: u64) {
         let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        drop(
-            self.wake
-                .wait_timeout_while(q, Duration::from_millis(ms), |q| {
-                    !q.closed && q.tasks.is_empty() && q.pending_languages.is_none()
-                }),
-        );
+        let (mut q, _) = self
+            .wake
+            .wait_timeout_while(q, Duration::from_millis(ms), |q| {
+                !q.closed && q.tasks.is_empty() && q.pending_languages.is_none() && !q.woken
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        q.woken = false;
     }
     fn close(&self, discard: bool) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -239,10 +250,13 @@ fn post(rt: &mut JsRuntime, target: Option<Arc<Mailbox>>, args: &[JsVal]) -> Res
         return Err(rt.throw_str("TypeError: missing message"));
     };
     let (snapshot, transfers) = structured::prepare(rt, value, args.get(1), true, MAX_MESSAGE)?;
-    if target.is_some_and(|target| !target.send(Task::Data(snapshot))) {
+    if target.as_ref().is_some_and(|t| !t.can_accept(snapshot.size)) {
         return Err(throw_dom_exception(rt, 22, "QuotaExceededError"));
     }
-    structured::detach(rt, transfers);
+    let ports = structured::commit_transfer(rt, transfers);
+    if target.is_some_and(|target| !target.send(Task::Data(snapshot, ports))) {
+        return Err(throw_dom_exception(rt, 22, "QuotaExceededError"));
+    }
     Ok(JsVal::Undefined)
 }
 fn child(rt: &mut JsRuntime, this: JsVal) -> Result<ObjId, JsVal> {
@@ -256,8 +270,8 @@ fn child(rt: &mut JsRuntime, this: JsVal) -> Result<ObjId, JsVal> {
 fn deliver(rt: &mut JsRuntime, id: ObjId, task: Task) {
     rt.begin_task();
     match task {
-        Task::Data(snapshot) => {
-            channels::deliver_snapshot(rt, id, &snapshot, "");
+        Task::Data(snapshot, ports) => {
+            channels::deliver_snapshot_with_ports(rt, id, &snapshot, ports, "");
         }
         Task::Error(message, filename) => {
             let ev = events::create_as(rt, "ErrorEvent", "error", true);
@@ -360,6 +374,8 @@ fn run(init: loader::Init, scope: Scope) {
         state,
     );
     rt.set_languages(loaded.languages);
+    let worker_wake = input.clone();
+    rt.set_net_waker(Arc::new(move || worker_wake.wake_up()));
     if let Some(langs) = input.take_languages() {
         rt.set_languages(langs);
     }
@@ -406,7 +422,7 @@ fn run(init: loader::Init, scope: Scope) {
             out.send(Task::Log(entry));
         }
         rt.transfers.clear();
-        if !rt.workers.closing() {
+        if !rt.workers.closing() && !rt.channels.busy() {
             input.wait(if rt.has_active_animations() { 4 } else { 32 });
         }
     }

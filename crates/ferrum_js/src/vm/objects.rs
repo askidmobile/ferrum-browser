@@ -358,6 +358,19 @@ impl JsRuntime {
         let descriptor = Descriptor::read(self, desc)?;
         self.checked_define(id, k, &descriptor)
     }
+    pub(crate) fn ordinary_define_from_desc(
+        &mut self,
+        target: ObjId,
+        k: &str,
+        desc: ObjId,
+    ) -> Result<bool, JsVal> {
+        let descriptor = Descriptor::read(self, desc)?;
+        self.ordinary_define(target, k, &descriptor)
+    }
+    pub(crate) fn own_property_descriptor_obj(&mut self, target: ObjId, k: &str) -> Option<JsVal> {
+        let slot = self.own_slot(target, k)?;
+        Some(Descriptor::from_slot(&slot).object(self))
+    }
     pub(super) fn ordinary_define(
         &mut self,
         id: ObjId,
