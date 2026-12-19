@@ -12,6 +12,7 @@ pub(super) const MAX_RENDER_NODES: usize = 256;
 pub(super) const MAX_RENDER_WORK_BYTES: u64 = 256 * 1024 * 1024;
 pub(super) const SAMPLE_TIME_EPS: f64 = 1e-9;
 pub(super) const RENDER_QUANTUM_FRAMES: usize = 128;
+const COMPRESSOR_PRE_DELAY_SEC: f64 = 0.006;
 
 const WAVETABLE_SIZE: usize = 4096;
 const MAX_WAVETABLE_HARMONIC: usize = WAVETABLE_SIZE / 2 - 1;
@@ -632,6 +633,143 @@ pub(super) fn ceil_frame_index(time_sec: f64, sample_rate: f64, length: usize) -
     } else {
         (frame - SAMPLE_TIME_EPS).ceil().min(length as f64) as usize
     }
+}
+
+/// Simulates a started `AudioBufferSourceNode` without allocating output samples
+/// to determine whether (and at what context time) it finishes within `length` frames,
+/// honoring full `playbackRate` / `detune` k-rate automation timelines, loop bounds,
+/// fractional `start()`/`stop()` times, and buffer content `duration`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn detect_buffer_source_ended(
+    src_len: Option<(usize, f64)>,
+    loop_playback: bool,
+    loop_start: f64,
+    loop_end: f64,
+    start_time: f64,
+    start_offset: f64,
+    start_duration: Option<f64>,
+    stop_time: Option<f64>,
+    playback_rate: &ParamSnapshot,
+    detune: &ParamSnapshot,
+    length: usize,
+    sample_rate: f64,
+) -> Option<f64> {
+    let render_dur = length as f64 / sample_rate.max(1.0);
+    let start_sec = start_time.max(0.0);
+    let start_frame = start_sec * sample_rate;
+    let Some((src_len, buf_sr)) = src_len else {
+        return if start_frame <= length as f64 + SAMPLE_TIME_EPS {
+            Some(start_sec.min(render_dur))
+        } else {
+            None
+        };
+    };
+    if src_len == 0 {
+        return if start_frame <= length as f64 + SAMPLE_TIME_EPS {
+            Some(start_sec.min(render_dur))
+        } else {
+            None
+        };
+    }
+
+    let start_idx = ceil_frame_index(start_sec, sample_rate, length);
+    let end_idx = stop_time.map_or(length, |t1| ceil_frame_index(t1, sample_rate, length));
+    let stop_before_or_at_start =
+        stop_time.is_some_and(|t1| t1.max(0.0) * sample_rate <= start_frame + SAMPLE_TIME_EPS);
+    let max_content_samples = start_duration.map(|dur| dur.max(0.0) * buf_sr);
+    let zero_duration = max_content_samples.is_some_and(|limit| limit <= 0.0);
+
+    if stop_before_or_at_start {
+        return stop_time.and_then(|t1| {
+            let s = t1.max(0.0);
+            (s * sample_rate <= length as f64 + SAMPLE_TIME_EPS).then(|| s.min(render_dur))
+        });
+    }
+    if zero_duration {
+        return (start_frame <= length as f64 + SAMPLE_TIME_EPS)
+            .then(|| start_sec.min(render_dur));
+    }
+
+    let (loop_lo, loop_hi) = compute_loop_bounds(loop_playback, loop_start, loop_end, buf_sr, src_len);
+    let loop_active = loop_playback && loop_hi > loop_lo;
+    let loop_span = loop_hi - loop_lo;
+    let empty_rendered: HashMap<ObjId, Vec<Vec<f32>>> = HashMap::new();
+    let rate_vals = playback_rate.sample(length, sample_rate, &empty_rendered);
+    let detune_vals = detune.sample(length, sample_rate, &empty_rendered);
+    let rate_scale = buf_sr / sample_rate;
+
+    if start_idx >= end_idx {
+        if let Some(t1) = stop_time
+            && t1.max(0.0) * sample_rate <= length as f64 + SAMPLE_TIME_EPS
+        {
+            return Some(t1.max(0.0).min(render_dur));
+        }
+        if start_frame <= length as f64 + SAMPLE_TIME_EPS {
+            let pos0 = start_offset.max(0.0) * buf_sr;
+            if !loop_active && (pos0 < 0.0 || pos0 >= src_len as f64) {
+                return Some(start_sec.min(render_dur));
+            }
+            if let Some(limit) = max_content_samples {
+                let q = (start_frame.floor() as usize).min(length.saturating_sub(1));
+                let step = rate_vals.at(q) * 2.0_f64.powf(detune_vals.at(q) / 1200.0) * rate_scale;
+                let rem_frames = (length as f64 - start_frame).max(0.0);
+                if step.is_finite() && rem_frames * step.abs() + 1e-9 >= limit {
+                    return Some(render_dur);
+                }
+            }
+        }
+        return None;
+    }
+
+    let mut pos = start_offset.max(0.0) * buf_sr;
+    let mut consumed_samples = 0.0_f64;
+    let mut entered_loop = loop_active && pos >= loop_lo && pos < loop_hi;
+    if !loop_active && (pos < 0.0 || pos >= src_len as f64) {
+        return Some(start_sec.min(render_dur));
+    }
+
+    let frac_frames = (start_idx as f64 - start_frame).max(0.0);
+    if frac_frames > 0.0 {
+        let q_sample = (start_frame.floor() as usize).min(length.saturating_sub(1));
+        let step_init =
+            rate_vals.at(q_sample) * 2.0_f64.powf(detune_vals.at(q_sample) / 1200.0) * rate_scale;
+        if step_init.is_finite() {
+            if loop_active {
+                wrap_loop_pos(&mut pos, &mut entered_loop, loop_lo, loop_hi, loop_span);
+            }
+            pos += frac_frames * step_init;
+            consumed_samples += (frac_frames * step_init).abs();
+        }
+    }
+
+    for sample_i in start_idx..end_idx {
+        if max_content_samples.is_some_and(|limit| consumed_samples + 1e-9 >= limit) {
+            return Some((sample_i as f64 / sample_rate).min(render_dur));
+        }
+        if loop_active {
+            wrap_loop_pos(&mut pos, &mut entered_loop, loop_lo, loop_hi, loop_span);
+        } else if pos < 0.0 || pos >= src_len as f64 {
+            return Some((sample_i as f64 / sample_rate).min(render_dur));
+        }
+        let step =
+            rate_vals.at(sample_i) * 2.0_f64.powf(detune_vals.at(sample_i) / 1200.0) * rate_scale;
+        if step.is_finite() {
+            pos += step;
+            consumed_samples += step.abs();
+        }
+    }
+
+    let natural_end = max_content_samples.is_some_and(|limit| consumed_samples + 1e-9 >= limit)
+        || (!loop_active && (pos < 0.0 || pos >= src_len as f64));
+    if natural_end {
+        return Some((end_idx as f64 / sample_rate).min(render_dur));
+    }
+    if let Some(t1) = stop_time
+        && t1.max(0.0) * sample_rate <= length as f64 + SAMPLE_TIME_EPS
+    {
+        return Some(t1.max(0.0).min(render_dur));
+    }
+    None
 }
 
 /// Computes W3C Web Audio `AudioBufferSourceNode` loop bounds `(loop_lo, loop_hi)`
@@ -1713,6 +1851,13 @@ pub(super) fn render_graph(
                 let ratio_vals = ratio.sample(length, sample_rate, &rendered);
                 let atk_vals = attack.sample(length, sample_rate, &rendered);
                 let rel_vals = release.sample(length, sample_rate, &rendered);
+                let delay_samples = (COMPRESSOR_PRE_DELAY_SEC * sample_rate).round() as usize;
+                let mut delay_lines = if delay_samples > 0 {
+                    vec![vec![0.0_f32; delay_samples]; buf.len()]
+                } else {
+                    Vec::new()
+                };
+                let mut delay_idx = 0usize;
                 let mut env_db = -100.0_f64;
                 let mut last_reduction = 0.0_f64;
                 for i in 0..length {
@@ -1753,8 +1898,20 @@ pub(super) fn render_graph(
                     };
                     last_reduction = gain_db;
                     let gain_lin = 10.0_f64.powf(gain_db / 20.0) as f32;
-                    for ch in &mut buf {
-                        ch[i] *= gain_lin;
+                    if delay_samples > 0 {
+                        for (c, ch) in buf.iter_mut().enumerate() {
+                            let delayed = delay_lines[c][delay_idx];
+                            delay_lines[c][delay_idx] = ch[i];
+                            ch[i] = delayed * gain_lin;
+                        }
+                        delay_idx += 1;
+                        if delay_idx == delay_samples {
+                            delay_idx = 0;
+                        }
+                    } else {
+                        for ch in &mut buf {
+                            ch[i] *= gain_lin;
+                        }
                     }
                 }
                 compressor_reductions.push((id, last_reduction));

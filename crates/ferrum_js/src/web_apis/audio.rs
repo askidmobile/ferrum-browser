@@ -12,7 +12,8 @@ use crate::vm::JsRuntime;
 use dsp::{
     AutomationRate, BufferSnapshot, ChannelConfig, ChannelCountMode, ChannelInterpretation,
     FilterType, GraphNode, GraphNodeKind, MAX_RENDER_NODES, MAX_RENDER_WORK_BYTES, ParamEvent,
-    ParamSnapshot, SAMPLE_TIME_EPS, Waveform, cancel_and_hold, eval_param_events, render_graph,
+    ParamSnapshot, SAMPLE_TIME_EPS, Waveform, cancel_and_hold, detect_buffer_source_ended,
+    eval_param_events, render_graph,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -1260,73 +1261,36 @@ fn build_and_render_offline_graph(
                 start_duration,
                 stop_time,
             } => {
-                let start_sec = t0.max(0.0);
-                let start_frame = start_sec * sr;
-                if let Some(t1) = stop_time
-                    && t1.max(0.0) * sr <= f64::from(length) + SAMPLE_TIME_EPS
-                {
-                    ended_sources.push((t1.max(0.0).min(render_dur), node_id));
-                } else if start_frame <= f64::from(length) + SAMPLE_TIME_EPS {
-                    let buf_meta = if let Some(snap) = acquired_buffer {
-                        Some((
-                            snap.channels.first().map_or(0, Vec::len),
-                            snap.sample_rate,
-                        ))
-                    } else if let Some(buf_id) = buffer {
-                        rt.web_audio
-                            .buffers
-                            .get(&buf_id)
-                            .map(|b| (b.length as usize, f64::from(b.sample_rate)))
-                    } else {
-                        None
-                    };
-                    match buf_meta {
-                        None | Some((0, _)) => {
-                            ended_sources.push((start_sec.min(render_dur), node_id));
-                        }
-                        Some((src_len, buf_sr)) => {
-                            let loop_playback = read_prop_bool(rt, node_id, "loop");
-                            let max_content = start_duration.map(|d| d.max(0.0) * buf_sr);
-                            if max_content.is_some_and(|limit| limit <= 0.0) {
-                                ended_sources.push((start_sec.min(render_dur), node_id));
-                            } else {
-                                let pos0 = start_offset.max(0.0) * buf_sr;
-                                if !loop_playback && (pos0 < 0.0 || pos0 >= src_len as f64) {
-                                    ended_sources.push((start_sec.min(render_dur), node_id));
-                                } else {
-                                    let rate = param_base_value(rt, playback_rate)
-                                        * 2.0_f64.powf(param_base_value(rt, detune) / 1200.0)
-                                        * (buf_sr / sr);
-                                    if rate.is_finite() && rate.abs() > 0.0 {
-                                        let edge_frames = if !loop_playback {
-                                            if rate > 0.0 {
-                                                Some(((src_len as f64 - pos0).max(0.0) / rate).ceil())
-                                            } else {
-                                                Some((pos0 / (-rate)).floor() + 1.0)
-                                            }
-                                        } else {
-                                            None
-                                        };
-                                        let dur_frames =
-                                            max_content.map(|limit| limit / rate.abs());
-                                        let frames_needed = match (edge_frames, dur_frames) {
-                                            (Some(a), Some(b)) => Some(a.min(b)),
-                                            (a, b) => a.or(b),
-                                        };
-                                        if let Some(frames_needed) = frames_needed {
-                                            let end_frame = start_frame + frames_needed;
-                                            if end_frame <= f64::from(length) + SAMPLE_TIME_EPS {
-                                                ended_sources.push((
-                                                    (end_frame / sr).min(render_dur),
-                                                    node_id,
-                                                ));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                let buf_meta = if let Some(snap) = acquired_buffer {
+                    Some((
+                        snap.channels.first().map_or(0, Vec::len),
+                        snap.sample_rate,
+                    ))
+                } else if let Some(buf_id) = buffer {
+                    rt.web_audio
+                        .buffers
+                        .get(&buf_id)
+                        .map(|b| (b.length as usize, f64::from(b.sample_rate)))
+                } else {
+                    None
+                };
+                let rate_snap = snapshot_param(rt, playback_rate);
+                let detune_snap = snapshot_param(rt, detune);
+                if let Some(ended_at) = detect_buffer_source_ended(
+                    buf_meta,
+                    read_prop_bool(rt, node_id, "loop"),
+                    read_prop_f64(rt, node_id, "loopStart", 0.0),
+                    read_prop_f64(rt, node_id, "loopEnd", 0.0),
+                    t0,
+                    start_offset,
+                    start_duration,
+                    stop_time,
+                    &rate_snap,
+                    &detune_snap,
+                    length as usize,
+                    sr,
+                ) {
+                    ended_sources.push((ended_at, node_id));
                 }
             }
             _ => {}

@@ -351,11 +351,6 @@ fn decoding_info_inner(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Resu
         if !matches!(ks_val, JsVal::Object(_)) {
             return Err(rt.throw_str("TypeError: 'keySystemConfiguration' must be an object"));
         }
-        if !is_mse {
-            return Err(rt.throw_str(
-                "TypeError: 'keySystemConfiguration' is only valid when type is 'media-source'",
-            ));
-        }
         let ks_name = rt.get_prop(&ks_val, "keySystem")?;
         if matches!(ks_name, JsVal::Undefined) {
             return Err(rt.throw_str("TypeError: Missing required member 'keySystem'"));

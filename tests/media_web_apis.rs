@@ -210,7 +210,7 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
             type: 'file',
             audio: { contentType: 'audio/wav', samplerate: 0 }
         }));
-        expectTypeError('ksOnFile', navigator.mediaCapabilities.decodingInfo({
+        recordInfo('ksOnFile', navigator.mediaCapabilities.decodingInfo({
             type: 'file',
             audio: { contentType: 'audio/wav' },
             keySystemConfiguration: { keySystem: 'com.widevine.alpha' }
@@ -305,7 +305,6 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
         "badAudioMime",
         "badChannels",
         "badSampleRate",
-        "ksOnFile",
         "ksEmpty",
     ] {
         assert_eq!(
@@ -314,6 +313,7 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
             "expected TypeError for {key}"
         );
     }
+    assert_eq!(eval(&mut rt, "results.ksOnFile"), "false,false,false,true");
     assert_eq!(eval(&mut rt, "results.wavFile"), "true,true,true,true");
     assert_eq!(eval(&mut rt, "results.wavMse"), "false,false,false,true");
     assert_eq!(
@@ -345,7 +345,7 @@ fn offline_audio_context_and_float32_audio_buffer_lifecycle() {
 
         // 1. Inheritance and separation from AudioContext
         var ac = new AudioContext();
-        var off1 = new OfflineAudioContext(2, 128, 48000);
+        var off1 = new OfflineAudioContext(2, 512, 48000);
         var off2 = new OfflineAudioContext({ length: 64, sampleRate: 44100 });
         var baseThrows = false;
         try { new BaseAudioContext(); } catch (e) { baseThrows = e instanceof TypeError; }
@@ -498,7 +498,7 @@ fn offline_audio_context_and_float32_audio_buffer_lifecycle() {
 
     assert_eq!(
         eval(&mut rt, "log.hierarchy"),
-        "true|true|true|true|true|true|true|true|true|true|true|128|48000|suspended|true|2|64|44100|1"
+        "true|true|true|true|true|true|true|true|true|true|true|512|48000|suspended|true|2|64|44100|1"
     );
     assert_eq!(
         eval(&mut rt, "log.validation"),
@@ -507,7 +507,7 @@ fn offline_audio_context_and_float32_audio_buffer_lifecycle() {
     assert_eq!(eval(&mut rt, "log.stateWhileRunning"), "running");
     assert_eq!(
         eval(&mut rt, "log.afterRender"),
-        "true|true|2|128|48000|closed|true|true|128|true|true|2|true|true|true|true"
+        "true|true|2|512|48000|closed|true|true|512|true|true|2|true|true|true|true"
     );
     assert_eq!(eval(&mut rt, "secondReject"), "true,InvalidStateError,11");
     assert_eq!(
@@ -1532,4 +1532,63 @@ fn offline_audio_same_time_ramps_krate_quanta_and_buffer_acquisition() {
     );
     assert_eq!(eval(&mut rt, "r6.bufSetterErr"), "InvalidStateError|TypeError");
     assert_eq!(eval(&mut rt, "r6.acquired"), "true|true");
+}
+
+#[test]
+fn offline_audio_disconnected_automation_ended_and_compressor_lookahead() {
+    let mut rt = page("https://audio-dsp-r7.test/");
+    eval(
+        &mut rt,
+        r#"
+        var r7 = {};
+
+        // 1. Disconnected BufferSource with playbackRate automated to 0 must NOT fire `ended`,
+        //    whereas one whose playbackRate resumes at 2x at t=0.5s MUST fire `ended` around 0.75s.
+        var ctxDisc = new OfflineAudioContext(1, 3000, 3000);
+        var halfSec = ctxDisc.createBuffer(1, 1500, 3000);
+        halfSec.getChannelData(0).fill(0.5);
+        var discEvents = [];
+
+        var pausedSrc = ctxDisc.createBufferSource();
+        pausedSrc.buffer = halfSec;
+        pausedSrc.playbackRate.setValueAtTime(0, 0);
+        pausedSrc.onended = function() { discEvents.push('paused-should-not-fire'); };
+        pausedSrc.start(0);
+
+        var resumedSrc = ctxDisc.createBufferSource();
+        resumedSrc.buffer = halfSec;
+        resumedSrc.playbackRate.setValueAtTime(0, 0);
+        resumedSrc.playbackRate.setValueAtTime(2, 0.5);
+        resumedSrc.onended = function() { discEvents.push('resumed-ended'); };
+        resumedSrc.start(0);
+
+        ctxDisc.startRendering().then(function() {
+            r7.discEnded = discEvents.join('|');
+        });
+
+        // 2. DynamicsCompressorNode applies the W3C 6 ms look-ahead delay (18 samples at 3000 Hz):
+        //    impulse at frame 0 with ratio=1 emerges at frame 18, not frame 0.
+        var ctxComp = new OfflineAudioContext(1, 40, 3000);
+        var impBuf = ctxComp.createBuffer(1, 40, 3000);
+        impBuf.getChannelData(0)[0] = 1.0;
+        var impSrc = ctxComp.createBufferSource();
+        impSrc.buffer = impBuf;
+        var comp = ctxComp.createDynamicsCompressor();
+        comp.ratio.value = 1;
+        comp.threshold.value = 0;
+        impSrc.connect(comp).connect(ctxComp.destination);
+        impSrc.start(0);
+        ctxComp.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            var preZero = true, postZero = true;
+            for (var i = 0; i < 18; i++) if (d[i] !== 0) preZero = false;
+            for (var j = 19; j < 40; j++) if (d[j] !== 0) postZero = false;
+            r7.compDelay = [preZero, Math.abs(d[18] - 1.0) < 1e-5, postZero].join('|');
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+
+    assert_eq!(eval(&mut rt, "r7.discEnded"), "resumed-ended");
+    assert_eq!(eval(&mut rt, "r7.compDelay"), "true|true|true");
 }
