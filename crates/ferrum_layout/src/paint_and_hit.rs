@@ -287,10 +287,11 @@ pub fn paint_with_sprites(
                 let sw = bb.width * scale;
                 let sh = bb.height * scale;
                 let (mut ml, mut mr, mut mt, mut mb) = (4.0f32, 4.0f32, 4.0f32, 4.0f32);
-                if ln.list_marker.is_some() {
-                    ml = ml.max(128.0 * scale);
-                    mt = mt.max(32.0 * scale);
-                    mb = mb.max(32.0 * scale);
+                if let Some(lmr) = ln.list_marker_rect() {
+                    ml = ml.max((bb.x - lmr.x).max(128.0) * scale);
+                    mr = mr.max((lmr.right() - bb.right()).max(0.0) * scale);
+                    mt = mt.max((bb.y - lmr.y).max(32.0) * scale);
+                    mb = mb.max((lmr.bottom() - bb.bottom()).max(32.0) * scale);
                 }
                 if ln.style.outline_visible && ln.style.outline_width > 0.0 {
                     let oe = (ln.style.outline_width + ln.style.outline_offset.max(0.0)) * scale + 2.0;
@@ -385,10 +386,11 @@ pub fn paint_with_sprites(
                     let sw = bb.width * scale;
                     let sh = bb.height * scale;
                     let (mut ml, mut mr, mut mt, mut mb) = (4.0f32, 4.0f32, 4.0f32, 4.0f32);
-                    if ln.list_marker.is_some() {
-                        ml = ml.max(128.0 * scale);
-                        mt = mt.max(32.0 * scale);
-                        mb = mb.max(32.0 * scale);
+                    if let Some(lmr) = ln.list_marker_rect() {
+                        ml = ml.max((bb.x - lmr.x).max(128.0) * scale);
+                        mr = mr.max((lmr.right() - bb.right()).max(0.0) * scale);
+                        mt = mt.max((bb.y - lmr.y).max(32.0) * scale);
+                        mb = mb.max((lmr.bottom() - bb.bottom()).max(32.0) * scale);
                     }
                     if ln.style.outline_visible && ln.style.outline_width > 0.0 {
                         let oe = (ln.style.outline_width + ln.style.outline_offset.max(0.0)) * scale + 2.0;

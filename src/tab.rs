@@ -4891,6 +4891,7 @@ impl Tab {
                         && old_st.outline_width + old_st.outline_offset.max(0.0) > 4.0)
                     || (new_st.outline_visible
                         && new_st.outline_width + new_st.outline_offset.max(0.0) > 4.0)
+                    || tree.node_paints_marker_or_overflowing_text(nid)
                 {
                     return false;
                 }
@@ -12153,6 +12154,109 @@ mod scroll_blit_tests {
             read_str(&mut tab, "window.__idbResult"),
             "scroll-ok",
             "IndexedDB open/upgrade/put/get must progress during sustained scroll ticks (err={err:?})"
+        );
+    }
+
+    #[test]
+    fn animated_opacity_on_empty_list_item_repaints_outside_marker() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff;}
+            ol{margin:0;padding:20px 0 0 90px;font-size:40px;color:#000000;}
+            @keyframes fade { 0% { opacity: 1; } 100% { opacity: 0.1; } }
+            #item{height:50px;animation:fade 600ms linear infinite;}
+        </style></head><body>
+            <ol id="list"><li id="item"></li></ol>
+        </body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/list-marker-opacity").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 240.0, height: 120.0 };
+        let mut tab = Tab::empty(95, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(240, 120);
+        let mut ref_p = Painter::new(240, 120);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let item_id = tab.doc().unwrap().get_element_by_id("item").unwrap();
+        let list_id = tab.doc().unwrap().get_element_by_id("list").unwrap();
+        assert!(
+            !tab.layout.as_ref().unwrap().node_is_leaf_or_clipped(item_id),
+            "empty list item with outside marker must NOT be considered contained within border_box"
+        );
+        assert!(
+            !tab.layout.as_ref().unwrap().node_is_leaf_or_clipped(list_id),
+            "unclipped list ancestor containing an outside marker must NOT be considered contained"
+        );
+        let marker_region = |pixels: &[u32]| -> Vec<u32> {
+            (0..120)
+                .flat_map(|y| pixels[y * 240..y * 240 + 90].iter().copied())
+                .collect()
+        };
+        let marker_region_before = marker_region(&fast_p.pixels);
+        assert!(
+            marker_region_before.iter().any(|&px| px != 0xFF_FF_FF_FF),
+            "outside list marker '1.' must paint to the left of #item's border box"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        let _ = tab.tick_input(&mut storage);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let saved = std::mem::take(&mut tab.retained_scroll_bufs);
+        tab.paint(&mut ref_p, &mut fonts, vp, false);
+        tab.retained_scroll_bufs = saved;
+        assert_eq!(
+            fast_p.pixels, ref_p.pixels,
+            "animating opacity on empty <li> must repaint outside marker pixel-identically to full paint"
+        );
+        let marker_region_after = marker_region(&fast_p.pixels);
+        assert_ne!(
+            marker_region_before, marker_region_after,
+            "outside list marker pixels must fade as <li> opacity animates"
+        );
+    }
+
+    #[test]
+    fn hover_color_on_list_item_repaints_outside_marker() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff;}
+            ol{margin:0;padding:20px 0 0 90px;font-size:40px;color:#000000;}
+            #item{height:50px;}
+            #item:hover{color:#ff0000;}
+        </style></head><body>
+            <ol><li id="item"></li></ol>
+        </body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/list-marker-hover").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 240.0, height: 120.0 };
+        let mut tab = Tab::empty(96, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(240, 120);
+        let mut ref_p = Painter::new(240, 120);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let marker_region = |pixels: &[u32]| -> Vec<u32> {
+            (0..120)
+                .flat_map(|y| pixels[y * 240..y * 240 + 90].iter().copied())
+                .collect()
+        };
+        let before = marker_region(&fast_p.pixels);
+        assert!(before.iter().any(|&px| px != 0xFF_FF_FF_FF));
+
+        // Hover inside `#item`'s border box (`x >= 90, y in 20..70`).
+        tab.handle_mouse_move(vp, 140.0, 45.0, Modifiers::default(), &mut fonts);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let saved = std::mem::take(&mut tab.retained_scroll_bufs);
+        tab.paint(&mut ref_p, &mut fonts, vp, false);
+        tab.retained_scroll_bufs = saved;
+        assert_eq!(
+            fast_p.pixels, ref_p.pixels,
+            "hovering <li> must repaint its outside marker pixel-identically to full paint"
+        );
+        let after = marker_region(&fast_p.pixels);
+        assert_ne!(
+            before, after,
+            "outside list marker color must update on <li>:hover"
         );
     }
 }

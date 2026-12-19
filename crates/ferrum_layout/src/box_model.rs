@@ -281,6 +281,27 @@ impl LayoutNode {
         }
     }
 
+    /// Conservative page-coordinate bounding box of this node's outside list marker,
+    /// if any. Covers glyph ascenders, descenders, and horizontal extent for any
+    /// font size and marker string length.
+    pub(crate) fn list_marker_rect(&self) -> Option<Rect> {
+        let (mx, my, _) = self.list_marker.as_ref()?;
+        let fs = self.style.font_size.max(2.0);
+        let bb = self.dims.border_box();
+        // `attach_list_marker` places `mx = border_box.x - mw - 7.0` and `my = baseline_y`.
+        let pad_x = fs * 0.25 + 4.0;
+        let x0 = *mx - pad_x;
+        let x1 = bb.x.max(*mx + fs) + 4.0;
+        let y0 = *my - fs * 1.4 - 4.0;
+        let y1 = *my + fs * 0.6 + 4.0;
+        Some(Rect {
+            x: x0,
+            y: y0,
+            width: (x1 - x0).max(0.0),
+            height: (y1 - y0).max(0.0),
+        })
+    }
+
     pub fn translate_subtree(&mut self, dx: f32, dy: f32) {
         if dx == 0.0 && dy == 0.0 {
             return;

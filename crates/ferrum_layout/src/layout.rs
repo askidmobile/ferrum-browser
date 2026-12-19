@@ -805,6 +805,18 @@ impl LayoutTree {
                     height: (uy1 - uy0).max(0.0),
                 };
             }
+            if let Some(mr) = ln.list_marker_rect() {
+                let ux0 = box_r.x.min(mr.x);
+                let uy0 = box_r.y.min(mr.y);
+                let ux1 = box_r.right().max(mr.right());
+                let uy1 = box_r.bottom().max(mr.bottom());
+                box_r = Rect {
+                    x: ux0,
+                    y: uy0,
+                    width: (ux1 - ux0).max(0.0),
+                    height: (uy1 - uy0).max(0.0),
+                };
+            }
             box_r.x -= item.x_scroll;
             box_r.y -= item.y_scroll;
             let r = crate::stacking::mapped(box_r, item.world);
@@ -812,11 +824,6 @@ impl LayoutTree {
                 continue;
             }
             let (mut ml, mut mr, mut mt, mut mb) = (4.0f32, 4.0f32, 4.0f32, 4.0f32);
-            if ln.list_marker.is_some() {
-                ml = ml.max(48.0);
-                mt = mt.max(24.0);
-                mb = mb.max(24.0);
-            }
             for sh in &ln.style.box_shadows {
                 if !sh.inset {
                     let p = sh.blur.max(0.5) * 1.6 + sh.spread.max(0.0) + 2.0;
@@ -1104,13 +1111,23 @@ impl LayoutTree {
         false
     }
 
-    /// Returns `true` if `node_id` has outset paint (`box-shadow`, `outline`, `text-shadow`)
-    /// that can extend beyond its own `border_box` even when `overflow: hidden` is set.
+    /// Returns `true` if `node_id` has outset paint (`box-shadow`, `outline`, `text-shadow`,
+    /// or outside list marker) that can extend beyond its own `border_box` even when
+    /// `overflow: hidden` is set.
     pub fn node_has_outset_paint(&self, node_id: NodeId) -> bool {
         self.dom_to_index
             .get(&node_id)
             .and_then(|&i| self.static_nodes.get(i))
             .is_some_and(|sn| sn.has_outset_paint)
+    }
+
+    /// Returns `true` when `node_id` has an outside list marker or unclipped text
+    /// extending beyond its own `border_box`.
+    pub fn node_paints_marker_or_overflowing_text(&self, node_id: NodeId) -> bool {
+        self.dom_to_index
+            .get(&node_id)
+            .and_then(|&i| self.static_nodes.get(i))
+            .is_some_and(|sn| sn.has_list_marker || (!sn.clips_both_axes && !sn.text_within_border))
     }
 
     /// Returns `true` when `node_id` either clips ALL of its descendants on both
@@ -1146,7 +1163,7 @@ impl LayoutTree {
             }
             return true;
         }
-        if !sn.text_within_border || sn.has_outset_paint {
+        if !sn.text_within_border {
             return false;
         }
         if !sn.has_children {
@@ -1388,12 +1405,19 @@ impl LayoutTree {
                     height: y1 - y0,
                 };
             }
-            let (mut ml, mut mr, mut mt, mut mb) = (4.0f32, 4.0f32, 4.0f32, 4.0f32);
-            if sln.list_marker.is_some() {
-                ml = ml.max(128.0);
-                mt = mt.max(32.0);
-                mb = mb.max(32.0);
+            if let Some(mr) = sln.list_marker_rect() {
+                let x0 = sb.x.min(mr.x);
+                let y0 = sb.y.min(mr.y);
+                let x1 = sb.right().max(mr.right());
+                let y1 = sb.bottom().max(mr.bottom());
+                sb = Rect {
+                    x: x0,
+                    y: y0,
+                    width: (x1 - x0).max(0.0),
+                    height: (y1 - y0).max(0.0),
+                };
             }
+            let (mut ml, mut mr, mut mt, mut mb) = (4.0f32, 4.0f32, 4.0f32, 4.0f32);
             for sh_spec in &sln.style.box_shadows {
                 if !sh_spec.inset {
                     let p = sh_spec.blur.max(0.5) * 1.6 + sh_spec.spread.max(0.0) + 2.0;

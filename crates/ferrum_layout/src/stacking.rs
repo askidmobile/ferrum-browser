@@ -49,6 +49,7 @@ pub(crate) struct StaticNode {
     pub has_children: bool,
     pub text_within_border: bool,
     pub has_outset_paint: bool,
+    pub has_list_marker: bool,
     pub dom_node: Option<NodeId>,
     pub border_box: Rect,
     pub padding_box: Rect,
@@ -170,9 +171,13 @@ impl Planner<'_> {
                 && tb.right() <= border_box.right() + 1.0
                 && tb.bottom() <= border_box.bottom() + 1.0
         });
+        let has_list_marker = node.list_marker.is_some();
         let has_outset_paint = style.box_shadows.iter().any(|sh| !sh.inset)
             || (style.outline_visible && style.outline_width > 0.0)
-            || style.text_shadow.is_some();
+            || style.text_shadow.is_some()
+            || has_list_marker
+            || ((border_box.width <= 0.5 || border_box.height <= 0.5)
+                && (style.mask_image_url.is_some() || style.content_url.is_some()));
         let padding_box = node.dims.padding_box();
         let content_box = node.dims.content;
         if let Some(id) = node.dom_node {
@@ -244,6 +249,7 @@ impl Planner<'_> {
             has_children: !node.children.is_empty(),
             text_within_border,
             has_outset_paint,
+            has_list_marker,
             dom_node: node.dom_node,
             border_box,
             padding_box,
@@ -269,9 +275,9 @@ impl Planner<'_> {
         } else {
             let mut mt = 4.0f32;
             let mut mb = 4.0f32;
-            if node.list_marker.is_some() {
-                mt = mt.max(32.0);
-                mb = mb.max(32.0);
+            if let Some(lmr) = node.list_marker_rect() {
+                mt = mt.max((border_box.y - lmr.y).max(32.0));
+                mb = mb.max((lmr.bottom() - border_box.bottom()).max(32.0));
             }
             if style.outline_visible && style.outline_width > 0.0 {
                 let oe = style.outline_width + style.outline_offset.max(0.0) + 2.0;
