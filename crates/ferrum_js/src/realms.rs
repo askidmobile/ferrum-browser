@@ -3247,7 +3247,7 @@ pub(crate) fn navigate_location_inner(
     navigate_location_with_referrer(rt, realm, raw_url, replace, user_activation, None)
 }
 
-fn is_same_document_fragment(current: &Url, target: &Url) -> bool {
+pub(crate) fn is_same_document_fragment(current: &Url, target: &Url) -> bool {
     current.scheme == target.scheme
         && current.host == target.host
         && current.port == target.port

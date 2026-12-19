@@ -40,6 +40,15 @@ impl FrameNav {
     }
 }
 
+/// Host-applied `Location` operation queued for an existing child `Tab` when
+/// the parent cannot directly invoke the child runtime (e.g. outside
+/// `with_children` or for a scriptless `sandbox="allow-same-origin"` frame).
+#[derive(Clone)]
+pub enum ChildLocationOp {
+    Fragment { url: Url, replace: bool },
+    Reload,
+}
+
 #[derive(Default)]
 pub struct FrameState {
     pub restricted: HashSet<NodeId>,
@@ -53,6 +62,7 @@ pub struct FrameState {
     pub write_seq: u64,
     pub nav_overrides: HashMap<NodeId, (u64, FrameNav)>,
     pub nav_seq: u64,
+    pub pending_child_ops: VecDeque<(NodeId, ChildLocationOp)>,
     mirrors: HashMap<NodeId, live::Mirror>,
     functions: live::Functions,
     embedding: Option<(NodeId, NodeId)>,
@@ -918,7 +928,16 @@ pub fn detach(rt: &mut JsRuntime, id: NodeId) {
     if let Some(sub) = rt.iframe_docs.remove(&id) {
         rt.frames.mirrors.remove(&sub);
     }
+    rt.frames.pending_child_ops.retain(|(n, _)| *n != id);
     rt.frames.restricted.remove(&id);
+}
+
+pub fn sync_mirror_url(rt: &mut JsRuntime, id: NodeId, url: &Url) {
+    if let Some(&sub) = rt.iframe_docs.get(&id)
+        && let Some(link) = rt.frames.mirrors.get_mut(&sub)
+    {
+        link.url = url.clone();
+    }
 }
 
 pub fn set_document(rt: &mut JsRuntime, id: NodeId, doc: Option<(&Document, &Url)>) {
@@ -929,6 +948,7 @@ pub fn set_document(rt: &mut JsRuntime, id: NodeId, doc: Option<(&Document, &Url
         rt.heap[o.0].props.remove("document");
     }
     let Some((doc, url)) = doc else {
+        rt.frames.pending_child_ops.retain(|(n, _)| *n != id);
         rt.frames.restricted.insert(id);
         return;
     };
@@ -975,49 +995,6 @@ pub(crate) fn parent_microtasks_pending(rt: &JsRuntime) -> bool {
     })
 }
 
-pub(crate) fn parent_frame_budget_ms(rt: &JsRuntime) -> f64 {
-    same_origin_parent(rt)
-        .and_then(|p| p.try_borrow().ok().map(|parent| parent.frame_budget_ms()))
-        .unwrap_or(f64::INFINITY)
-}
-
-pub(crate) fn drain_parent_microtasks(
-    rt: &mut JsRuntime,
-    limit: usize,
-    remaining: &mut usize,
-    jobs_left: &mut usize,
-    time_budget_ms: &mut f64,
-    ran_any: &mut bool,
-    allow_gc: bool,
-) -> bool {
-    if *jobs_left == 0 || *remaining == 0 || ferrum_platform::stack_is_low() {
-        return false;
-    }
-    let Some(p) = same_origin_parent(rt) else {
-        return false;
-    };
-    let Ok(mut parent) = p.try_borrow_mut() else {
-        return false;
-    };
-    if !parent.is_checkpoint_idle() || !parent.has_pending_microtasks() {
-        return false;
-    }
-    let before_jobs = *jobs_left;
-    parent.with_realm(0, |outer| {
-        outer.with_canvas_batch(|inner| {
-            inner.checkpoint_budgeted(
-                limit,
-                remaining,
-                jobs_left,
-                time_budget_ms,
-                ran_any,
-                allow_gc,
-            );
-        });
-    });
-    *jobs_left != before_jobs
-}
-
 fn callable(rt: &JsRuntime, id: ObjId) -> bool {
     matches!(
         rt.heap[id.0].kind,
@@ -1061,15 +1038,9 @@ fn call_parent(rt: &mut JsRuntime, name: JsVal, args: &[JsVal]) -> Result<JsVal,
         .map_err(|err| rt.throw_str(parent.format_console_val(&err, 0)))?;
     let data = copy_data(&parent, &result, 0, &mut limit, &mut HashSet::new())
         .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))?;
-    if rt.is_checkpoint_idle()
-        && parent.is_checkpoint_idle()
-        && !crate::interrupt::requested()
-        && parent.has_pending_microtasks()
-    {
-        parent.drain_microtasks();
-    } else {
-        parent.mark_pending_microtasks();
-    }
+    // Defer parent microtasks to a host checkpoint with all same-origin
+    // children linked so retained child callbacks never fail with SecurityError.
+    parent.mark_pending_microtasks();
     Ok(restore(rt, data))
 }
 

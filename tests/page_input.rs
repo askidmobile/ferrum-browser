@@ -4667,3 +4667,54 @@ fn child_realm_parent_location_hash_updates_realm_zero_and_prelayout_fragment_sc
         "->from-child|from-child->from-top|from-top->replaced-top"
     );
 }
+
+#[test]
+fn coalesced_history_queue_preserves_push_before_ninety_nine_replaces_and_fragment() {
+    let (base, task) = common::server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return common::response("204 No Content", "", "");
+        }
+        assert!(req.starts_with("GET /start "));
+        common::response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "<!doctype html><body><div id=\"final\">Final</div></body>",
+        )
+    });
+    let mut p = Page::open(&format!("{base}/start"));
+    task.join().unwrap();
+    let nav_gen = p.app.cur_tab().nav_generation;
+
+    // Execute 1 pushState, 99 replaceState calls, and 1 fragment navigation all
+    // in a single JS turn before the host consumes the pending history queue.
+    let immediate = p.eval(
+        r#"
+        history.pushState({ step: 'pushed' }, '', '/pushed');
+        for (let i = 0; i < 99; i++) {
+          history.replaceState({ step: 'rep-' + i }, '', '/rep-' + i);
+        }
+        location.hash = '#final';
+        [history.length, location.pathname, location.hash].join('|')
+        "#,
+    );
+    assert_eq!(immediate, "3|/rep-98|#final");
+    assert_eq!(p.app.cur_tab().nav_generation, nav_gen);
+    assert_eq!(p.app.omnibox.text, format!("{base}/rep-98#final"));
+
+    // Back #1 returns to the coalesced pushed+replaced entry `/rep-98`.
+    p.eval("history.back()");
+    assert_eq!(
+        p.eval("[history.length, location.pathname, location.hash, history.state && history.state.step].join('|')"),
+        "3|/rep-98||rep-98"
+    );
+    assert_eq!(p.app.omnibox.text, format!("{base}/rep-98"));
+
+    // Back #2 returns to the original committed `/start` entry.
+    p.eval("history.back()");
+    assert_eq!(
+        p.eval("[history.length, location.pathname, location.hash].join('|')"),
+        "3|/start|"
+    );
+    assert_eq!(p.app.omnibox.text, format!("{base}/start"));
+    assert_eq!(p.app.cur_tab().nav_generation, nav_gen);
+}

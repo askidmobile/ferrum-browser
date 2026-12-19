@@ -2977,6 +2977,7 @@ impl JsRuntime {
             || self.pending_reload
             || self.pending_form.is_some()
             || self.history.has_pending()
+            || !self.frames.pending_child_ops.is_empty()
     }
 
     /// Returns `true` when the runtime has active work that needs interactive
@@ -3089,11 +3090,9 @@ impl JsRuntime {
         let mut ran_any = false;
         let has_work = !self.microtasks.is_empty()
             || self.doc.mutations.busy()
-            || crate::frames::live::any_child_microtasks_pending(self)
-            || crate::frames::parent_microtasks_pending(self);
+            || crate::frames::live::any_child_microtasks_pending(self);
         let mut time_budget_ms = if has_work {
             self.frame_budget_ms()
-                .min(crate::frames::parent_frame_budget_ms(self))
         } else {
             f64::INFINITY
         };
@@ -3177,14 +3176,6 @@ impl JsRuntime {
                         jobs_left,
                         time_budget_ms,
                         ran_any,
-                    ) || crate::frames::drain_parent_microtasks(
-                        self,
-                        limit,
-                        remaining,
-                        jobs_left,
-                        time_budget_ms,
-                        ran_any,
-                        allow_gc,
                     ) {
                         last_now = self.now_ms();
                         continue;

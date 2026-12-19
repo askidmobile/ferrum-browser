@@ -33,6 +33,30 @@ impl Session {
             || self.delta.is_some()
             || self.pending_fragment_scroll.is_some()
     }
+
+    fn pending_state_bytes(&self) -> usize {
+        self.pending
+            .iter()
+            .filter_map(|c| c.state.as_ref().map(|s| s.size))
+            .sum()
+    }
+
+    /// Coalesces unapplied `replace` operations onto the previous pending change
+    /// so queue bounding can never drop a `push` that later replacements depend on.
+    fn push_change(&mut self, change: Change) {
+        if change.replace
+            && let Some(last) = self.pending.last_mut()
+        {
+            last.url = change.url;
+            last.state = change.state;
+            last.fragment_scroll = change.fragment_scroll.or(last.fragment_scroll.take());
+            return;
+        }
+        self.pending.push(change);
+        while self.pending.len() > MAX_ENTRIES {
+            self.pending.remove(0);
+        }
+    }
 }
 impl JsRuntime {
     pub fn take_history_changes(&mut self) -> Vec<Change> {
@@ -44,7 +68,7 @@ impl JsRuntime {
     pub fn take_pending_fragment_scroll(&mut self) -> Option<String> {
         self.history.pending_fragment_scroll.take()
     }
-    pub(crate) fn apply_same_document_fragment(&mut self, target: Url, replace: bool) {
+    pub fn apply_same_document_fragment(&mut self, target: Url, replace: bool) {
         self.with_realm(0, |rt| {
             rt.pending_navigation = None;
             rt.replace_navigation = false;
@@ -72,10 +96,7 @@ impl JsRuntime {
             rt.update_document_url(target.clone());
             rt.init_history(len, cursor, None);
             rt.pending_scroll = None;
-            if rt.history.pending.len() >= MAX_ENTRIES {
-                rt.history.pending.remove(0);
-            }
-            rt.history.pending.push(Change {
+            rt.history.push_change(Change {
                 url: target,
                 state: None,
                 replace,
@@ -298,16 +319,26 @@ fn change(rt: &mut JsRuntime, args: &[JsVal], replace: bool) -> Result<JsVal, Js
         }
     }
     let snapshot = Rc::new(Snapshot::capture(rt, &args[0], MAX_STATE)?);
-    if rt.history.pending.len() >= MAX_ENTRIES
-        || rt
-            .history
+    let replaced_bytes = if replace {
+        rt.history
             .pending
-            .iter()
-            .filter_map(|c| c.state.as_ref().map(|s| s.size))
-            .sum::<usize>()
-            + snapshot.size
-            > 16 * MAX_STATE
-    {
+            .last()
+            .and_then(|c| c.state.as_ref().map(|s| s.size))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let next_bytes = rt
+        .history
+        .pending_state_bytes()
+        .saturating_sub(replaced_bytes)
+        .saturating_add(snapshot.size);
+    let next_len = if replace && !rt.history.pending.is_empty() {
+        rt.history.pending.len()
+    } else {
+        rt.history.pending.len() + 1
+    };
+    if next_len > MAX_ENTRIES || next_bytes > 16 * MAX_STATE {
         return Err(throw_dom_exception(rt, 22, "QuotaExceededError"));
     }
     let cursor = if replace {
@@ -322,7 +353,7 @@ fn change(rt: &mut JsRuntime, args: &[JsVal], replace: bool) -> Result<JsVal, Js
     };
     rt.update_document_url(url.clone());
     rt.init_history(len, cursor, Some(&snapshot));
-    rt.history.pending.push(Change {
+    rt.history.push_change(Change {
         url,
         state: Some(snapshot),
         replace,

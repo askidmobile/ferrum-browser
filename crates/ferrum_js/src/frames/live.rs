@@ -6,7 +6,7 @@ use crate::web_apis::wrap_dom_node;
 pub(super) struct Mirror {
     frame: NodeId,
     child: Parent,
-    url: Url,
+    pub(super) url: Url,
     local: HashMap<NodeId, NodeId>,
     remote: HashMap<NodeId, NodeId>,
     generation: Option<u64>,
@@ -839,12 +839,11 @@ pub(super) fn location_get(rt: &mut JsRuntime, frame: NodeId, key: &str) -> Opti
     Some(crate::url_api::field(&mirror.url, key))
 }
 
-fn queue_frame_nav_override(
+fn resolve_frame_nav_url(
     rt: &mut JsRuntime,
-    frame: NodeId,
     raw: &str,
     restricted: bool,
-) -> Result<(), JsVal> {
+) -> Result<Option<Url>, JsVal> {
     let trimmed = raw.trim();
     if trimmed
         .as_bytes()
@@ -854,7 +853,7 @@ fn queue_frame_nav_override(
         return if restricted {
             Err(throw_dom_exception(rt, 18, "SecurityError"))
         } else {
-            Ok(())
+            Ok(None)
         };
     }
     let resolved = Url::parse_web(trimmed, Some(&rt.document_base_url))
@@ -863,15 +862,25 @@ fn queue_frame_nav_override(
         return if restricted {
             Err(throw_dom_exception(rt, 18, "SecurityError"))
         } else {
-            Ok(())
+            Ok(None)
         };
     }
+    Ok(Some(resolved))
+}
+
+fn queue_frame_nav_override(
+    rt: &mut JsRuntime,
+    frame: NodeId,
+    resolved: Url,
+    restricted: bool,
+) {
     rt.frames.nav_seq = rt.frames.nav_seq.wrapping_add(1).max(1);
     let seq = rt.frames.nav_seq;
     let next_restricted = rt.frames.opaque
         || !crate::realms::sandbox_allows(&rt.doc, frame, "allow-same-origin")
         || !matches!(resolved.scheme.as_str(), "http" | "https")
         || !rt.base_url.same_origin(&resolved);
+    rt.frames.pending_child_ops.retain(|(id, _)| *id != frame);
     rt.frames
         .nav_overrides
         .insert(frame, (seq, FrameNav::Url(resolved, None)));
@@ -881,7 +890,6 @@ fn queue_frame_nav_override(
     }
     rt.doc.mark_dirty();
     rt.dom_mutated = true;
-    Ok(())
 }
 
 pub(super) fn location_set(
@@ -894,6 +902,10 @@ pub(super) fn location_set(
         return Ok(false);
     }
     let raw = rt.checked_text(value)?.to_string();
+    if key == "href" {
+        location_navigate(rt, frame, raw, false, false)?;
+        return Ok(true);
+    }
     if let Some(&sub) = rt.iframe_docs.get(&frame)
         && let Some((result, url)) = invoke(rt, sub, |child, _| {
             let res = crate::url_api::location_target(child, key, &JsVal::str(raw.clone()))
@@ -909,20 +921,24 @@ pub(super) fn location_set(
     }
     // Fallback for scriptless same-origin iframes (e.g. `sandbox="allow-same-origin"`
     // without `allow-scripts`) or calls outside `with_children`.
-    if key == "href" {
-        queue_frame_nav_override(rt, frame, &raw, false)?;
-    } else if let Some(&sub) = rt.iframe_docs.get(&frame)
-        && let Some(mirror) = rt.frames.mirrors.get(&sub)
+    if let Some(&sub) = rt.iframe_docs.get(&frame)
+        && let Some(mirror) = rt.frames.mirrors.get_mut(&sub)
     {
         let mut u = mirror.url.clone();
         u.set_component(key, &raw);
-        let changed = if key == "hash" {
-            u.fragment != mirror.url.fragment
-        } else {
-            u != mirror.url
-        };
-        if changed {
-            queue_frame_nav_override(rt, frame, &u.to_string(), false)?;
+        if key == "hash" {
+            if u.fragment != mirror.url.fragment {
+                mirror.url = u.clone();
+                rt.frames.pending_child_ops.push_back((
+                    frame,
+                    super::ChildLocationOp::Fragment {
+                        url: u,
+                        replace: false,
+                    },
+                ));
+            }
+        } else if u != mirror.url {
+            queue_frame_nav_override(rt, frame, u, false);
         }
     }
     Ok(true)
@@ -935,10 +951,15 @@ pub(super) fn location_navigate(
     replace: bool,
     restricted: bool,
 ) -> Result<(), JsVal> {
+    // Per HTML §7.4.2.3, resolve relative URLs against the initiating
+    // document's base URL before switching to the target browsing context.
+    let Some(resolved) = resolve_frame_nav_url(rt, &raw, restricted)? else {
+        return Ok(());
+    };
     if !restricted
         && let Some(&sub) = rt.iframe_docs.get(&frame)
         && let Some((result, url)) = invoke(rt, sub, |child, _| {
-            let res = crate::realms::navigate_location(child, 0, raw.clone(), replace)
+            let res = crate::realms::navigate_location(child, 0, resolved.to_string(), replace)
                 .map_err(|e| child.format_console_val(&e, 0));
             (res, child.base_url.clone())
         })
@@ -949,15 +970,37 @@ pub(super) fn location_navigate(
         result.map_err(|e| rt.throw_str(e))?;
         return Ok(());
     }
-    queue_frame_nav_override(rt, frame, &raw, restricted)
+    if !restricted
+        && let Some(&sub) = rt.iframe_docs.get(&frame)
+        && let Some(mirror) = rt.frames.mirrors.get_mut(&sub)
+        && crate::realms::is_same_document_fragment(&mirror.url, &resolved)
+    {
+        mirror.url = resolved.clone();
+        rt.frames.pending_child_ops.push_back((
+            frame,
+            super::ChildLocationOp::Fragment {
+                url: resolved,
+                replace,
+            },
+        ));
+        return Ok(());
+    }
+    queue_frame_nav_override(rt, frame, resolved, restricted);
+    Ok(())
 }
 
 pub(super) fn location_reload(rt: &mut JsRuntime, frame: NodeId) -> Result<(), JsVal> {
     let Some(&sub) = rt.iframe_docs.get(&frame) else {
         return Ok(());
     };
-    let _ = invoke(rt, sub, |child, _| {
+    if invoke(rt, sub, |child, _| {
         child.pending_reload = true;
-    });
+    })
+    .is_none()
+    {
+        rt.frames
+            .pending_child_ops
+            .push_back((frame, super::ChildLocationOp::Reload));
+    }
     Ok(())
 }

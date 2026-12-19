@@ -300,7 +300,7 @@ impl Tab {
             );
             self.restore_entry(url, false);
         } else if let Some(frag) = url.fragment {
-            self.scroll_to_fragment(&frag);
+            self.apply_fragment_scroll(frag);
         }
     }
     fn restore_entry(&mut self, url: Url, pop: bool) {
@@ -323,11 +323,14 @@ impl Tab {
         }
         if !pop || !manual {
             if let Some((x, y)) = scroll {
+                self.pending_fragment = None;
                 self.scroll_x = x * self.zoom;
                 self.scroll_y = y * self.zoom;
                 self.clamp_scroll();
             } else if let Some(frag) = url.fragment {
-                self.scroll_to_fragment(&frag);
+                self.apply_fragment_scroll(frag);
+            } else {
+                self.pending_fragment = None;
             }
         }
         if let Some(js) = &mut self.js {

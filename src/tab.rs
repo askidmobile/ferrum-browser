@@ -4861,15 +4861,17 @@ impl Tab {
             self.window_load_fired = true;
             js.set_ready_state("complete");
             js.navigation_event("loadEventStart");
-            let _ = dispatch_dom_event(
-                js,
-                None,
-                DomEventInit {
-                    event_type: String::from("load"),
-                    bubbles: false,
-                    ..Default::default()
-                },
-            );
+            self.frames.with_children(js, |js| {
+                let _ = dispatch_dom_event(
+                    js,
+                    None,
+                    DomEventInit {
+                        event_type: String::from("load"),
+                        bubbles: false,
+                        ..Default::default()
+                    },
+                );
+            });
             js.navigation_event("loadEventEnd");
             ran_any = true;
         }
@@ -5188,10 +5190,10 @@ impl Tab {
             self.needs_repaint = true;
             return true;
         }
-        let target_node = self.js.as_ref().and_then(|js| {
-            js.doc.get_element_by_id(frag).or_else(|| {
-                js.doc.descendants(js.doc.root()).into_iter().find(|&id| {
-                    js.doc.as_element(id).and_then(|e| e.get_attr("name")) == Some(frag)
+        let target_node = self.doc().and_then(|doc| {
+            doc.get_element_by_id(frag).or_else(|| {
+                doc.descendants(doc.root()).into_iter().find(|&id| {
+                    doc.as_element(id).and_then(|e| e.get_attr("name")) == Some(frag)
                 })
             })
         });
