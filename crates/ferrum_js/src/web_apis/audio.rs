@@ -498,7 +498,59 @@ fn read_non_negative_time(rt: &mut JsRuntime, args: &[JsVal], idx: usize, name: 
     Ok(n)
 }
 
+#[inline]
+fn curve_effective_end(start_time: f64, duration: f64, cancel_time: Option<f64>) -> f64 {
+    let full_end = start_time + duration;
+    cancel_time.map_or(full_end, |ct| ct.min(full_end))
+}
+
 fn insert_param_event(rt: &mut JsRuntime, param_id: ObjId, ev: ParamEvent) -> Result<(), JsVal> {
+    let overlap = {
+        let events = &rt.web_audio.params[&param_id].events;
+        match &ev {
+            ParamEvent::SetValueCurve {
+                start_time: new_start,
+                duration: new_dur,
+                cancel_time: new_cancel,
+                ..
+            } => {
+                let new_end = curve_effective_end(*new_start, *new_dur, *new_cancel);
+                events.iter().any(|existing| match existing {
+                    ParamEvent::SetValueCurve {
+                        start_time: ex_start,
+                        duration: ex_dur,
+                        cancel_time: ex_cancel,
+                        ..
+                    } => {
+                        let ex_end = curve_effective_end(*ex_start, *ex_dur, *ex_cancel);
+                        *new_start < ex_end && *ex_start < new_end
+                    }
+                    _ => {
+                        let ex_t = existing.time();
+                        *new_start < ex_t && ex_t < new_end
+                    }
+                })
+            }
+            _ => {
+                let t = ev.time();
+                events.iter().any(|existing| match existing {
+                    ParamEvent::SetValueCurve {
+                        start_time: ex_start,
+                        duration: ex_dur,
+                        cancel_time: ex_cancel,
+                        ..
+                    } => {
+                        let ex_end = curve_effective_end(*ex_start, *ex_dur, *ex_cancel);
+                        *ex_start <= t && t < ex_end
+                    }
+                    _ => false,
+                })
+            }
+        }
+    };
+    if overlap {
+        return Err(throw_dom_exception(rt, 9, "NotSupportedError"));
+    }
     let events = &mut rt.web_audio.params.get_mut(&param_id).unwrap().events;
     let t = ev.time();
     let pos = events.partition_point(|existing| existing.time() <= t);
@@ -1562,8 +1614,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
                         cancel_time,
                         ..
                     } => {
-                        let full_end = start_time + duration;
-                        let eff_end = cancel_time.map_or(full_end, |ct| ct.min(full_end));
+                        let eff_end = curve_effective_end(start_time, duration, cancel_time);
                         start_time <= current_time && current_time < eff_end
                     }
                     _ => false,
