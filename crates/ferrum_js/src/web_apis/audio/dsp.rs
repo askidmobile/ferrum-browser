@@ -63,7 +63,8 @@ impl ParamEvent {
     }
 
     /// Returns `true` if `cancelScheduledValues(cancel_time)` removes this event,
-    /// including any `SetValueCurve` whose active interval spans `cancel_time`.
+    /// including any `SetValueCurve` whose closed interval `[start, eff_end]`
+    /// contains `cancel_time` per W3C `#dom-audioparam-cancelscheduledvalues`.
     pub(super) fn cancelled_by(&self, cancel_time: f64) -> bool {
         if self.time() >= cancel_time {
             return true;
@@ -77,7 +78,7 @@ impl ParamEvent {
         {
             let full_end = start_time + duration;
             let eff_end = held_end.map_or(full_end, |ct| ct.min(full_end));
-            return start_time < cancel_time && eff_end > cancel_time;
+            return start_time < cancel_time && eff_end >= cancel_time;
         }
         false
     }

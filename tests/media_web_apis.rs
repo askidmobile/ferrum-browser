@@ -1406,7 +1406,28 @@ fn offline_audio_param_value_setter_and_cancel_scheduled_values_curve() {
             ].join('|');
         });
 
-        // 3. cancelScheduledValues(1.0) at/after a curve's end keeps the finished curve.
+        // 3. Per W3C `#dom-audioparam-cancelscheduledvalues`, cancelScheduledValues(0.5)
+        //    at a curve's exact end boundary [0, 0.5] removes the curve (restoring intrinsic 1.0),
+        //    while cancelScheduledValues(0.6) strictly after the end keeps the finished curve.
+        var ctxEnd = new OfflineAudioContext(1, 3000, 3000);
+        var bufEnd = ctxEnd.createBuffer(1, 3000, 3000);
+        bufEnd.getChannelData(0).fill(1.0);
+        var sEnd = ctxEnd.createBufferSource();
+        sEnd.buffer = bufEnd;
+        var gEnd = ctxEnd.createGain();
+        gEnd.gain.setValueCurveAtTime([0, 2], 0, 0.5);
+        gEnd.gain.cancelScheduledValues(0.5);
+        sEnd.connect(gEnd).connect(ctxEnd.destination);
+        sEnd.start(0);
+        ctxEnd.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            r5.cancelAtCurveEnd = [
+                Math.abs(d[0] - 1.0) < 1e-5,
+                Math.abs(d[1500] - 1.0) < 1e-5,
+                Math.abs(d[2999] - 1.0) < 1e-5
+            ].join('|');
+        });
+
         var ctxKeep = new OfflineAudioContext(1, 3000, 3000);
         var buf3 = ctxKeep.createBuffer(1, 3000, 3000);
         buf3.getChannelData(0).fill(1.0);
@@ -1414,7 +1435,7 @@ fn offline_audio_param_value_setter_and_cancel_scheduled_values_curve() {
         s3.buffer = buf3;
         var g3 = ctxKeep.createGain();
         g3.gain.setValueCurveAtTime([0.25, 0.75], 0, 0.5);
-        g3.gain.cancelScheduledValues(0.5);
+        g3.gain.cancelScheduledValues(0.6);
         s3.connect(g3).connect(ctxKeep.destination);
         s3.start(0);
         ctxKeep.startRendering().then(function(out) {
@@ -1432,6 +1453,7 @@ fn offline_audio_param_value_setter_and_cancel_scheduled_values_curve() {
     assert_eq!(eval(&mut rt, "r5.valRead"), "0|1|1|TypeError");
     assert_eq!(eval(&mut rt, "r5.valRender"), "true|true");
     assert_eq!(eval(&mut rt, "r5.cancelCurve"), "true|true|true");
+    assert_eq!(eval(&mut rt, "r5.cancelAtCurveEnd"), "true|true|true");
     assert_eq!(eval(&mut rt, "r5.keepEndedCurve"), "true|true|true");
 }
 
