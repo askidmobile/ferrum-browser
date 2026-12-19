@@ -2926,15 +2926,18 @@ impl JsRuntime {
                 dispatch!(crate::web_apis::audio::tick(self));
             }
             // 2. Visible CSS/WAAPI animations, budgeted rAF, and budgeted observers.
+            //    Give both rAF and IntersectionObserver/ResizeObserver a bounded
+            //    guaranteed-progress slice (`0.5..=2.0ms`) so a slow rAF callback can
+            //    never indefinitely starve observer-driven lazy loading during scroll.
             if self.page_visible && !crate::interrupt::yield_requested() {
                 dispatch!(crate::animations::tick(self, self.now_ms()));
-                if self.now_ms() < frame_cap && !crate::interrupt::yield_requested() {
-                    let raf_budget = (frame_cap - self.now_ms()).clamp(1.0, 2.0);
+                if !crate::interrupt::yield_requested() {
+                    let raf_budget = (frame_cap - self.now_ms()).clamp(0.5, 2.0);
                     dispatch!(self.run_frame_with_budget(now, Some(raf_budget)));
                 }
             }
-            if self.now_ms() < frame_cap && !crate::interrupt::yield_requested() {
-                let obs_budget = (frame_cap - self.now_ms()).clamp(1.0, 2.0);
+            if !crate::interrupt::yield_requested() {
+                let obs_budget = (frame_cap - self.now_ms()).clamp(0.5, 2.0);
                 dispatch!(crate::observers::tick_with_budget(self, Some(obs_budget)));
             }
             dispatch!(crate::media_query::tick(self));

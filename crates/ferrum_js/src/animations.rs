@@ -643,6 +643,13 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
     {
         return false;
     }
+    // Layout-affecting animations (`height`, `margin`, `width`, `top`, etc.)
+    // on in-flow elements with `opacity: 0`, `visibility: hidden`, or offscreen
+    // bounds still shift visible siblings and scrollable geometry: only `display: none`
+    // removes them from document flow.
+    if effect_needs_layout(rt, e) {
+        return false;
+    }
     if (style.opacity <= 0.001 && !effect_animates_property(e, "opacity")) || anc_opacity_zero {
         return true;
     }
@@ -652,12 +659,6 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
         return true;
     }
     // 2. Offscreen viewport check (with generous ±128px margin).
-    // Never offscreen-cull non-transform layout animations on the element itself
-    // (e.g. `left`/`top`/`margin` moving an element back into view); display:none,
-    // visibility:hidden, and opacity:0 culling above still applies.
-    if e.pseudo == PseudoTarget::None && effect_needs_layout(rt, e) {
-        return false;
-    }
     // Use `node_border_box_in_viewport` (unclipped, works under CSS `filter`/transforms)
     // so offscreen elements aren't collapsed to `Rect::default()` at `(0, 0)`.
     // For descendants inside an inline `<svg>` (e.g. `<circle>`, `<path>`, `<g>`),

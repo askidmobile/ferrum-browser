@@ -239,7 +239,7 @@ fn offscreen_hidden_infinite_animations_culled_and_svg_cache_preserved() {
     let html = r#"<!doctype html><style>
         body { margin: 0; height: 3200px; background: #fff; }
         @keyframes shimmer { from { background-position: 0px 0px; } to { background-position: 200px 0px; } }
-        @keyframes eq { from { height: 4px; } to { height: 24px; } }
+        @keyframes eq { from { transform: scaleY(0.2); } to { transform: scaleY(1); } }
         .off { position: absolute; top: 2200px; left: 20px; width: 120px; height: 40px;
                background: linear-gradient(90deg,#cbd5e1,#f1f5f9); animation: shimmer 1s linear infinite; }
         .hid { visibility: hidden; width: 40px; height: 40px; animation: shimmer 1s linear infinite; }
@@ -1546,6 +1546,41 @@ fn scrollbar_thumb_refreshes_on_document_height_change_and_persists_across_chrom
     assert!(
         (app.chrome_layout.scrollbar_thumb.height - thumb_after.height).abs() < 0.5,
         "localized viewport update with chrome reuse must preserve chrome_layout.scrollbar_thumb"
+    );
+    app.shutdown();
+}
+
+#[test]
+fn invisible_layout_animation_still_moves_visible_sibling() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;background:#ffffff;}
+        @keyframes grow { 0% { height: 20px; } 50% { height: 120px; } 100% { height: 20px; } }
+        #spacer{width:100px;height:20px;opacity:0;visibility:hidden;
+                animation:grow 160ms linear infinite;}
+        #sib{width:100px;height:40px;background:#ef4444;}
+    </style></head><body>
+        <div id="spacer"></div>
+        <div id="sib"></div>
+    </body></html>"#;
+    let (mut app, mut win, _vp) = open_isolated(html, 200, 220);
+    app.set_reduced_motion(ReducedMotionPreference::Off);
+    let mut fonts = FontSystem::new();
+    app.tick(&mut win);
+    app.cur_tab_mut().ensure_layout(&mut fonts);
+    let top0: f64 = eval(&mut app, "String(document.getElementById('sib').getBoundingClientRect().top)")
+        .parse()
+        .unwrap();
+
+    std::thread::sleep(Duration::from_millis(65));
+    app.tick(&mut win);
+    app.cur_tab_mut().ensure_layout(&mut fonts);
+    let top1: f64 = eval(&mut app, "String(document.getElementById('sib').getBoundingClientRect().top)")
+        .parse()
+        .unwrap();
+
+    assert!(
+        (top1 - top0).abs() > 10.0,
+        "layout-affecting animation on opacity:0/visibility:hidden element must still move visible sibling ({top0} -> {top1})"
     );
     app.shutdown();
 }

@@ -11411,4 +11411,61 @@ mod scroll_blit_tests {
         let rafs: usize = read_str(&mut tab, "String(window.__rafs)").parse().unwrap();
         assert!(rafs >= 1, "busy rAF should have executed during the scroll loop");
     }
+
+    #[test]
+    fn intersection_observer_progresses_during_sustained_scroll_with_busy_raf() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;height:4000px;background:#fff;}
+            #sentinel{position:absolute;top:520px;left:20px;width:80px;height:40px;background:#10b981;}
+        </style></head><body>
+            <div id="sentinel"></div>
+            <script>
+                window.__obsHits = 0;
+                window.__rafs = 0;
+                function spinRaf() {
+                    window.__rafs++;
+                    const t0 = performance.now();
+                    while (performance.now() - t0 < 4.5) {}
+                    requestAnimationFrame(spinRaf);
+                }
+                requestAnimationFrame(spinRaf);
+                new IntersectionObserver(entries => {
+                    for (const e of entries) {
+                        if (e.isIntersecting) window.__obsHits++;
+                    }
+                }).observe(document.getElementById('sentinel'));
+            </script>
+        </body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/busy-raf-observer").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 400.0, height: 300.0 };
+        let mut tab = Tab::empty(85, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        tab.ensure_layout(&mut fonts);
+
+        let read_usize = |tab: &mut Tab, expr: &str| -> usize {
+            let js = tab.js.as_mut().unwrap();
+            let v = js.eval_script(expr).unwrap();
+            js.val_to_string(&v).parse().unwrap()
+        };
+        tab.scroll_at(vp, 100.0, 100.0, 0.0, 420.0);
+        for _ in 0..8 {
+            tab.scroll_at(vp, 100.0, 100.0, 0.0, 10.0);
+            let _ = tab.tick_input(&mut storage);
+            if read_usize(&mut tab, "String(window.__obsHits)") >= 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        assert!(
+            read_usize(&mut tab, "String(window.__obsHits)") >= 1,
+            "IntersectionObserver must deliver notifications during sustained scroll ticks even when recurring rAF exceeds 4ms"
+        );
+        assert!(
+            read_usize(&mut tab, "String(window.__rafs)") >= 1,
+            "busy rAF should have executed during the scroll loop"
+        );
+    }
 }
