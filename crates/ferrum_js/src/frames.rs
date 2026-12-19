@@ -351,7 +351,7 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
             }
             return Ok(doc_val);
         }
-        "location" => return Ok(JsVal::Object(rt.location)),
+        "location" => return child_location_proxy(rt, frame, handler),
         _ => {}
     }
     if rt.heap[target.0].props.contains_key(key.as_str()) {
@@ -407,7 +407,12 @@ fn frame_window_set(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
     };
     let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
     let val = args.get(2).cloned().unwrap_or(JsVal::Undefined);
-    if matches!(key.as_str(), "window" | "self" | "frames" | "top" | "parent" | "closed" | "postMessage" | "document" | "location") {
+    if key == "location" {
+        let raw = rt.val_to_string(&val);
+        live::location_navigate(rt, frame, raw, false)?;
+        return Ok(JsVal::Bool(true));
+    }
+    if matches!(key.as_str(), "window" | "self" | "frames" | "top" | "parent" | "closed" | "postMessage" | "document") {
         return Ok(JsVal::Bool(true));
     }
     if let Some(result) = live::window_set(rt, frame, &key, &val) {
@@ -456,6 +461,235 @@ fn child_window_proxy(rt: &mut JsRuntime, frame: NodeId) -> JsVal {
     rt.frames.proxies.insert(Endpoint::Child(frame), win);
     JsVal::Object(win)
 }
+
+enum LocationAccess {
+    Active(NodeId),
+    Restricted,
+    Detached,
+}
+
+fn location_access(rt: &JsRuntime, loc_handler: ObjId) -> LocationAccess {
+    let Some(JsVal::Object(win_handler)) = rt.heap[loc_handler.0]
+        .props
+        .get("__win_handler")
+        .map(|slot| &slot.value)
+    else {
+        return LocationAccess::Detached;
+    };
+    let Some(JsVal::Number(n)) = rt.heap[win_handler.0]
+        .props
+        .get("__frame")
+        .map(|slot| &slot.value)
+    else {
+        return LocationAccess::Detached;
+    };
+    let frame = NodeId(*n as usize);
+    if rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame) {
+        return LocationAccess::Restricted;
+    }
+    if current_frame(rt, *win_handler).is_some() {
+        LocationAccess::Active(frame)
+    } else {
+        LocationAccess::Detached
+    }
+}
+
+fn location_receiver_frame(rt: &mut JsRuntime, this: &JsVal) -> Result<Option<NodeId>, JsVal> {
+    let JsVal::Object(id) = this else {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    };
+    let ObjectKind::Proxy { handler, .. } = rt.heap[id.0].kind else {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    };
+    if !rt.heap[handler.0].props.contains_key("__win_handler") {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    }
+    match location_access(rt, handler) {
+        LocationAccess::Active(frame) => Ok(Some(frame)),
+        LocationAccess::Restricted => Err(throw_dom_exception(rt, 18, "SecurityError")),
+        LocationAccess::Detached => Ok(None),
+    }
+}
+
+fn child_location_assign(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let Some(frame) = location_receiver_frame(rt, &this)? else {
+        return Ok(JsVal::Undefined);
+    };
+    if let Some(arg) = args.first() {
+        let raw = rt.val_to_string(arg);
+        live::location_navigate(rt, frame, raw, false)?;
+    }
+    Ok(JsVal::Undefined)
+}
+
+fn child_location_replace(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let Some(frame) = location_receiver_frame(rt, &this)? else {
+        return Ok(JsVal::Undefined);
+    };
+    if let Some(arg) = args.first() {
+        let raw = rt.val_to_string(arg);
+        live::location_navigate(rt, frame, raw, true)?;
+    }
+    Ok(JsVal::Undefined)
+}
+
+fn child_location_reload(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let Some(frame) = location_receiver_frame(rt, &this)? else {
+        return Ok(JsVal::Undefined);
+    };
+    live::location_reload(rt, frame)?;
+    Ok(JsVal::Undefined)
+}
+
+fn child_location_to_string(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let _ = location_receiver_frame(rt, &this)?;
+    rt.get_prop(&this, "href")
+}
+
+fn cached_loc_method(
+    rt: &mut JsRuntime,
+    handler: ObjId,
+    slot: &str,
+    name: &'static str,
+    func: crate::value::NativeFn,
+) -> Result<JsVal, JsVal> {
+    if let JsVal::Object(id) = rt.get_prop(&JsVal::Object(handler), slot)? {
+        return Ok(JsVal::Object(id));
+    }
+    let id = rt.alloc_native_fn(name, func);
+    rt.heap[id.0].constructible = false;
+    rt.set_hidden(handler, slot, JsVal::Object(id));
+    Ok(JsVal::Object(id))
+}
+
+fn frame_location_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Err(rt.throw_str("TypeError: invalid frame location receiver"));
+    };
+    let target = match args.first() {
+        Some(JsVal::Object(id)) => *id,
+        _ => return Ok(JsVal::Undefined),
+    };
+    let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let frame = match location_access(rt, handler) {
+        LocationAccess::Active(frame) => frame,
+        LocationAccess::Restricted => return Err(throw_dom_exception(rt, 18, "SecurityError")),
+        LocationAccess::Detached => {
+            return match key.as_str() {
+                "@@toStringTag" => Ok(JsVal::str("Location")),
+                "toString" => {
+                    cached_loc_method(rt, handler, "__toString", "toString", child_location_to_string)
+                }
+                "assign" => {
+                    cached_loc_method(rt, handler, "__assign", "assign", child_location_assign)
+                }
+                "replace" => {
+                    cached_loc_method(rt, handler, "__replace", "replace", child_location_replace)
+                }
+                "reload" => {
+                    cached_loc_method(rt, handler, "__reload", "reload", child_location_reload)
+                }
+                _ if crate::url_api::supported(&key) => Ok(JsVal::str("")),
+                _ => Ok(JsVal::Undefined),
+            };
+        }
+    };
+    match key.as_str() {
+        "@@toStringTag" => Ok(JsVal::str("Location")),
+        "toString" => cached_loc_method(rt, handler, "__toString", "toString", child_location_to_string),
+        "assign" => cached_loc_method(rt, handler, "__assign", "assign", child_location_assign),
+        "replace" => cached_loc_method(rt, handler, "__replace", "replace", child_location_replace),
+        "reload" => cached_loc_method(rt, handler, "__reload", "reload", child_location_reload),
+        _ if crate::url_api::supported(&key) => {
+            if let Some(val) = live::location_get(rt, frame, &key) {
+                Ok(val)
+            } else {
+                let blank = Url::parse("about:blank").unwrap();
+                Ok(crate::url_api::field(&blank, &key))
+            }
+        }
+        _ => rt.get_prop(&JsVal::Object(target), &key),
+    }
+}
+
+fn frame_location_set(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Ok(JsVal::Bool(false));
+    };
+    let frame = match location_access(rt, handler) {
+        LocationAccess::Active(frame) => frame,
+        LocationAccess::Restricted => return Err(throw_dom_exception(rt, 18, "SecurityError")),
+        LocationAccess::Detached => return Ok(JsVal::Bool(false)),
+    };
+    let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let val = args.get(2).cloned().unwrap_or(JsVal::Undefined);
+    let handled = live::location_set(rt, frame, &key, &val)?;
+    Ok(JsVal::Bool(handled))
+}
+
+fn frame_location_has(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Ok(JsVal::Bool(false));
+    };
+    match location_access(rt, handler) {
+        LocationAccess::Active(_) => {}
+        LocationAccess::Restricted => return Err(throw_dom_exception(rt, 18, "SecurityError")),
+        LocationAccess::Detached => return Ok(JsVal::Bool(false)),
+    }
+    let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+    Ok(JsVal::Bool(
+        crate::url_api::supported(&key)
+            || matches!(key.as_str(), "assign" | "replace" | "reload" | "toString" | "valueOf"),
+    ))
+}
+
+fn child_location_proxy(
+    rt: &mut JsRuntime,
+    _frame: NodeId,
+    win_handler: ObjId,
+) -> Result<JsVal, JsVal> {
+    if let JsVal::Object(id) = rt.get_prop(&JsVal::Object(win_handler), "__location")? {
+        return Ok(JsVal::Object(id));
+    }
+    let target = rt.alloc_plain_obj();
+    let handler = rt.alloc_plain_obj();
+    rt.set_hidden(handler, "__win_handler", JsVal::Object(win_handler));
+    rt.set_native_method(handler, "get", frame_location_get);
+    rt.set_native_method(handler, "set", frame_location_set);
+    rt.set_native_method(handler, "has", frame_location_has);
+    let loc = rt.alloc_obj(
+        Some(rt.object_proto),
+        ObjectKind::Proxy { target, handler },
+    );
+    rt.set_hidden(win_handler, "__location", JsVal::Object(loc));
+    Ok(JsVal::Object(loc))
+}
+
+pub(crate) fn location_proxy_for_doc(rt: &mut JsRuntime, sub: NodeId) -> Option<JsVal> {
+    let frame = live::mirror_frame(rt, sub)?;
+    if rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame) {
+        return None;
+    }
+    let JsVal::Object(win) = proxy(rt, Endpoint::Child(frame)) else {
+        return None;
+    };
+    let ObjectKind::Proxy { handler, .. } = rt.heap[win.0].kind else {
+        return None;
+    };
+    child_location_proxy(rt, frame, handler).ok()
+}
+
+pub(crate) fn navigate_mirrored_doc(
+    rt: &mut JsRuntime,
+    sub: NodeId,
+    raw: String,
+) -> Option<Result<(), JsVal>> {
+    let frame = live::mirror_frame(rt, sub)?;
+    if rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame) {
+        return Some(Err(throw_dom_exception(rt, 18, "SecurityError")));
+    }
+    Some(live::location_navigate(rt, frame, raw, false))
+}
 pub fn embedded(rt: &mut JsRuntime, depth: usize, opaque: bool, disable_forms: bool) {
     rt.restrict_fullscreen(false);
     rt.frames.opaque = opaque;
@@ -500,20 +734,20 @@ pub fn detach(rt: &mut JsRuntime, id: NodeId) {
     rt.frames.restricted.remove(&id);
 }
 
-pub fn set_document(rt: &mut JsRuntime, id: NodeId, doc: Option<&Document>) {
+pub fn set_document(rt: &mut JsRuntime, id: NodeId, doc: Option<(&Document, &Url)>) {
     if let Some(sub) = rt.iframe_docs.remove(&id) {
         rt.frames.mirrors.remove(&sub);
     }
     if let Some(&o) = rt.frames.proxies.get(&Endpoint::Child(id)) {
         rt.heap[o.0].props.remove("document");
     }
-    let Some(doc) = doc else {
+    let Some((doc, url)) = doc else {
         rt.frames.restricted.insert(id);
         return;
     };
     rt.frames.restricted.remove(&id);
     let sub = rt.doc.alloc_node(NodeKind::Document);
-    live::install(rt, id, sub, doc);
+    live::install(rt, id, sub, doc, url);
     rt.iframe_docs.insert(id, sub);
     if let Some(&o) = rt.frames.proxies.get(&Endpoint::Child(id)) {
         let val = wrap_sub_document(rt, sub);
@@ -545,6 +779,50 @@ fn same_origin_parent(rt: &JsRuntime) -> Option<Rc<RefCell<JsRuntime>>> {
         !rt.frames.opaque && !outer.frames.opaque && rt.base_url.same_origin(&outer.base_url)
     });
     valid.then_some(p)
+}
+
+pub(crate) fn parent_microtasks_pending(rt: &JsRuntime) -> bool {
+    same_origin_parent(rt).is_some_and(|p| {
+        p.try_borrow()
+            .is_ok_and(|parent| parent.is_checkpoint_idle() && parent.has_pending_microtasks())
+    })
+}
+
+pub(crate) fn drain_parent_microtasks(
+    rt: &mut JsRuntime,
+    limit: usize,
+    remaining: &mut usize,
+    jobs_left: &mut usize,
+    time_budget_ms: &mut f64,
+    ran_any: &mut bool,
+    allow_gc: bool,
+) -> bool {
+    if *jobs_left == 0 || *remaining == 0 || ferrum_platform::stack_is_low() {
+        return false;
+    }
+    let Some(p) = same_origin_parent(rt) else {
+        return false;
+    };
+    let Ok(mut parent) = p.try_borrow_mut() else {
+        return false;
+    };
+    if !parent.is_checkpoint_idle() || !parent.has_pending_microtasks() {
+        return false;
+    }
+    let before_jobs = *jobs_left;
+    parent.with_realm(0, |outer| {
+        outer.with_canvas_batch(|inner| {
+            inner.checkpoint_budgeted(
+                limit,
+                remaining,
+                jobs_left,
+                time_budget_ms,
+                ran_any,
+                allow_gc,
+            );
+        });
+    });
+    *jobs_left != before_jobs
 }
 
 fn callable(rt: &JsRuntime, id: ObjId) -> bool {
@@ -584,11 +862,21 @@ fn call_parent(rt: &mut JsRuntime, name: JsVal, args: &[JsVal]) -> Result<JsVal,
             .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))?;
         params.push(restore(&mut parent, data));
     }
+    parent.begin_task();
     let result = parent
         .call_function(target, JsVal::Object(global), &params)
         .map_err(|err| rt.throw_str(parent.format_console_val(&err, 0)))?;
     let data = copy_data(&parent, &result, 0, &mut limit, &mut HashSet::new())
         .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))?;
+    if rt.is_checkpoint_idle()
+        && parent.is_checkpoint_idle()
+        && !crate::interrupt::requested()
+        && parent.has_pending_microtasks()
+    {
+        parent.drain_microtasks();
+    } else {
+        parent.mark_pending_microtasks();
+    }
     Ok(restore(rt, data))
 }
 

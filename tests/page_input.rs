@@ -4473,3 +4473,119 @@ fn grid_template_and_grid_shorthand_rows_and_calc_background_render_tiles() {
     assert_eq!(sample(250, 250), 0x328c5a);
     assert_eq!(sample(150, 450), 0xc828c8);
 }
+
+#[test]
+fn synchronous_location_fragment_updates_sync_tab_history_scroll_and_single_hashchange() {
+    let (base, task) = common::server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return common::response("204 No Content", "", "");
+        }
+        assert!(req.starts_with("GET /doc "));
+        common::response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body style="margin:0">
+              <div style="height:1000px"></div>
+              <div id="section-a" style="height:1000px">A</div>
+              <div id="section-b" style="height:1000px">B</div>
+              <script>
+                var events = [], manualSeen = [];
+                window.onhashchange = function(e) {
+                  if (e) {
+                    events.push((e instanceof HashChangeEvent) + ':' + (e.oldURL.split('#')[1] || '') + '->' + (e.newURL.split('#')[1] || ''));
+                  } else {
+                    manualSeen.push(location.hash);
+                  }
+                };
+              </script>
+            </body>"#,
+        )
+    });
+    let mut p = Page::open(&format!("{base}/doc"));
+    task.join().unwrap();
+    let nav_gen = p.app.cur_tab().nav_generation;
+
+    // 1. `location.hash = 'section-a'` updates synchronously before any tick,
+    //    allowing immediate `window.onhashchange()` to see the new hash, while
+    //    queuing a single asynchronous HashChangeEvent task.
+    let sync_check = {
+        let js = p.app.cur_tab_mut().js.as_mut().unwrap();
+        let val = js
+            .eval_script(
+                r#"
+                location.hash = 'section-a';
+                const immediate = [
+                  location.hash,
+                  location.href.endsWith('/doc#section-a'),
+                  document.URL.endsWith('/doc#section-a'),
+                  history.length,
+                  history.state === null,
+                  events.length
+                ].join('|');
+                window.onhashchange();
+                immediate + '|' + manualSeen.join(',')
+                "#,
+            )
+            .unwrap();
+        js.val_to_string(&val)
+    };
+    assert_eq!(sync_check, "#section-a|true|true|2|true|0|#section-a");
+    p.app.tick(&mut p.window);
+    assert_eq!(p.app.cur_tab().nav_generation, nav_gen);
+    assert_eq!(p.app.omnibox.text, format!("{base}/doc#section-a"));
+    assert!(p.app.cur_tab().scroll_y > 900., "scroll_y={}", p.app.cur_tab().scroll_y);
+    assert_eq!(p.eval("events.join('|')"), "true:->section-a");
+
+    // 2. `location.replace('#section-b')` replaces the current history entry synchronously.
+    let replace_sync = {
+        let js = p.app.cur_tab_mut().js.as_mut().unwrap();
+        let val = js
+            .eval_script("location.replace('#section-b'); location.hash + '|' + history.length + '|' + events.length")
+            .unwrap();
+        js.val_to_string(&val)
+    };
+    assert_eq!(replace_sync, "#section-b|2|1");
+    p.app.tick(&mut p.window);
+    assert_eq!(p.app.cur_tab().nav_generation, nav_gen);
+    assert_eq!(p.app.omnibox.text, format!("{base}/doc#section-b"));
+    assert!(p.app.cur_tab().scroll_y > 1900., "scroll_y={}", p.app.cur_tab().scroll_y);
+    assert_eq!(p.eval("events.join('|')"), "true:->section-a|true:section-a->section-b");
+
+    // 3. `location.assign(sameDoc + '#section-a')` pushes entry 3 synchronously without reloading.
+    let assign_sync = {
+        let js = p.app.cur_tab_mut().js.as_mut().unwrap();
+        let val = js
+            .eval_script("location.assign(location.origin + location.pathname + '#section-a'); location.hash + '|' + history.length")
+            .unwrap();
+        js.val_to_string(&val)
+    };
+    assert_eq!(assign_sync, "#section-a|3");
+    p.app.tick(&mut p.window);
+    assert_eq!(p.app.cur_tab().nav_generation, nav_gen);
+    assert_eq!(p.eval("events.length"), "3");
+
+    // 4. Clearing `location.hash = ''` updates synchronously, scrolls to top, and queues hashchange once.
+    let clear_sync = {
+        let js = p.app.cur_tab_mut().js.as_mut().unwrap();
+        let val = js
+            .eval_script("location.hash = ''; location.hash + '|' + history.length")
+            .unwrap();
+        js.val_to_string(&val)
+    };
+    assert_eq!(clear_sync, "|4");
+    p.app.tick(&mut p.window);
+    assert_eq!(p.app.cur_tab().nav_generation, nav_gen);
+    assert_eq!(p.app.cur_tab().scroll_y, 0.0);
+    assert_eq!(
+        p.eval("events.join('|')"),
+        "true:->section-a|true:section-a->section-b|true:section-b->section-a|true:section-a->"
+    );
+
+    // 5. `history.back()` cleanly traverses the pushed/replaced entries without duplicates.
+    p.eval("history.back()");
+    assert_eq!(p.eval("location.hash"), "#section-a");
+    p.eval("history.back()");
+    assert_eq!(p.eval("location.hash"), "#section-b");
+    p.eval("history.back()");
+    assert_eq!(p.eval("location.hash"), "");
+}

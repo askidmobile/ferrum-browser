@@ -4253,6 +4253,9 @@ pub fn get_dom_node_prop(
                 if let Some(loc) = rt.realms.location_for_doc(nid) {
                     return Some(Ok(JsVal::Object(loc)));
                 }
+                if let Some(loc) = crate::frames::location_proxy_for_doc(rt, nid) {
+                    return Some(Ok(loc));
+                }
                 return Some(Ok(JsVal::Null));
             }
             "currentScript" => {
@@ -4870,6 +4873,11 @@ pub fn set_dom_node_prop(
             if let Some(realm) = rt.realms.active_realm_for_doc(nid) {
                 let raw = rt.val_to_string(&val);
                 crate::realms::navigate_location(rt, realm, raw, false)?;
+            } else if rt.frames.has_mirror(nid) {
+                let raw = rt.val_to_string(&val);
+                if let Some(res) = crate::frames::navigate_mirrored_doc(rt, nid, raw) {
+                    res?;
+                }
             }
             return Ok(true);
         }

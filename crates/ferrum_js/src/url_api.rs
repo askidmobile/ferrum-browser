@@ -95,7 +95,9 @@ pub(crate) fn location_target(rt: &mut JsRuntime, k: &str, v: &JsVal) -> Result<
         crate::realms::navigate_location(rt, 0, s, false)?;
     } else {
         update(&mut u, k, &s);
-        if u != rt.base_url {
+        if k == "hash" {
+            crate::realms::navigate_location_hash(rt, u)?;
+        } else if u != rt.base_url {
             crate::realms::navigate_location(rt, 0, u.to_string(), false)?;
         }
     }

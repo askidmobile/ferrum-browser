@@ -160,10 +160,23 @@ impl Tab {
     pub(super) fn apply_history_changes(&mut self) -> bool {
         let Some(js) = &mut self.js else { return false };
         let changes = js.take_history_changes();
+        let pending_frag_scroll = js.take_pending_fragment_scroll();
         if changes.is_empty() {
+            if let Some(frag) = pending_frag_scroll {
+                self.scroll_to_fragment(&frag);
+                if let Some(js) = &mut self.js {
+                    let pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
+                    if js.scroll_pos != pos {
+                        js.scroll_pos = pos;
+                        view::notify(js, None);
+                    }
+                }
+            }
             return false;
         }
         self.resolve_base_url = js.document_base_url.clone();
+        let mut last_fragment_scroll = None;
+        let mut had_fragment = false;
         for change in changes {
             self.save_history_scroll();
             let document = self
@@ -172,11 +185,28 @@ impl Tab {
                 .map_or(self.nav_generation, |e| e.document);
             let entry = Entry {
                 document,
-                state: Some(change.state),
+                state: change.state,
                 scroll: None,
             };
             self.url = change.url.clone();
             self.write_entry(change.url, entry, change.replace);
+            if let Some(frag) = change.fragment_scroll {
+                last_fragment_scroll = Some(frag);
+                had_fragment = true;
+            }
+        }
+        if let Some(frag) = last_fragment_scroll.or(pending_frag_scroll) {
+            self.scroll_to_fragment(&frag);
+            if let Some(js) = &mut self.js {
+                let pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
+                if js.scroll_pos != pos {
+                    js.scroll_pos = pos;
+                    view::notify(js, None);
+                }
+            }
+        }
+        if had_fragment {
+            self.needs_style_and_layout = true;
         }
         self.needs_repaint = true;
         true

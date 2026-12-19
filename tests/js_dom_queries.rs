@@ -594,3 +594,42 @@ fn html5_bogus_comments_work_in_lit_template_tree_walker_inner_html_and_dom_pars
         "C:?lit$1$,C:?lit$2$,E:DIV#a,C:?|C:?lit$1$,C:?lit$2$,E:DIV,C:?lit$3$,E:SPAN,C:foo bar,C:?|C:?xml version=\"1.0\"?,C:?lit$9$,E:EM,C:baz|C:?lit$1$,C:?lit$2$,E:DIV,C:tail"
     );
 }
+
+#[test]
+fn location_hash_updates_synchronously_and_performance_measure_names_missing_mark() {
+    let mut rt = page();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+            const events = [];
+            window.addEventListener('hashchange', e => {
+              events.push((e instanceof HashChangeEvent) + ':' + e.oldURL + '->' + e.newURL);
+            });
+            location.hash = '#alpha';
+            const a = location.hash + '|' + history.length + '|' + events.length;
+            location.href = 'https://test.example/#beta';
+            const b = location.hash + '|' + history.length + '|' + events.length;
+            location.replace('#gamma');
+            const c = location.hash + '|' + history.length + '|' + events.length;
+            let markErr = '';
+            try {
+              performance.measure('m', 'missing-start');
+            } catch (e) {
+              markErr = [e instanceof DOMException, e.name, e.code, e.message].join('|');
+            }
+            [a, b, c, markErr].join('||')
+            "#
+        ),
+        "#alpha|2|0||#beta|3|0||#gamma|3|0||true|SyntaxError|12|The mark 'missing-start' does not exist."
+    );
+    assert!(rt.pending_navigation.is_none());
+    assert!(rt.tick_timers_and_raf());
+    assert_eq!(
+        run(&mut rt, "events.join('|')"),
+        "true:https://test.example/->https://test.example/#alpha|true:https://test.example/#alpha->https://test.example/#beta|true:https://test.example/#beta->https://test.example/#gamma"
+    );
+    // Navigating to the same document without a fragment must still schedule a full reload/navigation.
+    run(&mut rt, "location.href = 'https://test.example/'");
+    assert_eq!(rt.pending_navigation.as_deref(), Some("https://test.example/"));
+}

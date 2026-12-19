@@ -11,8 +11,9 @@ pub const MAX_ENTRIES: usize = 100;
 const MAX_STATE: usize = 1024 * 1024;
 pub struct Change {
     pub url: Url,
-    pub state: Rc<Snapshot>,
+    pub state: Option<Rc<Snapshot>>,
     pub replace: bool,
+    pub fragment_scroll: Option<String>,
 }
 #[derive(Default)]
 pub(crate) struct Session {
@@ -21,9 +22,17 @@ pub(crate) struct Session {
     cursor: usize,
     pending: Vec<Change>,
     delta: Option<i32>,
+    pending_fragment_scroll: Option<String>,
     /// In-heap session entries for child realms (`realm != 0`).
     /// Never merged into the top-level tab history stack.
     child_entries: Vec<(String, Option<Rc<Snapshot>>)>,
+}
+impl Session {
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+            || self.delta.is_some()
+            || self.pending_fragment_scroll.is_some()
+    }
 }
 impl JsRuntime {
     pub fn take_history_changes(&mut self) -> Vec<Change> {
@@ -31,6 +40,49 @@ impl JsRuntime {
     }
     pub fn take_history_delta(&mut self) -> Option<i32> {
         self.history.delta.take()
+    }
+    pub fn take_pending_fragment_scroll(&mut self) -> Option<String> {
+        self.history.pending_fragment_scroll.take()
+    }
+    pub(crate) fn apply_same_document_fragment(&mut self, target: Url, replace: bool) {
+        self.pending_navigation = None;
+        self.replace_navigation = false;
+        let frag_scroll = target.fragment.clone().unwrap_or_default();
+        if target == self.base_url {
+            if target.fragment.is_some() {
+                self.pending_scroll = None;
+                self.history.pending_fragment_scroll = Some(frag_scroll);
+            }
+            return;
+        }
+        let old_url = self.base_url.to_string();
+        let new_url = target.to_string();
+        let hash_changed = self.base_url.fragment != target.fragment;
+        let cursor = if replace {
+            self.history.cursor
+        } else {
+            (self.history.cursor + 1).min(MAX_ENTRIES - 1)
+        };
+        let len = if replace {
+            self.history.length
+        } else {
+            cursor + 1
+        };
+        self.update_document_url(target.clone());
+        self.init_history(len, cursor, None);
+        self.pending_scroll = None;
+        if self.history.pending.len() >= MAX_ENTRIES {
+            self.history.pending.remove(0);
+        }
+        self.history.pending.push(Change {
+            url: target,
+            state: None,
+            replace,
+            fragment_scroll: Some(frag_scroll),
+        });
+        if hash_changed {
+            self.realms.queue_hashchange(0, old_url, new_url);
+        }
     }
     pub fn manual_scroll_restoration(&self) -> bool {
         self.history
@@ -249,7 +301,7 @@ fn change(rt: &mut JsRuntime, args: &[JsVal], replace: bool) -> Result<JsVal, Js
             .history
             .pending
             .iter()
-            .map(|c| c.state.size)
+            .filter_map(|c| c.state.as_ref().map(|s| s.size))
             .sum::<usize>()
             + snapshot.size
             > 16 * MAX_STATE
@@ -270,8 +322,9 @@ fn change(rt: &mut JsRuntime, args: &[JsVal], replace: bool) -> Result<JsVal, Js
     rt.init_history(len, cursor, Some(&snapshot));
     rt.history.pending.push(Change {
         url,
-        state: snapshot,
+        state: Some(snapshot),
         replace,
+        fragment_scroll: None,
     });
     Ok(JsVal::Undefined)
 }

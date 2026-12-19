@@ -3264,7 +3264,11 @@ impl Tab {
             let timer_due = media_due || self.last_js_tick_at.is_none_or(|last| {
                 js_start.duration_since(last) >= js_gap
             });
-            if playing_media && self.layout.is_some()
+            if self.frames.ancestor_microtasks_pending
+                || self.frames.has_same_origin_descendant_microtasks(js)
+            {
+                self.frames.with_children(js, JsRuntime::tick_microtasks_only);
+            } else if playing_media && self.layout.is_some()
                 && !media_due && self.deferred_tick_work
             {
                 js.tick_media_only();
@@ -3513,7 +3517,13 @@ impl Tab {
 
             let old_fs_len = js.doc.fullscreen.len();
             let before_dirty_gen = js.doc.dirty_generation;
-            self.frames.with_children(js, JsRuntime::tick_scroll_frame);
+            if self.frames.ancestor_microtasks_pending
+                || self.frames.has_same_origin_descendant_microtasks(js)
+            {
+                self.frames.with_children(js, JsRuntime::tick_microtasks_only);
+            } else {
+                self.frames.with_children(js, JsRuntime::tick_scroll_frame);
+            }
 
             let canvas_changed = std::mem::take(&mut js.canvas_dirty);
             let anim_changed = js.animation_changed();
