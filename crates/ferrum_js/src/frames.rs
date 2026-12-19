@@ -38,6 +38,7 @@ pub enum ChildTarget {
 /// Pure-data entry describing one connected child `<iframe>` in an ancestor document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameEntry {
+    pub node_id: NodeId,
     pub name: String,
     pub target: ChildTarget,
     pub child_count: usize,
@@ -1339,7 +1340,14 @@ fn child_window_gopd(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
             | "location"
     );
     let on_target = matches!(args.first(), Some(JsVal::Object(target)) if rt.heap[target.0].props.contains_key(key.as_str()));
-    let on_child = if !is_std && !on_target {
+    if on_target
+        && let Some(JsVal::Object(target)) = args.first()
+    {
+        return Ok(rt
+            .own_property_descriptor_obj(*target, &key)
+            .unwrap_or(JsVal::Undefined));
+    }
+    let on_child = if !is_std {
         rt.iframe_docs
             .get(&frame)
             .copied()
@@ -1354,11 +1362,11 @@ fn child_window_gopd(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
     } else {
         false
     };
-    if !is_std && !on_target && !on_child {
+    if !is_std && !on_child {
         return Ok(JsVal::Undefined);
     }
     let val = frame_window_get(rt, this, args)?;
-    Ok(make_descriptor(rt, val, true, on_target || on_child, true))
+    Ok(make_descriptor(rt, val, true, on_child, true))
 }
 
 fn child_window_get_proto(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
@@ -1379,10 +1387,10 @@ fn child_window_set_proto(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Re
     Ok(JsVal::Bool(jsval_same_proto(&cur, args.get(1))))
 }
 
-fn child_window_define_or_delete(
+fn child_window_define_property(
     rt: &mut JsRuntime,
     this: JsVal,
-    _: &[JsVal],
+    args: &[JsVal],
 ) -> Result<JsVal, JsVal> {
     let JsVal::Object(handler) = this else {
         return Ok(JsVal::Bool(false));
@@ -1392,6 +1400,52 @@ fn child_window_define_or_delete(
     };
     if rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame) {
         return Err(security_error(rt));
+    }
+    let Some(JsVal::Object(target)) = args.first() else {
+        return Ok(JsVal::Bool(false));
+    };
+    let key = trap_key(rt, args.get(1));
+    let Some(JsVal::Object(desc_obj)) = args.get(2) else {
+        return Err(rt.throw_str("TypeError: Property description must be an object"));
+    };
+    let ok = rt.ordinary_define_from_desc(*target, &key, *desc_obj)?;
+    if ok
+        && let Some(slot) = rt.own_slot(*target, &key)
+        && slot.getter().is_none()
+        && slot.setter().is_none()
+    {
+        let _ = live::window_set(rt, frame, &key, &slot.value);
+    }
+    Ok(JsVal::Bool(ok))
+}
+
+fn child_window_delete_property(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    args: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Ok(JsVal::Bool(false));
+    };
+    let Some(frame) = current_frame(rt, handler) else {
+        return Ok(JsVal::Bool(false));
+    };
+    if rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame) {
+        return Err(security_error(rt));
+    }
+    let Some(JsVal::Object(target)) = args.first() else {
+        return Ok(JsVal::Bool(false));
+    };
+    let key = trap_key(rt, args.get(1));
+    if !rt.delete_property(*target, &key) {
+        return Ok(JsVal::Bool(false));
+    }
+    if let Some(&sub) = rt.iframe_docs.get(&frame)
+        && let Some(child_ok) = live::invoke(rt, sub, |child, _| {
+            child.delete_property(child.global_obj, &key)
+        })
+    {
+        return Ok(JsVal::Bool(child_ok));
     }
     Ok(JsVal::Bool(true))
 }
@@ -1412,8 +1466,8 @@ fn child_window_proxy(rt: &mut JsRuntime, frame: NodeId) -> JsVal {
         rt.set_native_method(handler, "getPrototypeOf", child_window_get_proto);
         rt.set_native_method(handler, "setPrototypeOf", child_window_set_proto);
         rt.set_native_method(handler, "preventExtensions", |_, _, _| Ok(JsVal::Bool(false)));
-        rt.set_native_method(handler, "defineProperty", child_window_define_or_delete);
-        rt.set_native_method(handler, "deleteProperty", child_window_define_or_delete);
+        rt.set_native_method(handler, "defineProperty", child_window_define_property);
+        rt.set_native_method(handler, "deleteProperty", child_window_delete_property);
         rt.alloc_obj(
             Some(rt.object_proto),
             ObjectKind::Proxy { target, handler },

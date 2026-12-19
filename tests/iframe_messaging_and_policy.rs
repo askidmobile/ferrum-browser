@@ -711,6 +711,22 @@ fn permissions_policy_rfc8941_reflection_and_child_tab_inheritance() {
     );
     assert!(!opaque_child.allows_self("fullscreen", "null"));
 
+    // Multi-header Permissions-Policy expressing self in different forms must allow self.
+    let mut multi_hdr = ferrum_js::fullscreen::PermissionsPolicy::default();
+    multi_hdr.apply_header("fullscreen=(self)");
+    multi_hdr.apply_header(r#"fullscreen=("https://app.example")"#);
+    assert!(multi_hdr.allows_self("fullscreen", "https://app.example"));
+    assert!(multi_hdr.allows_feature(
+        "fullscreen",
+        "https://app.example",
+        "https://app.example"
+    ));
+    assert!(!multi_hdr.allows_feature(
+        "fullscreen",
+        "https://app.example",
+        "https://partner.example"
+    ));
+
     // 2. End-to-end WebIDL reflection + child Tab Permissions-Policy inheritance.
     let (other_origin, other_srv) = server(3, |req| {
         let path = req.split_whitespace().nth(1).unwrap_or("/");
@@ -1057,4 +1073,166 @@ fn nested_remote_child_in_in_heap_realm_and_in_heap_sibling_source() {
 
     assert_eq!(page.eval("window.__nestedTop"), "true|2|false");
     assert_eq!(page.eval("window.__inheapGotSibReply"), "sib-reply:true");
+}
+
+#[test]
+fn codex_regressions_same_origin_nav_define_delete_broadcast_fairness_and_three_level_top() {
+    // 1. BroadcastChannel must NOT be starved by a continuously busy MessagePort scheduler.
+    let mut rt = JsRuntime::new(
+        parse_html("<!doctype html><body></body>"),
+        Url::parse("https://sched.example/index.html").unwrap(),
+        HttpClient::new(),
+    );
+    eval_rt(
+        &mut rt,
+        r#"
+        const ch = new MessageChannel();
+        const bc1 = new BroadcastChannel('fair');
+        const bc2 = new BroadcastChannel('fair');
+        window.__events = [];
+        bc2.onmessage = e => window.__events.push('bc:' + e.data);
+        ch.port2.onmessage = e => {
+            window.__events.push('port:' + e.data);
+            if (e.data === 1) bc1.postMessage('mid');
+            if (e.data < 4) ch.port1.postMessage(e.data + 1);
+        };
+        ch.port1.postMessage(1);
+        "#,
+    );
+    for _ in 0..4 {
+        rt.tick_timers_and_raf();
+    }
+    assert_eq!(
+        eval_rt(&mut rt, "window.__events.join(',')"),
+        "port:1,bc:mid,port:2,port:3,port:4"
+    );
+
+    // 2. Same-origin child navigation committing during tab.tick() must preserve contentDocument,
+    //    same-origin WindowProxy defineProperty/deleteProperty must perform real mutations,
+    //    and a 3-level remote tree top -> A -> B -> C must rebase top.frames['A'] to A (not B).
+    let (base, srv) = server(7, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>
+                <iframe id="nav" name="nav" src="/child1"></iframe>
+                <iframe id="fa" name="A" src="/a"></iframe>
+                <script>
+                window.__nav1Ready = false;
+                window.__nav2Ready = false;
+                window.__aMsgs = [];
+                window.__bMsgs = [];
+                window.__cCheck = '';
+                window.addEventListener('message', e => {
+                    if (e.data === 'child1-ready') window.__nav1Ready = true;
+                    if (e.data === 'child2-ready') window.__nav2Ready = true;
+                    if (e.data && e.data.fromA) window.__aMsgs.push(e.data.fromA);
+                    if (e.data && e.data.fromB) window.__bMsgs.push(e.data.fromB);
+                    if (e.data && e.data.cCheck) window.__cCheck = e.data.cCheck;
+                });
+                </script></body>"#,
+            ),
+            "/child1" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><div id="p">first</div><script>
+                window.addEventListener('message', e => {
+                    if (e.data === 'go-child2') location.assign('/child2');
+                });
+                parent.postMessage('child1-ready', '*');
+                </script></body>"#,
+            ),
+            "/child2" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><div id="p">second</div><script>
+                parent.postMessage('child2-ready', '*');
+                </script></body>"#,
+            ),
+            "/a" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>
+                <iframe id="fb" name="B" src="/b"></iframe>
+                <script>
+                window.addEventListener('message', e => {
+                    if (typeof e.data === 'string' && e.data.startsWith('to-')) {
+                        window.top.postMessage({ fromA: e.data }, '*');
+                    }
+                });
+                </script></body>"#,
+            ),
+            "/b" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>
+                <iframe id="fc" name="C" src="/c"></iframe>
+                <script>
+                window.addEventListener('message', e => {
+                    if (typeof e.data === 'string' && e.data.startsWith('to-')) {
+                        window.top.postMessage({ fromB: e.data }, '*');
+                    }
+                });
+                </script></body>"#,
+            ),
+            "/c" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                const aWin = window.top.frames['A'];
+                const distinct = (aWin !== window.parent && aWin !== window.top && aWin !== window);
+                window.top.postMessage({ cCheck: String(distinct) }, '*');
+                aWin.postMessage('to-A-from-C', '*');
+                window.parent.postMessage('to-B-from-C', '*');
+                </script>"#,
+            ),
+            "/favicon.ico" => response("204 No Content", "", ""),
+            other => panic!("unexpected path: {other}"),
+        }
+    });
+
+    let mut page = Page::open_nowait(&format!("{base}/"));
+    page.wait_until(
+        "Boolean(window.__nav1Ready && window.__cCheck && window.__aMsgs.length > 0 && window.__bMsgs.length > 0)",
+        "true",
+        Duration::from_secs(6),
+    );
+    assert_eq!(page.eval("window.__cCheck"), "true");
+    assert_eq!(page.eval("window.__aMsgs.join(',')"), "to-A-from-C");
+    assert_eq!(page.eval("window.__bMsgs.join(',')"), "to-B-from-C");
+
+    // Verify real defineProperty / deleteProperty mutations on same-origin child WindowProxy.
+    assert_eq!(
+        page.eval(r#"(() => {
+            const w = document.getElementById('nav').contentWindow;
+            w.foo = 1;
+            const d1 = delete w.foo;
+            const afterDel = (w.foo === undefined && !('foo' in w));
+            Object.defineProperty(w, 'dyn', { value: 77, configurable: true, enumerable: true, writable: false });
+            const dynOk = (w.dyn === 77 && Object.getOwnPropertyDescriptor(w, 'dyn').writable === false);
+            const d2 = delete w.dyn;
+            const afterDel2 = (w.dyn === undefined);
+            Object.defineProperty(w, 'acc', { get() { return 'g'; }, configurable: true });
+            const accOk = (w.acc === 'g' && delete w.acc && w.acc === undefined);
+            Object.defineProperty(w, 'locked', { value: 9, configurable: false });
+            const lockOk = (Reflect.deleteProperty(w, 'locked') === false && w.locked === 9);
+            return [d1, afterDel, dynOk, d2, afterDel2, accOk, lockOk].join('|');
+        })()"#),
+        "true|true|true|true|true|true|true"
+    );
+
+    // Trigger same-origin navigation from inside child1 -> child2 (commits during child tab.tick()).
+    assert_eq!(
+        page.eval("document.getElementById('nav').contentDocument.getElementById('p').textContent"),
+        "first"
+    );
+    page.eval("document.getElementById('nav').contentWindow.postMessage('go-child2', '*');");
+    page.wait_until("String(window.__nav2Ready)", "true", Duration::from_secs(5));
+    assert_eq!(
+        page.eval("document.getElementById('nav').contentDocument ? document.getElementById('nav').contentDocument.getElementById('p').textContent : 'null'"),
+        "second"
+    );
+    srv.join().unwrap();
 }

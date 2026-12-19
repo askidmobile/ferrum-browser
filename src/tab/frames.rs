@@ -910,6 +910,7 @@ impl Tab {
                 bridge::ChildTarget::Sibling(nid)
             };
             out.push(bridge::FrameEntry {
+                node_id: nid,
                 name,
                 target,
                 child_count,
@@ -934,16 +935,19 @@ impl Tab {
                 .build_parent_frame_entries(0, root_frame)
                 .into_iter()
                 .map(|e| bridge::FrameEntry {
+                    node_id: e.node_id,
                     name: e.name,
                     target: match e.target {
                         bridge::ChildTarget::SelfWindow => {
                             if extra_depth <= 1 {
                                 bridge::ChildTarget::ParentWindow
                             } else {
-                                bridge::ChildTarget::TopChild(root_frame)
+                                bridge::ChildTarget::TopChild(e.node_id)
                             }
                         }
-                        bridge::ChildTarget::ParentWindow => bridge::ChildTarget::ParentWindow,
+                        bridge::ChildTarget::ParentWindow => {
+                            bridge::ChildTarget::TopChild(e.node_id)
+                        }
                         bridge::ChildTarget::Sibling(n) | bridge::ChildTarget::TopChild(n) => {
                             bridge::ChildTarget::TopChild(n)
                         }
@@ -952,18 +956,29 @@ impl Tab {
                 })
                 .collect();
         };
-        let source = if ctx.policy.ancestors.len().saturating_add(ctx.extra_depth) <= 1 {
+        let self_depth = ctx.policy.ancestors.len().saturating_add(ctx.extra_depth);
+        let source = if self_depth <= 1 {
             &ctx.initial_parent_frames
         } else {
             &ctx.initial_top_frames
         };
+        // Only a direct child of a depth-1 frame (with parent_realm == 0) has
+        // `self` as its immediate `ParentWindow` in `top.frames`; deeper frames
+        // (e.g. top -> A -> B -> C) must rebase A to `TopChild(e.node_id)` so
+        // `C`'s `top.frames["A"]` resolves to A rather than C's parent B.
+        let direct_child_of_top_child = self_depth <= 1 && parent_realm == 0;
         source
             .iter()
             .map(|e| bridge::FrameEntry {
+                node_id: e.node_id,
                 name: e.name.clone(),
                 target: match e.target {
-                    bridge::ChildTarget::SelfWindow => bridge::ChildTarget::ParentWindow,
-                    bridge::ChildTarget::ParentWindow => bridge::ChildTarget::ParentWindow,
+                    bridge::ChildTarget::SelfWindow if direct_child_of_top_child => {
+                        bridge::ChildTarget::ParentWindow
+                    }
+                    bridge::ChildTarget::SelfWindow | bridge::ChildTarget::ParentWindow => {
+                        bridge::ChildTarget::TopChild(e.node_id)
+                    }
                     bridge::ChildTarget::Sibling(n) | bridge::ChildTarget::TopChild(n) => {
                         bridge::ChildTarget::TopChild(n)
                     }
@@ -1179,6 +1194,19 @@ impl Tab {
                 continue;
             }
             let tab = &mut child.tab;
+            // Clear stale document exposure from an earlier navigation before ticking the child.
+            if (child
+                .doc_exposed
+                .is_some_and(|g| g != tab.nav_generation)
+                || child.loaded.is_some_and(|g| g != tab.nav_generation))
+                && tab.synced_parent_doc_gen != Some(tab.nav_generation)
+            {
+                child.doc_exposed = None;
+                child.loaded = None;
+                if let Some(js) = self.js.as_mut() {
+                    bridge::set_document(js, id, None);
+                }
+            }
             tab.with_parent_in_realm(parent_realm, &mut self.js, |child| {
                 child.set_page_activity(self.page_visible,focused);
                 child.tick(storage)
@@ -1221,15 +1249,20 @@ impl Tab {
                     }
                 }
             }
-            // Clear stale document exposure as soon as a new navigation begins.
+            // Clear stale document exposure if a new navigation started during `tab.tick()`,
+            // without wiping a replacement document already synchronized by `install_document()`.
             if child
                 .doc_exposed
                 .is_some_and(|g| g != tab.nav_generation)
                 || child.loaded.is_some_and(|g| g != tab.nav_generation)
             {
-                child.doc_exposed = None;
                 child.loaded = None;
-                bridge::set_document(js, id, None);
+                if tab.synced_parent_doc_gen == Some(tab.nav_generation) {
+                    child.doc_exposed = Some(tab.nav_generation);
+                } else {
+                    child.doc_exposed = None;
+                    bridge::set_document(js, id, None);
+                }
             }
             // Expose same-origin `iframe.contentDocument` immediately on document commit
             // (`install_document`) instead of waiting for `window.onload`!

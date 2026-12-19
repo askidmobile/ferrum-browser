@@ -34,22 +34,13 @@ impl AllowList {
         }
     }
 
-    fn intersect(&self, other: &Self) -> Self {
-        match (self, other) {
-            (Self::All, x) | (x, Self::All) => x.clone(),
-            (
-                Self::Origins {
-                    allow_self: s1,
-                    origins: o1,
-                },
-                Self::Origins {
-                    allow_self: s2,
-                    origins: o2,
-                },
-            ) => Self::Origins {
-                allow_self: *s1 && *s2,
-                origins: o1.iter().filter(|o| o2.contains(*o)).cloned().collect(),
-            },
+    fn allows_self(&self, doc_origin: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Origins {
+                allow_self,
+                origins,
+            } => *allow_self || (doc_origin != "null" && origins.iter().any(|o| o == doc_origin)),
         }
     }
 }
@@ -57,8 +48,8 @@ impl AllowList {
 /// Document-level W3C Permissions Policy (RFC 8941 dictionary + container inheritance).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PermissionsPolicy {
-    /// Declared header directives for this document (lowercased feature -> AllowList).
-    pub directives: HashMap<String, AllowList>,
+    /// Declared header directives for this document (lowercased feature -> conjunction of AllowLists).
+    pub directives: HashMap<String, Vec<AllowList>>,
     /// Features explicitly denied by ancestor policies or container `allow` attributes.
     pub inherited_denied: HashSet<String>,
 }
@@ -325,10 +316,7 @@ impl PermissionsPolicy {
             }
         }
         for (k, list) in parsed {
-            self.directives
-                .entry(k)
-                .and_modify(|existing| *existing = existing.intersect(&list))
-                .or_insert(list);
+            self.directives.entry(k).or_default().push(list);
         }
     }
 
@@ -340,11 +328,7 @@ impl PermissionsPolicy {
             return false;
         }
         match self.directives.get(&key) {
-            Some(AllowList::All) => true,
-            Some(AllowList::Origins {
-                allow_self,
-                origins,
-            }) => *allow_self || (doc_origin != "null" && origins.iter().any(|o| o == doc_origin)),
+            Some(lists) => lists.iter().all(|l| l.allows_self(doc_origin)),
             None => true,
         }
     }
@@ -357,7 +341,7 @@ impl PermissionsPolicy {
             return false;
         }
         match self.directives.get(&key) {
-            Some(list) => list.allows(doc_origin, target_origin),
+            Some(lists) => lists.iter().all(|l| l.allows(doc_origin, target_origin)),
             None => target_origin != "null" && target_origin == doc_origin,
         }
     }
@@ -395,10 +379,10 @@ impl PermissionsPolicy {
                 inherited_denied.insert(feat);
                 continue;
             }
-            // 2. If parent explicitly declared a header directive for this feature,
-            //    the child origin must satisfy that declared header allowlist.
+            // 2. If parent explicitly declared header directive(s) for this feature,
+            //    the child origin must satisfy every declared header allowlist.
             if let Some(declared) = parent.directives.get(&feat)
-                && !declared.allows(parent_origin, effective_child)
+                && !declared.iter().all(|l| l.allows(parent_origin, effective_child))
             {
                 inherited_denied.insert(feat);
                 continue;

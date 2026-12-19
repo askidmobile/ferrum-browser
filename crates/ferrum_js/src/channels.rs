@@ -21,7 +21,7 @@ const MAX_TASKS: usize = 2048;
 type ResultValue = Result<JsVal, JsVal>;
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
-static NEXT_PORT_MSG_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PortSide {
@@ -165,7 +165,7 @@ impl PortPair {
         if dst.queue.len() >= MAX_TASKS || dst.bytes.saturating_add(data.size) > MAX_QUEUE {
             return false;
         }
-        let seq = NEXT_PORT_MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = NEXT_MSG_SEQ.fetch_add(1, Ordering::Relaxed);
         dst.bytes += data.size;
         dst.queue.push_back(PortMessage { seq, data, ports });
         self.pending[peer_idx].store(dst.queue.len(), Ordering::Release);
@@ -258,6 +258,7 @@ pub struct Subscription {
     closed: AtomicBool,
 }
 struct Message {
+    seq: u64,
     receiver: ObjId,
     data: Arc<Snapshot>,
     // A GC can race with a sender on another thread. Object IDs alone
@@ -270,13 +271,17 @@ struct Inbox {
     bytes: usize,
 }
 impl Inbox {
-    fn push(&mut self, m: Message) -> bool {
+    fn push(&mut self, mut m: Message) -> bool {
         if self.queue.len() >= MAX_TASKS || self.bytes + m.data.size > MAX_QUEUE {
             return false;
         }
+        m.seq = NEXT_MSG_SEQ.fetch_add(1, Ordering::Relaxed);
         self.bytes += m.data.size;
         self.queue.push_back(m);
         true
+    }
+    fn peek_seq(&self) -> Option<u64> {
+        self.queue.front().map(|m| m.seq)
     }
     fn retain(&mut self, keep: impl Fn(ObjId) -> bool) {
         self.queue.retain(|m| keep(m.receiver));
@@ -638,6 +643,7 @@ fn broadcast(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultValue {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(Message {
+                    seq: 0,
                     receiver: other.receiver,
                     data: data.clone(),
                     subscription: Some(Arc::downgrade(&other)),
@@ -703,7 +709,9 @@ pub(crate) fn tick(rt: &mut JsRuntime, frame_deadline: f64) -> bool {
     // site schedulers do this). Drain newly queued messages too while the
     // 16 ms turn budget allows instead of deferring each hop to the next frame.
     for _ in 0..MAX_TASKS {
-        // 1. Check for the earliest pending MessagePort delivery among started ports.
+        // Pick the earliest pending message across started MessagePorts and
+        // BroadcastChannel subscriptions using the shared FIFO sequence number
+        // so continuously busy MessagePorts never starve BroadcastChannel tasks.
         let mut next_port: Option<(u64, ObjId, Arc<PortPair>, PortSide)> = None;
         for &pid in &rt.channels.started {
             let Some((weak, side)) = rt.channels.active_ports.get(&pid) else {
@@ -718,7 +726,18 @@ pub(crate) fn tick(rt: &mut JsRuntime, frame_deadline: f64) -> bool {
                 next_port = Some((seq, pid, pair, *side));
             }
         }
-        if let Some((_, pid, pair, side)) = next_port {
+        let next_broadcast_seq = rt
+            .channels
+            .inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peek_seq();
+        let take_port = match (next_port.as_ref(), next_broadcast_seq) {
+            (Some((p_seq, ..)), Some(b_seq)) => *p_seq <= b_seq,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if take_port && let Some((_, pid, pair, side)) = next_port {
             if let Some(msg) = pair.pop(side) {
                 let realm = rt.heap.get(pid.0).map_or(0, |o| o.realm);
                 if (realm == 0 || rt.realms.is_active(realm))
@@ -739,7 +758,7 @@ pub(crate) fn tick(rt: &mut JsRuntime, frame_deadline: f64) -> bool {
             }
             continue;
         }
-        // 2. Drain BroadcastChannel inbox.
+        // Drain next BroadcastChannel message from inbox.
         let m = {
             let mut inbox = rt.channels.inbox.lock().unwrap_or_else(|e| e.into_inner());
             let Some(m) = inbox.queue.pop_front() else {
