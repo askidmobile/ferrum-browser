@@ -2882,6 +2882,7 @@ impl JsRuntime {
         dispatch!(crate::indexed::tick(self));
         dispatch!(crate::realtime::tick(self));
         dispatch!(crate::media::tick(self));
+        dispatch!(crate::web_apis::audio::tick(self));
         dispatch!(crate::webcrypto::tick(self));
         dispatch!(self.run_timers(now, frame_deadline));
         if self.page_visible {
@@ -2936,6 +2937,7 @@ impl JsRuntime {
             || self.web_storage.busy()
             || self.realtime.busy()
             || self.media.busy()
+            || self.web_audio.busy()
             || self.crypto_jobs.busy()
             || !self.raf_queue.is_empty()
             || self.pending_frame_count > 0

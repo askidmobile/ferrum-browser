@@ -338,7 +338,7 @@ fn sanitize_param_value(v: f64, default_value: f64, clamp_range: Option<(f64, f6
 /// Rendered multi-channel buffer together with its per-128-frame-quantum active
 /// channel count (W3C Web Audio node lifetime: inactive sources collapse to 1
 /// silent channel so downstream `channelCountMode = 'max'` nodes do not upmix).
-struct RenderedSignal {
+pub(super) struct RenderedSignal {
     channels: Vec<Vec<f32>>,
     quantum_channels: Vec<usize>,
 }
@@ -723,6 +723,7 @@ pub(super) fn detect_buffer_source_ended(
     detune: &ParamSnapshot,
     length: usize,
     sample_rate: f64,
+    rendered: &HashMap<ObjId, RenderedSignal>,
 ) -> Option<f64> {
     let render_dur = length as f64 / sample_rate.max(1.0);
     let start_sec = start_time.max(0.0);
@@ -763,9 +764,8 @@ pub(super) fn detect_buffer_source_ended(
     let (loop_lo, loop_hi) = compute_loop_bounds(loop_playback, loop_start, loop_end, buf_sr, src_len);
     let loop_active = loop_playback && loop_hi > loop_lo;
     let loop_span = loop_hi - loop_lo;
-    let empty_rendered: HashMap<ObjId, RenderedSignal> = HashMap::new();
-    let rate_vals = playback_rate.sample(length, sample_rate, &empty_rendered);
-    let detune_vals = detune.sample(length, sample_rate, &empty_rendered);
+    let rate_vals = playback_rate.sample(length, sample_rate, rendered);
+    let detune_vals = detune.sample(length, sample_rate, rendered);
     let rate_scale = buf_sr / sample_rate;
 
     if start_idx >= end_idx {
@@ -1591,9 +1591,14 @@ pub(super) fn render_graph(
             }
         };
         planned_channels.insert(id, ch);
-        let node_bytes = (ch as u64)
-            .saturating_mul(length as u64)
-            .saturating_mul(4);
+        let has_consumers = id == destination || remaining_consumers.get(&id).copied().unwrap_or(0) > 0;
+        let node_bytes = if has_consumers {
+            (ch as u64)
+                .saturating_mul(length as u64)
+                .saturating_mul(4)
+        } else {
+            0
+        };
         let param_bytes = node.param_buffer_bytes(&acyclic_nodes, length);
         let during_node = live_bytes
             .saturating_add(node_bytes)
@@ -1627,6 +1632,8 @@ pub(super) fn render_graph(
 
     for id in order {
         let node = &nodes[&id];
+        let has_consumers =
+            id == destination || remaining_consumers.get(&id).copied().unwrap_or(0) > 0;
         let out = match &node.kind {
             GraphNodeKind::Destination => {
                 let mut buf = vec![vec![0.0_f32; length]; ctx_channels];
@@ -1768,6 +1775,34 @@ pub(super) fn render_graph(
                 playback_rate,
                 detune,
             } => {
+                if !has_consumers {
+                    if let Some(t0) = *start_time {
+                        let buf_meta = buffer.as_ref().map(|b| {
+                            (b.channels.first().map_or(0, Vec::len), b.sample_rate)
+                        });
+                        if let Some(t_end) = detect_buffer_source_ended(
+                            buf_meta,
+                            *loop_playback,
+                            *loop_start,
+                            *loop_end,
+                            t0,
+                            *start_offset,
+                            *start_duration,
+                            *stop_time,
+                            playback_rate,
+                            detune,
+                            length,
+                            sample_rate,
+                            &rendered,
+                        ) {
+                            ended_sources.push((t_end, id));
+                        }
+                    }
+                    RenderedSignal {
+                        channels: Vec::new(),
+                        quantum_channels: Vec::new(),
+                    }
+                } else {
                 let mut ended_at: Option<f64> = None;
                 let mut quantum_channels = vec![1usize; num_quanta];
                 let channels = if let Some(buf) = buffer {
@@ -1988,6 +2023,7 @@ pub(super) fn render_graph(
                     channels,
                     quantum_channels,
                 }
+                }
             }
             GraphNodeKind::Gain { gain } => {
                 let mut sig = mix_inputs(node, &rendered, length);
@@ -2194,7 +2230,9 @@ pub(super) fn render_graph(
             }
             GraphNodeKind::Analyser => mix_inputs(node, &rendered, length),
         };
-        rendered.insert(id, out);
+        if has_consumers {
+            rendered.insert(id, out);
+        }
 
         // Release upstream intermediate buffers once all downstream consumers have run.
         let mut seen_deps = HashSet::new();

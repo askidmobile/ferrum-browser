@@ -431,7 +431,7 @@ fn offline_audio_context_and_float32_audio_buffer_lifecycle() {
             }
             log.afterRender = [
                 buf instanceof AudioBuffer,
-                buf === log.oncompleteBuf,
+                log.oncompleteBuf === undefined,
                 buf.numberOfChannels,
                 buf.length,
                 buf.sampleRate,
@@ -493,8 +493,9 @@ fn offline_audio_context_and_float32_audio_buffer_lifecycle() {
         "#,
     );
     rt.drain_microtasks();
-    // Verify GC retains AudioBuffer channel Float32Arrays without losing identity or data.
+    // Verify GC retains AudioBuffer channel Float32Arrays and queued `complete` task across GC.
     rt.collect_garbage();
+    rt.tick_timers_and_raf();
 
     assert_eq!(
         eval(&mut rt, "log.hierarchy"),
@@ -507,7 +508,14 @@ fn offline_audio_context_and_float32_audio_buffer_lifecycle() {
     assert_eq!(eval(&mut rt, "log.stateWhileRunning"), "running");
     assert_eq!(
         eval(&mut rt, "log.afterRender"),
-        "true|true|2|512|48000|closed|true|true|512|true|true|2|true|true|true|true"
+        "true|true|2|512|48000|closed|true|true|512|true|true|0|true|true|true|true"
+    );
+    assert_eq!(
+        eval(
+            &mut rt,
+            "[completeEvents.length, resolvedBuf === log.oncompleteBuf].join('|')"
+        ),
+        "2|true"
     );
     assert_eq!(eval(&mut rt, "secondReject"), "true,InvalidStateError,11");
     assert_eq!(
@@ -1097,10 +1105,12 @@ fn offline_audio_dsp_reverse_loop_disconnect_numeric_fractional_times_ended_and_
         oscRun.onended = function() { eventsOrder.push('osc-run-should-not-fire'); };
         oscRun.start(0);
 
-        ctxEnd.oncomplete = function() { eventsOrder.push('complete'); };
+        ctxEnd.oncomplete = function() {
+            eventsOrder.push('complete');
+            r3.endedOrder = eventsOrder.join('|');
+        };
         ctxEnd.startRendering().then(function() {
             eventsOrder.push('promise');
-            r3.endedOrder = eventsOrder.join('|');
         });
 
         // 5. Band-limited oscillators: 1000 Hz square/sawtooth/triangle at 3000 Hz have zero DC
@@ -1148,6 +1158,7 @@ fn offline_audio_dsp_reverse_loop_disconnect_numeric_fractional_times_ended_and_
         "#,
     );
     rt.drain_microtasks();
+    rt.tick_timers_and_raf();
 
     assert_eq!(eval(&mut rt, "r3.revLoop"), "2,1,2,1,2,1");
     assert_eq!(eval(&mut rt, "r3.fwdLoop"), "9,1,2,1,2,1");
@@ -1161,7 +1172,7 @@ fn offline_audio_dsp_reverse_loop_disconnect_numeric_fractional_times_ended_and_
     assert_eq!(eval(&mut rt, "r3.oscFrac"), "true|true|true|true");
     assert_eq!(
         eval(&mut rt, "r3.endedOrder"),
-        "short-prop:ended|short-ev:ended|osc-stop:ended|complete|promise"
+        "short-prop:ended|short-ev:ended|osc-stop:ended|promise|complete"
     );
     assert_eq!(eval(&mut rt, "r3.sq1k"), "true|true|true|true");
     assert_eq!(eval(&mut rt, "r3.saw1k"), "true|true");
@@ -1778,7 +1789,7 @@ fn child_iframe_realm_isolates_media_session_capabilities_and_offline_audio() {
         s.start(0);
         var childEvOk = false;
         childOff.oncomplete = function(e) {
-            childEvOk = (e instanceof cw.OfflineAudioCompletionEvent) && !(e instanceof OfflineAudioCompletionEvent);
+            rm.childEvOk = (e instanceof cw.OfflineAudioCompletionEvent) && !(e instanceof OfflineAudioCompletionEvent);
         };
         childOff.startRendering().then(function(out) {
             var ch = out.getChannelData(0);
@@ -1787,7 +1798,6 @@ fn child_iframe_realm_isolates_media_session_capabilities_and_offline_audio() {
                 !(out instanceof AudioBuffer),
                 ch instanceof cw.Float32Array,
                 !(ch instanceof Float32Array),
-                childEvOk,
                 Math.abs(ch[0] - 0.5) < 1e-5
             ].join('|');
         });
@@ -1805,6 +1815,7 @@ fn child_iframe_realm_isolates_media_session_capabilities_and_offline_audio() {
         "#,
     );
     rt.drain_microtasks();
+    rt.tick_timers_and_raf();
 
     assert_eq!(
         eval(&mut rt, "rm.session"),
@@ -1812,8 +1823,9 @@ fn child_iframe_realm_isolates_media_session_capabilities_and_offline_audio() {
     );
     assert_eq!(
         eval(&mut rt, "rm.audio"),
-        "true|true|true|true|true|true"
+        "true|true|true|true|true"
     );
+    assert_eq!(eval(&mut rt, "rm.childEvOk"), "true");
     assert_eq!(eval(&mut rt, "rm.mc"), "true");
     assert_eq!(
         eval(&mut rt, "rm.ua"),
@@ -2132,4 +2144,71 @@ fn offline_audio_null_buffer_clears_acquired_and_zero_tau_target_at_start() {
     assert_eq!(eval(&mut rt, "window.__r12.nullBuf"), "true|true|InvalidStateError");
     assert_eq!(eval(&mut rt, "window.__r12.zeroTauKRate"), "0,0,0,0");
     assert_eq!(eval(&mut rt, "window.__r12.zeroTauARate"), "1,1,0.25,0.25");
+}
+
+#[test]
+fn offline_audio_disconnected_modulators_and_promise_before_complete_task() {
+    let mut rt = page("https://audio.example/r13");
+    eval(
+        &mut rt,
+        r#"
+        window.__r13 = {};
+
+        // 1. Disconnected BufferSource with a looping -1 modulator on playbackRate
+        //    has effective rate 0 and must NOT fire `ended` during a 1s render, while
+        //    a +1 modulator (effective rate 2) finishes a 0.5s buffer at 0.25s.
+        function runModEnded(modVal) {
+            var ctx = new OfflineAudioContext(1, 3000, 3000);
+            var halfSec = ctx.createBuffer(1, 1500, 3000);
+            halfSec.getChannelData(0).fill(0.5);
+            var src = ctx.createBufferSource();
+            src.buffer = halfSec;
+            src.playbackRate.value = 1;
+
+            var modBuf = ctx.createBuffer(1, 64, 3000);
+            modBuf.getChannelData(0).fill(modVal);
+            var modSrc = ctx.createBufferSource();
+            modSrc.buffer = modBuf;
+            modSrc.loop = true;
+            modSrc.connect(src.playbackRate);
+            modSrc.start(0);
+
+            var endedAt = null;
+            src.onended = function() { endedAt = ctx.currentTime; };
+            src.start(0);
+            return ctx.startRendering().then(function() { return endedAt; });
+        }
+        Promise.all([runModEnded(-1), runModEnded(1)]).then(function(res) {
+            window.__r13.modEnded = [
+                res[0] === null,
+                res[1] !== null && Math.abs(res[1] - 0.25) < 1e-3
+            ].join('|');
+        });
+
+        // 2. Promise resolves before `complete` task runs so `await startRendering();
+        //    ctx.oncomplete = handler` still receives the `complete` event.
+        window.__r13.seq = [];
+        (async function() {
+            var ctx = new OfflineAudioContext(1, 32, 3000);
+            var buf = await ctx.startRendering();
+            window.__r13.seq.push('awaited:' + (buf instanceof AudioBuffer));
+            ctx.oncomplete = function(e) {
+                window.__r13.seq.push('complete:' + (e.renderedBuffer === buf));
+            };
+        })();
+        "#,
+    );
+    rt.drain_microtasks();
+    // After microtasks only: promise continuation ran, `complete` task is pending.
+    assert!(
+        rt.has_fast_active_work(Duration::from_millis(50)),
+        "pending OfflineAudioContext complete event must mark fast active work"
+    );
+    assert_eq!(eval(&mut rt, "window.__r13.seq.join('|')"), "awaited:true");
+    rt.tick_timers_and_raf();
+    assert_eq!(eval(&mut rt, "window.__r13.modEnded"), "true|true");
+    assert_eq!(
+        eval(&mut rt, "window.__r13.seq.join('|')"),
+        "awaited:true|complete:true"
+    );
 }

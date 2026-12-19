@@ -152,6 +152,12 @@ struct PendingRender {
     ended_sources: Vec<(f64, ObjId)>,
 }
 
+struct PendingCompleteEvent {
+    id: u64,
+    ctx: ObjId,
+    buffer: ObjId,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     buffers: HashMap<ObjId, AudioBufferData>,
@@ -160,9 +166,16 @@ pub(crate) struct State {
     params: HashMap<ObjId, AudioParamData>,
     pending_renders: VecDeque<PendingRender>,
     active_renders: Vec<PendingRender>,
+    pending_complete_events: VecDeque<PendingCompleteEvent>,
+    active_complete_events: Vec<PendingCompleteEvent>,
+    next_complete_id: u64,
 }
 
 impl State {
+    pub(crate) fn busy(&self) -> bool {
+        !self.pending_complete_events.is_empty()
+    }
+
     pub(crate) fn trace(&self, mut mark: impl FnMut(ObjId)) {
         for r in self.pending_renders.iter().chain(self.active_renders.iter()) {
             mark(r.ctx);
@@ -171,6 +184,14 @@ impl State {
             for &(_, src_id) in &r.ended_sources {
                 mark(src_id);
             }
+        }
+        for ev in self
+            .pending_complete_events
+            .iter()
+            .chain(self.active_complete_events.iter())
+        {
+            mark(ev.ctx);
+            mark(ev.buffer);
         }
     }
 
@@ -994,11 +1015,50 @@ fn build_and_render_offline_graph(
     length: u32,
     sample_rate: f32,
 ) -> Result<(Vec<Vec<f32>>, Vec<(f64, ObjId)>), JsVal> {
-    // Discover all upstream nodes reachable from `destination` (including AudioParam modulators).
+    // Discover all upstream nodes reachable from `destination` (including AudioParam modulators),
+    // as well as started `AudioBufferSourceNode`s on this context that have connected
+    // `playbackRate` or `detune` modulators so their `ended` times reflect real modulation.
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
     visited.insert(destination);
     queue.push_back(destination);
+    let modulated_sources: Vec<ObjId> = rt
+        .web_audio
+        .nodes
+        .iter()
+        .filter_map(|(&id, node)| {
+            if node.ctx != ctx_id {
+                return None;
+            }
+            if let NodeKind::BufferSource {
+                playback_rate,
+                detune,
+                start_time: Some(_),
+                ..
+            } = &node.kind
+            {
+                let has_mod = rt
+                    .web_audio
+                    .params
+                    .get(playback_rate)
+                    .is_some_and(|p| !p.inputs.is_empty())
+                    || rt
+                        .web_audio
+                        .params
+                        .get(detune)
+                        .is_some_and(|p| !p.inputs.is_empty());
+                if has_mod {
+                    return Some(id);
+                }
+            }
+            None
+        })
+        .collect();
+    for src_id in modulated_sources {
+        if visited.insert(src_id) {
+            queue.push_back(src_id);
+        }
+    }
 
     let mut graph: HashMap<ObjId, GraphNode> = HashMap::new();
     let mut counted_snapshots: HashSet<*const BufferSnapshot> = HashSet::new();
@@ -1311,6 +1371,7 @@ fn build_and_render_offline_graph(
                 };
                 let rate_snap = snapshot_param(rt, playback_rate);
                 let detune_snap = snapshot_param(rt, detune);
+                let empty_rendered = HashMap::new();
                 if let Some(ended_at) = detect_buffer_source_ended(
                     buf_meta,
                     read_prop_bool(rt, node_id, "loop"),
@@ -1324,6 +1385,7 @@ fn build_and_render_offline_graph(
                     &detune_snap,
                     length as usize,
                     sr,
+                    &empty_rendered,
                 ) {
                     ended_sources.push((ended_at, node_id));
                 }
@@ -1398,6 +1460,45 @@ fn finish_offline_render(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<Js
             }
         }
         if ctx_realm == 0 || rt.realms.is_active(ctx_realm) {
+            // Per W3C Web Audio `startRendering()`, settle the returned Promise
+            // first and queue a separate task to dispatch the `complete` event
+            // so promise continuations / `await` handlers run before `complete`.
+            rt.settle_promise(promise, JsVal::Object(buffer), false);
+            rt.web_audio.next_complete_id = rt.web_audio.next_complete_id.wrapping_add(1);
+            let complete_id = rt.web_audio.next_complete_id;
+            rt.web_audio
+                .pending_complete_events
+                .push_back(PendingCompleteEvent {
+                    id: complete_id,
+                    ctx,
+                    buffer,
+                });
+        }
+    });
+    rt.web_audio.active_renders.retain(|r| r.promise != promise);
+    Ok(JsVal::Undefined)
+}
+
+pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
+    if rt.web_audio.pending_complete_events.is_empty() {
+        return false;
+    }
+    let count = rt.web_audio.pending_complete_events.len().min(256);
+    let mut ran = false;
+    for _ in 0..count {
+        let Some(item) = rt.web_audio.pending_complete_events.pop_front() else {
+            break;
+        };
+        let ev_id = item.id;
+        let ctx = item.ctx;
+        let buffer = item.buffer;
+        let ctx_realm = rt.heap.get(ctx.0).map_or(0, |o| o.realm);
+        if ctx_realm != 0 && !rt.realms.is_active(ctx_realm) {
+            continue;
+        }
+        ran = true;
+        rt.web_audio.active_complete_events.push(item);
+        rt.with_realm(ctx_realm, |rt| {
             let ev = crate::events::create_as(rt, "OfflineAudioCompletionEvent", "complete", true);
             if let Some(&proto) = rt.dom_interfaces.get("OfflineAudioCompletionEvent") {
                 rt.heap[ev.0].proto = Some(proto);
@@ -1406,11 +1507,13 @@ fn finish_offline_render(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<Js
             slot.writable = false;
             rt.heap[ev.0].put("renderedBuffer", slot);
             crate::events::dispatch(rt, ctx, ev);
-            rt.settle_promise(promise, JsVal::Object(buffer), false);
-        }
-    });
-    rt.web_audio.active_renders.retain(|r| r.promise != promise);
-    Ok(JsVal::Undefined)
+            rt.drain_microtasks();
+        });
+        rt.web_audio
+            .active_complete_events
+            .retain(|e| e.id != ev_id);
+    }
+    ran
 }
 
 /// Installs W3C Web Audio interfaces. Must run after `EventTarget` and `Event`
