@@ -1711,9 +1711,32 @@ pub(crate) fn connect_initial_blank_iframes(rt: &mut JsRuntime) {
     }
 }
 
-/// Called when `src`, `srcdoc`, or `sandbox` changes on an `<iframe>` element.
+/// Called when `name`, `src`, `srcdoc`, or `sandbox` changes on an `<iframe>` element.
 pub(crate) fn on_iframe_attr_changed(rt: &mut JsRuntime, frame: NodeId, attr_name: &str) {
     if !rt.doc.as_element(frame).is_some_and(|e| e.tag_name == "iframe") {
+        return;
+    }
+    if attr_name.eq_ignore_ascii_case("name") {
+        let new_name = rt.doc.get_attribute(frame, "name").unwrap_or_default();
+        if let Some(child_realm) = rt.realms.realm_for_frame(frame)
+            && rt.realms.is_active(child_realm)
+        {
+            rt.with_realm(child_realm, |rt| {
+                rt.set_global("name", JsVal::str(&new_name));
+            });
+            return;
+        }
+        if rt.frames.child_frame_names.contains_key(&frame) {
+            rt.frames.child_frame_names.insert(frame, new_name.clone());
+        }
+        if let Some(&sub) = rt.iframe_docs.get(&frame) {
+            let _ = crate::frames::live::invoke(rt, sub, |child, _| {
+                crate::frames::set_window_name(child, &new_name);
+            });
+        }
+        if rt.frames.host_managed {
+            rt.frames.name_updates.insert(frame, new_name);
+        }
         return;
     }
     let is_relevant = attr_name.eq_ignore_ascii_case("src")

@@ -3018,7 +3018,8 @@ impl JsRuntime {
             || (self.frames.host_managed
                 && (!self.frames.outbox.is_empty()
                     || !self.frames.nav_outbox.is_empty()
-                    || !self.frames.focus_outbox.is_empty()))
+                    || !self.frames.focus_outbox.is_empty()
+                    || !self.frames.name_updates.is_empty()))
             || self.indexed.busy()
             || self.web_storage.busy()
             || self.realtime.busy()

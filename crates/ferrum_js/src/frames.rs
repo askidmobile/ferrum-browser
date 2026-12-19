@@ -163,6 +163,7 @@ pub struct FrameState {
     pub parent_frames_synced: bool,
     pub child_frame_counts: HashMap<NodeId, usize>,
     pub child_frame_names: HashMap<NodeId, String>,
+    pub name_updates: HashMap<NodeId, String>,
     pub(crate) parent_frame_node: Option<NodeId>,
     pub(crate) frame_element_proxy: Option<ObjId>,
     pub written_docs: HashMap<NodeId, (u64, String)>,
@@ -2155,6 +2156,11 @@ pub fn window_name(rt: &JsRuntime) -> String {
     }
 }
 
+pub fn set_window_name(rt: &mut JsRuntime, name: &str) {
+    rt.frames.frame_name = name.to_owned();
+    rt.set_global("name", JsVal::str(name));
+}
+
 pub fn window_name_for_realm(rt: &JsRuntime, realm: u16) -> Option<String> {
     let g = if realm == 0 {
         rt.realms.main_global_obj()
@@ -2207,6 +2213,7 @@ pub fn detach(rt: &mut JsRuntime, id: NodeId) {
     rt.frames.location_proxies.remove(&Endpoint::Child(id));
     rt.frames.child_frame_counts.remove(&id);
     rt.frames.child_frame_names.remove(&id);
+    rt.frames.name_updates.remove(&id);
     if let Some(sub) = rt.iframe_docs.remove(&id) {
         rt.frames.mirrors.remove(&sub);
         if let Some(&doc_obj) = rt.dom_wrappers.get(&sub) {

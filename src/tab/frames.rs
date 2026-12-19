@@ -1036,6 +1036,24 @@ impl Tab {
     }
 
     fn sync_children_frame_hierarchy(&mut self) {
+        let name_updates = self
+            .js
+            .as_mut()
+            .map(|js| std::mem::take(&mut js.frames.name_updates))
+            .unwrap_or_default();
+        for (id, new_name) in name_updates {
+            if let Some(child) = self.frames.children.get_mut(&id)
+                && !child.is_visual_mirror()
+            {
+                if let Some(ctx) = child.tab.frames.context.as_mut() {
+                    ctx.attr_name = new_name.clone();
+                    ctx.frame_name = new_name.clone();
+                }
+                if let Some(rt) = child.tab.js.as_mut() {
+                    bridge::set_window_name(rt, &new_name);
+                }
+            }
+        }
         if self.frames.children.is_empty() {
             return;
         }

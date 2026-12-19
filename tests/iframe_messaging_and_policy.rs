@@ -1474,7 +1474,7 @@ fn codex_round3_child_write_order_windowproxy_focus_and_window_name_navigation()
     });
 
     let other_clone = other_origin.clone();
-    let (base, root_srv) = server(6, move |req| {
+    let (base, root_srv) = server(7, move |req| {
         let path = req.split_whitespace().nth(1).unwrap_or("/");
         match path {
             "/" => response(
@@ -1547,6 +1547,19 @@ fn codex_round3_child_write_order_windowproxy_focus_and_window_name_navigation()
                 parent.postMessage({ n3Name: window.name }, '*');
                 </script>"#,
             ),
+            "/n3b" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                const res = [
+                    window.name,
+                    window.parent.frames['slotAttr'] === window,
+                    window.parent.frames['checkout'] === undefined
+                ].join('|');
+                window.name = 'secretBeforeXo';
+                parent.postMessage({ n3Name: res }, '*');
+                </script>"#,
+            ),
             "/favicon.ico" => response("204 No Content", "", ""),
             other => panic!("unexpected root path: {other}"),
         }
@@ -1576,6 +1589,50 @@ fn codex_round3_child_write_order_windowproxy_focus_and_window_name_navigation()
     // Parent-driven same-origin navigation (`iframe.src = '/n3'`) must also preserve `window.name`.
     page.eval("document.getElementById('slot').src = '/n3';");
     page.wait_until("window.__n3Name", "checkout", Duration::from_secs(5));
+
+    // Dynamically renaming `<iframe name>` via property setter and `setAttribute` /
+    // `removeAttribute` must propagate to both in-heap and remote child browsing contexts
+    // and update parent + sibling named frame lookups immediately.
+    assert_eq!(
+        page.eval(r#"(() => {
+            const cw = document.getElementById('cw');
+            cw.name = 'cwRenamed';
+            const r1 = [
+                cw.contentWindow.name === 'cwRenamed',
+                window.frames['cwRenamed'] === cw.contentWindow,
+                window.frames['cw'] === undefined
+            ];
+            cw.setAttribute('name', 'cwAttr');
+            const r2 = [
+                cw.contentWindow.name === 'cwAttr',
+                window.frames['cwAttr'] === cw.contentWindow,
+                window.frames['cwRenamed'] === undefined
+            ];
+            cw.removeAttribute('name');
+            const r3 = [
+                cw.contentWindow.name === '',
+                window.frames['cwAttr'] === undefined
+            ];
+            const slot = document.getElementById('slot');
+            slot.name = 'slotRenamed';
+            const r4 = [
+                window.frames['slotRenamed'] === slot.contentWindow,
+                window.frames['checkout'] === undefined
+            ];
+            return r1.concat(r2, r3, r4).join('|');
+        })()"#),
+        "true|true|true|true|true|true|true|true|true|true"
+    );
+    // Tick once so host syncs `slotRenamed` into remote child runtime & sibling snapshots,
+    // then verify child `window.name` and `window.parent.frames['slotRenamed']` via same-origin nav.
+    page.app.tick(&mut page.win);
+    page.eval("window.__n3Name = ''; document.getElementById('slot').setAttribute('name', 'slotAttr');");
+    page.app.tick(&mut page.win);
+    page.eval("document.getElementById('slot').src = '/n3b';");
+    page.wait_until("window.__n3Name", "slotAttr|true|true", Duration::from_secs(5));
+    // Restore original attribute name before testing cross-origin reset to attr_name.
+    page.eval("document.getElementById('slot').setAttribute('name', 'slot');");
+    page.app.tick(&mut page.win);
 
     // Cross-origin navigation (`iframe.src = other/n4-xo`) must NOT leak `'checkout'` across origins.
     page.eval(&format!(

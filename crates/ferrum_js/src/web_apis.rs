@@ -1772,6 +1772,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 rt.force_async_scripts.remove(&nid);
             }
             if local.eq_ignore_ascii_case("src") { prepare_created_script(rt,nid); }
+            if ns_is_null {
+                crate::realms::on_iframe_attr_changed(rt, nid, local);
+            }
             rt.dom_mutated = true;
         }
         Ok(JsVal::Undefined)
@@ -1789,8 +1792,15 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     });
     rt.set_native_method(dp, "removeAttributeNS", |rt, this, args| {
         if let Some(nid) = unwrap_dom_node(rt, &this) {
+            let ns_is_null = match args.first() {
+                None | Some(JsVal::Null) | Some(JsVal::Undefined) => true,
+                Some(v) => rt.val_to_string(v).is_empty(),
+            };
             let local = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
             rt.doc.remove_attribute(nid, &local);
+            if ns_is_null {
+                crate::realms::on_iframe_attr_changed(rt, nid, &local);
+            }
             rt.dom_mutated = true;
         }
         Ok(JsVal::Undefined)
@@ -5515,6 +5525,8 @@ pub fn set_dom_node_prop(
                 prepare_created_script(rt, nid);
                 rt.image_attr_changed(nid, key);
                 crate::realms::on_iframe_attr_changed(rt, nid, "src");
+            } else if key == "name" {
+                crate::realms::on_iframe_attr_changed(rt, nid, "name");
             }
             if key == "src"
                 && rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("iframe")
