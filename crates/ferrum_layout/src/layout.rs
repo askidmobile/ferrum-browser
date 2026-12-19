@@ -154,6 +154,194 @@ struct LayoutSession<'a, 'b> {
     /// True if any text run in the built tree received `::first-line` or
     /// `::first-letter` styling (enables O(1) fast-path skip in paint-only updates).
     has_typographic_pseudo_runs: bool,
+    /// Precomputed DOM-order `list-item` counter ordinals for element boxes
+    /// (ensuring block, inline-level, floated, flex, grid, and positioned list
+    /// items share consistent numbering regardless of layout pass order).
+    list_ordinals: HashMap<NodeId, usize>,
+    /// Precomputed DOM-order `list-item` counter ordinals for `::before`/`::after`
+    /// pseudo-elements (`(owner_id, is_before)`).
+    pseudo_list_ordinals: HashMap<(NodeId, bool), usize>,
+}
+
+impl LayoutSession<'_, '_> {
+    fn list_ordinal(&self, id: NodeId) -> usize {
+        self.list_ordinals.get(&id).copied().unwrap_or(1)
+    }
+
+    fn pseudo_list_ordinal(&self, owner: NodeId, before: bool) -> usize {
+        self.pseudo_list_ordinals
+            .get(&(owner, before))
+            .copied()
+            .unwrap_or(1)
+    }
+}
+
+fn collect_list_item_ordinals(
+    doc: &Document,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    root: NodeId,
+) -> (HashMap<NodeId, usize>, HashMap<(NodeId, bool), usize>) {
+    let any_list_item = styles.values().any(|s| {
+        s.display.is_list_item()
+            || s.before_block
+                .as_deref()
+                .is_some_and(|b| b.display.is_list_item())
+            || s.after_block
+                .as_deref()
+                .is_some_and(|a| a.display.is_list_item())
+    });
+    if !any_list_item {
+        return (HashMap::new(), HashMap::new());
+    }
+
+    fn is_list_scope_element(doc: &Document, id: NodeId) -> bool {
+        doc.as_element(id)
+            .is_some_and(|el| matches!(el.tag_name.as_str(), "ol" | "ul" | "menu" | "dir"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        doc: &Document,
+        styles: &HashMap<NodeId, ComputedStyle>,
+        parent: NodeId,
+        counter: &mut usize,
+        has_explicit_scope: bool,
+        depth: usize,
+        out_elems: &mut HashMap<NodeId, usize>,
+        out_pseudos: &mut HashMap<(NodeId, bool), usize>,
+    ) {
+        if depth >= 256 || ferrum_platform::stack_is_low() {
+            return;
+        }
+        if let Some(pst) = styles.get(&parent)
+            && pst.before_content.is_some()
+            && pst
+                .before_block
+                .as_deref()
+                .is_some_and(|b| b.display != Display::None && b.display.is_list_item())
+        {
+            *counter += 1;
+            out_pseudos.insert((parent, true), *counter);
+        }
+        for child in doc.flat_elements(parent) {
+            let Some(st) = styles.get(&child) else {
+                continue;
+            };
+            let disp = used_display(doc, child, st);
+            if disp == Display::None
+                || (disp == Display::Contents && contents_acts_as_none(doc, child))
+            {
+                continue;
+            }
+            if disp == Display::Contents {
+                if is_list_scope_element(doc, child) {
+                    let mut child_counter = 0usize;
+                    walk(
+                        doc,
+                        styles,
+                        child,
+                        &mut child_counter,
+                        true,
+                        depth + 1,
+                        out_elems,
+                        out_pseudos,
+                    );
+                } else {
+                    walk(
+                        doc,
+                        styles,
+                        child,
+                        counter,
+                        has_explicit_scope,
+                        depth + 1,
+                        out_elems,
+                        out_pseudos,
+                    );
+                }
+                continue;
+            }
+            if disp.is_list_item() {
+                *counter += 1;
+                out_elems.insert(child, *counter);
+            }
+            if is_list_scope_element(doc, child) {
+                let mut child_counter = 0usize;
+                walk(
+                    doc,
+                    styles,
+                    child,
+                    &mut child_counter,
+                    true,
+                    depth + 1,
+                    out_elems,
+                    out_pseudos,
+                );
+            } else if has_explicit_scope
+                || (!disp.is_list_item()
+                    && matches!(
+                        disp,
+                        Display::Inline | Display::Ruby | Display::RubyBase | Display::RubyText
+                    ))
+            {
+                walk(
+                    doc,
+                    styles,
+                    child,
+                    counter,
+                    has_explicit_scope,
+                    depth + 1,
+                    out_elems,
+                    out_pseudos,
+                );
+            } else {
+                let mut child_counter = 0usize;
+                walk(
+                    doc,
+                    styles,
+                    child,
+                    &mut child_counter,
+                    false,
+                    depth + 1,
+                    out_elems,
+                    out_pseudos,
+                );
+            }
+        }
+        if let Some(pst) = styles.get(&parent)
+            && pst.after_content.is_some()
+            && pst
+                .after_block
+                .as_deref()
+                .is_some_and(|a| a.display != Display::None && a.display.is_list_item())
+        {
+            *counter += 1;
+            out_pseudos.insert((parent, false), *counter);
+        }
+    }
+
+    let mut out_elems = HashMap::new();
+    let mut out_pseudos = HashMap::new();
+    if let Some(st) = styles.get(&root) {
+        let disp = used_display(doc, root, st);
+        if disp != Display::None {
+            if disp.is_list_item() {
+                out_elems.insert(root, 1);
+            }
+            let mut counter = 0usize;
+            let explicit = is_list_scope_element(doc, root);
+            walk(
+                doc,
+                styles,
+                root,
+                &mut counter,
+                explicit,
+                0,
+                &mut out_elems,
+                &mut out_pseudos,
+            );
+        }
+    }
+    (out_elems, out_pseudos)
 }
 
 /// Relative to the formatting parent's content box. The parent can still
@@ -209,6 +397,8 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
     // visible. Clipping it to its content height would hide absolute apps
     // in otherwise empty bodies and scroll the root twice.
     let viewport_overflow = viewport_overflow_element(ctx.doc,ctx.styles).unwrap_or(root_dom);
+    let (list_ordinals, pseudo_list_ordinals) =
+        collect_list_item_ordinals(ctx.doc, ctx.styles, root_dom);
     let mut session = LayoutSession {
         viewport_overflow,
         ctx: &mut ctx,
@@ -226,6 +416,8 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
         pending_typo: None,
         consumed_first_line: false,
         has_typographic_pseudo_runs: false,
+        list_ordinals,
+        pseudo_list_ordinals,
     };
 
     let mut root_box = LayoutNode::new(Some(root_dom), root_style);
@@ -2591,6 +2783,13 @@ fn layout_box_internal_in_slot(
         ln.style.overflow_y_scrollable=false;
     }
     layout_normal_flow(ctx, ln, origin_x, origin_y, containing_w, available_w, pos_cb, shrink_to_fit);
+    if let Some(dom_id) = ln.dom_node
+        && ln.style.display.is_list_item()
+    {
+        let st = ln.style.clone();
+        let ord = ctx.list_ordinal(dom_id);
+        attach_list_marker(ctx, ln, &st, pos_cb, ord);
+    }
     ctx.depth -= 1;
 }
 
@@ -3099,6 +3298,10 @@ fn place_oof_pseudo_blocks(
                     has_typographic_pseudo: false,
                 });
             }
+            if style.display.is_list_item() {
+                let ord = owner.map_or(1, |id| ctx.pseudo_list_ordinal(id, before));
+                attach_list_marker(ctx, &mut generated, style, pos_cb, ord);
+            }
             if before && insert_before_at_front {
                 ln.children.insert(0, generated);
             } else {
@@ -3462,14 +3665,20 @@ fn attach_list_marker(
     box_node: &mut LayoutNode,
     cst: &ComputedStyle,
     pos_cb: Rect,
-    li_counter: &mut usize,
+    li_ordinal: usize,
 ) {
     if !cst.display.is_list_item() || cst.list_style_type == ListStyleType::None {
         return;
     }
     // An outside list marker still establishes the first line of
     // an otherwise empty item. Consecutive bullets cannot overlap.
-    if box_node.dims.content.height == 0. && cst.height.is_auto() && box_node.children.is_empty() {
+    if box_node.dims.content.height == 0.
+        && cst.height.is_auto()
+        && box_node.children.is_empty()
+        && box_node.text_runs.is_empty()
+        && box_node.natural_height.is_some()
+        && cst.container_type != ferrum_css::ContainerType::Size
+    {
         box_node.dims.content.height = apply_explicit_height_constraints(
             cst,
             pos_cb.height,
@@ -3478,12 +3687,12 @@ fn attach_list_marker(
             cst.line_height,
         );
     }
-    *li_counter += 1;
+    let ord = li_ordinal.max(1);
     let marker_str = match cst.list_style_type {
         ListStyleType::Disc => String::from("•"),
         ListStyleType::Circle => String::from("◦"),
         ListStyleType::Square => String::from("▪"),
-        ListStyleType::Decimal => format!("{li_counter}."),
+        ListStyleType::Decimal => format!("{ord}."),
         ListStyleType::None => String::new(),
     };
     let (asc, _) = ctx.fonts.font_vertical_metrics(
@@ -3610,8 +3819,6 @@ fn place_float_box(
         fbox.translate_subtree(dx, dy);
         *right_float_bottom = (*right_float_bottom).max(*cursor_y + mb.height);
     }
-    let mut float_li = 0usize;
-    attach_list_marker(ctx, &mut fbox, cst, pos_cb, &mut float_li);
     ln.children.push(fbox);
 }
 
@@ -3620,6 +3827,7 @@ fn place_float_pseudo_box(
     ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
     owner: NodeId,
+    before: bool,
     p_st: &ComputedStyle,
     content: &str,
     cx: f32,
@@ -3641,6 +3849,7 @@ fn place_float_pseudo_box(
     let mut pbox = generated::layout_block_pseudo(
         ctx,
         owner,
+        Some(before),
         p_st,
         content,
         cx,
@@ -3754,7 +3963,6 @@ fn layout_block_and_inline_children(
     let mut prev_margin_bottom = 0.0f32;
     let mut has_prev_block = false;
     let mut inline_batch: Vec<FlowItem> = Vec::new();
-    let mut li_counter = 0usize;
 
     let mut left_float_bottom = 0.0f32;
     let mut right_float_bottom = 0.0f32;
@@ -3773,6 +3981,7 @@ fn layout_block_and_inline_children(
                 ctx,
                 ln,
                 dom_id,
+                true,
                 &b_st_cloned,
                 &content,
                 cx,
@@ -3806,6 +4015,7 @@ fn layout_block_and_inline_children(
             let pbox = generated::layout_block_pseudo_with_typo(
                 ctx,
                 dom_id,
+                Some(true),
                 &b_st_cloned,
                 &content,
                 cx,
@@ -3943,6 +4153,7 @@ fn layout_block_and_inline_children(
                         ctx,
                         ln,
                         owner,
+                        before,
                         p_st,
                         content,
                         cx,
@@ -3991,6 +4202,7 @@ fn layout_block_and_inline_children(
                         ctx,
                         ln,
                         owner,
+                        before,
                         p_st,
                         content,
                         cx,
@@ -4048,6 +4260,7 @@ fn layout_block_and_inline_children(
                 let pbox = generated::layout_block_pseudo_with_typo(
                     ctx,
                     owner,
+                    Some(before),
                     p_st,
                     content,
                     cx,
@@ -4466,8 +4679,6 @@ fn layout_block_and_inline_children(
             }
         }
 
-        attach_list_marker(ctx, &mut cbox, &cst, pos_cb, &mut li_counter);
-
         let c_bb = cbox.dims.border_box();
         prev_margin_bottom = cbox.dims.margin.bottom;
         // CSS2.1 §9.4.3: relative positioning offset does not affect normal-flow cursor_y.
@@ -4544,6 +4755,7 @@ fn layout_block_and_inline_children(
         let pbox = generated::layout_block_pseudo_with_typo(
             ctx,
             dom_id,
+            Some(false),
             a_st,
             content,
             cx,
@@ -5890,6 +6102,7 @@ fn layout_inline_atoms_ex(
                             let mut fbox = generated::layout_block_pseudo(
                                 ctx,
                                 parent_dom,
+                                None,
                                 &float_style,
                                 float_source,
                                 start_x,
@@ -8953,5 +9166,139 @@ mod overlay_and_scroll_tests {
         let d = runs.iter().find(|r| r.text == "D").expect("D first-letter run");
         assert_eq!(d.style.color, ferrum_css::CssColor::rgb(0, 128, 0));
         assert_eq!(d.style.font_size, 28.0);
+    }
+
+    #[test]
+    fn inline_level_list_items_generate_markers_and_preserve_list_numbering() {
+        use ferrum_css::{InteractionState, MediaViewport, compute_styles, parse_stylesheet};
+        use ferrum_html::parse_html;
+
+        let html = r#"<!doctype html>
+            <ul id="u1">
+                <li id="u_ifrl" style="display: inline flow-root list-item">item</li>
+                <li id="u_il" style="display: inline list-item">second</li>
+            </ul>
+            <ol id="o1">
+                <li id="o_1">one</li>
+                <li id="o_2" style="display: inline flow-root list-item">two</li>
+                <li id="o_3" style="float: left">three</li>
+                <div style="display: contents">
+                    <li id="o_4" style="display: inline list-item">four</li>
+                </div>
+                <span><li id="o_5" style="display: inline flow-root list-item">five</li></span>
+                <li id="o_6" style="position: absolute; left: 200px; top: 0">six</li>
+                <li id="o_7">seven
+                    <ol id="o_nested">
+                        <li id="on_1" style="display: inline flow-root list-item">sub1</li>
+                        <li id="on_2">sub2</li>
+                    </ol>
+                </li>
+                <li id="o_8">eight</li>
+            </ol>
+            <ol id="o_empty">
+                <li id="oe_1" style="display: inline flow-root list-item"></li>
+            </ol>
+            <ol id="o_pseudo">
+                <li id="op_mid" style="display: inline flow-root list-item">mid</li>
+            </ol>
+        "#;
+        let css = r#"
+            #o_pseudo::before { content: "pre"; display: inline flow-root list-item; }
+            #o_pseudo::after { content: "post"; display: list-item; }
+        "#;
+        let doc = parse_html(html);
+        let sheet = parse_stylesheet(css);
+        let vp = MediaViewport {
+            width: 800.0,
+            height: 600.0,
+            dark_mode: false,
+            reduced_motion: false,
+        };
+        let styles = compute_styles(&doc, &[sheet], vp, &InteractionState::default());
+        let mut fonts = FontSystem::new();
+        let tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &HashMap::new(),
+            viewport_w: 800.0,
+            viewport_h: 600.0,
+        });
+
+        fn find_by_dom<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a LayoutNode> {
+            if node.dom_node == Some(id) {
+                return Some(node);
+            }
+            for ch in &node.children {
+                if let Some(found) = find_by_dom(ch, id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+
+        let u_ifrl = find_by_dom(&tree.root, doc.get_element_by_id("u_ifrl").unwrap())
+            .expect("u_ifrl node");
+        let (mx, my, mtext) = u_ifrl
+            .list_marker
+            .as_ref()
+            .expect("inline flow-root list-item must generate a bullet marker");
+        assert_eq!(mtext, "•");
+        assert!(
+            *mx < u_ifrl.dims.border_box().x,
+            "marker x ({mx}) must sit outside border-start ({})",
+            u_ifrl.dims.border_box().x
+        );
+        let item_baseline = u_ifrl.text_runs[0].baseline_y;
+        assert!(
+            (*my - item_baseline).abs() < 0.5,
+            "marker baseline ({my}) must align with first line baseline ({item_baseline})"
+        );
+
+        let u_il = find_by_dom(&tree.root, doc.get_element_by_id("u_il").unwrap())
+            .expect("u_il node");
+        assert_eq!(
+            u_il.list_marker.as_ref().map(|m| m.2.as_str()),
+            Some("•"),
+            "inline list-item must generate a bullet marker"
+        );
+
+        for (id_name, expected) in [
+            ("o_1", "1."),
+            ("o_2", "2."),
+            ("o_3", "3."),
+            ("o_4", "4."),
+            ("o_5", "5."),
+            ("o_6", "6."),
+            ("o_7", "7."),
+            ("on_1", "1."),
+            ("on_2", "2."),
+            ("o_8", "8."),
+        ] {
+            let n = find_by_dom(&tree.root, doc.get_element_by_id(id_name).unwrap())
+                .unwrap_or_else(|| panic!("missing node {id_name}"));
+            assert_eq!(
+                n.list_marker.as_ref().map(|m| m.2.as_str()),
+                Some(expected),
+                "unexpected marker for #{id_name}"
+            );
+        }
+
+        let oe_1 = find_by_dom(&tree.root, doc.get_element_by_id("oe_1").unwrap())
+            .expect("empty inline list-item");
+        assert_eq!(oe_1.list_marker.as_ref().map(|m| m.2.as_str()), Some("1."));
+        assert!(
+            oe_1.dims.content.height > 0.0,
+            "empty inline flow-root list-item with outside marker must have non-zero line height"
+        );
+
+        let o_pseudo = find_by_dom(&tree.root, doc.get_element_by_id("o_pseudo").unwrap())
+            .expect("o_pseudo");
+        let pseudo_markers: Vec<&str> = o_pseudo
+            .children
+            .iter()
+            .filter_map(|c| c.list_marker.as_ref().map(|m| m.2.as_str()))
+            .collect();
+        assert_eq!(pseudo_markers, vec!["1.", "2.", "3."]);
     }
 }

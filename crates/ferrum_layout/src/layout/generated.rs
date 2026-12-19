@@ -20,6 +20,7 @@ pub(super) fn part(style: &ComputedStyle, before: bool) -> Option<(&ComputedStyl
     }
     if text.is_empty()
         && !pseudo.display.is_atomic_inline()
+        && !pseudo.display.is_list_item()
         && pseudo.mask_image_url.is_none()
         && pseudo.content_url.is_none()
     {
@@ -53,6 +54,7 @@ pub(super) fn append(
         return;
     };
     if pseudo.display.is_atomic_inline()
+        || pseudo.display.is_list_item()
         || pseudo.mask_image_url.is_some()
         || pseudo.content_url.is_some()
     {
@@ -132,6 +134,10 @@ pub(super) fn append(
             &bdr,
             eff_auto_h,
         );
+        if pseudo.display.is_list_item() {
+            let ord = ctx.pseudo_list_ordinal(owner, before);
+            attach_list_marker(ctx, &mut pbox, pseudo, pos_cb, ord);
+        }
         atoms.push(InlineAtom::AtomicBox {
             node: pbox,
             outer_ws: style.white_space,
@@ -215,9 +221,11 @@ fn text_atoms(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn layout_block_pseudo(
     ctx: &mut LayoutSession<'_, '_>,
     owner: NodeId,
+    before: Option<bool>,
     pseudo: &ComputedStyle,
     text: &str,
     origin_x: f32,
@@ -229,6 +237,7 @@ pub(super) fn layout_block_pseudo(
     layout_block_pseudo_with_typo(
         ctx,
         owner,
+        before,
         pseudo,
         text,
         origin_x,
@@ -244,6 +253,7 @@ pub(super) fn layout_block_pseudo(
 pub(super) fn layout_block_pseudo_with_typo(
     ctx: &mut LayoutSession<'_, '_>,
     owner: NodeId,
+    before: Option<bool>,
     pseudo: &ComputedStyle,
     text: &str,
     origin_x: f32,
@@ -277,6 +287,10 @@ pub(super) fn layout_block_pseudo_with_typo(
             eff_h,
         );
     }
+    if pseudo.display.is_list_item() {
+        let ord = before.map_or(1, |b| ctx.pseudo_list_ordinal(owner, b));
+        attach_list_marker(ctx, &mut pbox, pseudo, pos_cb, ord);
+    }
     pbox
 }
 
@@ -292,9 +306,13 @@ pub(super) fn flex_box(
 ) -> LayoutNode {
     let (pseudo, text) = item.generated(ctx.styles, &parent.style).unwrap();
     let owner = item.pseudo_owner().or(parent.dom_node).unwrap_or(NodeId(0));
+    let pseudo_before = match item {
+        FlexChild::Pseudo { before, .. } => Some(*before),
+        _ => None,
+    };
     let mut style = pseudo.clone();
     let text = text.to_owned();
-    style.display = Display::Block;
+    style.display = style.display.blockify();
     style.float = FloatMode::None;
     let cw = parent.dims.content.width;
     let (pad, border, mut margin) = resolve_edges(&style, cw);
@@ -325,6 +343,22 @@ pub(super) fn flex_box(
     node.dims.content.height = apply_explicit_height_constraints(
         &node.style, containing_height, &pad, &border, height,
     );
+    if node.style.display.is_list_item() {
+        let st = node.style.clone();
+        let ord = pseudo_before.map_or(1, |b| ctx.pseudo_list_ordinal(owner, b));
+        attach_list_marker(
+            ctx,
+            &mut node,
+            &st,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: cw,
+                height: containing_height,
+            },
+            ord,
+        );
+    }
     node
 }
 
