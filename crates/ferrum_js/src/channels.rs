@@ -773,7 +773,7 @@ pub(crate) fn tick(rt: &mut JsRuntime, frame_deadline: f64) -> bool {
                     ran = true;
                 }
             }
-            if rt.checkpoint_pending || rt.now_ms() >= end || crate::interrupt::requested() {
+            if rt.agent_checkpoint_pending() || rt.now_ms() >= end || crate::interrupt::requested() {
                 break;
             }
             continue;

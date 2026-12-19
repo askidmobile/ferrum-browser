@@ -1362,6 +1362,20 @@ impl Tab {
         }
     }
 
+    pub(super) fn propagate_focused_child_activity(&mut self, visible: bool, focused: bool) {
+        if let Some(focused_child) = self.frames.focus
+            && let Some(child) = self.frames.children.get_mut(&focused_child)
+            && !child.is_visual_mirror()
+        {
+            let parent_realm = child.parent_realm;
+            child
+                .tab
+                .with_parent_in_realm(parent_realm, &mut self.js, |tab| {
+                    tab.set_page_activity(visible, focused);
+                });
+        }
+    }
+
     pub(super) fn focus_remote_child(&mut self, id: NodeId, focus: bool) {
         if focus {
             if !self.frames.has_child(id) || self.frames.is_visual_mirror(id) {
@@ -1388,6 +1402,20 @@ impl Tab {
             if let Some(js) = self.js.as_mut() {
                 input::move_focus(js, Some(id), &mut self.edited_field);
                 self.interaction.focused = js.focused_node;
+                // When this embedded tab focuses one of its own children (via
+                // `Endpoint::Local`, `Endpoint::Sibling`, or `Endpoint::Child`),
+                // propagate focus up to the embedding ancestor chain so the top
+                // tab routes keyboard focus and `page_focused` down to the child.
+                if self.frames.context.is_some()
+                    && (!self.page_focused
+                        || js.frames.focus_outbox.iter().any(|r| !r.focus))
+                    && js.frames.focus_outbox.len() < 64
+                {
+                    js.frames.focus_outbox.push_back(bridge::RemoteFocus {
+                        to: Endpoint::Local,
+                        focus: true,
+                    });
+                }
             }
             if let Some(child) = self.frames.children.get_mut(&id) {
                 let page_visible = self.page_visible;
@@ -1850,15 +1878,6 @@ impl Tab {
                         match req.to {
                             Endpoint::Local => {
                                 focus_ops.push((id, req.focus));
-                                if req.focus
-                                    && self.frames.context.is_some()
-                                    && js.frames.focus_outbox.len() < 64
-                                {
-                                    js.frames.focus_outbox.push_back(bridge::RemoteFocus {
-                                        to: Endpoint::Local,
-                                        focus: true,
-                                    });
-                                }
                             }
                             Endpoint::Parent => {
                                 if let Some(prev) = self.frames.focus {

@@ -2065,6 +2065,7 @@ impl Tab {
         if let Some(js) = &mut self.js {
             js.update_visibility(visible, focused);
         }
+        self.propagate_focused_child_activity(visible, focused);
         self.needs_repaint = true;
     }
     /// PID of the active AppContainer process. A threaded embedder has no child.

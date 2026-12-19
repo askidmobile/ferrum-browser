@@ -2456,3 +2456,160 @@ fn codex_round11_child_define_property_sync_and_closed_port_transfer_rejection()
     );
     srv.join().unwrap();
 }
+
+#[test]
+fn codex_round12_nested_sibling_and_child_focus_propagation_and_port_ancestor_checkpoint() {
+    // 1. When top-level focus is outside nested remote frame A, BOTH
+    //    `parent.frames['c'].focus()` from A's child B (`Endpoint::Sibling`) AND
+    //    `c.contentWindow.focus()` from A (`Endpoint::Child`) propagate focus up
+    //    through A's embedding ancestors so top focuses A and C receives
+    //    `page_focused = true` (`document.hasFocus() === true`).
+    // 2. MessagePort delivery in a same-origin child yields when a handler calls
+    //    a parent function that queues a Promise reaction (`agent_checkpoint_pending`),
+    //    ensuring the parent microtask runs BEFORE the next MessagePort task.
+    let (base, srv) = server(6, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>
+                <input id="topIn">
+                <iframe id="a" src="/a"></iframe>
+                <iframe id="mp" src="/mp"></iframe>
+                <script>
+                document.getElementById('topIn').focus();
+                window.__parentStep = 0;
+                window.__mpLog = [];
+                window.__focusRes = [];
+                window.__childReady = 0;
+
+                window.queueParentMicrotask = function() {
+                    window.__mpLog.push('first');
+                    Promise.resolve().then(() => {
+                        window.__parentStep = 1;
+                        window.__mpLog.push('parent-microtask');
+                    });
+                };
+                window.recordSecond = function() {
+                    window.__mpLog.push('second:' + window.__parentStep);
+                };
+
+                window.addEventListener('message', e => {
+                    if (!e.data) return;
+                    if (e.data === 'bc-ready') {
+                        window.__childReady += 1;
+                        if (window.__childReady === 2) {
+                            document.getElementById('a').contentWindow.postMessage('step1-sibling-focus', '*');
+                        }
+                    } else if (e.data.step === 'after-sibling-focus') {
+                        window.__focusRes.push(
+                            'sib:' + (document.activeElement && document.activeElement.id)
+                            + ':' + e.data.aActive + ':' + e.data.cHasFocus
+                        );
+                        // Move focus back to top input so A loses focus, then ask A to focus C directly.
+                        document.getElementById('topIn').focus();
+                        setTimeout(() => {
+                            document.getElementById('a').contentWindow.postMessage('step2-child-focus', '*');
+                        }, 40);
+                    } else if (e.data.step === 'after-child-focus') {
+                        window.__focusRes.push(
+                            'child:' + (document.activeElement && document.activeElement.id)
+                            + ':' + e.data.aActive + ':' + e.data.cHasFocus
+                        );
+                    }
+                });
+                </script></body>"#,
+            ),
+            "/a" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>
+                <iframe id="b" name="b" src="/b"></iframe>
+                <iframe id="c" name="c" src="/c"></iframe>
+                <script>
+                window.addEventListener('message', e => {
+                    if (!e.data) return;
+                    if (e.data === 'step1-sibling-focus') {
+                        document.getElementById('b').contentWindow.postMessage('focus-c', '*');
+                    } else if (e.data === 'step2-child-focus') {
+                        document.getElementById('c').contentWindow.focus();
+                        setTimeout(() => {
+                            document.getElementById('c').contentWindow.postMessage('report-after-child', '*');
+                        }, 60);
+                    } else if (e.data.cReport) {
+                        parent.postMessage({
+                            step: e.data.cReport,
+                            aActive: (document.activeElement && document.activeElement.id) || 'none',
+                            cHasFocus: e.data.hasFocus,
+                        }, '*');
+                    }
+                });
+                </script></body>"#,
+            ),
+            "/b" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                window.addEventListener('message', e => {
+                    if (e.data === 'focus-c') {
+                        parent.frames['c'].focus();
+                        setTimeout(() => {
+                            parent.frames['c'].postMessage('report-after-sibling', '*');
+                        }, 60);
+                    }
+                });
+                top.postMessage('bc-ready', '*');
+                </script>"#,
+            ),
+            "/c" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                window.addEventListener('message', e => {
+                    if (e.data === 'report-after-sibling') {
+                        parent.postMessage({ cReport: 'after-sibling-focus', hasFocus: document.hasFocus() }, '*');
+                    } else if (e.data === 'report-after-child') {
+                        parent.postMessage({ cReport: 'after-child-focus', hasFocus: document.hasFocus() }, '*');
+                    }
+                });
+                top.postMessage('bc-ready', '*');
+                </script>"#,
+            ),
+            "/mp" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                const ch = new MessageChannel();
+                ch.port2.onmessage = e => {
+                    if (e.data === 'first') {
+                        parent.queueParentMicrotask();
+                    } else if (e.data === 'second') {
+                        parent.recordSecond();
+                    }
+                };
+                ch.port1.postMessage('first');
+                ch.port1.postMessage('second');
+                </script>"#,
+            ),
+            "/favicon.ico" => response("204 No Content", "", ""),
+            other => panic!("unexpected path: {other}"),
+        }
+    });
+
+    let mut page = Page::open_nowait(&format!("{base}/"));
+    page.wait_until(
+        "Boolean(window.__focusRes.length === 2 && window.__mpLog.length === 3) ? 'done' : JSON.stringify({foc: window.__focusRes, mp: window.__mpLog})",
+        "done",
+        Duration::from_secs(8),
+    );
+    assert_eq!(
+        page.eval("window.__focusRes.join('|')"),
+        "sib:a:c:true|child:a:c:true"
+    );
+    assert_eq!(
+        page.eval("window.__mpLog.join(',')"),
+        "first,parent-microtask,second:1"
+    );
+    srv.join().unwrap();
+}
