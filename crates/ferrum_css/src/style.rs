@@ -1294,6 +1294,150 @@ pub fn compute_element_style_from_root<'a>(
     )
 }
 
+/// Materializes computed styles for flat-tree descendants of `subtree_root` whose
+/// styles were skipped during the main cascade because `subtree_root` cascaded to
+/// `display: none` while an active exit transition still keeps its box visible.
+pub fn compute_subtree_styles<'a>(
+    doc: &Document,
+    doc_root: NodeId,
+    subtree_root: NodeId,
+    author_sheets: impl IntoIterator<Item = &'a Stylesheet>,
+    viewport: MediaViewport,
+    interaction: &InteractionState,
+    styles: &mut HashMap<NodeId, ComputedStyle>,
+) {
+    let Some(root_style) = styles.get(&subtree_root).cloned() else {
+        return;
+    };
+    if root_style.display == Display::None {
+        return;
+    }
+    let Some(html_id) = doc
+        .element_children(doc_root)
+        .into_iter()
+        .find(|&c| doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("html"))
+        .or_else(|| doc.element_children(doc_root).into_iter().next())
+    else {
+        return;
+    };
+    let mut chain = Vec::with_capacity(16);
+    let mut cur = Some(subtree_root);
+    let mut steps = 0usize;
+    while let Some(id) = cur {
+        if doc.as_element(id).is_some() {
+            chain.push(id);
+        }
+        if id == html_id {
+            break;
+        }
+        steps += 1;
+        if steps > 512 {
+            return;
+        }
+        cur = flat_parent(doc, id);
+    }
+    if chain.last().copied() != Some(html_id) {
+        return;
+    }
+    chain.reverse();
+
+    let sheets: Vec<_> = std::iter::once(ua_stylesheet()).chain(author_sheets).collect();
+    let rule_index = RuleIndex::build(&sheets, viewport);
+    let filter_tree = doc_root == doc.root() && !doc.has_shadow_trees();
+    let empty_sizes = HashMap::new();
+    let mut containers = crate::container::Context::new(&empty_sizes, viewport);
+    let mut cand_buf = Vec::with_capacity(64);
+    let mut root_font_size = styles
+        .get(&html_id)
+        .map_or(16.0, |s| s.font_size.max(1.0));
+    let mut anc_filter = Filter::default();
+    let mut item = false;
+    let mut inlinify = false;
+    for &anc in &chain {
+        if filter_tree && let Some(el) = doc.as_element(anc) {
+            anc_filter = Filter::element(anc_filter, el);
+        } else {
+            anc_filter = Filter::unrestricted();
+        }
+        if let Some(st) = styles.get(&anc) {
+            item = matches!(
+                st.display,
+                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+            ) || (item && st.display == Display::Contents);
+            inlinify = st.display.is_ruby_container()
+                || (inlinify && matches!(st.display, Display::Contents | Display::Inline));
+            containers.enter(anc, st);
+        }
+    }
+
+    let base_depth = chain.len();
+    let mut svg_paths = HashSet::new();
+    let mut pending: Vec<(NodeId, NodeId, usize, bool, bool, Filter, bool)> = doc
+        .flat_elements(subtree_root)
+        .into_iter()
+        .rev()
+        .map(|child| (child, subtree_root, base_depth, item, inlinify, anc_filter, false))
+        .collect();
+    while let Some((node, parent, depth, is_item, is_inlinify, ancestor_filter, hidden)) =
+        pending.pop()
+    {
+        let filter = if filter_tree && let Some(el) = doc.as_element(node) {
+            Filter::element(ancestor_filter, el)
+        } else {
+            Filter::unrestricted()
+        };
+        containers.truncate(depth);
+        let inherited = styles.get(&parent).cloned().unwrap_or_default();
+        let mut style = compute_node(
+            doc,
+            node,
+            &inherited,
+            &mut root_font_size,
+            node == html_id,
+            &rule_index,
+            viewport,
+            interaction,
+            filter,
+            &mut cand_buf,
+            &sheets,
+            &containers,
+        );
+        adjust_box(doc, node, node == html_id, is_item, is_inlinify, viewport, &mut style);
+        let next_items = matches!(
+            style.display,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+        ) || (is_item && style.display == Display::Contents);
+        let next_inlinify = style.display.is_ruby_container()
+            || (is_inlinify && matches!(style.display, Display::Contents | Display::Inline));
+        let hides = style.display == Display::None;
+        containers.enter(node, &style);
+        styles.insert(node, style);
+        if depth < 512 {
+            let descend_hidden_svg = if hides && !hidden {
+                mark_svg_paths(doc, node, &mut svg_paths)
+            } else {
+                hidden && !svg_paths.is_empty()
+            };
+            let inside = hidden || hides;
+            if !inside {
+                pending.extend(doc.flat_elements(node).into_iter().rev().map(|child| {
+                    (child, node, depth + 1, next_items, next_inlinify, filter, false)
+                }));
+            } else if descend_hidden_svg {
+                pending.extend(
+                    doc.flat_elements(node)
+                        .into_iter()
+                        .rev()
+                        .filter(|child| svg_paths.contains(child))
+                        .map(|child| {
+                            (child, node, depth + 1, next_items, next_inlinify, filter, true)
+                        }),
+                );
+            }
+        }
+    }
+}
+
 fn flat_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
     if !doc.has_shadow_trees() {
         return doc.nodes.get(node.0).and_then(|n| n.parent);

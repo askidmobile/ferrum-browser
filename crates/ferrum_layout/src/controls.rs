@@ -654,14 +654,18 @@ pub(crate) fn select_display_label(
     for desc in doc.descendants(select_id) {
         if let Some(opt_el) = doc.as_element(desc)
             && opt_el.tag_name == "option"
-            && !is_hidden_option(desc, opt_el)
         {
             let label = option_label(doc, desc, opt_el);
-            if first_enabled_label.is_none() && !option_is_disabled(doc, desc) {
-                first_enabled_label = Some(label.clone());
-            }
+            // Preserve the explicitly selected option's label even if hidden from the popup
+            // (e.g. `<option hidden selected value="ph">Choose...</option>`).
             if opt_el.selected {
-                selected_label = Some(label);
+                selected_label = Some(label.clone());
+            }
+            if first_enabled_label.is_none()
+                && !is_hidden_option(desc, opt_el)
+                && !option_is_disabled(doc, desc)
+            {
+                first_enabled_label = Some(label);
             }
         }
     }
@@ -1189,4 +1193,41 @@ pub fn paint_select_popup(
 
     painter.pop_clip();
     painter.pop_clip();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_display_label;
+    use ferrum_css::{InteractionState, MediaViewport, compute_styles};
+    use ferrum_html::parse_html;
+
+    #[test]
+    fn select_display_label_preserves_selected_hidden_option_and_skips_unselected_hidden_fallback() {
+        let doc = parse_html(
+            r#"<!doctype html>
+            <select id="s1"><option hidden selected value="ph">Choose...</option><option value="a">A</option></select>
+            <select id="s2"><option style="display:none" value="h">Hidden</option><option value="v">Visible</option></select>"#,
+        );
+        let styles = compute_styles(
+            &doc,
+            &[],
+            MediaViewport {
+                width: 800.,
+                height: 600.,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let s1 = doc.get_element_by_id("s1").unwrap();
+        let s2 = doc.get_element_by_id("s2").unwrap();
+        assert_eq!(
+            select_display_label(&doc, &styles, s1, doc.as_element(s1).unwrap()),
+            "Choose..."
+        );
+        assert_eq!(
+            select_display_label(&doc, &styles, s2, doc.as_element(s2).unwrap()),
+            "Visible"
+        );
+    }
 }

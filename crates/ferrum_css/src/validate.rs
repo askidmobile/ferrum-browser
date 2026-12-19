@@ -512,13 +512,15 @@ fn parse_length_or_pct_value(tok: &str) -> Option<(f64, bool)> {
     if let Some(num) = tok.strip_suffix('%') {
         return Some((is_valid_number(num)?, true));
     }
-    let lower = tok.to_ascii_lowercase();
-    for unit in LENGTH_UNITS {
-        if let Some(num) = lower.strip_suffix(unit)
-            && !num.is_empty()
-        {
-            return Some((is_valid_number(num)?, false));
-        }
+    // Split the complete alphabetic unit suffix so `2rem`, `rex`, `rch`, and `svw`
+    // match their full unit instead of short-circuiting on `em`, `ex`, `ch`, or `vw`.
+    let unit_start = tok.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len();
+    if unit_start == 0 || unit_start == tok.len() {
+        return None;
+    }
+    let unit = tok[unit_start..].to_ascii_lowercase();
+    if LENGTH_UNITS.contains(&unit.as_str()) {
+        return Some((is_valid_number(&tok[..unit_start])?, false));
     }
     None
 }
@@ -2212,6 +2214,20 @@ mod tests {
         assert!(validate_property_value("flex-basis", "fit-content(-10px)").is_none());
         assert!(validate_property_value("flex-basis", "fit-content(auto)").is_none());
         assert!(validate_property_value("flex", "1 0 fit-content(120px)").is_some());
+
+        // Prefixed units (`rem`, `rex`, `rch`, `svw`, `lvh`, `dvw`, `cqw`) must not fail on shorter suffixes.
+        for unit_val in ["2rem", "2em", "1.5rex", "3rch", "10svw", "10lvh", "10dvw", "5cqw", "1e2rem"] {
+            assert!(
+                validate_property_value("flex-basis", unit_val).is_some(),
+                "expected valid length unit {unit_val}"
+            );
+        }
+        assert!(validate_property_value("flex", "1 1 2rem").is_some());
+        assert!(validate_property_value("grid-template-columns", "1rem 1fr").is_some());
+        let decls = crate::parse_declarations(
+            "flex-basis: 2rem; flex: 1 1 2rem; grid-template-columns: 1rem 1fr",
+        );
+        assert_eq!(decls.len(), 3);
     }
 
     #[test]

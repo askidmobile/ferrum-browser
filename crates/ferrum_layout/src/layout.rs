@@ -3361,6 +3361,97 @@ fn place_float_box(
     ln.children.push(fbox);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn place_float_pseudo_box(
+    ctx: &mut LayoutSession<'_, '_>,
+    ln: &mut LayoutNode,
+    owner: NodeId,
+    p_st: &ComputedStyle,
+    content: &str,
+    cx: f32,
+    cy: f32,
+    cw: f32,
+    pos_cb: Rect,
+    cursor_y: &mut f32,
+    left_float_bottom: &mut f32,
+    right_float_bottom: &mut f32,
+    left_float_x: &mut f32,
+    right_float_x: &mut f32,
+) {
+    let fit_w = if content.is_empty() {
+        0.0
+    } else {
+        let text = apply_text_transform(content, p_st.text_transform);
+        ctx.fonts.measure_style(&text, p_st).min(cw)
+    };
+    let mut pbox = generated::layout_block_pseudo(
+        ctx,
+        owner,
+        p_st,
+        content,
+        cx,
+        cy + *cursor_y,
+        cw,
+        pos_cb,
+        Some(fit_w),
+    );
+    let mb = pbox.dims.margin_box();
+    if p_st.float == FloatMode::Left {
+        while *left_float_x + mb.width > *right_float_x
+            && (*left_float_x > 0.0 || *right_float_x < cw)
+        {
+            let next_y = match (*left_float_x > 0.0, *right_float_x < cw) {
+                (true, true) => (*left_float_bottom).min(*right_float_bottom),
+                (true, false) => *left_float_bottom,
+                (false, true) => *right_float_bottom,
+                (false, false) => break,
+            };
+            if !(next_y > *cursor_y) {
+                break;
+            }
+            *cursor_y = next_y;
+            if *cursor_y >= *left_float_bottom {
+                *left_float_x = 0.0;
+            }
+            if *cursor_y >= *right_float_bottom {
+                *right_float_x = cw;
+            }
+        }
+        let dx = (cx + *left_float_x) - mb.x;
+        let dy = (cy + *cursor_y) - mb.y;
+        pbox.translate_subtree(dx, dy);
+        *left_float_x += mb.width;
+        *left_float_bottom = (*left_float_bottom).max(*cursor_y + mb.height);
+    } else {
+        while *right_float_x - mb.width < *left_float_x
+            && (*right_float_x < cw || *left_float_x > 0.0)
+        {
+            let next_y = match (*right_float_x < cw, *left_float_x > 0.0) {
+                (true, true) => (*right_float_bottom).min(*left_float_bottom),
+                (true, false) => *right_float_bottom,
+                (false, true) => *left_float_bottom,
+                (false, false) => break,
+            };
+            if !(next_y > *cursor_y) {
+                break;
+            }
+            *cursor_y = next_y;
+            if *cursor_y >= *left_float_bottom {
+                *left_float_x = 0.0;
+            }
+            if *cursor_y >= *right_float_bottom {
+                *right_float_x = cw;
+            }
+        }
+        *right_float_x -= mb.width;
+        let dx = (cx + *right_float_x) - mb.x;
+        let dy = (cy + *cursor_y) - mb.y;
+        pbox.translate_subtree(dx, dy);
+        *right_float_bottom = (*right_float_bottom).max(*cursor_y + mb.height);
+    }
+    ln.children.push(pbox);
+}
+
 fn layout_block_and_inline_children(
     ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
@@ -3391,60 +3482,31 @@ fn layout_block_and_inline_children(
     // `content:""; display:block; padding-top:100%; float:left`) participates in
     // BFC float placement and must not advance the normal-flow cursor.
     if let Some(ref b_st) = ln.style.before_block && !is_out_of_flow(b_st) && generated::block(b_st) {
-        let content = ln.style.before_content.as_deref().unwrap_or("");
-        if b_st.float != FloatMode::None {
-            let fit_w = if content.is_empty() {
-                0.0
-            } else {
-                let text = apply_text_transform(content, b_st.text_transform);
-                ctx.fonts.measure_style(&text, b_st).min(cw)
-            };
-            let mut pbox = generated::layout_block_pseudo(
+        let content = ln.style.before_content.as_deref().unwrap_or("").to_owned();
+        let b_st_cloned = (**b_st).clone();
+        if b_st_cloned.float != FloatMode::None {
+            place_float_pseudo_box(
                 ctx,
+                ln,
                 dom_id,
-                b_st,
-                content,
+                &b_st_cloned,
+                &content,
                 cx,
-                cy + cursor_y,
+                cy,
                 cw,
                 pos_cb,
-                Some(fit_w),
+                &mut cursor_y,
+                &mut left_float_bottom,
+                &mut right_float_bottom,
+                &mut left_float_x,
+                &mut right_float_x,
             );
-            let mb = pbox.dims.margin_box();
-            if b_st.float == FloatMode::Left {
-                if left_float_x + mb.width > right_float_x && left_float_x > 0.0 {
-                    cursor_y = left_float_bottom;
-                    left_float_x = 0.0;
-                    if cursor_y >= right_float_bottom {
-                        right_float_x = cw;
-                    }
-                }
-                let dx = (cx + left_float_x) - mb.x;
-                let dy = (cy + cursor_y) - mb.y;
-                pbox.translate_subtree(dx, dy);
-                left_float_x += mb.width;
-                left_float_bottom = left_float_bottom.max(cursor_y + mb.height);
-            } else {
-                if right_float_x - mb.width < left_float_x && right_float_x < cw {
-                    cursor_y = right_float_bottom;
-                    right_float_x = cw;
-                    if cursor_y >= left_float_bottom {
-                        left_float_x = 0.0;
-                    }
-                }
-                right_float_x -= mb.width;
-                let dx = (cx + right_float_x) - mb.x;
-                let dy = (cy + cursor_y) - mb.y;
-                pbox.translate_subtree(dx, dy);
-                right_float_bottom = right_float_bottom.max(cursor_y + mb.height);
-            }
-            ln.children.push(pbox);
         } else {
             let pbox = generated::layout_block_pseudo(
                 ctx,
                 dom_id,
-                b_st,
-                content,
+                &b_st_cloned,
+                &content,
                 cx,
                 cy + cursor_y,
                 cw,
@@ -3512,6 +3574,25 @@ fn layout_block_and_inline_children(
                     inline_batch.push(item);
                     continue;
                 }
+                if p_st.float != FloatMode::None && p_st.clear == ClearMode::None {
+                    place_float_pseudo_box(
+                        ctx,
+                        ln,
+                        owner,
+                        p_st,
+                        content,
+                        cx,
+                        cy,
+                        cw,
+                        pos_cb,
+                        &mut cursor_y,
+                        &mut left_float_bottom,
+                        &mut right_float_bottom,
+                        &mut left_float_x,
+                        &mut right_float_x,
+                    );
+                    continue;
+                }
                 flush_inline(
                     ctx,
                     ln,
@@ -3521,6 +3602,40 @@ fn layout_block_and_inline_children(
                     &mut has_prev_block,
                     false,
                 );
+                let clear_target = match p_st.clear {
+                    ClearMode::Left => left_float_bottom,
+                    ClearMode::Right => right_float_bottom,
+                    ClearMode::Both => left_float_bottom.max(right_float_bottom),
+                    ClearMode::None => 0.0,
+                };
+                if p_st.clear != ClearMode::None && clear_target > cursor_y {
+                    cursor_y = cursor_y.max(clear_target);
+                }
+                if cursor_y >= left_float_bottom {
+                    left_float_x = 0.0;
+                }
+                if cursor_y >= right_float_bottom {
+                    right_float_x = cw;
+                }
+                if p_st.float != FloatMode::None {
+                    place_float_pseudo_box(
+                        ctx,
+                        ln,
+                        owner,
+                        p_st,
+                        content,
+                        cx,
+                        cy,
+                        cw,
+                        pos_cb,
+                        &mut cursor_y,
+                        &mut left_float_bottom,
+                        &mut right_float_bottom,
+                        &mut left_float_x,
+                        &mut right_float_x,
+                    );
+                    continue;
+                }
                 let child_mt = p_st.margin_top.resolve_or(cw, 0.0);
                 let start_y = if has_prev_block {
                     cursor_y - child_mt + if child_mt >= 0.0 && prev_margin_bottom >= 0.0 {
@@ -4663,6 +4778,62 @@ fn layout_inline_atoms(
         bidi_reordered: bool,
         hard_break_after: bool,
     }
+    // Apply `::first-line` and `::first-letter` typographic overrides during line
+    // construction so enlarged font sizes, letter spacing, and text transforms wrap
+    // words accurately and update line 0's ascent, height, and subsequent line offsets.
+    let apply_typographic_pseudo =
+        |dst: &mut ComputedStyle,
+         dst_bg: &mut Option<[u8; 4]>,
+         base: &ComputedStyle,
+         pseudo: &ComputedStyle,
+         only_if_inherited: bool| {
+            if pseudo.color != base.color && (!only_if_inherited || dst.color == base.color) {
+                dst.color = pseudo.color;
+            }
+            if pseudo.background_color != base.background_color && pseudo.background_color.a > 0 {
+                *dst_bg = Some(pseudo.background_color.to_rgba_array());
+            }
+            if pseudo.font_weight != base.font_weight
+                && (!only_if_inherited || dst.font_weight == base.font_weight)
+            {
+                dst.font_weight = pseudo.font_weight;
+            }
+            if pseudo.italic != base.italic && (!only_if_inherited || dst.italic == base.italic) {
+                dst.italic = pseudo.italic;
+            }
+            if (pseudo.font_size - base.font_size).abs() > 0.01
+                && (!only_if_inherited || (dst.font_size - base.font_size).abs() <= 0.01)
+            {
+                dst.font_size = pseudo.font_size;
+                dst.line_height = pseudo.line_height;
+            }
+            if pseudo.font_family != base.font_family
+                && (!only_if_inherited || dst.font_family == base.font_family)
+            {
+                dst.font_family = pseudo.font_family.clone();
+            }
+            if pseudo.underline != base.underline {
+                dst.underline = pseudo.underline;
+            }
+            if pseudo.line_through != base.line_through {
+                dst.line_through = pseudo.line_through;
+            }
+            if pseudo.letter_spacing != base.letter_spacing {
+                dst.letter_spacing = pseudo.letter_spacing;
+            }
+            if pseudo.visibility_hidden != base.visibility_hidden {
+                dst.visibility_hidden = pseudo.visibility_hidden;
+            }
+        };
+    let first_line_pseudo = (parent.style.display != Display::Contents)
+        .then(|| parent.style.first_line.as_deref())
+        .flatten();
+    let first_letter_pseudo = (parent.style.display != Display::Contents)
+        .then(|| parent.style.first_letter.as_deref())
+        .flatten();
+    let mut applied_first_letter = false;
+    let mut first_letter_right_idx: Option<usize> = None;
+
     let mut area = band(start_y, 1.);
     let mut lines = Vec::new();
     let mut cur_line: Vec<PlacedItem> = Vec::new();
@@ -4673,7 +4844,10 @@ fn layout_inline_atoms(
     let mut pending_space = 0.0f32;
     let mut had_break = false;
     let strut = Strut::new(ctx.fonts, &parent.style);
-    let mut metrics = strut.metrics();
+    let first_line_strut = first_line_pseudo
+        .map(|fl| Strut::new(ctx.fonts, fl))
+        .unwrap_or(strut);
+    let mut metrics = first_line_strut.metrics();
 
     let finish_line = |lines: &mut Vec<Line>,
                        area: &mut (f32, f32, f32),
@@ -4723,15 +4897,16 @@ fn layout_inline_atoms(
                 had_break = true;
             }
             InlineAtom::Word {
-                leading_space,
-                ref text,
-                width,
-                ascent,
-                line_h,
-                ref style,
+                text_node,
                 style_node,
+                mut style,
+                mut text,
+                mut width,
+                mut ascent,
+                mut line_h,
+                leading_space,
+                mut inline_bg,
                 no_inline_box,
-                ..
             } => {
                 if text.is_empty() {
                     if !cur_line.is_empty() {
@@ -4741,17 +4916,47 @@ fn layout_inline_atoms(
                 }
                 let had_space = had_break || pending_space > 0.0 || leading_space > 0.0;
                 had_break = false;
-                let sp = if cur_line.is_empty() {
-                    0.0
-                } else {
-                    pending_space.max(leading_space)
-                };
                 let prev_is_nowrap = cur_line.last().is_some_and(|p| match &p.atom {
                     InlineAtom::Word { style: ps, .. } => ps.white_space == WhiteSpace::Nowrap,
                     _ => false,
                 });
                 let no_break_before = style.white_space == WhiteSpace::Nowrap && prev_is_nowrap;
-                if !no_break_before && !cur_line.is_empty() && pen_x + sp + width > area.2 + 0.5 {
+
+                // Evaluate `::first-line` candidate metrics while still on line 0 so wrapping
+                // decides using the actual first-line width and wrapped words revert to base style.
+                let fl_cand = if lines.is_empty()
+                    && let Some(fl) = first_line_pseudo
+                {
+                    let mut cs = style.clone();
+                    let mut cbg = inline_bg;
+                    apply_typographic_pseudo(&mut cs, &mut cbg, &parent.style, fl, true);
+                    let ctext = if fl.text_transform != parent.style.text_transform {
+                        apply_text_transform(&text, fl.text_transform).into_owned()
+                    } else {
+                        text.clone()
+                    };
+                    let cw_word = ctx.fonts.measure_style(&ctext, &cs);
+                    let casc = Strut::new(ctx.fonts, &cs).baseline;
+                    let clh = cs.line_height;
+                    let clead = if leading_space > 0.0 {
+                        ctx.fonts.measure_style(" ", &cs)
+                    } else {
+                        0.0
+                    };
+                    Some((cs, cbg, ctext, cw_word, casc, clh, clead))
+                } else {
+                    None
+                };
+
+                let (eff_lead, eff_w) = fl_cand
+                    .as_ref()
+                    .map_or((leading_space, width), |c| (c.6, c.3));
+                let sp = if cur_line.is_empty() {
+                    0.0
+                } else {
+                    pending_space.max(eff_lead)
+                };
+                if !no_break_before && !cur_line.is_empty() && pen_x + sp + eff_w > area.2 + 0.5 {
                     finish_line(
                         &mut lines,
                         &mut area,
@@ -4763,8 +4968,124 @@ fn layout_inline_atoms(
                     );
                 } else {
                     pen_x += sp;
+                    if let Some((cs, cbg, ctext, cw_word, casc, clh, _)) = fl_cand {
+                        style = cs;
+                        inline_bg = cbg;
+                        text = ctext;
+                        width = cw_word;
+                        ascent = casc;
+                        line_h = clh;
+                    }
                 }
                 pending_space = 0.0;
+                let active_strut = if lines.is_empty() { first_line_strut } else { strut };
+
+                if lines.is_empty()
+                    && !applied_first_letter
+                    && let Some(fl) = first_letter_pseudo
+                {
+                    applied_first_letter = true;
+                    let split_at = ferrum_render::text::grapheme_boundaries(&text)
+                        .nth(1)
+                        .unwrap_or(text.len());
+                    let mut first_style = style.clone();
+                    let mut first_bg = inline_bg;
+                    apply_typographic_pseudo(
+                        &mut first_style,
+                        &mut first_bg,
+                        &parent.style,
+                        fl,
+                        false,
+                    );
+                    let first_raw = &text[..split_at];
+                    let first_text = if fl.text_transform != parent.style.text_transform {
+                        apply_text_transform(first_raw, fl.text_transform).into_owned()
+                    } else {
+                        first_raw.to_owned()
+                    };
+                    let first_w = ctx.fonts.measure_style(&first_text, &first_style);
+                    let first_asc = Strut::new(ctx.fonts, &first_style).baseline;
+                    let first_lh = first_style.line_height;
+                    let total_w = if split_at < text.len() {
+                        first_w + ctx.fonts.measure_style(&text[split_at..], &style)
+                    } else {
+                        first_w
+                    };
+                    if cur_line.is_empty() && total_w > area.2 && !floats.is_empty() {
+                        area = band(area.0, total_w);
+                    }
+                    let first_vert = if style_node == parent_dom
+                        || no_inline_box
+                        || first_style.display == Display::Contents
+                    {
+                        Placement::Baseline(first_asc)
+                    } else {
+                        active_strut.position(&first_style, first_asc, first_lh)
+                    };
+                    if !no_inline_box {
+                        metrics.include(first_vert, first_lh);
+                    }
+                    let first_x = pen_x;
+                    pen_x += first_w;
+                    if fl.float == FloatMode::Right {
+                        first_letter_right_idx = Some(cur_line.len());
+                    }
+                    cur_line.push(PlacedItem {
+                        x_rel: first_x,
+                        vertical: first_vert,
+                        atom: InlineAtom::Word {
+                            text_node,
+                            style_node,
+                            style: first_style,
+                            text: first_text,
+                            width: first_w,
+                            ascent: first_asc,
+                            line_h: first_lh,
+                            leading_space,
+                            inline_bg: first_bg,
+                            no_inline_box,
+                        },
+                        space_before: had_space,
+                        rtl_level: false,
+                    });
+                    if split_at < text.len() {
+                        let rest_text = text[split_at..].to_owned();
+                        let rest_w = ctx.fonts.measure_style(&rest_text, &style);
+                        let rest_vert = if style_node == parent_dom
+                            || no_inline_box
+                            || style.display == Display::Contents
+                        {
+                            Placement::Baseline(ascent)
+                        } else {
+                            active_strut.position(&style, ascent, line_h)
+                        };
+                        if !no_inline_box {
+                            metrics.include(rest_vert, line_h);
+                        }
+                        let rest_x = pen_x;
+                        pen_x += rest_w;
+                        cur_line.push(PlacedItem {
+                            x_rel: rest_x,
+                            vertical: rest_vert,
+                            atom: InlineAtom::Word {
+                                text_node,
+                                style_node,
+                                style,
+                                text: rest_text,
+                                width: rest_w,
+                                ascent,
+                                line_h,
+                                leading_space: 0.0,
+                                inline_bg,
+                                no_inline_box,
+                            },
+                            space_before: false,
+                            rtl_level: false,
+                        });
+                    }
+                    continue;
+                }
+
                 if cur_line.is_empty() && width > area.2 && !floats.is_empty() {
                     area = band(area.0, width);
                 }
@@ -4774,7 +5095,7 @@ fn layout_inline_atoms(
                 {
                     Placement::Baseline(ascent)
                 } else {
-                    strut.position(style, ascent, line_h)
+                    active_strut.position(&style, ascent, line_h)
                 };
                 if !no_inline_box {
                     metrics.include(vertical, line_h);
@@ -4784,7 +5105,18 @@ fn layout_inline_atoms(
                 cur_line.push(PlacedItem {
                     x_rel,
                     vertical,
-                    atom,
+                    atom: InlineAtom::Word {
+                        text_node,
+                        style_node,
+                        style,
+                        text,
+                        width,
+                        ascent,
+                        line_h,
+                        leading_space,
+                        inline_bg,
+                        no_inline_box,
+                    },
                     space_before: had_space,
                     rtl_level: false,
                 });
@@ -5417,181 +5749,17 @@ fn layout_inline_atoms(
         }
     }
 
-    // Apply `::first-line` and `::first-letter` typographic overrides to line 0
-    // on real block containers (`display: contents` never generates a container box).
-    let apply_typographic_pseudo =
-        |dst: &mut ComputedStyle,
-         dst_bg: &mut Option<[u8; 4]>,
-         base: &ComputedStyle,
-         pseudo: &ComputedStyle,
-         only_if_inherited: bool| {
-            if pseudo.color != base.color && (!only_if_inherited || dst.color == base.color) {
-                dst.color = pseudo.color;
-            }
-            if pseudo.background_color != base.background_color && pseudo.background_color.a > 0 {
-                *dst_bg = Some(pseudo.background_color.to_rgba_array());
-            }
-            if pseudo.font_weight != base.font_weight
-                && (!only_if_inherited || dst.font_weight == base.font_weight)
-            {
-                dst.font_weight = pseudo.font_weight;
-            }
-            if pseudo.italic != base.italic && (!only_if_inherited || dst.italic == base.italic) {
-                dst.italic = pseudo.italic;
-            }
-            if (pseudo.font_size - base.font_size).abs() > 0.01
-                && (!only_if_inherited || (dst.font_size - base.font_size).abs() <= 0.01)
-            {
-                dst.font_size = pseudo.font_size;
-                dst.line_height = pseudo.line_height;
-            }
-            if pseudo.font_family != base.font_family
-                && (!only_if_inherited || dst.font_family == base.font_family)
-            {
-                dst.font_family = pseudo.font_family.clone();
-            }
-            if pseudo.underline != base.underline {
-                dst.underline = pseudo.underline;
-            }
-            if pseudo.line_through != base.line_through {
-                dst.line_through = pseudo.line_through;
-            }
-            if pseudo.letter_spacing != base.letter_spacing {
-                dst.letter_spacing = pseudo.letter_spacing;
-            }
-            if pseudo.visibility_hidden != base.visibility_hidden {
-                dst.visibility_hidden = pseudo.visibility_hidden;
-            }
-        };
-
-    if parent.style.display != Display::Contents
+    if let Some(word_idx) = first_letter_right_idx
         && let Some(first_line_box) = lines.first_mut()
+        && first_line_box.items.len() > word_idx + 1
     {
-        if let Some(fl) = parent.style.first_line.as_deref() {
-            let mut shift = 0.0f32;
-            for placed in &mut first_line_box.items {
-                placed.x_rel += shift;
-                if let InlineAtom::Word {
-                    style,
-                    text,
-                    width,
-                    inline_bg,
-                    ..
-                } = &mut placed.atom
-                {
-                    let old_w = *width;
-                    apply_typographic_pseudo(style, inline_bg, &parent.style, fl, true);
-                    if fl.text_transform != parent.style.text_transform {
-                        *text = apply_text_transform(text, fl.text_transform).into_owned();
-                    }
-                    let new_w = ctx.fonts.measure_style(text, style);
-                    *width = new_w;
-                    shift += new_w - old_w;
-                }
-            }
-            first_line_box.width += shift;
+        let fl_w = atom_width(&first_line_box.items[word_idx].atom);
+        let fl_x = first_line_box.items[word_idx].x_rel;
+        for placed in &mut first_line_box.items[word_idx + 1..] {
+            placed.x_rel -= fl_w;
         }
-        if let Some(fl) = parent.style.first_letter.as_deref()
-            && let Some(word_idx) = first_line_box.items.iter().position(|p| {
-                matches!(&p.atom, InlineAtom::Word { text, .. } if !text.is_empty())
-            })
-        {
-            let mut inserted = None;
-            let mut delta_w = 0.0f32;
-            let orig_x_rel = first_line_box.items[word_idx].x_rel;
-            let orig_vertical = first_line_box.items[word_idx].vertical;
-            let orig_rtl = first_line_box.items[word_idx].rtl_level;
-            if let InlineAtom::Word {
-                text_node,
-                style_node,
-                style,
-                text,
-                width,
-                ascent,
-                line_h,
-                inline_bg,
-                no_inline_box,
-                ..
-            } = &mut first_line_box.items[word_idx].atom
-            {
-                let split_at = ferrum_render::text::grapheme_boundaries(text)
-                    .nth(1)
-                    .unwrap_or(text.len());
-                let old_w = *width;
-                let mut first_style = style.clone();
-                let mut first_bg = *inline_bg;
-                apply_typographic_pseudo(&mut first_style, &mut first_bg, &parent.style, fl, false);
-                let first_raw = &text[..split_at];
-                let first_text = if fl.text_transform != parent.style.text_transform {
-                    apply_text_transform(first_raw, fl.text_transform).into_owned()
-                } else {
-                    first_raw.to_owned()
-                };
-                let first_w = ctx.fonts.measure_style(&first_text, &first_style);
-                let first_asc = Strut::new(ctx.fonts, &first_style).baseline;
-                let first_lh = first_style.line_height;
-                if split_at < text.len() {
-                    let rest_text = text[split_at..].to_owned();
-                    let rest_w = ctx.fonts.measure_style(&rest_text, style);
-                    let rest_x = orig_x_rel + first_w;
-                    let rest_item = PlacedItem {
-                        x_rel: rest_x,
-                        vertical: orig_vertical,
-                        atom: InlineAtom::Word {
-                            text_node: *text_node,
-                            style_node: *style_node,
-                            style: style.clone(),
-                            text: rest_text,
-                            width: rest_w,
-                            ascent: *ascent,
-                            line_h: *line_h,
-                            leading_space: 0.0,
-                            inline_bg: *inline_bg,
-                            no_inline_box: *no_inline_box,
-                        },
-                        space_before: false,
-                        rtl_level: orig_rtl,
-                    };
-                    *style = first_style;
-                    *inline_bg = first_bg;
-                    *text = first_text;
-                    *width = first_w;
-                    *ascent = first_asc;
-                    *line_h = first_lh;
-                    delta_w = (first_w + rest_w) - old_w;
-                    inserted = Some(rest_item);
-                } else {
-                    *style = first_style;
-                    *inline_bg = first_bg;
-                    *text = first_text;
-                    *width = first_w;
-                    *ascent = first_asc;
-                    *line_h = first_lh;
-                    delta_w = first_w - old_w;
-                }
-            }
-            let after_idx = if let Some(rest_item) = inserted {
-                first_line_box.items.insert(word_idx + 1, rest_item);
-                word_idx + 2
-            } else {
-                word_idx + 1
-            };
-            if delta_w.abs() > 0.01 {
-                for placed in &mut first_line_box.items[after_idx..] {
-                    placed.x_rel += delta_w;
-                }
-                first_line_box.width += delta_w;
-            }
-            if fl.float == FloatMode::Right && first_line_box.items.len() > word_idx + 1 {
-                let fl_w = atom_width(&first_line_box.items[word_idx].atom);
-                let fl_x = first_line_box.items[word_idx].x_rel;
-                for placed in &mut first_line_box.items[word_idx + 1..] {
-                    placed.x_rel -= fl_w;
-                }
-                let target_x = (first_line_box.width - fl_w).max(fl_x);
-                first_line_box.items[word_idx].x_rel = target_x;
-            }
-        }
+        let target_x = (first_line_box.width - fl_w).max(fl_x);
+        first_line_box.items[word_idx].x_rel = target_x;
     }
 
     let mut line_y = start_y;

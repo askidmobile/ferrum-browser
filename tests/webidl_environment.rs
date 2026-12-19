@@ -1191,7 +1191,7 @@ fn css_supports_compat_mode_svg_dompoint_and_discrete_display_transitions() {
     assert_eq!(eval(&mut quirks_rt, "document.compatMode"), "BackCompat");
 
     let mut svg_rt = JsRuntime::new(
-        parse_html(r#"<svg xmlns="http://www.w3.org/2000/svg"><text id="t" x="10" y="20">abc</text><tspan id="c" x="99" y="88" style="display:contents">xy</tspan></svg>"#),
+        parse_html(r#"<svg xmlns="http://www.w3.org/2000/svg"><text id="t" x="10" y="20"><tspan id="s">abc</tspan><tspan id="d" dx="5" dy="4">de</tspan><tspan id="c" x="99" y="88" style="display:contents">xy</tspan></text></svg>"#),
         Url::parse("https://event.test/icon.svg").unwrap(),
         HttpClient::new(),
     );
@@ -1218,35 +1218,47 @@ fn css_supports_compat_mode_svg_dompoint_and_discrete_display_transitions() {
     );
     assert_eq!(eval(&mut xml_svg_rt, "document.compatMode"), "CSS1Compat");
 
-    // 3. SVGTextContentElement.getStartPositionOfChar returns DOMPoint, validates args/receiver, ignores x/y on display:contents
+    // 3. SVGTextContentElement.getStartPositionOfChar returns resolved DOMPoint coordinates
+    //    (inheriting <text> x/y, advancing across spans + dx/dy, ignoring x/y on display:contents).
     assert_eq!(
         eval(
             &mut svg_rt,
             r#"
             var t = document.getElementById('t');
+            var s = document.getElementById('s');
+            var d = document.getElementById('d');
             var c = document.getElementById('c');
-            var pt = t.getStartPositionOfChar({ valueOf: function() { return 0; } });
-            var ptC = c.getStartPositionOfChar(0);
+            var ptT0 = t.getStartPositionOfChar({ valueOf: function() { return 0; } });
+            var ptS0 = s.getStartPositionOfChar(0);
+            var ptS1 = s.getStartPositionOfChar(1);
+            var ptD0 = d.getStartPositionOfChar(0);
+            var ptT3 = t.getStartPositionOfChar(3);
+            var ptC0 = c.getStartPositionOfChar(0);
+            var ptD1 = d.getStartPositionOfChar(1);
             var threwNoArg = false;
             try { t.getStartPositionOfChar(); } catch (e) { threwNoArg = e instanceof TypeError; }
             var threwBadThis = false;
             try { t.getStartPositionOfChar.call({}, 0); } catch (e) { threwBadThis = e instanceof TypeError; }
             [
-                pt instanceof DOMPoint,
-                pt.x, pt.y, pt.z, pt.w,
-                ptC instanceof DOMPoint,
-                ptC.x, ptC.y,
+                ptT0 instanceof DOMPoint,
+                ptS0 instanceof DOMPoint,
+                ptS0.x === 10 && ptS0.y === 20 && ptS0.z === 0 && ptS0.w === 1,
+                ptS1.x > ptS0.x && ptS1.y === 20,
+                Math.abs(ptD0.x - ptT3.x) < 0.01 && ptD0.y === 24 && ptD0.x > ptS1.x + 5,
+                ptC0 instanceof DOMPoint && ptC0.x > ptD1.x && ptC0.x < 90 && ptC0.y === 24,
+                t.getNumberOfChars() === 7 && s.getNumberOfChars() === 3 && c.getNumberOfChars() === 2,
                 threwNoArg,
                 threwBadThis
             ].join(',')
         "#
         ),
-        "true,10,20,0,1,true,0,0,true,true"
+        "true,true,true,true,true,true,true,true,true"
     );
 
-    // 4. Discrete display: block -> none transitions: concurrent opacity fade-out, last-wins override, no re-trigger after end
+    // 4. Discrete display: block -> none transitions: concurrent opacity fade-out, last-wins override,
+    //    descendant style restoration while visible, and no re-trigger after end.
     let mut tr_rt = JsRuntime::new(
-        parse_html("<!doctype html><div id='a' style='display:block;opacity:1;transition:opacity 1s, display 1s allow-discrete'></div><div id='b' style='display:block;transition:all 1s allow-discrete, display 1s normal'></div>"),
+        parse_html("<!doctype html><div id='a' style='display:block;opacity:1;transition:opacity 1s, display 1s allow-discrete'><p id='child' style='color:rgb(1, 2, 3)'>hi</p></div><div id='b' style='display:block;transition:all 1s allow-discrete, display 1s normal'></div>"),
         Url::parse("https://event.test/").unwrap(),
         HttpClient::new(),
     );
@@ -1260,10 +1272,17 @@ fn css_supports_compat_mode_svg_dompoint_and_discrete_display_transitions() {
     tr_rt.view.styles = initial.into();
     eval(&mut tr_rt, "document.getElementById('a').style.display = 'none'; document.getElementById('a').style.opacity = '0'; document.getElementById('b').style.display = 'none';");
     let mut next = ferrum_css::compute_styles(&tr_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    let child_id = tr_rt.doc.get_element_by_id("child").unwrap();
+    assert!(!next.contains_key(&child_id), "cascade omits descendants of display:none before animation sampling");
     tr_rt.sample_animations(&mut next, &[]);
     let a_id = tr_rt.doc.get_element_by_id("a").unwrap();
     let b_id = tr_rt.doc.get_element_by_id("b").unwrap();
     assert_eq!(next[&a_id].display, ferrum_css::Display::Block);
+    assert_eq!(
+        next.get(&child_id).map(|s| (s.display, s.color)),
+        Some((ferrum_css::Display::Block, ferrum_css::CssColor::rgb(1, 2, 3))),
+        "exit transition keeping #a visible must restore #child's computed style"
+    );
     assert_eq!(next[&b_id].display, ferrum_css::Display::None);
     assert_eq!(
         eval(&mut tr_rt, "document.getElementById('a').getAnimations().map(function(x){return x.transitionProperty;}).sort().join(',')"),

@@ -29,12 +29,25 @@ pub(super) fn nested_svg_clips_viewport(e: &Element) -> bool {
 }
 
 pub(super) fn is_display_none(e: &Element) -> bool {
-    e.css
-        .box_style
-        .as_ref()
-        .is_some_and(|st| st.display == Display::None)
-        || e.attr("display")
+    if let Some(st) = &e.css.box_style {
+        st.display == Display::None
+    } else {
+        e.attr("display")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+    }
+}
+
+pub(super) fn is_display_contents(e: &Element) -> bool {
+    if let Some(st) = &e.css.box_style {
+        st.display == Display::Contents
+    } else {
+        e.attr("display")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("contents"))
+    }
+}
+
+pub(super) fn is_contents_unboxable(e: &Element, id: usize) -> bool {
+    matches!(e.name.as_str(), "g" | "use" | "a" | "tspan") || (e.name == "svg" && id != 0)
 }
 
 fn pointer_test_modes(e: &Element, state: &SvgStyle) -> (bool, bool) {
@@ -395,6 +408,14 @@ impl Scene {
         }
         b.commands -= 1;
         let mut state = apply_style_attrs(parent, &e.attrs, &e.css);
+        let is_contents = is_display_contents(e);
+        if is_contents {
+            if !is_contents_unboxable(e, id) {
+                return false;
+            }
+            state.opacity = 1.0;
+            state.transform = parent.transform;
+        }
         if !state.visible
             || state.opacity <= 0.0
             || state.transform.m.iter().any(|x| !x.is_finite())
@@ -402,7 +423,7 @@ impl Scene {
             return false;
         }
         let (w, h) = state.viewport;
-        if e.name == "svg" && id != 0 {
+        if !is_contents && e.name == "svg" && id != 0 {
             state.transform = state
                 .transform
                 .translated(e.length("x", w, 0.0), e.length("y", h, 0.0));
@@ -423,7 +444,7 @@ impl Scene {
             state.viewport = (vb[2], vb[3]);
         }
         b.active.push(key);
-        let matched = if !self.check_element_clip(e, &state, px, py, b) {
+        let matched = if !is_contents && !self.check_element_clip(e, &state, px, py, b) {
             false
         } else {
             match e.name.as_str() {
@@ -496,11 +517,21 @@ impl Scene {
             return None;
         }
         let mut state = apply_style_attrs(parent, &e.attrs, &e.css);
+        let is_contents = is_display_contents(e);
+        if is_contents {
+            if !is_contents_unboxable(e, id) {
+                return None;
+            }
+            // Boxless `display: contents` containers do not apply box-level effects
+            // (`transform`, `clip-path`, or nested `<svg>` viewport) during hit-testing.
+            state.opacity = 1.0;
+            state.transform = parent.transform;
+        }
         if state.transform.m.iter().any(|x| !x.is_finite()) {
             return None;
         }
         let (w, h) = state.viewport;
-        if e.name == "svg" && id != 0 {
+        if !is_contents && e.name == "svg" && id != 0 {
             state.transform = state
                 .transform
                 .translated(e.length("x", w, 0.0), e.length("y", h, 0.0));
@@ -521,7 +552,7 @@ impl Scene {
             state.viewport = (vb[2], vb[3]);
         }
 
-        if !self.check_element_clip(e, &state, px, py, b) {
+        if !is_contents && !self.check_element_clip(e, &state, px, py, b) {
             return None;
         }
 
@@ -1068,5 +1099,51 @@ mod tests {
             svg.hit_test(root, 120.0, 80.0, 20.0, 57.0),
             doc.get_element_by_id("hid")
         );
+    }
+
+    #[test]
+    fn display_contents_suppresses_svg_shape_hits_and_css_overrides_presentation_attr() {
+        let doc = parse_html(
+            r##"
+            <svg id="s" viewBox="0 0 120 60">
+                <rect id="below" x="0" y="0" width="40" height="40" fill="#00ff00"/>
+                <rect id="ghost" x="0" y="0" width="40" height="40" fill="#ff0000" style="display:contents"/>
+                <rect id="overridden" display="contents" x="60" y="0" width="40" height="40" fill="#0000ff"/>
+                <text id="tx" x="5" y="55"><tspan id="ts" display="contents" x="30" y="55">ok</tspan></text>
+            </svg>
+            "##,
+        );
+        let sheet = ferrum_css::parse_stylesheet("#overridden { display: block; } #ts { display: inline; }");
+        let styles = ferrum_css::compute_styles(
+            &doc,
+            &[sheet],
+            ferrum_css::MediaViewport::default(),
+            &ferrum_css::InteractionState::default(),
+        );
+        let root = doc.get_element_by_id("s").unwrap();
+        let mut svg = InlineSvg::new(&doc, &styles);
+        let img = svg.image(root, 120, 60, [0, 0, 0, 255]).unwrap();
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let off = ((y * 120 + x) * 4) as usize;
+            [img.data[off], img.data[off + 1], img.data[off + 2], img.data[off + 3]]
+        };
+
+        // 1. `<rect style="display:contents">` must neither paint nor intercept hits over `#below`.
+        assert_eq!(px(20, 20), [0, 255, 0, 255]);
+        assert_eq!(
+            svg.hit_test(root, 120.0, 60.0, 20.0, 20.0),
+            doc.get_element_by_id("below")
+        );
+        // 2. Author CSS `#overridden { display: block }` overrides presentation attr `display="contents"`.
+        assert_eq!(px(80, 20), [0, 0, 255, 255]);
+        assert_eq!(
+            svg.hit_test(root, 120.0, 60.0, 80.0, 20.0),
+            doc.get_element_by_id("overridden")
+        );
+        // 3. Author CSS `#ts { display: inline }` overrides presentation attr `display="contents"` in text layout.
+        let ts = doc.get_element_by_id("ts").unwrap();
+        let pos = svg.text_char_positions(ts, (120.0, 60.0)).unwrap();
+        assert_eq!(pos.len(), 2);
+        assert!((pos[0].0 - 30.0).abs() < 0.01 && (pos[0].1 - 55.0).abs() < 0.01);
     }
 }

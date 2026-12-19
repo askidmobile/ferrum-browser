@@ -893,17 +893,48 @@ impl JsRuntime {
     ) {
         css::sync(self, styles, sheets);
         let mut underlying = HashMap::new();
+        let mut hidden_targets = Vec::new();
         for &id in &self.animations.active {
             if let Some(n) = animation(self, id)
                 .and_then(|a| effect(self, a.effect))
                 .and_then(|e| e.target)
                 && let Some(style) = styles.get(&n)
             {
+                if style.display == ferrum_css::Display::None && !hidden_targets.contains(&n) {
+                    hidden_targets.push(n);
+                }
                 underlying.entry(n).or_insert_with(|| style.clone());
             }
         }
         self.animations.underlying = underlying;
         self.animations.compositable = self.apply_effects(styles);
+        // If an exit transition (e.g. `display: block -> none` with `allow-discrete`) kept
+        // a previously `display: none` element visible, materialize styles for its omitted
+        // HTML descendants so the rendered subtree stays visible throughout the exit animation.
+        if !hidden_targets.is_empty() {
+            let vp = ferrum_css::MediaViewport {
+                width: self.viewport_size.0,
+                height: self.viewport_size.1,
+                dark_mode: self.dark_mode,
+                reduced_motion: self.reduced_motion,
+            };
+            for n in hidden_targets {
+                if styles
+                    .get(&n)
+                    .is_some_and(|s| s.display != ferrum_css::Display::None)
+                {
+                    ferrum_css::style::compute_subtree_styles(
+                        &self.doc,
+                        self.doc.tree_root(n),
+                        n,
+                        sheets.iter().map(|s| s.as_ref()),
+                        vp,
+                        &self.view.sources.interaction,
+                        styles,
+                    );
+                }
+            }
+        }
         if !self.animations.mirrored.is_empty() {
             apply_mirrored_list(&self.animations.mirrored, self.viewport_size, styles);
         }

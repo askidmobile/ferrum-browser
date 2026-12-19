@@ -2296,4 +2296,74 @@ mod tests {
         // 3. `display: contents` element still generates out-of-flow `::after` box (at x=15, y=155).
         assert_eq!(rgb_at(&painter, 15, 155), (0, 0, 255));
     }
+
+    #[test]
+    fn first_line_rewraps_and_updates_line_height_and_flattened_float_pseudo_floats() {
+        // 1. Enlarged `::first-line` must re-wrap overflow words onto line 1 with base style
+        //    and advance line 1's Y coordinate below line 0's enlarged height (zero overlap).
+        let html = r#"<!doctype html><html><body style="margin:0">
+            <div id="fl" style="width:90px;font-size:16px;line-height:20px">alpha beta gamma</div>
+            <div id="wrap" style="width:200px"><span id="dc" style="display:contents"></span><span id="beside">hello</span></div>
+        </body></html>"#;
+        let css = r#"
+            #fl::first-line { font-size: 36px; line-height: 44px; letter-spacing: 6px; }
+            #dc::before { content: ""; display: block; float: left; width: 50px; height: 50px; background: #00aa00; }
+        "#;
+        let images = HashMap::new();
+        let (doc, tree, _) = render_scene(html, css, &images, 300, 300);
+
+        fn find_node(
+            n: &crate::LayoutNode,
+            id: ferrum_html::NodeId,
+        ) -> Option<&crate::LayoutNode> {
+            if n.dom_node == Some(id) {
+                return Some(n);
+            }
+            n.children.iter().find_map(|c| find_node(c, id))
+        }
+
+        let fl_id = doc.get_element_by_id("fl").unwrap();
+        let fl_node = find_node(&tree.root, fl_id).unwrap();
+        assert!(fl_node.text_runs.len() >= 2, "expected multiple runs in #fl");
+        let first_y = fl_node.text_runs[0].rect.y;
+        assert!((fl_node.text_runs[0].style.font_size - 36.0).abs() < 0.1);
+        let wrapped = fl_node
+            .text_runs
+            .iter()
+            .find(|r| r.rect.y > first_y + 1.0)
+            .expect("enlarged ::first-line must wrap remaining words onto a second line");
+        assert!(
+            (wrapped.style.font_size - 16.0).abs() < 0.1,
+            "wrapped line 1 must revert to base font-size 16px, got {}",
+            wrapped.style.font_size
+        );
+        assert!(
+            wrapped.rect.y >= first_y + 40.0,
+            "line 1 y={} must clear enlarged line 0 (y={} + ~44px)",
+            wrapped.rect.y,
+            first_y
+        );
+
+        // 2. Flattened floating `::before` on `display: contents` must place following text
+        //    alongside the 50px float rather than pushing it below y=50px.
+        let wrap_id = doc.get_element_by_id("wrap").unwrap();
+        let wrap_node = find_node(&tree.root, wrap_id).unwrap();
+        let run = wrap_node
+            .text_runs
+            .iter()
+            .find(|r| r.text.contains("hello"))
+            .expect("expected 'hello' run inside #wrap");
+        assert!(
+            run.rect.x >= wrap_node.dims.content.x + 49.0,
+            "expected 'hello' beside 50px float, got x={} (wrap.x={})",
+            run.rect.x,
+            wrap_node.dims.content.x
+        );
+        assert!(
+            run.rect.y < wrap_node.dims.content.y + 20.0,
+            "expected 'hello' on top line beside float, got y={} (wrap.y={})",
+            run.rect.y,
+            wrap_node.dims.content.y
+        );
+    }
 }

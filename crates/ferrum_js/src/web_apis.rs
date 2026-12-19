@@ -2295,8 +2295,11 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     });
     rt.set_native_method(dp, "getNumberOfChars", |rt, this, _| {
         let Some(nid) = unwrap_dom_node(rt, &this) else {
-            return Ok(JsVal::Number(0.0));
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
         };
+        if let Some(positions) = svg_text_char_positions(rt, nid) {
+            return Ok(JsVal::Number(positions.len() as f64));
+        }
         let n = JsString::utf16_len_str(&rt.doc.text_content(nid));
         Ok(JsVal::Number(n as f64))
     });
@@ -2310,40 +2313,14 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             ));
         };
         let raw_idx = rt.number_checked(arg0)?;
-        let text = rt.doc.text_content(nid);
-        let total = JsString::utf16_len_str(&text);
-        if !raw_idx.is_finite() || raw_idx < 0.0 || (raw_idx as usize) >= total {
+        let Some(positions) = svg_text_char_positions(rt, nid) else {
+            return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+        };
+        if !raw_idx.is_finite() || raw_idx < 0.0 || (raw_idx as usize) >= positions.len() {
             return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
         }
-        let idx = raw_idx as usize;
-        let is_contents = rt
-            .view
-            .styles
-            .get(&nid)
-            .is_some_and(|st| st.display == ferrum_css::Display::Contents);
-        let (base_x, base_y) = if is_contents {
-            (0.0, 0.0)
-        } else {
-            rt.doc.as_element(nid).map_or((0.0, 0.0), |el| {
-                let parse_first = |attr: &str| {
-                    el.get_attr(attr)
-                        .and_then(|s| s.split(|c: char| c.is_ascii_whitespace() || c == ',').next())
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or(0.0)
-                };
-                (parse_first("x"), parse_first("y"))
-            })
-        };
-        let font_size = rt
-            .view
-            .styles
-            .get(&nid)
-            .map_or(16.0, |st| st.font_size as f64);
-        Ok(crate::geometry::point(
-            rt,
-            base_x + (idx as f64) * font_size * 0.6,
-            base_y,
-        ))
+        let (x, y) = positions[raw_idx as usize];
+        Ok(crate::geometry::point(rt, x as f64, y as f64))
     });
     rt.set_native_method(dp, "getRootNode", |rt, this, args| {
         let Some(nid) = unwrap_dom_node(rt, &this) else { return Ok(this); };
@@ -3181,6 +3158,57 @@ pub(crate) fn compute_element_style_for_js(
         vp,
         &ferrum_css::InteractionState::default(),
     )
+}
+
+fn svg_text_char_positions(rt: &mut JsRuntime, nid: NodeId) -> Option<Vec<(f32, f32)>> {
+    let mut svg_root: Option<NodeId> = None;
+    let mut cur = Some(nid);
+    for _ in 0..64 {
+        let Some(id) = cur else { break };
+        if let Some(el) = rt.doc.as_element(id)
+            && el.namespace == Namespace::Svg
+            && el.tag_name == "svg"
+        {
+            svg_root = Some(id);
+        }
+        cur = rt.doc.nodes.get(id.0).and_then(|n| n.parent);
+    }
+    let svg_root = svg_root?;
+    if rt.pending_layout() || !rt.view.styles.contains_key(&svg_root) {
+        rt.flush_element_layout(svg_root);
+    }
+    let vp = rt
+        .node_bounds
+        .get(&svg_root)
+        .map(|r| (r.2, r.3))
+        .filter(|&(w, h)| w > 0.0 && h > 0.0)
+        .unwrap_or(rt.viewport_size);
+    if rt.view.styles.contains_key(&svg_root) {
+        return ferrum_image::svg::InlineSvg::new(&rt.doc, &rt.view.styles)
+            .with_sprites(Some(&rt.view.svg_sprites))
+            .text_char_positions(nid, vp);
+    }
+    let media_vp = ferrum_css::MediaViewport {
+        width: rt.viewport_size.0.max(120.),
+        height: rt.viewport_size.1.max(120.),
+        dark_mode: rt.dark_mode,
+        reduced_motion: rt.reduced_motion,
+    };
+    let sheets = rt
+        .view
+        .sources
+        .collect_at(&rt.doc, rt.scripting_enabled, rt.csp.as_ref(), media_vp);
+    let owned_sheets: Vec<ferrum_css::Stylesheet> =
+        sheets.iter().map(|s| s.as_ref().clone()).collect();
+    let fresh = ferrum_css::compute_styles(
+        &rt.doc,
+        &owned_sheets,
+        media_vp,
+        &rt.view.sources.interaction,
+    );
+    ferrum_image::svg::InlineSvg::new(&rt.doc, &fresh)
+        .with_sprites(Some(&rt.view.svg_sprites))
+        .text_char_positions(nid, vp)
 }
 
 fn create_svg_animated_length(rt: &mut JsRuntime, val: f64) -> JsVal {
