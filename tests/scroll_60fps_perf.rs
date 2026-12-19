@@ -982,3 +982,124 @@ fn container_query_resize_updates_container_own_pseudo_elements() {
     );
     app.shutdown();
 }
+
+#[test]
+fn repeating_marquee_transform_is_not_permanently_culled_after_offscreen_pass() {
+    // An infinite marquee translating past `-256px` offscreen and back into view
+    // must keep sampling across cycles instead of freezing permanently offscreen.
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;background:#ffffff;}
+        @keyframes marquee {
+            0% { transform: translateX(-900px); }
+            50% { transform: translateX(40px); }
+            100% { transform: translateX(-900px); }
+        }
+        #mq{width:80px;height:40px;background:rgb(220,38,38);
+            animation:marquee 160ms linear infinite;}
+    </style></head><body><div id="mq"></div></body></html>"#;
+    let (mut app, mut win, vp) = open_isolated(html, 400, 200);
+    app.set_reduced_motion(ReducedMotionPreference::Off);
+    let mut fonts = FontSystem::new();
+    let mut p = Painter::new(400, 200);
+    let mut saw_red_onscreen = false;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(420) {
+        app.tick(&mut win);
+        app.cur_tab_mut().ensure_layout(&mut fonts);
+        app.cur_tab_mut().paint(&mut p, &mut fonts, vp, false);
+        if p.pixels.iter().any(|&px| px == 0xFF_DC_26_26) {
+            saw_red_onscreen = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    assert!(
+        saw_red_onscreen,
+        "marquee starting at translateX(-900px) must not be permanently culled before entering viewport"
+    );
+    app.shutdown();
+}
+
+#[test]
+fn passive_wheel_batches_stay_separate_across_distinct_targets() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;height:3000px;}
+        #left{position:absolute;left:0;top:0;width:200px;height:300px;background:#e2e8f0;}
+        #right{position:absolute;left:220px;top:0;width:200px;height:300px;background:#cbd5e1;}
+    </style></head><body>
+        <div id="left"></div>
+        <div id="right"></div>
+        <script>
+            window.__log = [];
+            document.getElementById('left').addEventListener('wheel', e => {
+                window.__log.push('L:' + Math.round(e.deltaY));
+            }, { passive: true });
+            document.getElementById('right').addEventListener('wheel', e => {
+                window.__log.push('R:' + Math.round(e.deltaY));
+            }, { passive: true });
+        </script>
+    </body></html>"#;
+    let (mut app, mut win, vp) = open_isolated(html, 500, 320);
+    app.cur_tab_mut().scroll_at(vp, 50.0, 50.0, 0.0, 60.0);
+    app.cur_tab_mut().scroll_at(vp, 280.0, 50.0, 0.0, 80.0);
+    app.tick(&mut win);
+    let log = eval(&mut app, "window.__log.join(',')");
+    assert_eq!(
+        log, "L:60,R:80",
+        "passive wheel events on distinct targets must NOT merge deltas into the second target"
+    );
+    app.shutdown();
+}
+
+#[test]
+fn descriptor_defined_ontransitionend_handler_receives_transition_events() {
+    let html = r#"<!doctype html><html><head><style>
+        #t{width:40px;height:40px;opacity:1;transition:opacity 40ms linear;}
+    </style></head><body>
+        <div id="t"></div>
+        <script>
+            window.__ended = 0;
+            const el = document.getElementById('t');
+            Object.defineProperty(el, 'ontransitionend', {
+                value: () => { window.__ended++; },
+                configurable: true,
+                writable: true,
+            });
+        </script>
+    </body></html>"#;
+    let (mut app, mut win, _vp) = open_isolated(html, 320, 200);
+    app.set_reduced_motion(ReducedMotionPreference::Off);
+    let _ = eval(&mut app, "document.getElementById('t').style.opacity = '0.2'");
+    app.tick(&mut win);
+    app.render_and_present(&mut win);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(260) {
+        app.tick(&mut win);
+        if eval(&mut app, "String(window.__ended)") == "1" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    assert_eq!(
+        eval(&mut app, "String(window.__ended)"),
+        "1",
+        "Object.defineProperty(el, 'ontransitionend', ...) must still receive transitionend"
+    );
+    app.shutdown();
+}
+
+#[test]
+fn wheel_speed_model_preserves_fractional_high_resolution_travel() {
+    let mut model = WheelSpeedModel::default();
+    model.set_override(Some(WheelScrollSetting::Lines(1)));
+    let mut t = Instant::now();
+    let mut total_px = 0.0_f32;
+    for _ in 0..120 {
+        t += Duration::from_millis(60);
+        total_px += model.scale_vertical_delta(1.0 / 120.0, 800.0, t);
+    }
+    assert!(
+        (total_px - 33.0).abs() <= 1.0,
+        "120 fractional 1/120-notch events at 1 line must accumulate ~33px, got {total_px}"
+    );
+}

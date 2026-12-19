@@ -32,6 +32,7 @@ pub struct WheelSpeedModel {
     last_notch_at: Option<Instant>,
     last_dir: i8,
     streak: u32,
+    remainder_y: f32,
 }
 
 impl Default for WheelSpeedModel {
@@ -43,6 +44,7 @@ impl Default for WheelSpeedModel {
             last_notch_at: None,
             last_dir: 0,
             streak: 0,
+            remainder_y: 0.0,
         }
     }
 }
@@ -51,6 +53,8 @@ impl WheelSpeedModel {
     /// CSS pixels scrolled per single OS line (`3 lines * 33.3333 px = 100 px/notch`).
     pub const PX_PER_LINE: f32 = 100.0 / 3.0;
     pub const FLICK_WINDOW_MS: u128 = 45;
+    /// Idle gap after which fractional subpixel wheel remainder resets cleanly.
+    pub const REMAINDER_RESET_MS: u128 = 300;
 
     pub fn set_override(&mut self, setting: Option<WheelScrollSetting>) {
         self.override_setting = setting;
@@ -82,10 +86,16 @@ impl WheelSpeedModel {
             WheelScrollSetting::Page => (viewport_h * 0.85).max(100.0),
         };
         let dir: i8 = if notches > 0.0 { 1 } else { -1 };
+        let elapsed_ms = self
+            .last_notch_at
+            .map(|t| now.saturating_duration_since(t).as_millis());
+        if (self.last_dir != 0 && self.last_dir != dir)
+            || elapsed_ms.is_some_and(|ms| ms >= Self::REMAINDER_RESET_MS)
+        {
+            self.remainder_y = 0.0;
+        }
         let rapid = self.last_dir == dir
-            && self
-                .last_notch_at
-                .is_some_and(|t| now.saturating_duration_since(t).as_millis() < Self::FLICK_WINDOW_MS);
+            && elapsed_ms.is_some_and(|ms| ms < Self::FLICK_WINDOW_MS);
         if rapid {
             self.streak = (self.streak + 1).min(6);
         } else {
@@ -94,7 +104,10 @@ impl WheelSpeedModel {
         self.last_notch_at = Some(now);
         self.last_dir = dir;
         let accel = (1.0 + (self.streak as f32) * 0.25).min(2.5);
-        (notches * base * accel).round()
+        let total = notches * base * accel + self.remainder_y;
+        let quantized = total.round();
+        self.remainder_y = total - quantized;
+        quantized
     }
 }
 

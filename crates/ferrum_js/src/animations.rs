@@ -544,7 +544,13 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
         }
         anc = rt.doc.nodes.get(p.0).and_then(|n| n.parent);
     }
-    // 2. Offscreen viewport check (with generous ±128px margin, ±256px for transforms).
+    // 2. Offscreen viewport check (with generous ±128px margin).
+    // Never offscreen-cull non-transform layout animations on the element itself
+    // (e.g. `left`/`top`/`margin` moving an element back into view); display:none,
+    // visibility:hidden, and opacity:0 culling above still applies.
+    if e.pseudo == PseudoTarget::None && effect_needs_layout(rt, e) {
+        return false;
+    }
     // Use `node_border_box_in_viewport` (unclipped, works under CSS `filter`/transforms)
     // so offscreen elements aren't collapsed to `Rect::default()` at `(0, 0)`.
     // For descendants inside an inline `<svg>` (e.g. `<circle>`, `<path>`, `<g>`),
@@ -577,11 +583,107 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
         return true;
     };
     let (vw, vh) = rt.viewport_size;
-    let margin = if animates_transform { 256.0 } else { 128.0 };
-    vr.right() < -margin
-        || vr.x > vw + margin
-        || vr.bottom() < -margin
-        || vr.y > vh + margin
+    let margin = 128.0;
+    let rect_offscreen = |r: ferrum_layout::Rect| -> bool {
+        r.right() < -margin
+            || r.x > vw + margin
+            || r.bottom() < -margin
+            || r.y > vh + margin
+    };
+    if !rect_offscreen(vr) {
+        return false;
+    }
+    // For infinite transform animations on the element itself (e.g. a repeating
+    // horizontal marquee that translates past `vw + 256px` and wraps back into view),
+    // evaluate the full-cycle animated bounds across keyframe phases before culling
+    // so an outward pass can never permanently freeze the element offscreen.
+    if animates_transform
+        && e.pseudo == PseudoTarget::None
+        && box_target == target
+        && let Some((border, parent_world)) = tree.node_border_box_and_parent_world(
+            box_target,
+            rt.scroll_pos.0,
+            rt.scroll_pos.1,
+            Some(&axes),
+        )
+    {
+        let map_affine = |r: ferrum_layout::Rect, m: ferrum_css::matrix::Affine| -> ferrum_layout::Rect {
+            if m == ferrum_css::matrix::Affine::IDENTITY {
+                return r;
+            }
+            let (x, y) = m.point(r.x, r.y);
+            let (ax, ay) = (m.a * r.width, m.b * r.width);
+            let (cx, cy) = (m.c * r.height, m.d * r.height);
+            let xs = [x, x + ax, x + cx, x + ax + cx];
+            let ys = [y, y + ay, y + cy, y + ay + cy];
+            let x0 = xs.into_iter().fold(f32::INFINITY, f32::min);
+            let y0 = ys.into_iter().fold(f32::INFINITY, f32::min);
+            let x1 = xs.into_iter().fold(f32::NEG_INFINITY, f32::max);
+            let y1 = ys.into_iter().fold(f32::NEG_INFINITY, f32::max);
+            ferrum_layout::Rect {
+                x: x0,
+                y: y0,
+                width: (x1 - x0).max(0.0),
+                height: (y1 - y0).max(0.0),
+            }
+        };
+        let cur_m = style.transforms.resolve(border.width, border.height);
+        let untranslated = ferrum_layout::Rect {
+            x: border.x - cur_m.e,
+            y: border.y - cur_m.f,
+            width: border.width,
+            height: border.height,
+        };
+        if !rect_offscreen(map_affine(untranslated, parent_world)) {
+            return false;
+        }
+        let base_style = rt.animations.underlying.get(&target).unwrap_or(style);
+        let ctx = UnitContext {
+            font_size: base_style.font_size,
+            viewport_w: vw,
+            viewport_h: vh,
+            ..Default::default()
+        };
+        let mut sample_st = base_style.clone();
+        for p in [0.0_f64, 0.25, 0.5, 0.75, 1.0] {
+            sample_st.transforms = base_style.transforms.clone();
+            if let Some((key, from, to)) = &e.transition {
+                from.clone()
+                    .interpolate(to.clone(), p as f32)
+                    .apply(key, &mut sample_st);
+            } else {
+                for (key, val) in ferrum_css::motion::sample(
+                    &e.frames,
+                    p,
+                    base_style,
+                    ctx,
+                    e.interval_easing.as_deref(),
+                ) {
+                    if is_transform_property(&key) {
+                        val.apply(&key, &mut sample_st);
+                    }
+                }
+            }
+            let m = sample_st.transforms.resolve(untranslated.width, untranslated.height);
+            let (ox, oy) = sample_st.transforms.pivot(untranslated.width, untranslated.height);
+            let r = ferrum_layout::Rect {
+                x: untranslated.x + m.e,
+                y: untranslated.y + m.f,
+                width: untranslated.width,
+                height: untranslated.height,
+            };
+            let local = ferrum_css::matrix::Affine { e: 0.0, f: 0.0, ..m }.in_space(
+                r.x + ox,
+                r.y + oy,
+                1.0,
+            );
+            let world = parent_world * local;
+            if !rect_offscreen(map_affine(r, world)) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn pseudo_has_layout_box(host: &ComputedStyle, pseudo: PseudoTarget) -> bool {

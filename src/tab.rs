@@ -4243,9 +4243,16 @@ impl Tab {
                     self.svg_cache.keys().map(|&(id, _, _, _)| id).collect();
                 let mut stale: HashSet<NodeId> = HashSet::new();
                 for svg_id in cached_ids {
-                    let fp = svg_subtree_fingerprint(&js.doc, &self.styles, svg_id);
-                    if self.svg_cache_fingerprints.insert(svg_id, fp) != Some(fp) {
-                        stale.insert(svg_id);
+                    match svg_subtree_fingerprint(&js.doc, &self.styles, svg_id) {
+                        Some(fp) => {
+                            if self.svg_cache_fingerprints.insert(svg_id, fp) != Some(fp) {
+                                stale.insert(svg_id);
+                            }
+                        }
+                        None => {
+                            self.svg_cache_fingerprints.remove(&svg_id);
+                            stale.insert(svg_id);
+                        }
                     }
                 }
                 if !stale.is_empty() {
@@ -4656,10 +4663,17 @@ impl Tab {
                 .retain(|id, _| live_svgs.contains(id));
             let mut stale: HashSet<NodeId> = HashSet::new();
             for svg_id in live_svgs {
-                let fp = svg_subtree_fingerprint(&js.doc, &self.styles, svg_id);
-                let prev = self.svg_cache_fingerprints.insert(svg_id, fp);
-                if prev != Some(fp) {
-                    stale.insert(svg_id);
+                match svg_subtree_fingerprint(&js.doc, &self.styles, svg_id) {
+                    Some(fp) => {
+                        let prev = self.svg_cache_fingerprints.insert(svg_id, fp);
+                        if prev != Some(fp) {
+                            stale.insert(svg_id);
+                        }
+                    }
+                    None => {
+                        self.svg_cache_fingerprints.remove(&svg_id);
+                        stale.insert(svg_id);
+                    }
                 }
             }
             if !stale.is_empty() {
@@ -5640,10 +5654,9 @@ impl Tab {
                     let can_merge = self
                         .pending_passive_wheel
                         .as_ref()
-                        .is_some_and(|p| p.mods == mods);
+                        .is_some_and(|p| p.mods == mods && p.target == target);
                     if can_merge {
                         if let Some(prev) = &mut self.pending_passive_wheel {
-                            prev.target = target;
                             prev.client_x = client_x;
                             prev.client_y = client_y;
                             prev.offset_x = offset_x;
@@ -8810,12 +8823,14 @@ impl Tab {
 
 /// Computes a fast deterministic fingerprint over an inline `<svg>` element's
 /// DOM subtree, attributes, inline `<use href="#...">` targets, and computed
-/// vector styles so `svg_cache` only evicts SVGs that actually mutated.
+/// vector/typography styles so `svg_cache` only evicts SVGs that actually mutated.
+/// Returns `None` when the SVG exceeds traversal/text budgets or contains a
+/// `<foreignObject>`, signaling callers to conservatively evict the cached raster.
 fn svg_subtree_fingerprint(
     doc: &Document,
     styles: &HashMap<NodeId, ComputedStyle>,
     root: NodeId,
-) -> u64 {
+) -> Option<u64> {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |h: &mut u64, v: u64| {
         *h ^= v;
@@ -8826,8 +8841,8 @@ fn svg_subtree_fingerprint(
     while let Some(nid) = stack.pop() {
         visited += 1;
         if visited > 512 {
-            mix(&mut h, 0xdead_beef_cafe_babe);
-            break;
+            // Traversal truncated: cannot prove omitted descendants are unchanged.
+            return None;
         }
         let Some(node) = doc.nodes.get(nid.0) else {
             mix(&mut h, 0);
@@ -8836,6 +8851,9 @@ fn svg_subtree_fingerprint(
         mix(&mut h, nid.0 as u64);
         match &node.kind {
             ferrum_html::NodeKind::Element(el) => {
+                if el.tag_name.eq_ignore_ascii_case("foreignobject") {
+                    return None;
+                }
                 mix(&mut h, el.attribute_generation);
                 mix(&mut h, el.tag_name.len() as u64);
                 for b in el.tag_name.bytes() {
@@ -8852,8 +8870,11 @@ fn svg_subtree_fingerprint(
                 }
             }
             ferrum_html::NodeKind::Text(t) => {
+                if t.len() > 4096 {
+                    return None;
+                }
                 mix(&mut h, t.len() as u64);
-                for b in t.bytes().take(64) {
+                for b in t.bytes() {
                     mix(&mut h, u64::from(b));
                 }
             }
@@ -8865,6 +8886,15 @@ fn svg_subtree_fingerprint(
             mix(&mut h, u64::from(st.opacity.to_bits()));
             mix(&mut h, u64::from(st.dark_color_scheme));
             mix(&mut h, u64::from(st.filters.is_some()));
+            mix(&mut h, u64::from(st.font_size.to_bits()));
+            mix(&mut h, u64::from(st.font_weight));
+            mix(&mut h, u64::from(st.italic));
+            mix(&mut h, st.font_family.len() as u64);
+            for b in st.font_family.bytes() {
+                mix(&mut h, u64::from(b));
+            }
+            mix(&mut h, u64::from(st.pointer_events_none));
+            mix(&mut h, st.pointer_events.map_or(0, |pe| (pe as u64) + 1));
             mix(&mut h, u64::from(st.transforms.active()));
             if st.transforms.active() {
                 let m = st.transforms.resolve(100.0, 100.0);
@@ -8936,7 +8966,7 @@ fn svg_subtree_fingerprint(
             child = doc.nodes.get(c.0).and_then(|n| n.next_sibling);
         }
     }
-    h
+    Some(h)
 }
 
 fn record_svg_fingerprints(
@@ -8949,9 +8979,11 @@ fn record_svg_fingerprints(
         return;
     }
     for &(svg_id, _, _, _) in svg_cache.keys() {
-        fingerprints
-            .entry(svg_id)
-            .or_insert_with(|| svg_subtree_fingerprint(doc, styles, svg_id));
+        if !fingerprints.contains_key(&svg_id)
+            && let Some(fp) = svg_subtree_fingerprint(doc, styles, svg_id)
+        {
+            fingerprints.insert(svg_id, fp);
+        }
     }
 }
 
@@ -10201,5 +10233,119 @@ mod scroll_blit_tests {
         tab.paint(&mut ref_p, &mut fonts, vp, false);
         tab.retained_scroll_bufs = saved;
         assert_eq!(p2.pixels, ref_p.pixels, "animated inline <svg> diverged from fresh raster");
+    }
+
+    #[test]
+    fn overflowing_pseudo_background_image_decode_repaints_outside_host() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff;}
+            #host{position:relative;width:40px;height:40px;background:#3b82f6;}
+            #host::after{content:"";position:absolute;left:100px;top:0;width:40px;height:40px;
+                         background-image:url(https://example.test/badge.png);background-size:cover;}
+        </style></head><body><div id="host"></div></body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/overflow-pseudo-img").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 200.0, height: 100.0 };
+        let mut tab = Tab::empty(73, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(200, 100);
+        let mut ref_p = Painter::new(200, 100);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let epoch0 = tab.paint_epoch;
+
+        let mut red = RgbaImage::new(40, 40);
+        for px in red.data.chunks_exact_mut(4) {
+            px.copy_from_slice(&[255, 0, 0, 255]);
+        }
+        tab.decoded_image(
+            "https://example.test/badge.png".into(),
+            Some(ImageResource::from(red)),
+        );
+        assert_ne!(
+            tab.paint_epoch, epoch0,
+            "unclipped overflowing ::after background decode must invalidate retained buffers"
+        );
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let saved = std::mem::take(&mut tab.retained_scroll_bufs);
+        tab.paint(&mut ref_p, &mut fonts, vp, false);
+        tab.retained_scroll_bufs = saved;
+        assert_eq!(fast_p.pixels, ref_p.pixels);
+        assert_eq!(
+            fast_p.pixels[10 * 200 + 115],
+            0xFF_FF_00_00,
+            "overflowing ::after image pixels outside host border box must paint red"
+        );
+    }
+
+    #[test]
+    fn svg_fingerprint_evicts_oversized_subtrees_and_tracks_inherited_font_size() {
+        // 1. Oversized inline SVG (>512 nodes) returns `None` from `svg_subtree_fingerprint`
+        //    so `ensure_layout` conservatively evicts its cached raster.
+        let mut big = String::from(
+            r#"<!doctype html><html><body style="margin:0"><svg id="big" width="120" height="80" viewBox="0 0 120 80">"#,
+        );
+        for i in 0..540 {
+            big.push_str(&format!(
+                "<rect id='r{i}' x='0' y='0' width='10' height='10' fill='rgb(0,0,255)'/>"
+            ));
+        }
+        big.push_str("</svg></body></html>");
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/big-svg").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 160.0, height: 120.0 };
+        let mut tab = Tab::empty(74, url.clone(), http.clone(), &storage, vp.width, vp.height);
+        tab.install_html_document(url, big, None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut p1 = Painter::new(160, 120);
+        let mut p2 = Painter::new(160, 120);
+        tab.paint(&mut p1, &mut fonts, vp, false);
+        let big_id = tab.doc().unwrap().get_element_by_id("big").unwrap();
+        assert_eq!(
+            svg_subtree_fingerprint(tab.doc().unwrap(), &tab.styles, big_id),
+            None,
+            "SVG exceeding 512-node traversal cap must return None"
+        );
+        let _ = tab.js.as_mut().unwrap().eval_script(
+            "document.getElementById('r535').setAttribute('width','120'); \
+             document.getElementById('r535').setAttribute('height','80'); \
+             document.getElementById('r535').setAttribute('fill','rgb(255,0,0)');",
+        );
+        tab.needs_style_and_layout = true;
+        tab.ensure_layout(&mut fonts);
+        tab.paint(&mut p2, &mut fonts, vp, false);
+        assert_ne!(p1.pixels, p2.pixels, "oversized SVG mutation past node 512 must repaint");
+
+        // 2. Inherited `font-size` change from ancestor class updates SVG `<text>` fingerprint & pixels.
+        let txt_html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff;}
+            #wrap{font-size:10px;}
+            #wrap.big{font-size:48px;}
+        </style></head><body>
+            <div id="wrap"><svg id="t" width="160" height="80" viewBox="0 0 160 80">
+                <text x="10" y="55" fill="rgb(0,0,0)">Hi</text>
+            </svg></div>
+        </body></html>"#;
+        let url2 = Url::parse("https://example.test/svg-font-size").unwrap();
+        let mut tab2 = Tab::empty(75, url2.clone(), http, &storage, vp.width, vp.height);
+        tab2.install_html_document(url2, txt_html.to_string(), None, None, &mut storage);
+        let mut tp1 = Painter::new(160, 120);
+        let mut tp2 = Painter::new(160, 120);
+        tab2.paint(&mut tp1, &mut fonts, vp, false);
+        let svg_id = tab2.doc().unwrap().get_element_by_id("t").unwrap();
+        let fp1 = svg_subtree_fingerprint(tab2.doc().unwrap(), &tab2.styles, svg_id).unwrap();
+        let _ = tab2
+            .js
+            .as_mut()
+            .unwrap()
+            .eval_script("document.getElementById('wrap').className = 'big';");
+        tab2.needs_style_and_layout = true;
+        tab2.ensure_layout(&mut fonts);
+        let fp2 = svg_subtree_fingerprint(tab2.doc().unwrap(), &tab2.styles, svg_id).unwrap();
+        assert_ne!(fp1, fp2, "inherited font-size change must change SVG subtree fingerprint");
+        tab2.paint(&mut tp2, &mut fonts, vp, false);
+        assert_ne!(tp1.pixels, tp2.pixels, "inherited font-size change must re-rasterize SVG <text>");
     }
 }

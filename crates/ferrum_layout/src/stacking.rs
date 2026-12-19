@@ -1280,6 +1280,63 @@ impl LayoutTree {
         Some(mapped(border, it.world))
     }
 
+    /// Returns `(border_box_in_parent_scroll_plane, parent_world_transform)` for
+    /// `node_id` so animation culling can evaluate the union of all keyframe
+    /// transforms without getting trapped offscreen by a transient transform pass.
+    pub fn node_border_box_and_parent_world(
+        &self,
+        node_id: NodeId,
+        scroll_x: f32,
+        scroll_y: f32,
+        elem_scroll_y: Option<&dyn ElementScroll>,
+    ) -> Option<(Rect, Affine)> {
+        let &index = self.dom_to_index.get(&node_id)?;
+        let sn = self.static_nodes[index];
+        let parent_plane = if sn.is_top_layer {
+            None
+        } else if sn.node_is_fixed {
+            sn.fixed_cb
+        } else if sn.position == Position::Absolute {
+            sn.abs_cb
+        } else {
+            sn.parent
+        };
+        let xb = scroll_x.to_bits();
+        let yb = scroll_y.to_bits();
+        let cached = {
+            let cache = self.placement_cache.borrow();
+            let hit = cache.valid
+                && cache.items.len() == self.static_nodes.len()
+                && cache.scroll_x_bits == xb
+                && cache.scroll_y_bits == yb
+                && scroll_matches(
+                    &cache.horizontal_entries,
+                    elem_scroll_y.and_then(ElementScroll::horizontal),
+                )
+                && scroll_matches(&cache.scroll_entries, elem_scroll_y.map(ElementScroll::vertical));
+            if hit {
+                let it = cache.items[index];
+                let pw = parent_plane.map_or(Affine::IDENTITY, |pi| cache.items[pi].world);
+                Some((it, pw))
+            } else {
+                None
+            }
+        };
+        let (it, parent_world) = match cached {
+            Some(v) => v,
+            None => {
+                let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
+                let it = placed.item(index);
+                let pw = parent_plane.map_or(Affine::IDENTITY, |pi| placed.item(pi).world);
+                (it, pw)
+            }
+        };
+        let mut border = sn.border_box;
+        border.x -= it.x_scroll;
+        border.y -= it.y_scroll;
+        Some((border, parent_world))
+    }
+
     /// Exact local content box (scrolled in layout plane), node style, and world
     /// transform of `node_id` for inverse-mapping pointer coordinates onto controls.
     pub(crate) fn node_control_placement(

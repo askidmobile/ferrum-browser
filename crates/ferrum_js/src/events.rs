@@ -46,9 +46,11 @@ pub(crate) struct State {
     signals: HashMap<ObjId, Signal>,
     pub(crate) pointer_capture: PointerCapture,
     wheel_registered: bool,
+    wheel_defined_prop: bool,
     wheel_attr_gen: Option<u64>,
     has_wheel_attr: bool,
     anim_registered: bool,
+    anim_defined_prop: bool,
     anim_attr_gen: Option<u64>,
     has_anim_attr: bool,
     pub(crate) pending_scroll: Vec<(u16, Option<NodeId>)>,
@@ -419,6 +421,9 @@ impl JsRuntime {
         if !self.scripting_enabled {
             return false;
         }
+        if self.events.wheel_defined_prop {
+            return true;
+        }
         if self.events.wheel_registered {
             let active = ["wheel", "mousewheel"].iter().any(|&ty| {
                 self.win_listeners.get(ty).is_some_and(|v| !v.is_empty())
@@ -458,6 +463,9 @@ impl JsRuntime {
     pub fn has_non_passive_wheel_listener(&mut self, target: Option<NodeId>) -> bool {
         if !self.scripting_enabled || !self.has_wheel_listener() {
             return false;
+        }
+        if self.events.wheel_defined_prop {
+            return true;
         }
         let check_list = |listeners: Option<&Vec<Listener>>| {
             listeners.is_some_and(|v| v.iter().any(|l| !l.passive))
@@ -612,6 +620,9 @@ impl JsRuntime {
     pub(crate) fn has_animation_event_listener_kind(&mut self, kind: &str) -> bool {
         if !self.scripting_enabled {
             return false;
+        }
+        if self.events.anim_defined_prop {
+            return true;
         }
         if self.events.anim_registered {
             let active_any = ANIM_EVENT_NAMES.iter().any(|&ty| {
@@ -1249,6 +1260,17 @@ pub(crate) fn is_internal_event_field(rt: &JsRuntime, ev: ObjId, key: &str) -> b
 }
 /// An explicit script definition owns this property now; keep it reflectable
 /// even when internal event updates later touch the same field name.
+pub(crate) fn note_defined_property(rt: &mut JsRuntime, key: &str) {
+    if let Some(ev) = key.strip_prefix("on") {
+        if matches!(ev, "wheel" | "mousewheel") {
+            rt.events.wheel_defined_prop = true;
+        }
+        if is_animation_event_name(ev) {
+            rt.events.anim_defined_prop = true;
+        }
+    }
+}
+
 pub(crate) fn expose_event_field(rt: &mut JsRuntime, ev: ObjId, key: &str) {
     if let Some(fields) = rt.events.fields.get_mut(&ev) {
         fields.remove(key);

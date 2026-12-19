@@ -777,13 +777,50 @@ impl Tab {
                             if st.display == ferrum_css::Display::None {
                                 continue;
                             }
-                            let mut uses_key = style_uses_key(st)
-                                || st.before_block.as_deref().is_some_and(|b| {
-                                    b.display != ferrum_css::Display::None && style_uses_key(b)
-                                })
-                                || st.after_block.as_deref().is_some_and(|a| {
-                                    a.display != ferrum_css::Display::None && style_uses_key(a)
-                                });
+                            let before_uses = st.before_block.as_deref().is_some_and(|b| {
+                                b.display != ferrum_css::Display::None && style_uses_key(b)
+                            });
+                            let after_uses = st.after_block.as_deref().is_some_and(|a| {
+                                a.display != ferrum_css::Display::None && style_uses_key(a)
+                            });
+                            if before_uses || after_uses {
+                                let pseudo_contained = |p: Option<&ComputedStyle>| -> bool {
+                                    let Some(p) = p else { return true };
+                                    if p.display == ferrum_css::Display::None || !style_uses_key(p)
+                                    {
+                                        return true;
+                                    }
+                                    if p.position == ferrum_css::Position::Fixed {
+                                        return false;
+                                    }
+                                    if !st.overflow_hidden
+                                        || st.overflow_x == ferrum_css::style::Overflow::Visible
+                                        || st.overflow_y == ferrum_css::style::Overflow::Visible
+                                        || !self
+                                            .layout
+                                            .as_ref()
+                                            .is_some_and(|lt| lt.node_clips_pseudo_children(nid))
+                                    {
+                                        return false;
+                                    }
+                                    if p.position == ferrum_css::Position::Absolute
+                                        && st.position == ferrum_css::Position::Static
+                                        && !st.establishes_containing_block()
+                                    {
+                                        return false;
+                                    }
+                                    true
+                                };
+                                if !pseudo_contained(st.before_block.as_deref())
+                                    || !pseudo_contained(st.after_block.as_deref())
+                                {
+                                    // Unclipped `::before`/`::after` (e.g. abspos outside
+                                    // host border box) cannot be localized to host rect.
+                                    overflowed = true;
+                                    break;
+                                }
+                            }
+                            let mut uses_key = style_uses_key(st) || before_uses || after_uses;
                             let mut damage_id = nid;
                             if !uses_key && let Some(el) = js.doc.as_element(nid) {
                                 match el.tag_name.as_str() {
