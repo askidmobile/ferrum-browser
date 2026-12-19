@@ -1124,22 +1124,23 @@ fn offline_audio_dsp_reverse_loop_disconnect_numeric_fractional_times_ended_and_
             });
         }
         renderOscStats('square', 1000, 3000, 3000).then(function(s) {
-            var expected = (4 / Math.PI) * Math.sin(2 * Math.PI / 3);
+            // Fixed W3C built-in square wave normalization factor (~1 / 1.17898).
+            var expected = ((4 / Math.PI) / 1.17898) * Math.sin(2 * Math.PI / 3);
             r3.sq1k = [
                 Math.abs(s.mean) < 1e-5,
                 Math.abs(s.d0) < 1e-6,
-                Math.abs(s.d1 - expected) < 1e-4,
-                Math.abs(s.d2 + expected) < 1e-4
+                Math.abs(s.d1 - expected) < 1e-3,
+                Math.abs(s.d2 + expected) < 1e-3
             ].join('|');
         });
         renderOscStats('sawtooth', 1000, 3000, 3000).then(function(s) {
-            r3.saw1k = [Math.abs(s.mean) < 1e-5, s.peak > 0.5 && s.peak < 0.7].join('|');
+            r3.saw1k = [Math.abs(s.mean) < 1e-5, s.peak > 0.4 && s.peak < 0.55].join('|');
         });
         renderOscStats('triangle', 1000, 3000, 3000).then(function(s) {
             r3.tri1k = [Math.abs(s.mean) < 1e-5, s.peak > 0.6 && s.peak < 0.8].join('|');
         });
         renderOscStats('square', 100, 48000, 4800).then(function(s) {
-            r3.sqWavetable = [Math.abs(s.mean) < 1e-4, s.peak > 0.9 && s.peak < 1.3].join('|');
+            r3.sqWavetable = [Math.abs(s.mean) < 1e-4, s.peak > 0.95 && s.peak <= 1.02].join('|');
         });
         renderOscStats('square', 1500, 3000, 300).then(function(s) {
             r3.sqNyquist = (s.peak === 0);
@@ -1966,4 +1967,101 @@ fn closed_audio_context_releases_disconnected_started_sources_for_gc() {
         ),
         "closed|true|true|true|true"
     );
+}
+
+#[test]
+fn offline_audio_loop_offset_clamp_param_nominal_clamp_and_osc_normalization() {
+    let mut rt = page("https://audio.example/r11");
+    eval(
+        &mut rt,
+        r#"
+        window.__r11 = {};
+
+        // 1. Initial loop offset beyond loopEnd clamps to loopEnd (wrapping to loopStart).
+        var cLoop = new OfflineAudioContext(1, 6, 3000);
+        var lBuf = cLoop.createBuffer(1, 5, 3000);
+        lBuf.getChannelData(0).set([9, 1, 2, 9, 9]);
+        var lSrc = cLoop.createBufferSource();
+        lSrc.buffer = lBuf;
+        lSrc.loop = true;
+        lSrc.loopStart = 1 / 3000;
+        lSrc.loopEnd = 3 / 3000;
+        lSrc.connect(cLoop.destination);
+        lSrc.start(0, 4 / 3000);
+        cLoop.startRendering().then(function(out) {
+            window.__r11.loopClamp = Array.from(out.getChannelData(0)).map(x => Math.round(x)).join(',');
+        });
+
+        // 2. Simple AudioParam clamping across a-rate, k-rate, and constant fast-path.
+        function renderClampedGain(rateMode, withMod) {
+            var c = new OfflineAudioContext(1, 16, 3000);
+            var one = c.createBuffer(1, 16, 3000);
+            one.getChannelData(0).fill(1.0);
+            var src = c.createBufferSource();
+            src.buffer = one;
+            var g = c.createGain();
+            g.gain.automationRate = rateMode;
+            if (withMod) {
+                g.gain.value = 3e38;
+                var mBuf = c.createBuffer(1, 16, 3000);
+                mBuf.getChannelData(0).fill(3e38);
+                var mSrc = c.createBufferSource();
+                mSrc.buffer = mBuf;
+                mSrc.connect(g.gain);
+                mSrc.start(0);
+            } else {
+                g.gain.value = 1e40;
+            }
+            src.connect(g);
+            g.connect(c.destination);
+            src.start(0);
+            return c.startRendering().then(function(out) {
+                var v = out.getChannelData(0)[0];
+                return Number.isFinite(v) && v === g.gain.maxValue;
+            });
+        }
+        Promise.all([
+            renderClampedGain('a-rate', true),
+            renderClampedGain('k-rate', true),
+            renderClampedGain('a-rate', false)
+        ]).then(function(res) {
+            window.__r11.gainClamp = res.join('|');
+        });
+
+        // 3. Built-in oscillator waveform normalization (4096-pt peak === 1.0,
+        //    consistent fixed scale across direct-Fourier and wavetable paths).
+        function oscPeak(type, freq, sr, len) {
+            var c = new OfflineAudioContext(1, len, sr);
+            var o = c.createOscillator();
+            o.type = type;
+            o.frequency.value = freq;
+            o.connect(c.destination);
+            o.start(0);
+            return c.startRendering().then(function(out) {
+                var d = out.getChannelData(0);
+                var peak = 0;
+                for (var i = 0; i < d.length; i++) peak = Math.max(peak, Math.abs(d[i]));
+                return peak;
+            });
+        }
+        Promise.all([
+            oscPeak('square', 48000 / 4096, 48000, 4096),
+            oscPeak('sawtooth', 48000 / 4096, 48000, 4096),
+            oscPeak('triangle', 48000 / 4096, 48000, 4096),
+            oscPeak('square', 48000 / 129, 48000, 512),
+            oscPeak('square', 48000 / 131, 48000, 512)
+        ]).then(function(p) {
+            window.__r11.oscNorm = [
+                Math.abs(p[0] - 1.0) < 1e-4,
+                Math.abs(p[1] - 1.0) < 1e-4,
+                Math.abs(p[2] - 1.0) < 1e-4,
+                Math.abs(p[3] - p[4]) < 0.02
+            ].join('|');
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+    assert_eq!(eval(&mut rt, "window.__r11.loopClamp"), "1,2,1,2,1,2");
+    assert_eq!(eval(&mut rt, "window.__r11.gainClamp"), "true|true|true");
+    assert_eq!(eval(&mut rt, "window.__r11.oscNorm"), "true|true|true|true");
 }

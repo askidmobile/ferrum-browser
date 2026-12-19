@@ -6,7 +6,7 @@ use crate::value::ObjId;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::f32::consts::FRAC_1_SQRT_2;
 use std::f64::consts::PI;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub(super) const MAX_RENDER_NODES: usize = 256;
 pub(super) const MAX_RENDER_WORK_BYTES: u64 = 256 * 1024 * 1024;
@@ -324,8 +324,13 @@ impl AutomationRate {
 }
 
 #[inline]
-fn sanitize_param_value(v: f64, default_value: f64) -> f64 {
-    if v.is_nan() { default_value } else { v }
+fn sanitize_param_value(v: f64, default_value: f64, clamp_range: Option<(f64, f64)>) -> f64 {
+    let v = if v.is_nan() { default_value } else { v };
+    if let Some((lo, hi)) = clamp_range {
+        v.clamp(lo, hi)
+    } else {
+        v
+    }
 }
 
 /// Rendered multi-channel buffer together with its per-128-frame-quantum active
@@ -339,6 +344,7 @@ struct RenderedSignal {
 pub(super) struct ParamSnapshot {
     pub(super) base_value: f64,
     pub(super) default_value: f64,
+    pub(super) clamp_range: Option<(f64, f64)>,
     pub(super) automation_rate: AutomationRate,
     pub(super) events: Vec<ParamEvent>,
     pub(super) mod_inputs: Vec<ObjId>,
@@ -377,10 +383,16 @@ impl ParamSnapshot {
             return None;
         }
         match self.events.as_slice() {
-            [] => Some(sanitize_param_value(self.base_value, self.default_value)),
-            [ParamEvent::SetValue { time, value }] if *time <= 0.0 => {
-                Some(sanitize_param_value(*value, self.default_value))
-            }
+            [] => Some(sanitize_param_value(
+                self.base_value,
+                self.default_value,
+                self.clamp_range,
+            )),
+            [ParamEvent::SetValue { time, value }] if *time <= 0.0 => Some(sanitize_param_value(
+                *value,
+                self.default_value,
+                self.clamp_range,
+            )),
             _ => None,
         }
     }
@@ -412,10 +424,15 @@ impl ParamSnapshot {
                     return ParamValues::Constant(sanitize_param_value(
                         self.base_value,
                         self.default_value,
+                        self.clamp_range,
                     ));
                 }
                 [ParamEvent::SetValue { time, value }] if *time <= 0.0 => {
-                    return ParamValues::Constant(sanitize_param_value(*value, self.default_value));
+                    return ParamValues::Constant(sanitize_param_value(
+                        *value,
+                        self.default_value,
+                        self.clamp_range,
+                    ));
                 }
                 _ => {}
             }
@@ -436,7 +453,7 @@ impl ParamSnapshot {
                         v += sample_to_mono_speaker(&sig.channels[..active_ch], i);
                     }
                 }
-                blocks.push(sanitize_param_value(v, self.default_value));
+                blocks.push(sanitize_param_value(v, self.default_value, self.clamp_range));
             }
             return ParamValues::KRate(blocks);
         }
@@ -452,7 +469,7 @@ impl ParamSnapshot {
                     v += sample_to_mono_speaker(&sig.channels[..active_ch], i);
                 }
             }
-            out.push(sanitize_param_value(v, self.default_value));
+            out.push(sanitize_param_value(v, self.default_value, self.clamp_range));
         }
         ParamValues::ARate(out)
     }
@@ -772,7 +789,12 @@ pub(super) fn detect_buffer_source_ended(
         return None;
     }
 
+    let q_init = (start_frame.floor() as usize).min(length.saturating_sub(1));
+    let init_rate = rate_vals.at(q_init) * 2.0_f64.powf(detune_vals.at(q_init) / 1200.0);
     let mut pos = start_offset.max(0.0) * buf_sr;
+    if loop_active {
+        pos = clamp_initial_loop_pos(pos, init_rate, loop_lo, loop_hi);
+    }
     let mut consumed_samples = 0.0_f64;
     let mut entered_loop = loop_active && pos >= loop_lo && pos < loop_hi;
     if !loop_active && (pos < 0.0 || pos >= src_len as f64) {
@@ -848,6 +870,27 @@ fn compute_loop_bounds(
     }
 }
 
+/// Clamps the initial `AudioBufferSourceNode.start()` buffer position per
+/// W3C Web Audio 1.0 `#dom-audiobuffersourcenode-start` before ordinary loop
+/// wrapping so out-of-range offsets start at the loop boundary rather than
+/// wrapping modulo the loop span.
+#[inline]
+fn clamp_initial_loop_pos(pos: f64, init_rate: f64, loop_lo: f64, loop_hi: f64) -> f64 {
+    if init_rate < 0.0 {
+        if pos < loop_lo {
+            loop_lo
+        } else if pos > loop_hi {
+            loop_hi
+        } else {
+            pos
+        }
+    } else if pos >= loop_hi {
+        loop_hi
+    } else {
+        pos
+    }
+}
+
 #[inline]
 fn wrap_into_loop(offset: f64, loop_lo: f64, loop_hi: f64, loop_span: f64) -> f64 {
     let wrapped = loop_lo + offset.rem_euclid(loop_span);
@@ -917,15 +960,16 @@ fn quantize_harmonic_limit(max_k: usize) -> usize {
 }
 
 /// Evaluates the exact W3C Web Audio band-limited Fourier series for `max_k <= 64`
-/// using Chebyshev trig recurrence (zero DC component, zero aliasing).
+/// using Chebyshev trig recurrence (zero DC component, zero aliasing) and scales
+/// by the waveform's fixed W3C §1.24 normalization factor.
 fn eval_bandlimited_direct(waveform: Waveform, phase: f64, max_k: usize) -> f64 {
     if max_k == 0 {
         return 0.0;
     }
     let theta = 2.0 * PI * phase;
     let (s1, c1) = theta.sin_cos();
-    match waveform {
-        Waveform::Sine => s1,
+    let raw = match waveform {
+        Waveform::Sine => return s1,
         Waveform::Square => {
             let two_cos2 = 2.0 * (2.0 * c1 * c1 - 1.0);
             let mut s_prev = -s1;
@@ -973,7 +1017,8 @@ fn eval_bandlimited_direct(waveform: Waveform, phase: f64, max_k: usize) -> f64 
             }
             (8.0 / (PI * PI)) * sum
         }
-    }
+    };
+    raw * builtin_waveform_norm(waveform)
 }
 
 /// In-place radix-2 Cooley-Tukey forward DFT: `F[n] = sum_m c[m] e^{-i 2 pi m n / N}`.
@@ -1021,9 +1066,10 @@ fn fft_forward(re: &mut [f64], im: &mut [f64]) {
     }
 }
 
-/// Builds a 4096-sample zero-DC band-limited wavetable for `sum_{k=1..=limit} b_k sin(2 pi k phase)`.
+/// Builds the unnormalized 4096-sample zero-DC band-limited wavetable for
+/// `sum_{k=1..=limit} b_k sin(2 pi k phase)`.
 /// With `c[k] = i * b_k`, `Re(sum c[k] e^{-i 2 pi k n / N}) = sum b_k sin(2 pi k n / N)`.
-fn build_bandlimited_table(waveform: Waveform, max_k: usize) -> Vec<f64> {
+fn build_bandlimited_table_raw(waveform: Waveform, max_k: usize) -> Vec<f64> {
     let limit = max_k.min(MAX_WAVETABLE_HARMONIC);
     let mut re = vec![0.0_f64; WAVETABLE_SIZE];
     let mut im = vec![0.0_f64; WAVETABLE_SIZE];
@@ -1061,6 +1107,43 @@ fn build_bandlimited_table(waveform: Waveform, max_k: usize) -> Vec<f64> {
     }
     fft_forward(&mut re, &mut im);
     re
+}
+
+/// Fixed W3C Web Audio §1.24 waveform normalization factor (`1 / max |x[n]|`
+/// over the full-bandwidth 4096-point built-in `PeriodicWave`), applied
+/// consistently to both wavetable and direct-Fourier synthesis.
+fn builtin_waveform_norm(waveform: Waveform) -> f64 {
+    static NORMS: OnceLock<[f64; 4]> = OnceLock::new();
+    let norms = NORMS.get_or_init(|| {
+        let compute = |w: Waveform| -> f64 {
+            let full = build_bandlimited_table_raw(w, MAX_WAVETABLE_HARMONIC);
+            let max_abs = full.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+            if max_abs > 0.0 { 1.0 / max_abs } else { 1.0 }
+        };
+        [
+            1.0,
+            compute(Waveform::Square),
+            compute(Waveform::Sawtooth),
+            compute(Waveform::Triangle),
+        ]
+    });
+    match waveform {
+        Waveform::Sine => norms[0],
+        Waveform::Square => norms[1],
+        Waveform::Sawtooth => norms[2],
+        Waveform::Triangle => norms[3],
+    }
+}
+
+fn build_bandlimited_table(waveform: Waveform, max_k: usize) -> Vec<f64> {
+    let mut table = build_bandlimited_table_raw(waveform, max_k);
+    let norm = builtin_waveform_norm(waveform);
+    if norm != 1.0 {
+        for v in &mut table {
+            *v *= norm;
+        }
+    }
+    table
 }
 
 #[inline]
@@ -1225,7 +1308,11 @@ fn biquad_coeffs(
     sample_rate: f64,
 ) -> (f64, f64, f64, f64, f64) {
     let nyquist = sample_rate * 0.5;
-    let f = freq.clamp(0.0, nyquist);
+    let f = if freq.is_nan() {
+        0.0
+    } else {
+        freq.clamp(0.0, nyquist)
+    };
     let w0 = 2.0 * PI * f / sample_rate;
     let cos_w = w0.cos();
     let sin_w = w0.sin();
@@ -1586,6 +1673,14 @@ pub(super) fn render_graph(
                         let is_const_freq =
                             freq_vals.is_constant() && detune_vals.is_constant();
                         let frac_frames = (start_idx as f64 - start_frame).max(0.0);
+                        let nyquist = 0.5 * sample_rate;
+                        let clamp_osc_freq = |raw: f64| -> f64 {
+                            if raw.is_nan() {
+                                0.0
+                            } else {
+                                raw.clamp(-nyquist, nyquist)
+                            }
+                        };
                         let mut phase = if frac_frames > 0.0 {
                             let f_init = if start_idx > 0 {
                                 let alpha = (start_frame + 0.5 * frac_frames
@@ -1595,23 +1690,23 @@ pub(super) fn render_graph(
                                     + freq_vals.at(start_idx) * alpha;
                                 let dt = detune_vals.at(start_idx - 1) * (1.0 - alpha)
                                     + detune_vals.at(start_idx) * alpha;
-                                fr * 2.0_f64.powf(dt / 1200.0)
+                                clamp_osc_freq(fr * 2.0_f64.powf(dt / 1200.0))
                             } else {
-                                freq_vals.at(0) * 2.0_f64.powf(detune_vals.at(0) / 1200.0)
+                                clamp_osc_freq(
+                                    freq_vals.at(0) * 2.0_f64.powf(detune_vals.at(0) / 1200.0),
+                                )
                             };
-                            if f_init.is_finite() {
-                                (frac_frames * f_init / sample_rate).rem_euclid(1.0)
-                            } else {
-                                0.0
-                            }
+                            (frac_frames * f_init / sample_rate).rem_euclid(1.0)
                         } else {
                             0.0
                         };
                         let mut table_cache: HashMap<usize, Vec<f64>> = HashMap::new();
                         for (i, sample_slot) in ch[start_idx..end_idx].iter_mut().enumerate() {
                             let sample_i = start_idx + i;
-                            let f = freq_vals.at(sample_i)
-                                * 2.0_f64.powf(detune_vals.at(sample_i) / 1200.0);
+                            let f = clamp_osc_freq(
+                                freq_vals.at(sample_i)
+                                    * 2.0_f64.powf(detune_vals.at(sample_i) / 1200.0),
+                            );
                             let abs_f = f.abs();
                             let max_k = max_bandlimited_harmonic(abs_f, sample_rate);
                             let sample = match waveform {
@@ -1722,7 +1817,14 @@ pub(super) fn render_graph(
                                     playback_rate.sample(length, sample_rate, &rendered);
                                 let detune_vals = detune.sample(length, sample_rate, &rendered);
                                 let rate_scale = buf.sample_rate / sample_rate;
+                                let q_init =
+                                    (start_frame.floor() as usize).min(length.saturating_sub(1));
+                                let init_rate = rate_vals.at(q_init)
+                                    * 2.0_f64.powf(detune_vals.at(q_init) / 1200.0);
                                 let mut pos = start_offset.max(0.0) * buf.sample_rate;
+                                if loop_active {
+                                    pos = clamp_initial_loop_pos(pos, init_rate, loop_lo, loop_hi);
+                                }
                                 let mut consumed_samples = 0.0_f64;
                                 let mut entered_loop =
                                     loop_active && pos >= loop_lo && pos < loop_hi;
@@ -1840,11 +1942,24 @@ pub(super) fn render_graph(
                                 if !loop_active && (pos0 < 0.0 || pos0 >= src_len as f64) {
                                     ended_at = Some(start_sec.min(render_dur));
                                 } else if let Some(limit) = max_content_samples {
+                                    let rate_vals =
+                                        playback_rate.sample(length, sample_rate, &rendered);
+                                    let detune_vals =
+                                        detune.sample(length, sample_rate, &rendered);
+                                    let q = (start_frame.floor() as usize)
+                                        .min(length.saturating_sub(1));
                                     let rem_frames = (length as f64 - start_frame).max(0.0);
-                                    let rate0 = playback_rate.base_value
-                                        * 2.0_f64.powf(detune.base_value / 1200.0)
-                                        * (buf.sample_rate / sample_rate);
-                                    if rem_frames * rate0.abs() + 1e-9 >= limit {
+                                    let rate0 = if length > 0 {
+                                        rate_vals.at(q)
+                                            * 2.0_f64.powf(detune_vals.at(q) / 1200.0)
+                                            * (buf.sample_rate / sample_rate)
+                                    } else {
+                                        playback_rate.base_value
+                                            * 2.0_f64.powf(detune.base_value / 1200.0)
+                                            * (buf.sample_rate / sample_rate)
+                                    };
+                                    if rate0.is_finite() && rem_frames * rate0.abs() + 1e-9 >= limit
+                                    {
                                         ended_at = Some(render_dur);
                                     }
                                 }

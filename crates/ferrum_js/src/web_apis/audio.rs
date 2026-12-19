@@ -57,6 +57,7 @@ struct AudioParamData {
     max_value: f64,
     automation_rate: AutomationRate,
     fixed_k_rate: bool,
+    clamp_nominal: bool,
     events: Vec<ParamEvent>,
     inputs: Vec<ObjId>,
 }
@@ -499,6 +500,7 @@ fn param_base_value(rt: &JsRuntime, param_id: ObjId) -> f64 {
     rt.web_audio.params.get(&param_id).map_or(0.0, |p| p.value)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_audio_param(
     rt: &mut JsRuntime,
     ctx_id: ObjId,
@@ -507,6 +509,7 @@ fn make_audio_param(
     max: f64,
     automation_rate: AutomationRate,
     fixed_k_rate: bool,
+    clamp_nominal: bool,
 ) -> ObjId {
     let proto = rt.dom_interfaces.get("AudioParam").copied();
     let param = rt.alloc_obj(proto, ObjectKind::Ordinary);
@@ -520,6 +523,7 @@ fn make_audio_param(
             max_value: max,
             automation_rate,
             fixed_k_rate,
+            clamp_nominal,
             events: Vec::new(),
             inputs: Vec::new(),
         },
@@ -533,16 +537,18 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
         .contexts
         .get(&ctx_id)
         .map_or(24_000.0, |c| f64::from(c.sample_rate) * 0.5);
+    let flt_max = f64::from(f32::MAX);
     let (iface, kind, num_inputs, num_outputs) = match method {
         "createGain" => {
             let gain = make_audio_param(
                 rt,
                 ctx_id,
                 1.0,
-                -3.4028235e38,
-                3.4028235e38,
+                -flt_max,
+                flt_max,
                 AutomationRate::ARate,
                 false,
+                true,
             );
             ("GainNode", NodeKind::Gain { gain }, 1.0, 1.0)
         }
@@ -552,19 +558,21 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
                 rt,
                 ctx_id,
                 1.0,
-                -3.4028235e38,
-                3.4028235e38,
+                -flt_max,
+                flt_max,
                 AutomationRate::KRate,
                 true,
+                false,
             );
             let detune = make_audio_param(
                 rt,
                 ctx_id,
                 0.0,
-                -3.4028235e38,
-                3.4028235e38,
+                -flt_max,
+                flt_max,
                 AutomationRate::KRate,
                 true,
+                false,
             );
             (
                 "AudioBufferSourceNode",
@@ -591,6 +599,7 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
                 nyquist,
                 AutomationRate::ARate,
                 false,
+                false,
             );
             let detune = make_audio_param(
                 rt,
@@ -599,6 +608,7 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
                 -153600.0,
                 153600.0,
                 AutomationRate::ARate,
+                false,
                 false,
             );
             (
@@ -622,6 +632,7 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
                 nyquist,
                 AutomationRate::ARate,
                 false,
+                false,
             );
             let detune = make_audio_param(
                 rt,
@@ -631,15 +642,17 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
                 153600.0,
                 AutomationRate::ARate,
                 false,
+                false,
             );
             let q = make_audio_param(
                 rt,
                 ctx_id,
                 1.0,
-                -3.4028235e38,
-                3.4028235e38,
+                -flt_max,
+                flt_max,
                 AutomationRate::ARate,
                 false,
+                true,
             );
             let gain = make_audio_param(
                 rt,
@@ -649,6 +662,7 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
                 40.0,
                 AutomationRate::ARate,
                 false,
+                true,
             );
             (
                 "BiquadFilterNode",
@@ -671,6 +685,7 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
                 0.0,
                 AutomationRate::KRate,
                 true,
+                true,
             );
             let knee = make_audio_param(
                 rt,
@@ -679,6 +694,7 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
                 0.0,
                 40.0,
                 AutomationRate::KRate,
+                true,
                 true,
             );
             let ratio = make_audio_param(
@@ -689,6 +705,7 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
                 20.0,
                 AutomationRate::KRate,
                 true,
+                true,
             );
             let attack = make_audio_param(
                 rt,
@@ -698,6 +715,7 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
                 1.0,
                 AutomationRate::KRate,
                 true,
+                true,
             );
             let release = make_audio_param(
                 rt,
@@ -706,6 +724,7 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
                 0.0,
                 1.0,
                 AutomationRate::KRate,
+                true,
                 true,
             );
             (
@@ -858,6 +877,7 @@ fn snapshot_param(rt: &JsRuntime, param_id: ObjId) -> ParamSnapshot {
         ParamSnapshot {
             base_value,
             default_value: p.default_value,
+            clamp_range: p.clamp_nominal.then_some((p.min_value, p.max_value)),
             automation_rate: p.automation_rate,
             events: p.events.clone(),
             mod_inputs: p.inputs.clone(),
@@ -866,6 +886,7 @@ fn snapshot_param(rt: &JsRuntime, param_id: ObjId) -> ParamSnapshot {
         ParamSnapshot {
             base_value,
             default_value: base_value,
+            clamp_range: None,
             automation_rate: AutomationRate::ARate,
             events: Vec::new(),
             mod_inputs: Vec::new(),
