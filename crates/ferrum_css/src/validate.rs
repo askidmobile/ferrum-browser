@@ -505,8 +505,16 @@ const LENGTH_UNITS: &[&str] = &[
     "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax", "cm", "mm", "q", "in", "pt", "pc",
 ];
 
+pub(crate) fn is_unitless_zero(tok: &str) -> bool {
+    if is_valid_number(tok).is_none() {
+        return false;
+    }
+    let mantissa = tok.split_once(['e', 'E']).map_or(tok, |(m, _)| m);
+    !mantissa.bytes().any(|b| matches!(b, b'1'..=b'9'))
+}
+
 fn parse_length_or_pct_value(tok: &str) -> Option<(f64, bool)> {
-    if tok == "0" || tok == "+0" || tok == "-0" {
+    if is_unitless_zero(tok) {
         return Some((0.0, false));
     }
     if let Some(num) = tok.strip_suffix('%') {
@@ -985,22 +993,24 @@ fn validate_flex_shorthand(val: &str) -> Option<String> {
             low.as_str(),
             "auto" | "content" | "min-content" | "max-content" | "fit-content"
         ) || is_fit_content_fn(t)
-            || (t != "0" && is_nonneg_length_or_pct(t))
+            || (!is_unitless_zero(t) && is_nonneg_length_or_pct(t))
     };
     // Grammar: <flex-grow> <flex-shrink>? || <flex-basis>
-    // Numbers must be contiguous (`flex: 1 10px 2` is invalid!).
+    // Numbers must be contiguous (`flex: 1 10px 2` is invalid!), and a unitless
+    // zero only counts as `<flex-basis>` when preceded by two flex factors.
     let mut i = 0;
-    let mut saw_nums = false;
+    let mut num_count = 0u8;
     let mut saw_basis = false;
     while i < toks.len() {
         let t = toks[i];
-        if !saw_nums && is_num(t) {
-            saw_nums = true;
+        if num_count == 0 && is_num(t) {
+            num_count = 1;
             i += 1;
             if i < toks.len() && is_num(toks[i]) {
+                num_count = 2;
                 i += 1;
             }
-        } else if !saw_basis && (is_basis(t) || (saw_nums && t == "0")) {
+        } else if !saw_basis && (is_basis(t) || (num_count == 2 && is_unitless_zero(t))) {
             saw_basis = true;
             i += 1;
         } else {
@@ -2238,6 +2248,30 @@ mod tests {
             "grid-template-columns: [--start] 40px [--end]; grid-column: --start / --end",
         );
         assert_eq!(grid_decls.len(), 2);
+
+        // Decimal and scientific unitless zero spellings are valid `<length>` values.
+        for zero in ["0", "+0", "-0", "0.0", "+0.0", "-0.0", ".0", "00.00", "0e0", "0.0e+5"] {
+            assert!(
+                validate_property_value("flex-basis", zero).is_some(),
+                "expected valid unitless zero {zero}"
+            );
+            assert!(
+                validate_property_value("flex", &format!("1 1 {zero}")).is_some(),
+                "expected valid flex basis zero {zero}"
+            );
+            assert!(
+                validate_property_value("grid-template-columns", &format!("{zero} 1fr")).is_some(),
+                "expected valid grid track zero {zero}"
+            );
+        }
+        assert!(validate_property_value("flex-basis", "0.").is_none());
+        assert!(validate_property_value("flex-basis", "1e-1000").is_none());
+        assert!(validate_property_value("flex", "1 10px 0.0").is_none());
+        assert!(validate_property_value("flex", "0.0 1 2").is_none());
+        let zero_decls = crate::parse_declarations(
+            "flex-basis: 0.0; flex: 1 1 0.0; grid-template-columns: 0.0 1fr",
+        );
+        assert_eq!(zero_decls.len(), 3);
     }
 
     #[test]

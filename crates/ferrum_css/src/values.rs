@@ -496,7 +496,7 @@ pub fn parse_px(raw: &str, ctx: UnitContext) -> Option<f32> {
 
 fn parse_single_dim(s: &str, ctx: UnitContext) -> Option<LengthVal> {
     let s = s.trim();
-    if s == "0" || s == "0.0" || s == "-0" {
+    if crate::validate::is_unitless_zero(s) {
         return Some(LengthVal::Px(0.0));
     }
     if let Some(v) = s.strip_suffix('%') {

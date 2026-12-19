@@ -149,6 +149,7 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         return true;
     }
     old.display == new.display
+        && old.original_display_inline == new.original_display_inline
         && old.box_sizing == new.box_sizing
         && old.position == new.position
         && old.top == new.top
@@ -3528,6 +3529,10 @@ fn layout_block_and_inline_children(
                         cur_y: &mut f32,
                         prev_mb: &mut f32,
                         has_prev: &mut bool,
+                        left_fb: &mut f32,
+                        right_fb: &mut f32,
+                        left_fx: &mut f32,
+                        right_fx: &mut f32,
                         last: bool| {
         let before = std::mem::take(&mut first_batch) && generated::part(&ln.style, true).is_some();
         let after = last && generated::part(&ln.style, false).is_some();
@@ -3547,6 +3552,7 @@ fn layout_block_and_inline_children(
             return;
         }
         let allow_first_line = !*has_prev;
+        let before_children = ln.children.len();
         let used_h = layout_inline_flow_items_ex(
             ctx,
             ln,
@@ -3559,7 +3565,37 @@ fn layout_block_and_inline_children(
             after,
             allow_first_line,
         );
+        let mut emitted_float = false;
+        for fc in &ln.children[before_children..] {
+            if fc.style.float == FloatMode::None {
+                continue;
+            }
+            emitted_float = true;
+            let fmb = fc.dims.margin_box();
+            let fy_top = fmb.y - cy;
+            let fy_bot = (fmb.y + fmb.height) - cy;
+            if fc.style.float == FloatMode::Left {
+                let fx_right = (fmb.x + fmb.width - cx).max(0.0);
+                if fy_top >= *left_fb - 0.5 {
+                    *left_fx = fx_right;
+                } else if fy_bot > *left_fb - 0.5 {
+                    *left_fx = (*left_fx).max(fx_right);
+                }
+                *left_fb = (*left_fb).max(fy_bot);
+            } else if fc.style.float == FloatMode::Right {
+                let fx_left = (fmb.x - cx).max(0.0);
+                if fy_top >= *right_fb - 0.5 {
+                    *right_fx = fx_left;
+                } else if fy_bot > *right_fb - 0.5 {
+                    *right_fx = (*right_fx).min(fx_left);
+                }
+                *right_fb = (*right_fb).max(fy_bot);
+            }
+        }
         if used_h == 0.0 {
+            if emitted_float {
+                *has_prev = true;
+            }
             return;
         }
         *cur_y += used_h;
@@ -3612,6 +3648,10 @@ fn layout_block_and_inline_children(
                     &mut cursor_y,
                     &mut prev_margin_bottom,
                     &mut has_prev_block,
+                    &mut left_float_bottom,
+                    &mut right_float_bottom,
+                    &mut left_float_x,
+                    &mut right_float_x,
                     false,
                 );
                 let clear_target = match p_st.clear {
@@ -3690,6 +3730,10 @@ fn layout_block_and_inline_children(
                 &mut cursor_y,
                 &mut prev_margin_bottom,
                 &mut has_prev_block,
+                &mut left_float_bottom,
+                &mut right_float_bottom,
+                &mut left_float_x,
+                &mut right_float_x,
                 false,
             );
             let mut run = vec![child_id];
@@ -3807,6 +3851,10 @@ fn layout_block_and_inline_children(
             &mut cursor_y,
             &mut prev_margin_bottom,
             &mut has_prev_block,
+            &mut left_float_bottom,
+            &mut right_float_bottom,
+            &mut left_float_x,
+            &mut right_float_x,
             false,
         );
 
@@ -4033,6 +4081,10 @@ fn layout_block_and_inline_children(
         &mut cursor_y,
         &mut prev_margin_bottom,
         &mut has_prev_block,
+        &mut left_float_bottom,
+        &mut right_float_bottom,
+        &mut left_float_x,
+        &mut right_float_x,
         true,
     );
 
@@ -4752,6 +4804,7 @@ fn layout_inline_flow_items_ex(
         start_x,
         start_y,
         avail_w,
+        pos_cb,
         columns,
         allow_first_line,
     )
@@ -4768,8 +4821,9 @@ fn layout_inline_atoms(
     avail_w: f32,
     columns: Option<multicol::Columns>,
 ) -> f32 {
+    let pos_cb = parent.dims.content;
     layout_inline_atoms_ex(
-        ctx, parent, parent_dom, atoms, start_x, start_y, avail_w, columns, true,
+        ctx, parent, parent_dom, atoms, start_x, start_y, avail_w, pos_cb, columns, true,
     )
 }
 
@@ -4782,6 +4836,7 @@ fn layout_inline_atoms_ex(
     start_x: f32,
     start_y: f32,
     avail_w: f32,
+    pos_cb: Rect,
     columns: Option<multicol::Columns>,
     allow_first_line: bool,
 ) -> f32 {
@@ -4801,16 +4856,17 @@ fn layout_inline_atoms_ex(
     let align = parent.style.text_align.physical(parent.style.direction_rtl);
 
     // Floats shorten only the lines that overlap their margin box. Re-evaluate
-    // the available interval after each line, including explicit line breaks.
-    let floats: Vec<_> = parent.children.iter()
+    // the available interval after each line, including explicit line breaks
+    // and floated `::first-letter` drop caps placed during line 0.
+    let mut floats: Vec<(FloatMode, Rect)> = parent.children.iter()
         .filter(|n| n.style.float != FloatMode::None)
         .map(|n| (n.style.float, n.dims.margin_box()))
         .filter(|(_, r)| r.bottom() > start_y)
         .collect();
-    let band = |mut y: f32, min_width: f32| {
+    let float_band = |floats: &[(FloatMode, Rect)], mut y: f32, min_width: f32| {
         loop {
             let (mut x, mut end, mut bottom) = (start_x, start_x + avail_w, f32::INFINITY);
-            for &(side, r) in &floats {
+            for &(side, r) in floats {
                 if r.y > y + 0.01 || r.bottom() <= y + 0.01 { continue; }
                 if side == FloatMode::Left {
                     x = x.max(r.x + r.width);
@@ -4889,9 +4945,8 @@ fn layout_inline_atoms_ex(
         .then(|| parent.style.first_letter.as_deref())
         .flatten();
     let mut applied_first_letter = false;
-    let mut first_letter_right_idx: Option<usize> = None;
 
-    let mut area = band(start_y, 1.);
+    let mut area = float_band(&floats, start_y, 1.);
     let mut lines = Vec::new();
     let mut cur_line: Vec<PlacedItem> = Vec::new();
     // These markers have no width, baseline or break opportunity. Record
@@ -4906,7 +4961,8 @@ fn layout_inline_atoms_ex(
         .unwrap_or(strut);
     let mut metrics = first_line_strut.metrics();
 
-    let finish_line = |lines: &mut Vec<Line>,
+    let finish_line = |floats: &[(FloatMode, Rect)],
+                       lines: &mut Vec<Line>,
                        area: &mut (f32, f32, f32),
                        cur: &mut Vec<PlacedItem>,
                        pen_x: &mut f32,
@@ -4923,7 +4979,7 @@ fn layout_inline_atoms_ex(
             bidi_reordered: false,
             hard_break_after,
         });
-        *area = band(area.0 + height, 1.);
+        *area = float_band(floats, area.0 + height, 1.);
         *pen_x = 0.0;
         *pending_sp = 0.0;
         *metrics = strut.metrics();
@@ -4943,6 +4999,7 @@ fn layout_inline_atoms_ex(
             }
             InlineAtom::LineBreak => {
                 finish_line(
+                    &floats,
                     &mut lines,
                     &mut area,
                     &mut cur_line,
@@ -5015,6 +5072,7 @@ fn layout_inline_atoms_ex(
                 };
                 if !no_break_before && !cur_line.is_empty() && pen_x + sp + eff_w > area.2 + 0.5 {
                     finish_line(
+                        &floats,
                         &mut lines,
                         &mut area,
                         &mut cur_line,
@@ -5045,106 +5103,182 @@ fn layout_inline_atoms_ex(
                     let split_at = ferrum_render::text::grapheme_boundaries(&text)
                         .nth(1)
                         .unwrap_or(text.len());
-                    let mut first_style = style.clone();
-                    let mut first_bg = inline_bg;
-                    apply_typographic_pseudo(
-                        &mut first_style,
-                        &mut first_bg,
-                        &parent.style,
-                        fl,
-                        false,
-                    );
                     let first_raw = &text[..split_at];
-                    let first_text = if fl.text_transform != parent.style.text_transform {
-                        apply_text_transform(first_raw, fl.text_transform).into_owned()
-                    } else {
-                        first_raw.to_owned()
-                    };
-                    let first_w = ctx.fonts.measure_style(&first_text, &first_style);
-                    let first_asc = Strut::new(ctx.fonts, &first_style).baseline;
-                    let first_lh = first_style.line_height;
-                    let total_w = if split_at < text.len() {
-                        first_w + ctx.fonts.measure_style(&text[split_at..], &style)
-                    } else {
-                        first_w
-                    };
-                    if cur_line.is_empty() && total_w > area.2 && !floats.is_empty() {
-                        area = band(area.0, total_w);
-                    }
-                    let first_vert = if style_node == parent_dom
-                        || no_inline_box
-                        || first_style.display == Display::Contents
-                    {
-                        Placement::Baseline(first_asc)
-                    } else {
-                        active_strut.position(&first_style, first_asc, first_lh)
-                    };
-                    if !no_inline_box {
-                        metrics.include(first_vert, first_lh);
-                    }
-                    let first_x = pen_x;
-                    pen_x += first_w;
-                    if fl.float == FloatMode::Right {
-                        first_letter_right_idx = Some(cur_line.len());
-                    }
-                    cur_line.push(PlacedItem {
-                        x_rel: first_x,
-                        vertical: first_vert,
-                        atom: InlineAtom::Word {
-                            text_node,
-                            style_node,
-                            style: first_style,
-                            text: first_text,
-                            width: first_w,
-                            ascent: first_asc,
-                            line_h: first_lh,
-                            leading_space,
-                            inline_bg: first_bg,
-                            no_inline_box,
-                        },
-                        space_before: had_space,
-                        rtl_level: false,
-                    });
-                    if split_at < text.len() {
-                        let rest_text = text[split_at..].to_owned();
-                        let rest_w = ctx.fonts.measure_style(&rest_text, &style);
-                        let rest_vert = if style_node == parent_dom
-                            || no_inline_box
-                            || style.display == Display::Contents
+                    if fl.float != FloatMode::None {
+                        // CSS Pseudo-Elements 4 §2.2 / CSS 2.1 §9.5: floated `::first-letter`
+                        // forms an out-of-flow float box outside line 0's metrics, adding an
+                        // exclusion band so line 0 and subsequent lines wrap alongside it.
+                        let mut float_style = fl.clone();
+                        if float_style.color == parent.style.color {
+                            float_style.color = style.color;
+                        }
+                        if float_style.font_weight == parent.style.font_weight {
+                            float_style.font_weight = style.font_weight;
+                        }
+                        if float_style.italic == parent.style.italic {
+                            float_style.italic = style.italic;
+                        }
+                        if (float_style.font_size - parent.style.font_size).abs() <= 0.01 {
+                            float_style.font_size = style.font_size;
+                            if (float_style.line_height - parent.style.line_height).abs() <= 0.01 {
+                                float_style.line_height = style.line_height;
+                            }
+                        }
+                        if float_style.font_family == parent.style.font_family {
+                            float_style.font_family = style.font_family.clone();
+                        }
+                        if float_style.letter_spacing == parent.style.letter_spacing {
+                            float_style.letter_spacing = style.letter_spacing;
+                        }
+                        if float_style.visibility_hidden == parent.style.visibility_hidden {
+                            float_style.visibility_hidden = style.visibility_hidden;
+                        }
+                        if !float_style.underline && style.underline {
+                            float_style.underline = true;
+                        }
+                        if !float_style.line_through && style.line_through {
+                            float_style.line_through = true;
+                        }
+                        if float_style.text_transform == parent.style.text_transform {
+                            float_style.text_transform = TextTransform::None;
+                        }
+                        let (fpad, fbdr, fmar) = resolve_edges(&float_style, avail_w);
+                        let f_vis = apply_text_transform(first_raw, float_style.text_transform);
+                        let f_text_w = ctx.fonts.measure_style(&f_vis, &float_style);
+                        let f_edges = fpad.horizontal() + fbdr.horizontal() + fmar.horizontal();
+                        let f_fit = if float_style.width.is_auto()
+                            && !float_style.width_intrinsic.is_intrinsic()
                         {
-                            Placement::Baseline(ascent)
+                            Some(f_text_w + f_edges)
                         } else {
-                            active_strut.position(&style, ascent, line_h)
+                            None
+                        };
+                        let mut fbox = generated::layout_block_pseudo(
+                            ctx,
+                            parent_dom,
+                            &float_style,
+                            first_raw,
+                            start_x,
+                            area.0,
+                            avail_w,
+                            pos_cb,
+                            f_fit,
+                        );
+                        let fmb = fbox.dims.margin_box();
+                        let (fy, band_x, band_w) = float_band(&floats, area.0, fmb.width);
+                        let target_x = if float_style.float == FloatMode::Left {
+                            band_x
+                        } else {
+                            (band_x + band_w - fmb.width).max(band_x)
+                        };
+                        fbox.translate_subtree(target_x - fmb.x, fy - fmb.y);
+                        let placed_mb = fbox.dims.margin_box();
+                        floats.push((float_style.float, placed_mb));
+                        parent.children.push(fbox);
+                        area = float_band(&floats, area.0, 1.);
+                        if split_at >= text.len() {
+                            continue;
+                        }
+                        text = text[split_at..].to_owned();
+                        width = ctx.fonts.measure_style(&text, &style);
+                    } else {
+                        let mut first_style = style.clone();
+                        let mut first_bg = inline_bg;
+                        apply_typographic_pseudo(
+                            &mut first_style,
+                            &mut first_bg,
+                            &parent.style,
+                            fl,
+                            false,
+                        );
+                        let first_text = if fl.text_transform != parent.style.text_transform {
+                            apply_text_transform(first_raw, fl.text_transform).into_owned()
+                        } else {
+                            first_raw.to_owned()
+                        };
+                        let first_w = ctx.fonts.measure_style(&first_text, &first_style);
+                        let first_asc = Strut::new(ctx.fonts, &first_style).baseline;
+                        let first_lh = first_style.line_height;
+                        let total_w = if split_at < text.len() {
+                            first_w + ctx.fonts.measure_style(&text[split_at..], &style)
+                        } else {
+                            first_w
+                        };
+                        if cur_line.is_empty() && total_w > area.2 && !floats.is_empty() {
+                            area = float_band(&floats, area.0, total_w);
+                        }
+                        let first_vert = if style_node == parent_dom
+                            || no_inline_box
+                            || first_style.display == Display::Contents
+                        {
+                            Placement::Baseline(first_asc)
+                        } else {
+                            active_strut.position(&first_style, first_asc, first_lh)
                         };
                         if !no_inline_box {
-                            metrics.include(rest_vert, line_h);
+                            metrics.include(first_vert, first_lh);
                         }
-                        let rest_x = pen_x;
-                        pen_x += rest_w;
+                        let first_x = pen_x;
+                        pen_x += first_w;
                         cur_line.push(PlacedItem {
-                            x_rel: rest_x,
-                            vertical: rest_vert,
+                            x_rel: first_x,
+                            vertical: first_vert,
                             atom: InlineAtom::Word {
                                 text_node,
                                 style_node,
-                                style,
-                                text: rest_text,
-                                width: rest_w,
-                                ascent,
-                                line_h,
-                                leading_space: 0.0,
-                                inline_bg,
+                                style: first_style,
+                                text: first_text,
+                                width: first_w,
+                                ascent: first_asc,
+                                line_h: first_lh,
+                                leading_space,
+                                inline_bg: first_bg,
                                 no_inline_box,
                             },
-                            space_before: false,
+                            space_before: had_space,
                             rtl_level: false,
                         });
+                        if split_at < text.len() {
+                            let rest_text = text[split_at..].to_owned();
+                            let rest_w = ctx.fonts.measure_style(&rest_text, &style);
+                            let rest_vert = if style_node == parent_dom
+                                || no_inline_box
+                                || style.display == Display::Contents
+                            {
+                                Placement::Baseline(ascent)
+                            } else {
+                                active_strut.position(&style, ascent, line_h)
+                            };
+                            if !no_inline_box {
+                                metrics.include(rest_vert, line_h);
+                            }
+                            let rest_x = pen_x;
+                            pen_x += rest_w;
+                            cur_line.push(PlacedItem {
+                                x_rel: rest_x,
+                                vertical: rest_vert,
+                                atom: InlineAtom::Word {
+                                    text_node,
+                                    style_node,
+                                    style,
+                                    text: rest_text,
+                                    width: rest_w,
+                                    ascent,
+                                    line_h,
+                                    leading_space: 0.0,
+                                    inline_bg,
+                                    no_inline_box,
+                                },
+                                space_before: false,
+                                rtl_level: false,
+                            });
+                        }
+                        continue;
                     }
-                    continue;
                 }
 
                 if cur_line.is_empty() && width > area.2 && !floats.is_empty() {
-                    area = band(area.0, width);
+                    area = float_band(&floats, area.0, width);
                 }
                 let vertical = if style_node == parent_dom
                     || no_inline_box
@@ -5179,12 +5313,16 @@ fn layout_inline_atoms_ex(
                 });
             }
             InlineAtom::AtomicBox(b) => {
+                if lines.is_empty() {
+                    applied_first_letter = true;
+                }
                 let had_space = had_break || pending_space > 0.0;
                 had_break = false;
                 let mb = b.dims.margin_box();
                 let sp = if cur_line.is_empty() { 0.0 } else { pending_space };
                 if !nowrap && !cur_line.is_empty() && pen_x + sp + mb.width > area.2 + 0.5 {
                     finish_line(
+                        &floats,
                         &mut lines,
                         &mut area,
                         &mut cur_line,
@@ -5198,7 +5336,7 @@ fn layout_inline_atoms_ex(
                 }
                 pending_space = 0.0;
                 if cur_line.is_empty() && mb.width > area.2 && !floats.is_empty() {
-                    area = band(area.0, mb.width);
+                    area = float_band(&floats, area.0, mb.width);
                 }
                 let vertical = strut.position(&b.style, line_box::atomic_baseline(&b), mb.height);
                 metrics.include(vertical, mb.height);
@@ -5804,19 +5942,6 @@ fn layout_inline_atoms_ex(
                 }
             }
         }
-    }
-
-    if let Some(word_idx) = first_letter_right_idx
-        && let Some(first_line_box) = lines.first_mut()
-        && first_line_box.items.len() > word_idx + 1
-    {
-        let fl_w = atom_width(&first_line_box.items[word_idx].atom);
-        let fl_x = first_line_box.items[word_idx].x_rel;
-        for placed in &mut first_line_box.items[word_idx + 1..] {
-            placed.x_rel -= fl_w;
-        }
-        let target_x = (first_line_box.width - fl_w).max(fl_x);
-        first_line_box.items[word_idx].x_rel = target_x;
     }
 
     let mut line_y = start_y;
@@ -7178,6 +7303,142 @@ mod overlay_and_scroll_tests {
         }));
         assert!(is_paint_only_change(&with_ap, &with_ap.clone()));
         assert!(!is_paint_only_change(&base[&a], &with_ap));
+
+        // Changing a `position: absolute` element between `display: inline` and `display: block`
+        // keeps computed `display == Block`, but flips `original_display_inline` and must trigger relayout.
+        let doc2 = ferrum_html::parse_html("<!doctype html><div>text<span id='abs'>x</span></div>");
+        let sheet2 = parse_stylesheet(
+            "#abs { position: absolute; display: inline; top: 0; } #abs:hover { display: block; }",
+        );
+        let abs = doc2.get_element_by_id("abs").unwrap();
+        let before_hover = compute_styles(&doc2, std::slice::from_ref(&sheet2), vp, &InteractionState::default());
+        let mut hovered_abs = InteractionState::default();
+        hovered_abs.hovered.insert(abs);
+        let after_hover = compute_styles(&doc2, std::slice::from_ref(&sheet2), vp, &hovered_abs);
+        assert_eq!(before_hover[&abs].display, Display::Block);
+        assert_eq!(after_hover[&abs].display, Display::Block);
+        assert!(before_hover[&abs].original_display_inline);
+        assert!(!after_hover[&abs].original_display_inline);
+        assert!(
+            !is_paint_only_change(&before_hover[&abs], &after_hover[&abs]),
+            "pre-blockification display change on abspos element must trigger relayout"
+        );
+    }
+
+    #[test]
+    fn floated_first_letter_exposes_float_exclusion_outside_line_metrics() {
+        let (doc, tree) = layout_for(
+            r#"<p id="p">Hello world wrapping beside drop cap and then continuing underneath on later lines once past float height</p>
+               <p id="bfc">A</p>
+               <p id="rf">Right float first letter text wraps beside right drop cap cleanly</p>"#,
+            "body{margin:0;font:16px/20px monospace}
+             #p{width:220px;margin:0}
+             #p::first-letter{float:left;font-size:60px;line-height:60px;margin-right:8px}
+             #bfc{display:flow-root;width:220px;margin:0}
+             #bfc::first-letter{float:left;font-size:60px;line-height:60px}
+             #rf{width:220px;margin:0}
+             #rf::first-letter{float:right;font-size:60px;line-height:60px;margin-left:8px}",
+            400.0,
+            400.0,
+        );
+        fn find_node<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a LayoutNode> {
+            if node.dom_node == Some(id) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|c| find_node(c, id))
+        }
+
+        let p_id = doc.get_element_by_id("p").unwrap();
+        let p_node = find_node(&tree.root, p_id).expect("p layout node");
+        let drop_cap = p_node
+            .children
+            .iter()
+            .find(|c| c.style.float == FloatMode::Left)
+            .expect("floated ::first-letter box");
+        let cap_mb = drop_cap.dims.margin_box();
+        assert!(cap_mb.height >= 59.0, "drop cap height should be ~60px, got {}", cap_mb.height);
+        assert_eq!(drop_cap.text_runs.len(), 1);
+        assert_eq!(drop_cap.text_runs[0].text, "H");
+
+        // Remaining text starts with "ello" on line 0 beside the float at normal 20px line height.
+        let first_run = p_node.text_runs.first().expect("first inline text run");
+        assert_eq!(first_run.text, "ello");
+        assert!(
+            first_run.rect.x >= cap_mb.right() - 0.5,
+            "line 0 should start after drop cap right edge ({}), got {}",
+            cap_mb.right(),
+            first_run.rect.x
+        );
+        assert!(
+            first_run.rect.height <= 20.5,
+            "line 0 must keep normal 20px height instead of 60px drop cap height, got {}",
+            first_run.rect.height
+        );
+
+        // Second line must start at ~20px (beside the 60px drop cap), NOT below 60px!
+        let line1_run = p_node
+            .text_runs
+            .iter()
+            .find(|r| r.rect.y > first_run.rect.y + 10.0)
+            .expect("second wrapped line");
+        assert!(
+            line1_run.rect.y < cap_mb.bottom() - 10.0,
+            "line 1 (y={}) must sit beside drop cap (bottom={})",
+            line1_run.rect.y,
+            cap_mb.bottom()
+        );
+        assert!(
+            line1_run.rect.x >= cap_mb.right() - 0.5,
+            "line 1 (x={}) must wrap beside drop cap (right={})",
+            line1_run.rect.x,
+            cap_mb.right()
+        );
+
+        // Once below the 60px drop cap, lines return to the left edge `p_node.dims.content.x`.
+        let below_run = p_node
+            .text_runs
+            .iter()
+            .find(|r| r.rect.y >= cap_mb.bottom() - 0.5)
+            .expect("line below drop cap");
+        assert!(
+            (below_run.rect.x - p_node.dims.content.x).abs() < 0.5,
+            "lines below drop cap should return to left edge {}, got {}",
+            p_node.dims.content.x,
+            below_run.rect.x
+        );
+
+        // Single-letter BFC (`display: flow-root`) must enclose its floated `::first-letter`.
+        let bfc_id = doc.get_element_by_id("bfc").unwrap();
+        assert!(
+            tree.node_bounds[&bfc_id].height >= 59.0,
+            "BFC must enclose single-letter floated ::first-letter, got {}",
+            tree.node_bounds[&bfc_id].height
+        );
+
+        // `float: right` ::first-letter creates a right float box aligned to the right edge.
+        let rf_id = doc.get_element_by_id("rf").unwrap();
+        let rf_node = find_node(&tree.root, rf_id).expect("rf layout node");
+        let rcap = rf_node
+            .children
+            .iter()
+            .find(|c| c.style.float == FloatMode::Right)
+            .expect("right-floated ::first-letter box");
+        let rmb = rcap.dims.margin_box();
+        assert!(
+            (rmb.right() - rf_node.dims.content.right()).abs() < 1.0,
+            "right drop cap right edge ({}) should align with container right ({})",
+            rmb.right(),
+            rf_node.dims.content.right()
+        );
+        assert!(
+            rf_node
+                .text_runs
+                .iter()
+                .filter(|r| r.rect.y < rmb.bottom() - 0.5)
+                .all(|r| r.rect.right() <= rmb.x + 1.0),
+            "lines beside right drop cap must stay left of {}",
+            rmb.x
+        );
     }
 
     #[test]
