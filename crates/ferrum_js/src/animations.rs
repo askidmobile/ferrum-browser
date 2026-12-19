@@ -598,6 +598,15 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
         }
     }
     // 1. Display / visibility / zero-opacity check (self and ancestors).
+    let target_is_svg = rt
+        .doc
+        .as_element(target)
+        .is_some_and(|el| el.namespace == ferrum_html::Namespace::Svg);
+    let mut svg_ref_candidate = target_is_svg
+        && rt
+            .doc
+            .as_element(target)
+            .is_some_and(|el| el.get_attr("id").is_some_and(|v| !v.is_empty()));
     let mut anc = rt.doc.nodes[target.0].parent;
     let mut svg_root = None;
     let mut in_svg_defs = false;
@@ -612,23 +621,44 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
         if let Some(el) = rt.doc.as_element(p) {
             if el.tag_name == "svg" {
                 svg_root = Some(p);
-            } else if el.tag_name == "defs" {
-                in_svg_defs = true;
+                if target_is_svg && el.get_attr("id").is_some_and(|v| !v.is_empty()) {
+                    svg_ref_candidate = true;
+                }
+            } else if el.namespace == ferrum_html::Namespace::Svg {
+                if matches!(
+                    el.tag_name.as_str(),
+                    "defs"
+                        | "symbol"
+                        | "clippath"
+                        | "mask"
+                        | "pattern"
+                        | "lineargradient"
+                        | "radialgradient"
+                        | "filter"
+                        | "marker"
+                ) {
+                    in_svg_defs = true;
+                }
+                if target_is_svg && el.get_attr("id").is_some_and(|v| !v.is_empty()) {
+                    svg_ref_candidate = true;
+                }
             }
         }
         if let Some(ps) = rt.view.styles.get(&p) {
-            if ps.display == ferrum_css::Display::None && !in_svg_defs {
+            if ps.display == ferrum_css::Display::None && !in_svg_defs && !svg_ref_candidate {
                 anc_display_none = true;
             }
-            if ps.opacity <= 0.001 && !in_svg_defs {
+            if ps.opacity <= 0.001 && !in_svg_defs && !svg_ref_candidate {
                 anc_opacity_zero = true;
             }
         }
         anc = rt.doc.nodes.get(p.0).and_then(|n| n.parent);
     }
-    // Elements inside `<svg><defs>` may be referenced from a visible `<svg>` via
-    // `<use href="#id">` or `url(#id)`: never cull them based on ancestor/host hiding.
-    if in_svg_defs {
+    // Elements inside SVG resource containers (`<defs>`, `<symbol>`, etc.) or
+    // any SVG-namespace target whose self or SVG ancestor carries an `id` may
+    // be rendered onscreen via `<use href="#id">` / `url(#id)` independently of
+    // its source SVG's bounds or ancestor visibility.
+    if in_svg_defs || svg_ref_candidate {
         return false;
     }
     if style.display == ferrum_css::Display::None || anc_display_none {

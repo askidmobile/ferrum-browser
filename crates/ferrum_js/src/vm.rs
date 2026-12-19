@@ -2949,6 +2949,10 @@ impl JsRuntime {
                 let worker_deadline = (self.now_ms() + 1.5).min(frame_cap.max(self.now_ms() + 0.5));
                 dispatch!(crate::workers::tick_budgeted(self, worker_deadline, 8));
             }
+            if self.realtime.busy() && !crate::interrupt::yield_requested() {
+                let rt_deadline = (self.now_ms() + 1.5).min(frame_cap.max(self.now_ms() + 0.5));
+                dispatch!(crate::realtime::tick_budgeted(self, rt_deadline, 8));
+            }
             if self.requests.busy() && !crate::interrupt::yield_requested() {
                 let bg_deadline = (self.now_ms() + 1.5).min(frame_cap.max(self.now_ms() + 0.5));
                 let prev_inner = self.scroll_deadline;
@@ -3110,6 +3114,10 @@ impl JsRuntime {
 
     pub fn has_busy_workers(&self) -> bool {
         self.workers.busy()
+    }
+
+    pub fn has_live_realtime(&self) -> bool {
+        self.realtime.busy()
     }
 
     /// Returns the remaining duration until the earliest pending JS timer fires,

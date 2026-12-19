@@ -3991,6 +3991,7 @@ impl Tab {
             || self.js.as_ref().is_some_and(|js| {
                 js.has_pending_requests()
                     || js.has_busy_workers()
+                    || js.has_live_realtime()
                     || js
                         .next_timer_delay()
                         .is_some_and(|d| d <= std::time::Duration::from_millis(60))
@@ -4359,13 +4360,19 @@ impl Tab {
                 if !animated_svg_roots.contains(&root) {
                     animated_svg_roots.push(root);
                 }
-                if nid != root
-                    && js
-                        .doc
-                        .as_element(nid)
-                        .is_some_and(|el| el.get_attr("id").is_some())
-                {
-                    has_svg_id_target = true;
+                let mut cur = Some(nid);
+                while let Some(c) = cur {
+                    if js.doc.as_element(c).is_some_and(|el| {
+                        el.namespace == ferrum_html::Namespace::Svg
+                            && el.get_attr("id").is_some_and(|v| !v.is_empty())
+                    }) {
+                        has_svg_id_target = true;
+                        break;
+                    }
+                    if c == root {
+                        break;
+                    }
+                    cur = js.doc.nodes.get(c.0).and_then(|n| n.parent);
                 }
             }
         }
@@ -11936,5 +11943,145 @@ mod scroll_blit_tests {
             0xFF_FF_FF_FF,
             "stroke-opacity: 0 must evict cached SVG raster and hide outer stroke"
         );
+    }
+
+    #[test]
+    fn offscreen_referenced_svg_shape_outside_defs_animates_onscreen_use_instance() {
+        let html = r##"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff;height:3000px;}
+            @keyframes pulsefill { 0% { fill: rgb(255, 0, 0); } 100% { fill: rgb(0, 0, 255); } }
+            #src_svg{position:absolute;left:0;top:2400px;width:60px;height:60px;}
+            #icon{animation:pulsefill 1000ms linear infinite;}
+            #dst_svg{position:absolute;left:0;top:0;width:60px;height:60px;}
+        </style></head><body>
+            <svg id="dst_svg" viewBox="0 0 60 60"><use href="#icon"/></svg>
+            <svg id="src_svg" viewBox="0 0 60 60"><path id="icon" d="M0 0 H60 V60 H0 Z"/></svg>
+        </body></html>"##;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/svg-use-outside-defs").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 120.0, height: 120.0 };
+        let mut tab = Tab::empty(92, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(120, 120);
+        let mut ref_p = Painter::new(120, 120);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let px0 = fast_p.pixels[30 * 120 + 30];
+
+        std::thread::sleep(std::time::Duration::from_millis(160));
+        tab.js.as_mut().unwrap().acknowledge_animation();
+        let _ = tab.tick_input(&mut storage);
+        assert!(
+            tab.js.as_ref().unwrap().animation_changed(),
+            "animated <path id='icon'> outside <defs> inside an offscreen <svg> must NOT be culled"
+        );
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let px1 = fast_p.pixels[30 * 120 + 30];
+        assert_ne!(
+            px0, px1,
+            "onscreen <use href='#icon'> must repaint with updated animated fill ({px0:#x} -> {px1:#x})"
+        );
+        tab.svg_cache.clear();
+        tab.svg_cache_fingerprints.clear();
+        tab.retained_scroll_bufs.clear();
+        tab.paint(&mut ref_p, &mut fonts, vp, false);
+        assert_eq!(
+            fast_p.pixels, ref_p.pixels,
+            "onscreen <use> cached raster must match fresh full paint bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn realtime_eventsource_connects_and_delivers_during_sustained_scroll_ticks() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /events ") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\ndata: ping1\n\ndata: ping2\n\n",
+                    );
+                    let _ = stream.flush();
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    break;
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+                html,body{{margin:0;padding:0;height:6000px;background:#fff;}}
+            </style></head><body><script>
+                window.__opened = 0;
+                window.__msgs = [];
+                const es = new EventSource('http://{addr}/events');
+                es.onopen = () => {{ window.__opened++; }};
+                es.onmessage = e => {{
+                    window.__msgs.push(e.data);
+                    if (window.__msgs.length >= 2) es.close();
+                }};
+            </script></body></html>"#
+        );
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse(&format!("http://{addr}/")).unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 400.0, height: 300.0 };
+        let mut tab = Tab::empty(93, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html, None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        tab.ensure_layout(&mut fonts);
+
+        let read_str = |tab: &mut Tab, expr: &str| -> String {
+            let js = tab.js.as_mut().unwrap();
+            let v = js.eval_script(expr).unwrap();
+            js.val_to_string(&v)
+        };
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(3) {
+            tab.scroll_at(vp, 100.0, 100.0, 0.0, 20.0);
+            let _ = tab.tick_input(&mut storage);
+            if read_str(&mut tab, "window.__msgs.join(',')") == "ping1,ping2" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        let console: Vec<String> = tab
+            .js
+            .as_ref()
+            .unwrap()
+            .console
+            .iter()
+            .map(|c| c.text.clone())
+            .collect();
+        let state = read_str(&mut tab, "String(es.readyState)");
+        let msgs = read_str(&mut tab, "window.__msgs.join(',')");
+        let opened = read_str(&mut tab, "String(window.__opened)");
+        assert_eq!(
+            opened,
+            "1",
+            "EventSource must open during sustained scroll ticks (readyState={state}, msgs={msgs:?}, console={console:?})"
+        );
+        assert_eq!(
+            msgs,
+            "ping1,ping2",
+            "EventSource must deliver live SSE messages during sustained scroll ticks"
+        );
+        let _ = server.join();
     }
 }
