@@ -1889,6 +1889,7 @@ pub(super) fn render_graph(
                 q,
                 gain,
             } => {
+                const TAIL_STATE_EPS: f64 = 1e-38;
                 let mut sig = mix_inputs(node, &rendered, length);
                 let freq_vals = frequency.sample(length, sample_rate, &rendered);
                 let detune_vals = detune.sample(length, sample_rate, &rendered);
@@ -1908,27 +1909,79 @@ pub(super) fn render_graph(
                 } else {
                     (1.0, 0.0, 0.0, 0.0, 0.0)
                 };
-                let mut z1 = vec![0.0_f64; sig.channels.len()];
-                let mut z2 = vec![0.0_f64; sig.channels.len()];
-                for i in 0..length {
-                    if !all_const && i > 0 && (!all_k_or_const || i % RENDER_QUANTUM_FRAMES == 0) {
-                        let f0 = freq_vals.at(i) * 2.0_f64.powf(detune_vals.at(i) / 1200.0);
-                        coeffs = biquad_coeffs(
-                            *filter_type,
-                            f0,
-                            q_vals.at(i),
-                            gain_vals.at(i),
-                            sample_rate,
-                        );
+                let max_ch = sig.channels.len();
+                let mut z1 = vec![0.0_f64; max_ch];
+                let mut z2 = vec![0.0_f64; max_ch];
+                let mut ch_nonzero = vec![false; max_ch];
+                let mut active_channels = 1usize;
+                for q_idx in 0..num_quanta {
+                    let q_start = q_idx * RENDER_QUANTUM_FRAMES;
+                    let q_end = (q_start + RENDER_QUANTUM_FRAMES).min(length);
+                    let in_ch = sig.quantum_channels[q_idx].min(max_ch);
+                    let input_silent = (0..in_ch)
+                        .all(|c| sig.channels[c][q_start..q_end].iter().all(|&s| s == 0.0));
+                    ch_nonzero.fill(false);
+                    for i in q_start..q_end {
+                        if !all_const
+                            && i > 0
+                            && (!all_k_or_const || i % RENDER_QUANTUM_FRAMES == 0)
+                        {
+                            let f0 = freq_vals.at(i) * 2.0_f64.powf(detune_vals.at(i) / 1200.0);
+                            coeffs = biquad_coeffs(
+                                *filter_type,
+                                f0,
+                                q_vals.at(i),
+                                gain_vals.at(i),
+                                sample_rate,
+                            );
+                        }
+                        let (b0, b1, b2, a1, a2) = coeffs;
+                        for (c, ch) in sig.channels.iter_mut().enumerate() {
+                            let x = f64::from(ch[i]);
+                            let y = b0 * x + z1[c];
+                            z1[c] = b1 * x - a1 * y + z2[c];
+                            z2[c] = b2 * x - a2 * y;
+                            let out_sample = y as f32;
+                            ch[i] = out_sample;
+                            if out_sample != 0.0 {
+                                ch_nonzero[c] = true;
+                            }
+                        }
                     }
-                    let (b0, b1, b2, a1, a2) = coeffs;
-                    for (c, ch) in sig.channels.iter_mut().enumerate() {
-                        let x = f64::from(ch[i]);
-                        let y = b0 * x + z1[c];
-                        z1[c] = b1 * x - a1 * y + z2[c];
-                        z2[c] = b2 * x - a2 * y;
-                        ch[i] = y as f32;
+                    // Retain the filter's active output channel count while its
+                    // impulse tail is still ringing, even after an upstream
+                    // multichannel source stops and collapses to 1 channel.
+                    for c in 0..max_ch {
+                        if !ch_nonzero[c]
+                            && z1[c].abs() <= TAIL_STATE_EPS
+                            && z2[c].abs() <= TAIL_STATE_EPS
+                        {
+                            z1[c] = 0.0;
+                            z2[c] = 0.0;
+                        }
                     }
+                    let ch_alive = |c: usize| {
+                        ch_nonzero[c]
+                            || z1[c].abs() > TAIL_STATE_EPS
+                            || z2[c].abs() > TAIL_STATE_EPS
+                    };
+                    let prev_ch = active_channels.min(max_ch);
+                    let out_ch = if in_ch >= prev_ch {
+                        in_ch
+                    } else if input_silent {
+                        if (0..prev_ch).any(ch_alive) {
+                            prev_ch
+                        } else {
+                            in_ch
+                        }
+                    } else {
+                        (in_ch..prev_ch)
+                            .rev()
+                            .find(|&c| ch_alive(c))
+                            .map_or(in_ch, |c| c + 1)
+                    };
+                    active_channels = out_ch;
+                    sig.quantum_channels[q_idx] = out_ch;
                 }
                 sig
             }

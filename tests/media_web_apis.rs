@@ -1819,3 +1819,65 @@ fn child_iframe_realm_isolates_media_session_capabilities_and_offline_audio() {
         "brands,mobile,platform,platformVersion|19.0.0"
     );
 }
+
+#[test]
+fn offline_audio_biquad_preserves_multichannel_tail_after_source_ends() {
+    let mut rt = page("https://audio.example/biquad-tail");
+    eval(
+        &mut rt,
+        r#"
+        window.__bq = {};
+        function renderImpulse(impulseCh, explicitStereo) {
+            var ctx = new OfflineAudioContext(2, 256, 3000);
+            var buf = ctx.createBuffer(2, 128, 3000);
+            buf.getChannelData(impulseCh)[127] = 1.0;
+            var src = ctx.createBufferSource();
+            src.buffer = buf;
+            var bq = ctx.createBiquadFilter();
+            if (explicitStereo) {
+                bq.channelCount = 2;
+                bq.channelCountMode = 'explicit';
+            }
+            var gain = ctx.createGain();
+            src.connect(bq);
+            bq.connect(gain);
+            gain.connect(ctx.destination);
+            src.start(0);
+            return ctx.startRendering();
+        }
+        Promise.all([
+            renderImpulse(1, false),
+            renderImpulse(1, true),
+            renderImpulse(0, false)
+        ]).then(function(arr) {
+            var autoR = arr[0], expR = arr[1], autoL = arr[2];
+            var aR0 = autoR.getChannelData(0), aR1 = autoR.getChannelData(1);
+            var eR1 = expR.getChannelData(1);
+            var aL0 = autoL.getChannelData(0), aL1 = autoL.getChannelData(1);
+            var maxDiff = 0;
+            for (var i = 0; i < 256; i++) {
+                maxDiff = Math.max(maxDiff, Math.abs(aR1[i] - eR1[i]));
+            }
+            var maxLeakL = 0, maxLeakR = 0;
+            for (var i = 128; i < 256; i++) {
+                maxLeakL = Math.max(maxLeakL, Math.abs(aR0[i]));
+                maxLeakR = Math.max(maxLeakR, Math.abs(aL1[i]));
+            }
+            window.__bq.ok = [
+                aR1[128] > 0.25,
+                aR1[129] > 0.35,
+                maxDiff < 1e-6,
+                maxLeakL === 0,
+                aL0[128] > 0.25,
+                aL0[129] > 0.35,
+                maxLeakR === 0
+            ].join('|');
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+    assert_eq!(
+        eval(&mut rt, "window.__bq.ok"),
+        "true|true|true|true|true|true|true"
+    );
+}
