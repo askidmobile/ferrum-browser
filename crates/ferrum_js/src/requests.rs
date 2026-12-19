@@ -72,6 +72,7 @@ struct Pending {
     incoming: Option<download::Inbox>,
     stream: Option<ObjId>,
     owner: ObjId,
+    realm: crate::realms::RealmId,
     signal: Option<ObjId>,
     start: Instant,
     deadline: Option<Instant>,
@@ -136,6 +137,23 @@ impl Requests {
     pub fn cancel(&mut self, id: u64) {
         self.pending.remove(&id);
         self.queue.retain(|job| job.id != id);
+    }
+    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+        if realm == 0 {
+            return;
+        }
+        let ids: Vec<u64> = self
+            .pending
+            .iter()
+            .filter_map(|(&id, p)| (p.realm == realm).then_some(id))
+            .collect();
+        for id in ids {
+            self.cancel(id);
+        }
+        self.xhr
+            .retain(|id, _| heap.get(id.0).is_none_or(|o| o.realm != realm));
+        self.targets
+            .retain(|id, _| heap.get(id.0).is_none_or(|o| o.realm != realm));
     }
 }
 pub(crate) fn encode_body(rt: &mut JsRuntime, body: &JsVal) -> Result<(String, Vec<u8>), JsVal> {
@@ -258,6 +276,7 @@ pub(crate) fn enqueue(
         .filter(|&n| n > 0)
         .map(|n| start + Duration::from_millis(u64::from(n)));
     let info = Transfer::new(&req);
+    let realm = rt.heap[owner.0].realm;
     rt.requests.pending.insert(
         id,
         Pending {
@@ -266,6 +285,7 @@ pub(crate) fn enqueue(
             incoming: None,
             stream: None,
             owner,
+            realm,
             signal,
             start,
             deadline,
@@ -330,7 +350,8 @@ fn run_queue(rt: &mut JsRuntime) {
         }
         let client = rt.http_client.clone();
         let origin = rt.base_url.clone();
-        let csp = rt.csp.clone();
+        let realm = rt.requests.pending[&id].realm;
+        let csp = rt.realms.csp_for(realm, &rt.csp).cloned();
         let pending = rt.requests.pending.get_mut(&id).unwrap();
         let done = pending.done.clone();
         let alive = Arc::downgrade(&pending.alive);
@@ -375,38 +396,44 @@ fn complete(rt: &mut JsRuntime, id: u64, result: Response, timed_out: bool, reas
     rt.step_budget = rt.task_budget();
     let initial = p.info.url.clone();
     let method = p.info.method.clone();
-    if let Ok(response) = &result {
-        rt.record_resource_bytes(
-            &initial,
-            response,
-            if p.xhr { "xmlhttprequest" } else { "fetch" },
-            response.body.len() + p.info.size_bytes,
-        );
-    }
+    let realm = p.realm;
+    let size_bytes = p.info.size_bytes;
     rt.transfers.push(p.info.finish(&result, p.start));
-    if p.xhr {
-        crate::xhr::finish(rt, p.owner, id, result, timed_out);
-    } else if let Some(stream) = p.stream {
-        let reason = reason.or_else(|| {
-            result
-                .err()
-                .map(|e| rt.throw_str(format!("TypeError: {e}")))
-        });
-        byte_stream::finish_incoming(rt, stream, reason);
-    } else if let Some(e) = reason {
-        rt.settle_promise(p.owner, e, true);
-    } else {
-        match result {
-            Ok(r) => {
-                let value = body::received(rt, r, &initial, &method, None);
-                rt.settle_promise(p.owner, value, false);
+    rt.with_realm(realm, |rt| {
+        if let Ok(response) = &result {
+            rt.record_resource_bytes(
+                &initial,
+                response,
+                if p.xhr { "xmlhttprequest" } else { "fetch" },
+                response.body.len() + size_bytes,
+            );
+        }
+        if p.xhr {
+            if realm == 0 || rt.realms.is_active(realm) {
+                crate::xhr::finish(rt, p.owner, id, result, timed_out);
             }
-            Err(e) => {
-                let err = rt.throw_str(format!("TypeError: {e}"));
-                rt.settle_promise(p.owner, err, true);
+        } else if let Some(stream) = p.stream {
+            let reason = reason.or_else(|| {
+                result
+                    .err()
+                    .map(|e| rt.throw_str(format!("TypeError: {e}")))
+            });
+            byte_stream::finish_incoming(rt, stream, reason);
+        } else if let Some(e) = reason {
+            rt.settle_promise(p.owner, e, true);
+        } else {
+            match result {
+                Ok(r) => {
+                    let value = body::received(rt, r, &initial, &method, None);
+                    rt.settle_promise(p.owner, value, false);
+                }
+                Err(e) => {
+                    let err = rt.throw_str(format!("TypeError: {e}"));
+                    rt.settle_promise(p.owner, err, true);
+                }
             }
         }
-    }
+    });
     rt.drain_microtasks_reclaiming();
 }
 pub(crate) fn drain(rt: &mut JsRuntime) -> bool {

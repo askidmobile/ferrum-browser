@@ -67,9 +67,115 @@ impl JsRuntime {
                         _ => break,
                     }
                 }
+                let target_realm = self.heap[id.0].realm;
+                if target_realm != self.realms.current {
+                    return Ok(self.map_fallback_proto(fallback, target_realm));
+                }
                 Ok(fallback)
             }
         }
+    }
+
+    fn map_fallback_proto(&mut self, fallback: ObjId, target_realm: u16) -> ObjId {
+        if target_realm == self.realms.current {
+            return fallback;
+        }
+        enum IntrinsicKey {
+            Object,
+            Function,
+            Array,
+            String,
+            Number,
+            BigInt,
+            Boolean,
+            Symbol,
+            Promise,
+            RegExp,
+            TypedArray,
+            DataView,
+            Map,
+            Set,
+            Dom,
+            Canvas2d,
+            Webgl,
+            StringIterator,
+            ArrayIterator,
+            Error(usize),
+            Interface(&'static str),
+        }
+        let key = if fallback == self.object_proto {
+            Some(IntrinsicKey::Object)
+        } else if fallback == self.function_proto {
+            Some(IntrinsicKey::Function)
+        } else if fallback == self.array_proto {
+            Some(IntrinsicKey::Array)
+        } else if fallback == self.string_proto {
+            Some(IntrinsicKey::String)
+        } else if fallback == self.number_proto {
+            Some(IntrinsicKey::Number)
+        } else if fallback == self.bigint_proto {
+            Some(IntrinsicKey::BigInt)
+        } else if fallback == self.boolean_proto {
+            Some(IntrinsicKey::Boolean)
+        } else if fallback == self.symbol_proto {
+            Some(IntrinsicKey::Symbol)
+        } else if fallback == self.promise_proto {
+            Some(IntrinsicKey::Promise)
+        } else if fallback == self.regexp_proto {
+            Some(IntrinsicKey::RegExp)
+        } else if fallback == self.typed_array_proto {
+            Some(IntrinsicKey::TypedArray)
+        } else if fallback == self.dataview_proto {
+            Some(IntrinsicKey::DataView)
+        } else if fallback == self.map_proto {
+            Some(IntrinsicKey::Map)
+        } else if fallback == self.set_proto {
+            Some(IntrinsicKey::Set)
+        } else if fallback == self.dom_proto {
+            Some(IntrinsicKey::Dom)
+        } else if fallback == self.canvas2d_proto {
+            Some(IntrinsicKey::Canvas2d)
+        } else if fallback == self.webgl_proto {
+            Some(IntrinsicKey::Webgl)
+        } else if fallback == self.string_iterator_proto {
+            Some(IntrinsicKey::StringIterator)
+        } else if fallback == self.array_iterator_proto {
+            Some(IntrinsicKey::ArrayIterator)
+        } else if let Some(idx) = self.error_prototypes.iter().position(|&p| p == fallback) {
+            Some(IntrinsicKey::Error(idx))
+        } else {
+            self.dom_interfaces
+                .iter()
+                .find_map(|(&name, &p)| (p == fallback).then_some(IntrinsicKey::Interface(name)))
+        };
+        let Some(key) = key else {
+            return fallback;
+        };
+        self.with_realm(target_realm, |rt| match key {
+            IntrinsicKey::Object => rt.object_proto,
+            IntrinsicKey::Function => rt.function_proto,
+            IntrinsicKey::Array => rt.array_proto,
+            IntrinsicKey::String => rt.string_proto,
+            IntrinsicKey::Number => rt.number_proto,
+            IntrinsicKey::BigInt => rt.bigint_proto,
+            IntrinsicKey::Boolean => rt.boolean_proto,
+            IntrinsicKey::Symbol => rt.symbol_proto,
+            IntrinsicKey::Promise => rt.promise_proto,
+            IntrinsicKey::RegExp => rt.regexp_proto,
+            IntrinsicKey::TypedArray => rt.typed_array_proto,
+            IntrinsicKey::DataView => rt.dataview_proto,
+            IntrinsicKey::Map => rt.map_proto,
+            IntrinsicKey::Set => rt.set_proto,
+            IntrinsicKey::Dom => rt.dom_proto,
+            IntrinsicKey::Canvas2d => rt.canvas2d_proto,
+            IntrinsicKey::Webgl => rt.webgl_proto,
+            IntrinsicKey::StringIterator => rt.string_iterator_proto,
+            IntrinsicKey::ArrayIterator => rt.array_iterator_proto,
+            IntrinsicKey::Error(i) => rt.error_prototypes[i],
+            IntrinsicKey::Interface(name) => {
+                rt.dom_interfaces.get(name).copied().unwrap_or(fallback)
+            }
+        })
     }
 
     pub(super) fn construct_with_target(
@@ -99,11 +205,36 @@ impl JsRuntime {
                 if target == ctor { underlying } else { target },
             );
         }
-        if self.custom.defined(target)
-            && let Some(result) = crate::components::construct(self, ctor, target, args)
-        {
+        let target_realm = self.heap[target.0].realm;
+        if let Some(result) = self.with_realm(target_realm, |rt| {
+            rt.custom
+                .defined(target)
+                .then(|| crate::components::construct(rt, ctor, target, args))
+                .flatten()
+        }) {
             return result;
         }
+        let ctor_realm = self.heap[ctor.0].realm;
+        let saved_realm = self.realms.current;
+        let saved_caller = self.realms.caller;
+        self.realms.caller = saved_realm;
+        if saved_realm != ctor_realm {
+            self.switch_realm(ctor_realm);
+        }
+        let outcome = self.construct_with_target_in_realm(ctor, args, target);
+        if self.realms.current != saved_realm {
+            self.switch_realm(saved_realm);
+        }
+        self.realms.caller = saved_caller;
+        outcome
+    }
+
+    fn construct_with_target_in_realm(
+        &mut self,
+        ctor: ObjId,
+        args: &[JsVal],
+        target: ObjId,
+    ) -> Result<JsVal, JsVal> {
         if matches!(&self.heap[ctor.0].kind,ObjectKind::Function(JsFunction::User{ast,..}) if ast.constructor==Some(ClassConstructor::Derived))
         {
             return self.invoke(ctor, JsVal::Undefined, args, Some(target));
@@ -158,6 +289,9 @@ impl JsRuntime {
             }
             if let Some(proto)=crate::errors::intrinsic(self,name) {
                 fallback=proto;
+            }
+            if name == "Array" {
+                fallback = self.array_proto;
             }
             if name!="Array" && name.ends_with("Array") && let Some(&p)=self.dom_interfaces.get(name){
                 fallback=p;

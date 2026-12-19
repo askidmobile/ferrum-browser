@@ -285,6 +285,7 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
     // HTML5 `Image(width, height)` constructor
     let img_ctor = rt.alloc_native_fn("Image", |rt, _, args| {
         let nid = rt.doc.create_element("img", Namespace::Html, Vec::new());
+        rt.doc.nodes[nid.0].owner_doc = rt.current_doc_root();
         if let Some(w) = args.first()
             && !w.is_nullish()
         {
@@ -299,13 +300,12 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
         }
         Ok(wrap_dom_node(rt, nid))
     });
-    let img_proto = rt.alloc_plain_obj();
-    rt.set_prop_raw(img_ctor, "prototype", JsVal::Object(img_proto));
     rt.set_global("Image", JsVal::Object(img_ctor));
 
     // HTML5 `Audio(src)` & `Option(text, value)` constructors
     let audio_ctor = rt.alloc_native_fn("Audio", |rt, _, args| {
         let nid = rt.doc.create_element("audio", Namespace::Html, Vec::new());
+        rt.doc.nodes[nid.0].owner_doc = rt.current_doc_root();
         if let Some(src) = args.first()
             && !src.is_nullish()
         {
@@ -317,12 +317,15 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
     rt.set_global("Audio", JsVal::Object(audio_ctor));
 
     let opt_ctor = rt.alloc_native_fn("Option", |rt, _, args| {
+        let doc_root = rt.current_doc_root();
         let nid = rt.doc.create_element("option", Namespace::Html, Vec::new());
+        rt.doc.nodes[nid.0].owner_doc = doc_root;
         if let Some(text) = args.first()
             && !text.is_nullish()
         {
             let t = rt.val_to_string(text);
             let tid = rt.doc.create_text(&t);
+            rt.doc.nodes[tid.0].owner_doc = doc_root;
             rt.doc.append_child(nid, tid);
         }
         if let Some(val) = args.get(1)
@@ -333,8 +336,6 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
         }
         Ok(wrap_dom_node(rt, nid))
     });
-    let opt_proto = rt.alloc_plain_obj();
-    rt.set_prop_raw(opt_ctor, "prototype", JsVal::Object(opt_proto));
     rt.set_global("Option", JsVal::Object(opt_ctor));
 
     // `MediaRecorder` Web API stub with `isTypeSupported`
@@ -1226,7 +1227,42 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
     rt.set_global("status", JsVal::str(""));
     rt.set_global("closed", JsVal::Bool(false));
     rt.set_global("opener", JsVal::Null);
-    rt.set_global("length", JsVal::Number(0.0));
+    let g = rt.global_obj;
+    let len_get = rt.alloc_native_fn("get length", |rt, this, _| {
+        let win = match this {
+            JsVal::Object(id) if rt.realms.realm_for_global(id).is_some() => id,
+            _ => rt.global_obj,
+        };
+        Ok(JsVal::Number(crate::realms::window_frame_count(rt, win) as f64))
+    });
+    let len_set = rt.alloc_native_fn("set length", |rt, this, args| {
+        let val = args.first().cloned().unwrap_or(JsVal::Undefined);
+        let target = match this {
+            JsVal::Object(id) => id,
+            _ => rt.global_obj,
+        };
+        rt.set_prop_raw(target, "length", val.clone());
+        if let Some(env) = rt.realms.global_env_for_obj(target)
+            && !rt.envs[env.0].bindings.get("length").is_some_and(|b| b.lexical)
+        {
+            rt.envs[env.0].bindings.insert(
+                JsString::from("length"),
+                crate::value::EnvEntry {
+                    val,
+                    is_const: false,
+                    uninitialized: false,
+                    lexical: false,
+                    deletable: false,
+                    readonly_silent: false,
+                },
+            );
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.heap[len_get.0].constructible = false;
+    rt.heap[len_set.0].constructible = false;
+    rt.heap[g.0].accessor("length", len_get, true, true);
+    rt.heap[g.0].accessor("length", len_set, false, true);
     let chrome = rt.alloc_plain_obj();
     rt.set_native_method(chrome, "loadTimes", |rt, _, _| Ok(JsVal::Object(rt.alloc_plain_obj())));
     rt.set_native_method(chrome, "csi", |rt, _, _| Ok(JsVal::Object(rt.alloc_plain_obj())));
@@ -1321,54 +1357,111 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
     let loc = rt.alloc_plain_obj();
     rt.heap[loc.0].invalidate_shape();
     rt.location = loc;
-    let url_str = rt.base_url.to_string();
-    let origin_str = rt.base_url.origin();
-    let proto_str = format!("{}:", rt.base_url.scheme);
-    let host_str = rt.base_url.host_header();
-    let hostname_str = rt.base_url.host.clone();
-    let path_str = rt.base_url.path.clone();
-    let search_str = rt
-        .base_url
-        .query
-        .as_ref()
-        .map(|q| format!("?{q}"))
-        .unwrap_or_default();
-    let hash_str = rt
-        .base_url
-        .fragment
-        .as_ref()
-        .map(|f| format!("#{f}"))
-        .unwrap_or_default();
+    if let Some(doc_url) = rt.realms.current_doc_url().map(str::to_owned) {
+        let (without_hash, hash) = match doc_url.split_once('#') {
+            Some((b, f)) => (b, format!("#{f}")),
+            None => (doc_url.as_str(), String::new()),
+        };
+        let (base_part, search) = match without_hash.split_once('?') {
+            Some((b, q)) => (b, format!("?{q}")),
+            None => (without_hash, String::new()),
+        };
+        let pathname = base_part.strip_prefix("about:").unwrap_or(base_part);
+        rt.set_prop_raw(loc, "href", JsVal::str(&doc_url));
+        rt.set_prop_raw(loc, "origin", JsVal::str("null"));
+        rt.set_prop_raw(loc, "protocol", JsVal::str("about:"));
+        rt.set_prop_raw(loc, "host", JsVal::str(""));
+        rt.set_prop_raw(loc, "hostname", JsVal::str(""));
+        rt.set_prop_raw(loc, "pathname", JsVal::str(pathname));
+        rt.set_prop_raw(loc, "search", JsVal::str(search));
+        rt.set_prop_raw(loc, "hash", JsVal::str(hash));
+        rt.set_prop_raw(loc, "port", JsVal::str(""));
+        rt.set_native_method(loc, "toString", |rt, this, _| rt.get_prop(&this, "href"));
+        rt.set_native_method(loc, "assign", |rt, this, args| {
+            let realm = match this {
+                JsVal::Object(o) => rt.realms.realm_for_location(o).unwrap_or(rt.realms.current),
+                _ => rt.realms.current,
+            };
+            if let Some(u) = args.first() {
+                let raw = rt.val_to_string(u);
+                crate::realms::navigate_location(rt, realm, raw, false)?;
+            }
+            Ok(JsVal::Undefined)
+        });
+        rt.set_native_method(loc, "replace", |rt, this, args| {
+            let realm = match this {
+                JsVal::Object(o) => rt.realms.realm_for_location(o).unwrap_or(rt.realms.current),
+                _ => rt.realms.current,
+            };
+            if let Some(u) = args.first() {
+                let raw = rt.val_to_string(u);
+                crate::realms::navigate_location(rt, realm, raw, true)?;
+            }
+            Ok(JsVal::Undefined)
+        });
+        rt.set_native_method(loc, "reload", |rt, this, _| {
+            let realm = match this {
+                JsVal::Object(o) => rt.realms.realm_for_location(o).unwrap_or(rt.realms.current),
+                _ => rt.realms.current,
+            };
+            crate::realms::reload_location(rt, realm)?;
+            Ok(JsVal::Undefined)
+        });
+    } else {
+        let url_str = rt.base_url.to_string();
+        let origin_str = rt.base_url.origin();
+        let proto_str = format!("{}:", rt.base_url.scheme);
+        let host_str = rt.base_url.host_header();
+        let hostname_str = rt.base_url.host.clone();
+        let path_str = rt.base_url.path.clone();
+        let search_str = rt
+            .base_url
+            .query
+            .as_ref()
+            .map(|q| format!("?{q}"))
+            .unwrap_or_default();
+        let hash_str = rt
+            .base_url
+            .fragment
+            .as_ref()
+            .map(|f| format!("#{f}"))
+            .unwrap_or_default();
 
-    rt.set_prop_raw(loc, "href", JsVal::str(url_str));
-    rt.set_prop_raw(loc, "origin", JsVal::str(origin_str));
-    rt.set_prop_raw(loc, "protocol", JsVal::str(proto_str));
-    rt.set_prop_raw(loc, "host", JsVal::str(host_str));
-    rt.set_prop_raw(loc, "hostname", JsVal::str(hostname_str));
-    rt.set_prop_raw(loc, "pathname", JsVal::str(path_str));
-    rt.set_prop_raw(loc, "search", JsVal::str(search_str));
-    rt.set_prop_raw(loc, "hash", JsVal::str(hash_str));
-    let port = rt.base_url.port.filter(|_| rt.base_url.host_header() != rt.base_url.host).map(|v| v.to_string()).unwrap_or_default();
-    rt.set_prop_raw(loc, "port", JsVal::str(port));
-    rt.set_native_method(loc, "toString", |rt, this, _| rt.get_prop(&this, "href"));
-    rt.set_native_method(loc, "assign", |rt, _, args| {
-        rt.replace_navigation = false;
-        if let Some(u) = args.first() {
-            rt.pending_navigation = Some(rt.val_to_string(u));
-        }
-        Ok(JsVal::Undefined)
-    });
-    rt.set_native_method(loc, "replace", |rt, _, args| {
-        rt.replace_navigation = true;
-        if let Some(u) = args.first() {
-            rt.pending_navigation = Some(rt.val_to_string(u));
-        }
-        Ok(JsVal::Undefined)
-    });
-    rt.set_native_method(loc, "reload", |rt, _, _| {
-        rt.pending_reload = true;
-        Ok(JsVal::Undefined)
-    });
+        rt.set_prop_raw(loc, "href", JsVal::str(url_str));
+        rt.set_prop_raw(loc, "origin", JsVal::str(origin_str));
+        rt.set_prop_raw(loc, "protocol", JsVal::str(proto_str));
+        rt.set_prop_raw(loc, "host", JsVal::str(host_str));
+        rt.set_prop_raw(loc, "hostname", JsVal::str(hostname_str));
+        rt.set_prop_raw(loc, "pathname", JsVal::str(path_str));
+        rt.set_prop_raw(loc, "search", JsVal::str(search_str));
+        rt.set_prop_raw(loc, "hash", JsVal::str(hash_str));
+        let port = rt
+            .base_url
+            .port
+            .filter(|_| rt.base_url.host_header() != rt.base_url.host)
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        rt.set_prop_raw(loc, "port", JsVal::str(port));
+        rt.set_native_method(loc, "toString", |rt, this, _| rt.get_prop(&this, "href"));
+        rt.set_native_method(loc, "assign", |rt, _, args| {
+            if let Some(u) = args.first() {
+                let raw = rt.val_to_string(u);
+                crate::realms::navigate_location(rt, 0, raw, false)?;
+            }
+            Ok(JsVal::Undefined)
+        });
+        rt.set_native_method(loc, "replace", |rt, _, args| {
+            if let Some(u) = args.first() {
+                let raw = rt.val_to_string(u);
+                crate::realms::navigate_location(rt, 0, raw, true)?;
+            }
+            Ok(JsVal::Undefined)
+        });
+        rt.set_native_method(loc, "reload", |rt, _, _| {
+            rt.pending_reload = true;
+            Ok(JsVal::Undefined)
+        });
+    }
     rt.set_global("location", JsVal::Object(loc));
     // History events are supported even before a listener is assigned.
     // Routers use property presence to select native fragment navigation.
@@ -1638,10 +1731,36 @@ pub fn wrap_dom_node(rt: &mut JsRuntime, node_id: NodeId) -> JsVal {
     if let Some(&cached) = rt.dom_wrappers.get(&node_id) {
         return JsVal::Object(cached);
     }
-    let proto = crate::interfaces::prototype_for(rt, node_id);
-    let oid = rt.alloc_obj(Some(proto), ObjectKind::DomNode(node_id));
-    rt.dom_wrappers.insert(node_id, oid);
-    JsVal::Object(oid)
+    let owner = rt.doc.nodes[node_id.0].owner_doc;
+    let target_realm = rt
+        .realms
+        .realm_for_doc(owner)
+        .unwrap_or(rt.realms.current);
+    rt.with_realm(target_realm, |rt| {
+        let proto = crate::interfaces::prototype_for(rt, node_id);
+        let oid = rt.alloc_obj(Some(proto), ObjectKind::DomNode(node_id));
+        rt.dom_wrappers.insert(node_id, oid);
+        JsVal::Object(oid)
+    })
+}
+
+fn reopen_child_document(rt: &mut JsRuntime, doc_nid: NodeId) {
+    let realm = rt.realms.active_realm_for_doc(doc_nid);
+    crate::events::clear_reopened_document_listeners(rt, doc_nid, realm);
+    for c in rt.doc.children(doc_nid) {
+        crate::realms::detach_subtree(rt, c);
+    }
+    if let Some(realm) = realm {
+        rt.realms.mark_lifecycle_open(realm);
+        if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid) {
+            rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
+        }
+    }
+    rt.open_doc_buffers.insert(doc_nid, String::new());
+    rt.doc.clear_children(doc_nid);
+    if let Some(realm) = realm {
+        crate::realms::update_child_csp_and_base_url(rt, realm);
+    }
 }
 
 pub(crate) fn unwrap_dom_node(rt: &JsRuntime, val: &JsVal) -> Option<NodeId> {
@@ -1686,6 +1805,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             crate::media::attr_changed(rt, nid, &name);
             rt.dom_mutated = true;
             if name.eq_ignore_ascii_case("src") { prepare_created_script(rt, nid); }
+            crate::realms::on_iframe_attr_changed(rt, nid, &name);
             if let Some(tag) = rt.doc.as_element(nid).map(|e| e.tag_name.as_str())
                 && ((tag == "iframe" && name.eq_ignore_ascii_case("src"))
                     || (tag == "object" && name.eq_ignore_ascii_case("data")))
@@ -1705,6 +1825,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             crate::attributes::remove(rt, nid, &name);
             rt.image_attr_changed(nid,&name);
             crate::media::attr_changed(rt, nid, &name);
+            crate::realms::on_iframe_attr_changed(rt, nid, &name);
             rt.dom_mutated = true;
         }
         Ok(JsVal::Undefined)
@@ -1776,6 +1897,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             && let Some(el) = rt.doc.as_element_mut(nid).filter(|el| el.is_text_control())
         {
             el.set_selection_utf16(start, end, backward);
+            rt.doc.mark_tree_mutated(nid);
             rt.dom_mutated = true;
         }
         Ok(JsVal::Undefined)
@@ -1796,6 +1918,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 if let Some(el) = rt.doc.as_element_mut(nid) {
                     el.assign_value(next);
                 }
+                rt.doc.mark_tree_mutated(nid);
                 rt.dom_mutated = true;
             }
         }
@@ -1817,6 +1940,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 if let Some(el) = rt.doc.as_element_mut(nid) {
                     el.assign_value(next);
                 }
+                rt.doc.mark_tree_mutated(nid);
                 rt.dom_mutated = true;
             }
         }
@@ -1827,6 +1951,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             && let Some(el) = rt.doc.as_element_mut(nid).filter(|el| el.is_text_control())
         {
             el.selection = Some((0, el.input_value.len()));
+            rt.doc.mark_tree_mutated(nid);
             rt.dom_mutated = true;
         }
         Ok(JsVal::Undefined)
@@ -1856,6 +1981,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 "select" => (start, after), "start" => (start, start), "end" => (after, after),
                 _ => (adjust(old.start, start), adjust(old.end, after)),
             });
+            rt.doc.mark_tree_mutated(nid);
             rt.dom_mutated = true;
         }
         Ok(JsVal::Undefined)
@@ -1959,7 +2085,12 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 rt.force_async_scripts.insert(node);
             }
         }
-        if rt.doc.nodes[cloned.0].owner_doc==rt.doc.root(){crate::components::upgrade_tree(rt,cloned);}
+        let owner = rt.doc.nodes[cloned.0].owner_doc;
+        if owner == rt.doc.root() {
+            rt.with_realm(0, |rt| crate::components::upgrade_tree(rt, cloned));
+        } else if let Some(realm) = rt.realms.active_realm_for_doc(owner) {
+            rt.with_realm(realm, |rt| crate::components::upgrade_tree(rt, cloned));
+        }
         Ok(wrap_dom_node(rt, cloned))
     });
     rt.set_native_method(dp, "isSameNode", |rt, this, args| {
@@ -2064,47 +2195,83 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         }
         if rt.focused_node != Some(nid) {
             let prev = rt.focused_node;
+            let old_chain = prev
+                .map(|p| crate::realms::focused_child_realm_chain(rt, p))
+                .unwrap_or_default();
+            let new_chain = crate::realms::focused_child_realm_chain(rt, nid);
+            let common = old_chain
+                .iter()
+                .zip(new_chain.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
             rt.focused_node = Some(nid);
             rt.focus_changed = true;
             rt.dom_mutated = true;
             if let Some(p) = prev {
-                let _ = dispatch_dom_event(
-                    rt,
-                    Some(p),
-                    DomEventInit {
-                        event_type: String::from("blur"),
-                        bubbles: false,
-                        ..Default::default()
-                    },
-                );
-                let _ = dispatch_dom_event(
-                    rt,
-                    Some(p),
-                    DomEventInit {
-                        event_type: String::from("focusout"),
-                        bubbles: true,
-                        ..Default::default()
-                    },
-                );
+                rt.doc.mark_tree_mutated(p);
             }
-            let _ = dispatch_dom_event(
-                rt,
-                Some(nid),
-                DomEventInit {
-                    event_type: String::from("focus"),
-                    bubbles: false,
-                    ..Default::default()
-                },
-            );
-            let _ = dispatch_dom_event(
-                rt,
-                Some(nid),
-                DomEventInit {
-                    event_type: String::from("focusin"),
-                    bubbles: true,
-                    ..Default::default()
-                },
-            );
+            rt.doc.mark_tree_mutated(nid);
+            rt.doc.mark_dirty();
+            if let Some(p) = prev {
+                let p_realm = crate::realms::active_realm_for_node(rt, p).unwrap_or(rt.realms.current);
+                rt.with_realm(p_realm, |rt| {
+                    let _ = dispatch_dom_event(
+                        rt,
+                        Some(p),
+                        DomEventInit {
+                            event_type: String::from("blur"),
+                            bubbles: false,
+                            ..Default::default()
+                        },
+                    );
+                    let _ = dispatch_dom_event(
+                        rt,
+                        Some(p),
+                        DomEventInit {
+                            event_type: String::from("focusout"),
+                            bubbles: true,
+                            ..Default::default()
+                        },
+                    );
+                });
+            }
+            for &r in old_chain[common..].iter().rev() {
+                if rt.focused_node != Some(nid) {
+                    break;
+                }
+                crate::realms::dispatch_window_focus_blur(rt, r, "blur");
+            }
+            for &r in &new_chain[common..] {
+                if rt.focused_node != Some(nid) {
+                    break;
+                }
+                crate::realms::dispatch_window_focus_blur(rt, r, "focus");
+            }
+            if rt.focused_node == Some(nid) {
+                let n_realm = crate::realms::active_realm_for_node(rt, nid).unwrap_or(rt.realms.current);
+                rt.with_realm(n_realm, |rt| {
+                    let _ = dispatch_dom_event(
+                        rt,
+                        Some(nid),
+                        DomEventInit {
+                            event_type: String::from("focus"),
+                            bubbles: false,
+                            ..Default::default()
+                        },
+                    );
+                    if rt.focused_node == Some(nid) {
+                        let _ = dispatch_dom_event(
+                            rt,
+                            Some(nid),
+                            DomEventInit {
+                                event_type: String::from("focusin"),
+                                bubbles: true,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                });
+            }
         }
         Ok(JsVal::Undefined)
     });
@@ -2115,28 +2282,47 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         if let Some(result) = crate::frames::live::method(rt, nid, "blur", &[]) {
             return result;
         }
-        if rt.focused_node == Some(nid) {
+        let owner_doc = rt.doc.nodes[nid.0].owner_doc;
+        let matching_focused = rt.focused_node.filter(|&cur| {
+            cur == nid || crate::realms::focused_node_for_root(rt, owner_doc) == Some(nid)
+        });
+        if let Some(cur) = matching_focused {
+            let old_chain = crate::realms::focused_child_realm_chain(rt, cur);
             rt.focused_node = None;
             rt.focus_changed = true;
             rt.dom_mutated = true;
-            let _ = dispatch_dom_event(
-                rt,
-                Some(nid),
-                DomEventInit {
-                    event_type: String::from("blur"),
-                    bubbles: false,
-                    ..Default::default()
-                },
-            );
-            let _ = dispatch_dom_event(
-                rt,
-                Some(nid),
-                DomEventInit {
-                    event_type: String::from("focusout"),
-                    bubbles: true,
-                    ..Default::default()
-                },
-            );
+            rt.doc.mark_tree_mutated(cur);
+            rt.doc.mark_dirty();
+            let cur_realm =
+                crate::realms::active_realm_for_node(rt, cur).unwrap_or(rt.realms.current);
+            rt.with_realm(cur_realm, |rt| {
+                let _ = dispatch_dom_event(
+                    rt,
+                    Some(cur),
+                    DomEventInit {
+                        event_type: String::from("blur"),
+                        bubbles: false,
+                        ..Default::default()
+                    },
+                );
+                let _ = dispatch_dom_event(
+                    rt,
+                    Some(cur),
+                    DomEventInit {
+                        event_type: String::from("focusout"),
+                        bubbles: true,
+                        ..Default::default()
+                    },
+                );
+            });
+            if rt.focused_node.is_none() {
+                for &r in old_chain.iter().rev() {
+                    if rt.focused_node.is_some() {
+                        break;
+                    }
+                    crate::realms::dispatch_window_focus_blur(rt, r, "blur");
+                }
+            }
         }
         Ok(JsVal::Undefined)
     });
@@ -2147,9 +2333,16 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         Ok(JsVal::Bool(rt.doc.nodes[nid.0].first_child.is_some()))
     });
     rt.set_native_method(dp, "click", |rt, this, _| {
-        if let Some(nid) = unwrap_dom_node(rt, &this)
-            && rt.doc.nodes[nid.0].owner_doc != rt.doc.root()
-        {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        let owner_doc = rt.doc.nodes[nid.0].owner_doc;
+        let active_realm = if owner_doc == rt.doc.root() {
+            Some(0)
+        } else {
+            rt.realms.active_realm_for_doc(owner_doc)
+        };
+        let Some(target_realm) = active_realm else {
             // Activation and navigation belong to the child. An inactive
             // copy may notify local listeners but never activate a form or
             // link in the embedding page.
@@ -2157,23 +2350,60 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 if let Some(result) = crate::frames::live::method(rt, nid, "click", &[]) {
                     return result;
                 }
-                dispatch_dom_event(rt, Some(nid), DomEventInit {
-                    event_type: "click".into(),
-                    bubbles: true,
-                    cancelable: true,
-                    synthetic: true,
-                    ..Default::default()
-                });
+                dispatch_dom_event(
+                    rt,
+                    Some(nid),
+                    DomEventInit {
+                        event_type: "click".into(),
+                        bubbles: true,
+                        cancelable: true,
+                        synthetic: true,
+                        ..Default::default()
+                    },
+                );
             }
             return Ok(JsVal::Undefined);
-        }
-        if let Some(nid) = unwrap_dom_node(rt, &this)
-            && !crate::forms::click(rt, nid, DomEventInit { synthetic: true, ..Default::default() })
-            && rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "a")
-            && let Some(url) = rt.doc.get_attribute(nid, "href")
-        {
-            rt.pending_navigation = Some(url);
-        }
+        };
+        rt.with_realm(target_realm, |rt| {
+            if !crate::forms::click(
+                rt,
+                nid,
+                DomEventInit {
+                    synthetic: true,
+                    ..Default::default()
+                },
+            ) && rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "a")
+                && let Some(url) = rt.doc.get_attribute(nid, "href")
+                && rt.doc.composed_root(nid) == owner_doc
+            {
+                if target_realm == 0 {
+                    let _ = crate::realms::navigate_location(rt, 0, url, false);
+                } else {
+                    let target = rt.doc.get_attribute(nid, "target").unwrap_or_default();
+                    let target = target.trim();
+                    let nav_realm = if target.eq_ignore_ascii_case("_top") {
+                        Some(0)
+                    } else if target.eq_ignore_ascii_case("_parent") {
+                        rt.realms.meta(target_realm).and_then(|m| m.parent_realm)
+                    } else if target.is_empty() || target.eq_ignore_ascii_case("_self") {
+                        Some(target_realm)
+                    } else {
+                        None
+                    };
+                    if let Some(nr) = nav_realm {
+                        let next = if nr == target_realm && url.trim().starts_with('#') {
+                            url
+                        } else {
+                            rt.node_base_url(nid)
+                                .join(url.trim())
+                                .map(|u| u.to_string())
+                                .unwrap_or(url)
+                        };
+                        let _ = crate::realms::navigate_location(rt, nr, next, false);
+                    }
+                }
+            }
+        });
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(dp, "createCaption", |rt, this, _| {
@@ -2535,7 +2765,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let Some(&buttons_active) = rt.events.pointer_capture.active_pointers.get(&pid) else {
             return Err(throw_dom_exception(rt, 8, "NotFoundError"));
         };
-        if !is_connected_to_main_doc(&rt.doc, nid) {
+        if !crate::realms::is_connected_in_active_doc(rt, nid) {
             return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
         }
         if !buttons_active {
@@ -2569,7 +2799,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             return Ok(JsVal::Bool(false));
         };
         let has = rt.events.pointer_capture.pending.get(&pid) == Some(&nid)
-            && is_connected_to_main_doc(&rt.doc, nid);
+            && crate::realms::is_connected_in_active_doc(rt, nid);
         Ok(JsVal::Bool(has))
     });
     // Standard DOM `Node` type constants on prototype & standard DOM interface constructors
@@ -2616,8 +2846,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
 
     bitmap::install(rt);
 
-    // `document` object wrapping `NodeId(0)`
-    let JsVal::Object(doc_obj) = wrap_dom_node(rt, rt.doc.root()) else {
+    // `document` object wrapping this realm's Document root (`NodeId(0)` for main realm).
+    let doc_root = rt.current_doc_root();
+    let JsVal::Object(doc_obj) = wrap_dom_node(rt, doc_root) else {
         unreachable!()
     };
     rt.set_prop_raw(doc_obj, "readyState", JsVal::str("complete"));
@@ -2667,15 +2898,65 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         rt.set_native_method(sel, "selectAllChildren", |_, _, _| Ok(JsVal::Undefined));
         rt.set_native_method(sel, "containsNode", |_, _, _| Ok(JsVal::Bool(false)));
         rt.set_native_method(sel, "getRangeAt", |rt, _, _| {
-            let root = rt.doc.root();
+            let root = rt.current_doc_root();
             Ok(crate::dom_traversal_range::create_range(rt, root))
         });
         Ok(JsVal::Object(sel))
     });
     rt.set_prop_raw(doc_obj, "getSelection", JsVal::Object(get_sel_fn));
     rt.set_global("getSelection", JsVal::Object(get_sel_fn));
-    rt.set_native_method(doc_obj, "write", |rt, _, args| {
+    fn insert_child_write(rt: &mut JsRuntime, doc_nid: NodeId, sid: NodeId, html: &str) {
+        if html.is_empty() {
+            return;
+        }
+        let frag = ferrum_html::parse_fragment(html, Namespace::Html);
+        let insert_target = rt
+            .doc
+            .nodes
+            .get(sid.0)
+            .and_then(|n| n.parent.map(|p| (p, n.next_sibling)));
+        let mut inserted = Vec::new();
+        for c in frag.children(frag.root()) {
+            let imp = rt.doc.import_subtree(&frag, c);
+            rt.doc.set_subtree_owner_doc(imp, doc_nid);
+            if let Some((parent, after_ref)) = insert_target {
+                rt.doc.insert_before(parent, imp, after_ref);
+            } else {
+                rt.doc.append_child(doc_nid, imp);
+            }
+            inserted.push(imp);
+        }
+        for imp in inserted {
+            for nid in std::iter::once(imp).chain(rt.doc.descendant_ids(imp)) {
+                if is_html_script(rt, nid) {
+                    rt.created_scripts.insert(nid);
+                }
+            }
+            if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
+                rt.with_realm(realm, |rt| crate::components::upgrade_tree(rt, imp));
+            }
+            process_connected_nodes(rt, imp);
+        }
+        rt.dom_mutated = true;
+    }
+    rt.set_native_method(doc_obj, "write", |rt, this, args| {
+        let doc_nid = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.current_doc_root());
         let html = crate::trusted::document_write(rt,args,"Document write")?;
+        if doc_nid != rt.doc.root() {
+            if !rt.open_doc_buffers.contains_key(&doc_nid)
+                && let Some(sid) = rt.current_script
+                && rt.doc.nodes[sid.0].owner_doc == doc_nid
+            {
+                insert_child_write(rt, doc_nid, sid, &html);
+                return Ok(JsVal::Undefined);
+            }
+            if !rt.open_doc_buffers.contains_key(&doc_nid) {
+                reopen_child_document(rt, doc_nid);
+            }
+            rt.open_doc_buffers.entry(doc_nid).or_default().push_str(&html);
+            rt.dom_mutated = true;
+            return Ok(JsVal::Undefined);
+        }
         if !html.is_empty() {
             let frag = ferrum_html::parse_fragment(&html, Namespace::Html);
             let insert_target = rt.current_script.and_then(|sid| {
@@ -2697,9 +2978,25 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         }
         Ok(JsVal::Undefined)
     });
-    rt.set_native_method(doc_obj, "writeln", |rt, _, args| {
+    rt.set_native_method(doc_obj, "writeln", |rt, this, args| {
+        let doc_nid = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.current_doc_root());
         let mut html = crate::trusted::document_write(rt,args,"Document writeln")?;
         html.push('\n');
+        if doc_nid != rt.doc.root() {
+            if !rt.open_doc_buffers.contains_key(&doc_nid)
+                && let Some(sid) = rt.current_script
+                && rt.doc.nodes[sid.0].owner_doc == doc_nid
+            {
+                insert_child_write(rt, doc_nid, sid, &html);
+                return Ok(JsVal::Undefined);
+            }
+            if !rt.open_doc_buffers.contains_key(&doc_nid) {
+                reopen_child_document(rt, doc_nid);
+            }
+            rt.open_doc_buffers.entry(doc_nid).or_default().push_str(&html);
+            rt.dom_mutated = true;
+            return Ok(JsVal::Undefined);
+        }
         let frag = ferrum_html::parse_fragment(&html, Namespace::Html);
         let target = rt.doc.body().unwrap_or_else(|| rt.doc.root());
         for c in frag.children(frag.root()) {
@@ -2709,18 +3006,68 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         rt.dom_mutated = true;
         Ok(JsVal::Undefined)
     });
-    rt.set_native_method(doc_obj, "open", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(doc_obj, "close", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(doc_obj, "createComment", |rt, _, args| {
+    rt.set_native_method(doc_obj, "open", |rt, this, _| {
+        let doc_nid = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.current_doc_root());
+        if doc_nid != rt.doc.root() {
+            reopen_child_document(rt, doc_nid);
+            rt.dom_mutated = true;
+            return Ok(this);
+        }
+        Ok(this)
+    });
+    rt.set_native_method(doc_obj, "close", |rt, this, _| {
+        let doc_nid = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.current_doc_root());
+        if doc_nid != rt.doc.root()
+            && let Some(buf) = rt.open_doc_buffers.remove(&doc_nid)
+        {
+            for c in rt.doc.children(doc_nid) {
+                crate::realms::detach_subtree(rt, c);
+            }
+            let parsed = ferrum_html::parse_html(&buf);
+            rt.doc.clear_children(doc_nid);
+            for child in parsed.children(parsed.root()) {
+                let imp = rt.doc.import_subtree(&parsed, child);
+                rt.doc.set_subtree_owner_doc(imp, doc_nid);
+                rt.doc.append_child(doc_nid, imp);
+            }
+            if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
+                crate::realms::update_child_csp_and_base_url(rt, realm);
+                crate::realms::connect_subdoc_iframes(rt, doc_nid, realm);
+                if crate::realms::run_parsed_subdoc_scripts(rt, doc_nid, realm, None) {
+                    crate::realms::finish_child_document_lifecycle(rt, realm);
+                }
+            }
+            if let Some(iframe_nid) = rt
+                .iframe_docs
+                .iter()
+                .find_map(|(&fid, &did)| (did == doc_nid).then_some(fid))
+            {
+                if !rt.realms.owns_frame(iframe_nid) {
+                    rt.frames.write_seq = rt.frames.write_seq.wrapping_add(1).max(1);
+                    let seq = rt.frames.write_seq;
+                    rt.frames.written_docs.insert(iframe_nid, (seq, buf));
+                }
+                rt.doc.mark_dirty();
+            }
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(doc_obj, "createComment", |rt, this, args| {
+        let owner = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.current_doc_root());
         let txt = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         let nid = rt.doc.create_comment(&txt);
+        rt.doc.nodes[nid.0].owner_doc = owner;
         Ok(wrap_dom_node(rt, nid))
     });
     rt.set_native_method(doc_obj, "hasFocus", |rt, this, _| {
-        Ok(JsVal::Bool(rt.page_focused && unwrap_dom_node(rt,&this)==Some(rt.doc.root())))
+        let doc_nid = unwrap_dom_node(rt, &this);
+        let active = doc_nid.is_some_and(|n| crate::realms::document_has_focus(rt, n));
+        Ok(JsVal::Bool(active))
     });
     rt.set_native_method(doc_obj, "getElementById", selectors::get_by_id);
-    rt.set_native_method(doc_obj, "createElement", |rt, _, args| {
+    rt.set_native_method(doc_obj, "createElement", |rt, this, args| {
+        let owner = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.current_doc_root());
         let tag = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         if !is_valid_dom_tag_name(&tag) {
             return Err(throw_dom_exception(rt, 5, "INVALID_CHARACTER_ERR"));
@@ -2731,13 +3078,15 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             Namespace::Html
         };
         let nid = rt.doc.create_element(&tag, ns, Vec::new());
+        rt.doc.nodes[nid.0].owner_doc = owner;
         if tag.eq_ignore_ascii_case("script") {
             rt.created_scripts.insert(nid);
             rt.force_async_scripts.insert(nid);
         }
         crate::components::created(rt,nid,args.get(1))
     });
-    rt.set_native_method(doc_obj, "createElementNS", |rt, _, args| {
+    rt.set_native_method(doc_obj, "createElementNS", |rt, this, args| {
+        let owner = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.current_doc_root());
         let ns_opt = match args.first() {
             None | Some(JsVal::Null) | Some(JsVal::Undefined) => None,
             Some(v) => {
@@ -2748,6 +3097,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let tag = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
         validate_qualified_name(rt, ns_opt.as_deref(), &tag, false)?;
         let nid = rt.doc.create_element_ns(ns_opt.as_deref(), &tag, Vec::new());
+        rt.doc.nodes[nid.0].owner_doc = owner;
         if tag.eq_ignore_ascii_case("script") {
             rt.created_scripts.insert(nid);
         }
@@ -2756,13 +3106,17 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         }
         crate::components::created(rt,nid,args.get(2))
     });
-    rt.set_native_method(doc_obj, "createTextNode", |rt, _, args| {
+    rt.set_native_method(doc_obj, "createTextNode", |rt, this, args| {
+        let owner = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.current_doc_root());
         let txt = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         let nid = rt.doc.create_text(&txt);
+        rt.doc.nodes[nid.0].owner_doc = owner;
         Ok(wrap_dom_node(rt, nid))
     });
-    rt.set_native_method(doc_obj, "createDocumentFragment", |rt, _, _| {
+    rt.set_native_method(doc_obj, "createDocumentFragment", |rt, this, _| {
+        let owner = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.current_doc_root());
         let nid = rt.doc.create_fragment();
+        rt.doc.nodes[nid.0].owner_doc = owner;
         Ok(wrap_dom_node(rt, nid))
     });
     rt.set_native_method(doc_obj, "createNodeIterator", |rt, _, args| {
@@ -2990,20 +3344,11 @@ pub(crate) fn set_input_checked_state(rt: &mut JsRuntime, nid: NodeId, checked: 
         el.checked = checked;
         el.dirty_checked = true;
     }
+    rt.doc.mark_tree_mutated(nid);
     if is_radio && checked && !radio_name.is_empty() {
-        // Scope radio group to enclosing `<form>` or root of its tree (document/detached subtree)
-        let form_anc = rt
-            .doc
-            .ancestors(nid)
-            .into_iter()
-            .find(|&a| rt.doc.as_element(a).map(|e| e.tag_name.as_str()) == Some("form"));
-        let root_scope = form_anc.unwrap_or_else(|| {
-            rt.doc
-                .ancestors(nid)
-                .into_iter()
-                .last()
-                .unwrap_or(nid)
-        });
+        // Scope radio group to its form owner within the same tree (document/shadow/detached subtree).
+        let form_owner = crate::forms::owner(&rt.doc, nid);
+        let root_scope = rt.doc.tree_root(nid);
         let peers: Vec<NodeId> = rt
             .doc
             .descendants(root_scope)
@@ -3023,17 +3368,7 @@ pub(crate) fn set_input_checked_state(rt: &mut JsRuntime, nid: NodeId, checked: 
                 {
                     return false;
                 }
-                // If outside a form, ignore radios that belong to a form
-                if form_anc.is_none()
-                    && rt
-                        .doc
-                        .ancestors(other)
-                        .into_iter()
-                        .any(|a| rt.doc.as_element(a).map(|e| e.tag_name.as_str()) == Some("form"))
-                {
-                    return false;
-                }
-                true
+                crate::forms::owner(&rt.doc, other) == form_owner
             })
             .collect();
         for peer in peers {
@@ -3041,6 +3376,7 @@ pub(crate) fn set_input_checked_state(rt: &mut JsRuntime, nid: NodeId, checked: 
                 pel.checked = false;
                 pel.dirty_checked = true;
             }
+            rt.doc.mark_tree_mutated(peer);
         }
     }
 }
@@ -3053,11 +3389,17 @@ pub(crate) fn compute_element_style_for_js(
         return Some(style.clone());
     }
     let owner = rt.doc.nodes.get(nid.0)?.owner_doc;
+    if owner != rt.doc.root() && rt.realms.connected_realm_for_node(&rt.doc, nid).is_some() {
+        rt.flush_element_layout(nid);
+        if let Some(style) = rt.view.styles.get(&nid) {
+            return Some(style.clone());
+        }
+    }
     if owner == rt.doc.root() {
         if rt.doc.composed_root(nid) != rt.doc.root() {
             return None;
         }
-        rt.view.sources.interaction.focused = rt.focused_node;
+        rt.view.sources.interaction.focused = rt.focused_node_in_main_doc();
         if !rt.pending_layout() && rt.view.cascade.has_viewport() {
             return rt.view.cascade.compute_one_with_current(
                 &rt.doc,
@@ -3107,6 +3449,19 @@ pub(crate) fn compute_element_style_for_js(
             if !css.trim().is_empty() {
                 sheets.push(ferrum_css::parse_stylesheet(&css));
             }
+        }
+    }
+    for (style_nid, scope) in rt.doc.adopted_stylesheets_in(owner_root) {
+        let css = rt.doc.text_content(style_nid);
+        if !css.trim().is_empty() {
+            let mut sheet = ferrum_css::parse_stylesheet(&css);
+            sheet.scope = scope;
+            sheets.push(sheet);
+        }
+    }
+    if let Some(child_realm) = rt.realms.active_realm_for_doc(owner_root) {
+        for (_, ext) in rt.realms.external_stylesheets_for(child_realm) {
+            sheets.push(ext.as_ref().clone());
         }
     }
     let (mut vp_w, mut vp_h) = (rt.viewport_size.0, rt.viewport_size.1);
@@ -3249,6 +3604,7 @@ pub(crate) fn stylesheet_node(rt: &mut JsRuntime, this: JsVal) -> Result<NodeId,
 
 pub(crate) fn create_constructed_stylesheet(rt: &mut JsRuntime) -> JsVal {
     let style_nid = rt.doc.create_element("style", Namespace::Html, Vec::new());
+    rt.doc.nodes[style_nid.0].owner_doc = rt.current_doc_root();
     let sh = rt.alloc_obj(
         Some(rt.dom_interfaces["CSSStyleSheet"]),
         ObjectKind::CssStyleSheet(style_nid),
@@ -3280,6 +3636,7 @@ pub(crate) fn stylesheet_insert_rule(
         return Err(throw_dom_exception(rt, 1, "INDEX_SIZE_ERR"));
     }
     blocks.insert(idx, rule_txt);
+    crate::realms::detach_children(rt, snid);
     rt.doc.set_text_content(snid, &blocks.join("\n"));
     rt.doc.dirty_generation = rt.doc.dirty_generation.wrapping_add(1);
     rt.dom_mutated = true;
@@ -3299,6 +3656,7 @@ pub(crate) fn stylesheet_delete_rule(
         return Err(throw_dom_exception(rt, 1, "INDEX_SIZE_ERR"));
     }
     blocks.remove(idx);
+    crate::realms::detach_children(rt, snid);
     rt.doc.set_text_content(snid, &blocks.join("\n"));
     rt.doc.dirty_generation = rt.doc.dirty_generation.wrapping_add(1);
     rt.dom_mutated = true;
@@ -3312,6 +3670,7 @@ pub(crate) fn stylesheet_replace_sync(
 ) -> Result<JsVal, JsVal> {
     let snid = stylesheet_node(rt, this)?;
     let css = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+    crate::realms::detach_children(rt, snid);
     rt.doc.set_text_content(snid, &css);
     rt.doc.dirty_generation = rt.doc.dirty_generation.wrapping_add(1);
     rt.dom_mutated = true;
@@ -3398,7 +3757,13 @@ fn script_is_async(rt: &JsRuntime, nid: NodeId) -> bool {
 // DOM-created scripts and contextual fragments run on connection. An
 // innerHTML fragment is inert. Mark a script before any reentrant move.
 fn prepare_created_script(rt: &mut JsRuntime, nid: NodeId) {
-    if !rt.scripting_enabled || !rt.created_scripts.contains(&nid) || !is_connected_to_main_doc(&rt.doc, nid) {
+    if !rt.scripting_enabled || !rt.created_scripts.contains(&nid) {
+        return;
+    }
+    let Some(target_realm) = crate::realms::connected_active_realm(rt, nid) else {
+        return;
+    };
+    if !rt.realms.scripts_allowed(target_realm) {
         return;
     }
     if rt.doc.ancestors(nid).iter().any(|&a| rt.doc.as_element(a)
@@ -3408,16 +3773,25 @@ fn prepare_created_script(rt: &mut JsRuntime, nid: NodeId) {
     let Some(el) = rt.doc.as_element(nid) else { return };
     let kind = el.get_attr("type").unwrap_or("").trim().to_ascii_lowercase();
     if kind == "module" {
-        let source = el.get_attr("src").map(|s|rt.document_base_url.join(s)).transpose();
+        let src_attr = el.get_attr("src").map(str::to_owned);
         let code = rt.doc.text_content(nid);
-        if el.get_attr("src").is_none() && code.trim().is_empty() { return; }
+        if src_attr.is_none() && code.trim().is_empty() { return; }
+        let base = rt.with_realm(target_realm, |rt| rt.document_base_url.clone());
+        let source = src_attr.map(|s| base.join(s.trim())).transpose();
         rt.created_scripts.remove(&nid);
         if let Ok(url) = source {
-            let code=if url.is_none(){
-                let Ok(code)=crate::trusted::prepare(rt,nid,code) else{return};
-                code
-            }else{String::new()};
-            rt.queue_module(nid, url, &code, false);
+            let queued = rt.with_realm(target_realm, |rt| {
+                let code = if url.is_none() {
+                    let Ok(code) = crate::trusted::prepare(rt, nid, code) else { return false };
+                    code
+                } else {
+                    String::new()
+                };
+                rt.queue_module_inner(nid, url, &code, false, false)
+            });
+            if queued && target_realm != 0 {
+                rt.realms.track_async_script(target_realm, nid);
+            }
         }
         return;
     }
@@ -3425,13 +3799,23 @@ fn prepare_created_script(rt: &mut JsRuntime, nid: NodeId) {
         return;
     }
     if let Some(src) = el.get_attr("src") {
-        if src.trim().is_empty() { return; }
+        let src = src.trim().to_owned();
+        if src.is_empty() { return; }
+        if target_realm != 0 && (!rt.frames.host_managed || !rt.realms.scripts_allowed(target_realm)) {
+            return;
+        }
         rt.created_scripts.remove(&nid);
-        if let Ok(url) = rt.document_base_url.join(src)
+        let base = rt.with_realm(target_realm, |rt| rt.document_base_url.clone());
+        if let Ok(url) = base.join(&src)
             && rt.pending_scripts.len() < 128
         {
             let ordered = !script_is_async(rt, nid);
-            let req=rt.element_request(nid, url, ferrum_net::ResourceKind::Script, false);
+            let req = rt.with_realm(target_realm, |rt| {
+                rt.element_request(nid, url, ferrum_net::ResourceKind::Script, false)
+            });
+            if target_realm != 0 {
+                rt.realms.track_async_script(target_realm, nid);
+            }
             rt.pending_scripts.push(crate::vm::PendingDynamicScript {
                 node: nid,
                 request: req,
@@ -3442,40 +3826,80 @@ fn prepare_created_script(rt: &mut JsRuntime, nid: NodeId) {
         let code = rt.doc.text_content(nid);
         if code.trim().is_empty() { return; }
         rt.created_scripts.remove(&nid);
-        let Ok(code)=crate::trusted::prepare(rt,nid,code) else{return};
-        let nonce=rt.doc.get_attribute(nid,"nonce");
-        if rt.csp.as_ref().is_some_and(|p| !p.allows_script_source(nonce.as_deref(), &code)) { return; }
-        let previous = rt.current_script.replace(nid);
-        let _ = rt.eval_script(&code);
-        rt.current_script = previous;
+        let nonce = rt.doc.get_attribute(nid, "nonce");
+        rt.with_realm(target_realm, |rt| {
+            let Ok(code) = crate::trusted::prepare(rt, nid, code) else { return };
+            if rt.csp.as_ref().is_some_and(|p| !p.allows_script_source(nonce.as_deref(), &code)) { return; }
+            let previous = rt.current_script.replace(nid);
+            let _ = rt.eval_script(&code);
+            rt.current_script = previous;
+        });
     }
 }
 
 pub(crate) fn process_connected_nodes(rt: &mut JsRuntime, root_inserted: NodeId) {
-    if !is_connected_to_main_doc(&rt.doc, root_inserted) {
+    let Some(target_realm) = crate::realms::connected_active_realm(rt, root_inserted) else {
         return;
-    }
+    };
     let object_url = |doc: &ferrum_html::Document, id| {
         let el = doc.as_element(id).filter(|e| e.tag_name == "object")?;
         let url = el.get_attr("data").filter(|s| !s.trim().is_empty())?;
         Some((id, url.to_owned()))
     };
-    let branch = std::iter::once(root_inserted).chain(rt.doc.descendant_ids(root_inserted));
-    let mut to_queue = Vec::new();
-    if rt.created_scripts.is_empty() {
-        // A branch without executable scripts cannot mutate during this
-        // walk. Only object documents use this queue; the tab owns iframes.
-        to_queue.extend(branch.filter_map(|id| object_url(&rt.doc, id)));
-    } else {
-        let all: Vec<_> = branch.collect();
-        if let Some(parent) = rt.doc.nodes[root_inserted.0].parent {
-            prepare_created_script(rt, parent);
+    for id in rt.doc.including_shadow(root_inserted) {
+        if rt.doc.as_element(id).is_some_and(|e| e.tag_name == "iframe")
+            && let Some(frame_parent_realm) = crate::realms::connected_active_realm(rt, id)
+        {
+            crate::realms::connect_dynamic_iframe(rt, id, frame_parent_realm);
         }
-        for id in all {
+    }
+    let all: Vec<NodeId> = std::iter::once(root_inserted)
+        .chain(rt.doc.descendant_ids(root_inserted))
+        .collect();
+    let mut to_queue = Vec::new();
+    if !rt.created_scripts.is_empty()
+        && let Some(parent) = rt.doc.nodes[root_inserted.0].parent
+    {
+        prepare_created_script(rt, parent);
+    }
+    for id in all {
+        if rt.doc.as_element(id).is_some_and(|e| e.tag_name == "iframe") {
+            continue;
+        }
+        if target_realm != 0
+            && rt
+                .doc
+                .as_element(id)
+                .is_some_and(|e| e.namespace == Namespace::Html && e.tag_name == "base")
+        {
+            crate::realms::update_child_base_url(rt, target_realm);
+        }
+        if target_realm != 0
+            && let Some(content) = rt.doc.as_element(id).and_then(|e| {
+                (e.namespace == Namespace::Html
+                    && e.tag_name == "meta"
+                    && e.get_attr("http-equiv")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("content-security-policy")))
+                .then(|| e.get_attr("content").map(str::to_owned))
+                .flatten()
+            })
+            && rt
+                .doc
+                .nodes
+                .get(id.0)
+                .and_then(|n| n.parent)
+                .and_then(|p| rt.doc.as_element(p))
+                .is_some_and(|p| p.tag_name == "head")
+        {
+            crate::realms::add_child_meta_csp(rt, target_realm, &content);
+        }
+        if !rt.created_scripts.is_empty() {
             prepare_created_script(rt, id);
-            if let Some(item) = object_url(&rt.doc, id) {
-                to_queue.push(item);
-            }
+        }
+        if target_realm == 0
+            && let Some(item) = object_url(&rt.doc, id)
+        {
+            to_queue.push(item);
         }
     }
     for (nid, raw_url) in to_queue {
@@ -3700,6 +4124,65 @@ pub(crate) fn collect_form_controls(doc: &ferrum_html::Document, form: NodeId) -
 
 use crate::forms::options as collect_select_options;
 
+pub(crate) fn iframe_content_window(rt: &mut JsRuntime, nid: NodeId) -> JsVal {
+    let Some(parent_realm) = crate::realms::connected_active_realm(rt, nid) else {
+        return JsVal::Null;
+    };
+    match crate::realms::ensure_blank_iframe(rt, nid, parent_realm) {
+        crate::realms::BlankOutcome::Realm(r) => rt
+            .realms
+            .meta(r)
+            .map(|m| JsVal::Object(m.global_obj))
+            .unwrap_or(JsVal::Null),
+        crate::realms::BlankOutcome::DepthBlocked => JsVal::Null,
+        crate::realms::BlankOutcome::NotInHeap => {
+            crate::frames::proxy(rt, crate::frames::Endpoint::Child(nid))
+        }
+    }
+}
+
+fn iframe_content_document(rt: &mut JsRuntime, nid: NodeId) -> JsVal {
+    let Some(parent_realm) = crate::realms::connected_active_realm(rt, nid) else {
+        return JsVal::Null;
+    };
+    let tag = rt.doc.as_element(nid).map(|e| e.tag_name.as_str());
+    if tag == Some("iframe") {
+        if rt.frames.restricted.contains(&nid) || crate::realms::is_restricted_iframe(rt, nid) {
+            return JsVal::Null;
+        }
+        match crate::realms::ensure_blank_iframe(rt, nid, parent_realm) {
+            crate::realms::BlankOutcome::Realm(r) => {
+                return rt
+                    .realms
+                    .meta(r)
+                    .map(|m| JsVal::Object(m.document_obj))
+                    .unwrap_or(JsVal::Null);
+            }
+            crate::realms::BlankOutcome::DepthBlocked => return JsVal::Null,
+            crate::realms::BlankOutcome::NotInHeap => {
+                let Some(&sub_id) = rt.iframe_docs.get(&nid) else {
+                    return JsVal::Null;
+                };
+                let doc = wrap_sub_document(rt, sub_id);
+                if let JsVal::Object(doc_obj) = doc {
+                    let view = crate::frames::proxy(rt, crate::frames::Endpoint::Child(nid));
+                    rt.set_prop_raw(doc_obj, "defaultView", view);
+                    return JsVal::Object(doc_obj);
+                }
+                return doc;
+            }
+        }
+    }
+    if tag == Some("object")
+        && parent_realm == 0
+        && !rt.frames.restricted.contains(&nid)
+        && let Some(&sub_id) = rt.iframe_docs.get(&nid)
+    {
+        return wrap_sub_document(rt, sub_id);
+    }
+    JsVal::Null
+}
+
 pub(crate) fn create_blank_html_subdoc(rt: &mut JsRuntime, title: &str) -> NodeId {
     let sub_doc = rt.doc.alloc_node(NodeKind::Document);
     let html = rt.doc.create_element("html", Namespace::Html, Vec::new());
@@ -3795,6 +4278,7 @@ pub(crate) fn wrap_sub_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
     });
     rt.set_native_method(obj, "open", |rt, this, _| {
         if let Some(doc_nid) = unwrap_dom_node(rt, &this) {
+            crate::realms::detach_children(rt, doc_nid);
             rt.open_doc_buffers.insert(doc_nid, String::new());
             rt.doc.clear_children(doc_nid);
             rt.dom_mutated = true;
@@ -3815,6 +4299,7 @@ pub(crate) fn wrap_sub_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
         if let Some(doc_nid) = unwrap_dom_node(rt, &this)
             && let Some(buf) = rt.open_doc_buffers.remove(&doc_nid)
         {
+            crate::realms::detach_children(rt, doc_nid);
             let parsed = ferrum_html::parse_html(&buf);
             rt.doc.clear_children(doc_nid);
             for child in parsed.children(parsed.root()) {
@@ -3921,9 +4406,14 @@ pub fn get_dom_node_prop(
         return Some(result);
     }
     if key == "content" && let Some(fragment)=rt.doc.template_contents(nid) {return Some(Ok(wrap_dom_node(rt,fragment)));}
-    if key == "baseURI" { return Some(Ok(JsVal::str(rt.document_base_url.to_string()))); }
-    if nid == rt.doc.root() && matches!(key, "URL" | "documentURI") {
-        return Some(Ok(JsVal::str(rt.base_url.to_string())));
+    if key == "baseURI" { return Some(Ok(JsVal::str(rt.node_base_url(nid).to_string()))); }
+    if matches!(key, "URL" | "documentURI") {
+        if nid == rt.doc.root() {
+            return Some(Ok(JsVal::str(rt.base_url.to_string())));
+        }
+        if let Some(url) = rt.realms.doc_url(nid) {
+            return Some(Ok(JsVal::str(url)));
+        }
     }
     if let Some(value) = crate::url_api::link_get(rt, nid, key) { return Some(Ok(value)); }
     if let Some(value) = crate::images::get(rt,nid,key) {return Some(Ok(value));}
@@ -3953,14 +4443,27 @@ pub fn get_dom_node_prop(
             .into_iter()
             .next();
         match key {
-            "hidden" => return Some(Ok(JsVal::Bool(nid != rt.doc.root() || !rt.page_visible))),
+            "hidden" => {
+                let connected = nid == rt.doc.root() || rt.realms.is_connected_doc(nid);
+                return Some(Ok(JsVal::Bool(!connected || !rt.page_visible)));
+            }
             "visibilityState" => {
-                let visible = nid == rt.doc.root() && rt.page_visible;
+                let visible = (nid == rt.doc.root() || rt.realms.is_connected_doc(nid))
+                    && rt.page_visible;
                 return Some(Ok(JsVal::str(if visible {"visible"} else {"hidden"})));
             }
-            "location" if nid == rt.doc.root() => return Some(Ok(JsVal::Object(rt.location))),
-            "currentScript" => return Some(Ok(rt.current_script
-                .map(|id| wrap_dom_node(rt, id)).unwrap_or(JsVal::Null))),
+            "location" => {
+                if let Some(loc) = rt.realms.location_for_doc(nid) {
+                    return Some(Ok(JsVal::Object(loc)));
+                }
+                return Some(Ok(JsVal::Null));
+            }
+            "currentScript" => {
+                let cur = rt
+                    .current_script
+                    .filter(|&id| rt.doc.nodes[id.0].owner_doc == nid);
+                return Some(Ok(cur.map(|id| wrap_dom_node(rt, id)).unwrap_or(JsVal::Null)));
+            }
             "documentElement" | "scrollingElement" => {
                 return Some(Ok(doc_el
                     .map(|id| wrap_dom_node(rt, id))
@@ -3981,7 +4484,7 @@ pub fn get_dom_node_prop(
                 if let Some(id) = crate::frames::live::focused(rt, nid) {
                     return Some(Ok(wrap_dom_node(rt, id)));
                 }
-                let active = rt.focused_node.and_then(|n|rt.doc.retarget(n,Some(nid))).filter(|&n|rt.doc.tree_root(n)==nid).or_else(|| {
+                let active = crate::realms::focused_node_for_root(rt, nid).or_else(|| {
                     doc_el.and_then(|de| {
                         rt.doc.element_children(de).into_iter().find(|&c| {
                             rt.doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("body")
@@ -4034,8 +4537,13 @@ pub fn get_dom_node_prop(
             }
             "cookie" => {
                 // RFC 6265: strictly hide `HttpOnly` cookies from JavaScript!
-                let c = rt.http_client.cookies.cookie_header_for_js(&rt.base_url);
-                return Some(Ok(JsVal::str(c)));
+                // Active same-origin in-heap child documents inherit the creator's cookie URL;
+                // detached/document-less documents return empty string.
+                if nid == rt.doc.root() || rt.realms.active_realm_for_doc(nid).is_some() {
+                    let c = rt.http_client.cookies.cookie_header_for_js(&rt.base_url);
+                    return Some(Ok(JsVal::str(c)));
+                }
+                return Some(Ok(JsVal::str("")));
             }
             _ => {}
         }
@@ -4061,8 +4569,9 @@ pub fn get_dom_node_prop(
             }
             let od = rt.doc.nodes[nid.0].owner_doc;
             if od == rt.doc.root() {
-                let doc_global = rt.get_prop(&JsVal::Object(rt.global_obj), "document").ok()?;
-                Some(Ok(doc_global))
+                Some(Ok(JsVal::Object(rt.realms.main_doc_obj())))
+            } else if let Some(doc_obj) = rt.realms.doc_obj_for_root(od) {
+                Some(Ok(JsVal::Object(doc_obj)))
             } else {
                 Some(Ok(wrap_sub_document(rt, od)))
             }
@@ -4369,38 +4878,10 @@ pub fn get_dom_node_prop(
             rt.doc.as_element(nid).map(|e| e.disabled).unwrap_or(false),
         ))),
         "contentWindow" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "iframe") => {
-            if !is_connected_to_main_doc(&rt.doc, nid) {
-                return Some(Ok(JsVal::Null));
-            }
-            Some(Ok(crate::frames::proxy(rt, crate::frames::Endpoint::Child(nid))))
+            Some(Ok(iframe_content_window(rt, nid)))
         }
         "contentDocument" => {
-            if rt.frames.restricted.contains(&nid) || !is_connected_to_main_doc(&rt.doc, nid) {
-                return Some(Ok(JsVal::Null));
-            }
-            let tag = rt.doc.as_element(nid).map(|e| e.tag_name.as_str());
-            if tag == Some("iframe") {
-                let sub_id = if let Some(&sub_id) = rt.iframe_docs.get(&nid) {
-                    sub_id
-                } else {
-                    let sub_id = create_blank_html_subdoc(rt, "");
-                    rt.iframe_docs.insert(nid, sub_id);
-                    sub_id
-                };
-                let doc = wrap_sub_document(rt, sub_id);
-                if let JsVal::Object(doc_obj) = doc {
-                    let view = crate::frames::proxy(rt, crate::frames::Endpoint::Child(nid));
-                    rt.set_prop_raw(doc_obj, "defaultView", view);
-                    return Some(Ok(JsVal::Object(doc_obj)));
-                }
-                return Some(Ok(doc));
-            }
-            if tag == Some("object")
-                && let Some(&sub_id) = rt.iframe_docs.get(&nid)
-            {
-                return Some(Ok(wrap_sub_document(rt, sub_id)));
-            }
-            Some(Ok(JsVal::Null))
+            Some(Ok(iframe_content_document(rt, nid)))
         }
         "type" => {
             let tag = rt.doc.as_element(nid).map(|e| e.tag_name.as_str()).unwrap_or("");
@@ -4433,7 +4914,7 @@ pub fn get_dom_node_prop(
                 None if key != "action" => String::new(),
                 _ => {
                     let value = raw.unwrap_or_default();
-                    rt.document_base_url.join(&value).map(|u| u.to_string()).unwrap_or(value)
+                    rt.node_base_url(nid).join(&value).map(|u| u.to_string()).unwrap_or(value)
                 }
             };
             Some(Ok(JsVal::str(href)))
@@ -4568,8 +5049,8 @@ pub fn set_dom_node_prop(
     if nid == rt.doc.root() {
         match key {
             "location" => {
-                rt.pending_navigation = Some(rt.val_to_string(&val));
-                rt.replace_navigation = false;
+                let raw = rt.val_to_string(&val);
+                crate::realms::navigate_location(rt, 0, raw, false)?;
                 return Ok(true);
             }
             "title" => {
@@ -4587,10 +5068,54 @@ pub fn set_dom_node_prop(
         }
     }
 
+    if matches!(rt.doc.nodes[nid.0].kind, NodeKind::Document) && nid != rt.doc.root() {
+        if key == "location" {
+            if let Some(realm) = rt.realms.active_realm_for_doc(nid) {
+                let raw = rt.val_to_string(&val);
+                crate::realms::navigate_location(rt, realm, raw, false)?;
+            }
+            return Ok(true);
+        }
+        if key == "cookie" {
+            if rt.realms.active_realm_for_doc(nid).is_some() {
+                let s = rt.val_to_string(&val);
+                let _ = rt.http_client.cookies.store_from_js(&rt.base_url, &s);
+            }
+            return Ok(true);
+        }
+        if key == "title" {
+            let s = rt.val_to_string(&val);
+            let title_el = rt
+                .doc
+                .descendant_ids(nid)
+                .find(|&id| rt.doc.as_element(id).is_some_and(|e| e.tag_name == "title"));
+            if let Some(title_el) = title_el {
+                crate::realms::detach_children(rt, title_el);
+                rt.doc.set_text_content(title_el, &s);
+            } else {
+                let head_el = rt
+                    .doc
+                    .descendant_ids(nid)
+                    .find(|&id| rt.doc.as_element(id).is_some_and(|e| e.tag_name == "head"));
+                if let Some(head_el) = head_el {
+                    let title_el = rt.doc.create_element("title", Namespace::Html, Vec::new());
+                    rt.doc.nodes[title_el.0].owner_doc = nid;
+                    let tn = rt.doc.create_text(&s);
+                    rt.doc.nodes[tn.0].owner_doc = nid;
+                    rt.doc.append_child(title_el, tn);
+                    rt.doc.append_child(head_el, title_el);
+                }
+            }
+            rt.dom_mutated = true;
+            return Ok(true);
+        }
+    }
+
     if let Some(attr) = reflected_attribute(rt, nid, key) {
         let s = crate::trusted::attribute(rt,nid,attr,&val)?;
         rt.doc.set_attribute(nid, attr, &s);
         rt.image_attr_changed(nid,attr);
+        crate::realms::on_iframe_attr_changed(rt, nid, attr);
         rt.dom_mutated = true;
         return Ok(true);
     }
@@ -4623,6 +5148,9 @@ pub fn set_dom_node_prop(
         "textContent" | "innerText" | "text" if key != "text" || rt.doc.as_element(nid)
             .is_some_and(|el| matches!(el.tag_name.as_str(), "script" | "option" | "a")) => {
             let s = crate::trusted::script_text(rt,nid,key,&val)?;
+            for c in rt.doc.children(nid) {
+                crate::realms::detach_subtree(rt, c);
+            }
             rt.doc.set_text_content(nid, &s);
             prepare_created_script(rt, nid);
             rt.dom_mutated = true;
@@ -4657,8 +5185,16 @@ pub fn set_dom_node_prop(
             if key=="outerHTML" {
                 crate::children::outer_html(rt,nid,&s)?;
             }else{
+                for c in rt.doc.children(nid) {
+                    crate::realms::detach_subtree(rt, c);
+                }
                 rt.doc.set_inner_html(nid, &s);
                 prepare_created_script(rt,nid);
+                if crate::realms::connected_active_realm(rt, nid).is_some() {
+                    for c in rt.doc.children(nid) {
+                        process_connected_nodes(rt, c);
+                    }
+                }
             }
             rt.dom_mutated = true;
             Ok(true)
@@ -4673,6 +5209,7 @@ pub fn set_dom_node_prop(
                     "selectionEnd" => el.set_selection_utf16(start.min(pos), pos, false),
                     _ => el.set_selection_utf16(start, end, backward),
                 }
+                rt.doc.mark_tree_mutated(nid);
                 rt.dom_mutated = true;
             }
             Ok(true)
@@ -4737,6 +5274,7 @@ pub fn set_dom_node_prop(
                     }
                     el.assign_value(s);
                 }
+                rt.doc.mark_tree_mutated(nid);
             }
             rt.dom_mutated = true;
             Ok(true)
@@ -4757,6 +5295,7 @@ pub fn set_dom_node_prop(
                     let next = if n.is_finite() { format!("{n}") } else { String::new() };
                     el.assign_value(next);
                 }
+                rt.doc.mark_tree_mutated(nid);
                 rt.dom_mutated = true;
             }
             Ok(true)
@@ -4782,7 +5321,11 @@ pub fn set_dom_node_prop(
             let s = crate::trusted::attribute(rt,nid,key,&val)?;
             rt.doc.set_attribute(nid, key, &s);
             rt.dom_mutated = true;
-            if key == "src" { prepare_created_script(rt, nid); rt.image_attr_changed(nid,key); }
+            if key == "src" {
+                prepare_created_script(rt, nid);
+                rt.image_attr_changed(nid, key);
+                crate::realms::on_iframe_attr_changed(rt, nid, "src");
+            }
             if key == "src"
                 && rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("iframe")
                 && is_connected_to_main_doc(&rt.doc, nid)
@@ -4821,6 +5364,7 @@ pub fn set_dom_node_prop(
                     crate::dom_traversal_range::notify_dom_pre_remove(rt, new_cap);
                     let first = rt.doc.nodes[nid.0].first_child;
                     rt.doc.insert_before(nid, new_cap, first);
+                    process_connected_nodes(rt, new_cap);
                 }
                 rt.dom_mutated = true;
                 return Ok(true);
@@ -4850,6 +5394,7 @@ pub fn set_dom_node_prop(
                         )
                     });
                     rt.doc.insert_before(nid, new_th, insert_ref);
+                    process_connected_nodes(rt, new_th);
                 }
                 rt.dom_mutated = true;
                 return Ok(true);
@@ -4873,6 +5418,7 @@ pub fn set_dom_node_prop(
                     }
                     crate::dom_traversal_range::notify_dom_pre_remove(rt, new_tf);
                     rt.doc.append_child(nid, new_tf);
+                    process_connected_nodes(rt, new_tf);
                 }
                 rt.dom_mutated = true;
                 return Ok(true);
@@ -4901,6 +5447,7 @@ pub fn set_dom_node_prop(
                 crate::forms::select_option(&mut rt.doc, id, Some(nid));
             } else if let Some(el) = rt.doc.as_element_mut(nid) {
                 el.selected = selected;
+                rt.doc.mark_tree_mutated(nid);
             }
             rt.dom_mutated = true;
             Ok(true)
@@ -5472,9 +6019,15 @@ fn install_canvas2d_prototype(rt: &mut JsRuntime) {
             let max_width = a.get(3)
                 .filter(|v| !matches!(v, JsVal::Undefined))
                 .map(|v| v.to_number() as f32);
-            if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
-                c.fill_text_fitted(&mut rt.fonts, &txt, x, y, max_width);
-            }
+            let canvas_realm = rt
+                .realms
+                .realm_for_doc(rt.doc.nodes[nid.0].owner_doc)
+                .unwrap_or(rt.realms.current);
+            rt.with_realm(canvas_realm, |rt| {
+                if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
+                    c.fill_text_fitted(&mut rt.fonts, &txt, x, y, max_width);
+                }
+            });
             sync_canvas2d_to_dom(rt, nid);
         }
         Ok(JsVal::Undefined)
@@ -5491,26 +6044,40 @@ fn install_canvas2d_prototype(rt: &mut JsRuntime) {
                     Some(v.to_number() as f32)
                 }
             });
-            if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
-                c.stroke_text(&mut rt.fonts, &txt, x, y, max_width);
-            }
+            let canvas_realm = rt
+                .realms
+                .realm_for_doc(rt.doc.nodes[nid.0].owner_doc)
+                .unwrap_or(rt.realms.current);
+            rt.with_realm(canvas_realm, |rt| {
+                if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
+                    c.stroke_text(&mut rt.fonts, &txt, x, y, max_width);
+                }
+            });
             sync_canvas2d_to_dom(rt, nid);
         }
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(cp, "measureText", |rt, this, a| {
         let txt = a.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-        let w = if let Some(nid) = unwrap_c2d(rt, &this)
-            && let Some(c) = rt.canvas2d_map.get(&nid)
-        {
-            rt.fonts.measure_text(
-                &txt,
-                &c.state.font_family,
-                c.state.font_size,
-                c.state.font_weight,
-                c.state.font_italic,
-                0.0,
-            )
+        let w = if let Some(nid) = unwrap_c2d(rt, &this) {
+            let canvas_realm = rt
+                .realms
+                .realm_for_doc(rt.doc.nodes[nid.0].owner_doc)
+                .unwrap_or(rt.realms.current);
+            rt.with_realm(canvas_realm, |rt| {
+                if let Some(c) = rt.canvas2d_map.get(&nid) {
+                    rt.fonts.measure_text(
+                        &txt,
+                        &c.state.font_family,
+                        c.state.font_size,
+                        c.state.font_weight,
+                        c.state.font_italic,
+                        0.0,
+                    )
+                } else {
+                    0.0
+                }
+            })
         } else {
             0.0
         };

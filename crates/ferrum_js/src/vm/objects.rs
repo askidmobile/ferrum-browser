@@ -46,8 +46,8 @@ fn require(rt: &mut JsRuntime, args: &[JsVal]) -> Result<ObjId, JsVal> {
 
 impl JsRuntime {
     pub(crate) fn own_slot(&self, id: ObjId, k: &str) -> Option<PropSlot> {
-        if id == self.global_obj
-            && let Some(value) = self.viewport_value(k)
+        if self.realms.realm_for_global(id).is_some()
+            && let Some(value) = self.viewport_value(id, k)
         {
             return Some(PropSlot::data(value));
         }
@@ -159,6 +159,15 @@ impl JsRuntime {
         let mut indices = Vec::new();
         let mut names = Vec::new();
         let mut syms = Vec::new();
+        if self.realms.realm_for_global(id).is_some() {
+            let count = crate::realms::window_frame_count(self, id);
+            for i in 0..count {
+                let s = i.to_string();
+                if !o.props.contains_key(s.as_str()) {
+                    keys.push(s);
+                }
+            }
+        }
         if !enumerable_only {
             for key in ["length", "name"] {
                 if let Some(order) = o.deferred_key(key) {
@@ -254,6 +263,7 @@ impl JsRuntime {
                 return Ok(out);
             }
             if matches!(o.kind, ObjectKind::Ordinary)
+                && self.realms.realm_for_global(*id).is_none()
                 && !crate::events::is_event(self, *id)
                 && let Some(keys) = ordered_names(o, enumerable)
             {
@@ -363,7 +373,7 @@ impl JsRuntime {
             if d.accessor() || (d.value.is_none() && d.writable.is_none()) {
                 return Ok(false);
             }
-            self.write_storage_item(persistent,k,d.value.as_ref().unwrap_or(&JsVal::Undefined))?;
+            self.write_storage_item(id, persistent, k, d.value.as_ref().unwrap_or(&JsVal::Undefined))?;
             return Ok(true);
         }
         if matches!(self.heap[id.0].kind, ObjectKind::TypedArray { .. }) && binary::numeric_key(k) {
@@ -416,10 +426,12 @@ impl JsRuntime {
         if matches!(self.heap[id.0].kind,ObjectKind::Arguments{..}) {
             self.update_mapping(id,k,d.value.as_ref(),d.accessor() || d.writable==Some(false));
         }
-        if id == self.global_obj && self.envs[self.global_env.0].bindings.get(k).is_some_and(|b| !b.lexical) {
+        if let Some(target_env) = self.realms.global_env_for_obj(id)
+            && self.envs[target_env.0].bindings.get(k).is_some_and(|b| !b.lexical)
+        {
             // The object environment reads the new descriptor directly.
             // Never discard an independent global let/const binding.
-            self.envs[self.global_env.0].bindings.remove(k);
+            self.envs[target_env.0].bindings.remove(k);
         }
         self.heap[id.0].put(k, slot);
         if crate::events::is_event(self, id) {

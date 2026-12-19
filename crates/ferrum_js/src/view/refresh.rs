@@ -145,9 +145,14 @@ impl StyleSources {
         combined_sheets
     }
 }
-fn visit(view: &mut View, doc: &Document, node: &LayoutNode, fonts: &mut FontSystem) -> ferrum_layout::ScrollExtent {
+fn visit_into(
+    boxes: &mut HashMap<NodeId, BoxMetrics>,
+    doc: &Document,
+    node: &LayoutNode,
+    fonts: &mut FontSystem,
+) -> ferrum_layout::ScrollExtent {
     let client = node.dims.padding_box();
-    let extent = node.scroll_content_extent(|child| visit(view, doc, child, fonts));
+    let extent = node.scroll_content_extent(|child| visit_into(boxes, doc, child, fonts));
     if let Some(id) = node.dom_node {
         let limit_x = node.horizontal_scroll_limit(extent);
         let mut m = BoxMetrics {
@@ -170,9 +175,12 @@ fn visit(view: &mut View, doc: &Document, node: &LayoutNode, fonts: &mut FontSys
             m.scroll_height = m.scroll_height.max(h + pad.top + pad.bottom);
             m.scroll_width = m.scroll_width.max(w + pad.left + pad.right);
         }
-        view.boxes.insert(id, m);
+        boxes.insert(id, m);
     }
     node.propagated_scroll_extent(extent)
+}
+fn visit(view: &mut View, doc: &Document, node: &LayoutNode, fonts: &mut FontSystem) -> ferrum_layout::ScrollExtent {
+    visit_into(&mut view.boxes, doc, node, fonts)
 }
 
 impl View {
@@ -222,6 +230,7 @@ impl View {
                 .map(|(&id, r)| (id, (r.x, r.y, r.width, r.height))),
         );
         self.generation = Some(doc.dirty_generation);
+        self.capture_epoch = self.capture_epoch.wrapping_add(1).max(1);
         self.prepared = false;
         self.observers.dirty = true;
         self.styles = styles;
@@ -235,6 +244,9 @@ impl View {
                 continue;
             }
             values.retain(|id, value| {
+                if doc.nodes.get(id.0).is_some_and(|n| n.owner_doc != doc.root()) {
+                    return true;
+                }
                 let (Some(s), Some(m)) = (self.styles.get(id), self.boxes.get(id)) else {
                     return false;
                 };
@@ -284,13 +296,378 @@ impl JsRuntime {
         unreachable!()
     }
 
-    pub(crate) fn flush_element_layout(&mut self, id: NodeId) {
-        if self.view.generation == Some(self.doc.dirty_generation) {
+    pub(crate) fn clear_child_layout_metrics(&mut self, realm: u16) {
+        self.view.child_projected.borrow_mut().remove(&realm);
+        let old = self.realms.take_layout_nodes(realm);
+        if old.is_empty() {
             return;
         }
+        let styles = Rc::make_mut(&mut self.view.styles);
+        for nid in old {
+            self.node_bounds.remove(&nid);
+            self.view.boxes.remove(&nid);
+            styles.remove(&nid);
+            self.view.offsets.remove(&nid);
+            self.view.offsets_x.remove(&nid);
+        }
+    }
+
+    fn child_layout_version(&self, sub_doc: NodeId, vp: (f32, f32)) -> u64 {
+        let mut h = crate::realms::live_subdoc_version(self, sub_doc, 0);
+        h ^= self.view.capture_epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h = h.rotate_left(13) ^ (vp.0.to_bits() as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = h.rotate_left(17) ^ (vp.1.to_bits() as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= ((self.dark_mode as u64) << 1) | (self.reduced_motion as u64);
+        h
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_mirror_layout_inner(
+        &mut self,
+        realm: u16,
+        mirror_doc: Rc<Document>,
+        mirror_to_live: &HashMap<NodeId, NodeId>,
+        tree: Rc<LayoutTree>,
+        styles: Rc<HashMap<NodeId, ComputedStyle>>,
+        svg_sprites: Option<Rc<ferrum_image::svg::SvgSprites>>,
+        version: Option<u64>,
+    ) {
+        if realm == 0 || !self.realms.is_active(realm) {
+            return;
+        }
+        self.view.child_projected.borrow_mut().remove(&realm);
+        let mut tmp_boxes = HashMap::new();
+        let extent = self.with_realm(realm, |rt| {
+            visit_into(&mut tmp_boxes, &mirror_doc, &tree.root, &mut rt.fonts)
+        });
+        let content_size = (extent.right, tree.content_height);
+        let mut new_nodes = Vec::with_capacity(mirror_to_live.len());
+        let mut live_to_mirror = HashMap::with_capacity(mirror_to_live.len());
+        let mut clean_mirror_to_live = HashMap::with_capacity(mirror_to_live.len());
+        let main_root = self.doc.root();
+        let live_styles = Rc::make_mut(&mut self.view.styles);
+        for (&mirror_id, &live_id) in mirror_to_live {
+            if live_id == main_root
+                || self
+                    .doc
+                    .nodes
+                    .get(live_id.0)
+                    .is_none_or(|n| n.owner_doc == main_root)
+            {
+                continue;
+            }
+            live_to_mirror.insert(live_id, mirror_id);
+            clean_mirror_to_live.insert(mirror_id, live_id);
+            let mut touched = false;
+            if let Some(r) = tree.node_bounds.get(&mirror_id) {
+                self.node_bounds
+                    .insert(live_id, (r.x, r.y, r.width, r.height));
+                touched = true;
+            }
+            if let Some(&bm) = tmp_boxes.get(&mirror_id) {
+                self.view.boxes.insert(live_id, bm);
+                touched = true;
+            }
+            if let Some(st) = styles.get(&mirror_id) {
+                live_styles.insert(live_id, st.clone());
+                touched = true;
+            }
+            if touched {
+                new_nodes.push(live_id);
+            }
+        }
+        let new_set: std::collections::HashSet<NodeId> = new_nodes.iter().copied().collect();
+        let (prev_ver, prev_nodes) = self.realms.update_layout_cache(
+            realm,
+            version,
+            content_size,
+            new_nodes,
+            tree,
+            live_to_mirror,
+            clean_mirror_to_live,
+            Some(mirror_doc),
+            Some(styles),
+            svg_sprites,
+        );
+        if prev_ver != version && !self.view.observers.active.is_empty() {
+            self.view.observers.dirty = true;
+        }
+        if !prev_nodes.is_empty() {
+            let live_styles = Rc::make_mut(&mut self.view.styles);
+            for old in prev_nodes {
+                if !new_set.contains(&old) {
+                    self.node_bounds.remove(&old);
+                    self.view.boxes.remove(&old);
+                    live_styles.remove(&old);
+                    self.view.offsets.remove(&old);
+                    self.view.offsets_x.remove(&old);
+                }
+            }
+        }
+        crate::realms::sync_in_heap_frame_viewports(self);
+    }
+
+    /// Remaps and stores loaded external stylesheets from a visual mirror `Tab`
+    /// onto an active in-heap child realm so `getComputedStyle()` and synchronous
+    /// child reflows see the fetched CSS immediately (even before the mirror paints).
+    pub fn sync_mirror_stylesheets(
+        &mut self,
+        realm: u16,
+        mirror_to_live: &HashMap<NodeId, NodeId>,
+        external_sheets: &[(usize, Rc<Stylesheet>)],
+        mirror_loading: bool,
+    ) -> bool {
+        if !self.realms.is_active(realm) {
+            return false;
+        }
+        if external_sheets.is_empty() && mirror_loading {
+            return false;
+        }
+        let remapped: Vec<(usize, Rc<Stylesheet>)> = external_sheets
+            .iter()
+            .filter_map(|(order, sheet)| {
+                let (mirror_nid, href) = sheet.owner.as_ref()?;
+                let &live_nid = mirror_to_live.get(mirror_nid)?;
+                let mut copy = sheet.as_ref().clone();
+                copy.owner = Some((live_nid, href.clone()));
+                if let Some(scope) = copy.scope {
+                    copy.scope = mirror_to_live.get(&scope).copied();
+                }
+                Some((*order, Rc::new(copy)))
+            })
+            .collect();
+        let prev = self.realms.external_stylesheets_for(realm);
+        let changed = prev.len() != remapped.len()
+            || prev.iter().zip(remapped.iter()).any(|((ao, as_), (bo, bs_))| {
+                ao != bo
+                    || as_.owner != bs_.owner
+                    || as_.scope != bs_.scope
+                    || as_.rules.len() != bs_.rules.len()
+                    || as_.font_faces.len() != bs_.font_faces.len()
+            });
+        if changed {
+            self.realms.set_external_stylesheets(realm, remapped);
+            self.realms.invalidate_layout(realm);
+        }
+        changed
+    }
+
+    /// Publishes layout metrics and loaded external stylesheets computed by a
+    /// visual mirror `Tab` back onto the corresponding live nodes of an active
+    /// in-heap child realm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_mirror_layout(
+        &mut self,
+        realm: u16,
+        mirror_doc: &Document,
+        mirror_to_live: &HashMap<NodeId, NodeId>,
+        tree: Rc<LayoutTree>,
+        styles: Rc<HashMap<NodeId, ComputedStyle>>,
+        svg_sprites: Rc<ferrum_image::svg::SvgSprites>,
+        external_sheets: &[(usize, Rc<Stylesheet>)],
+        mirror_loading: bool,
+    ) {
+        let Some(sub_doc) = self
+            .realms
+            .meta(realm)
+            .filter(|m| m.active)
+            .map(|m| m.document_root)
+        else {
+            return;
+        };
+        let _ = self.sync_mirror_stylesheets(realm, mirror_to_live, external_sheets, mirror_loading);
+        let vp = self.realms.viewport_size_resolved(realm, self.viewport_size);
+        let ver = self.child_layout_version(sub_doc, vp);
+        if self.realms.layout_matches(realm, ver, &tree) {
+            return;
+        }
+        self.publish_mirror_layout_inner(
+            realm,
+            Rc::new(mirror_doc.clone()),
+            mirror_to_live,
+            tree,
+            styles,
+            Some(svg_sprites),
+            Some(ver),
+        );
+    }
+
+    pub(crate) fn ensure_realm_viewport_fresh(&mut self, realm: u16) {
+        if realm == 0 || ferrum_platform::stack_is_low() {
+            return;
+        }
+        let Some((frame_node, parent_realm)) = self
+            .realms
+            .meta(realm)
+            .filter(|m| m.active)
+            .and_then(|m| m.frame_node.map(|f| (f, m.parent_realm.unwrap_or(0))))
+        else {
+            return;
+        };
+        if parent_realm == 0 {
+            if crate::web_apis::is_connected_to_main_doc(&self.doc, frame_node)
+                && (!self.node_bounds.contains_key(&frame_node) || self.pending_layout())
+            {
+                self.reflow(Some(frame_node), false);
+            }
+            self.sync_in_heap_frame_viewports();
+        } else {
+            self.flush_child_realm_layout(parent_realm);
+            self.sync_in_heap_frame_viewports();
+        }
+    }
+
+    pub fn ensure_child_layout(&mut self, realm: u16) {
+        self.flush_child_realm_layout(realm);
+    }
+
+    pub(crate) fn flush_child_realm_layout(&mut self, realm: u16) {
+        if realm == 0 || ferrum_platform::stack_is_low() {
+            return;
+        }
+        let Some((frame_node, parent_realm, sub_doc, scripts_allowed)) = self
+            .realms
+            .meta(realm)
+            .filter(|m| m.active)
+            .and_then(|m| {
+                m.frame_node.map(|f| {
+                    (
+                        f,
+                        m.parent_realm.unwrap_or(0),
+                        m.document_root,
+                        m.scripts_allowed,
+                    )
+                })
+            })
+        else {
+            return;
+        };
+        // Ensure the owning parent document (main doc or enclosing child realm) has
+        // been laid out so this child picks up its real CSS `<iframe>` box size.
+        if parent_realm == 0 {
+            if crate::web_apis::is_connected_to_main_doc(&self.doc, frame_node)
+                && (!self.node_bounds.contains_key(&frame_node) || self.pending_layout())
+            {
+                self.reflow(Some(frame_node), false);
+                self.sync_in_heap_frame_viewports();
+            }
+        } else {
+            self.flush_child_realm_layout(parent_realm);
+        }
+        let vp_size = self.realms.viewport_size_resolved(realm, self.viewport_size);
+        let ver = self.child_layout_version(sub_doc, vp_size);
+        if self.realms.layout_version_for(realm) == Some(ver) {
+            return;
+        }
+        let Some(mut mirror) = crate::realms::clone_in_heap_frame_doc(self, frame_node) else {
+            return;
+        };
+        if !self.doc.image_sources.is_empty() {
+            for (&mirror_nid, &live_nid) in &mirror.mirror_to_live {
+                if let Some(selected) = self.doc.image_sources.get(&live_nid) {
+                    mirror.doc.image_sources.insert(mirror_nid, selected.clone());
+                }
+            }
+        }
+        let vp = MediaViewport {
+            width: vp_size.0.max(1.0),
+            height: vp_size.1.max(1.0),
+            dark_mode: self.dark_mode,
+            reduced_motion: self.reduced_motion,
+        };
+        let mut sources = StyleSources::default();
+        let saved_ext = self.realms.external_stylesheets_for(realm);
+        if !saved_ext.is_empty() {
+            let live_to_mirror: HashMap<NodeId, NodeId> = mirror
+                .mirror_to_live
+                .iter()
+                .map(|(&m, &l)| (l, m))
+                .collect();
+            sources.external = saved_ext
+                .iter()
+                .filter_map(|(order, sheet)| {
+                    let (live_nid, href) = sheet.owner.as_ref()?;
+                    let &mirror_nid = live_to_mirror.get(live_nid)?;
+                    let mut copy = sheet.as_ref().clone();
+                    copy.owner = Some((mirror_nid, href.clone()));
+                    if let Some(scope) = copy.scope {
+                        copy.scope = live_to_mirror.get(&scope).copied();
+                    }
+                    Some((*order, Rc::new(copy)))
+                })
+                .collect();
+        }
+        let sheets = sources.collect_at(
+            &mirror.doc,
+            self.scripting_enabled && scripts_allowed,
+            mirror.csp.as_ref(),
+            vp,
+        );
+        let mut cascade = ferrum_css::style::StyleCache::default();
+        let interaction = InteractionState {
+            focused: mirror.focused,
+            ..Default::default()
+        };
+        let mut styles_map = cascade.compute(&mirror.doc, &sheets, vp, &interaction);
+        if !mirror.animations.is_empty() {
+            Self::apply_mirrored_effects_for(&mirror.animations, vp_size, &mut styles_map);
+        }
+        let (styles, tree) = self.with_realm(realm, |rt| {
+            ferrum_layout::resolve_line_heights(&mut styles_map, &mut rt.fonts);
+            let mut styles = Rc::new(styles_map);
+            let tree = {
+                let mut round = 0usize;
+                loop {
+                    let candidate = build_layout_tree(LayoutContext {
+                        doc: &mirror.doc,
+                        styles: &styles,
+                        fonts: &mut rt.fonts,
+                        images: &rt.images,
+                        viewport_w: vp.width,
+                        viewport_h: vp.height,
+                    });
+                    if round >= 8
+                        || (!cascade.has_sizes()
+                            && !styles
+                                .values()
+                                .any(|s| s.container_type != ferrum_css::ContainerType::Normal))
+                        || !cascade.update_sizes(candidate.container_sizes())
+                    {
+                        break candidate;
+                    }
+                    round += 1;
+                    let mut next = cascade.compute(&mirror.doc, &sheets, vp, &interaction);
+                    if !mirror.animations.is_empty() {
+                        Self::apply_mirrored_effects_for(&mirror.animations, vp_size, &mut next);
+                    }
+                    ferrum_layout::resolve_line_heights(&mut next, &mut rt.fonts);
+                    styles = Rc::new(next);
+                }
+            };
+            (styles, tree)
+        });
+        self.publish_mirror_layout_inner(
+            realm,
+            Rc::new(mirror.doc),
+            &mirror.mirror_to_live,
+            Rc::new(tree),
+            styles,
+            None,
+            Some(ver),
+        );
+    }
+
+    pub(crate) fn flush_element_layout(&mut self, id: NodeId) {
         if !crate::web_apis::is_connected_to_main_doc(&self.doc, id) {
+            if let Some(realm) = self.realms.connected_realm_for_node(&self.doc, id) {
+                self.flush_child_realm_layout(realm);
+                return;
+            }
             self.view.boxes.remove(&id);
             self.node_bounds.remove(&id);
+            return;
+        }
+        if self.view.generation == Some(self.doc.dirty_generation) {
             return;
         }
         self.reflow(Some(id), false);
@@ -393,6 +770,13 @@ impl JsRuntime {
         if ferrum_platform::stack_is_low() {
             return;
         }
+        // `reflow()` always lays out the top-level document (realm 0). If a child
+        // realm triggered a parent layout flush, switch back to realm 0 so the
+        // main document uses its own viewport, scroll offset, and CSP.
+        if self.realms.current != 0 {
+            self.with_realm(0, |rt| rt.reflow(target, rendering));
+            return;
+        }
         if self.view.generation == Some(self.doc.dirty_generation) {
             if !rendering {
                 self.sync_animated_layers(target);
@@ -441,7 +825,7 @@ impl JsRuntime {
         let sheets = self.view.sources.collect_at(
             &self.doc, self.scripting_enabled, self.csp.as_ref(), vp,
         );
-        self.view.sources.interaction.focused = self.focused_node;
+        self.view.sources.interaction.focused = self.focused_node_in_main_doc();
         let mut styles =
             self.view
                 .cascade
@@ -457,6 +841,7 @@ impl JsRuntime {
             styles,
             &mut self.fonts,
         );
+        self.realms.invalidate_all_layouts();
         self.view.layout = Some(tree);
         self.view.prepared = true;
         self.view.layout_cost += started.elapsed();

@@ -21,6 +21,16 @@ struct Track {
     iteration: Option<u64>,
     ended: bool,
 }
+/// A CSS animation or transition lifecycle event queued by a scriptless visual
+/// mirror so `Tab` can forward it to the corresponding live node in its child realm.
+#[derive(Clone, Debug)]
+pub struct CssAnimationNotice {
+    pub node: NodeId,
+    pub pseudo: &'static str,
+    pub kind: &'static str,
+    pub name: String,
+    pub seconds: f64,
+}
 struct Notice {
     node: NodeId,
     pseudo: PseudoTarget,
@@ -28,12 +38,137 @@ struct Notice {
     name: String,
     seconds: f64,
 }
+pub(super) struct PreservedTrack {
+    live_node: NodeId,
+    pseudo: PseudoTarget,
+    name: String,
+    index: usize,
+    transition: bool,
+    source: Option<Arc<[Frame]>>,
+    spec: Spec,
+    destination: Option<Value>,
+    transition_values: Option<(String, Value, Value)>,
+    iteration: Option<u64>,
+    ended: bool,
+    status: Status,
+    start: f64,
+    anchor: f64,
+    rate: f64,
+    in_active: bool,
+}
 #[derive(Default)]
 pub(super) struct Tracks {
     tracked: HashMap<Key, Track>,
     notices: VecDeque<Notice>,
+    pub(super) pending_mirror_notices: Vec<CssAnimationNotice>,
 }
 impl Tracks {
+    pub(super) fn snapshot(
+        &self,
+        rt: &JsRuntime,
+        mirror_to_live: &HashMap<NodeId, NodeId>,
+    ) -> Vec<PreservedTrack> {
+        let mut out = Vec::with_capacity(self.tracked.len());
+        for (key, track) in &self.tracked {
+            let Some(&live_node) = mirror_to_live.get(&key.node) else {
+                continue;
+            };
+            let Some(anim) = animation(rt, track.id) else {
+                continue;
+            };
+            let transition_values = effect(rt, anim.effect).and_then(|e| e.transition.clone());
+            out.push(PreservedTrack {
+                live_node,
+                pseudo: key.pseudo,
+                name: key.name.clone(),
+                index: key.index,
+                transition: key.transition,
+                source: track.source.clone(),
+                spec: track.spec.clone(),
+                destination: track.destination.clone(),
+                transition_values,
+                iteration: track.iteration,
+                ended: track.ended,
+                status: anim.status,
+                start: anim.start,
+                anchor: anim.anchor,
+                rate: anim.rate,
+                in_active: rt.animations.active.contains(&track.id),
+            });
+        }
+        out
+    }
+
+    pub(super) fn restore(
+        &mut self,
+        rt: &mut JsRuntime,
+        preserved: Vec<PreservedTrack>,
+        live_to_mirror: &HashMap<NodeId, NodeId>,
+    ) {
+        for item in preserved {
+            if self.tracked.len() >= MAX_ANIMATIONS {
+                break;
+            }
+            let Some(&mirror_node) = live_to_mirror.get(&item.live_node) else {
+                continue;
+            };
+            let mut timing = item.spec.timing.clone();
+            let ease = item
+                .source
+                .as_ref()
+                .map(|_| std::mem::replace(&mut timing.easing, "linear".into()));
+            let eff = Effect {
+                target: Some(mirror_node),
+                pseudo: item.pseudo,
+                timing,
+                owner: None,
+                transition: item.transition_values,
+                interval_easing: ease,
+                frames: item.source.clone().unwrap_or_default(),
+            };
+            let e = attach_effect(rt, eff);
+            let Ok(id) = make_animation(rt, e, "", false) else {
+                continue;
+            };
+            let (interface, attribute) = if item.transition {
+                ("CSSTransition", "transitionProperty")
+            } else {
+                ("CSSAnimation", "animationName")
+            };
+            rt.heap[id.0].proto = Some(rt.dom_interfaces[interface]);
+            rt.set_prop_raw(id, attribute, JsVal::str(&item.name));
+            if let ObjectKind::Animation(a) = &mut rt.heap[id.0].kind {
+                a.status = item.status;
+                a.start = item.start;
+                a.anchor = item.anchor;
+                a.rate = item.rate;
+            }
+            if item.in_active && rt.animations.active.len() < MAX_ANIMATIONS {
+                rt.animations.active.push(id);
+                if item.status == Status::Playing {
+                    rt.animations.running = true;
+                }
+            }
+            let key = Key {
+                node: mirror_node,
+                pseudo: item.pseudo,
+                name: item.name,
+                index: item.index,
+                transition: item.transition,
+            };
+            self.tracked.insert(
+                key,
+                Track {
+                    id,
+                    spec: item.spec,
+                    source: item.source,
+                    destination: item.destination,
+                    iteration: item.iteration,
+                    ended: item.ended,
+                },
+            );
+        }
+    }
     pub(super) fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.tracked.values().map(|e| e.id)
     }
@@ -484,6 +619,21 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
         }
     }
     let notices = std::mem::take(&mut tracks.notices);
+    if !rt.scripting_enabled {
+        for n in notices {
+            if tracks.pending_mirror_notices.len() < 4096 {
+                tracks.pending_mirror_notices.push(CssAnimationNotice {
+                    node: n.node,
+                    pseudo: n.pseudo.event_str(),
+                    kind: n.kind,
+                    name: n.name,
+                    seconds: n.seconds,
+                });
+            }
+        }
+        rt.animations.css = tracks;
+        return;
+    }
     rt.animations.css = tracks;
     for n in notices {
         let ev = events::create(rt, n.kind, true);

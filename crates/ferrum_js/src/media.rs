@@ -196,7 +196,7 @@ pub(crate) struct State {
     queue: VecDeque<MediaTask>,
     dispatching: Vec<ObjId>,
     ranges: HashMap<ObjId, Vec<(i64, i64)>>,
-    urls: HashMap<String, ObjId>,
+    urls: HashMap<String, (u16, ObjId)>,
     dirty_nodes: Vec<NodeId>,
     frame_waker: Option<Arc<dyn Fn() + Send + Sync>>,
     gpu_video_overlay: bool,
@@ -211,7 +211,7 @@ impl State {
     pub fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.urls
             .values()
-            .copied()
+            .map(|&(_, id)| id)
             .chain(self.items.values().flat_map(|e| {
                 e.promises
                     .iter()
@@ -234,6 +234,20 @@ impl State {
     pub fn sweep(&mut self, marked: &[bool]) {
         self.mse.sweep(marked);
         self.ranges.retain(|id, _| marked.get(id.0) == Some(&true));
+    }
+    pub(crate) fn discard_realm(
+        &mut self,
+        realm: u16,
+        doc: &ferrum_html::Document,
+        doc_root: Option<NodeId>,
+    ) {
+        self.urls.retain(|_, (owner_realm, _)| *owner_realm != realm);
+        if let Some(root) = doc_root {
+            let belongs = |nid: NodeId| doc.nodes.get(nid.0).is_some_and(|n| n.owner_doc == root);
+            self.items.retain(|&nid, _| !belongs(nid));
+            self.queue.retain(|t| !belongs(t.id));
+            self.dirty_nodes.retain(|&nid| !belongs(nid));
+        }
     }
     fn post(&mut self, id: NodeId, event: &'static str) {
         let generation = self.items.get(&id).map_or(0, |e| e.generation);
@@ -459,11 +473,11 @@ fn object_url(rt: &mut JsRuntime, value: &JsVal) -> ResultVal {
         &uuid[16..20],
         &uuid[20..]
     );
-    rt.media.urls.insert(url.clone(), id);
+    rt.media.urls.insert(url.clone(), (rt.realms.current, id));
     Ok(JsVal::str(url))
 }
 pub(crate) fn lookup_blob(rt: &JsRuntime, url: &str) -> Option<std::rc::Rc<crate::blob::Blob>> {
-    let id = *rt.media.urls.get(url.split('#').next()?)?;
+    let (_, id) = *rt.media.urls.get(url.split('#').next()?)?;
     crate::blob::read(rt, &JsVal::Object(id))
 }
 pub(crate) fn install_urls(rt:&mut JsRuntime) {
@@ -617,12 +631,20 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     });
 }
 
-fn resolve(rt: &JsRuntime, src: &str) -> String {
+fn resolve_for(rt: &JsRuntime, id: NodeId, src: &str) -> String {
     if src.is_empty() {
         return String::new();
     }
-    Url::parse_web(src, Some(&rt.document_base_url))
-        .map_or_else(|_| src.to_owned(), |u| u.to_string())
+    let base = rt.node_base_url(id);
+    Url::parse_web(src, Some(&base)).map_or_else(|_| src.to_owned(), |u| u.to_string())
+}
+
+fn attached_realm(rt: &JsRuntime, id: NodeId) -> Option<u16> {
+    if is_connected_to_main_doc(&rt.doc, id) {
+        Some(0)
+    } else {
+        rt.realms.connected_realm_for_node(&rt.doc, id)
+    }
 }
 fn reflected(key: &str) -> Option<&'static str> {
     Some(match key {
@@ -675,8 +697,9 @@ pub(crate) fn get(rt: &mut JsRuntime, id: NodeId, key: &str) -> Option<JsVal> {
                 },
             ))
         }
-        "src" | "poster" => JsVal::str(resolve(
+        "src" | "poster" => JsVal::str(resolve_for(
             rt,
+            id,
             &rt.doc.get_attribute(id, key).unwrap_or_default(),
         )),
         "currentSrc" => JsVal::str(e.map_or("", |e| e.current.as_str())),
@@ -985,7 +1008,7 @@ fn fail(rt: &mut JsRuntime, id: NodeId, code: u32, message: &str) {
 }
 fn candidate(rt: &JsRuntime, id: NodeId) -> Option<String> {
     if let Some(src) = rt.doc.get_attribute(id, "src") {
-        return Some(resolve(rt, &src));
+        return Some(resolve_for(rt, id, &src));
     }
     for child in rt.doc.element_children(id) {
         let Some(el) = rt.doc.as_element(child).filter(|e| e.tag_name == "source") else {
@@ -996,7 +1019,7 @@ fn candidate(rt: &JsRuntime, id: NodeId) -> Option<String> {
                 .get_attr("type")
                 .is_none_or(|t| t.is_empty() || !can_play_type(t).is_empty())
         {
-            return Some(resolve(rt, src));
+            return Some(resolve_for(rt, id, src));
         }
     }
     None
@@ -1007,8 +1030,8 @@ fn open(
     src: &str,
     object: Option<ObjId>,
 ) -> Result<Player, String> {
-    let url = Url::parse_web(src, Some(&rt.document_base_url))?;
-    if let Some(object) = object.or_else(|| rt.media.urls.get(src).copied()) {
+    let url = Url::parse_web(src, Some(rt.node_base_url(id)))?;
+    if let Some(object) = object.or_else(|| rt.media.urls.get(src).map(|&(_, id)| id)) {
         if rt
             .csp
             .as_ref()
@@ -1057,20 +1080,28 @@ fn select(rt: &mut JsRuntime, id: NodeId, attached: bool) {
         .doc
         .get_attribute(id, "preload")
         .is_some_and(|v| v == "none");
-    let e = rt.media.items.entry(id).or_default();
-    if !attached && e.was_attached && e.want_play {
+    if let Some(e) = rt.media.items.get_mut(&id)
+        && !attached
+        && e.was_attached
+        && e.want_play
+    {
         e.was_attached = false;
         pause(rt, id, "detached");
         return;
     }
+    let Some(src) = src else {
+        if let Some(e) = rt.media.items.get_mut(&id) {
+            e.was_attached = attached;
+            e.request = false;
+        }
+        return;
+    };
+    let e = rt.media.items.entry(id).or_default();
     e.was_attached = attached;
     e.request = false;
     if e.error.is_some() || e.player.is_some() {
         return;
     }
-    let Some(src) = src else {
-        return;
-    };
     if defer && !autoplay && !e.want_play && e.pending_seek.is_none() && !src.starts_with("blob:") {
         return;
     }
@@ -1099,7 +1130,8 @@ fn select(rt: &mut JsRuntime, id: NodeId, attached: bool) {
         player.set_frame_waker(Arc::clone(waker));
     }
     let has_controls = attr(rt, id, "controls");
-    player.set_gpu_nv12_mode(rt.media.gpu_video_overlay && !has_controls);
+    let main_doc_node = rt.doc.nodes[id.0].owner_doc == rt.doc.root();
+    player.set_gpu_nv12_mode(rt.media.gpu_video_overlay && !has_controls && main_doc_node);
     let is_muted = muted(rt, id);
     let activated = rt.media.activated;
     let e = rt.media.items.get_mut(&id).unwrap();
@@ -1129,7 +1161,8 @@ fn present(rt: &mut JsRuntime, id: NodeId, now: f64) -> bool {
     let Some(e) = rt.media.items.get_mut(&id) else {
         return false;
     };
-    let want_gpu_nv12 = rt.media.gpu_video_overlay && !has_controls;
+    let main_doc_node = rt.doc.nodes[id.0].owner_doc == rt.doc.root();
+    let want_gpu_nv12 = rt.media.gpu_video_overlay && !has_controls && main_doc_node;
     if let Some(player) = &e.player {
         player.set_gpu_nv12_mode(want_gpu_nv12);
         player.configure(
@@ -1346,13 +1379,17 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
     let ids = rt.doc.media_elements.clone();
     for id in ids {
         let requested = rt.media.items.get(&id).is_some_and(|e| e.request);
+        let realm_opt = attached_realm(rt, id);
+        let attached = realm_opt.is_some();
+        let run_realm = realm_opt
+            .or_else(|| crate::realms::active_realm_for_node(rt, id))
+            .unwrap_or(0);
         if changed || requested {
-            let attached = is_connected_to_main_doc(&rt.doc, id);
             if attached || requested || rt.media.items.contains_key(&id) {
-                select(rt, id, attached);
+                rt.with_realm(run_realm, |rt| select(rt, id, attached));
             }
         }
-        repaint |= present(rt, id, now);
+        repaint |= rt.with_realm(run_realm, |rt| present(rt, id, now));
     }
     for _ in 0..rt.media.queue.len().min(256) {
         let Some(MediaTask { id, generation, event, promises, rejection }) = rt.media.queue.pop_front() else {
@@ -1360,28 +1397,31 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         };
         let base = rt.media.dispatching.len();
         rt.media.dispatching.extend_from_slice(&promises);
-        if let Some(event) = event && rt
-            .media
-            .items
-            .get(&id)
-            .is_some_and(|item| item.generation == generation)
-        {
-            if event != "timeupdate" {
-                trace_element(rt, id, "element_dispatch", event);
+        let target_realm = crate::realms::active_realm_for_node(rt, id).unwrap_or(0);
+        rt.with_realm(target_realm, |rt| {
+            if let Some(event) = event && rt
+                .media
+                .items
+                .get(&id)
+                .is_some_and(|item| item.generation == generation)
+            {
+                if event != "timeupdate" {
+                    trace_element(rt, id, "element_dispatch", event);
+                }
+                dispatch_dom_event(
+                    rt,
+                    Some(id),
+                    DomEventInit {
+                        event_type: event.into(),
+                        ..Default::default()
+                    },
+                );
+                if attr(rt, id, "controls") || rt.dom_mutated {
+                    repaint = true;
+                }
             }
-            dispatch_dom_event(
-                rt,
-                Some(id),
-                DomEventInit {
-                    event_type: event.into(),
-                    ..Default::default()
-                },
-            );
-            if attr(rt, id, "controls") || rt.dom_mutated {
-                repaint = true;
-            }
-        }
-        settle_list(rt, promises, rejection);
+            settle_list(rt, promises, rejection);
+        });
         rt.media.dispatching.truncate(base);
         rt.drain_microtasks();
     }
@@ -1469,10 +1509,11 @@ impl JsRuntime {
         let ids: Vec<NodeId> = self.media.items.keys().copied().collect();
         for id in ids {
             let has_controls = attr(self, id, "controls");
+            let main_doc_node = self.doc.nodes[id.0].owner_doc == self.doc.root();
             if let Some(e) = self.media.items.get(&id)
                 && let Some(player) = &e.player
             {
-                player.set_gpu_nv12_mode(enabled && !has_controls);
+                player.set_gpu_nv12_mode(enabled && !has_controls && main_doc_node);
             }
         }
     }
@@ -1547,7 +1588,11 @@ impl JsRuntime {
     /// Fast lock-free check for whether any active video worker has published a
     /// newer frame than what is currently presented in the DOM snapshot.
     pub fn has_pending_video_frame(&self) -> bool {
-        self.media.items.values().any(|e| {
+        let root = self.doc.root();
+        self.media.items.iter().any(|(&id, e)| {
+            if self.doc.nodes.get(id.0).is_none_or(|n| n.owner_doc != root) {
+                return false;
+            }
             let Some(player) = &e.player else {
                 return false;
             };

@@ -212,6 +212,8 @@ fn markup_fragment(rt: &mut JsRuntime, parent: NodeId, html: &str) -> NodeId {
         let child = rt.doc.import_subtree(&parsed, id);
         rt.doc.append_child(fragment, child);
     }
+    let owner_doc = rt.doc.nodes[parent.0].owner_doc;
+    rt.doc.set_subtree_owner_doc(fragment, owner_doc);
     fragment
 }
 pub(crate) fn outer_html(rt: &mut JsRuntime, node: NodeId, html: &str) -> Result<(), JsVal> {

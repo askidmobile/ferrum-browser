@@ -918,8 +918,11 @@ fn matches_pseudo(
             .is_some_and(|active| is_active_or_ancestor(doc, node, active)),
         PseudoClass::Focus => state.focused == Some(node),
         PseudoClass::Fullscreen => doc.fullscreen.contains(&node)
-            || doc.shadow_root(node).is_some() && doc.fullscreen.last()
-                .is_some_and(|&top| doc.retarget(top, Some(node)) == Some(node)),
+            || doc.shadow_root(node).is_some()
+                && doc
+                    .fullscreen
+                    .iter()
+                    .any(|&top| doc.retarget(top, Some(node)) == Some(node)),
         PseudoClass::Modal => doc.is_modal_dialog(node),
         PseudoClass::Open => {
             matches!(el.tag_name.as_str(), "dialog" | "details") && el.get_attr("open").is_some()

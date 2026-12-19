@@ -7,12 +7,21 @@ fn ensure(rt: &mut JsRuntime, this: JsVal) -> Result<u64, JsVal> {
     let Some(bucket) = rt.indexed.buckets.factory(rt, &this) else {
         return Err(illegal(rt));
     };
+    if let JsVal::Object(o) = this {
+        let r = rt.heap.get(o.0).map_or(0, |obj| obj.realm);
+        if r != 0 && !rt.realms.is_active(r) {
+            return Err(error(rt, "InvalidStateError"));
+        }
+    }
     attach(rt)?;
     Ok(bucket)
 }
 pub(super) fn attach(rt: &mut JsRuntime) -> Result<(), JsVal> {
     if rt.frames.opaque || !matches!(rt.base_url.scheme.as_str(), "http" | "https") {
         return Err(error(rt, "SecurityError"));
+    }
+    if rt.realms.current != 0 && !rt.realms.is_active(rt.realms.current) {
+        return Err(error(rt, "InvalidStateError"));
     }
     if rt.indexed.client.is_none() {
         let partition = rt
@@ -285,20 +294,36 @@ pub(super) fn poll(rt: &mut JsRuntime) -> bool {
         .collect();
     let mut ran = false;
     for db in targets {
+        let realm = rt.heap.get(db.0).map_or(0, |o| o.realm);
         let Some(c) = rt.indexed.connections.get(&db) else {
             continue;
         };
         if c.closed {
             continue;
         }
+        if realm != 0 && !rt.realms.is_active(realm) {
+            if let Some(c) = rt.indexed.connections.get_mut(&db) {
+                c.closing = true;
+                c.closed = true;
+                let (label, bucket, ticket) = (c.name.label.clone(), c.name.bucket, c.ticket);
+                if let Some(client) = &rt.indexed.client {
+                    client.issue(&label, bucket, Op::Close(ticket));
+                }
+            }
+            continue;
+        }
         let old = c.version;
         match rt.indexed.send(&c.name, Op::Poll(c.ticket)) {
             Reply::Change(new) if !c.closing => {
-                version_event(rt, db, "versionchange", old, new);
+                rt.with_realm(realm, |rt| {
+                    version_event(rt, db, "versionchange", old, new);
+                });
                 ran = true;
             }
             Reply::Closed | Reply::Error => {
-                force_close(rt, db);
+                rt.with_realm(realm, |rt| {
+                    force_close(rt, db);
+                });
                 ran = true;
             }
             _ => {}

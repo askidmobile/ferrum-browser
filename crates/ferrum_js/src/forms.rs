@@ -6,11 +6,31 @@ use crate::{
 use ferrum_html::{Document, ElementData, NodeId};
 use ferrum_net::{HttpRequest, url::encode_form_component};
 
+fn is_document_or_shadow_root(doc: &Document, id: NodeId) -> bool {
+    matches!(doc.nodes[id.0].kind, ferrum_html::NodeKind::Document) || doc.shadow(id).is_some()
+}
+
+fn find_element_by_id_in_tree(doc: &Document, tree_root: NodeId, target_id: &str) -> Option<NodeId> {
+    if target_id.is_empty() {
+        return None;
+    }
+    if tree_root == doc.root() {
+        return doc.get_element_by_id(target_id);
+    }
+    doc.descendants(tree_root).into_iter().find(|&n| {
+        doc.as_element(n)
+            .is_some_and(|e| e.id.as_deref() == Some(target_id))
+    })
+}
+
 pub fn owner(doc: &Document, id: NodeId) -> Option<NodeId> {
     if let Some(form) = doc.as_element(id)?.get_attr("form") {
-        return doc
-            .get_element_by_id(form)
-            .filter(|&f| doc.as_element(f).is_some_and(|e| e.tag_name == "form"));
+        let root = doc.tree_root(id);
+        if is_document_or_shadow_root(doc, root) {
+            return find_element_by_id_in_tree(doc, root, form)
+                .filter(|&f| doc.as_element(f).is_some_and(|e| e.tag_name == "form"));
+        }
+        return None;
     }
     doc.ancestors(id)
         .into_iter()
@@ -42,8 +62,9 @@ pub fn disabled(doc: &Document, id: NodeId) -> bool {
     false
 }
 pub(crate) fn controls(doc: &Document, form: NodeId) -> Vec<NodeId> {
-    let root = if doc.ancestors(form).contains(&doc.root()) {
-        doc.root()
+    let tree_root = doc.tree_root(form);
+    let root = if is_document_or_shadow_root(doc, tree_root) {
+        tree_root
     } else {
         form
     };
@@ -126,6 +147,7 @@ pub fn select_option(doc: &mut Document, id: NodeId, choice: Option<NodeId>) {
     if let Some(el) = doc.as_element_mut(id) {
         el.dirty_value = true;
     }
+    doc.mark_tree_mutated(id);
 }
 pub(crate) fn named_control(rt: &mut JsRuntime, id: NodeId, name: &str) -> Option<JsVal> {
     let nodes: Vec<_> = controls(&rt.doc, id)
@@ -273,7 +295,7 @@ fn request(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>) -> Optio
     let mut target = if action.trim().is_empty() {
         rt.base_url.clone()
     } else {
-        rt.document_base_url.join(&action).ok()?
+        rt.node_base_url(form).join(&action).ok()?
     };
     if !matches!(target.scheme.as_str(), "http" | "https") {
         return None;
@@ -337,6 +359,17 @@ pub fn submit(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>, fire:
     {
         return;
     }
+    let owner_doc = rt.doc.nodes[form.0].owner_doc;
+    let form_realm = if owner_doc == rt.doc.root() {
+        0
+    } else if let Some(r) = rt.realms.active_realm_for_doc(owner_doc) {
+        r
+    } else {
+        return;
+    };
+    if form_realm != 0 && !crate::realms::sandbox_allows_chain(rt, form_realm, "allow-forms") {
+        return;
+    }
     if fire {
         if rt.submitting.contains(&form) {
             return;
@@ -344,25 +377,75 @@ pub fn submit(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>, fire:
         rt.submitting.push(form);
         let skip = rt.doc.get_attribute(form, "novalidate").is_some()
             || submitter.is_some_and(|n| rt.doc.get_attribute(n, "formnovalidate").is_some());
-        let cancelled = (!skip && !validate(rt, form, true))
-            || dispatch_dom_event(
-                rt,
-                Some(form),
-                DomEventInit {
-                    event_type: "submit".into(),
-                    submitter,
-                    cancelable: true,
-                    bubbles: true,
-                    ..Default::default()
-                },
-            );
+        let cancelled = rt.with_realm(form_realm, |rt| {
+            (!skip && !validate(rt, form, true))
+                || dispatch_dom_event(
+                    rt,
+                    Some(form),
+                    DomEventInit {
+                        event_type: "submit".into(),
+                        submitter,
+                        cancelable: true,
+                        bubbles: true,
+                        ..Default::default()
+                    },
+                )
+        });
         rt.submitting.pop();
         if cancelled {
             return;
         }
+        if form_realm != 0 && !rt.realms.is_active(form_realm) {
+            return;
+        }
     }
-    if let Some(req) = request(rt, form, submitter) {
+    let req = rt.with_realm(form_realm, |rt| request(rt, form, submitter));
+    let Some(req) = req else {
+        return;
+    };
+    if form_realm == 0 {
         rt.pending_form = Some(req);
+        return;
+    }
+    let nav_target = submitter
+        .and_then(|n| rt.doc.get_attribute(n, "formtarget"))
+        .or_else(|| rt.doc.get_attribute(form, "target"))
+        .unwrap_or_default();
+    let nav_target = nav_target.trim();
+    if nav_target.eq_ignore_ascii_case("_blank") {
+        if crate::realms::sandbox_allows_chain(rt, form_realm, "allow-popups")
+            && matches!(req.url.scheme.as_str(), "http" | "https")
+        {
+            rt.pending_open_url = Some(req.url);
+        }
+        return;
+    }
+    if nav_target.eq_ignore_ascii_case("_top") {
+        if crate::realms::sandbox_allows_top_nav(rt, form_realm, rt.fullscreen.transient()) {
+            rt.pending_form = Some(req);
+        }
+        return;
+    }
+    if nav_target.eq_ignore_ascii_case("_parent") {
+        let parent_realm = rt.realms.meta(form_realm).and_then(|m| m.parent_realm);
+        match parent_realm {
+            Some(0) => {
+                if crate::realms::sandbox_allows_top_nav(rt, form_realm, rt.fullscreen.transient())
+                {
+                    rt.pending_form = Some(req);
+                }
+            }
+            Some(pr) => {
+                if let Some(parent_frame) = rt.realms.meta(pr).and_then(|m| m.frame_node) {
+                    crate::realms::submit_form_in_frame(rt, parent_frame, req);
+                }
+            }
+            None => {}
+        }
+        return;
+    }
+    if let Some(frame) = rt.realms.meta(form_realm).and_then(|m| m.frame_node) {
+        crate::realms::submit_form_in_frame(rt, frame, req);
     }
 }
 
@@ -399,6 +482,7 @@ fn reset(rt: &mut JsRuntime, form: NodeId) {
                 e.selected = e.default_selected;
             }
         }
+        rt.doc.mark_tree_mutated(n);
     }
     rt.view.invalidate();
     rt.dom_mutated = true;
@@ -426,7 +510,11 @@ fn labelled_control(doc: &Document, label: NodeId) -> Option<NodeId> {
         })
     };
     if let Some(name) = doc.get_attribute(label, "for") {
-        return doc.get_element_by_id(&name).filter(|&i| allowed(i));
+        let root = doc.tree_root(label);
+        if is_document_or_shadow_root(doc, root) {
+            return find_element_by_id_in_tree(doc, root, &name).filter(|&i| allowed(i));
+        }
+        return None;
     }
     doc.descendants(label).into_iter().find(|&id| allowed(id))
 }
@@ -456,7 +544,8 @@ pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
     if kind == "radio" && !checked {
         let name = rt.doc.get_attribute(node, "name");
         let form = owner(&rt.doc, node);
-        previous = rt.doc.descendants(rt.doc.root()).into_iter().find(|&n| {
+        let root = rt.doc.tree_root(node);
+        previous = rt.doc.descendants(root).into_iter().find(|&n| {
             rt.doc.as_element(n).is_some_and(|e| {
                 e.checked
                     && control_kind(e) == "radio"
@@ -468,6 +557,7 @@ pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
     let toggled = kind == "checkbox" || (kind == "radio" && !checked);
     if toggled {
         set_input_checked_state(rt, node, !checked);
+        rt.doc.mark_tree_mutated(node);
     }
     init.event_type = "click".into();
     init.bubbles = true;

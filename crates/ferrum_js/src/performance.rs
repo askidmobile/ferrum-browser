@@ -382,7 +382,7 @@ fn observe(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsV
     }
     Ok(JsVal::Undefined)
 }
-pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
+fn tick_current(rt: &mut JsRuntime) -> bool {
     if !std::mem::take(&mut rt.timeline.queued) {
         return false;
     }
@@ -411,6 +411,18 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         }
         rt.drain_microtasks();
         ran = true;
+    }
+    ran
+}
+pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
+    let mut ran = tick_current(rt);
+    if !rt.realms.has_children() {
+        return ran;
+    }
+    for realm in rt.realms.active_realm_ids() {
+        if realm != 0 && rt.realms.is_active(realm) {
+            ran |= rt.with_realm(realm, tick_current);
+        }
     }
     ran
 }
@@ -925,7 +937,12 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         crate::web_apis::idl::finish(rt, "PerformanceNavigation", None, 0, "", "");
 
         let legacy = rt.alloc_obj(Some(timing_proto), ObjectKind::Ordinary);
-        let nav = entry(rt, "navigation", &rt.base_url.to_string(), 0., 0.);
+        let nav_url = rt
+            .realms
+            .current_doc_url()
+            .map(str::to_owned)
+            .unwrap_or_else(|| rt.base_url.to_string());
+        let nav = entry(rt, "navigation", &nav_url, 0., 0.);
         rt.timeline.timing = Some(legacy);
         rt.timeline.navigation = Some(nav.id);
         for key in NAV_TIMES {

@@ -35,7 +35,8 @@ use ferrum_image::{decode_image, decode_image_resource, ImageResource, RgbaImage
 use ferrum_js::{dispatch_dom_event, ConsoleEntry, DomEventInit, JsRuntime, LogLevel};
 use ferrum_layout::{
     build_layout_tree, hit_test_webpage_styled, paint_select_popup, range_hit_at_point,
-    select_popup_geometry, select_popup_hit_item, ScrollAxes, SelectPopup,
+    select_popup_geometry, select_popup_geometry_for_anchor, select_popup_hit_item, ScrollAxes,
+    SelectPopup, SelectPopupGeometry,
     paint_and_hit::paint_with_sprites, HitResult, LayoutContext, LayoutTree, PaintWebpageParams, Rect,
     SearchMatch,
 };
@@ -134,6 +135,62 @@ impl From<ferrum_net::Credentials> for PreloadCredentials {
 enum PreloadCors {
     NoCors,
     Cors(PreloadCredentials),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_popup_geometry_for_parts(
+    js: &JsRuntime,
+    layout: &LayoutTree,
+    frames: &frames::Host,
+    elem_scroll_x: &HashMap<NodeId, f32>,
+    elem_scroll_y: &HashMap<NodeId, f32>,
+    scroll_x: f32,
+    scroll_y: f32,
+    zoom: f32,
+    popup: &SelectPopup,
+    fonts: &mut FontSystem,
+    vp_rect: Rect,
+) -> Option<SelectPopupGeometry> {
+    let realm = js.active_realm_for_connected_node(popup.select_node)?;
+    if realm == 0 {
+        let offsets = ScrollAxes {
+            x: elem_scroll_x,
+            y: elem_scroll_y,
+        };
+        return select_popup_geometry(
+            layout,
+            fonts,
+            popup,
+            vp_rect,
+            scroll_x,
+            scroll_y,
+            zoom,
+            Some(&offsets),
+        );
+    }
+    let anchor = frames::mirror_select_popup_anchor_parts(
+        js,
+        layout,
+        frames,
+        elem_scroll_x,
+        elem_scroll_y,
+        scroll_x,
+        scroll_y,
+        zoom,
+        realm,
+        popup.select_node,
+        vp_rect,
+    )?;
+    Some(select_popup_geometry_for_anchor(
+        anchor, fonts, popup, vp_rect, zoom,
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollOutcome {
+    Prevented,
+    Moved,
+    Unhandled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -264,11 +321,12 @@ pub(crate) struct ContextReply {
 }
 
 #[derive(Clone)]
-struct ActiveRangeDrag {
-    node: NodeId,
-    initial_value: String,
-    changed: bool,
-    grab_offset_frac: f32,
+pub(super) struct ActiveRangeDrag {
+    pub(super) realm: u16,
+    pub(super) node: NodeId,
+    pub(super) initial_value: String,
+    pub(super) changed: bool,
+    pub(super) grab_offset_frac: f32,
 }
 
 #[derive(Clone)]
@@ -350,6 +408,7 @@ pub struct Tab {
     navigation_started: std::time::Instant,
     navigation_network: Option<(ferrum_net::NetworkTiming, u16)>,
     pub pending_requests: usize,
+    pub(super) pending_css_requests: usize,
     /// Standalone `<link rel="preload">` requests in flight. Tracked separately
     /// from `pending_requests` so speculative preloads do not delay `window.onload`
     /// or `document.readyState === "complete"` (HTML spec).
@@ -357,6 +416,7 @@ pub struct Tab {
     pub net_logs: Vec<NetLogEntry>,
 
     pub external_stylesheets: Vec<(usize, Rc<Stylesheet>)>,
+    pub(super) preserved_mirror_css: HashMap<String, Rc<Stylesheet>>,
     pub stylesheets: Vec<(usize, Rc<Stylesheet>)>,
     has_hover_rules: bool,
     has_fixed_bg: bool,
@@ -382,7 +442,7 @@ pub struct Tab {
     ordered_scripts: VecDeque<PendingScript>,
     blocking_styles: Vec<(usize, NodeId)>,
     defer_scripts: VecDeque<(usize, NodeId)>,
-    dynamic_ordered_scripts: VecDeque<(usize, NodeId)>,
+    dynamic_ordered_scripts: std::collections::BTreeMap<usize, VecDeque<(usize, NodeId)>>,
     scripts_ready: HashMap<usize, ReadyScript>,
     next_script_seq: usize,
     dom_load_events_fired: bool,
@@ -507,9 +567,11 @@ impl Tab {
             navigation_started: std::time::Instant::now(),
             navigation_network: None,
             pending_requests: 0,
+            pending_css_requests: 0,
             pending_preload_requests: 0,
             net_logs: Vec::new(),
             external_stylesheets: Vec::new(),
+            preserved_mirror_css: HashMap::new(),
             stylesheets: Vec::new(),
             has_hover_rules: false,
             has_fixed_bg: false,
@@ -535,7 +597,7 @@ impl Tab {
             ordered_scripts: VecDeque::new(),
             blocking_styles: Vec::new(),
             defer_scripts: VecDeque::new(),
-            dynamic_ordered_scripts: VecDeque::new(),
+            dynamic_ordered_scripts: std::collections::BTreeMap::new(),
             scripts_ready: HashMap::new(),
             next_script_seq: 1,
             dom_load_events_fired: false,
@@ -768,6 +830,7 @@ impl Tab {
             || !self.dynamic_ordered_scripts.is_empty()
             || self.js.as_ref().is_some_and(|rt| {
                 rt.frames.waiting > 0
+                    || rt.has_pending_iframe_nav()
                     || rt.modules_pending()
                     || (self.js_enabled && !rt.pending_scripts.is_empty())
             })
@@ -892,6 +955,7 @@ impl Tab {
         }
         self.fetch_generation = self.fetch_generation.wrapping_add(1);
         self.pending_requests = 0;
+        self.pending_css_requests = 0;
         self.pending_preload_requests = 0;
         self.active_downloads = 0;
         self.loading = Arc::new(());
@@ -938,6 +1002,10 @@ impl Tab {
         self.popup_open_origin = None;
         self.mouse_buttons_mask = 0;
         self.pointer.suppress_mouse = false;
+        self.frames.mirror_press = None;
+        self.frames.mirror_press_remote = None;
+        self.frames.mirror_pointer.suppress_mouse = false;
+        self.set_mirror_active_node(None);
         if let Some(js) = &mut self.js {
             let init = DomEventInit {
                 event_type: String::from("pointercancel"),
@@ -950,7 +1018,14 @@ impl Tab {
             // Pointer is no longer in the active-buttons state during cancel/capture-loss callbacks.
             js.set_pointer_active(1, true, false);
             if let Some(cap) = captured {
-                dispatch_dom_event(js, Some(cap), init.clone());
+                let cap_realm = js.pointer_capture_realm(1).map_or(0, |(r, _)| r);
+                if cap_realm == 0 {
+                    dispatch_dom_event(js, Some(cap), init.clone());
+                } else if let Some(prev) = js.enter_active_realm(cap_realm) {
+                    dispatch_dom_event(js, Some(cap), init.clone());
+                    js.doc.mark_dirty();
+                    js.leave_realm(prev);
+                }
                 js.implicit_release_pointer_capture(1, &init);
             }
             js.set_pointer_active(1, false, false);
@@ -970,6 +1045,25 @@ impl Tab {
             self.selected_text.clear();
             self.needs_repaint = true;
         }
+        self.clear_mirror_selections();
+    }
+
+    pub(crate) fn selected_text_str(&self) -> &str {
+        if !self.selected_text.is_empty() {
+            return self.selected_text.as_str();
+        }
+        self.mirror_selected_text().unwrap_or("")
+    }
+
+    pub fn active_selected_text(&self) -> &str {
+        self.selected_text_str()
+    }
+
+    pub fn active_selection_rect_count(&self) -> usize {
+        if !self.sel_rects.is_empty() {
+            return self.sel_rects.len();
+        }
+        self.mirror_selection_rect_count()
     }
 
     pub fn copy_selected_text(&self) -> bool {
@@ -977,8 +1071,9 @@ impl Tab {
             w.post(Command::Copy);
             return w.selected;
         }
-        if !self.selected_text.is_empty() {
-            set_clipboard(&self.http,&self.selected_text)
+        let text = self.selected_text_str();
+        if !text.is_empty() {
+            set_clipboard(&self.http, text)
         } else {
             false
         }
@@ -1075,6 +1170,7 @@ impl Tab {
         self.nav_generation = self.nav_generation.wrapping_add(1);
         self.fetch_generation = self.fetch_generation.wrapping_add(1);
         self.pending_requests = 0;
+        self.pending_css_requests = 0;
         self.pending_preload_requests = 0;
         self.active_downloads = 0;
         self.loading = Arc::new(());
@@ -1273,6 +1369,9 @@ impl Tab {
             self.pending_preload_requests += 1;
         } else {
             self.pending_requests += 1;
+            if matches!(kind, NetResourceKind::Stylesheet { .. }) {
+                self.pending_css_requests += 1;
+            }
         }
         let _ = self.tx.send(NetWorkerMsg {
             generation: self.fetch_generation,
@@ -1596,6 +1695,9 @@ impl Tab {
             self.pending_preload_requests += 1;
         } else {
             self.pending_requests += 1;
+            if matches!(kind, NetResourceKind::Stylesheet { .. }) {
+                self.pending_css_requests += 1;
+            }
         }
         // Dynamic scripts and stylesheets should not get stuck behind a
         // document full of images. Execution order is tracked separately.
@@ -2208,9 +2310,12 @@ impl Tab {
 
         let mut rt = JsRuntime::new_document(doc, final_url.clone(), self.http.clone(),
             self.cross_origin_isolated && self.frames.context.is_none());
+        rt.frames.host_managed = true;
         rt.set_gpu_video_overlay(self.gpu_video_overlay_enabled);
         rt.initialize_visibility(self.page_visible,self.page_focused);
-        rt.restrict_fullscreen(self.allow_fullscreen);
+        if !self.frames.is_visual_mirror {
+            rt.restrict_fullscreen(self.allow_fullscreen);
+        }
         rt.images.clone_from(&self.images);
         let opaque_frame = self.frames.context.as_ref().is_some_and(|ctx| ctx.opaque);
         let top = self.frames.context.as_ref()
@@ -2237,13 +2342,16 @@ impl Tab {
         rt.scripting_enabled = self.js_enabled;
         rt.document_base_url = self.resolve_base_url.clone();
         self.initialize_history(&mut rt);
-        if let Some(context) = &self.frames.context {
+        if !self.frames.is_visual_mirror
+            && let Some(context) = &self.frames.context
+        {
             ferrum_js::frames::embedded(&mut rt, context.policy.ancestors.len(), context.opaque, context.no_forms);
             ferrum_js::frames::link_parent(&mut rt, &self.frames.parent);
         }
         if !opaque_frame {
             rt.connect_storage(&storage.origin_storage, &self.session_storage, top);
         }
+        rt.connect_initial_blank_iframes();
 
         // Start parser-inserted `<link rel="preload">` fetches before stylesheets
         // and scripts so subsequent consumers of the same URL reuse them.
@@ -2256,6 +2364,18 @@ impl Tab {
         // script waits only for preceding active sheets, never for images
         // or a later link. Archive the document order, not the arrival order.
         for (order_idx, css_url, link_nid, owner) in external_css {
+            if self.frames.is_visual_mirror
+                && let Some(cached) = self.preserved_mirror_css.get(&css_url.to_string())
+                && cached.imports.is_empty()
+            {
+                let mut copy = cached.as_ref().clone();
+                copy.owner = Some(owner.clone());
+                copy.scope = rt.doc.shadow_scope(owner.0);
+                let rc = Rc::new(copy);
+                self.external_stylesheets.push((order_idx, Rc::clone(&rc)));
+                rt.view.sources.external.push((order_idx, rc));
+                continue;
+            }
             if self.js_enabled && Self::blocks_scripts(&rt, owner.0) {
                 self.blocking_styles.push((order_idx, owner.0));
             }
@@ -2266,6 +2386,7 @@ impl Tab {
             };
             self.spawn_net_task(request, NetResourceKind::Stylesheet { order_idx, link_nid, owner });
         }
+        self.preserved_mirror_css.clear();
 
         if self.js_enabled {
             rt.set_ready_state("loading");
@@ -2356,13 +2477,17 @@ impl Tab {
 
         }
 
-        if rt.focus_changed {
+        let initial_focus_changed = if rt.focus_changed {
             rt.focus_changed = false;
-            self.interaction.focused = rt.focused_node;
+            self.interaction.focused = rt.focused_node_in_main_doc();
+            true
         } else if let Some(af) = autofocus_node {
             self.interaction.focused = Some(af);
             rt.focused_node = Some(af);
-        }
+            false
+        } else {
+            false
+        };
 
         self.title = rt
             .doc
@@ -2399,6 +2524,12 @@ impl Tab {
         }
 
         self.discover_frames(storage);
+        if initial_focus_changed
+            && let Some(js) = &mut self.js
+        {
+            js.focus_changed = true;
+            let _ = self.sync_focus_from_js();
+        }
         if self.js_enabled {
             self.flush_ordered_scripts();
             self.spawn_pending_dynamic_scripts();
@@ -2452,10 +2583,18 @@ impl Tab {
                     || js.focus_changed
                     || js.pending_scroll.is_some()
                     || !js.view.pending_elements.is_empty();
-                let media_ran = js.tick_media_only();
+                let media_ran = if self.frames.is_visual_mirror {
+                    false
+                } else {
+                    js.tick_media_only()
+                };
                 let canvas_changed = std::mem::take(&mut js.canvas_dirty);
                 let dirty_media = js.take_dirty_media_nodes();
+                let all_main_media = dirty_media
+                    .iter()
+                    .all(|&n| js.doc.nodes.get(n.0).is_some_and(|node| node.owner_doc == js.doc.root()));
                 if !dirty_media.is_empty()
+                    && all_main_media
                     && !was_dirty
                     && !canvas_changed
                     && !js.dom_mutated
@@ -2547,6 +2686,9 @@ impl Tab {
                 self.pending_preload_requests = self.pending_preload_requests.saturating_sub(1);
             } else {
                 self.pending_requests = self.pending_requests.saturating_sub(1);
+                if matches!(msg.kind, NetResourceKind::Stylesheet { .. }) {
+                    self.pending_css_requests = self.pending_css_requests.saturating_sub(1);
+                }
             }
             if !msg.from_preload {
                 self.active_downloads = self.active_downloads.saturating_sub(1);
@@ -2802,11 +2944,12 @@ impl Tab {
                         if let Some(seq) = order_id {
                             self.scripts_ready.insert(seq, ready_script);
                             self.flush_ordered_scripts_budgeted(script_deadline);
+                            self.spawn_pending_dynamic_scripts();
                         } else if let Some(js) = &mut self.js {
                             Self::run_external_script(js, script_nid, ready_script);
                             if js.focus_changed {
                                 js.focus_changed = false;
-                                self.interaction.focused = js.focused_node;
+                                self.interaction.focused = js.focused_node_in_main_doc();
                                 self.needs_style_and_layout = true;
                                 self.needs_repaint = true;
                             }
@@ -2814,6 +2957,7 @@ impl Tab {
                                 self.needs_style_and_layout = true;
                                 self.needs_repaint = true;
                             }
+                            self.spawn_pending_dynamic_scripts();
                         }
                     }
                 }
@@ -3066,6 +3210,7 @@ impl Tab {
                 || js.dom_mutated
                 || js.focus_changed
                 || js.pending_scroll.is_some()
+                || js.has_pending_child_scroll()
                 || !js.view.pending_elements.is_empty();
             let old_fs_len = js.doc.fullscreen.len();
             let before_dirty_gen = js.doc.dirty_generation;
@@ -3110,6 +3255,7 @@ impl Tab {
                 || fs_changed
                 || js.doc.dirty_generation != before_dirty_gen
                 || js.pending_scroll.is_some()
+                || js.has_pending_child_scroll()
                 || !js.view.pending_elements.is_empty()
                 || canvas_changed;
             let defer_hydration_dom = js.dom_mutated
@@ -3124,7 +3270,11 @@ impl Tab {
             let overlay_video_only = !dirty_media.is_empty()
                 && self.promoted_video_node.is_some()
                 && dirty_media.iter().all(|&n| Some(n) == self.promoted_video_node);
+            let all_main_media = dirty_media
+                .iter()
+                .all(|&n| js.doc.nodes.get(n.0).is_some_and(|node| node.owner_doc == js.doc.root()));
             if !dirty_media.is_empty()
+                && all_main_media
                 && !was_dirty
                 && !canvas_changed
                 && !anim_changed
@@ -3132,6 +3282,7 @@ impl Tab {
                 && !js.focus_changed
                 && !fs_changed
                 && js.pending_scroll.is_none()
+                && !js.has_pending_child_scroll()
                 && js.view.pending_elements.is_empty()
             {
                 for nid in dirty_media {
@@ -3157,17 +3308,6 @@ impl Tab {
                 }
             }
             storage.flush_local_storage();
-            if js.focus_changed {
-                js.focus_changed = false;
-                if self.interaction.focused != js.focused_node {
-                    self.interaction.focused = js.focused_node;
-                    self.layout_deferrable = false;
-                    self.needs_style_and_layout = true;
-                    self.video_only_nodes.clear();
-                    bump_epoch = true;
-                    self.needs_repaint = true;
-                }
-            }
             if std::mem::take(&mut js.dom_mutated) {
                 dom_mutated_in_tick = true;
                 if defer_hydration_dom {
@@ -3189,7 +3329,21 @@ impl Tab {
                     action = TabAction::TitleOrUrlChanged;
                 }
             }
-            for id in std::mem::take(&mut js.view.pending_elements) {
+            let main_root = js.doc.root();
+            let pending_main: Vec<NodeId> = js
+                .view
+                .pending_elements
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    js.doc
+                        .nodes
+                        .get(id.0)
+                        .is_none_or(|n| n.owner_doc == main_root)
+                })
+                .collect();
+            for id in pending_main {
+                js.view.pending_elements.remove(&id);
                 let moved_x = view::copy_scroll(&mut self.elem_scroll_x, &js.view.offsets_x, id);
                 let moved_y = view::copy_scroll(&mut self.elem_scroll_y, &js.view.offsets, id);
                 if moved_x || moved_y {
@@ -3203,12 +3357,18 @@ impl Tab {
             js_scroll = js.pending_scroll.take();
             js_nav = js.pending_navigation.take();
             form_request = js.pending_form.take();
+            if let Some(open_url) = js.pending_open_url.take()
+                && matches!(open_url.scheme.as_str(), "http" | "https")
+            {
+                action = TabAction::OpenNewTab(open_url);
+            }
             js_replace = std::mem::take(&mut js.replace_navigation);
             if js.pending_reload {
                 js.pending_reload = false;
                 js_reload = true;
             }
         }
+        let _ = self.sync_focus_from_js();
         if dom_mutated_in_tick {
             self.scan_eager_images();
             self.sync_rendered_image_animations(std::time::Instant::now());
@@ -3331,6 +3491,9 @@ impl Tab {
             let fs_changed = js.doc.fullscreen.len() != old_fs_len;
             let dom_changed = js.doc.dirty_generation != before_dirty_gen;
             allow_scroll_overlay_only = !was_non_video_dirty
+                && scroll_dirty_media
+                    .iter()
+                    .all(|&n| js.doc.nodes.get(n.0).is_some_and(|node| node.owner_doc == js.doc.root()))
                 && !image_anim_changed
                 && !js.dom_mutated
                 && !js.focus_changed
@@ -3339,6 +3502,7 @@ impl Tab {
                 && !fs_changed
                 && !dom_changed
                 && js.pending_scroll.is_none()
+                && !js.has_pending_child_scroll()
                 && js.view.pending_elements.is_empty()
                 && !self.needs_style_and_layout
                 && !self.hover_style_dirty;
@@ -3348,17 +3512,6 @@ impl Tab {
                 bump_epoch = true;
             }
             storage.flush_local_storage();
-            if js.focus_changed {
-                js.focus_changed = false;
-                if self.interaction.focused != js.focused_node {
-                    self.interaction.focused = js.focused_node;
-                    self.layout_deferrable = false;
-                    self.needs_style_and_layout = true;
-                    self.video_only_nodes.clear();
-                    bump_epoch = true;
-                    self.needs_repaint = true;
-                }
-            }
             if std::mem::take(&mut js.dom_mutated) {
                 dom_mutated_in_scroll = true;
                 self.layout_deferrable = false;
@@ -3373,7 +3526,21 @@ impl Tab {
                     title_changed = true;
                 }
             }
-            for id in std::mem::take(&mut js.view.pending_elements) {
+            let main_root = js.doc.root();
+            let pending_main: Vec<NodeId> = js
+                .view
+                .pending_elements
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    js.doc
+                        .nodes
+                        .get(id.0)
+                        .is_none_or(|n| n.owner_doc == main_root)
+                })
+                .collect();
+            for id in pending_main {
+                js.view.pending_elements.remove(&id);
                 let moved_x = view::copy_scroll(&mut self.elem_scroll_x, &js.view.offsets_x, id);
                 let moved_y = view::copy_scroll(&mut self.elem_scroll_y, &js.view.offsets, id);
                 if moved_x || moved_y {
@@ -3387,6 +3554,7 @@ impl Tab {
             js.release_disconnected_pointer_captures();
             js_scroll = js.pending_scroll.take();
         }
+        let _ = self.sync_focus_from_js();
         self.sync_select_popup();
         if self.apply_scroll_dirty_media(scroll_dirty_media, allow_scroll_overlay_only) {
             bump_epoch_media = true;
@@ -3502,12 +3670,16 @@ impl Tab {
                 || (self.viewport_h - nh).abs() > 0.5;
             self.viewport_w = nw;
             self.viewport_h = nh;
+            let dark_changed = self.dark_mode != dark_mode;
             self.dark_mode = dark_mode;
             self.layout_deferrable = false;
             self.needs_style_and_layout = true;
             self.last_link_scan_gen = u64::MAX;
             self.bump_paint_epoch();
             self.needs_repaint = true;
+            if dark_changed {
+                self.propagate_dark_mode(dark_mode);
+            }
 
             if let Some(js) = &mut self.js {
                 js.resize_viewport((nw / self.zoom,nh / self.zoom),dark_mode);
@@ -4291,6 +4463,7 @@ impl Tab {
         view::publish(js, &tree, &self.styles, &mut self.elem_scroll_x, &mut self.elem_scroll_y);
         js.view.svg_sprites = Rc::clone(&self.svg_sprites);
         js.view.layout = Some(Rc::clone(&tree));
+        js.sync_in_heap_frame_viewports();
         self.layout = Some(tree);
         self.has_fixed_bg = self.styles.values().any(|s| {
             s.background_fixed || s.background_layers.iter().any(|l| l.fixed)
@@ -4373,9 +4546,17 @@ impl Tab {
             .unwrap_or_default();
         for pending in dynamic {
             let order_id = if pending.ordered {
+                let owner_doc = self
+                    .js
+                    .as_ref()
+                    .and_then(|js| js.doc.nodes.get(pending.node.0))
+                    .map_or(0, |n| n.owner_doc.0);
                 let seq = self.next_script_seq;
                 self.next_script_seq += 1;
-                self.dynamic_ordered_scripts.push_back((seq, pending.node));
+                self.dynamic_ordered_scripts
+                    .entry(owner_doc)
+                    .or_default()
+                    .push_back((seq, pending.node));
                 Some(seq)
             } else {
                 None
@@ -4394,40 +4575,41 @@ impl Tab {
         if ferrum_js::Interrupt::requested() {
             return;
         }
+        let Some(prev_realm) = js.enter_script_node_realm(nid) else {
+            return;
+        };
         match ready {
             ReadyScript::PreParsed(parsed) => {
                 let previous = js.current_script.replace(nid);
                 let _ = js.eval_pre_parsed_result(parsed);
                 js.current_script = previous;
-                if ferrum_js::Interrupt::requested() {
-                    return;
+                if !ferrum_js::Interrupt::requested() {
+                    let _ = dispatch_dom_event(
+                        js,
+                        Some(nid),
+                        DomEventInit {
+                            event_type: String::from("load"),
+                            bubbles: false,
+                            ..Default::default()
+                        },
+                    );
                 }
-                let _ = dispatch_dom_event(
-                    js,
-                    Some(nid),
-                    DomEventInit {
-                        event_type: String::from("load"),
-                        bubbles: false,
-                        ..Default::default()
-                    },
-                );
             }
             ReadyScript::Source(code) => {
                 let previous = js.current_script.replace(nid);
                 let _ = js.eval_script(&code);
                 js.current_script = previous;
-                if ferrum_js::Interrupt::requested() {
-                    return;
+                if !ferrum_js::Interrupt::requested() {
+                    let _ = dispatch_dom_event(
+                        js,
+                        Some(nid),
+                        DomEventInit {
+                            event_type: String::from("load"),
+                            bubbles: false,
+                            ..Default::default()
+                        },
+                    );
                 }
-                let _ = dispatch_dom_event(
-                    js,
-                    Some(nid),
-                    DomEventInit {
-                        event_type: String::from("load"),
-                        bubbles: false,
-                        ..Default::default()
-                    },
-                );
             }
             ReadyScript::Failed => {
                 let _ = dispatch_dom_event(
@@ -4440,6 +4622,10 @@ impl Tab {
                     },
                 );
             }
+        }
+        js.leave_realm(prev_realm);
+        if !ferrum_js::Interrupt::requested() {
+            js.finish_child_external_script(nid);
         }
     }
 
@@ -4541,21 +4727,56 @@ impl Tab {
             }
         }
 
-        while let Some(&(seq, _)) = self.dynamic_ordered_scripts.front() {
-            if ferrum_js::Interrupt::requested() {
-                return;
+        loop {
+            let mut progressed = false;
+            let doc_keys: Vec<usize> = self.dynamic_ordered_scripts.keys().copied().collect();
+            for doc_key in doc_keys {
+                if ferrum_js::Interrupt::requested() {
+                    return;
+                }
+                while let Some(&(seq, _)) = self
+                    .dynamic_ordered_scripts
+                    .get(&doc_key)
+                    .and_then(VecDeque::front)
+                {
+                    if ferrum_js::Interrupt::requested() {
+                        return;
+                    }
+                    if !self.scripts_ready.contains_key(&seq) {
+                        break;
+                    }
+                    if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                        self.deferred_tick_work = true;
+                        break;
+                    }
+                    let (seq, nid) = self
+                        .dynamic_ordered_scripts
+                        .get_mut(&doc_key)
+                        .unwrap()
+                        .pop_front()
+                        .unwrap();
+                    let ready = self
+                        .scripts_ready
+                        .remove(&seq)
+                        .unwrap_or(ReadyScript::Failed);
+                    Self::run_external_script(js, nid, ready);
+                    ran_any = true;
+                    progressed = true;
+                }
+                if self
+                    .dynamic_ordered_scripts
+                    .get(&doc_key)
+                    .is_some_and(VecDeque::is_empty)
+                {
+                    self.dynamic_ordered_scripts.remove(&doc_key);
+                }
+                if self.deferred_tick_work {
+                    break;
+                }
             }
-            if !self.scripts_ready.contains_key(&seq) {
+            if !progressed || self.deferred_tick_work {
                 break;
             }
-            if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                self.deferred_tick_work = true;
-                break;
-            }
-            let (seq, nid) = self.dynamic_ordered_scripts.pop_front().unwrap();
-            let ready = self.scripts_ready.remove(&seq).unwrap_or(ReadyScript::Failed);
-            Self::run_external_script(js, nid, ready);
-            ran_any = true;
         }
 
         if ferrum_js::Interrupt::requested() {
@@ -4588,6 +4809,7 @@ impl Tab {
             && js.pending_scripts.is_empty()
             && self.dynamic_ordered_scripts.is_empty() && !js.modules_pending()
             && js.frames.waiting == 0 && js.pending_frame_count == 0
+            && !js.has_pending_iframe_nav()
         {
             self.window_load_fired = true;
             js.set_ready_state("complete");
@@ -4608,7 +4830,7 @@ impl Tab {
         if ran_any {
             if js.focus_changed {
                 js.focus_changed = false;
-                self.interaction.focused = js.focused_node;
+                self.interaction.focused = js.focused_node_in_main_doc();
             }
             self.needs_style_and_layout = true;
             self.needs_repaint = true;
@@ -4693,61 +4915,60 @@ impl Tab {
         dy: f32,
         mods: Modifiers,
         dispatch_wheel: bool,
-    ) -> bool {
+    ) -> ScrollOutcome {
         if dx == 0. && dy == 0. {
-            return false;
+            return ScrollOutcome::Unhandled;
         }
         self.sync_select_popup();
-        if let (Some(popup), Some(layout), Some(js)) =
-            (&mut self.select_popup, &self.layout, &mut self.js)
-        {
-            let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
-            if let Some(geom) = select_popup_geometry(
-                layout,
-                &mut js.fonts,
-                popup,
-                vp_rect,
-                self.scroll_x,
-                self.scroll_y,
-                self.zoom,
-                Some(&offsets),
-            ) && geom.popup_rect.contains(screen_x, screen_y)
+        if self.select_popup.is_some() {
+            if let Some(geom) = self.active_select_popup_geometry(vp_rect)
+                && geom.popup_rect.contains(screen_x, screen_y)
             {
                 let step = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 };
-                if step != 0 && popup.scroll_by_rows(step, geom.visible_count) {
+                if step != 0
+                    && let Some(popup) = &mut self.select_popup
+                    && popup.scroll_by_rows(step, geom.visible_count)
+                {
                     self.bump_paint_epoch();
                     self.needs_repaint = true;
                 }
-                return true;
+                return ScrollOutcome::Prevented;
             }
             self.select_popup = None;
             self.bump_paint_epoch();
             self.needs_repaint = true;
         }
         if let Some((id, vp, x, y)) = self.frame_at(vp_rect, screen_x, screen_y) {
-            let (prevented, moved, child_repaint) = self.in_frame(id, |child| {
-                let old = (child.scroll_x, child.scroll_y);
-                let old_scrollers = child.elem_scroll_y.clone();
-                let old_x = child.elem_scroll_x.clone();
-                let prevented = child.scroll_at_inner(vp, x, y, dx, dy, mods, dispatch_wheel);
-                let moved = old != (child.scroll_x, child.scroll_y)
-                    || old_scrollers != child.elem_scroll_y
-                    || old_x != child.elem_scroll_x;
-                (prevented, moved, child.needs_repaint)
-            });
-            if prevented {
-                if child_repaint {
-                    self.needs_repaint = true;
+            if self.frames.is_visual_mirror(id) {
+                match self.mirror_wheel(id, vp, x, y, dx, dy, mods, dispatch_wheel) {
+                    ScrollOutcome::Prevented => return ScrollOutcome::Prevented,
+                    ScrollOutcome::Moved => return ScrollOutcome::Moved,
+                    ScrollOutcome::Unhandled => {
+                        return self.scroll_at_local(vp_rect, screen_x, screen_y, dx, dy, mods, false);
+                    }
                 }
-                return true;
             }
-            if moved {
-                self.needs_repaint = true;
-                return false;
+            let (outcome, child_repaint) = self.in_frame(id, |child| {
+                let outcome = child.scroll_at_inner(vp, x, y, dx, dy, mods, dispatch_wheel);
+                (outcome, child.needs_repaint)
+            });
+            match outcome {
+                ScrollOutcome::Prevented => {
+                    if child_repaint {
+                        self.needs_repaint = true;
+                    }
+                    return ScrollOutcome::Prevented;
+                }
+                ScrollOutcome::Moved => {
+                    self.needs_repaint = true;
+                    return ScrollOutcome::Moved;
+                }
+                ScrollOutcome::Unhandled => {
+                    // Iframe did not cancel the wheel event and hit its scroll boundary:
+                    // chain native scroll to the parent without firing a duplicate wheel event.
+                    return self.scroll_at_local(vp_rect, screen_x, screen_y, dx, dy, mods, false);
+                }
             }
-            // Iframe did not cancel the wheel event and hit its scroll boundary:
-            // chain native scroll to the parent without firing a duplicate wheel event.
-            return self.scroll_at_local(vp_rect, screen_x, screen_y, dx, dy, mods, false);
         }
         self.scroll_at_local(vp_rect, screen_x, screen_y, dx, dy, mods, dispatch_wheel)
     }
@@ -4762,8 +4983,9 @@ impl Tab {
         dy: f32,
         mods: Modifiers,
         dispatch_wheel: bool,
-    ) -> bool {
+    ) -> ScrollOutcome {
         let (mut dx, mut dy) = (dx, dy);
+        let mut moved = false;
         let needs_wheel_dispatch = dispatch_wheel
             && self
                 .js
@@ -4817,7 +5039,7 @@ impl Tab {
                     },
                 );
                 if cancelled {
-                    return true;
+                    return ScrollOutcome::Prevented;
                 }
             }
             targets
@@ -4858,6 +5080,7 @@ impl Tab {
                 }
             }
             if changed.iter().any(Option::is_some) {
+                moved = true;
                 self.pointer.defer_retest(std::time::Duration::from_millis(200));
                 self.wheel_retest_after =
                     Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
@@ -4870,14 +5093,20 @@ impl Tab {
                 self.needs_repaint = true;
             }
         }
-        if dx == 0. && dy == 0. { return false; }
-        let prev_scroll = (self.scroll_x, self.scroll_y);
-        self.scroll_by(dx, dy);
-        if (self.scroll_x, self.scroll_y) != prev_scroll {
-            self.wheel_retest_after =
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
+        if dx != 0. || dy != 0. {
+            let prev_scroll = (self.scroll_x, self.scroll_y);
+            self.scroll_by(dx, dy);
+            if (self.scroll_x, self.scroll_y) != prev_scroll {
+                moved = true;
+                self.wheel_retest_after =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
+            }
         }
-        false
+        if moved {
+            ScrollOutcome::Moved
+        } else {
+            ScrollOutcome::Unhandled
+        }
     }
 
     pub fn scroll_by(&mut self, dx: f32, dy: f32) {
@@ -5534,18 +5763,21 @@ impl Tab {
                 effective_dirty,
             );
             if let Some(popup) = &self.select_popup
-                && let Some(geom) = select_popup_geometry(
+                && let Some(geom) = select_popup_geometry_for_parts(
+                    js,
                     layout,
-                    &mut js.fonts,
-                    popup,
-                    vp_rect,
+                    &self.frames,
+                    &self.elem_scroll_x,
+                    &self.elem_scroll_y,
                     self.scroll_x,
                     self.scroll_y,
                     self.zoom,
-                    Some(&offsets),
+                    popup,
+                    fonts,
+                    vp_rect,
                 )
             {
-                paint_select_popup(painter, &mut js.fonts, popup, &geom, vp_rect, self.zoom);
+                paint_select_popup(painter, fonts, popup, &geom, vp_rect, self.zoom);
             }
             js.record_paint();
 
@@ -5671,6 +5903,49 @@ impl Tab {
         true
     }
 
+    fn active_select_popup_geometry(&mut self, vp_rect: Rect) -> Option<SelectPopupGeometry> {
+        let popup = self.select_popup.as_ref()?;
+        let layout = self.layout.as_ref()?;
+        let js = self.js.as_mut()?;
+        let realm = js.active_realm_for_connected_node(popup.select_node)?;
+        if realm == 0 {
+            let offsets = ScrollAxes {
+                x: &self.elem_scroll_x,
+                y: &self.elem_scroll_y,
+            };
+            return select_popup_geometry(
+                layout,
+                &mut js.fonts,
+                popup,
+                vp_rect,
+                self.scroll_x,
+                self.scroll_y,
+                self.zoom,
+                Some(&offsets),
+            );
+        }
+        let anchor = frames::mirror_select_popup_anchor_parts(
+            js,
+            layout,
+            &self.frames,
+            &self.elem_scroll_x,
+            &self.elem_scroll_y,
+            self.scroll_x,
+            self.scroll_y,
+            self.zoom,
+            realm,
+            popup.select_node,
+            vp_rect,
+        )?;
+        Some(select_popup_geometry_for_anchor(
+            anchor,
+            &mut js.fonts,
+            popup,
+            vp_rect,
+            self.zoom,
+        ))
+    }
+
     pub(super) fn select_popup_visible_count(&mut self) -> usize {
         let vp = Rect {
             x: 0.0,
@@ -5678,22 +5953,8 @@ impl Tab {
             width: self.viewport_w,
             height: self.viewport_h,
         };
-        if let (Some(popup), Some(layout), Some(js)) =
-            (&self.select_popup, &self.layout, &mut self.js)
-        {
-            let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
-            if let Some(geom) = select_popup_geometry(
-                layout,
-                &mut js.fonts,
-                popup,
-                vp,
-                self.scroll_x,
-                self.scroll_y,
-                self.zoom,
-                Some(&offsets),
-            ) {
-                return geom.visible_count.max(1);
-            }
+        if let Some(geom) = self.active_select_popup_geometry(vp) {
+            return geom.visible_count.max(1);
         }
         10
     }
@@ -5709,17 +5970,25 @@ impl Tab {
             self.needs_repaint = true;
             return false;
         };
-        if js.doc.composed_root(select_id) != js.doc.root()
-            || js.focused_node != Some(select_id)
-            || ferrum_js::forms::disabled(&js.doc, select_id)
-        {
+        let Some(realm) = js.active_realm_for_connected_node(select_id) else {
+            self.select_popup = None;
+            self.bump_paint_epoch();
+            self.needs_repaint = true;
+            return false;
+        };
+        if js.focused_node != Some(select_id) || ferrum_js::forms::disabled(&js.doc, select_id) {
             self.select_popup = None;
             self.bump_paint_epoch();
             self.needs_repaint = true;
             return false;
         }
+        let styles = if realm == 0 {
+            &self.styles
+        } else {
+            &js.view.styles
+        };
         let Some(mut fresh) =
-            SelectPopup::from_dom(&js.doc, select_id, &self.styles, self.dark_mode)
+            SelectPopup::from_dom(&js.doc, select_id, styles, self.dark_mode)
         else {
             self.select_popup = None;
             self.bump_paint_epoch();
@@ -5767,14 +6036,19 @@ impl Tab {
         let Some(js) = &self.js else {
             return false;
         };
-        if js.doc.composed_root(select_id) != js.doc.root()
-            || js.focused_node != Some(select_id)
-            || ferrum_js::forms::disabled(&js.doc, select_id)
-        {
+        let Some(realm) = js.active_realm_for_connected_node(select_id) else {
+            return false;
+        };
+        if js.focused_node != Some(select_id) || ferrum_js::forms::disabled(&js.doc, select_id) {
             return false;
         }
+        let styles = if realm == 0 {
+            &self.styles
+        } else {
+            &js.view.styles
+        };
         if let Some(popup) =
-            SelectPopup::from_dom(&js.doc, select_id, &self.styles, self.dark_mode)
+            SelectPopup::from_dom(&js.doc, select_id, styles, self.dark_mode)
         {
             self.select_popup = Some(popup);
             let vis = self.select_popup_visible_count();
@@ -5793,8 +6067,10 @@ impl Tab {
         let Some(js) = &mut self.js else {
             return;
         };
-        if js.doc.composed_root(select_id) != js.doc.root()
-            || !ferrum_js::forms::options(&js.doc, select_id).contains(&opt_id)
+        let Some(realm) = js.active_realm_for_connected_node(select_id) else {
+            return;
+        };
+        if !ferrum_js::forms::options(&js.doc, select_id).contains(&opt_id)
             || ferrum_js::forms::disabled(&js.doc, select_id)
             || ferrum_js::forms::disabled(&js.doc, opt_id)
         {
@@ -5802,16 +6078,25 @@ impl Tab {
         }
         let prev = ferrum_js::forms::selected(&js.doc, select_id);
         if !prev.contains(&opt_id) {
-            ferrum_js::forms::select_option(&mut js.doc, select_id, Some(opt_id));
-            ferrum_js::forms::changed(js, select_id);
-            js.view.invalidate();
-            self.layout_deferrable = false;
-            self.needs_style_and_layout = true;
+            if realm == 0 {
+                ferrum_js::forms::select_option(&mut js.doc, select_id, Some(opt_id));
+                ferrum_js::forms::changed(js, select_id);
+                js.view.invalidate();
+                self.layout_deferrable = false;
+                self.needs_style_and_layout = true;
+            } else if let Some(prev_realm) = js.enter_active_realm(realm) {
+                ferrum_js::forms::select_option(&mut js.doc, select_id, Some(opt_id));
+                js.doc.mark_tree_mutated(select_id);
+                ferrum_js::forms::changed(js, select_id);
+                js.doc.mark_dirty();
+                js.leave_realm(prev_realm);
+            }
         }
         if js.focus_changed {
             js.focus_changed = false;
-            if self.interaction.focused != js.focused_node {
-                self.interaction.focused = js.focused_node;
+            let main_focused = js.focused_node_in_main_doc();
+            if self.interaction.focused != main_focused {
+                self.interaction.focused = main_focused;
                 self.layout_deferrable = false;
                 self.needs_style_and_layout = true;
             }
@@ -5820,68 +6105,222 @@ impl Tab {
         self.needs_repaint = true;
     }
 
-    fn update_range_at(
+    pub(super) fn range_hit_in_realm(
+        &self,
+        realm: u16,
+        node: NodeId,
+        el: &ferrum_html::ElementData,
+        vp_rect: Rect,
+        sx: f32,
+        sy: f32,
+    ) -> Option<(f32, bool)> {
+        let layout = self.layout.as_ref()?;
+        if realm == 0 {
+            let offsets = ScrollAxes {
+                x: &self.elem_scroll_x,
+                y: &self.elem_scroll_y,
+            };
+            return range_hit_at_point(
+                layout,
+                node,
+                el,
+                vp_rect,
+                sx,
+                sy,
+                self.scroll_x,
+                self.scroll_y,
+                self.zoom,
+                Some(&offsets),
+            );
+        }
+        let js = self.js.as_ref()?;
+        frames::mirror_range_hit_parts(
+            js,
+            layout,
+            &self.frames,
+            &self.elem_scroll_x,
+            &self.elem_scroll_y,
+            self.scroll_x,
+            self.scroll_y,
+            self.zoom,
+            realm,
+            node,
+            el,
+            vp_rect,
+            sx,
+            sy,
+        )
+    }
+
+    pub(super) fn finish_range_drag_change(&mut self, drag: ActiveRangeDrag) {
+        let Some(js) = &mut self.js else { return };
+        if drag.realm == 0 {
+            let final_changed = drag.changed
+                || js
+                    .doc
+                    .as_element(drag.node)
+                    .is_some_and(|e| e.range_value_string() != drag.initial_value);
+            if final_changed {
+                dispatch_dom_event(
+                    js,
+                    Some(drag.node),
+                    DomEventInit {
+                        event_type: String::from("change"),
+                        bubbles: true,
+                        cancelable: false,
+                        ..Default::default()
+                    },
+                );
+                if js.dom_mutated {
+                    self.layout_deferrable = false;
+                    self.needs_style_and_layout = true;
+                }
+                self.bump_paint_epoch();
+                self.needs_repaint = true;
+            }
+        } else if js.active_realm_for_connected_node(drag.node) == Some(drag.realm) {
+            let final_changed = drag.changed
+                || js
+                    .doc
+                    .as_element(drag.node)
+                    .is_some_and(|e| e.range_value_string() != drag.initial_value);
+            if final_changed
+                && let Some(prev) = js.enter_active_realm(drag.realm)
+            {
+                dispatch_dom_event(
+                    js,
+                    Some(drag.node),
+                    DomEventInit {
+                        event_type: String::from("change"),
+                        bubbles: true,
+                        cancelable: false,
+                        ..Default::default()
+                    },
+                );
+                js.doc.mark_dirty();
+                js.leave_realm(prev);
+                self.bump_paint_epoch();
+                self.needs_repaint = true;
+            }
+        }
+    }
+
+    pub(super) fn update_range_at(
         &mut self,
+        realm: u16,
         node: NodeId,
         vp_rect: Rect,
         sx: f32,
         sy: f32,
         grab_offset_frac: f32,
     ) -> bool {
-        let (Some(layout), Some(js)) = (&self.layout, &mut self.js) else {
+        let new_val = {
+            let (Some(layout), Some(js)) = (&self.layout, &self.js) else {
+                return false;
+            };
+            if realm != 0 && js.active_realm_for_connected_node(node) != Some(realm) {
+                return false;
+            }
+            let Some(el) = js
+                .doc
+                .as_element(node)
+                .filter(|e| e.is_range_control() && !e.disabled)
+            else {
+                return false;
+            };
+            if ferrum_js::forms::disabled(&js.doc, node) {
+                return false;
+            }
+            let hit = if realm == 0 {
+                let offsets = ScrollAxes {
+                    x: &self.elem_scroll_x,
+                    y: &self.elem_scroll_y,
+                };
+                range_hit_at_point(
+                    layout,
+                    node,
+                    el,
+                    vp_rect,
+                    sx,
+                    sy,
+                    self.scroll_x,
+                    self.scroll_y,
+                    self.zoom,
+                    Some(&offsets),
+                )
+            } else {
+                frames::mirror_range_hit_parts(
+                    js,
+                    layout,
+                    &self.frames,
+                    &self.elem_scroll_x,
+                    &self.elem_scroll_y,
+                    self.scroll_x,
+                    self.scroll_y,
+                    self.zoom,
+                    realm,
+                    node,
+                    el,
+                    vp_rect,
+                    sx,
+                    sy,
+                )
+            };
+            let Some((raw_frac, _)) = hit else {
+                return false;
+            };
+            let frac = (raw_frac + grab_offset_frac).clamp(0.0, 1.0);
+            let spec = el.range_spec();
+            let old_val = el.range_value_string();
+            let next = spec.format(spec.value_from_fraction(frac));
+            if next == old_val {
+                return false;
+            }
+            next
+        };
+        let Some(js) = &mut self.js else {
             return false;
         };
-        let Some(el) = js.doc.as_element(node).filter(|e| e.is_range_control() && !e.disabled) else {
-            return false;
-        };
-        if ferrum_js::forms::disabled(&js.doc, node) {
-            return false;
-        }
-        let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
-        let Some((raw_frac, _)) = range_hit_at_point(
-            layout,
-            node,
-            el,
-            vp_rect,
-            sx,
-            sy,
-            self.scroll_x,
-            self.scroll_y,
-            self.zoom,
-            Some(&offsets),
-        ) else {
-            return false;
-        };
-        let frac = (raw_frac + grab_offset_frac).clamp(0.0, 1.0);
-        let spec = el.range_spec();
-        let old_val = el.range_value_string();
-        let new_val = spec.format(spec.value_from_fraction(frac));
-        if new_val == old_val {
-            return false;
-        }
         if let Some(el_mut) = js.doc.as_element_mut(node) {
             el_mut.assign_value(new_val);
         }
+        js.doc.mark_tree_mutated(node);
         js.dom_mutated = true;
-        dispatch_dom_event(
-            js,
-            Some(node),
-            DomEventInit {
-                event_type: String::from("input"),
-                bubbles: true,
-                cancelable: false,
-                ..Default::default()
-            },
-        );
+        if realm == 0 {
+            dispatch_dom_event(
+                js,
+                Some(node),
+                DomEventInit {
+                    event_type: String::from("input"),
+                    bubbles: true,
+                    cancelable: false,
+                    ..Default::default()
+                },
+            );
+        } else if let Some(prev) = js.enter_active_realm(realm) {
+            dispatch_dom_event(
+                js,
+                Some(node),
+                DomEventInit {
+                    event_type: String::from("input"),
+                    bubbles: true,
+                    cancelable: false,
+                    ..Default::default()
+                },
+            );
+            js.doc.mark_dirty();
+            js.leave_realm(prev);
+        }
         if js.focus_changed {
             js.focus_changed = false;
-            if self.interaction.focused != js.focused_node {
-                self.interaction.focused = js.focused_node;
+            let main_focused = js.focused_node_in_main_doc();
+            if self.interaction.focused != main_focused {
+                self.interaction.focused = main_focused;
                 self.layout_deferrable = false;
                 self.needs_style_and_layout = true;
             }
         }
-        if js.dom_mutated {
+        if realm == 0 && js.dom_mutated {
             self.layout_deferrable = false;
             self.needs_style_and_layout = true;
         }
@@ -5923,7 +6362,7 @@ impl Tab {
             .map(|(left, top, _, _)| (client_x - left, client_y - top))
     }
 
-    fn lowest_common_inclusive_ancestor(doc: &Document, a: NodeId, b: NodeId) -> Option<NodeId> {
+    pub(super) fn lowest_common_inclusive_ancestor(doc: &Document, a: NodeId, b: NodeId) -> Option<NodeId> {
         if a == b {
             return doc.as_element(a).map(|_| a);
         }
@@ -6003,33 +6442,21 @@ impl Tab {
         fonts: &mut FontSystem,
     ) -> (CursorIcon, Option<HitResult>) {
         self.sync_select_popup();
-        if let (Some(popup), Some(layout), Some(js)) =
-            (&mut self.select_popup, &self.layout, &mut self.js)
+        if let Some(geom) = self.active_select_popup_geometry(vp_rect)
+            && geom.popup_rect.contains(sx, sy)
         {
-            let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
-            if let Some(geom) = select_popup_geometry(
-                layout,
-                &mut js.fonts,
-                popup,
-                vp_rect,
-                self.scroll_x,
-                self.scroll_y,
-                self.zoom,
-                Some(&offsets),
-            ) && geom.popup_rect.contains(sx, sy)
+            if let Some(popup) = &mut self.select_popup
+                && let Some(idx) = select_popup_hit_item(&geom, popup, sx, sy)
+                && let Some(item) = popup.items.get(idx)
+                && item.option_node.is_some()
+                && !item.disabled
+                && popup.highlighted != Some(idx)
             {
-                if let Some(idx) = select_popup_hit_item(&geom, popup, sx, sy)
-                    && let Some(item) = popup.items.get(idx)
-                    && item.option_node.is_some()
-                    && !item.disabled
-                    && popup.highlighted != Some(idx)
-                {
-                    popup.highlighted = Some(idx);
-                    self.bump_paint_epoch();
-                    self.needs_repaint = true;
-                }
-                return (CursorIcon::Pointer, None);
+                popup.highlighted = Some(idx);
+                self.bump_paint_epoch();
+                self.needs_repaint = true;
             }
+            return (CursorIcon::Pointer, None);
         }
         if let Some(id) = self.frames.pressed
             && self.frames.child_is_capturing(id)
@@ -6040,13 +6467,26 @@ impl Tab {
             self.needs_repaint = true;
             return (cursor, None);
         }
+        if let Some((cap_realm, _)) = self
+            .js
+            .as_ref()
+            .and_then(|js| js.pointer_capture_realm(1))
+            .filter(|&(r, _)| r != 0)
+            && self.mirror_captured_pointer_move(cap_realm, vp_rect, sx, sy, mods)
+        {
+            return (CursorIcon::Default, None);
+        }
         let has_capture = self.js.as_ref().is_some_and(|js| js.has_any_pointer_capture(1));
         let range_drag = (self.mouse_buttons_mask & 1 != 0)
-            .then(|| self.active_range.as_ref().map(|r| (r.node, r.grab_offset_frac)))
+            .then(|| {
+                self.active_range
+                    .as_ref()
+                    .map(|r| (r.realm, r.node, r.grab_offset_frac))
+            })
             .flatten();
         if !vp_rect.contains(sx, sy) {
-            if let Some((node, grab_offset)) = range_drag {
-                if self.update_range_at(node, vp_rect, sx, sy, grab_offset)
+            if let Some((realm, node, grab_offset)) = range_drag {
+                if self.update_range_at(realm, node, vp_rect, sx, sy, grab_offset)
                     && let Some(drag) = &mut self.active_range
                 {
                     drag.changed = true;
@@ -6067,8 +6507,8 @@ impl Tab {
         let hit = self.hit_test(vp_rect, sx, sy);
         let frame = if has_capture { None } else { self.frame_at(vp_rect, sx, sy) };
         self.point(loc, hit.as_ref(), frame.map(|f| f.0), true);
-        if let Some((node, grab_offset)) = range_drag {
-            if self.update_range_at(node, vp_rect, sx, sy, grab_offset)
+        if let Some((realm, node, grab_offset)) = range_drag {
+            if self.update_range_at(realm, node, vp_rect, sx, sy, grab_offset)
                 && let Some(drag) = &mut self.active_range
             {
                 drag.changed = true;
@@ -6076,10 +6516,24 @@ impl Tab {
             return (CursorIcon::Pointer, hit);
         }
         if let Some((id, vp, x, y)) = frame {
-            let cursor = self.in_frame(id, |child| child.handle_mouse_move(vp, x, y, mods, fonts));
-            self.hovered_link = self.child(id).hovered_link.clone();
+            let cursor = if self.frames.is_visual_mirror(id) {
+                self.mirror_mouse_move(id, vp, x, y, mods, fonts)
+            } else {
+                let cursor = self.in_frame(id, |child| child.handle_mouse_move(vp, x, y, mods, fonts));
+                self.hovered_link = self.child(id).hovered_link.clone();
+                cursor
+            };
             self.needs_repaint = true;
             return (cursor, hit);
+        }
+        if self.mouse_buttons_mask & 1 != 0
+            && let Some(pid) = self.frames.pressed
+            && self.frames.is_visual_mirror(pid)
+            && self.mirror_is_selecting()
+            && let Some((vp, x, y)) = self.frame_coords(pid, vp_rect, sx, sy)
+            && self.mirror_drag_select(pid, vp, x, y)
+        {
+            return (CursorIcon::Text, hit);
         }
         // Handle webpage drag text selection
         if self.selecting_text
@@ -6153,28 +6607,16 @@ impl Tab {
             if button == MouseButton::Left {
                 let mut popup_hit: Option<(NodeId, Option<NodeId>)> = None;
                 let mut inside_popup = false;
-                if let (Some(popup), Some(layout), Some(js)) =
-                    (&self.select_popup, &self.layout, &mut self.js)
+                if let Some(geom) = self.active_select_popup_geometry(vp_rect)
+                    && geom.popup_rect.contains(sx, sy)
+                    && let Some(popup) = &self.select_popup
                 {
-                    let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
-                    if let Some(geom) = select_popup_geometry(
-                        layout,
-                        &mut js.fonts,
-                        popup,
-                        vp_rect,
-                        self.scroll_x,
-                        self.scroll_y,
-                        self.zoom,
-                        Some(&offsets),
-                    ) && geom.popup_rect.contains(sx, sy)
-                    {
-                        inside_popup = true;
-                        let opt = select_popup_hit_item(&geom, popup, sx, sy)
-                            .and_then(|idx| popup.items.get(idx))
-                            .filter(|it| !it.disabled)
-                            .and_then(|it| it.option_node);
-                        popup_hit = Some((popup.select_node, opt));
-                    }
+                    inside_popup = true;
+                    let opt = select_popup_hit_item(&geom, popup, sx, sy)
+                        .and_then(|idx| popup.items.get(idx))
+                        .filter(|it| !it.disabled)
+                        .and_then(|it| it.option_node);
+                    popup_hit = Some((popup.select_node, opt));
                 }
                 if inside_popup {
                     self.popup_click_consumed = true;
@@ -6187,12 +6629,15 @@ impl Tab {
                 let prev_select = self.select_popup.take().map(|p| p.select_node);
                 self.bump_paint_epoch();
                 self.needs_repaint = true;
-                if let Some(prev_id) = prev_select
-                    && let Some(hit) = self.hit_test(vp_rect, sx, sy)
-                    && (hit.node == prev_id || hit.form_input == Some(prev_id))
-                {
-                    self.popup_click_consumed = true;
-                    return;
+                if let Some(prev_id) = prev_select {
+                    let same_control = self
+                        .hit_test(vp_rect, sx, sy)
+                        .is_some_and(|hit| hit.node == prev_id || hit.form_input == Some(prev_id))
+                        || self.mirror_hits_live_node(vp_rect, sx, sy, prev_id);
+                    if same_control {
+                        self.popup_click_consumed = true;
+                        return;
+                    }
                 }
             } else {
                 self.select_popup = None;
@@ -6208,15 +6653,48 @@ impl Tab {
             self.needs_repaint = true;
             return;
         }
+        if let Some((cap_realm, _)) = self
+            .js
+            .as_ref()
+            .and_then(|js| js.pointer_capture_realm(1))
+            .filter(|&(r, _)| r != 0)
+            && self.mirror_captured_pointer_down(cap_realm, button, vp_rect, sx, sy, mods)
+        {
+            return;
+        }
         let outer_capturing = self
             .js
             .as_ref()
             .is_some_and(|js| js.has_any_pointer_capture(1))
             || self.active_range.is_some();
+        let mirror_chorded = self
+            .frames
+            .pressed
+            .is_some_and(|p| self.frames.is_visual_mirror(p));
         if !outer_capturing
-            && self.mouse_buttons_mask == 0
+            && (self.mouse_buttons_mask == 0 || mirror_chorded)
             && let Some((id, vp, x, y)) = self.frame_at(vp_rect, sx, sy)
         {
+            if mirror_chorded && self.frames.pressed != Some(id) {
+                let bit = match button {
+                    MouseButton::Left => 1,
+                    MouseButton::Right => 2,
+                    MouseButton::Middle => 4,
+                };
+                self.mouse_buttons_mask |= bit;
+                return;
+            }
+            if self.frames.is_visual_mirror(id) {
+                if self.mirror_mouse_down(id, vp_rect, sx, sy, vp, button, x, y, mods, fonts) {
+                    self.popup_open_origin = Some((sx, sy));
+                }
+                self.needs_repaint = true;
+                return;
+            }
+            if button == MouseButton::Left {
+                self.clear_selection();
+            }
+            self.mirror_blur();
             self.frames.focus = Some(id);
             self.frames.pressed = Some(id);
             if let Some(js) = &mut self.js {
@@ -6227,10 +6705,24 @@ impl Tab {
             self.needs_repaint = true;
             return;
         }
-        if let Some(id) = self.frames.focus.take() {
-            let child = self.child(id);
-            if let Some(js) = &mut child.js {
-                input::move_focus(js, None, &mut child.edited_field);
+        if mirror_chorded {
+            let bit = match button {
+                MouseButton::Left => 1,
+                MouseButton::Right => 2,
+                MouseButton::Middle => 4,
+            };
+            self.mouse_buttons_mask |= bit;
+            return;
+        }
+        if let Some(id) = self.frames.focus
+            && !self.frames.is_visual_mirror(id)
+        {
+            self.frames.focus = None;
+            if self.frames.has_child(id) {
+                let child = self.child(id);
+                if let Some(js) = &mut child.js {
+                    input::move_focus(js, None, &mut child.edited_field);
+                }
             }
         }
         let bit = match button {
@@ -6387,14 +6879,6 @@ impl Tab {
                     open_select_node = Some(ctrl_node);
                 }
             }
-            if js.focus_changed {
-                js.focus_changed = false;
-                if self.interaction.focused != js.focused_node {
-                    self.interaction.focused = js.focused_node;
-                    self.layout_deferrable = false;
-                    self.needs_style_and_layout = true;
-                }
-            }
             if js.dom_mutated {
                 self.layout_deferrable = false;
                 self.needs_style_and_layout = true;
@@ -6402,6 +6886,7 @@ impl Tab {
             self.bump_paint_epoch();
             self.needs_repaint = true;
         }
+        let _ = self.sync_focus_from_js();
         if button == MouseButton::Left {
             self.press_target = effective_left_target;
             self.set_active_node(effective_left_target);
@@ -6432,9 +6917,10 @@ impl Tab {
                 });
             let (grab_offset_frac, changed) = match thumb_grab {
                 Some((offset, true)) => (offset, false),
-                _ => (0.0, self.update_range_at(range_id, vp_rect, sx, sy, 0.0)),
+                _ => (0.0, self.update_range_at(0, range_id, vp_rect, sx, sy, 0.0)),
             };
             self.active_range = Some(ActiveRangeDrag {
+                realm: 0,
                 node: range_id,
                 initial_value,
                 changed,
@@ -6582,28 +7068,16 @@ impl Tab {
         {
             let mut popup_hit: Option<(NodeId, Option<NodeId>)> = None;
             let mut inside_popup = false;
-            if let (Some(popup), Some(layout), Some(js)) =
-                (&self.select_popup, &self.layout, &mut self.js)
+            if let Some(geom) = self.active_select_popup_geometry(vp_rect)
+                && geom.popup_rect.contains(sx, sy)
+                && let Some(popup) = &self.select_popup
             {
-                let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
-                if let Some(geom) = select_popup_geometry(
-                    layout,
-                    &mut js.fonts,
-                    popup,
-                    vp_rect,
-                    self.scroll_x,
-                    self.scroll_y,
-                    self.zoom,
-                    Some(&offsets),
-                ) && geom.popup_rect.contains(sx, sy)
-                {
-                    inside_popup = true;
-                    let opt = select_popup_hit_item(&geom, popup, sx, sy)
-                        .and_then(|idx| popup.items.get(idx))
-                        .filter(|it| !it.disabled)
-                        .and_then(|it| it.option_node);
-                    popup_hit = Some((popup.select_node, opt));
-                }
+                inside_popup = true;
+                let opt = select_popup_hit_item(&geom, popup, sx, sy)
+                    .and_then(|idx| popup.items.get(idx))
+                    .filter(|it| !it.disabled)
+                    .and_then(|it| it.option_node);
+                popup_hit = Some((popup.select_node, opt));
             }
             if inside_popup {
                 self.mouse_buttons_mask &= !1;
@@ -6631,6 +7105,20 @@ impl Tab {
                     .flatten()
             });
             if let Some((vp, x, y)) = target {
+                if self.frames.is_visual_mirror(id) {
+                    let action = self.mirror_mouse_up(
+                        id, vp_rect, sx, sy, vp, button, x, y, mods, storage, menu,
+                    );
+                    if self.mouse_buttons_mask != 0 || self.active_range.is_some() {
+                        self.frames.pressed = Some(id);
+                    }
+                    if let TabAction::OpenNewTab(url) = action
+                        && matches!(url.scheme.as_str(), "http" | "https")
+                    {
+                        return TabAction::OpenNewTab(url);
+                    }
+                    return TabAction::None;
+                }
                 let (action, reply, keep_pressed) = self.in_frame(id, |child| {
                     let action = child.release_mouse(vp, button, x, y, mods, storage, menu);
                     let keep = child.mouse_buttons_mask != 0 || child.is_capturing_pointer();
@@ -6649,9 +7137,83 @@ impl Tab {
                 {
                     return TabAction::OpenNewTab(url);
                 }
+            } else if self.frames.is_visual_mirror(id) {
+                let mut finished_range = if button == MouseButton::Left {
+                    self.active_range.take()
+                } else {
+                    None
+                };
+                if let Some(mut drag) = finished_range {
+                    if self.update_range_at(
+                        drag.realm,
+                        drag.node,
+                        vp_rect,
+                        sx,
+                        sy,
+                        drag.grab_offset_frac,
+                    ) {
+                        drag.changed = true;
+                    }
+                    finished_range = Some(drag);
+                }
+                let handled = self
+                    .js
+                    .as_ref()
+                    .and_then(|js| js.pointer_capture_realm(1))
+                    .filter(|&(r, _)| r != 0)
+                    .is_some_and(|(cap_realm, _)| {
+                        self.mirror_captured_pointer_up(cap_realm, button, vp_rect, sx, sy, mods)
+                    });
+                if !handled {
+                    let bit = match button {
+                        MouseButton::Left => 1,
+                        MouseButton::Right => 2,
+                        MouseButton::Middle => 4,
+                    };
+                    self.mouse_buttons_mask &= !bit;
+                    if self.mouse_buttons_mask == 0 {
+                        self.frames.mirror_press = None;
+                        self.frames.mirror_pointer.suppress_mouse = false;
+                    }
+                    if button == MouseButton::Left {
+                        self.set_mirror_active_node(None);
+                    }
+                    if let Some(js) = &mut self.js {
+                        js.set_pointer_active(1, vp_rect.contains(sx, sy), self.mouse_buttons_mask != 0);
+                    }
+                }
+                if let Some(serial) = menu
+                    && button == MouseButton::Right
+                {
+                    self.context_reply = Some(ContextReply {
+                        serial,
+                        allowed: false,
+                        node: Some(id.0),
+                        link: None,
+                    });
+                }
+                if let Some(drag) = finished_range {
+                    self.finish_range_drag_change(drag);
+                }
+                if handled && self.mouse_buttons_mask == 0 {
+                    self.refresh_pointer_after_capture_release(vp_rect, sx, sy, mods);
+                }
+                if self.mouse_buttons_mask != 0 || self.active_range.is_some() {
+                    self.frames.pressed = Some(id);
+                }
+                return TabAction::None;
             } else if self.frames.has_child(id) {
                 self.child(id).cancel_pointer_drag();
             }
+            return TabAction::None;
+        }
+        if let Some((cap_realm, _)) = self
+            .js
+            .as_ref()
+            .and_then(|js| js.pointer_capture_realm(1))
+            .filter(|&(r, _)| r != 0)
+            && self.mirror_captured_pointer_up(cap_realm, button, vp_rect, sx, sy, mods)
+        {
             return TabAction::None;
         }
         let bit = match button {
@@ -6680,10 +7242,18 @@ impl Tab {
         if button == MouseButton::Left {
             self.set_active_node(None);
             self.selecting_text = false;
+            self.end_mirror_selecting();
             finished_range = self.active_range.take();
         }
         if let Some(mut drag) = finished_range {
-            if self.update_range_at(drag.node, vp_rect, sx, sy, drag.grab_offset_frac) {
+            if self.update_range_at(
+                drag.realm,
+                drag.node,
+                vp_rect,
+                sx,
+                sy,
+                drag.grab_offset_frac,
+            ) {
                 drag.changed = true;
             }
             finished_range = Some(drag);
@@ -6886,14 +7456,6 @@ impl Tab {
                 js.media_action(h.node,media);
                 default_prevented = true;
             }
-            if js.focus_changed {
-                js.focus_changed = false;
-                if self.interaction.focused != js.focused_node {
-                    self.interaction.focused = js.focused_node;
-                    self.layout_deferrable = false;
-                    self.needs_style_and_layout = true;
-                }
-            }
             if js.dom_mutated {
                 self.layout_deferrable = false;
                 self.needs_style_and_layout = true;
@@ -6901,6 +7463,7 @@ impl Tab {
             self.bump_paint_epoch();
             self.needs_repaint = true;
         }
+        let _ = self.sync_focus_from_js();
         if release && has_capture {
             self.refresh_pointer_after_capture_release(vp_rect, sx, sy, mods);
         }

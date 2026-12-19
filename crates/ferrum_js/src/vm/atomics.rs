@@ -192,6 +192,10 @@ impl JsRuntime {
             mark(p.promise);
         }
     }
+    pub(super) fn discard_realm_waiters(&mut self, realm: u16) {
+        self.atomic_waits
+            .retain(|p| self.heap.get(p.promise.0).map_or(0, |o| o.realm) != realm);
+    }
     pub(super) fn tick_waiters(&mut self) -> bool {
         if !self.waiters_ready() {
             return false;
@@ -206,10 +210,18 @@ impl JsRuntime {
                 true
             }
         });
+        let mut settled = false;
         for (promise, result) in finished {
-            self.settle_promise(promise, JsVal::str(result), false);
+            let realm = self.heap.get(promise.0).map_or(0, |o| o.realm);
+            if realm != 0 && !self.realms.is_active(realm) {
+                continue;
+            }
+            settled = true;
+            self.with_realm(realm, |rt| {
+                rt.settle_promise(promise, JsVal::str(result), false);
+            });
         }
-        true
+        settled
     }
 }
 fn notify(rt: &mut JsRuntime, args: &[JsVal]) -> Value {

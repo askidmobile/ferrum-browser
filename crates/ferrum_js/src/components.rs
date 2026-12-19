@@ -33,8 +33,22 @@ fn transfer(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], clone: bool) -> Res
         source
     };
     rt.doc.set_subtree_owner_doc(id, owner);
-    if clone && owner == rt.doc.root() {
-        upgrade_tree(rt, id);
+    if clone {
+        for node_id in std::iter::once(id).chain(rt.doc.descendant_ids(id)) {
+            if rt.doc.as_element(node_id).is_some_and(|e| {
+                e.namespace == ferrum_html::Namespace::Html && e.tag_name == "script"
+            }) {
+                rt.created_scripts.insert(node_id);
+                if rt.doc.get_attribute(node_id, "async").is_none() {
+                    rt.force_async_scripts.insert(node_id);
+                }
+            }
+        }
+        if owner == rt.doc.root() {
+            rt.with_realm(0, |rt| upgrade_tree(rt, id));
+        } else if let Some(realm) = rt.realms.active_realm_for_doc(owner) {
+            rt.with_realm(realm, |rt| upgrade_tree(rt, id));
+        }
     }
     Ok(wrap_dom_node(rt, id))
 }
@@ -65,6 +79,36 @@ use std::{
     rc::Rc,
 };
 
+/// Per-window `CustomElementRegistry` state swapped on realm switches.
+#[derive(Default)]
+pub(crate) struct RealmRegistry {
+    definitions: HashMap<String, Rc<Definition>>,
+    names: HashMap<ObjId, String>,
+    waiting: HashMap<String, ObjId>,
+    stack: Vec<Construction>,
+    defining: bool,
+}
+
+impl RealmRegistry {
+    pub(crate) fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
+        self.definitions
+            .values()
+            .flat_map(|d| {
+                [
+                    Some(d.ctor),
+                    Some(d.proto),
+                    d.connected,
+                    d.disconnected,
+                    d.adopted,
+                    d.attribute,
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .chain(self.waiting.values().copied())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Registry {
     slot_generation: u64,
@@ -73,7 +117,10 @@ pub(crate) struct Registry {
     definitions: HashMap<String, Rc<Definition>>,
     names: HashMap<ObjId, String>,
     waiting: HashMap<String, ObjId>,
-    elements: HashMap<NodeId, Rc<Definition>>,
+    // Upgraded element associations live globally across document adoptions:
+    // `(defining_realm, definition)` stays pinned to the element even if moved
+    // into an iframe or parent document with a different CustomElementRegistry.
+    elements: HashMap<NodeId, (u16, Rc<Definition>)>,
     failed: HashSet<NodeId>,
     stack: Vec<Construction>,
     defining: bool,
@@ -96,6 +143,17 @@ struct Definition {
     shadow_disabled: bool,
 }
 impl Registry {
+    pub(crate) fn swap_realm(&mut self, other: &mut RealmRegistry) {
+        std::mem::swap(&mut self.definitions, &mut other.definitions);
+        std::mem::swap(&mut self.names, &mut other.names);
+        std::mem::swap(&mut self.waiting, &mut other.waiting);
+        std::mem::swap(&mut self.stack, &mut other.stack);
+        std::mem::swap(&mut self.defining, &mut other.defining);
+    }
+    pub(crate) fn sweep_realms(&mut self, realm_marked: &[bool]) {
+        self.elements
+            .retain(|_, (r, _)| (*r as usize) < realm_marked.len() && realm_marked[*r as usize]);
+    }
     pub fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.definitions
             .values()
@@ -213,10 +271,22 @@ fn define(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> ResultVal {
     let info = definition(rt, name.clone(), local, ctor);
     rt.custom.defining = false;
     let info = Rc::new(info?);
-    rt.doc.register_custom(name.clone());
+    let mut cur_proto = Some(info.proto);
+    for _ in 0..32 {
+        let Some(p) = cur_proto else {
+            break;
+        };
+        if rt.heap[p.0].dom_proto || p == rt.object_proto {
+            break;
+        }
+        rt.heap[p.0].dom_proto = true;
+        cur_proto = rt.heap[p.0].proto;
+    }
+    let doc_root = rt.current_doc_root();
+    rt.doc.register_custom_in_doc(doc_root, name.clone());
     rt.custom.names.insert(ctor, name.clone());
     rt.custom.definitions.insert(name.clone(), info.clone());
-    let nodes = rt.doc.including_shadow(rt.doc.root());
+    let nodes = rt.doc.including_shadow(doc_root);
     for id in nodes {
         if rt.doc.custom_name(id) == Some(&name) {
             upgrade(rt, id, &info);
@@ -246,6 +316,37 @@ fn when_defined(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> ResultVal {
     };
     Ok(JsVal::Object(id))
 }
+fn registry_realm(rt: &JsRuntime, this: &JsVal) -> u16 {
+    if let JsVal::Object(id) = this {
+        let r = rt.heap[id.0].realm;
+        if rt.realms.meta(r).is_some() {
+            return r;
+        }
+    }
+    rt.realms.current
+}
+fn node_realm(rt: &JsRuntime, id: NodeId) -> Option<u16> {
+    let owner = rt.doc.nodes[id.0].owner_doc;
+    if owner == rt.doc.root() {
+        Some(0)
+    } else {
+        rt.realms.active_realm_for_doc(owner)
+    }
+}
+pub(crate) fn shadow_disabled_for(rt: &mut JsRuntime, id: NodeId) -> bool {
+    if let Some((_, def)) = rt.custom.elements.get(&id) {
+        return def.shadow_disabled;
+    }
+    let Some(r) = node_realm(rt, id) else {
+        return false;
+    };
+    rt.with_realm(r, |rt| {
+        rt.doc
+            .custom_name(id)
+            .and_then(|name| rt.custom.definitions.get(name))
+            .is_some_and(|d| d.shadow_disabled)
+    })
+}
 fn install_registry(rt: &mut JsRuntime) {
     let (_, p) = crate::channels::interface(
         rt,
@@ -253,31 +354,46 @@ fn install_registry(rt: &mut JsRuntime) {
         |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor")),
         false,
     );
-    rt.set_native_method(p, "define", define);
-    rt.set_native_method(p, "get", |rt, _, args| {
-        let name = args
-            .first()
-            .map(|v| rt.val_to_string(v))
-            .unwrap_or_default();
-        Ok(rt
-            .custom
-            .definitions
-            .get(&name)
-            .map_or(JsVal::Undefined, |d| JsVal::Object(d.ctor)))
+    rt.set_native_method(p, "define", |rt, this, args| {
+        let r = registry_realm(rt, &this);
+        rt.with_realm(r, |rt| define(rt, this, args))
     });
-    rt.set_native_method(p, "getName", |rt, _, args| {
-        let ctor = function(rt, args.first().cloned().unwrap_or(JsVal::Undefined))?;
-        Ok(rt
-            .custom
-            .names
-            .get(&ctor)
-            .map_or(JsVal::Null, |name| JsVal::str(name.as_str())))
+    rt.set_native_method(p, "get", |rt, this, args| {
+        let r = registry_realm(rt, &this);
+        rt.with_realm(r, |rt| {
+            let name = args
+                .first()
+                .map(|v| rt.val_to_string(v))
+                .unwrap_or_default();
+            Ok(rt
+                .custom
+                .definitions
+                .get(&name)
+                .map_or(JsVal::Undefined, |d| JsVal::Object(d.ctor)))
+        })
     });
-    rt.set_native_method(p, "whenDefined", when_defined);
-    rt.set_native_method(p, "upgrade", |rt, _, args| {
-        let root = node(rt, args.first().unwrap_or(&JsVal::Undefined))?;
-        upgrade_tree(rt, root);
-        Ok(JsVal::Undefined)
+    rt.set_native_method(p, "getName", |rt, this, args| {
+        let r = registry_realm(rt, &this);
+        rt.with_realm(r, |rt| {
+            let ctor = function(rt, args.first().cloned().unwrap_or(JsVal::Undefined))?;
+            Ok(rt
+                .custom
+                .names
+                .get(&ctor)
+                .map_or(JsVal::Null, |name| JsVal::str(name.as_str())))
+        })
+    });
+    rt.set_native_method(p, "whenDefined", |rt, this, args| {
+        let r = registry_realm(rt, &this);
+        rt.with_realm(r, |rt| when_defined(rt, this, args))
+    });
+    rt.set_native_method(p, "upgrade", |rt, this, args| {
+        let r = registry_realm(rt, &this);
+        rt.with_realm(r, |rt| {
+            let root = node(rt, args.first().unwrap_or(&JsVal::Undefined))?;
+            upgrade_tree(rt, root);
+            Ok(JsVal::Undefined)
+        })
     });
     let reg = rt.alloc_obj(Some(p), ObjectKind::Ordinary);
     rt.set_global("customElements", JsVal::Object(reg));
@@ -336,7 +452,10 @@ fn initialize(rt: &mut JsRuntime, id: NodeId, def: &Rc<Definition>, args: &[JsVa
         );
     }
     rt.custom.failed.remove(&id);
-    rt.custom.elements.insert(id, def.clone());
+    rt.custom
+        .elements
+        .insert(id, (rt.realms.current, def.clone()));
+    rt.doc.mark_defined_element(id);
     rt.doc.observe_custom(id, &def.observed);
     Ok(JsVal::Object(wrapper))
 }
@@ -359,7 +478,7 @@ fn upgrade(rt: &mut JsRuntime, id: NodeId, def: &Rc<Definition>) {
         .filter(|(k, _)| def.observed.contains(k))
         .cloned()
         .collect::<Vec<_>>();
-    let connected = rt.doc.composed_root(id) == rt.doc.root();
+    let connected = rt.doc.composed_root(id) == rt.current_doc_root();
     if let Err(error) = initialize(rt, id, def, &[]) {
         report(rt, id, error);
         return;
@@ -404,7 +523,9 @@ pub(crate) fn created(rt: &mut JsRuntime, id: NodeId, options: Option<&JsVal>) -
         let name = rt.val_to_string(&is);
         rt.doc.set_attribute(id, "is", &name);
     }
-    upgrade_node(rt, id);
+    if let Some(r) = node_realm(rt, id) {
+        rt.with_realm(r, |rt| upgrade_node(rt, id));
+    }
     Ok(wrap_dom_node(rt, id))
 }
 pub(crate) fn construct(
@@ -431,12 +552,15 @@ pub(crate) fn construct(
         vec![]
     };
     let id = rt.doc.create_element(&def.local, Namespace::Html, attrs);
+    rt.doc.nodes[id.0].owner_doc = rt.current_doc_root();
     if via_base {
         let o = wrap_dom_node(rt, id);
         if let JsVal::Object(oid) = o {
             rt.heap[oid.0].proto = Some(def.proto);
         }
-        rt.custom.elements.insert(id, def.clone());
+        rt.custom
+            .elements
+            .insert(id, (rt.realms.current, def.clone()));
         rt.doc.observe_custom(id, &def.observed);
         return Some(Ok(o));
     }
@@ -455,33 +579,51 @@ pub(crate) fn flush(rt: &mut JsRuntime) {
         }
         match reaction {
             Reaction::Connection(id, added) => {
-                if let Some(d) = rt.custom.elements.get(&id) {
-                    let f = if added { d.connected } else { d.disconnected };
-                    invoke(rt, id, f, &[]);
-                } else if added {
-                    upgrade_node(rt, id);
+                if let Some((def_realm, def)) = rt.custom.elements.get(&id).cloned() {
+                    if rt.realms.meta(def_realm).is_some() {
+                        let f = if added {
+                            def.connected
+                        } else {
+                            def.disconnected
+                        };
+                        rt.with_realm(def_realm, |rt| invoke(rt, id, f, &[]));
+                    }
+                } else if added
+                    && let Some(r) = node_realm(rt, id)
+                {
+                    rt.with_realm(r, |rt| upgrade_node(rt, id));
                 }
             }
             Reaction::Attribute(id, k, old, new) => {
-                if let Some(f) = rt.custom.elements.get(&id).and_then(|d| d.attribute) {
-                    invoke(
-                        rt,
-                        id,
-                        Some(f),
-                        &[
-                            JsVal::str(k),
-                            old.map_or(JsVal::Null, JsVal::str),
-                            new.map_or(JsVal::Null, JsVal::str),
-                            JsVal::Null,
-                        ],
-                    );
+                if let Some((def_realm, def)) = rt.custom.elements.get(&id).cloned()
+                    && let Some(f) = def.attribute
+                    && rt.realms.meta(def_realm).is_some()
+                {
+                    rt.with_realm(def_realm, |rt| {
+                        invoke(
+                            rt,
+                            id,
+                            Some(f),
+                            &[
+                                JsVal::str(k),
+                                old.map_or(JsVal::Null, JsVal::str),
+                                new.map_or(JsVal::Null, JsVal::str),
+                                JsVal::Null,
+                            ],
+                        );
+                    });
                 }
             }
             Reaction::Adopted(id, old, new) => {
-                if let Some(f) = rt.custom.elements.get(&id).and_then(|d| d.adopted) {
-                    let from = wrap_dom_node(rt, old);
-                    let to = wrap_dom_node(rt, new);
-                    invoke(rt, id, Some(f), &[from, to]);
+                if let Some((def_realm, def)) = rt.custom.elements.get(&id).cloned()
+                    && let Some(f) = def.adopted
+                    && rt.realms.meta(def_realm).is_some()
+                {
+                    rt.with_realm(def_realm, |rt| {
+                        let from = wrap_dom_node(rt, old);
+                        let to = wrap_dom_node(rt, new);
+                        invoke(rt, id, Some(f), &[from, to]);
+                    });
                 }
             }
         }

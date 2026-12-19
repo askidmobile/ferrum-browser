@@ -8,11 +8,13 @@ pub(crate) struct Components {
     templates: HashMap<NodeId, NodeId>,
     shadows: HashMap<NodeId, ShadowRoot>,
     attached: HashMap<NodeId, NodeId>,
-    manual: HashMap<NodeId, Vec<NodeId>>,
+    pub(crate) manual: HashMap<NodeId, Vec<NodeId>>,
     slots: Vec<NodeId>,
     hosts: HashMap<NodeId, NodeId>,
     inert: Option<NodeId>,
     registered: std::collections::HashSet<String>,
+    registered_by_doc: HashMap<NodeId, std::collections::HashSet<String>>,
+    defined_nodes: std::collections::HashSet<NodeId>,
     changes: Vec<Reaction>,
     observed: HashMap<NodeId, std::collections::HashSet<String>>,
     adopted_sheets: HashMap<NodeId, Vec<NodeId>>,
@@ -72,6 +74,49 @@ pub enum Reaction {
 impl Document {
     pub fn register_custom(&mut self, name: String) {
         self.components.registered.insert(name);
+    }
+    pub fn register_custom_in_doc(&mut self, doc_root: NodeId, name: String) {
+        self.components.registered.insert(name.clone());
+        let inserted = self
+            .components
+            .registered_by_doc
+            .entry(doc_root)
+            .or_default()
+            .insert(name);
+        if inserted {
+            self.mark_tree_mutated(doc_root);
+            self.mark_dirty();
+        }
+    }
+    pub fn mark_defined_element(&mut self, id: NodeId) {
+        if self.components.defined_nodes.insert(id) {
+            self.mark_tree_mutated(id);
+            self.mark_dirty();
+        }
+    }
+    pub(crate) fn mark_defined_element_silent(&mut self, id: NodeId) {
+        self.components.defined_nodes.insert(id);
+    }
+    /// Stable hash of custom-element registrations and defined nodes belonging
+    /// to `doc_root` (used to invalidate visual mirrors on `customElements.define`).
+    pub fn defined_elements_hash(&self, doc_root: NodeId) -> u64 {
+        let mut hash: u64 = 0;
+        if let Some(names) = self.components.registered_by_doc.get(&doc_root) {
+            for name in names {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in name.as_bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x100_0000_01b3);
+                }
+                hash ^= h;
+            }
+        }
+        for &nid in &self.components.defined_nodes {
+            if self.nodes.get(nid.0).is_some_and(|n| n.owner_doc == doc_root) {
+                hash ^= (nid.0 as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+        }
+        hash
     }
     pub fn observe_custom(&mut self, node: NodeId, names: &[String]) {
         self.components
@@ -144,7 +189,9 @@ impl Document {
         }
     }
     pub(crate) fn component_connection(&mut self, parent: NodeId, child: NodeId, added: bool) {
-        if self.components.registered.is_empty() || self.composed_root(parent) != self.root() {
+        if self.components.registered.is_empty()
+            || !matches!(self.nodes[self.composed_root(parent).0].kind, NodeKind::Document)
+        {
             return;
         }
         if !matches!(self.nodes[child.0].kind, NodeKind::Element(_)) {
@@ -227,11 +274,11 @@ impl Document {
     pub fn set_adopted_stylesheets(&mut self, root: NodeId, style_nodes: Vec<NodeId>) {
         if style_nodes.is_empty() {
             if self.components.adopted_sheets.remove(&root).is_some() {
-                self.mark_dirty();
+                self.mark_tree_mutated(root);
             }
         } else if self.components.adopted_sheets.get(&root) != Some(&style_nodes) {
             self.components.adopted_sheets.insert(root, style_nodes);
-            self.mark_dirty();
+            self.mark_tree_mutated(root);
         }
     }
     pub fn adopted_stylesheets(&self, root: NodeId) -> &[NodeId] {
@@ -241,22 +288,24 @@ impl Document {
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
-    /// Returns `(style_node, shadow_scope)` for all adopted stylesheets on the
-    /// document root (`scope = None`) and connected shadow roots (`scope = Some(root)`),
+    /// Returns `(style_node, shadow_scope)` for all adopted stylesheets on `doc_root`
+    /// (`scope = None`) and shadow roots connected beneath `doc_root` (`scope = Some(root)`),
     /// in shadow-including tree order.
-    pub fn all_adopted_stylesheets(&self) -> Vec<(NodeId, Option<NodeId>)> {
+    pub fn adopted_stylesheets_in(&self, doc_root: NodeId) -> Vec<(NodeId, Option<NodeId>)> {
         if self.components.adopted_sheets.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
-        if let Some(doc_sheets) = self.components.adopted_sheets.get(&self.root()) {
+        if let Some(doc_sheets) = self.components.adopted_sheets.get(&doc_root) {
             out.extend(doc_sheets.iter().copied().map(|id| (id, None)));
         }
         if self.has_shadow_trees() {
-            let mut pending = vec![self.root()];
+            let mut pending = vec![doc_root];
             while let Some(id) = pending.pop() {
                 let node = &self.nodes[id.0];
-                if let Some(next) = node.next_sibling {
+                if id != doc_root
+                    && let Some(next) = node.next_sibling
+                {
                     pending.push(next);
                 }
                 if let NodeKind::Element(el) = &node.kind
@@ -277,12 +326,28 @@ impl Document {
         }
         out
     }
+    /// Returns `(style_node, shadow_scope)` for all adopted stylesheets on the
+    /// document root (`scope = None`) and connected shadow roots (`scope = Some(root)`),
+    /// in shadow-including tree order.
+    pub fn all_adopted_stylesheets(&self) -> Vec<(NodeId, Option<NodeId>)> {
+        self.adopted_stylesheets_in(self.root())
+    }
     pub fn is_defined_element(&self, id: NodeId) -> bool {
         let Some(el) = self.as_element(id) else {
             return false;
         };
         if el.namespace != crate::Namespace::Html || !valid_custom_element_name(&el.tag_name) {
             return true;
+        }
+        if self.components.defined_nodes.contains(&id) {
+            return true;
+        }
+        let owner = self.nodes[id.0].owner_doc;
+        if let Some(by_doc) = self.components.registered_by_doc.get(&owner) {
+            return by_doc.contains(&el.tag_name);
+        }
+        if !self.components.registered_by_doc.is_empty() {
+            return false;
         }
         self.components.registered.contains(&el.tag_name)
     }

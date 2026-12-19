@@ -186,6 +186,18 @@ struct Connection {
     closing: bool,
     closed: bool,
 }
+impl State {
+    pub(crate) fn swap_realm_handles(
+        &mut self,
+        factory: &mut Option<ObjId>,
+        buckets: &mut [Option<ObjId>; 3],
+        cache_global: &mut Option<ObjId>,
+    ) {
+        std::mem::swap(&mut self.factory, factory);
+        self.buckets.swap_realm_handles(buckets);
+        self.cache.swap_realm_handles(cache_global);
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Read,
@@ -460,6 +472,71 @@ impl State {
         self.sources.retain(|id, _| live[id.0]);
         self.cursors.retain(|id, _| live[id.0]);
     }
+    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+        if realm == 0 {
+            return;
+        }
+        let client = self.client.as_ref();
+        self.files.discard_realm(realm, heap, client);
+        for (&tx_id, tx) in &mut self.transactions {
+            if !tx.finished && heap.get(tx_id.0).is_some_and(|o| o.realm == realm) {
+                tx.active = false;
+                tx.aborting = true;
+                tx.finished = true;
+                tx.queue.clear();
+                if let Some(client) = client
+                    && let Some(c) = self.connections.get(&tx.db)
+                {
+                    if tx.upgrade.is_some() {
+                        client.issue(&c.name.label, c.name.bucket, Op::FinishUpgrade(tx.ticket, None));
+                    } else {
+                        client.issue(&c.name.label, c.name.bucket, Op::Finish(tx.ticket, None));
+                    }
+                }
+            }
+        }
+        for (&id, c) in &mut self.connections {
+            if !c.closed && heap.get(id.0).is_some_and(|o| o.realm == realm) {
+                c.closing = true;
+                c.closed = true;
+                c.upgrade = None;
+                if let Some(client) = client {
+                    client.issue(&c.name.label, c.name.bucket, Op::Close(c.ticket));
+                }
+            }
+        }
+        let connections = &mut self.connections;
+        self.jobs.retain(|job| {
+            let owner_obj = match job {
+                Job::Open { request, .. } => *request,
+                Job::Transaction(id) => *id,
+                Job::List(p, _) => *p,
+                Job::Adding(batch) => batch.promise,
+                Job::Resolve(p, _) => *p,
+                Job::OpenResult(req, _) => *req,
+            };
+            let belongs = heap.get(owner_obj.0).is_some_and(|o| o.realm == realm);
+            if belongs && let Some(client) = client {
+                match job {
+                    Job::Open { name, ticket, .. } => {
+                        client.issue(&name.label, name.bucket, Op::Close(*ticket));
+                    }
+                    Job::OpenResult(_, Some(db_id)) => {
+                        if let Some(c) = connections.get_mut(db_id)
+                            && !c.closed
+                        {
+                            c.closing = true;
+                            c.closed = true;
+                            c.upgrade = None;
+                            client.issue(&c.name.label, c.name.bucket, Op::Close(c.ticket));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            !belongs
+        });
+    }
     pub(crate) fn ancestors(&self, id: ObjId, path: &mut Vec<ObjId>) {
         let mut target = id;
         if let Some(tx) = self.requests.get(&id).and_then(|r| r.tx) {
@@ -545,7 +622,24 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         let Some(job) = rt.indexed.jobs.pop_front() else {
             break;
         };
-        let progressed = match job {
+        let owner_obj = match &job {
+            Job::Open { request, .. } => *request,
+            Job::Transaction(id) => *id,
+            Job::List(p, _) => *p,
+            Job::Adding(batch) => batch.promise,
+            Job::Resolve(p, _) => *p,
+            Job::OpenResult(req, _) => *req,
+        };
+        let realm = rt.heap.get(owner_obj.0).map_or(0, |o| o.realm);
+        if realm != 0 && !rt.realms.is_active(realm) {
+            if let Job::Open { name, ticket, .. } = job
+                && let Some(client) = &rt.indexed.client
+            {
+                client.issue(&name.label, name.bucket, Op::Close(ticket));
+            }
+            continue;
+        }
+        let progressed = rt.with_realm(realm, |rt| match job {
             Job::Open {
                 request,
                 name,
@@ -573,7 +667,7 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
                 factory::finish(rt, req, result);
                 true
             }
-        };
+        });
         if progressed {
             ran = true;
             waits = 0;

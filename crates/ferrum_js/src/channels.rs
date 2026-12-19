@@ -98,6 +98,25 @@ impl State {
     pub(crate) fn start(&mut self, port: ObjId) {
         self.started.insert(port);
     }
+    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+        if realm == 0 {
+            return;
+        }
+        let is_dead = |id: ObjId| heap.get(id.0).is_some_and(|o| o.realm == realm);
+        for &id in &self.subscriptions {
+            if is_dead(id)
+                && let Some(ObjectKind::Broadcast(sub)) = heap.get(id.0).map(|o| &o.kind)
+            {
+                sub.closed.store(true, Ordering::Release);
+            }
+        }
+        self.subscriptions.retain(|&id| !is_dead(id));
+        self.started.retain(|&id| !is_dead(id));
+        self.inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id| !is_dead(id));
+    }
 }
 impl JsRuntime {
     /// Connect before executing document scripts. Third-party frames can
@@ -317,13 +336,15 @@ pub(crate) fn tick(rt: &mut JsRuntime, frame_deadline: f64) -> bool {
         } else {
             None
         };
+        let realm = rt.heap.get(m.receiver.0).map_or(0, |o| o.realm);
+        if realm != 0 && !rt.realms.is_active(realm) {
+            continue;
+        }
         rt.step_budget = rt.task_budget();
-        deliver_snapshot(
-            rt,
-            m.receiver,
-            &m.data,
-            recipient.as_ref().map_or("", |s| s.origin.as_str()),
-        );
+        let origin = recipient.as_ref().map_or("", |s| s.origin.as_str());
+        rt.with_realm(realm, |rt| {
+            deliver_snapshot(rt, m.receiver, &m.data, origin);
+        });
         ran = true;
         if rt.checkpoint_pending || rt.now_ms() >= end || crate::interrupt::requested() {
             break;

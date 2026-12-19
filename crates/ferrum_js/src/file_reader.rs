@@ -70,10 +70,13 @@ fn abort(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> V {
         rt.reads.retain(|r| r.id != id);
         let n = serial.wrapping_add(1);
         update(rt, id, n, 2, JsVal::Null);
-        fire(rt, id, "abort", 0, 0);
-        if current(rt, id, n) {
-            fire(rt, id, "loadend", 0, 0);
-        }
+        let realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
+        rt.with_realm(realm, |rt| {
+            fire(rt, id, "abort", 0, 0);
+            if current(rt, id, n) {
+                fire(rt, id, "loadend", 0, 0);
+            }
+        });
     } else {
         rt.set_prop_raw(id, "result", JsVal::Null);
     }
@@ -111,18 +114,19 @@ fn finish(rt: &mut JsRuntime, read: Read) {
         blob,
         output,
     } = read;
-    if !current(rt, id, serial) {
+    let realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
+    if !current(rt, id, serial) || (realm != 0 && !rt.realms.is_active(realm)) {
         return;
     }
     let bytes = blob.bytes();
     let total = bytes.len();
     fire(rt, id, "loadstart", 0, total);
-    if !current(rt, id, serial) {
+    if !current(rt, id, serial) || (realm != 0 && !rt.realms.is_active(realm)) {
         return;
     }
     if total != 0 {
         fire(rt, id, "progress", total, total);
-        if !current(rt, id, serial) {
+        if !current(rt, id, serial) || (realm != 0 && !rt.realms.is_active(realm)) {
             return;
         }
     }
@@ -140,9 +144,13 @@ fn finish(rt: &mut JsRuntime, read: Read) {
     };
     update(rt, id, serial, 2, result);
     fire(rt, id, "load", total, total);
-    if current(rt, id, serial) {
+    if current(rt, id, serial) && (realm == 0 || rt.realms.is_active(realm)) {
         fire(rt, id, "loadend", total, total);
     }
+}
+pub(crate) fn discard_realm(rt: &mut JsRuntime, realm: u16) {
+    rt.reads
+        .retain(|r| rt.heap.get(r.id.0).map_or(0, |o| o.realm) != realm);
 }
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
     let batch = rt.reads.len();
@@ -150,17 +158,23 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         return false;
     }
     let start = rt.now_ms();
+    let mut ran = false;
     for _ in 0..batch.min(32) {
         let Some(task) = rt.reads.pop_front() else {
             break;
         };
+        let realm = rt.heap.get(task.id.0).map_or(0, |o| o.realm);
+        if realm != 0 && !rt.realms.is_active(realm) {
+            continue;
+        }
+        ran = true;
         rt.step_budget = rt.task_budget();
-        finish(rt, task);
+        rt.with_realm(realm, |rt| finish(rt, task));
         if rt.now_ms() - start >= 16. {
             break;
         }
     }
-    true
+    ran
 }
 pub(crate) fn install(rt: &mut JsRuntime) {
     let (ctor, p) = channels::interface(

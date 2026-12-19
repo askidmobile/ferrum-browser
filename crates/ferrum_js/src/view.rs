@@ -29,6 +29,7 @@ pub struct View {
     pub sources: StyleSources,
     pub cascade: ferrum_css::style::StyleCache,
     generation: Option<u64>,
+    pub(crate) capture_epoch: u64,
     prepared: bool,
     layout_cost: std::time::Duration,
     pending_measurements: u8,
@@ -37,6 +38,7 @@ pub struct View {
     pub(crate) observers: crate::observers::Observations,
     pub layout: Option<Rc<ferrum_layout::LayoutTree>>,
     projected: std::cell::RefCell<Option<Projection>>,
+    child_projected: std::cell::RefCell<HashMap<u16, Projection>>,
     pub styles: Rc<HashMap<NodeId, ComputedStyle>>,
     pub svg_sprites: Rc<ferrum_image::svg::SvgSprites>,
     pub boxes: HashMap<NodeId, BoxMetrics>,
@@ -150,59 +152,165 @@ struct Projection {
     offsets_x: HashMap<NodeId, f32>,
     boxes: HashMap<NodeId, ferrum_layout::ClientBox>,
 }
+fn node_realm(rt: &JsRuntime, id: NodeId) -> u16 {
+    let owner = rt
+        .doc
+        .nodes
+        .get(id.0)
+        .map_or(rt.doc.root(), |n| n.owner_doc);
+    if owner == rt.doc.root() {
+        0
+    } else {
+        rt.realms.active_realm_for_doc(owner).unwrap_or(0)
+    }
+}
+fn document_element_of(doc: &ferrum_html::Document, id: NodeId) -> Option<NodeId> {
+    let owner = doc.nodes.get(id.0)?.owner_doc;
+    doc.child_ids(owner).find(|&c| doc.as_element(c).is_some())
+}
+fn is_document_element(doc: &ferrum_html::Document, id: NodeId) -> bool {
+    let Some(owner) = doc.nodes.get(id.0).map(|n| n.owner_doc) else {
+        return false;
+    };
+    doc.nodes[id.0].parent == Some(owner) && document_element_of(doc, id) == Some(id)
+}
+fn is_document_body(doc: &ferrum_html::Document, id: NodeId) -> bool {
+    doc.as_element(id).is_some_and(|e| e.tag_name == "body")
+        && doc.nodes[id.0]
+            .parent
+            .is_some_and(|p| is_document_element(doc, p))
+}
+fn child_mirror_scroll_maps(
+    rt: &JsRuntime,
+    live_to_mirror: &HashMap<NodeId, NodeId>,
+) -> (HashMap<NodeId, f32>, HashMap<NodeId, f32>) {
+    let mut mirror_off_x = HashMap::new();
+    let mut mirror_off_y = HashMap::new();
+    for (&live, &v) in &rt.view.offsets_x {
+        if let Some(&mirror) = live_to_mirror.get(&live) {
+            mirror_off_x.insert(mirror, v);
+        }
+    }
+    for (&live, &v) in &rt.view.offsets {
+        if let Some(&mirror) = live_to_mirror.get(&live) {
+            mirror_off_y.insert(mirror, v);
+        }
+    }
+    (mirror_off_x, mirror_off_y)
+}
+
 pub(crate) fn rect(rt: &JsRuntime, id: NodeId) -> Option<(f32, f32, f32, f32)> {
     let &(mut x, mut y, w, h) = rt.node_bounds.get(&id)?;
+    let realm = node_realm(rt, id);
+    let scroll = rt.realms.scroll_pos_for(realm, rt.scroll_pos);
     // An absolute descendant can skip a DOM ancestor's scrollport when
     // its containing block is outside that ancestor. Use actual placements
     // for this case and retain the direct path for ordinary flow boxes.
     let has_x = !rt.view.offsets_x.is_empty();
     let projected = |s: &ComputedStyle| {
-        s.position == Position::Sticky || s.transforms.active()
+        s.position == Position::Sticky
+            || s.transforms.active()
             || (has_x && s.position == Position::Absolute)
     };
     if rt.view.styles.get(&id).is_some_and(projected) {
-        return projected_rect(rt, id);
+        return projected_rect(rt, id, realm);
     }
-    if !fixed(rt, id) {
-        let mut cur = rt.doc.nodes[id.0].parent;
+    let next_parent = |node: NodeId| {
+        rt.doc
+            .assigned_slot(node)
+            .or(rt.doc.nodes[node.0].parent)
+            .or_else(|| rt.doc.shadow(node).map(|r| r.host))
+    };
+    if fixed(rt, id) {
+        let mut cur = next_parent(id);
         while let Some(n) = cur {
-            if rt.view.styles.get(&n).is_some_and(projected) {
-                return projected_rect(rt, id);
+            if rt.view.styles.get(&n).is_some_and(|s| s.transforms.active()) {
+                return projected_rect(rt, id, realm);
             }
-            if has_x {
-                x -= rt.view.offsets_x.get(&n).copied().unwrap_or_default();
-            }
-            y -= rt.view.offsets.get(&n).copied().unwrap_or_default();
-            if fixed(rt, n) {
-                return Some((x, y, w, h));
-            }
-            cur = rt.doc.nodes[n.0].parent;
+            cur = next_parent(n);
         }
-        x -= rt.scroll_pos.0;
-        y -= rt.scroll_pos.1;
+        return Some((x, y, w, h));
     }
+    let mut cur = next_parent(id);
+    while let Some(n) = cur {
+        if rt.view.styles.get(&n).is_some_and(projected) {
+            return projected_rect(rt, id, realm);
+        }
+        if has_x {
+            x -= rt.view.offsets_x.get(&n).copied().unwrap_or_default();
+        }
+        y -= rt.view.offsets.get(&n).copied().unwrap_or_default();
+        if fixed(rt, n) {
+            let mut anc = next_parent(n);
+            while let Some(a) = anc {
+                if rt.view.styles.get(&a).is_some_and(|s| s.transforms.active()) {
+                    return projected_rect(rt, id, realm);
+                }
+                anc = next_parent(a);
+            }
+            return Some((x, y, w, h));
+        }
+        cur = next_parent(n);
+    }
+    x -= scroll.0;
+    y -= scroll.1;
     Some((x, y, w, h))
 }
-fn projected_rect(rt: &JsRuntime, id: NodeId) -> Option<(f32, f32, f32, f32)> {
-    let tree = rt.view.layout.as_ref()?;
-    let mut cache = rt.view.projected.borrow_mut();
-    if cache.as_ref().is_none_or(|v| {
-        v.scroll != rt.scroll_pos || v.offsets != rt.view.offsets || v.offsets_x != rt.view.offsets_x
-            || !std::rc::Weak::ptr_eq(&v.tree, &Rc::downgrade(tree))
-    }) {
-        *cache = Some(Projection {
-            tree: Rc::downgrade(tree),
-            scroll: rt.scroll_pos,
-            offsets: rt.view.offsets.clone(),
-            offsets_x: rt.view.offsets_x.clone(),
-            boxes: tree.client_boxes(rt.scroll_pos, &rt.view.scroll_axes()),
-        });
+
+fn projected_rect(rt: &JsRuntime, id: NodeId, realm: u16) -> Option<(f32, f32, f32, f32)> {
+    let scroll = rt.realms.scroll_pos_for(realm, rt.scroll_pos);
+    if realm == 0 {
+        let tree = rt.view.layout.as_ref()?;
+        let mut cache = rt.view.projected.borrow_mut();
+        if cache.as_ref().is_none_or(|v| {
+            v.scroll != scroll
+                || v.offsets != rt.view.offsets
+                || v.offsets_x != rt.view.offsets_x
+                || !std::rc::Weak::ptr_eq(&v.tree, &Rc::downgrade(tree))
+        }) {
+            *cache = Some(Projection {
+                tree: Rc::downgrade(tree),
+                scroll,
+                offsets: rt.view.offsets.clone(),
+                offsets_x: rt.view.offsets_x.clone(),
+                boxes: tree.client_boxes(scroll, &rt.view.scroll_axes()),
+            });
+        }
+        let b = cache.as_ref()?.boxes.get(&id)?.bounds;
+        return Some((b.x, b.y, b.width, b.height));
     }
-    let b = cache.as_ref()?.boxes.get(&id)?.bounds;
+    let (tree, live_to_mirror) = rt.realms.layout_tree_for(realm)?;
+    let &mirror_id = live_to_mirror.get(&id)?;
+    let (mirror_off_x, mirror_off_y) = child_mirror_scroll_maps(rt, live_to_mirror);
+    let mut cache = rt.view.child_projected.borrow_mut();
+    let stale = cache.get(&realm).is_none_or(|v| {
+        v.scroll != scroll
+            || v.offsets != mirror_off_y
+            || v.offsets_x != mirror_off_x
+            || !std::rc::Weak::ptr_eq(&v.tree, &Rc::downgrade(tree))
+    });
+    if stale {
+        let axes = ferrum_layout::ScrollAxes {
+            x: &mirror_off_x,
+            y: &mirror_off_y,
+        };
+        let boxes = tree.client_boxes(scroll, &axes);
+        cache.insert(
+            realm,
+            Projection {
+                tree: Rc::downgrade(tree),
+                scroll,
+                offsets: mirror_off_y,
+                offsets_x: mirror_off_x,
+                boxes,
+            },
+        );
+    }
+    let b = cache.get(&realm)?.boxes.get(&mirror_id)?.bounds;
     Some((b.x, b.y, b.width, b.height))
 }
 fn offset_parent(rt: &JsRuntime, id: NodeId) -> Option<NodeId> {
-    if fixed(rt, id) || !rt.node_bounds.contains_key(&id) || Some(id) == rt.doc.body() {
+    if fixed(rt, id) || !rt.node_bounds.contains_key(&id) || is_document_body(&rt.doc, id) {
         return None;
     }
     rt.doc.ancestors(id).into_iter().find(|p| {
@@ -217,12 +325,19 @@ fn offset_parent(rt: &JsRuntime, id: NodeId) -> Option<NodeId> {
     })
 }
 fn metrics(rt: &JsRuntime, id: NodeId) -> BoxMetrics {
-    if rt.doc.document_element() == Some(id) {
+    if is_document_element(&rt.doc, id) {
+        let realm = node_realm(rt, id);
+        let vp = rt.realms.viewport_size_resolved(realm, rt.viewport_size);
+        let content = if realm == 0 {
+            rt.view.content_size
+        } else {
+            rt.realms.content_size_for(realm)
+        };
         return BoxMetrics {
-            client_width: rt.viewport_size.0,
-            client_height: rt.viewport_size.1,
-            scroll_width: rt.view.content_size.0.max(rt.viewport_size.0),
-            scroll_height: rt.view.content_size.1.max(rt.viewport_size.1),
+            client_width: vp.0,
+            client_height: vp.1,
+            scroll_width: content.0.max(vp.0),
+            scroll_height: content.1.max(vp.1),
             ..BoxMetrics::default()
         };
     }
@@ -301,11 +416,14 @@ pub(crate) fn get(rt: &mut JsRuntime, id: NodeId, k: &str) -> Option<JsVal> {
     Some(JsVal::Number(val.round() as f64))
 }
 fn position(rt: &JsRuntime, id: Option<NodeId>) -> (f32, f32) {
-    if let Some(id) = id
-        && Some(id) != rt.doc.document_element()
-    {
-        (rt.view.offsets_x.get(&id).copied().unwrap_or_default(),
-         rt.view.offsets.get(&id).copied().unwrap_or_default())
+    if let Some(id) = id {
+        if is_document_element(&rt.doc, id) {
+            return rt.realms.scroll_pos_for(node_realm(rt, id), rt.scroll_pos);
+        }
+        (
+            rt.view.offsets_x.get(&id).copied().unwrap_or_default(),
+            rt.view.offsets.get(&id).copied().unwrap_or_default(),
+        )
     } else {
         rt.scroll_pos
     }
@@ -329,7 +447,7 @@ fn update_offset(map: &mut HashMap<NodeId, f32>, id: NodeId, value: f32) -> bool
 fn scroll_to(rt: &mut JsRuntime, id: Option<NodeId>, x: f32, y: f32) {
     rt.view_changed();
     if let Some(id) = id
-        && Some(id) != rt.doc.document_element()
+        && !is_document_element(&rt.doc, id)
     {
         // Inline scripts can scroll before the first paint or immediately
         // after a resize. Clamp against the same snapshot as scrollHeight.
@@ -341,14 +459,26 @@ fn scroll_to(rt: &mut JsRuntime, id: Option<NodeId>, x: f32, y: f32) {
             rt.view.pending_elements.insert(id);
         }
     } else {
+        let target_realm = id.map_or(rt.realms.current, |nid| node_realm(rt, nid));
+        if target_realm != 0 {
+            rt.flush_child_realm_layout(target_realm);
+        }
+        let vp = rt.realms.viewport_size_resolved(target_realm, rt.viewport_size);
+        let content = if target_realm == 0 {
+            rt.view.content_size
+        } else {
+            rt.realms.content_size_for(target_realm)
+        };
         let mut x = x.max(0.);
         let mut y = y.max(0.);
-        if rt.view.content_size.1 > 0. {
-            x = x.min((rt.view.content_size.0 - rt.viewport_size.0).max(0.));
-            y = y.min((rt.view.content_size.1 - rt.viewport_size.1).max(0.));
+        if content.1 > 0. {
+            x = x.min((content.0 - vp.0).max(0.));
+            y = y.min((content.1 - vp.1).max(0.));
         }
-        rt.scroll_pos = (x, y);
-        rt.pending_scroll = Some((x, y));
+        rt.realms
+            .set_scroll_pos_for(target_realm, (x, y), &mut rt.scroll_pos);
+        rt.realms
+            .set_pending_scroll_for(target_realm, Some((x, y)), &mut rt.pending_scroll);
     }
 }
 pub(crate) fn set(rt: &mut JsRuntime, id: NodeId, key: &str, v: &JsVal) -> bool {
@@ -409,7 +539,7 @@ fn reveal(rt: &mut JsRuntime, id: NodeId, alignment: Alignment) {
         return;
     }
     for p in rt.doc.ancestors(id) {
-        if Some(p) == rt.doc.document_element() {
+        if is_document_element(&rt.doc, p) {
             break;
         }
         if rt
@@ -442,11 +572,15 @@ fn reveal(rt: &mut JsRuntime, id: NodeId, alignment: Alignment) {
             return;
         }
     }
-    let left = x - rt.scroll_pos.0;
-    let top = y - rt.scroll_pos.1;
-    let dx = alignment.inline.delta(left, left + w, rt.viewport_size.0);
-    let dy = alignment.block.delta(top, top + h, rt.viewport_size.1);
-    scroll_to(rt, None, rt.scroll_pos.0 + dx, rt.scroll_pos.1 + dy);
+    let realm = node_realm(rt, id);
+    let scroll = rt.realms.scroll_pos_for(realm, rt.scroll_pos);
+    let vp = rt.realms.viewport_size_resolved(realm, rt.viewport_size);
+    let left = x - scroll.0;
+    let top = y - scroll.1;
+    let dx = alignment.inline.delta(left, left + w, vp.0);
+    let dy = alignment.block.delta(top, top + h, vp.1);
+    let target = if realm == 0 { None } else { document_element_of(&rt.doc, id) };
+    scroll_to(rt, target, scroll.0 + dx, scroll.1 + dy);
 }
 impl JsRuntime {
     /// DOM mutations and viewport changes are independent. A resize
@@ -465,8 +599,12 @@ impl JsRuntime {
         self.view.observers.scroll_dirty = true;
     }
     pub fn after_layout(&mut self) {
+        self.realms.invalidate_all_layouts();
         self.view.observers.dirty = true;
         if let Some((id, block)) = self.view.pending_target.take() {
+            if !self.node_bounds.contains_key(&id) {
+                self.flush_element_layout(id);
+            }
             reveal(self, id, block)
         }
     }
@@ -521,8 +659,9 @@ pub(crate) fn install_elements(rt: &mut JsRuntime, proto: ObjId) {
             _ => Block::Start,
         };
         let alignment = Alignment { block, inline, nearest_container };
-        rt.flush_layout();
-        if rt.dom_mutated || !rt.node_bounds.contains_key(&id) {
+        rt.flush_element_layout(id);
+        let is_main = node_realm(rt, id) == 0;
+        if (is_main && rt.dom_mutated) || !rt.node_bounds.contains_key(&id) {
             rt.view.pending_target = Some((id, alignment));
         }
         if rt.node_bounds.contains_key(&id) {
@@ -534,35 +673,94 @@ pub(crate) fn install_elements(rt: &mut JsRuntime, proto: ObjId) {
 
 pub(crate) fn install_document(rt: &mut JsRuntime) {
     let doc = rt.dom_interfaces["Document"];
-    rt.set_native_method(doc, "elementFromPoint", |rt, _, args| {
-        points(rt, args, true)
+    rt.set_native_method(doc, "elementFromPoint", |rt, this, args| {
+        points(rt, this, args, true)
     });
-    rt.set_native_method(doc, "elementsFromPoint", |rt, _, args| {
-        points(rt, args, false)
+    rt.set_native_method(doc, "elementsFromPoint", |rt, this, args| {
+        points(rt, this, args, false)
     });
 }
-fn points(rt: &mut JsRuntime, args: &[JsVal], first: bool) -> Result<JsVal, JsVal> {
+fn points(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], first: bool) -> Result<JsVal, JsVal> {
     let [x, y, ..] = args else {
         return Err(rt.throw_str("TypeError: expected two coordinates"));
     };
-    rt.flush_layout();
-    let ids = rt
-        .view
-        .layout
-        .as_ref()
-        .map(|tree| {
-            tree.elements_from_point_in_doc(
-                &rt.doc,
-                &rt.view.styles,
-                Some(&rt.view.svg_sprites),
-                x.to_number() as f32,
-                y.to_number() as f32,
-                rt.scroll_pos,
-                &rt.view.scroll_axes(),
-                first,
-            )
-        })
-        .unwrap_or_default();
+    let x = x.to_number() as f32;
+    let y = y.to_number() as f32;
+    let receiver = unwrap_dom_node(rt, &this);
+    let target_realm = match receiver {
+        Some(nid) if nid == rt.doc.root() => Some(0u16),
+        Some(nid) => rt.realms.active_realm_for_doc(nid).or_else(|| {
+            rt.doc
+                .shadow(nid)
+                .and_then(|_| rt.realms.connected_realm_for_node(&rt.doc, nid))
+        }),
+        None => Some(rt.realms.current),
+    };
+    let Some(realm) = target_realm else {
+        return Ok(if first {
+            JsVal::Null
+        } else {
+            JsVal::Object(rt.alloc_array(Vec::new()))
+        });
+    };
+    let ids: Vec<NodeId> = if realm == 0 {
+        rt.flush_layout();
+        let scroll = rt.realms.scroll_pos_for(0, rt.scroll_pos);
+        rt.view
+            .layout
+            .as_ref()
+            .map(|tree| {
+                tree.elements_from_point_in_doc(
+                    &rt.doc,
+                    &rt.view.styles,
+                    Some(&rt.view.svg_sprites),
+                    x,
+                    y,
+                    scroll,
+                    &rt.view.scroll_axes(),
+                    first,
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        rt.flush_child_realm_layout(realm);
+        let scroll = rt.realms.scroll_pos_for(realm, rt.scroll_pos);
+        if let Some((
+            tree,
+            live_to_mirror,
+            mirror_to_live,
+            mirror_doc,
+            mirror_styles,
+            mirror_sprites,
+        )) = rt.realms.hit_test_layout_for(realm)
+        {
+            let (mirror_off_x, mirror_off_y) = child_mirror_scroll_maps(rt, live_to_mirror);
+            let axes = ferrum_layout::ScrollAxes {
+                x: &mirror_off_x,
+                y: &mirror_off_y,
+            };
+            let mirror_ids = if let (Some(mdoc), Some(mstyles)) = (mirror_doc, mirror_styles) {
+                tree.elements_from_point_in_doc(
+                    mdoc,
+                    mstyles,
+                    mirror_sprites.map(|s| s.as_ref()),
+                    x,
+                    y,
+                    scroll,
+                    &axes,
+                    first,
+                )
+            } else {
+                tree.elements_from_point(x, y, scroll, &axes, first)
+            };
+            mirror_ids
+                .into_iter()
+                .filter_map(|mid| mirror_to_live.get(&mid).copied())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
     let mut values = Vec::with_capacity(ids.len());
     for id in ids {
         if rt.doc.as_element(id).is_some() {

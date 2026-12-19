@@ -24,6 +24,9 @@ pub(super) struct Handles {
     caches: HashMap<ObjId, Cache>,
 }
 impl Handles {
+    pub(super) fn swap_realm_handles(&mut self, global: &mut Option<ObjId>) {
+        std::mem::swap(&mut self.global, global);
+    }
     pub(super) fn sweep(&mut self, live: &[bool], client: Option<&broker::Client>) {
         self.stores.retain(|id, _| live[id.0]);
         let mut released = std::collections::BTreeSet::new();
@@ -277,7 +280,7 @@ enum Stage {
 pub(super) struct Batch {
     handle: ObjId,
     cache: Cache,
-    promise: ObjId,
+    pub(super) promise: ObjId,
     todo: VecDeque<(Request, Option<ObjId>)>,
     pending: VecDeque<(Request, Stage)>,
     ready: Records,

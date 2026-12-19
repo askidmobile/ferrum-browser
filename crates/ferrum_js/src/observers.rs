@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub(crate) struct Observations {
-    active: Vec<ObjId>,
+    pub(crate) active: Vec<ObjId>,
     /// Layout, viewport size, or ResizeObserver registration changed.
     pub dirty: bool,
     /// Scroll offsets or IntersectionObserver registration changed (box sizes unchanged).
@@ -22,6 +22,13 @@ impl Observations {
     }
     pub fn pending(&self) -> bool {
         (self.dirty || self.scroll_dirty) && !self.active.is_empty()
+    }
+    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+        if realm == 0 {
+            return;
+        }
+        self.active
+            .retain(|id| heap.get(id.0).is_none_or(|o| o.realm != realm));
     }
 }
 
@@ -202,9 +209,10 @@ fn create(rt: &mut JsRuntime, args: &[JsVal], intersections: bool) -> Result<JsV
         if let Some(opts @ JsVal::Object(_)) = args.get(1) {
             let r = rt.get_prop(opts, "root")?;
             if !matches!(r, JsVal::Null | JsVal::Undefined) {
-                if !unwrap_dom_node(rt, &r)
-                    .is_some_and(|n| n == rt.doc.root() || rt.doc.as_element(n).is_some())
-                {
+                if !unwrap_dom_node(rt, &r).is_some_and(|n| {
+                    matches!(rt.doc.nodes[n.0].kind, ferrum_html::NodeKind::Document)
+                        || rt.doc.as_element(n).is_some()
+                }) {
                     return Err(rt.throw_str("TypeError: root must be a Document or Element"));
                 }
                 root_ref = r;
@@ -307,7 +315,10 @@ impl Observer {
         let mut root = viewport;
         let mut connected = true;
         if let Some(info) = &self.intersection {
-            if let Some(node) = info.root.filter(|&n| n != doc.root()) {
+            if let Some(node) = info
+                .root
+                .filter(|&n| !matches!(doc.nodes[n.0].kind, ferrum_html::NodeKind::Document))
+            {
                 if let Some(boxes) = client.get(&node) {
                     root = boxes.bounds;
                 } else {
@@ -327,9 +338,11 @@ impl Observer {
             let pos = client.get(&node);
             let bounds = pos.map(|p| p.bounds).unwrap_or_default();
             if let Some(info) = &self.intersection {
-                let descendant = info
-                    .root
-                    .is_none_or(|r| r == doc.root() || doc.ancestors(node).contains(&r));
+                let descendant = info.root.is_none_or(|r| {
+                    matches!(doc.nodes[r.0].kind, ferrum_html::NodeKind::Document)
+                        && doc.host_including_root(node) == r
+                        || doc.ancestors(node).contains(&r)
+                });
                 let intersection = if connected
                     && descendant
                     && let Some(pos) = pos
@@ -463,63 +476,151 @@ fn take(rt: &mut JsRuntime, id: ObjId) -> JsVal {
     JsVal::Object(rt.alloc_array(entries))
 }
 fn broadcast(rt: &mut JsRuntime, intersection: bool, pass: &mut ResizePass) -> bool {
-    let mut nodes = Vec::new();
+    let mut main_nodes = Vec::new();
+    let mut child_nodes: HashMap<u16, Vec<NodeId>> = HashMap::new();
     for &id in &rt.view.observers.active {
+        let obs_realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
+        if obs_realm != 0 && !rt.realms.is_active(obs_realm) {
+            continue;
+        }
         if let ObjectKind::LayoutObserver(o) = &rt.heap[id.0].kind
             && o.intersection.is_some() == intersection
         {
+            let mut push_node = |n: NodeId| {
+                if let Some(r) = rt.realms.connected_realm_for_node(&rt.doc, n) {
+                    child_nodes.entry(r).or_default().push(n);
+                } else {
+                    main_nodes.push(n);
+                }
+            };
             if let Some(info) = &o.intersection
-                && let Some(root) = info.root.filter(|&n| n != rt.doc.root())
+                && let Some(root) = info
+                    .root
+                    .filter(|&n| !matches!(rt.doc.nodes[n.0].kind, ferrum_html::NodeKind::Document))
             {
-                nodes.push(root);
+                push_node(root);
             }
             for target in &o.targets {
-                nodes.push(target.node);
+                push_node(target.node);
             }
         }
     }
-    if nodes.is_empty() {
+    if main_nodes.is_empty() && child_nodes.is_empty() {
         return false;
     }
-    let Some(tree) = rt.view.layout.as_ref() else {
-        return false;
-    };
-    nodes.sort_unstable_by_key(|n| n.0);
-    nodes.dedup();
-    let boxes = tree.client_boxes_for(rt.scroll_pos, &rt.view.scroll_axes(), &nodes);
-    let viewport = Rect {
-        x: 0.,
-        y: 0.,
-        width: rt.viewport_size.0,
-        height: rt.viewport_size.1,
-    };
+    // Ensure every child realm with observed targets has an up-to-date layout tree.
+    let child_realms: Vec<u16> = child_nodes.keys().copied().collect();
+    for r in &child_realms {
+        rt.flush_child_realm_layout(*r);
+    }
+    let mut boxes: HashMap<NodeId, ClientBox> = HashMap::new();
+    if !main_nodes.is_empty()
+        && let Some(tree) = rt.view.layout.as_ref()
+    {
+        main_nodes.sort_unstable_by_key(|n| n.0);
+        main_nodes.dedup();
+        let main_scroll = rt.realms.scroll_pos_for(0, rt.scroll_pos);
+        boxes.extend(tree.client_boxes_for(main_scroll, &rt.view.scroll_axes(), &main_nodes));
+    }
+    for (realm, mut live_nodes) in child_nodes {
+        live_nodes.sort_unstable_by_key(|n| n.0);
+        live_nodes.dedup();
+        let Some((child_tree, live_to_mirror)) = rt.realms.layout_tree_for(realm) else {
+            continue;
+        };
+        let mut mirror_nodes = Vec::with_capacity(live_nodes.len());
+        let mut pairs = Vec::with_capacity(live_nodes.len());
+        for live in live_nodes {
+            if let Some(&mirror) = live_to_mirror.get(&live) {
+                mirror_nodes.push(mirror);
+                pairs.push((live, mirror));
+            }
+        }
+        if mirror_nodes.is_empty() {
+            continue;
+        }
+        let mut mirror_off_x = HashMap::new();
+        let mut mirror_off_y = HashMap::new();
+        for (&live, &v) in &rt.view.offsets_x {
+            if let Some(&mirror) = live_to_mirror.get(&live) {
+                mirror_off_x.insert(mirror, v);
+            }
+        }
+        for (&live, &v) in &rt.view.offsets {
+            if let Some(&mirror) = live_to_mirror.get(&live) {
+                mirror_off_y.insert(mirror, v);
+            }
+        }
+        let axes = ferrum_layout::ScrollAxes {
+            x: &mirror_off_x,
+            y: &mirror_off_y,
+        };
+        let child_scroll = rt.realms.scroll_pos_for(realm, rt.scroll_pos);
+        let mapped = child_tree.client_boxes_for(child_scroll, &axes, &mirror_nodes);
+        for (live, mirror) in pairs {
+            if let Some(&cb) = mapped.get(&mirror) {
+                boxes.insert(live, cb);
+            }
+        }
+    }
     let mut callbacks = Vec::new();
     for &id in &rt.view.observers.active {
-        if let ObjectKind::LayoutObserver(o) = &mut rt.heap[id.0].kind
-            && o.intersection.is_some() == intersection
-        {
+        let obs_realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
+        if obs_realm != 0 && !rt.realms.is_active(obs_realm) {
+            continue;
+        }
+        let vp_realm = if let ObjectKind::LayoutObserver(o) = &rt.heap[id.0].kind {
+            if o.intersection.is_some() != intersection {
+                continue;
+            }
+            o.intersection
+                .as_ref()
+                .and_then(|i| i.root)
+                .and_then(|r| rt.realms.connected_realm_for_node(&rt.doc, r))
+                .or_else(|| {
+                    o.targets
+                        .first()
+                        .and_then(|t| rt.realms.connected_realm_for_node(&rt.doc, t.node))
+                })
+                .unwrap_or(obs_realm)
+        } else {
+            continue;
+        };
+        let vp_size = rt.realms.viewport_size_resolved(vp_realm, rt.viewport_size);
+        let viewport = Rect {
+            x: 0.,
+            y: 0.,
+            width: vp_size.0,
+            height: vp_size.1,
+        };
+        if let ObjectKind::LayoutObserver(o) = &mut rt.heap[id.0].kind {
             o.gather(&rt.doc, &boxes, viewport, pass);
             if !o.pending.is_empty() {
-                callbacks.push((id, o.callback));
+                callbacks.push((obs_realm, id, o.callback));
             }
         }
     }
     let ran = !callbacks.is_empty();
-    for (id, callback) in callbacks {
-        if !matches!(&rt.heap[id.0].kind,ObjectKind::LayoutObserver(o) if !o.pending.is_empty()) {
+    for (obs_realm, id, callback) in callbacks {
+        if obs_realm != 0 && !rt.realms.is_active(obs_realm) {
             continue;
         }
-        let this = JsVal::Object(id);
-        let events = take(rt, id);
-        rt.step_budget = rt.task_budget();
-        if let Err(err) = rt.call_function(callback, this.clone(), &[events, this]) {
-            let msg = rt.format_console_val(&err, 0);
-            rt.console.push(ConsoleEntry {
-                level: LogLevel::Error,
-                text: format!("Observer: {msg}"),
-            });
+        if !matches!(&rt.heap[id.0].kind, ObjectKind::LayoutObserver(o) if !o.pending.is_empty()) {
+            continue;
         }
-        rt.drain_microtasks();
+        rt.with_realm(obs_realm, |rt| {
+            let this = JsVal::Object(id);
+            let events = take(rt, id);
+            rt.step_budget = rt.task_budget();
+            if let Err(err) = rt.call_function(callback, this.clone(), &[events, this]) {
+                let msg = rt.format_console_val(&err, 0);
+                rt.console.push(ConsoleEntry {
+                    level: LogLevel::Error,
+                    text: format!("Observer: {msg}"),
+                });
+            }
+            rt.drain_microtasks();
+        });
     }
     ran
 }

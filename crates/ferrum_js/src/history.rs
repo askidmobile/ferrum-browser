@@ -21,6 +21,9 @@ pub(crate) struct Session {
     cursor: usize,
     pending: Vec<Change>,
     delta: Option<i32>,
+    /// In-heap session entries for child realms (`realm != 0`).
+    /// Never merged into the top-level tab history stack.
+    child_entries: Vec<(String, Option<Rc<Snapshot>>)>,
 }
 impl JsRuntime {
     pub fn take_history_changes(&mut self) -> Vec<Change> {
@@ -42,6 +45,72 @@ impl JsRuntime {
             let v = state.map_or(JsVal::Null, |state| state.restore(self));
             self.set_hidden(o, "state", v);
             self.set_hidden(o, "length", JsVal::Number(self.history.length as f64));
+        }
+    }
+    pub(crate) fn record_child_fragment(&mut self, old_url: &str, new_url: &str, replace: bool) {
+        if self.realms.current == 0 {
+            return;
+        }
+        if self.history.child_entries.is_empty() {
+            self.history.child_entries.push((old_url.to_owned(), None));
+        }
+        let cursor = if replace {
+            self.history
+                .cursor
+                .min(self.history.child_entries.len().saturating_sub(1))
+        } else {
+            self.history.child_entries.truncate(self.history.cursor + 1);
+            if self.history.child_entries.len() >= MAX_ENTRIES {
+                self.history.child_entries.remove(0);
+            }
+            self.history.child_entries.push((new_url.to_owned(), None));
+            self.history.child_entries.len() - 1
+        };
+        if replace {
+            self.history.child_entries[cursor] = (new_url.to_owned(), None);
+        }
+        let len = self.history.child_entries.len();
+        self.init_history(len, cursor, None);
+    }
+    pub(crate) fn traverse_child_history(&mut self, delta: i32) {
+        if self.realms.current == 0 || self.history.child_entries.is_empty() {
+            return;
+        }
+        let target = self.history.cursor as isize + delta as isize;
+        if target < 0 || (target as usize) >= self.history.child_entries.len() {
+            return;
+        }
+        let target = target as usize;
+        let old_url = self
+            .realms
+            .current_doc_url()
+            .unwrap_or("about:blank")
+            .to_owned();
+        let (new_url, snapshot) = self.history.child_entries[target].clone();
+        let old_frag = old_url.split_once('#').map(|(_, f)| f);
+        let new_frag = new_url.split_once('#').map(|(_, f)| f);
+        let hash_changed = old_frag != new_frag;
+        let realm = self.realms.current;
+        crate::realms::set_child_doc_url(self, realm, new_url.clone());
+        if hash_changed {
+            crate::realms::scroll_child_realm_to_fragment(self, realm, new_frag.unwrap_or(""));
+        }
+        let len = self.history.child_entries.len();
+        self.init_history(len, target, snapshot.as_deref());
+        let ev = events::create(self, "popstate", true);
+        let state = self
+            .history
+            .object
+            .and_then(|o| self.heap[o.0].props.get("state"))
+            .map(|s| s.value.clone())
+            .unwrap_or(JsVal::Null);
+        self.set_prop_raw(ev, "state", state);
+        events::dispatch_dom(self, None, ev);
+        if hash_changed {
+            let ev = events::create(self, "hashchange", true);
+            self.set_prop_raw(ev, "oldURL", JsVal::str(old_url));
+            self.set_prop_raw(ev, "newURL", JsVal::str(new_url));
+            events::dispatch_dom(self, None, ev);
         }
     }
     pub fn traverse_history(
@@ -96,7 +165,69 @@ fn allowed(old: &Url, new: &Url) -> bool {
         && old.opaque == new.opaque
         && (old.scheme == "file" || old.query == new.query)
 }
+fn child_change(rt: &mut JsRuntime, args: &[JsVal], replace: bool) -> Result<JsVal, JsVal> {
+    if args.len() < 2 {
+        return Err(rt.throw_str("TypeError: History state and title are required"));
+    }
+    let realm = rt.realms.current;
+    let current_str = rt
+        .realms
+        .current_doc_url()
+        .unwrap_or("about:blank")
+        .to_owned();
+    let current_url =
+        Url::parse(&current_str).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
+    let mut new_url_str = current_str.clone();
+    if let Some(v) = args.get(2).filter(|v| !v.is_nullish()) {
+        let raw = rt.val_to_string(v);
+        if !raw.is_empty() {
+            let resolved = if let Some(frag) = raw.strip_prefix('#') {
+                let mut u = current_url.clone();
+                u.fragment = Some(frag.to_owned());
+                Some(u)
+            } else {
+                Url::parse_web(&raw, Some(&current_url))
+                    .ok()
+                    .or_else(|| rt.document_base_url.join(&raw).ok())
+            };
+            let resolved = resolved
+                .filter(|u| allowed(&current_url, u))
+                .ok_or_else(|| throw_dom_exception(rt, 18, "SecurityError"))?;
+            new_url_str = resolved.to_string();
+        }
+    }
+    let snapshot = Rc::new(Snapshot::capture(rt, &args[0], MAX_STATE)?);
+    if rt.history.child_entries.is_empty() {
+        rt.history.child_entries.push((current_str, None));
+    }
+    let total_bytes: usize = rt
+        .history
+        .child_entries
+        .iter()
+        .filter_map(|(_, s)| s.as_ref().map(|s| s.size))
+        .sum();
+    if (!replace && rt.history.cursor + 1 >= MAX_ENTRIES) || total_bytes + snapshot.size > 16 * MAX_STATE {
+        return Err(throw_dom_exception(rt, 22, "QuotaExceededError"));
+    }
+    let cursor = if replace {
+        rt.history.cursor.min(rt.history.child_entries.len().saturating_sub(1))
+    } else {
+        rt.history.child_entries.truncate(rt.history.cursor + 1);
+        rt.history.child_entries.push((new_url_str.clone(), Some(snapshot.clone())));
+        rt.history.child_entries.len() - 1
+    };
+    if replace {
+        rt.history.child_entries[cursor] = (new_url_str.clone(), Some(snapshot.clone()));
+    }
+    let len = rt.history.child_entries.len();
+    crate::realms::set_child_doc_url(rt, realm, new_url_str);
+    rt.init_history(len, cursor, Some(&snapshot));
+    Ok(JsVal::Undefined)
+}
 fn change(rt: &mut JsRuntime, args: &[JsVal], replace: bool) -> Result<JsVal, JsVal> {
+    if rt.realms.current != 0 {
+        return child_change(rt, args, replace);
+    }
     if args.len() < 2 {
         return Err(rt.throw_str("TypeError: History state and title are required"));
     }
@@ -144,6 +275,26 @@ fn change(rt: &mut JsRuntime, args: &[JsVal], replace: bool) -> Result<JsVal, Js
     });
     Ok(JsVal::Undefined)
 }
+fn queue_delta(rt: &mut JsRuntime, delta: i32) {
+    if rt.realms.current != 0 {
+        if delta != 0 {
+            rt.realms.queue_history_delta(rt.realms.current, delta);
+        } else {
+            let _ = crate::realms::reload_location(rt, rt.realms.current);
+        }
+    } else {
+        rt.history.delta = Some(delta);
+    }
+}
+fn history_realm(rt: &JsRuntime, this: &JsVal) -> u16 {
+    if let JsVal::Object(id) = this {
+        let r = rt.heap[id.0].realm;
+        if rt.realms.meta(r).is_some() {
+            return r;
+        }
+    }
+    rt.realms.current
+}
 pub(crate) fn install(rt: &mut JsRuntime) {
     let proto = rt.alloc_plain_obj();
     let c = rt.alloc_native_fn("History", |rt, _, _| {
@@ -156,20 +307,38 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     rt.heap[o.0].invalidate_shape();
     rt.history.object = Some(o);
     rt.set_hidden(o, "scrollRestoration", JsVal::str("auto"));
-    rt.set_native_method(proto, "pushState", |rt, _, args| change(rt, args, false));
-    rt.set_native_method(proto, "replaceState", |rt, _, args| change(rt, args, true));
-    rt.set_native_method(proto, "back", |rt, _, _| {
-        rt.history.delta = Some(-1);
+    rt.set_native_method(proto, "pushState", |rt, this, args| {
+        let r = history_realm(rt, &this);
+        rt.with_realm(r, |rt| change(rt, args, false))
+    });
+    rt.set_native_method(proto, "replaceState", |rt, this, args| {
+        let r = history_realm(rt, &this);
+        rt.with_realm(r, |rt| change(rt, args, true))
+    });
+    rt.set_native_method(proto, "back", |rt, this, _| {
+        let r = history_realm(rt, &this);
+        rt.with_realm(r, |rt| queue_delta(rt, -1));
         Ok(JsVal::Undefined)
     });
-    rt.set_native_method(proto, "forward", |rt, _, _| {
-        rt.history.delta = Some(1);
+    rt.set_native_method(proto, "forward", |rt, this, _| {
+        let r = history_realm(rt, &this);
+        rt.with_realm(r, |rt| queue_delta(rt, 1));
         Ok(JsVal::Undefined)
     });
-    rt.set_native_method(proto, "go", |rt, _, args| {
-        rt.history.delta = Some(args.first().map_or(0, JsVal::to_i32));
+    rt.set_native_method(proto, "go", |rt, this, args| {
+        let r = history_realm(rt, &this);
+        let d = args.first().map_or(0, JsVal::to_i32);
+        rt.with_realm(r, |rt| queue_delta(rt, d));
         Ok(JsVal::Undefined)
     });
     rt.set_global("history", JsVal::Object(o));
+    if rt.realms.current != 0 {
+        let initial_url = rt
+            .realms
+            .current_doc_url()
+            .unwrap_or("about:blank")
+            .to_owned();
+        rt.history.child_entries = vec![(initial_url, None)];
+    }
     rt.init_history(1, 0, None);
 }

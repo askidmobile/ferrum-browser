@@ -47,6 +47,18 @@ impl State {
     pub fn sweep(&mut self, marked: &[bool]) {
         self.0.retain(|id, _| marked[id.0]);
     }
+    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+        if realm == 0 {
+            return;
+        }
+        for (&id, ep) in &mut self.0 {
+            if heap.get(id.0).is_some_and(|o| o.realm == realm) {
+                ep.state = if ep.socket { 3 } else { 2 };
+                ep.pending = None;
+                ep.connection = None;
+            }
+        }
+    }
     pub fn set(&mut self, o: ObjId, key: &str, val: &JsVal) -> bool {
         if !matches!(
             key,
@@ -357,6 +369,15 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
     let start = rt.now_ms();
     let mut ran = false;
     for id in ids {
+        let realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
+        if realm != 0 && !rt.realms.is_active(realm) {
+            if let Some(ep) = rt.realtime.0.get_mut(&id) {
+                ep.state = if ep.socket { 3 } else { 2 };
+                ep.pending = None;
+                ep.connection = None;
+            }
+            continue;
+        }
         let Some(ep) = rt.realtime.0.get_mut(&id) else {
             continue;
         };
@@ -365,6 +386,9 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         }
         update_buffered(rt, id);
         for _ in 0..64 {
+            if realm != 0 && !rt.realms.is_active(realm) {
+                break;
+            }
             let Some(ep) = rt.realtime.0.get(&id) else {
                 break;
             };
@@ -380,7 +404,7 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
                 Event::Failed
             };
             rt.step_budget = rt.task_budget();
-            dispatch(rt, id, item);
+            rt.with_realm(realm, |rt| dispatch(rt, id, item));
             ran = true;
             if rt.now_ms() - start > 12. {
                 return true;

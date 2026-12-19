@@ -505,7 +505,7 @@ impl Status {
             focused: tab.interaction.focused.map(|n| n.0),
             top_layer: tab.fullscreen_element().map(|n| n.0),
             link: tab.hovered_link.clone(),
-            selected: !tab.selected_text.is_empty(),
+            selected: !tab.selected_text_str().is_empty(),
             pointer_captured: tab.is_capturing_pointer(),
             matches: tab.search_matches.len(),
             active_match: tab.active_match,
@@ -2133,10 +2133,10 @@ impl Tab {
             .as_ref()
             .map_or(self.csp.is_some(), |c| c.has_csp)
     }
-    pub(crate) fn has_selection(&self) -> bool {
+    pub fn has_selection(&self) -> bool {
         self.worker
             .as_ref()
-            .map_or(!self.selected_text.is_empty(), |c| c.selected)
+            .map_or(!self.selected_text_str().is_empty(), |c| c.selected)
     }
     pub(crate) fn page_height(&self) -> Option<f32> {
         if let Some(c) = &self.worker {
