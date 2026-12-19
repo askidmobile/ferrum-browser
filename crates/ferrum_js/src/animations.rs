@@ -1892,15 +1892,18 @@ pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
     if any_completed || child_changed {
         rt.drain_microtasks();
     }
-    css::tick(rt, now);
+    let css_dispatched = css::tick(rt, now);
     let count = rt.animations.notices.len();
-    let notice_cap = rt.scroll_deadline.map(|d| (d - 2.0).min(rt.now_ms() + 1.0));
+    let notice_cap = rt
+        .scroll_deadline
+        .map(|d| (d - 2.0).max(rt.now_ms() + 0.5).min(rt.now_ms() + 1.0));
     let mut notice_ran = false;
     for _ in 0..count.min(1024) {
         if rt.agent_checkpoint_pending()
             || crate::interrupt::requested()
-            || (notice_ran && crate::interrupt::yield_requested())
-            || notice_cap.is_some_and(|d| rt.now_ms() >= d)
+            || (notice_ran
+                && (crate::interrupt::yield_requested()
+                    || notice_cap.is_some_and(|d| rt.now_ms() >= d)))
         {
             break;
         }
@@ -1921,7 +1924,7 @@ pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
         });
         notice_ran = true;
     }
-    any_visible_updated || any_completed || child_changed || count > 0
+    any_visible_updated || any_completed || child_changed || css_dispatched || notice_ran
 }
 
 pub(crate) fn install(rt: &mut JsRuntime) {

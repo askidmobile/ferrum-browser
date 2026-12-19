@@ -550,7 +550,7 @@ pub(super) fn sync(
     rt.animations.dirty = dirty;
 }
 
-pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
+pub(super) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
     let culled_has_listeners = if !rt.animations.culled.is_empty() && rt.scripting_enabled {
         (
             rt.has_animation_event_listener_kind("animationstart"),
@@ -662,13 +662,18 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
             }
         }
         rt.animations.css = tracks;
-        return;
+        return false;
     }
     rt.animations.css = tracks;
     if notices.is_empty() {
-        return;
+        return false;
     }
-    let scroll_cap = rt.scroll_deadline.map(|d| (d - 2.0).min(rt.now_ms() + 1.0));
+    // Guarantee bounded progress (at least one queued lifecycle event per
+    // frame) even when scroll listeners already consumed >2ms of the frame's
+    // 4ms scroll budget, while bounding additional dispatches to <= 1ms.
+    let scroll_cap = rt
+        .scroll_deadline
+        .map(|d| (d - 2.0).max(rt.now_ms() + 0.5).min(rt.now_ms() + 1.0));
     let mut dispatched_any = false;
     let mut iter = notices.into_iter();
     while let Some(n) = iter.next() {
@@ -677,17 +682,17 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
         }
         if rt.agent_checkpoint_pending()
             || crate::interrupt::requested()
-            || (dispatched_any && crate::interrupt::yield_requested())
-            || scroll_cap.is_some_and(|d| rt.now_ms() >= d)
+            || (dispatched_any
+                && (crate::interrupt::yield_requested()
+                    || scroll_cap.is_some_and(|d| rt.now_ms() >= d)))
         {
-            if rt.animations.css.notices.len() < 1024 {
-                rt.animations.css.notices.push_back(n);
-                for rem in iter {
-                    if rt.animations.css.notices.len() >= 1024 {
-                        break;
-                    }
-                    rt.animations.css.notices.push_back(rem);
+            let tail = std::mem::take(&mut rt.animations.css.notices);
+            rt.animations.css.notices.push_back(n);
+            for rem in iter.chain(tail) {
+                if rt.animations.css.notices.len() >= 1024 {
+                    break;
                 }
+                rt.animations.css.notices.push_back(rem);
             }
             break;
         }
@@ -705,6 +710,7 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
         rt.drain_microtasks();
         dispatched_any = true;
     }
+    dispatched_any
 }
 pub(super) fn install(rt: &mut JsRuntime, base: ObjId) {
     for name in ["CSSAnimation", "CSSTransition"] {

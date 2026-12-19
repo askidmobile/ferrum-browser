@@ -9561,11 +9561,52 @@ fn svg_subtree_fingerprint(
             {
                 return None;
             }
+            let mix_length = |h: &mut u64, len: &ferrum_css::LengthVal| match len {
+                ferrum_css::LengthVal::Auto => mix(h, 1),
+                ferrum_css::LengthVal::None => mix(h, 2),
+                ferrum_css::LengthVal::Px(px) => {
+                    mix(h, 3);
+                    mix(h, u64::from(px.to_bits()));
+                }
+                ferrum_css::LengthVal::Percent(p) => {
+                    mix(h, 4);
+                    mix(h, u64::from(p.to_bits()));
+                }
+                ferrum_css::LengthVal::Calc { px, percent } => {
+                    mix(h, 5);
+                    mix(h, u64::from(px.to_bits()));
+                    mix(h, u64::from(percent.to_bits()));
+                }
+                ferrum_css::LengthVal::Math(expr) => {
+                    mix(h, 6);
+                    let dbg = format!("{expr:?}");
+                    mix(h, dbg.len() as u64);
+                    for b in dbg.bytes() {
+                        mix(h, u64::from(b));
+                    }
+                }
+            };
             mix(&mut h, st.display as u64);
             mix(&mut h, u64::from(st.visibility_hidden));
+            mix(&mut h, u64::from(st.overflow_hidden));
             mix(&mut h, u64::from(st.opacity.to_bits()));
             mix(&mut h, u64::from(st.dark_color_scheme));
-            mix(&mut h, u64::from(st.filters.is_some()));
+            mix_length(&mut h, &st.width);
+            mix_length(&mut h, &st.height);
+            mix(
+                &mut h,
+                u64::from(u32::from_le_bytes(st.background_color.to_rgba_array())),
+            );
+            if let Some(f) = &st.filters {
+                mix(&mut h, 1);
+                let dbg = format!("{f:?}");
+                mix(&mut h, dbg.len() as u64);
+                for b in dbg.bytes() {
+                    mix(&mut h, u64::from(b));
+                }
+            } else {
+                mix(&mut h, 0);
+            }
             mix(&mut h, u64::from(st.font_size.to_bits()));
             mix(&mut h, u64::from(st.font_weight));
             mix(&mut h, u64::from(st.italic));
@@ -9577,16 +9618,20 @@ fn svg_subtree_fingerprint(
             mix(&mut h, st.pointer_events.map_or(0, |pe| (pe as u64) + 1));
             mix(&mut h, u64::from(st.transforms.active()));
             if st.transforms.active() {
-                let m = st.transforms.resolve(100.0, 100.0);
-                mix(&mut h, u64::from(m.a.to_bits()));
-                mix(&mut h, u64::from(m.b.to_bits()));
-                mix(&mut h, u64::from(m.c.to_bits()));
-                mix(&mut h, u64::from(m.d.to_bits()));
-                mix(&mut h, u64::from(m.e.to_bits()));
-                mix(&mut h, u64::from(m.f.to_bits()));
-                let (px, py) = st.transforms.pivot(100.0, 100.0);
-                mix(&mut h, u64::from(px.to_bits()));
-                mix(&mut h, u64::from(py.to_bits()));
+                // Sample at two independent reference boxes so `px` vs `%`
+                // translations/origins can never collide.
+                for (bw, bh) in [(100.0, 100.0), (237.0, 319.0)] {
+                    let m = st.transforms.resolve(bw, bh);
+                    mix(&mut h, u64::from(m.a.to_bits()));
+                    mix(&mut h, u64::from(m.b.to_bits()));
+                    mix(&mut h, u64::from(m.c.to_bits()));
+                    mix(&mut h, u64::from(m.d.to_bits()));
+                    mix(&mut h, u64::from(m.e.to_bits()));
+                    mix(&mut h, u64::from(m.f.to_bits()));
+                    let (px, py) = st.transforms.pivot(bw, bh);
+                    mix(&mut h, u64::from(px.to_bits()));
+                    mix(&mut h, u64::from(py.to_bits()));
+                }
             }
             if nid != root {
                 let c = st.color.to_rgba_array();
@@ -9621,16 +9666,22 @@ fn svg_subtree_fingerprint(
                 mix(&mut h, u64::from(vec_st.fill_opacity.map_or(0, f32::to_bits)));
                 mix(&mut h, u64::from(vec_st.stroke_opacity.map_or(0, f32::to_bits)));
                 if let Some(sw) = &vec_st.stroke_width {
-                    mix(&mut h, u64::from(sw.resolve_or(100.0, 0.0).to_bits()));
+                    mix(&mut h, 1);
+                    mix_length(&mut h, sw);
+                } else {
+                    mix(&mut h, 0);
                 }
                 mix_str(&mut h, vec_st.stroke_linecap);
                 if let Some(so) = &vec_st.stroke_dashoffset {
-                    mix(&mut h, u64::from(so.resolve_or(100.0, 0.0).to_bits()));
+                    mix(&mut h, 1);
+                    mix_length(&mut h, so);
+                } else {
+                    mix(&mut h, 0);
                 }
                 if let Some(da) = &vec_st.stroke_dasharray {
                     mix(&mut h, da.len() as u64 + 1);
                     for len in da {
-                        mix(&mut h, u64::from(len.resolve_or(100.0, 0.0).to_bits()));
+                        mix_length(&mut h, len);
                     }
                 } else {
                     mix(&mut h, 0);
@@ -11612,6 +11663,130 @@ mod scroll_blit_tests {
             fast_p.pixels[20 * 200 + 120],
             badge_before,
             "overflowing abspos child outside #card border box must repaint with hovered opacity"
+        );
+    }
+
+    #[test]
+    fn svg_fingerprint_distinguishes_px_and_percent_stroke_width_and_dash() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff;}
+            #wrap line{stroke:#ef4444;stroke-width:10px;stroke-dasharray:10px 10px;stroke-dashoffset:10px;}
+            #wrap.pct line{stroke-width:10%;stroke-dasharray:10% 10%;stroke-dashoffset:10%;}
+        </style></head><body>
+            <div id="wrap"><svg id="ic" width="200" height="200" viewBox="0 0 200 200">
+                <line x1="0" y1="100" x2="200" y2="100" />
+            </svg></div>
+        </body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/svg-length-units").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 220.0, height: 220.0 };
+        let mut tab = Tab::empty(88, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(220, 220);
+        let mut ref_p = Painter::new(220, 220);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let svg_id = tab.doc().unwrap().get_element_by_id("ic").unwrap();
+        let fp_px = svg_subtree_fingerprint(tab.doc().unwrap(), &tab.styles, svg_id).unwrap();
+        let px_before = fast_p.pixels.clone();
+
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("document.getElementById('wrap').className = 'pct';")
+            .unwrap();
+        tab.needs_style_and_layout = true;
+        tab.ensure_layout(&mut fonts);
+        let fp_pct = svg_subtree_fingerprint(tab.doc().unwrap(), &tab.styles, svg_id).unwrap();
+        assert_ne!(
+            fp_px, fp_pct,
+            "SVG fingerprint must distinguish 10px from 10% stroke lengths"
+        );
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        tab.svg_cache.clear();
+        tab.svg_cache_fingerprints.clear();
+        tab.retained_scroll_bufs.clear();
+        tab.paint(&mut ref_p, &mut fonts, vp, false);
+        assert_eq!(
+            fast_p.pixels, ref_p.pixels,
+            "cached SVG must invalidate and match fresh rasterization when switching 10px -> 10%"
+        );
+        assert_ne!(
+            fast_p.pixels, px_before,
+            "switching stroke-width 10px -> 10% on 200x200 SVG must visibly widen the stroke"
+        );
+    }
+
+    #[test]
+    fn animation_lifecycle_events_deliver_during_busy_scroll_listener() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;height:6000px;background:#fff;}
+            @keyframes fade { from { opacity: 0.2; } to { opacity: 1; } }
+            #css_box{width:40px;height:40px;background:#3b82f6;animation:fade 40ms linear 1 forwards;}
+            #wa_box{width:40px;height:40px;background:#10b981;}
+        </style></head><body>
+            <div id="css_box"></div>
+            <div id="wa_box"></div>
+            <script>
+                window.__scrolls = 0;
+                window.__cssEnd = 0;
+                window.__waFinish = 0;
+                window.addEventListener('scroll', () => {
+                    window.__scrolls++;
+                    const t0 = performance.now();
+                    while (performance.now() - t0 < 2.6) {}
+                });
+                document.getElementById('css_box').addEventListener('animationend', () => {
+                    window.__cssEnd++;
+                });
+                const anim = document.getElementById('wa_box').animate(
+                    [{ opacity: 0.2 }, { opacity: 1 }],
+                    { duration: 40, fill: 'forwards' }
+                );
+                anim.addEventListener('finish', () => {
+                    window.__waFinish++;
+                });
+            </script>
+        </body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/anim-lifecycle-busy-scroll").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 400.0, height: 300.0 };
+        let mut tab = Tab::empty(89, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        tab.ensure_layout(&mut fonts);
+
+        let read_usize = |tab: &mut Tab, expr: &str| -> usize {
+            let js = tab.js.as_mut().unwrap();
+            let v = js.eval_script(expr).unwrap();
+            js.val_to_string(&v).parse().unwrap()
+        };
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(2) {
+            tab.scroll_at(vp, 100.0, 100.0, 0.0, 20.0);
+            let _ = tab.tick_input(&mut storage);
+            if read_usize(&mut tab, "String(window.__cssEnd)") >= 1
+                && read_usize(&mut tab, "String(window.__waFinish)") >= 1
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        assert!(
+            read_usize(&mut tab, "String(window.__scrolls)") >= 2,
+            "busy scroll listener should have executed across multiple scroll frames"
+        );
+        assert_eq!(
+            read_usize(&mut tab, "String(window.__cssEnd)"),
+            1,
+            "CSS animationend must deliver during sustained scrolling even when scroll listener exceeds 2ms"
+        );
+        assert_eq!(
+            read_usize(&mut tab, "String(window.__waFinish)"),
+            1,
+            "WAAPI finish event must deliver during sustained scrolling even when scroll listener exceeds 2ms"
         );
     }
 }
