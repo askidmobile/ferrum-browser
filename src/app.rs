@@ -9,16 +9,94 @@ mod site_info;
 use crate::storage::BrowserStorage;
 use crate::tab::{Tab, TabAction};
 use crate::ui::{
-    paint_browser_chrome, ActiveFocus, ChromeLayout, ChromeRenderState, ContextMenu,
-    ContextMenuAction, DevToolsTab, TextInput,
+    paint_browser_chrome, paint_hovered_link_pill, paint_scrollbar, ActiveFocus, ChromeLayout,
+    ChromeRenderState, ContextMenu, ContextMenuAction, DevToolsTab, TextInput,
 };
 use ferrum_net::{HttpClient, Url};
 use ferrum_platform::{
-    Clipboard, CursorIcon, Key, Modifiers, MouseButton, PlatformWindow, WindowEvent, WindowWaker,
+    Clipboard, CursorIcon, Key, Modifiers, MouseButton, PlatformWindow, WheelScrollSetting,
+    WindowEvent, WindowWaker,
 };
 use ferrum_render::{FontSystem, Painter};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+/// OS-aware mouse wheel speed model (`SPI_GETWHEELSCROLLLINES` = 100 CSS px/notch
+/// at Windows default 3 lines, plus `WHEEL_PAGESCROLL`) with fast-flick velocity
+/// acceleration (`1.0×..2.5×` when consecutive notches arrive `< 45ms` apart).
+#[derive(Clone, Debug)]
+pub struct WheelSpeedModel {
+    setting: WheelScrollSetting,
+    override_setting: Option<WheelScrollSetting>,
+    last_refresh: Option<Instant>,
+    last_notch_at: Option<Instant>,
+    last_dir: i8,
+    streak: u32,
+}
+
+impl Default for WheelSpeedModel {
+    fn default() -> Self {
+        Self {
+            setting: ferrum_platform::wheel_scroll_setting(),
+            override_setting: None,
+            last_refresh: Some(Instant::now()),
+            last_notch_at: None,
+            last_dir: 0,
+            streak: 0,
+        }
+    }
+}
+
+impl WheelSpeedModel {
+    /// CSS pixels scrolled per single OS line (`3 lines * 33.3333 px = 100 px/notch`).
+    pub const PX_PER_LINE: f32 = 100.0 / 3.0;
+    pub const FLICK_WINDOW_MS: u128 = 45;
+
+    pub fn set_override(&mut self, setting: Option<WheelScrollSetting>) {
+        self.override_setting = setting;
+    }
+
+    pub fn setting(&mut self, now: Instant) -> WheelScrollSetting {
+        if let Some(s) = self.override_setting {
+            return s;
+        }
+        if self
+            .last_refresh
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(2))
+        {
+            self.setting = ferrum_platform::wheel_scroll_setting();
+            self.last_refresh = Some(now);
+        }
+        self.setting
+    }
+
+    /// Converts signed vertical wheel notches (positive = scroll down) into CSS
+    /// pixel travel using the OS scroll-lines setting and fast-flick velocity curve.
+    pub fn scale_vertical_delta(&mut self, notches: f32, viewport_h: f32, now: Instant) -> f32 {
+        if notches == 0.0 || !notches.is_finite() {
+            return 0.0;
+        }
+        let base = match self.setting(now) {
+            WheelScrollSetting::Lines(0) => return 0.0,
+            WheelScrollSetting::Lines(n) => (n as f32) * Self::PX_PER_LINE,
+            WheelScrollSetting::Page => (viewport_h * 0.85).max(100.0),
+        };
+        let dir: i8 = if notches > 0.0 { 1 } else { -1 };
+        let rapid = self.last_dir == dir
+            && self
+                .last_notch_at
+                .is_some_and(|t| now.saturating_duration_since(t).as_millis() < Self::FLICK_WINDOW_MS);
+        if rapid {
+            self.streak = (self.streak + 1).min(6);
+        } else {
+            self.streak = 0;
+        }
+        self.last_notch_at = Some(now);
+        self.last_dir = dir;
+        let accel = (1.0 + (self.streak as f32) * 0.25).min(2.5);
+        (notches * base * accel).round()
+    }
+}
 
 pub struct BrowserApp {
     threaded: bool,
@@ -72,6 +150,9 @@ pub struct BrowserApp {
     top_chrome_dirty: bool,
     last_present_sig: Option<(u32, u32, u32, u64)>,
     last_present_scroll: (u32, u32),
+    last_present_hovered_link: Option<String>,
+    os_wheel_enabled: bool,
+    wheel_speed: WheelSpeedModel,
     start_time: Instant,
     last_loading_redraw: Instant,
     caret_epoch: Instant,
@@ -202,6 +283,9 @@ impl BrowserApp {
             top_chrome_dirty: true,
             last_present_sig: None,
             last_present_scroll: (0, 0),
+            last_present_hovered_link: None,
+            os_wheel_enabled: threaded,
+            wheel_speed: WheelSpeedModel::default(),
             start_time: Instant::now(),
             last_loading_redraw: Instant::now(),
             caret_epoch: Instant::now(),
@@ -216,6 +300,14 @@ impl BrowserApp {
     /// wake `wait_events_timeout` immediately when a new frame or update commits.
     pub fn attach_waker(&self, waker: WindowWaker) {
         let _ = self.ui_wake.set(waker);
+    }
+
+    pub fn set_os_wheel_enabled(&mut self, enabled: bool) {
+        self.os_wheel_enabled = enabled;
+    }
+
+    pub fn set_wheel_scroll_setting_override(&mut self, setting: Option<WheelScrollSetting>) {
+        self.wheel_speed.set_override(setting);
     }
 
     /// Enables or disables Direct3D 11 hardware NV12 video overlay promotion across tabs.
@@ -804,8 +896,10 @@ impl BrowserApp {
             // The last network response can arrive together with a partial
             // content update. Reusing the old toolbar in that frame would
             // leave Stop and the progress bar visible until the next input.
-            if loading != tab.is_loading() || (active && had_link && tab.hovered_link.is_none()) {
+            if loading != tab.is_loading() {
                 self.top_chrome_dirty = true;
+                self.needs_redraw = true;
+            } else if active && (had_link != tab.hovered_link.is_some() || tab.hovered_link != self.last_present_hovered_link) {
                 self.needs_redraw = true;
             }
             if active && tab.needs_repaint {
@@ -1167,6 +1261,13 @@ impl BrowserApp {
                     // redirects a conventional vertical wheel to that axis.
                     let (dx, dy) = if modifiers.shift && delta_x == 0. {
                         (-delta_y * 48., 0.)
+                    } else if self.os_wheel_enabled {
+                        let vy = self.wheel_speed.scale_vertical_delta(
+                            -delta_y,
+                            vp.height,
+                            Instant::now(),
+                        );
+                        (delta_x * 48., vy)
                     } else {
                         (delta_x * 48., -delta_y * 64.)
                     };
@@ -2336,12 +2437,13 @@ impl BrowserApp {
             || self.show_site_info
             || self.context_menu.is_some()
             || self.focus != ActiveFocus::Page
-            || self.tabs[self.active_tab].is_loading()
-            || self.tabs[self.active_tab].hovered_link.is_some();
+            || self.tabs[self.active_tab].is_loading();
         let can_reuse_chrome = !self.top_chrome_dirty
             && !floating_or_panel
             && self.last_present_sig == Some(cur_sig)
             && self.tabs[self.active_tab].is_remote();
+        let hovered_changed =
+            self.tabs[self.active_tab].hovered_link != self.last_present_hovered_link;
 
         let frame_dirty_rows = self.tabs[self.active_tab].take_frame_dirty_rows();
         let _ = self.tabs[self.active_tab].take_video_overlay_dirty();
@@ -2350,8 +2452,13 @@ impl BrowserApp {
             && self.focus == ActiveFocus::Page
             && self.tabs[self.active_tab].interaction.focused.is_some();
 
+        let dark = self.storage.settings.dark_mode;
+        let lang = self.storage.settings.language;
+        let pill_top = win_h.saturating_sub(32);
+
         let (dirty_y0, dirty_y1) = if can_reuse_chrome
             && cur_scroll == self.last_present_scroll
+            && !hovered_changed
             && let Some(rows) = frame_dirty_rows
             && rows.1 > rows.0
         {
@@ -2365,7 +2472,72 @@ impl BrowserApp {
                 Some(rows),
             );
             self.tabs[self.active_tab].needs_repaint = false;
+            if self.tabs[self.active_tab].hovered_link.is_some() && wy1 > pill_top {
+                paint_hovered_link_pill(
+                    &mut self.painter,
+                    &mut self.fonts,
+                    &self.chrome_layout,
+                    &self.tabs[self.active_tab],
+                    dark,
+                    lang,
+                );
+            }
             (wy0.min(win_h), wy1.min(win_h))
+        } else if can_reuse_chrome {
+            // Top chrome (0..vp.y) is clean: skip redrawing the tab bar, toolbar,
+            // omnibox, and bookmarks; copy viewport rows and repaint ONLY the 12 px
+            // scrollbar track and bottom-left hovered-link pill if present!
+            let scroll_changed = cur_scroll != self.last_present_scroll;
+            let copy_rows = if scroll_changed {
+                None
+            } else {
+                match (frame_dirty_rows, hovered_changed) {
+                    (Some((r0, r1)), true) if r1 > r0 => {
+                        let pill_vp_y0 = pill_top.saturating_sub(vp.y.round().max(0.0) as u32);
+                        Some((r0.min(pill_vp_y0), r1.max(vp.height.ceil() as u32)))
+                    }
+                    (Some((r0, r1)), false) if r1 > r0 => Some((r0, r1)),
+                    (None, true) => {
+                        let pill_vp_y0 = pill_top.saturating_sub(vp.y.round().max(0.0) as u32);
+                        Some((pill_vp_y0, vp.height.ceil() as u32))
+                    }
+                    _ => None,
+                }
+            };
+            let (wy0, wy1) = self.tabs[self.active_tab].paint_viewport_dirty(
+                &mut self.painter,
+                &mut self.fonts,
+                vp,
+                page_caret,
+                copy_rows,
+            );
+            self.tabs[self.active_tab].needs_repaint = false;
+            if scroll_changed {
+                paint_scrollbar(
+                    &mut self.painter,
+                    &mut self.chrome_layout,
+                    &self.tabs[self.active_tab],
+                    self.mouse_pos,
+                    dark,
+                );
+            }
+            if self.tabs[self.active_tab].hovered_link.is_some()
+                && (scroll_changed || hovered_changed || wy1 > pill_top)
+            {
+                paint_hovered_link_pill(
+                    &mut self.painter,
+                    &mut self.fonts,
+                    &self.chrome_layout,
+                    &self.tabs[self.active_tab],
+                    dark,
+                    lang,
+                );
+            }
+            if scroll_changed {
+                ((vp.y.floor().max(0.0) as u32).min(win_h), win_h)
+            } else {
+                (wy0.min(win_h), wy1.min(win_h))
+            }
         } else {
             let _ = self.tabs[self.active_tab].paint_viewport_dirty(
                 &mut self.painter,
@@ -2405,12 +2577,7 @@ impl BrowserApp {
                     is_maximized,
                 },
             );
-            if can_reuse_chrome {
-                // Pure vertical scroll: top chrome (0..vp.y) unchanged; upload viewport+scrollbar only.
-                ((vp.y.floor().max(0.0) as u32).min(win_h), win_h)
-            } else {
-                (0, win_h)
-            }
+            (0, win_h)
         };
 
         let video_overlay = self.tabs[self.active_tab].active_video_overlay(vp);
@@ -2428,6 +2595,7 @@ impl BrowserApp {
         }
         self.last_present_sig = Some(cur_sig);
         self.last_present_scroll = cur_scroll;
+        self.last_present_hovered_link = self.tabs[self.active_tab].hovered_link.clone();
         self.top_chrome_dirty = false;
         self.last_loading_redraw = Instant::now();
         self.needs_redraw = false;

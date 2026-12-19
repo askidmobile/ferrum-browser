@@ -51,14 +51,5 @@ pub(super) fn copy_scroll(
 }
 
 pub(super) fn notify(js: &mut JsRuntime, target: Option<NodeId>) {
-    js.view_changed();
-    let _ = dispatch_dom_event(
-        js,
-        target,
-        DomEventInit {
-            event_type: "scroll".into(),
-            bubbles: false,
-            ..Default::default()
-        },
-    );
+    js.queue_scroll_event(target);
 }

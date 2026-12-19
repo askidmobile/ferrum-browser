@@ -359,7 +359,12 @@ struct RetainedScrollBuf {
     scroll_x_bits: u32,
     scroll_y: f32,
     elem_scroll: Vec<(NodeId, f32, f32)>,
+    scroll_subrect: Rect,
     fixed_sticky_rects: Vec<Rect>,
+    /// Viewport CSS-pixel rects of animated leaf/clipped transform nodes captured
+    /// at this buffer's `scroll_y` BEFORE an in-place `update_layers` mutation so
+    /// the next retained paint/scroll-blit erases their prior ghost position cleanly.
+    pending_old_rects: Vec<Rect>,
 }
 
 fn elem_scroll_snapshot(x: &HashMap<NodeId, f32>, y: &HashMap<NodeId, f32>) -> Vec<(NodeId, f32, f32)> {
@@ -372,6 +377,133 @@ fn elem_scroll_snapshot(x: &HashMap<NodeId, f32>, y: &HashMap<NodeId, f32>) -> V
     }
     out.sort_unstable_by_key(|v| v.0.0);
     out
+}
+
+/// Exponential 60 Hz smooth wheel scroll animator (`τ ≈ 45 ms`), snapping each
+/// vsync step to exact integer device pixels so `scroll_blit` stays exact-integer
+/// while conserving total wheel travel with zero drift or overshoot.
+#[derive(Clone, Debug, Default)]
+pub struct SmoothWheelAnimator {
+    rem_x: f32,
+    rem_y: f32,
+    vp_rect: Rect,
+    screen_x: f32,
+    screen_y: f32,
+    last_step_at: Option<std::time::Instant>,
+}
+
+impl SmoothWheelAnimator {
+    const TAU_MS: f32 = 45.0;
+    const FIRST_FRAME_DT_MS: f32 = 16.6667;
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.rem_x.abs() >= 0.5 || self.rem_y.abs() >= 0.5
+    }
+
+    pub fn cancel(&mut self) {
+        self.rem_x = 0.0;
+        self.rem_y = 0.0;
+        self.last_step_at = None;
+    }
+
+    fn take_step_axis(rem: &mut f32, alpha: f32) -> f32 {
+        if rem.abs() < 0.5 {
+            *rem = 0.0;
+            return 0.0;
+        }
+        let step = if rem.abs() <= 1.5 {
+            rem.round()
+        } else {
+            let raw = (*rem * alpha).round();
+            let s = if raw == 0.0 { rem.signum() } else { raw };
+            if *rem > 0.0 {
+                s.min(rem.floor())
+            } else {
+                s.max(rem.ceil())
+            }
+        };
+        *rem -= step;
+        if rem.abs() < 0.5 {
+            *rem = 0.0;
+        }
+        step
+    }
+
+    /// Adds a new wheel impulse and returns the immediate integer-pixel first-frame
+    /// step so frame 0 responds with zero input latency while remaining distance
+    /// eases out smoothly at 60 Hz.
+    pub fn add(
+        &mut self,
+        vp_rect: Rect,
+        screen_x: f32,
+        screen_y: f32,
+        dx: f32,
+        dy: f32,
+        now: std::time::Instant,
+    ) -> (f32, f32) {
+        if self.rem_x * dx < 0.0 {
+            self.rem_x = 0.0;
+        }
+        if self.rem_y * dy < 0.0 {
+            self.rem_y = 0.0;
+        }
+        self.rem_x += dx;
+        self.rem_y += dy;
+        self.vp_rect = vp_rect;
+        self.screen_x = screen_x;
+        self.screen_y = screen_y;
+        let dt_ms = self
+            .last_step_at
+            .map_or(Self::FIRST_FRAME_DT_MS, |t| {
+                let elapsed = now.saturating_duration_since(t).as_secs_f32() * 1000.0;
+                elapsed.clamp(Self::FIRST_FRAME_DT_MS * 0.5, 50.0)
+            });
+        let alpha = 1.0 - (-dt_ms / Self::TAU_MS).exp();
+        let sx = Self::take_step_axis(&mut self.rem_x, alpha);
+        let sy = Self::take_step_axis(&mut self.rem_y, alpha);
+        self.last_step_at = if self.is_active() { Some(now) } else { None };
+        (sx, sy)
+    }
+
+    /// Advances the animator for the current vsync timestamp `now`, returning
+    /// `Some((vp_rect, screen_x, screen_y, step_x, step_y))` with integer pixel steps.
+    pub fn advance(&mut self, now: std::time::Instant) -> Option<(Rect, f32, f32, f32, f32)> {
+        if !self.is_active() {
+            self.last_step_at = None;
+            return None;
+        }
+        let dt_ms = self
+            .last_step_at
+            .map_or(Self::FIRST_FRAME_DT_MS, |t| {
+                now.saturating_duration_since(t).as_secs_f32() * 1000.0
+            });
+        if dt_ms < 4.0 {
+            return None;
+        }
+        let alpha = 1.0 - (-dt_ms.min(50.0) / Self::TAU_MS).exp();
+        let sx = Self::take_step_axis(&mut self.rem_x, alpha);
+        let sy = Self::take_step_axis(&mut self.rem_y, alpha);
+        self.last_step_at = if self.is_active() { Some(now) } else { None };
+        if sx == 0.0 && sy == 0.0 {
+            None
+        } else {
+            Some((self.vp_rect, self.screen_x, self.screen_y, sx, sy))
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingPassiveWheel {
+    target: Option<NodeId>,
+    client_x: f32,
+    client_y: f32,
+    offset_x: f32,
+    offset_y: f32,
+    buttons: i32,
+    mods: Modifiers,
+    delta_x: f32,
+    delta_y: f32,
 }
 
 pub struct Tab {
@@ -448,7 +580,9 @@ pub struct Tab {
     dom_load_events_fired: bool,
     next_dynamic_style_order: usize,
     font_set: fonts::FontSet,
-    pub svg_cache: HashMap<(NodeId, u32, u32), RgbaImage>,
+    pub svg_cache: HashMap<(NodeId, u32, u32, [u8; 4]), RgbaImage>,
+    svg_cache_dark_mode: bool,
+    svg_cache_fingerprints: HashMap<NodeId, u64>,
     svg_sprites: Rc<ferrum_image::svg::SvgSprites>,
     pub layout: Option<Rc<LayoutTree>>,
     pub js: Option<JsRuntime>,
@@ -507,6 +641,9 @@ pub struct Tab {
     last_js_tick_cost: std::time::Duration,
     layout_deferrable: bool,
     last_img_scan_len: usize,
+    pending_passive_wheel: Option<PendingPassiveWheel>,
+    smooth_wheel_enabled: bool,
+    pub(super) smooth_scroll: SmoothWheelAnimator,
     net_waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -604,6 +741,8 @@ impl Tab {
             next_dynamic_style_order: 10_000,
             font_set: fonts::FontSet::default(),
             svg_cache: HashMap::new(),
+            svg_cache_dark_mode: storage.settings.dark_mode,
+            svg_cache_fingerprints: HashMap::new(),
             svg_sprites: Default::default(),
             layout: None,
             js: None,
@@ -656,6 +795,9 @@ impl Tab {
             last_js_tick_cost: std::time::Duration::ZERO,
             layout_deferrable: false,
             last_img_scan_len: 0,
+            pending_passive_wheel: None,
+            smooth_wheel_enabled: false,
+            smooth_scroll: SmoothWheelAnimator::default(),
             net_waker: None,
         }
     }
@@ -863,6 +1005,8 @@ impl Tab {
         const IMMINENT_TIMER_WINDOW: std::time::Duration = std::time::Duration::from_millis(120);
         self.is_loading()
             || self.pending_preload_requests > 0
+            || self.pending_passive_wheel.is_some()
+            || self.smooth_scroll.is_active()
             || !self.pending_link_events.is_empty()
             || self.deferred_tick_work
             || (self.page_visible
@@ -1238,12 +1382,16 @@ impl Tab {
         self.last_js_tick_cost = std::time::Duration::ZERO;
         self.layout_deferrable = false;
         self.last_img_scan_len = 0;
+        self.pending_passive_wheel = None;
+        self.smooth_scroll.cancel();
         self.bump_paint_epoch();
         self.styles = Rc::default();
         self.images.clear();
         self.image_animations.clear();
         self.svg_sprites = Default::default();
         self.svg_cache.clear();
+        self.svg_cache_fingerprints.clear();
+        self.svg_cache_dark_mode = self.dark_mode;
         self.layout = None;
         self.hovered_link = None;
         self.inspected_node = None;
@@ -2048,6 +2196,8 @@ impl Tab {
         self.last_js_tick_cost = std::time::Duration::ZERO;
         self.layout_deferrable = false;
         self.last_img_scan_len = 0;
+        self.pending_passive_wheel = None;
+        self.smooth_scroll.cancel();
         self.bump_paint_epoch();
         self.fetched_bg_urls.clear();
         self.fetched_css_urls.clear();
@@ -2719,9 +2869,6 @@ impl Tab {
                 self.active_downloads = self.active_downloads.saturating_sub(1);
             }
             self.pump_network();
-            self.video_only_nodes.clear();
-            self.bump_paint_epoch();
-            self.needs_repaint = true;
 
             if let (Some(js), Ok(resp)) = (&mut self.js,&msg.result) {
                 let initiator=match &msg.kind {
@@ -2922,6 +3069,9 @@ impl Tab {
                                 }
                                 self.layout_deferrable = false;
                                 self.needs_style_and_layout = true;
+                                self.video_only_nodes.clear();
+                                self.bump_paint_epoch();
+                                self.needs_repaint = true;
                                 loaded_ok = true;
                             }
                         }
@@ -2942,6 +3092,8 @@ impl Tab {
                         );
                         if js.dom_mutated {
                             self.needs_style_and_layout = true;
+                            self.video_only_nodes.clear();
+                            self.bump_paint_epoch();
                             self.needs_repaint = true;
                         }
                     }
@@ -2972,14 +3124,19 @@ impl Tab {
                             self.spawn_pending_dynamic_scripts();
                         } else if let Some(js) = &mut self.js {
                             Self::run_external_script(js, script_nid, ready_script);
+                            let mut script_visual = false;
                             if js.focus_changed {
                                 js.focus_changed = false;
                                 self.interaction.focused = js.focused_node_in_main_doc();
-                                self.needs_style_and_layout = true;
-                                self.needs_repaint = true;
+                                script_visual = true;
                             }
                             if js.dom_mutated {
+                                script_visual = true;
+                            }
+                            if script_visual {
                                 self.needs_style_and_layout = true;
+                                self.video_only_nodes.clear();
+                                self.bump_paint_epoch();
                                 self.needs_repaint = true;
                             }
                             self.spawn_pending_dynamic_scripts();
@@ -3065,6 +3222,7 @@ impl Tab {
                             );
                             if js.dom_mutated {
                                 self.needs_style_and_layout = true;
+                                self.video_only_nodes.clear();
                                 self.needs_repaint = true;
                             }
                         }
@@ -3111,7 +3269,10 @@ impl Tab {
                             }
                             if inserted {
                                 self.svg_cache.clear();
+                                self.svg_cache_fingerprints.clear();
                                 self.pointer.request_retest();
+                                self.video_only_nodes.clear();
+                                self.bump_paint_epoch();
                                 self.needs_repaint = true;
                             }
                         }
@@ -3156,6 +3317,8 @@ impl Tab {
                         self.font_set.finish(&msg.req_url,msg.font,js);
                         self.layout_deferrable = false;
                         self.needs_style_and_layout = true;
+                        self.video_only_nodes.clear();
+                        self.bump_paint_epoch();
                         self.needs_repaint = true;
                     }
                 }
@@ -3169,7 +3332,7 @@ impl Tab {
                 }
                 _ => {}
             }
-            if ferrum_js::Interrupt::requested() {
+            if ferrum_js::Interrupt::requested() || ferrum_js::Interrupt::yield_requested() {
                 break;
             }
             if let Some(limit_ms) = net_budget_ms
@@ -3211,6 +3374,7 @@ impl Tab {
         }
 
         // 2. Tick JS timers, 60 FPS `requestAnimationFrame`, GC & `localStorage` persistence
+        self.flush_pending_passive_wheel(None);
         let mut js_nav: Option<String> = None;
         let mut form_request = None;
         let mut js_reload = false;
@@ -3238,7 +3402,7 @@ impl Tab {
                 || js.has_pending_child_scroll()
                 || !js.view.pending_elements.is_empty();
             let old_fs_len = js.doc.fullscreen.len();
-            let before_dirty_gen = js.doc.dirty_generation;
+            let before_dirty_gen = js.doc.visual_generation;
             let js_start = std::time::Instant::now();
             // Only throttle heavy handlers during a wheel gesture. Outside
             // gestures, blocking scripts and hydration keep their normal pace.
@@ -3278,7 +3442,7 @@ impl Tab {
             let js_visual_change = js.dom_mutated
                 || js.focus_changed
                 || fs_changed
-                || js.doc.dirty_generation != before_dirty_gen
+                || js.doc.visual_generation != before_dirty_gen
                 || js.pending_scroll.is_some()
                 || js.has_pending_child_scroll()
                 || !js.view.pending_elements.is_empty()
@@ -3318,7 +3482,9 @@ impl Tab {
                 self.needs_repaint = true;
             } else if js_visual_change || anim_changed || !dirty_media.is_empty() {
                 self.video_only_nodes.clear();
-                bump_epoch = true;
+                if js_visual_change || !dirty_media.is_empty() {
+                    bump_epoch = true;
+                }
                 self.needs_repaint = true;
             }
             self.net_logs.extend(js.transfers.drain(..).map(|r| NetLogEntry {
@@ -3426,6 +3592,11 @@ impl Tab {
                 }
             }
         }
+        if let Some(js) = &mut self.js
+            && js.has_pending_scroll_events()
+        {
+            js.flush_scroll_events();
+        }
 
         if let Some(nav_str) = js_nav {
             if let Ok(target) = self.resolve_base_url.join(&nav_str)
@@ -3455,7 +3626,15 @@ impl Tab {
     /// `IntersectionObserver`/`ResizeObserver` notifications, and playing media
     /// alive while deferring heavy `setTimeout`/idle hydration work so wheel
     /// input stays responsive without freezing animations or ScrollTrigger scrub.
-    pub(super) fn tick_input(&mut self, storage: &mut BrowserStorage) -> TabAction {
+    pub fn scroll_blit_hits(&self) -> u64 {
+        self.scroll_blit_hits
+    }
+
+    pub fn paint_epoch(&self) -> u64 {
+        self.paint_epoch
+    }
+
+    pub fn tick_input(&mut self, storage: &mut BrowserStorage) -> TabAction {
         if self.worker.is_some() {
             return TabAction::None;
         }
@@ -3464,22 +3643,15 @@ impl Tab {
         let tick_start = std::time::Instant::now();
         let image_anim_changed = self.advance_animated_images();
         let playing_media = self.has_playing_media();
-        // A continuous stream of wheel events must still allow network
-        // completions, timers and MediaSource appends to make progress.
-        let max_gap = 48;
-        if self.last_full_js_tick_at.is_none_or(|last| {
-            last.elapsed() >= std::time::Duration::from_millis(max_gap)
-        }) && (playing_media || self.is_loading() || self.js.as_ref().is_some_and(|js| js.has_pending_requests())) {
-            return self.tick(storage);
-        }
         // Drain completed network/image deliveries with a tight budget so
         // loaded images and subresources are never trapped in `self.rx`
-        // during scroll gestures.
+        // during scroll gestures, without ever falling back to an unbounded
+        // full `self.tick()` mid-scroll.
         self.drain_net_rx(
             storage,
             tick_start,
-            Some(4),
-            Some(tick_start + std::time::Duration::from_millis(4)),
+            Some(2),
+            Some(tick_start + std::time::Duration::from_millis(2)),
             &mut action,
         );
         if ferrum_js::Interrupt::requested() {
@@ -3488,6 +3660,18 @@ impl Tab {
         self.nearby_images();
         if let Some(js) = &mut self.js {
             js.flush_image_events();
+        }
+        self.flush_pending_passive_wheel(Some(2.0));
+        if self.is_loading()
+            || playing_media
+            || self.js.as_ref().is_some_and(|js| {
+                js.has_pending_requests()
+                    || js
+                        .next_timer_delay()
+                        .is_some_and(|d| d <= std::time::Duration::from_millis(60))
+            })
+        {
+            self.deferred_tick_work = true;
         }
         let was_non_video_dirty = self.needs_repaint && self.video_only_nodes.is_empty();
         let mut bump_epoch = false;
@@ -3507,14 +3691,14 @@ impl Tab {
             let _ = js.set_reduced_motion(self.reduced_motion);
 
             let old_fs_len = js.doc.fullscreen.len();
-            let before_dirty_gen = js.doc.dirty_generation;
+            let before_dirty_gen = js.doc.visual_generation;
             self.frames.with_children(js, JsRuntime::tick_scroll_frame);
 
             let canvas_changed = std::mem::take(&mut js.canvas_dirty);
             let anim_changed = js.animation_changed();
             scroll_dirty_media = js.take_dirty_media_nodes();
             let fs_changed = js.doc.fullscreen.len() != old_fs_len;
-            let dom_changed = js.doc.dirty_generation != before_dirty_gen;
+            let dom_changed = js.doc.visual_generation != before_dirty_gen;
             allow_scroll_overlay_only = !was_non_video_dirty
                 && scroll_dirty_media
                     .iter()
@@ -3534,7 +3718,9 @@ impl Tab {
             if canvas_changed || anim_changed || fs_changed || dom_changed {
                 self.video_only_nodes.clear();
                 self.needs_repaint = true;
-                bump_epoch = true;
+                if canvas_changed || fs_changed || dom_changed {
+                    bump_epoch = true;
+                }
             }
             storage.flush_local_storage();
             if std::mem::take(&mut js.dom_mutated) {
@@ -3602,6 +3788,11 @@ impl Tab {
                 }
             }
         }
+        if let Some(js) = &mut self.js
+            && js.has_pending_scroll_events()
+        {
+            js.with_scroll_budget(4.0, JsRuntime::flush_scroll_events);
+        }
         if bump_epoch || bump_epoch_media {
             self.bump_paint_epoch();
         }
@@ -3626,6 +3817,27 @@ impl Tab {
             for nid in dirty_media {
                 if !self.video_only_nodes.contains(&nid) {
                     self.video_only_nodes.push(nid);
+                }
+            }
+            self.needs_repaint = true;
+            false
+        } else if self.layout.is_some()
+            && !self.needs_style_and_layout
+            && let Some(js) = &self.js
+            && dirty_media.iter().all(|&n| {
+                js.doc
+                    .nodes
+                    .get(n.0)
+                    .is_some_and(|node| node.owner_doc == js.doc.root())
+            })
+        {
+            // Localize main-document `<video>` frame damage into `pending_hover_nodes`
+            // so retained `scroll_blit` shifts the page and repaints ONLY the video
+            // box + newly exposed strip instead of invalidating the entire viewport.
+            self.video_only_nodes.clear();
+            for nid in dirty_media {
+                if !self.pending_hover_nodes.contains(&nid) {
+                    self.pending_hover_nodes.push(nid);
                 }
             }
             self.needs_repaint = true;
@@ -3756,9 +3968,111 @@ impl Tab {
         {
             return false;
         }
-        let Some((layers,paint_only)) = js.animation_sample() else { return false; };
-        if !paint_only && js.view.cascade.has_sizes() {
-            return false;
+        let Some((layers, paint_only)) = js.animation_sample() else { return false; };
+        if layers.is_empty() {
+            js.acknowledge_animation();
+            return true;
+        }
+        // Check whether a paint-only animation update (including leaf/clipped
+        // `transform` animations and clipped `::before`/`::after` shimmers) can
+        // stay on localized damage rects without wiping `retained_scroll_bufs`.
+        let mut localized_anim_nodes: Option<Vec<NodeId>> = None;
+        let mut captured_old_rects: Vec<Vec<Rect>> = Vec::new();
+        if paint_only
+            && !self.retained_scroll_bufs.is_empty()
+            && self.pending_hover_nodes.len() + layers.len() <= 128
+            && layers.iter().all(|(&nid, new_st)| {
+                let Some(old_st) = self.styles.get(&nid) else {
+                    return false;
+                };
+                if old_st.filters.is_some()
+                    || new_st.filters.is_some()
+                    || !old_st.box_shadows.is_empty()
+                    || !new_st.box_shadows.is_empty()
+                {
+                    return false;
+                }
+                let pseudo_ok =
+                    |old_p: Option<&ComputedStyle>, new_p: Option<&ComputedStyle>| -> bool {
+                        if old_p == new_p {
+                            return true;
+                        }
+                        let (Some(op), Some(np)) = (old_p, new_p) else {
+                            return false;
+                        };
+                        if op.filters.is_some()
+                            || np.filters.is_some()
+                            || !op.box_shadows.is_empty()
+                            || !np.box_shadows.is_empty()
+                            || op.position == ferrum_css::Position::Fixed
+                            || np.position == ferrum_css::Position::Fixed
+                        {
+                            return false;
+                        }
+                        if !old_st.overflow_hidden
+                            || !new_st.overflow_hidden
+                            || old_st.overflow_x == ferrum_css::style::Overflow::Visible
+                            || old_st.overflow_y == ferrum_css::style::Overflow::Visible
+                            || !tree.node_clips_pseudo_children(nid)
+                        {
+                            return false;
+                        }
+                        if (op.position == ferrum_css::Position::Absolute
+                            || np.position == ferrum_css::Position::Absolute)
+                            && old_st.position == ferrum_css::Position::Static
+                            && !old_st.establishes_containing_block()
+                        {
+                            return false;
+                        }
+                        true
+                    };
+                if !pseudo_ok(old_st.before_block.as_deref(), new_st.before_block.as_deref())
+                    || !pseudo_ok(old_st.after_block.as_deref(), new_st.after_block.as_deref())
+                {
+                    return false;
+                }
+                if !old_st.transforms.active() && !new_st.transforms.active() {
+                    return true;
+                }
+                tree.node_is_leaf_or_clipped(nid)
+            })
+        {
+            let cur_elem = elem_scroll_snapshot(&self.elem_scroll_x, &self.elem_scroll_y);
+            let offsets = ScrollAxes {
+                x: &self.elem_scroll_x,
+                y: &self.elem_scroll_y,
+            };
+            let mut all_ok = true;
+            captured_old_rects.reserve(self.retained_scroll_bufs.len());
+            for entry in &self.retained_scroll_bufs {
+                if entry.elem_scroll != cur_elem {
+                    all_ok = false;
+                    break;
+                }
+                let entry_scale = f32::from_bits(entry.zoom_bits).max(0.1);
+                let sx = f32::from_bits(entry.scroll_x_bits) / entry_scale;
+                let sy = entry.scroll_y / entry_scale;
+                let mut rects = Vec::new();
+                for &nid in layers.keys() {
+                    match tree.node_viewport_rect(nid, sx, sy, Some(&offsets)) {
+                        Some(r) if r.width > 0.0 && r.height > 0.0 => rects.push(r),
+                        Some(_) => {}
+                        None => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_ok {
+                    break;
+                }
+                captured_old_rects.push(rects);
+            }
+            if all_ok {
+                localized_anim_nodes = Some(layers.keys().copied().collect());
+            } else {
+                captured_old_rects.clear();
+            }
         }
         // Release the script snapshot while updating the same allocations.
         js.view.layout = None;
@@ -3768,27 +4082,61 @@ impl Tab {
         } else {
             true
         };
-        Rc::make_mut(&mut self.styles).extend(layers);
         if !paint_only {
             // Geometry changes need a new box tree, but the unchanged DOM,
             // stylesheets, viewport and interaction still have the same cascade.
-            self.svg_cache.clear();
-            ferrum_layout::resolve_line_heights(Rc::make_mut(&mut self.styles), &mut js.fonts);
-            *tree=Rc::new(build_layout_tree(LayoutContext{
-                doc:&js.doc,styles:&self.styles,fonts:&mut js.fonts,images:&self.images,
+            // If `@container` sizes exist on the page, check whether this animation
+            // actually changed any container's `(w, h)` before triggering a cascade.
+            let mut next_styles = (*self.styles).clone();
+            next_styles.extend(layers);
+            ferrum_layout::resolve_line_heights(&mut next_styles, &mut js.fonts);
+            let next_tree = build_layout_tree(LayoutContext{
+                doc:&js.doc,styles:&next_styles,fonts:&mut js.fonts,images:&self.images,
                 viewport_w:(self.viewport_w/self.zoom).max(120.),
                 viewport_h:(self.viewport_h/self.zoom).max(120.),
-            }));
+            });
+            if js.view.cascade.has_sizes() && next_tree.container_sizes() != *js.view.cascade.sizes() {
+                js.view.cascade.update_sizes(next_tree.container_sizes());
+                js.view.styles = Rc::clone(&self.styles);
+                js.view.layout = Some(Rc::clone(tree));
+                return false;
+            }
+            self.styles = Rc::new(next_styles);
+            *tree = Rc::new(next_tree);
+        } else {
+            Rc::make_mut(&mut self.styles).extend(layers);
         }
         js.acknowledge_animation();
         if !paint_only || bounds_changed {
             view::publish(js, tree, &self.styles, &mut self.elem_scroll_x, &mut self.elem_scroll_y);
         } else {
-            js.view
-                .sync_paint_styles(Rc::clone(&self.styles), js.doc.dirty_generation);
+            js.view.sync_paint_styles(
+                Rc::clone(&self.styles),
+                js.doc.dirty_generation,
+                js.doc.visual_generation,
+            );
         }
         js.view.layout = Some(Rc::clone(tree));
-        self.bump_paint_epoch();
+        if let Some(anim_nodes) = localized_anim_nodes {
+            let new_styles_ptr = Rc::as_ptr(&self.styles) as usize;
+            let new_layout_ptr = Rc::as_ptr(tree) as usize;
+            for (entry, old_rects) in self
+                .retained_scroll_bufs
+                .iter_mut()
+                .zip(captured_old_rects.into_iter())
+            {
+                entry.styles_ptr = new_styles_ptr;
+                entry.layout_ptr = new_layout_ptr;
+                entry.pending_old_rects.extend(old_rects);
+            }
+            for nid in anim_nodes {
+                if !self.pending_hover_nodes.contains(&nid) {
+                    self.pending_hover_nodes.push(nid);
+                }
+            }
+        } else {
+            self.bump_paint_epoch();
+        }
         self.sync_rendered_image_animations(std::time::Instant::now());
         true
     }
@@ -4004,7 +4352,7 @@ impl Tab {
 
         let svg_changed = svg_affected
             && !self.svg_cache.is_empty()
-            && (self.svg_cache.keys().any(|&(svg_id, _, _)| {
+            && (self.svg_cache.keys().any(|&(svg_id, _, _, _)| {
                 let mut cur = Some(svg_id);
                 while let Some(c) = cur {
                     if changed.contains_key(&c) {
@@ -4057,6 +4405,7 @@ impl Tab {
         Rc::make_mut(&mut self.styles).extend(changed);
         if svg_changed {
             self.svg_cache.clear();
+            self.svg_cache_fingerprints.clear();
         }
         js.acknowledge_animation();
         js.view.styles = Rc::clone(&self.styles);
@@ -4114,10 +4463,10 @@ impl Tab {
             reduced_motion: js.reduced_motion,
         };
         let combined_sheets = js.view.sources.collect_at(&js.doc, self.js_enabled, js.csp.as_ref(), css_vp);
-        if combined_sheets.len() != self.stylesheets.len()
+        let sheets_changed = combined_sheets.len() != self.stylesheets.len()
             || combined_sheets.iter().zip(&self.stylesheets)
-                .any(|(sheet, (_, old))| !Rc::ptr_eq(sheet, old))
-        {
+                .any(|(sheet, (_, old))| !Rc::ptr_eq(sheet, old));
+        if sheets_changed {
             self.stylesheets.clear();
             self.stylesheets.extend(combined_sheets.iter().cloned().enumerate());
             self.has_hover_rules = Self::compute_stylesheets_use_hover(&self.stylesheets);
@@ -4125,9 +4474,15 @@ impl Tab {
         self.hover_style_dirty = false;
         self.hover_changed_nodes.clear();
 
-        // SVG cache keys include size but the cascade can change on hover,
-        // color-scheme changes and DOM mutations without resizing the image.
-        self.svg_cache.clear();
+        // Preserve rasterized inline `<svg>` cache across `ensure_layout` unless
+        // stylesheets or color-scheme changed; per-SVG DOM/style mutations are
+        // selectively pruned below once `self.styles` is updated (and `current_color`
+        // is part of the cache key).
+        if sheets_changed || self.svg_cache_dark_mode != self.dark_mode {
+            self.svg_cache.clear();
+            self.svg_cache_fingerprints.clear();
+            self.svg_cache_dark_mode = self.dark_mode;
+        }
         let mut measured = js.view.take_prepared(
             &js.doc, &combined_sheets, css_vp, &self.interaction,
         );
@@ -4141,6 +4496,23 @@ impl Tab {
             js.sample_animations(&mut styles, &combined_sheets);
             Rc::new(styles)
         };
+        if !self.svg_cache.is_empty() {
+            let mut live_svgs: HashSet<NodeId> = HashSet::with_capacity(self.svg_cache.len());
+            for &(svg_id, _, _, _) in self.svg_cache.keys() {
+                live_svgs.insert(svg_id);
+            }
+            let mut stale: HashSet<NodeId> = HashSet::new();
+            for svg_id in live_svgs {
+                let fp = svg_subtree_fingerprint(&js.doc, &self.styles, svg_id);
+                let prev = self.svg_cache_fingerprints.insert(svg_id, fp);
+                if prev != Some(fp) {
+                    stale.insert(svg_id);
+                }
+            }
+            if !stale.is_empty() {
+                self.svg_cache.retain(|&(svg_id, _, _, _), _| !stale.contains(&svg_id));
+            }
+        }
         let measured_faces = measured.as_ref().map(|_| js.fonts.web_faces().clone());
         let pending_font_fetches = self.font_set.resolve(
             js, &self.styles, &combined_sheets, css_vp, &self.resolve_base_url,
@@ -4857,8 +5229,12 @@ impl Tab {
                 js.focus_changed = false;
                 self.interaction.focused = js.focused_node_in_main_doc();
             }
+            self.video_only_nodes.clear();
             self.needs_style_and_layout = true;
             self.needs_repaint = true;
+        }
+        if ran_any {
+            self.bump_paint_epoch();
         }
     }
 
@@ -4917,6 +5293,35 @@ impl Tab {
             return w.wheel(vp_rect, screen_x, screen_y, dx, dy, mods);
         }
         let _ = self.scroll_at_inner(vp_rect, screen_x, screen_y, dx, dy, mods, true);
+    }
+
+    pub fn set_smooth_wheel_enabled(&mut self, enabled: bool) {
+        self.smooth_wheel_enabled = enabled;
+        if !enabled {
+            self.smooth_scroll.cancel();
+        }
+    }
+
+    pub fn has_active_smooth_scroll(&self) -> bool {
+        self.smooth_scroll.is_active()
+    }
+
+    /// Advances the 60 Hz smooth wheel animator by one integer-pixel vsync step
+    /// without firing duplicate `WheelEvent`s. Returns `true` if scroll moved.
+    pub fn advance_smooth_scroll(&mut self, now: std::time::Instant) -> bool {
+        if self.reduced_motion || !self.smooth_wheel_enabled {
+            self.smooth_scroll.cancel();
+            return false;
+        }
+        let Some((vp_rect, x, y, step_x, step_y)) = self.smooth_scroll.advance(now) else {
+            return false;
+        };
+        let outcome = self.scroll_at_inner(vp_rect, x, y, step_x, step_y, Modifiers::default(), false);
+        if outcome == ScrollOutcome::Unhandled {
+            self.smooth_scroll.cancel();
+            return false;
+        }
+        outcome == ScrollOutcome::Moved
     }
 
     pub(super) fn scroll_at_without_wheel(
@@ -5037,39 +5442,94 @@ impl Tab {
                 let zoom = self.zoom.max(0.1);
                 let client_x = (screen_x - vp_rect.x) / zoom;
                 let client_y = (screen_y - vp_rect.y) / zoom;
+                let offset_x = hit.map(|(_, ox, _)| ox).unwrap_or(client_x);
+                let offset_y = hit.map(|(_, _, oy)| oy).unwrap_or(client_y);
                 let target = hit
                     .map(|(node, _, _)| node)
                     .or_else(|| js.doc.body())
                     .or_else(|| js.doc.document_element());
-                let cancelled = dispatch_dom_event(
-                    js,
-                    target,
-                    DomEventInit {
-                        event_type: String::from("wheel"),
-                        client_x,
-                        client_y,
-                        offset_x: hit.map(|(_, ox, _)| ox).unwrap_or(client_x),
-                        offset_y: hit.map(|(_, _, oy)| oy).unwrap_or(client_y),
-                        buttons: self.mouse_buttons_mask,
-                        ctrl_key: mods.ctrl,
-                        shift_key: mods.shift,
-                        alt_key: mods.alt,
-                        delta_x: dx / zoom,
-                        delta_y: dy / zoom,
-                        delta_z: 0.0,
-                        delta_mode: 0,
-                        bubbles: true,
-                        cancelable: true,
-                        ..Default::default()
-                    },
-                );
-                if cancelled {
-                    return ScrollOutcome::Prevented;
+                if js.has_non_passive_wheel_listener(target) {
+                    let cancelled = dispatch_dom_event(
+                        js,
+                        target,
+                        DomEventInit {
+                            event_type: String::from("wheel"),
+                            client_x,
+                            client_y,
+                            offset_x,
+                            offset_y,
+                            buttons: self.mouse_buttons_mask,
+                            ctrl_key: mods.ctrl,
+                            shift_key: mods.shift,
+                            alt_key: mods.alt,
+                            delta_x: dx / zoom,
+                            delta_y: dy / zoom,
+                            delta_z: 0.0,
+                            delta_mode: 0,
+                            bubbles: true,
+                            cancelable: true,
+                            ..Default::default()
+                        },
+                    );
+                    if cancelled {
+                        self.smooth_scroll.cancel();
+                        return ScrollOutcome::Prevented;
+                    }
+                } else {
+                    // All wheel listeners on the hit path are passive (`preventDefault()`
+                    // is a no-op): apply native scroll immediately and coalesce passive
+                    // `wheel` delivery to one budgeted dispatch per frame.
+                    let can_merge = self
+                        .pending_passive_wheel
+                        .as_ref()
+                        .is_some_and(|p| p.mods == mods);
+                    if can_merge {
+                        if let Some(prev) = &mut self.pending_passive_wheel {
+                            prev.target = target;
+                            prev.client_x = client_x;
+                            prev.client_y = client_y;
+                            prev.offset_x = offset_x;
+                            prev.offset_y = offset_y;
+                            prev.buttons = self.mouse_buttons_mask;
+                            prev.delta_x += dx / zoom;
+                            prev.delta_y += dy / zoom;
+                        }
+                    } else {
+                        if self.pending_passive_wheel.is_some() {
+                            self.flush_pending_passive_wheel(Some(2.0));
+                        }
+                        self.pending_passive_wheel = Some(PendingPassiveWheel {
+                            target,
+                            client_x,
+                            client_y,
+                            offset_x,
+                            offset_y,
+                            buttons: self.mouse_buttons_mask,
+                            mods,
+                            delta_x: dx / zoom,
+                            delta_y: dy / zoom,
+                        });
+                    }
                 }
             }
             targets
         } else {
             None
+        };
+        let precomputed_targets = if dispatch_wheel
+            && self.smooth_wheel_enabled
+            && !self.reduced_motion
+            && dx == 0.0
+            && dy != 0.0
+        {
+            let (sx, sy) =
+                self.smooth_scroll
+                    .add(vp_rect, screen_x, screen_y, dx, dy, std::time::Instant::now());
+            dx = sx;
+            dy = sy;
+            None
+        } else {
+            precomputed_targets
         };
         if let Some(layout) = &self.layout {
             let targets = precomputed_targets.unwrap_or_else(|| {
@@ -5130,7 +5590,44 @@ impl Tab {
         if moved {
             ScrollOutcome::Moved
         } else {
+            if dispatch_wheel && self.smooth_wheel_enabled {
+                self.smooth_scroll.cancel();
+            }
             ScrollOutcome::Unhandled
+        }
+    }
+
+    fn flush_pending_passive_wheel(&mut self, budget_ms: Option<f64>) {
+        let Some(pw) = self.pending_passive_wheel.take() else {
+            return;
+        };
+        let Some(js) = &mut self.js else {
+            return;
+        };
+        let init = DomEventInit {
+            event_type: String::from("wheel"),
+            client_x: pw.client_x,
+            client_y: pw.client_y,
+            offset_x: pw.offset_x,
+            offset_y: pw.offset_y,
+            buttons: pw.buttons,
+            ctrl_key: pw.mods.ctrl,
+            shift_key: pw.mods.shift,
+            alt_key: pw.mods.alt,
+            delta_x: pw.delta_x,
+            delta_y: pw.delta_y,
+            delta_z: 0.0,
+            delta_mode: 0,
+            bubbles: true,
+            cancelable: true,
+            ..Default::default()
+        };
+        if let Some(budget) = budget_ms {
+            js.with_scroll_budget(budget, |rt| {
+                let _ = dispatch_dom_event(rt, pw.target, init);
+            });
+        } else {
+            let _ = dispatch_dom_event(js, pw.target, init);
         }
     }
 
@@ -5373,7 +5870,7 @@ impl Tab {
         let hover_dirty_nodes = std::mem::take(&mut self.pending_hover_nodes);
 
         if let (Some(js), Some(layout)) = (&mut self.js, &self.layout) {
-            let doc_dirty_gen = js.doc.dirty_generation;
+            let doc_dirty_gen = js.doc.visual_generation;
             let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
             let images_len = self.images.len();
             let fullscreen_len = js.doc.fullscreen.len();
@@ -5394,12 +5891,28 @@ impl Tab {
                 && (vp_rect.width - vp_w as f32).abs() < 1e-3
                 && (vp_rect.height - vp_h as f32).abs() < 1e-3;
 
+            let frames_offscreen_at = |sy_css: f32| -> bool {
+                self.frames.surfaces.is_empty()
+                    || self.frames.surfaces.keys().all(|&fid| {
+                        layout
+                            .node_viewport_rect(fid, self.scroll_x / scale, sy_css, Some(&offsets))
+                            .is_none_or(|r| {
+                                r.width <= 0.0
+                                    || r.height <= 0.0
+                                    || r.right() <= 0.0
+                                    || r.bottom() <= 0.0
+                                    || r.x >= layout.viewport_width
+                                    || r.y >= layout.viewport_height
+                            })
+                    })
+            };
+            let frames_offscreen_now = frames_offscreen_at(self.scroll_y / scale);
             let scroll_blit_eligible = effective_dirty.is_none()
                 && exact_vp
                 && prev_layout_ptr.is_some()
                 && prev_layout_ptr == cur_layout_ptr
                 && !self.has_fixed_bg
-                && self.frames.surfaces.is_empty()
+                && frames_offscreen_now
                 && self.search_matches.is_empty()
                 && self.sel_rects.is_empty()
                 && self.inspected_node.is_none()
@@ -5429,6 +5942,8 @@ impl Tab {
             };
             if let Some(slot_idx) = slot {
                 let old_scroll_y = self.retained_scroll_bufs[slot_idx].scroll_y;
+                let old_anim_rects =
+                    std::mem::take(&mut self.retained_scroll_bufs[slot_idx].pending_old_rects);
                 let raw_dy = self.scroll_y - old_scroll_y;
                 let cur_elem = elem_scroll_snapshot(&self.elem_scroll_x, &self.elem_scroll_y);
                 let elem_changed = cur_elem != self.retained_scroll_bufs[slot_idx].elem_scroll;
@@ -5467,13 +5982,29 @@ impl Tab {
                     };
                 let vp_area = (vp_w as u64) * (vp_h as u64);
 
-                if dy == 0 && !hover_dirty_nodes.is_empty() && raw_dy.abs() < 1e-3 && !elem_changed {
-                    // Localized pure-hover clipped repaint (<2 ms on Wikipedia) without
-                    // disturbing `retained_scroll_bufs`.
-                    let mut dirty_rects: Vec<Rect> = Vec::with_capacity(hover_dirty_nodes.len());
+                if dy == 0
+                    && (!hover_dirty_nodes.is_empty() || !old_anim_rects.is_empty())
+                    && raw_dy.abs() < 1e-3
+                    && !elem_changed
+                {
+                    // Localized pure-hover / localized paint-only animation clipped repaint
+                    // without disturbing `retained_scroll_bufs`.
+                    let mut dirty_rects: Vec<Rect> =
+                        Vec::with_capacity(hover_dirty_nodes.len() + old_anim_rects.len());
                     let mut all_resolved = true;
                     let sx = self.scroll_x / scale;
                     let sy = self.scroll_y / scale;
+                    for &or in &old_anim_rects {
+                        if or.width > 0.0 && or.height > 0.0 {
+                            push_clamped(
+                                &mut dirty_rects,
+                                vp_rect.x + or.x * scale - 6.0,
+                                vp_rect.y + or.y * scale - 6.0,
+                                vp_rect.x + or.right() * scale + 6.0,
+                                vp_rect.y + or.bottom() * scale + 6.0,
+                            );
+                        }
+                    }
                     for &nid in &hover_dirty_nodes {
                         if let Some(vr) = layout.node_viewport_rect(nid, sx, sy, Some(&offsets)) {
                             if vr.width > 0.0 && vr.height > 0.0 {
@@ -5523,6 +6054,12 @@ impl Tab {
                                     Some(dr),
                                 );
                             }
+                            record_svg_fingerprints(
+                                &js.doc,
+                                &self.styles,
+                                &self.svg_cache,
+                                &mut self.svg_cache_fingerprints,
+                            );
                             js.record_paint();
                             self.scroll_blit_hits += 1;
                             return false;
@@ -5530,9 +6067,9 @@ impl Tab {
                     }
                 } else if dy == 0 && raw_dy.abs() < 1e-3 && elem_changed {
                     // Inner (overflow:auto/scroll) container scrolled without moving
-                    // the document: repaint only the container's scrollport rect
-                    // clipped into the clean retained buffer (no full-page repaint
-                    // and no layout recomputation).
+                    // the document: use `painter.scroll_rect_y` inside the scrollport
+                    // when eligible for a pure vertical inner scroll, or fall back to
+                    // clipped scrollport repaint (no full-page repaint and no reflow).
                     let sx = self.scroll_x / scale;
                     let sy = self.scroll_y / scale;
                     let mut dirty_rects: Vec<Rect> = Vec::new();
@@ -5549,6 +6086,309 @@ impl Tab {
                         if cur_elem.binary_search_by_key(&id.0, |v| v.0.0).is_err() {
                             changed_ids.push(id);
                         }
+                    }
+                    let mut inner_blit_done = false;
+                    if changed_ids.len() == 1
+                        && let Some(new_plan) = layout.scroll_blit_fixed_plan(sx, sy, Some(&offsets))
+                    {
+                        let id = changed_ids[0];
+                        let (old_x, old_y) = previous
+                            .binary_search_by_key(&id.0, |v| v.0.0)
+                            .ok()
+                            .map(|i| (previous[i].1, previous[i].2))
+                            .unwrap_or((0.0, 0.0));
+                        let (new_x, new_y) = cur_elem
+                            .binary_search_by_key(&id.0, |v| v.0.0)
+                            .ok()
+                            .map(|i| (cur_elem[i].1, cur_elem[i].2))
+                            .unwrap_or((0.0, 0.0));
+                        let raw_inner_dx = new_x - old_x;
+                        let raw_inner_dy_px = (new_y - old_y) * scale;
+                        let inner_dy = raw_inner_dy_px.round() as i32;
+                        if raw_inner_dx.abs() < 1e-3
+                            && inner_dy != 0
+                            && (raw_inner_dy_px - inner_dy as f32).abs() < 1e-3
+                            && let Some(spec) =
+                                layout.inner_scroll_blit_spec(id, sx, sy, Some(&offsets))
+                        {
+                            let fx0 = vp_rect.x + spec.port_rect.x * scale;
+                            let fy0 = vp_rect.y + spec.port_rect.y * scale;
+                            let fx1 = vp_rect.x + spec.port_rect.right() * scale;
+                            let fy1 = vp_rect.y + spec.port_rect.bottom() * scale;
+                            let px0 = fx0.ceil().max(vp_rect.x) as i32;
+                            let py0 = fy0.ceil().max(vp_rect.y) as i32;
+                            let px1 = fx1.floor().min(vp_rect.right()) as i32;
+                            let py1 = fy1.floor().min(vp_rect.bottom()) as i32;
+                            let top_r = (spec.top_radius * scale).ceil() as i32;
+                            let bot_r = (spec.bottom_radius * scale).ceil() as i32;
+                            let sy0 = py0 + top_r;
+                            let mut sy1 = py1 - bot_r;
+                            let mut sx1 = px1;
+                            // Exclude overlay scrollbar strips from `scroll_rect_y` so
+                            // shifting never drags the translucent thumb across content,
+                            // and repaint the narrow scrollbar strips at the new offset.
+                            let vbar_strip = if spec.has_vertical_scrollbar {
+                                let vbar_x =
+                                    (vp_rect.x + spec.unclipped_right * scale - 11.0).floor() as i32;
+                                if vbar_x < sx1 {
+                                    sx1 = vbar_x.max(px0);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            let hbar_strip = if spec.has_horizontal_scrollbar {
+                                let hbar_y =
+                                    (vp_rect.y + spec.unclipped_bottom * scale - 11.0).floor() as i32;
+                                if hbar_y < sy1 {
+                                    sy1 = hbar_y.max(sy0);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            let sw = sx1 - px0;
+                            let sh = sy1 - sy0;
+                            if sw >= 16
+                                && sh >= 16
+                                && inner_dy.abs() <= (sh * 3) / 4
+                                && px0 >= vp_x
+                                && sx1 <= vp_x + vp_w
+                                && sy0 >= vp_y
+                                && sy1 <= vp_y + vp_h
+                            {
+                                let mut inner_dirty: Vec<Rect> = Vec::new();
+                                let push_in = |list: &mut Vec<Rect>,
+                                               x0: f32,
+                                               y0: f32,
+                                               x1: f32,
+                                               y1: f32,
+                                               bx0: f32,
+                                               by0: f32,
+                                               bx1: f32,
+                                               by1: f32| {
+                                    let cx0 = x0.floor().max(bx0);
+                                    let cy0 = y0.floor().max(by0);
+                                    let cx1 = x1.ceil().min(bx1);
+                                    let cy1 = y1.ceil().min(by1);
+                                    if cx1 > cx0 && cy1 > cy0 {
+                                        list.push(Rect {
+                                            x: cx0,
+                                            y: cy0,
+                                            width: cx1 - cx0,
+                                            height: cy1 - cy0,
+                                        });
+                                    }
+                                };
+                                // 1. Newly exposed strip inside the shifted scrollport interior.
+                                if inner_dy > 0 {
+                                    push_in(
+                                        &mut inner_dirty,
+                                        px0 as f32,
+                                        sy1 as f32 - inner_dy as f32 - 2.0,
+                                        sx1 as f32,
+                                        sy1 as f32,
+                                        px0 as f32,
+                                        sy0 as f32,
+                                        sx1 as f32,
+                                        sy1 as f32,
+                                    );
+                                } else {
+                                    push_in(
+                                        &mut inner_dirty,
+                                        px0 as f32,
+                                        sy0 as f32,
+                                        sx1 as f32,
+                                        sy0 as f32 + (-inner_dy) as f32 + 2.0,
+                                        px0 as f32,
+                                        sy0 as f32,
+                                        sx1 as f32,
+                                        sy1 as f32,
+                                    );
+                                }
+                                // 2. Overlay scrollbar strips excluded from `scroll_rect_y`.
+                                if vbar_strip {
+                                    push_clamped(
+                                        &mut inner_dirty,
+                                        sx1 as f32 - 1.0,
+                                        fy0 - 2.0,
+                                        fx1 + 2.0,
+                                        fy1 + 2.0,
+                                    );
+                                }
+                                if hbar_strip {
+                                    push_clamped(
+                                        &mut inner_dirty,
+                                        fx0 - 2.0,
+                                        sy1 as f32 - 1.0,
+                                        fx1 + 2.0,
+                                        fy1 + 2.0,
+                                    );
+                                }
+                                // 3. Rounded corner bands and any fractional edge seams.
+                                if top_r > 0 || (fy0 - py0 as f32).abs() > 1e-3 {
+                                    push_clamped(
+                                        &mut inner_dirty,
+                                        fx0 - 2.0,
+                                        fy0 - 2.0,
+                                        fx1 + 2.0,
+                                        sy0 as f32 + 2.0,
+                                    );
+                                }
+                                if bot_r > 0 || (fy1 - py1 as f32).abs() > 1e-3 {
+                                    push_clamped(
+                                        &mut inner_dirty,
+                                        fx0 - 2.0,
+                                        (py1 - bot_r) as f32 - 2.0,
+                                        fx1 + 2.0,
+                                        fy1 + 2.0,
+                                    );
+                                }
+                                if (fx0 - px0 as f32).abs() > 1e-3 {
+                                    push_clamped(
+                                        &mut inner_dirty,
+                                        fx0 - 2.0,
+                                        fy0 - 2.0,
+                                        px0 as f32 + 2.0,
+                                        fy1 + 2.0,
+                                    );
+                                }
+                                if !vbar_strip && (fx1 - px1 as f32).abs() > 1e-3 {
+                                    push_clamped(
+                                        &mut inner_dirty,
+                                        px1 as f32 - 2.0,
+                                        fy0 - 2.0,
+                                        fx1 + 2.0,
+                                        fy1 + 2.0,
+                                    );
+                                }
+                                // 4. Fixed/sticky overlays intersecting the inner scrollport.
+                                for old_r in &self.retained_scroll_bufs[slot_idx].fixed_sticky_rects
+                                {
+                                    push_in(
+                                        &mut inner_dirty,
+                                        vp_rect.x + old_r.x * scale - 2.0,
+                                        vp_rect.y + old_r.y * scale - inner_dy as f32 - 2.0,
+                                        vp_rect.x + old_r.right() * scale + 2.0,
+                                        vp_rect.y + old_r.bottom() * scale - inner_dy as f32 + 2.0,
+                                        px0 as f32,
+                                        sy0 as f32,
+                                        sx1 as f32,
+                                        sy1 as f32,
+                                    );
+                                }
+                                for new_r in &new_plan.overlay_rects {
+                                    push_in(
+                                        &mut inner_dirty,
+                                        vp_rect.x + new_r.x * scale - 2.0,
+                                        vp_rect.y + new_r.y * scale - 2.0,
+                                        vp_rect.x + new_r.right() * scale + 2.0,
+                                        vp_rect.y + new_r.bottom() * scale + 2.0,
+                                        px0 as f32,
+                                        py0 as f32,
+                                        px1 as f32,
+                                        py1 as f32,
+                                    );
+                                }
+                                // 4. Localized damage nodes and prior animated transform rects.
+                                for &or in &old_anim_rects {
+                                    if or.width > 0.0 && or.height > 0.0 {
+                                        push_clamped(
+                                            &mut inner_dirty,
+                                            vp_rect.x + or.x * scale - 6.0,
+                                            vp_rect.y + or.y * scale - 6.0,
+                                            vp_rect.x + or.right() * scale + 6.0,
+                                            vp_rect.y + or.bottom() * scale + 6.0,
+                                        );
+                                    }
+                                }
+                                let mut inner_hover_ok = true;
+                                for &nid in &hover_dirty_nodes {
+                                    match layout.node_viewport_rect(nid, sx, sy, Some(&offsets)) {
+                                        Some(vr) if vr.width > 0.0 && vr.height > 0.0 => {
+                                            push_clamped(
+                                                &mut inner_dirty,
+                                                vp_rect.x + vr.x * scale - 6.0,
+                                                vp_rect.y + vr.y * scale - 6.0,
+                                                vp_rect.x + vr.right() * scale + 6.0,
+                                                vp_rect.y + vr.bottom() * scale + 6.0,
+                                            );
+                                        }
+                                        Some(_) => {}
+                                        None => {
+                                            inner_hover_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if inner_hover_ok {
+                                    let merged = merge_dirty_rects(inner_dirty);
+                                    let port_area = ((px1 - px0) as u64) * ((py1 - py0) as u64);
+                                    let dirty_area: u64 = merged
+                                        .iter()
+                                        .map(|r| (r.width.ceil() as u64) * (r.height.ceil() as u64))
+                                        .sum();
+                                    if !merged.is_empty() && dirty_area * 4 <= port_area * 3 {
+                                        painter.scroll_rect_y(
+                                            px0 as usize,
+                                            sy0 as usize,
+                                            sw as usize,
+                                            sh as usize,
+                                            inner_dy as isize,
+                                        );
+                                        for dr in merged {
+                                            paint_with_sprites(
+                                                Some(&self.svg_sprites),
+                                                painter,
+                                                &mut js.fonts,
+                                                PaintWebpageParams {
+                                                    doc: &js.doc,
+                                                    layout,
+                                                    styles: &self.styles,
+                                                    images: &self.images,
+                                                    svg_cache: &mut self.svg_cache,
+                                                    frame_surfaces: Some(&self.frames.surfaces),
+                                                    viewport_rect: vp_rect,
+                                                    scroll_x: self.scroll_x,
+                                                    scroll_y: self.scroll_y,
+                                                    zoom: self.zoom,
+                                                    focused_node: self.interaction.focused,
+                                                    caret_visible: eff_caret,
+                                                    search_matches: &self.search_matches,
+                                                    active_match_idx: self.active_match,
+                                                    selection_rects: &self.sel_rects,
+                                                    inspected_node: self.inspected_node,
+                                                    elem_scroll_y: Some(&offsets),
+                                                },
+                                                Some(dr),
+                                            );
+                                        }
+                                        self.retained_scroll_bufs[slot_idx].elem_scroll =
+                                            cur_elem.clone();
+                                        self.retained_scroll_bufs[slot_idx].scroll_subrect =
+                                            new_plan.scroll_subrect;
+                                        self.retained_scroll_bufs[slot_idx].fixed_sticky_rects =
+                                            new_plan.overlay_rects;
+                                        record_svg_fingerprints(
+                                            &js.doc,
+                                            &self.styles,
+                                            &self.svg_cache,
+                                            &mut self.svg_cache_fingerprints,
+                                        );
+                                        js.record_paint();
+                                        self.scroll_blit_hits += 1;
+                                        inner_blit_done = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if inner_blit_done {
+                        return false;
                     }
                     for &id in &changed_ids {
                         match layout.scrollport_viewport_rect(id, sx, sy, Some(&offsets)) {
@@ -5567,6 +6407,17 @@ impl Tab {
                         }
                     }
                     if all_resolved {
+                        for &or in &old_anim_rects {
+                            if or.width > 0.0 && or.height > 0.0 {
+                                push_clamped(
+                                    &mut dirty_rects,
+                                    vp_rect.x + or.x * scale - 6.0,
+                                    vp_rect.y + or.y * scale - 6.0,
+                                    vp_rect.x + or.right() * scale + 6.0,
+                                    vp_rect.y + or.bottom() * scale + 6.0,
+                                );
+                            }
+                        }
                         for &nid in &hover_dirty_nodes {
                             match layout.node_viewport_rect(nid, sx, sy, Some(&offsets)) {
                                 Some(vr) if vr.width > 0.0 && vr.height > 0.0 => push_clamped(
@@ -5613,151 +6464,237 @@ impl Tab {
                             );
                         }
                         self.retained_scroll_bufs[slot_idx].elem_scroll = cur_elem.clone();
-                        if let Some(fs) = layout.fixed_and_sticky_viewport_rects(
+                        if let Some(plan) = layout.scroll_blit_fixed_plan(
                             self.scroll_x / scale,
                             self.scroll_y / scale,
                             Some(&offsets),
                         ) {
-                            self.retained_scroll_bufs[slot_idx].fixed_sticky_rects = fs;
+                            self.retained_scroll_bufs[slot_idx].scroll_subrect = plan.scroll_subrect;
+                            self.retained_scroll_bufs[slot_idx].fixed_sticky_rects = plan.overlay_rects;
                         }
+                        record_svg_fingerprints(
+                            &js.doc,
+                            &self.styles,
+                            &self.svg_cache,
+                            &mut self.svg_cache_fingerprints,
+                        );
                         js.record_paint();
                         self.scroll_blit_hits += 1;
                         return false;
                     }
                 } else if dy != 0
                     && !elem_changed
+                    && frames_offscreen_at(old_scroll_y / scale)
                     && video_matches_scroll
                     && dy.abs() <= max_shift
                     && (raw_dy - dy as f32).abs() < 1e-3
-                    && let Some(new_fs) = layout.fixed_and_sticky_viewport_rects(
+                    && let Some(new_plan) = layout.scroll_blit_fixed_plan(
                         self.scroll_x / scale,
                         self.scroll_y / scale,
                         Some(&offsets),
                     )
                 {
-                    let mut dirty_rects: Vec<Rect> = Vec::with_capacity(
-                        1 + self.retained_scroll_bufs[slot_idx].fixed_sticky_rects.len()
-                            + new_fs.len()
-                            + hover_dirty_nodes.len() * 2,
-                    );
-                    // 1. Newly exposed scroll strip (+2 px inward margin for AA seams).
-                    if dy > 0 {
-                        push_clamped(
-                            &mut dirty_rects,
-                            vp_rect.x,
-                            vp_rect.bottom() - dy as f32 - 2.0,
-                            vp_rect.right(),
-                            vp_rect.bottom(),
-                        );
+                    // Trim stationary opaque edge-pinned `position: fixed` bars (e.g.
+                    // top navbar + left sidebar) out of `painter.scroll_rect_y` so ONLY
+                    // the scrollable content sub-rect shifts and ONLY newly exposed
+                    // content + any non-trimmed overlays repaint!
+                    let same_subrect =
+                        self.retained_scroll_bufs[slot_idx].scroll_subrect == new_plan.scroll_subrect;
+                    let (sub_x0, sub_y0, sub_x1, sub_y1) = if same_subrect {
+                        let sr = new_plan.scroll_subrect;
+                        let x0 = (vp_rect.x + sr.x * scale).ceil().max(vp_rect.x) as i32;
+                        let y0 = (vp_rect.y + sr.y * scale).ceil().max(vp_rect.y) as i32;
+                        let x1 = (vp_rect.x + sr.right() * scale).floor().min(vp_rect.right()) as i32;
+                        let y1 = (vp_rect.y + sr.bottom() * scale).floor().min(vp_rect.bottom()) as i32;
+                        if x1 - x0 >= 32 && y1 - y0 >= 32 {
+                            (x0, y0, x1, y1)
+                        } else {
+                            (vp_x, vp_y, vp_x + vp_w, vp_y + vp_h)
+                        }
                     } else {
-                        push_clamped(
-                            &mut dirty_rects,
-                            vp_rect.x,
-                            vp_rect.y,
-                            vp_rect.right(),
-                            vp_rect.y + (-dy) as f32 + 2.0,
-                        );
-                    }
-                    // 2. Shifted ghosts of prior fixed/sticky overlays.
-                    for old_r in &self.retained_scroll_bufs[slot_idx].fixed_sticky_rects {
-                        push_clamped(
-                            &mut dirty_rects,
-                            vp_rect.x + old_r.x * scale,
-                            vp_rect.y + old_r.y * scale - dy as f32,
-                            vp_rect.x + old_r.right() * scale,
-                            vp_rect.y + old_r.bottom() * scale - dy as f32,
-                        );
-                    }
-                    // 3. New positions of fixed/sticky overlays.
-                    for new_r in &new_fs {
-                        push_clamped(
-                            &mut dirty_rects,
-                            vp_rect.x + new_r.x * scale,
-                            vp_rect.y + new_r.y * scale,
-                            vp_rect.x + new_r.right() * scale,
-                            vp_rect.y + new_r.bottom() * scale,
-                        );
-                    }
-                    // 4. Any localized hover-style nodes changed alongside the scroll.
-                    let mut hover_ok = true;
-                    if !hover_dirty_nodes.is_empty() {
-                        let sx = self.scroll_x / scale;
-                        let old_sy = old_scroll_y / scale;
-                        let new_sy = self.scroll_y / scale;
-                        for &nid in &hover_dirty_nodes {
-                            if let (Some(or), Some(nr)) = (
-                                layout.node_viewport_rect(nid, sx, old_sy, None),
-                                layout.node_viewport_rect(nid, sx, new_sy, None),
-                            ) {
-                                if or.width > 0.0 && or.height > 0.0 {
-                                    push_clamped(
-                                        &mut dirty_rects,
-                                        vp_rect.x + or.x * scale - 6.0,
-                                        vp_rect.y + or.y * scale - dy as f32 - 6.0,
-                                        vp_rect.x + or.right() * scale + 6.0,
-                                        vp_rect.y + or.bottom() * scale - dy as f32 + 6.0,
-                                    );
+                        (vp_x, vp_y, vp_x + vp_w, vp_y + vp_h)
+                    };
+                    let sub_w = sub_x1 - sub_x0;
+                    let sub_h = sub_y1 - sub_y0;
+                    let sub_max_shift = (sub_h * 3) / 4;
+                    if dy.abs() <= sub_max_shift {
+                        let sub_x0_f = sub_x0 as f32;
+                        let sub_y0_f = sub_y0 as f32;
+                        let sub_x1_f = sub_x1 as f32;
+                        let sub_y1_f = sub_y1 as f32;
+                        let push_clamped_sub =
+                            |list: &mut Vec<Rect>, x0: f32, y0: f32, x1: f32, y1: f32| {
+                                let cx0 = x0.floor().max(sub_x0_f);
+                                let cy0 = y0.floor().max(sub_y0_f);
+                                let cx1 = x1.ceil().min(sub_x1_f);
+                                let cy1 = y1.ceil().min(sub_y1_f);
+                                if cx1 > cx0 && cy1 > cy0 {
+                                    list.push(Rect {
+                                        x: cx0,
+                                        y: cy0,
+                                        width: cx1 - cx0,
+                                        height: cy1 - cy0,
+                                    });
                                 }
-                                if nr.width > 0.0 && nr.height > 0.0 {
-                                    push_clamped(
-                                        &mut dirty_rects,
-                                        vp_rect.x + nr.x * scale - 6.0,
-                                        vp_rect.y + nr.y * scale - 6.0,
-                                        vp_rect.x + nr.right() * scale + 6.0,
-                                        vp_rect.y + nr.bottom() * scale + 6.0,
-                                    );
+                            };
+                        let mut dirty_rects: Vec<Rect> = Vec::with_capacity(
+                            1 + self.retained_scroll_bufs[slot_idx].fixed_sticky_rects.len()
+                                + new_plan.overlay_rects.len()
+                                + hover_dirty_nodes.len() * 2,
+                        );
+                        // 1. Newly exposed scroll strip inside the shifted sub-rect (+2 px AA seam).
+                        if dy > 0 {
+                            push_clamped_sub(
+                                &mut dirty_rects,
+                                sub_x0_f,
+                                sub_y1_f - dy as f32 - 2.0,
+                                sub_x1_f,
+                                sub_y1_f,
+                            );
+                        } else {
+                            push_clamped_sub(
+                                &mut dirty_rects,
+                                sub_x0_f,
+                                sub_y0_f,
+                                sub_x1_f,
+                                sub_y0_f + (-dy) as f32 + 2.0,
+                            );
+                        }
+                        // 2. Shifted ghosts of prior fixed/sticky overlays that intersect the shifted sub-rect.
+                        for old_r in &self.retained_scroll_bufs[slot_idx].fixed_sticky_rects {
+                            push_clamped_sub(
+                                &mut dirty_rects,
+                                vp_rect.x + old_r.x * scale,
+                                vp_rect.y + old_r.y * scale - dy as f32,
+                                vp_rect.x + old_r.right() * scale,
+                                vp_rect.y + old_r.bottom() * scale - dy as f32,
+                            );
+                        }
+                        // 3. New positions of fixed/sticky overlays that intersect the shifted sub-rect.
+                        for new_r in &new_plan.overlay_rects {
+                            push_clamped_sub(
+                                &mut dirty_rects,
+                                vp_rect.x + new_r.x * scale,
+                                vp_rect.y + new_r.y * scale,
+                                vp_rect.x + new_r.right() * scale,
+                                vp_rect.y + new_r.bottom() * scale,
+                            );
+                        }
+                        // 4. Localized damage nodes (hover, paint-only & leaf-transform
+                        //    animations, decoded images, video frames).
+                        let has_trimmed_bars = sub_x0 != vp_x
+                            || sub_y0 != vp_y
+                            || sub_x1 != vp_x + vp_w
+                            || sub_y1 != vp_y + vp_h;
+                        let push_old_damage = |list: &mut Vec<Rect>, or: Rect| {
+                            if or.width <= 0.0 || or.height <= 0.0 {
+                                return;
+                            }
+                            let ox0 = vp_rect.x + or.x * scale - 6.0;
+                            let oy0 = vp_rect.y + or.y * scale - 6.0;
+                            let ox1 = vp_rect.x + or.right() * scale + 6.0;
+                            let oy1 = vp_rect.y + or.bottom() * scale + 6.0;
+                            push_clamped_sub(
+                                list,
+                                ox0,
+                                oy0 - dy as f32,
+                                ox1,
+                                oy1 - dy as f32,
+                            );
+                            if has_trimmed_bars
+                                && (ox0 < sub_x0_f
+                                    || oy0 < sub_y0_f
+                                    || ox1 > sub_x1_f
+                                    || oy1 > sub_y1_f)
+                            {
+                                push_clamped(list, ox0, oy0, ox1, oy1);
+                            }
+                        };
+                        for &or in &old_anim_rects {
+                            push_old_damage(&mut dirty_rects, or);
+                        }
+                        let mut hover_ok = true;
+                        if !hover_dirty_nodes.is_empty() {
+                            let sx = self.scroll_x / scale;
+                            let old_sy = old_scroll_y / scale;
+                            let new_sy = self.scroll_y / scale;
+                            for &nid in &hover_dirty_nodes {
+                                if let (Some(or), Some(nr)) = (
+                                    layout.node_viewport_rect(nid, sx, old_sy, Some(&offsets)),
+                                    layout.node_viewport_rect(nid, sx, new_sy, Some(&offsets)),
+                                ) {
+                                    push_old_damage(&mut dirty_rects, or);
+                                    if nr.width > 0.0 && nr.height > 0.0 {
+                                        push_clamped(
+                                            &mut dirty_rects,
+                                            vp_rect.x + nr.x * scale - 6.0,
+                                            vp_rect.y + nr.y * scale - 6.0,
+                                            vp_rect.x + nr.right() * scale + 6.0,
+                                            vp_rect.y + nr.bottom() * scale + 6.0,
+                                        );
+                                    }
+                                } else {
+                                    hover_ok = false;
+                                    break;
                                 }
-                            } else {
-                                hover_ok = false;
-                                break;
                             }
                         }
-                    }
-                    if hover_ok {
-                        let merged = merge_dirty_rects(dirty_rects);
-                        let dirty_area: u64 = merged
-                            .iter()
-                            .map(|r| (r.width.ceil() as u64) * (r.height.ceil() as u64))
-                            .sum();
-                        if !merged.is_empty() && dirty_area * 4 <= vp_area * 3 {
-                            painter.scroll_rect_y(
-                                vp_x as usize,
-                                vp_y as usize,
-                                vp_w as usize,
-                                vp_h as usize,
-                                dy as isize,
-                            );
-                            for dr in merged {
-                                paint_with_sprites(Some(&self.svg_sprites),
-                                    painter,
-                                    &mut js.fonts,
-                                    PaintWebpageParams {
-                                        doc: &js.doc,
-                                        layout,
-                                        styles: &self.styles,
-                                        images: &self.images,
-                                        svg_cache: &mut self.svg_cache,
-                                        frame_surfaces: Some(&self.frames.surfaces),
-                                        viewport_rect: vp_rect,
-                                        scroll_x: self.scroll_x,
-                                        scroll_y: self.scroll_y,
-                                        zoom: self.zoom,
-                                        focused_node: self.interaction.focused,
-                                        caret_visible: eff_caret,
-                                        search_matches: &self.search_matches,
-                                        active_match_idx: self.active_match,
-                                        selection_rects: &self.sel_rects,
-                                        inspected_node: self.inspected_node,
-                                        elem_scroll_y: Some(&offsets),
-                                    },
-                                    Some(dr),
+                        if hover_ok {
+                            let merged = merge_dirty_rects(dirty_rects);
+                            let dirty_area: u64 = merged
+                                .iter()
+                                .map(|r| (r.width.ceil() as u64) * (r.height.ceil() as u64))
+                                .sum();
+                            if !merged.is_empty() && dirty_area * 4 <= vp_area * 3 {
+                                painter.scroll_rect_y(
+                                    sub_x0 as usize,
+                                    sub_y0 as usize,
+                                    sub_w as usize,
+                                    sub_h as usize,
+                                    dy as isize,
                                 );
+                                for dr in merged {
+                                    paint_with_sprites(
+                                        Some(&self.svg_sprites),
+                                        painter,
+                                        &mut js.fonts,
+                                        PaintWebpageParams {
+                                            doc: &js.doc,
+                                            layout,
+                                            styles: &self.styles,
+                                            images: &self.images,
+                                            svg_cache: &mut self.svg_cache,
+                                            frame_surfaces: Some(&self.frames.surfaces),
+                                            viewport_rect: vp_rect,
+                                            scroll_x: self.scroll_x,
+                                            scroll_y: self.scroll_y,
+                                            zoom: self.zoom,
+                                            focused_node: self.interaction.focused,
+                                            caret_visible: eff_caret,
+                                            search_matches: &self.search_matches,
+                                            active_match_idx: self.active_match,
+                                            selection_rects: &self.sel_rects,
+                                            inspected_node: self.inspected_node,
+                                            elem_scroll_y: Some(&offsets),
+                                        },
+                                        Some(dr),
+                                    );
+                                }
+                                self.retained_scroll_bufs[slot_idx].scroll_y = self.scroll_y;
+                                self.retained_scroll_bufs[slot_idx].scroll_subrect =
+                                    new_plan.scroll_subrect;
+                                self.retained_scroll_bufs[slot_idx].fixed_sticky_rects =
+                                    new_plan.overlay_rects;
+                                record_svg_fingerprints(
+                                    &js.doc,
+                                    &self.styles,
+                                    &self.svg_cache,
+                                    &mut self.svg_cache_fingerprints,
+                                );
+                                js.record_paint();
+                                self.scroll_blit_hits += 1;
+                                return false;
                             }
-                            self.retained_scroll_bufs[slot_idx].scroll_y = self.scroll_y;
-                            self.retained_scroll_bufs[slot_idx].fixed_sticky_rects = new_fs;
-                            js.record_paint();
-                            self.scroll_blit_hits += 1;
-                            return false;
                         }
                     }
                 }
@@ -5804,18 +6741,24 @@ impl Tab {
             {
                 paint_select_popup(painter, fonts, popup, &geom, vp_rect, self.zoom);
             }
+            record_svg_fingerprints(
+                &js.doc,
+                &self.styles,
+                &self.svg_cache,
+                &mut self.svg_cache_fingerprints,
+            );
             js.record_paint();
 
             // Record clean retained scroll state for this buffer slot after full paint.
             if effective_dirty.is_none()
                 && exact_vp
                 && !self.has_fixed_bg
-                && self.frames.surfaces.is_empty()
+                && frames_offscreen_now
                 && self.search_matches.is_empty()
                 && self.sel_rects.is_empty()
                 && self.inspected_node.is_none()
                 && self.select_popup.is_none()
-                && let Some(fs_rects) = layout.fixed_and_sticky_viewport_rects(
+                && let Some(plan) = layout.scroll_blit_fixed_plan(
                     self.scroll_x / scale,
                     self.scroll_y / scale,
                     Some(&offsets),
@@ -5833,7 +6776,7 @@ impl Tab {
                     layout_ptr: cur_layout_ptr.unwrap(),
                     styles_ptr,
                     paint_epoch: self.paint_epoch,
-                    doc_dirty_gen: js.doc.dirty_generation,
+                    doc_dirty_gen: js.doc.visual_generation,
                     images_len: self.images.len(),
                     fullscreen_len: js.doc.fullscreen.len(),
                     focused_hash,
@@ -5844,7 +6787,9 @@ impl Tab {
                     scroll_x_bits: self.scroll_x.to_bits(),
                     scroll_y: self.scroll_y,
                     elem_scroll: elem_scroll_snapshot(&self.elem_scroll_x, &self.elem_scroll_y),
-                    fixed_sticky_rects: fs_rects,
+                    scroll_subrect: plan.scroll_subrect,
+                    fixed_sticky_rects: plan.overlay_rects,
+                    pending_old_rects: Vec::new(),
                 };
                 if let Some(pos) = self
                     .retained_scroll_bufs
@@ -7639,9 +8584,123 @@ impl Tab {
     }
 }
 
+/// Computes a fast deterministic fingerprint over an inline `<svg>` element's
+/// DOM subtree, attributes, inline `<use href="#...">` targets, and computed
+/// vector styles so `svg_cache` only evicts SVGs that actually mutated.
+fn svg_subtree_fingerprint(
+    doc: &Document,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    root: NodeId,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x1000_0000_01b3);
+    };
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+    while let Some(nid) = stack.pop() {
+        visited += 1;
+        if visited > 512 {
+            mix(&mut h, 0xdead_beef_cafe_babe);
+            break;
+        }
+        let Some(node) = doc.nodes.get(nid.0) else {
+            mix(&mut h, 0);
+            continue;
+        };
+        mix(&mut h, nid.0 as u64);
+        match &node.kind {
+            ferrum_html::NodeKind::Element(el) => {
+                mix(&mut h, el.attribute_generation);
+                mix(&mut h, el.tag_name.len() as u64);
+                for b in el.tag_name.bytes() {
+                    mix(&mut h, u64::from(b));
+                }
+                if el.tag_name == "use" {
+                    let href = el.get_attr("href").or_else(|| el.get_attr("xlink:href"));
+                    if let Some(frag) = href.and_then(|s| s.strip_prefix('#'))
+                        && let Some(target) = doc.get_element_by_id(frag)
+                        && target != root
+                    {
+                        stack.push(target);
+                    }
+                }
+            }
+            ferrum_html::NodeKind::Text(t) => {
+                mix(&mut h, t.len() as u64);
+                for b in t.bytes().take(64) {
+                    mix(&mut h, u64::from(b));
+                }
+            }
+            _ => {}
+        }
+        if let Some(st) = styles.get(&nid) {
+            mix(&mut h, st.display as u64);
+            mix(&mut h, u64::from(st.visibility_hidden));
+            mix(&mut h, u64::from(st.opacity.to_bits()));
+            mix(&mut h, u64::from(st.dark_color_scheme));
+            mix(&mut h, u64::from(st.filters.is_some()));
+            if nid != root {
+                let c = st.color.to_rgba_array();
+                mix(&mut h, u64::from(u32::from_le_bytes(c)));
+            }
+            let mix_paint =
+                |h: &mut u64, paint: ferrum_css::style::SvgPaint, tag: u64| match paint {
+                    ferrum_css::style::SvgPaint::Unspecified => mix(h, tag),
+                    ferrum_css::style::SvgPaint::CurrentColor => mix(h, tag | (1 << 32)),
+                    ferrum_css::style::SvgPaint::Color(c) => {
+                        mix(
+                            h,
+                            tag | (2 << 32) | u64::from(u32::from_le_bytes(c.to_rgba_array())),
+                        );
+                    }
+                };
+            mix_paint(&mut h, st.fill, 1);
+            mix_paint(&mut h, st.stroke, 2);
+            if let Some(vec_st) = &st.vector {
+                mix(&mut h, u64::from(vec_st.fill_opacity.map_or(0, f32::to_bits)));
+                mix(&mut h, u64::from(vec_st.stroke_opacity.map_or(0, f32::to_bits)));
+                if let Some(sw) = &vec_st.stroke_width {
+                    mix(&mut h, u64::from(sw.resolve_or(100.0, 0.0).to_bits()));
+                }
+                if let Some(so) = &vec_st.stroke_dashoffset {
+                    mix(&mut h, u64::from(so.resolve_or(100.0, 0.0).to_bits()));
+                }
+                mix(&mut h, vec_st.stroke_dasharray.as_ref().map_or(0, Vec::len) as u64);
+            }
+        }
+        let mut child = node.first_child;
+        while let Some(c) = child {
+            stack.push(c);
+            child = doc.nodes.get(c.0).and_then(|n| n.next_sibling);
+        }
+    }
+    h
+}
+
+fn record_svg_fingerprints(
+    doc: &Document,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    svg_cache: &HashMap<(NodeId, u32, u32, [u8; 4]), RgbaImage>,
+    fingerprints: &mut HashMap<NodeId, u64>,
+) {
+    if svg_cache.is_empty() {
+        return;
+    }
+    for &(svg_id, _, _, _) in svg_cache.keys() {
+        fingerprints
+            .entry(svg_id)
+            .or_insert_with(|| svg_subtree_fingerprint(doc, styles, svg_id));
+    }
+}
+
 /// Merges overlapping or adjacent dirty rectangles to minimize clipped paint passes
-/// during retained scroll-blit.
+/// during retained scroll-blit, refusing to merge L-shaped pairs (such as a top
+/// navbar + left sidebar) whose bounding box would inflate wasted area by more
+/// than `16_384` square pixels.
 fn merge_dirty_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
+    const MERGE_AREA_SLACK: f64 = 16_384.0;
     let mut merged: Vec<Rect> = Vec::with_capacity(rects.len());
     while let Some(mut cur) = rects.pop() {
         let mut changed = true;
@@ -7659,17 +8718,22 @@ fn merge_dirty_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
                     let ny0 = cur.y.min(r.y);
                     let nx1 = cur.right().max(r.right());
                     let ny1 = cur.bottom().max(r.bottom());
-                    cur = Rect {
-                        x: nx0,
-                        y: ny0,
-                        width: nx1 - nx0,
-                        height: ny1 - ny0,
-                    };
-                    merged.swap_remove(i);
-                    changed = true;
-                } else {
-                    i += 1;
+                    let area_cur = (cur.width.max(0.0) as f64) * (cur.height.max(0.0) as f64);
+                    let area_r = (r.width.max(0.0) as f64) * (r.height.max(0.0) as f64);
+                    let union_area = ((nx1 - nx0).max(0.0) as f64) * ((ny1 - ny0).max(0.0) as f64);
+                    if union_area <= area_cur + area_r + MERGE_AREA_SLACK {
+                        cur = Rect {
+                            x: nx0,
+                            y: ny0,
+                            width: nx1 - nx0,
+                            height: ny1 - ny0,
+                        };
+                        merged.swap_remove(i);
+                        changed = true;
+                        continue;
+                    }
                 }
+                i += 1;
             }
         }
         merged.push(cur);
@@ -8335,4 +9399,312 @@ mod scroll_blit_tests {
         }
     }
 
+    #[test]
+    fn scroll_blit_l_shaped_app_shell_excludes_fixed_bars_and_matches_full_paint() {
+        // VK-Video-like L-shaped app shell: full-width opaque fixed top navbar
+        // with box-shadow overhang + opaque fixed left sidebar + sticky feed header
+        // + rounded cards + paint-only shimmer animation.
+        let mut html = String::from(
+            r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#0f172a;color:#e2e8f0;}
+            .nav{position:fixed;top:0;left:0;right:0;height:48px;background:#1e293b;z-index:100;
+                 box-shadow:0 4px 6px rgba(0,0,0,0.45);}
+            .side{position:fixed;top:48px;left:0;width:220px;bottom:0;background:#172033;z-index:90;}
+            .feed{margin-left:220px;padding:60px 16px 24px 16px;}
+            .sticky-bar{position:sticky;top:48px;height:28px;background:#334155;z-index:20;margin-bottom:8px;}
+            .card{height:68px;margin:10px 0;background:#1e293b;border-radius:10px;border:1px solid #334155;padding:8px;}
+            </style></head><body>
+            <div class="nav">Top Navbar</div>
+            <div class="side">Sidebar Menu</div>
+            <div class="feed"><div class="sticky-bar">Category Chips</div>"#,
+        );
+        for i in 0..32 {
+            html.push_str(&format!("<div class='card'>Video card #{i}</div>"));
+        }
+        html.push_str("</div></body></html>");
+
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/l-shell").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 960.0, height: 600.0 };
+        let mut fast = Tab::empty(60, url.clone(), http.clone(), &storage, vp.width, vp.height);
+        fast.install_html_document(url.clone(), html.clone(), None, None, &mut storage);
+        let mut reference = Tab::empty(61, url.clone(), http, &storage, vp.width, vp.height);
+        reference.install_html_document(url, html, None, None, &mut storage);
+
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(960, 600);
+        let mut ref_p = Painter::new(960, 600);
+        fast.paint(&mut fast_p, &mut fonts, vp, false);
+        reference.paint(&mut ref_p, &mut fonts, vp, false);
+        assert_eq!(fast_p.pixels, ref_p.pixels);
+
+        // Verify `scroll_blit_fixed_plan` trimmed BOTH the 48px top navbar and 220px left sidebar!
+        let plan = fast
+            .layout
+            .as_ref()
+            .unwrap()
+            .scroll_blit_fixed_plan(0.0, 0.0, None)
+            .expect("fixed plan");
+        assert!(
+            (plan.scroll_subrect.x - 220.0).abs() < 1.0
+                && (plan.scroll_subrect.y - 48.0).abs() < 1.0
+                && (plan.scroll_subrect.width - 740.0).abs() < 1.0
+                && (plan.scroll_subrect.height - 552.0).abs() < 1.0,
+            "expected trimmed feed subrect (220,48,740,552), got {:?}",
+            plan.scroll_subrect
+        );
+
+        let hits0 = fast.scroll_blit_hits;
+        let steps = [100.0f32, 100.0, 64.0, 128.0, -96.0, -100.0, 80.0];
+        for (idx, dy) in steps.into_iter().enumerate() {
+            fast.scroll_by(0.0, dy);
+            fast.paint(&mut fast_p, &mut fonts, vp, false);
+            reference.scroll_by(0.0, dy);
+            reference.bump_paint_epoch();
+            reference.paint(&mut ref_p, &mut fonts, vp, false);
+            assert_eq!(
+                fast.scroll_blit_hits,
+                hits0 + idx as u64 + 1,
+                "L-shaped app shell must hit scroll_blit at step {idx}"
+            );
+            assert_eq!(
+                fast_p.pixels, ref_p.pixels,
+                "L-shaped app shell scroll_blit pixel mismatch at step {idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn scroll_blit_does_not_trim_fixed_bar_under_higher_z_scrolling_layer() {
+        let mut html = String::from(
+            r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#f8fafc;}
+            .nav{position:fixed;top:0;left:0;right:0;height:48px;background:#1e3a8a;z-index:10;}
+            .above{position:relative;z-index:50;margin:60px 20px;height:80px;background:#dc2626;}
+            .spacer{height:1600px;}
+            </style></head><body>
+            <div class="nav">Low-Z Navbar</div>
+            <div class="above">Higher-Z Scrolling Card</div>
+            <div class="spacer"></div></body></html>"#,
+        );
+        html.push_str("");
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/z-above-fixed").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 400.0, height: 320.0 };
+        let mut fast = Tab::empty(62, url.clone(), http.clone(), &storage, vp.width, vp.height);
+        fast.install_html_document(url.clone(), html.clone(), None, None, &mut storage);
+        let mut reference = Tab::empty(63, url.clone(), http, &storage, vp.width, vp.height);
+        reference.install_html_document(url, html, None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(400, 320);
+        let mut ref_p = Painter::new(400, 320);
+        fast.paint(&mut fast_p, &mut fonts, vp, false);
+        reference.paint(&mut ref_p, &mut fonts, vp, false);
+
+        // Must NOT trim the fixed navbar because `.above` has z-index 50 > 10!
+        let plan = fast.layout.as_ref().unwrap().scroll_blit_fixed_plan(0.0, 0.0, None).unwrap();
+        assert_eq!(plan.scroll_subrect.y, 0.0, "higher-z scrolling card must prevent trimming low-z navbar");
+
+        for dy in [40.0f32, 35.0, -50.0] {
+            fast.scroll_by(0.0, dy);
+            fast.paint(&mut fast_p, &mut fonts, vp, false);
+            reference.scroll_by(0.0, dy);
+            reference.bump_paint_epoch();
+            reference.paint(&mut ref_p, &mut fonts, vp, false);
+            assert_eq!(fast_p.pixels, ref_p.pixels, "z-index overlap scroll mismatch at dy={dy}");
+        }
+    }
+
+    #[test]
+    fn inner_solid_scrollport_uses_scroll_rect_y_and_matches_full_paint() {
+        let mut html = String::from(
+            r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#e2e8f0;}
+            #sc{position:relative;margin:24px;width:280px;height:200px;overflow-y:auto;
+                background:#ffffff;border:2px solid #0f172a;border-radius:10px;padding:6px;}
+            .item{height:32px;margin:4px 0;background:#38bdf8;border-radius:4px;}
+            .badge{position:fixed;left:220px;top:90px;width:70px;height:40px;background:#f97316;z-index:20;}
+            </style></head><body><div class="badge">Fix</div><div id="sc">"#,
+        );
+        for i in 0..30 {
+            html.push_str(&format!("<div class='item'>Item {i}</div>"));
+        }
+        html.push_str("</div></body></html>");
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/inner-solid-blit").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 420.0, height: 300.0 };
+        let mut fast = Tab::empty(64, url.clone(), http.clone(), &storage, vp.width, vp.height);
+        fast.install_html_document(url.clone(), html.clone(), None, None, &mut storage);
+        let mut reference = Tab::empty(65, url.clone(), http, &storage, vp.width, vp.height);
+        reference.install_html_document(url, html, None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(420, 300);
+        let mut ref_p = Painter::new(420, 300);
+        fast.paint(&mut fast_p, &mut fonts, vp, false);
+        reference.paint(&mut ref_p, &mut fonts, vp, false);
+        assert_eq!(fast_p.pixels, ref_p.pixels);
+
+        let sc_id = fast.doc().unwrap().get_element_by_id("sc").unwrap();
+        assert!(
+            fast.layout.as_ref().unwrap().inner_scroll_blit_spec(sc_id, 0.0, 0.0, None).is_some(),
+            "solid-background rounded inner scroller must be eligible for scroll_rect_y"
+        );
+        let hits0 = fast.scroll_blit_hits;
+        for (step, dy) in [48.0f32, 64.0, 52.0, -40.0, -60.0].into_iter().enumerate() {
+            fast.scroll_at(vp, 120.0, 120.0, 0.0, dy);
+            fast.paint(&mut fast_p, &mut fonts, vp, false);
+            reference.scroll_at(vp, 120.0, 120.0, 0.0, dy);
+            reference.bump_paint_epoch();
+            reference.paint(&mut ref_p, &mut fonts, vp, false);
+            assert_eq!(fast.scroll_blit_hits, hits0 + step as u64 + 1);
+            assert_eq!(
+                fast_p.pixels, ref_p.pixels,
+                "inner scroll_rect_y pixel mismatch at step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn scroll_blit_with_transform_shimmer_animation_matches_full_paint() {
+        // VK-Video-like L-shaped app shell with active `transform: translateX(...)`
+        // leaf shimmer animations inside `overflow: hidden` cards. Localized
+        // transform updates must preserve `scroll_blit` and match full paint bit-for-bit!
+        let mut html = String::from(
+            r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#0f172a;}
+            @keyframes shim { from { transform: translateX(0px); } to { transform: translateX(80px); } }
+            .nav{position:fixed;top:0;left:0;right:0;height:44px;background:#1e293b;z-index:50;}
+            .side{position:fixed;top:44px;left:0;width:160px;bottom:0;background:#172033;z-index:40;}
+            .feed{margin-left:160px;padding:56px 16px 24px 16px;}
+            .card{position:relative;height:64px;margin:10px 0;background:#1e293b;overflow:hidden;border-radius:8px;}
+            .shimmer{display:block;width:48px;height:64px;background:#38bdf8;animation:shim 400ms linear infinite;}
+            </style></head><body>
+            <div class="nav">Nav</div><div class="side">Side</div><div class="feed">"#,
+        );
+        for _ in 0..24 {
+            html.push_str("<div class='card'><span class='shimmer'></span></div>");
+        }
+        html.push_str("</div></body></html>");
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/shimmer-blit").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 640.0, height: 420.0 };
+        let mut fast = Tab::empty(66, url.clone(), http, &storage, vp.width, vp.height);
+        fast.reduced_motion = false;
+        fast.install_html_document(url, html, None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(640, 420);
+        let mut ref_p = Painter::new(640, 420);
+        fast.paint(&mut fast_p, &mut fonts, vp, false);
+        // Settle initial `dom_mutated` from `install_html_document` so the scroll loop
+        // exercises steady-state animated scroll-blit.
+        let _ = fast.tick_input(&mut storage);
+        fast.ensure_layout(&mut fonts);
+        fast.paint(&mut fast_p, &mut fonts, vp, false);
+
+        let epoch0 = fast.paint_epoch;
+        let hits0 = fast.scroll_blit_hits;
+        for (step, dy) in [80.0f32, 80.0, 64.0, -64.0].into_iter().enumerate() {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            fast.scroll_by(0.0, dy);
+            let _ = fast.tick_input(&mut storage);
+            fast.ensure_layout(&mut fonts);
+            fast.paint(&mut fast_p, &mut fonts, vp, false);
+            assert_eq!(
+                fast.paint_epoch, epoch0,
+                "leaf transform shimmer must NOT nuke paint_epoch at step {step}"
+            );
+            assert_eq!(
+                fast.scroll_blit_hits,
+                hits0 + step as u64 + 1,
+                "leaf transform shimmer must stay on scroll_blit at step {step}"
+            );
+            // Compare fast retained scroll-blit framebuffer against an immediate full repaint
+            // of the exact same tab state at the exact same animation timestamp!
+            let saved_bufs = std::mem::take(&mut fast.retained_scroll_bufs);
+            fast.paint(&mut ref_p, &mut fonts, vp, false);
+            fast.retained_scroll_bufs = saved_bufs;
+            assert_eq!(
+                fast_p.pixels, ref_p.pixels,
+                "transform shimmer scroll_blit diverged from full paint at step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn scroll_blit_with_after_pseudo_shimmer_animation_matches_full_paint() {
+        // Exact VK Video skeleton shimmer pattern: `position: relative; overflow: hidden`
+        // host with `::after { content: ""; position: absolute; inset: 0; animation: ... }`
+        // driving `transform: translateX(...)`. Must update in-place via `PseudoOrigin`,
+        // avoid `view::publish`/relayout, keep `scroll_blit` at 100%, and pixel-match!
+        let mut html = String::from(
+            r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#0f172a;}
+            @keyframes vkit { 0% { transform: translateX(-100%); } 100% { transform: translateX(100%); } }
+            .nav{position:fixed;top:0;left:0;right:0;height:44px;background:#1e293b;z-index:50;}
+            .side{position:fixed;top:44px;left:0;width:160px;bottom:0;background:#172033;z-index:40;}
+            .feed{margin-left:160px;padding:56px 16px 24px 16px;}
+            .skel{display:block;position:relative;height:72px;margin:12px 0;background:#1e293b;overflow:hidden;border-radius:8px;}
+            .skel::after{content:"";position:absolute;top:0;right:0;bottom:0;left:0;background:#38bdf8;animation:vkit 400ms linear infinite;}
+            </style></head><body>
+            <div class="nav">Nav</div><div class="side">Side</div><div class="feed">"#,
+        );
+        for _ in 0..24 {
+            html.push_str("<span class='skel'></span>");
+        }
+        html.push_str("</div></body></html>");
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/after-shimmer-blit").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 640.0, height: 420.0 };
+        let mut fast = Tab::empty(67, url.clone(), http, &storage, vp.width, vp.height);
+        fast.reduced_motion = false;
+        fast.install_html_document(url, html, None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(640, 420);
+        let mut ref_p = Painter::new(640, 420);
+        fast.paint(&mut fast_p, &mut fonts, vp, false);
+        let _ = fast.tick_input(&mut storage);
+        fast.ensure_layout(&mut fonts);
+        fast.paint(&mut fast_p, &mut fonts, vp, false);
+
+        let epoch0 = fast.paint_epoch;
+        let hits0 = fast.scroll_blit_hits;
+        let tree_ptr0 = fast.layout.as_ref().map(|t| Rc::as_ptr(t) as usize);
+        for (step, dy) in [80.0f32, 80.0, 64.0, -64.0].into_iter().enumerate() {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            fast.scroll_by(0.0, dy);
+            let _ = fast.tick_input(&mut storage);
+            assert!(
+                !fast.needs_style_and_layout,
+                "::after transform shimmer must NOT trigger full relayout at step {step}"
+            );
+            fast.ensure_layout(&mut fonts);
+            fast.paint(&mut fast_p, &mut fonts, vp, false);
+            assert_eq!(
+                fast.paint_epoch, epoch0,
+                "::after transform shimmer must NOT nuke paint_epoch at step {step}"
+            );
+            assert_eq!(
+                fast.scroll_blit_hits,
+                hits0 + step as u64 + 1,
+                "::after transform shimmer must stay on scroll_blit at step {step}"
+            );
+            assert_eq!(
+                fast.layout.as_ref().map(|t| Rc::as_ptr(t) as usize),
+                tree_ptr0,
+                "::after transform shimmer must update LayoutTree in place at step {step}"
+            );
+            let saved_bufs = std::mem::take(&mut fast.retained_scroll_bufs);
+            fast.paint(&mut ref_p, &mut fonts, vp, false);
+            fast.retained_scroll_bufs = saved_bufs;
+            assert_eq!(
+                fast_p.pixels, ref_p.pixels,
+                "::after shimmer scroll_blit diverged from full paint at step {step}"
+            );
+        }
+    }
 }

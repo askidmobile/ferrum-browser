@@ -138,9 +138,19 @@ pub struct TextRun {
     pub space_before: bool,
 }
 
+/// Identifies the originating DOM element of a generated `::before` or `::after`
+/// anonymous `LayoutNode` so paint-only animations (e.g., skeleton shimmers) can
+/// update the pseudo-element box in place without rebuilding the layout tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PseudoOrigin {
+    Before(NodeId),
+    After(NodeId),
+}
+
 #[derive(Debug, Clone)]
 pub struct LayoutNode {
     pub dom_node: Option<NodeId>,
+    pub pseudo_origin: Option<PseudoOrigin>,
     pub style: ComputedStyle,
     pub dims: Dimensions,
     pub children: Vec<LayoutNode>,
@@ -167,6 +177,7 @@ impl LayoutNode {
         let is_fixed = style.position == ferrum_css::Position::Fixed;
         Self {
             dom_node,
+            pseudo_origin: None,
             style,
             dims: Dimensions::default(),
             children: Vec::new(),

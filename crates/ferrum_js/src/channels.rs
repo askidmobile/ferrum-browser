@@ -346,7 +346,11 @@ pub(crate) fn tick(rt: &mut JsRuntime, frame_deadline: f64) -> bool {
             deliver_snapshot(rt, m.receiver, &m.data, origin);
         });
         ran = true;
-        if rt.checkpoint_pending || rt.now_ms() >= end || crate::interrupt::requested() {
+        if rt.checkpoint_pending
+            || rt.now_ms() >= end
+            || crate::interrupt::requested()
+            || crate::interrupt::yield_requested()
+        {
             break;
         }
     }

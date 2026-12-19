@@ -704,6 +704,7 @@ impl Tab {
         } else {
             false
         };
+        let aliases_for_damage = aliases.clone();
         for alias in aliases {
             if let Some(image) = image.as_ref() {
                 self.images.insert(alias.clone(), image.clone());
@@ -736,7 +737,73 @@ impl Tab {
                 self.needs_style_and_layout = true;
             }
             self.video_only_nodes.clear();
-            self.bump_paint_epoch();
+            // When an image decodes into an already-sized box (`!needs_layout`),
+            // record localized damage rects for the referencing nodes instead of
+            // clearing `retained_scroll_bufs` globally.
+            let mut localized_image_damage = false;
+            if !needs_layout && !self.retained_scroll_bufs.is_empty() {
+                let mut keys: Vec<&str> = Vec::with_capacity(1 + aliases_for_damage.len());
+                keys.push(&raw_src);
+                for alias in &aliases_for_damage {
+                    keys.push(alias.as_str());
+                }
+                let mut targets: Vec<NodeId> = Vec::new();
+                let mut overflowed = false;
+                if let Some(js) = self.js.as_ref() {
+                    for (&nid, sel) in &js.doc.image_sources {
+                        if keys.contains(&sel.key()) && !targets.contains(&nid) {
+                            targets.push(nid);
+                            if targets.len() > 32 {
+                                overflowed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !overflowed {
+                        for (&nid, st) in self.styles.iter() {
+                            if st.display == ferrum_css::Display::None {
+                                continue;
+                            }
+                            let uses_key = st
+                                .background_image_urls()
+                                .into_iter()
+                                .any(|u| keys.contains(&u))
+                                || st.mask_image_url.as_deref().is_some_and(|u| keys.contains(&u))
+                                || st.content_url.as_deref().is_some_and(|u| keys.contains(&u))
+                                || js.doc.as_element(nid).is_some_and(|el| {
+                                    (el.tag_name == "img"
+                                        && el.get_attr("src").is_some_and(|u| keys.contains(&u)))
+                                        || (el.tag_name == "video"
+                                            && el
+                                                .get_attr("poster")
+                                                .is_some_and(|u| keys.contains(&u)))
+                                });
+                            if uses_key && !targets.contains(&nid) {
+                                targets.push(nid);
+                                if targets.len() > 32 {
+                                    overflowed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !overflowed && self.pending_hover_nodes.len() + targets.len() <= 128 {
+                    for nid in targets {
+                        if !self.pending_hover_nodes.contains(&nid) {
+                            self.pending_hover_nodes.push(nid);
+                        }
+                    }
+                    let images_len = self.images.len();
+                    for entry in &mut self.retained_scroll_bufs {
+                        entry.images_len = images_len;
+                    }
+                    localized_image_damage = true;
+                }
+            }
+            if !localized_image_damage {
+                self.bump_paint_epoch();
+            }
             self.needs_repaint = true;
             self.image_queue.failed.remove(&raw_src);
             if let Some(js) = &mut self.js {

@@ -13,7 +13,7 @@ mod motion;
 mod network;
 mod paint;
 pub use menu::{BrowserCommand, MenuPage};
-pub use paint::paint_browser_chrome;
+pub use paint::{paint_browser_chrome, paint_hovered_link_pill, paint_scrollbar};
 pub use motion::has_active_ui_animation;
 pub(crate) mod site_info;
 use crate::assets::FONT_UI;

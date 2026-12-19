@@ -120,6 +120,11 @@ pub(super) fn flex_box(
         resolve_box_width(&style, cw, containing_height, &pad, &border, &mut margin, Some(natural + edges), IntrinsicWidths::default(), false)
     };
     let mut node = LayoutNode::new(None, style);
+    node.pseudo_origin = parent.dom_node.and_then(|id| match item {
+        FlexChild::Before => Some(PseudoOrigin::Before(id)),
+        FlexChild::After => Some(PseudoOrigin::After(id)),
+        FlexChild::Node(_) => None,
+    });
     node.bfc_item = true;
     node.dims.padding = pad;
     node.dims.border = border;

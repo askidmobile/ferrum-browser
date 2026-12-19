@@ -1241,8 +1241,25 @@ impl LayoutTree {
         elem_scroll_y: Option<&dyn ElementScroll>,
     ) -> Option<Rect> {
         let &index = self.dom_to_index.get(&node_id)?;
-        let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
-        let it = placed.item(index);
+        let xb = scroll_x.to_bits();
+        let yb = scroll_y.to_bits();
+        let cached = {
+            let cache = self.placement_cache.borrow();
+            let hit = cache.valid
+                && cache.items.len() == self.static_nodes.len()
+                && cache.scroll_x_bits == xb
+                && cache.scroll_y_bits == yb
+                && scroll_matches(
+                    &cache.horizontal_entries,
+                    elem_scroll_y.and_then(ElementScroll::horizontal),
+                )
+                && scroll_matches(&cache.scroll_entries, elem_scroll_y.map(ElementScroll::vertical));
+            if hit { Some(cache.items[index]) } else { None }
+        };
+        let it = match cached {
+            Some(it) => it,
+            None => self.placements(scroll_x, scroll_y, elem_scroll_y).item(index),
+        };
         let mut border = self.static_nodes[index].border_box;
         border.x -= it.x_scroll;
         border.y -= it.y_scroll;

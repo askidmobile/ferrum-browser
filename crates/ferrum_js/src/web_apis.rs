@@ -3266,14 +3266,29 @@ pub(crate) fn compute_element_style_for_js(
         if rt.doc.composed_root(nid) != rt.doc.root() {
             return None;
         }
-        rt.view.sources.interaction.focused = rt.focused_node_in_main_doc();
+        let focused = rt.focused_node_in_main_doc();
+        rt.view.sources.interaction.focused = focused;
         if !rt.pending_layout() && rt.view.cascade.has_viewport() {
-            return rt.view.cascade.compute_one_with_current(
+            let key = (rt.doc.visual_generation, focused);
+            if rt.view.fallback_key != Some(key) {
+                rt.view.fallback_styles.clear();
+                rt.view.fallback_key = Some(key);
+            }
+            if let Some(cached) = rt.view.fallback_styles.get(&nid) {
+                return Some(cached.clone());
+            }
+            let computed = rt.view.cascade.compute_one_with_current(
                 &rt.doc,
                 nid,
                 &rt.view.sources.interaction,
                 &rt.view.styles,
             );
+            if let Some(ref st) = computed
+                && rt.view.fallback_styles.len() < 512
+            {
+                rt.view.fallback_styles.insert(nid, st.clone());
+            }
+            return computed;
         }
         let vp = ferrum_css::MediaViewport {
             width: rt.viewport_size.0.max(120.),

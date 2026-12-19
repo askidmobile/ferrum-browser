@@ -381,6 +381,12 @@ pub struct Document {
     /// Current selected resource and its density, independent of the src attribute.
     pub image_sources: HashMap<NodeId, SelectedImage>,
     pub dirty_generation: u64,
+    /// Generation counter incremented only on mutations that can affect a
+    /// rendered document tree (excludes detached `alloc_node` and mutations on
+    /// disconnected subtrees/fragments). Used by scroll-blit retention and
+    /// event-attribute caches so scratch `createElement()` calls during scroll
+    /// do not invalidate the retained framebuffer.
+    pub visual_generation: u64,
     /// Per-tree-root mutation counters (excludes detached `alloc_node` calls and
     /// unrelated documents sharing this arena; used by DOM XPath iterators).
     tree_mutations: HashMap<NodeId, u64>,
@@ -423,6 +429,7 @@ impl Document {
             media_surfaces: HashMap::new(),
             image_sources: HashMap::new(),
             dirty_generation: 1,
+            visual_generation: 1,
             tree_mutations: HashMap::new(),
             id_generation: 1,
             mutations: Default::default(),
@@ -436,11 +443,21 @@ impl Document {
 
     pub fn mark_dirty(&mut self) {
         self.dirty_generation = self.dirty_generation.wrapping_add(1);
+        self.visual_generation = self.visual_generation.wrapping_add(1);
+    }
+
+    /// Marks the arena dirty without invalidating rendered document visual state
+    /// (used for detached node allocation and mutations on disconnected subtrees).
+    fn mark_arena_dirty_only(&mut self) {
+        self.dirty_generation = self.dirty_generation.wrapping_add(1);
     }
 
     pub fn mark_tree_mutated(&mut self, node: NodeId) {
-        self.mark_node_mutated(node);
-        self.mark_dirty();
+        let visual = self.mark_node_mutated(node);
+        self.dirty_generation = self.dirty_generation.wrapping_add(1);
+        if visual {
+            self.visual_generation = self.visual_generation.wrapping_add(1);
+        }
     }
 
     pub fn bump_canvas_version(&mut self, node: NodeId) {
@@ -448,8 +465,12 @@ impl Document {
         self.canvas_versions.insert(node, self.canvas_generation);
     }
 
-    fn mark_tree_dirty(&mut self) {
-        self.mark_dirty();
+    fn mark_tree_dirty_for(&mut self, node: NodeId) {
+        let visual = self.mark_node_mutated(node);
+        self.dirty_generation = self.dirty_generation.wrapping_add(1);
+        if visual {
+            self.visual_generation = self.visual_generation.wrapping_add(1);
+        }
         self.id_generation = self.dirty_generation;
     }
 
@@ -462,10 +483,14 @@ impl Document {
         node
     }
 
-    pub(crate) fn mark_node_mutated(&mut self, node: NodeId) {
+    pub(crate) fn mark_node_mutated(&mut self, node: NodeId) -> bool {
         let mut cur = node;
+        let mut touches_doc = false;
         loop {
             let root = self.tree_root_id(cur);
+            if matches!(self.nodes.get(root.0).map(|n| &n.kind), Some(NodeKind::Document)) {
+                touches_doc = true;
+            }
             let entry = self.tree_mutations.entry(root).or_insert(0);
             *entry = entry.wrapping_add(1);
             if let Some(host) = self.shadow(root).map(|s| s.host) {
@@ -474,6 +499,7 @@ impl Document {
                 break;
             }
         }
+        touches_doc
     }
 
     /// Per-tree mutation generation for `node`'s root tree (unaffected by
@@ -556,7 +582,7 @@ impl Document {
         });
         if template {self.create_template_contents(id);}
         if self.is_slot(id){self.add_slot(id);}
-        self.mark_dirty();
+        self.mark_arena_dirty_only();
         id
     }
 
@@ -656,8 +682,7 @@ impl Document {
             let subtree = self.including_shadow(child);
             self.modal_dialogs.retain(|id| !subtree.contains(id));
         }
-        self.mark_tree_dirty();
-        self.mark_node_mutated(parent_id);
+        self.mark_tree_dirty_for(parent_id);
     }
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
@@ -696,8 +721,7 @@ impl Document {
         }
         self.nodes[parent.0].last_child = Some(child);
         self.child_record(parent, child, true);
-        self.mark_tree_dirty();
-        self.mark_node_mutated(parent);
+        self.mark_tree_dirty_for(parent);
     }
 
     pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) {
@@ -745,8 +769,7 @@ impl Document {
             self.nodes[parent.0].first_child = Some(new_child);
         }
         self.child_record(parent, new_child, true);
-        self.mark_tree_dirty();
-        self.mark_node_mutated(parent);
+        self.mark_tree_dirty_for(parent);
     }
 
     pub fn clear_children(&mut self, parent: NodeId) {
@@ -974,8 +997,7 @@ impl Document {
             el.sync_fast_fields(update_val);
         }
         self.reset_canvas_attribute(node, name);
-        self.mark_dirty();
-        self.mark_node_mutated(node);
+        self.mark_tree_mutated(node);
         if name.eq_ignore_ascii_case("id") {
             self.id_generation = self.dirty_generation;
         }
@@ -1002,8 +1024,7 @@ impl Document {
             self.modal_dialogs.retain(|&n| n != node);
         }
         self.reset_canvas_attribute(node, name);
-        self.mark_dirty();
-        self.mark_node_mutated(node);
+        self.mark_tree_mutated(node);
         if name.eq_ignore_ascii_case("id") {
             self.id_generation = self.dirty_generation;
         }
@@ -1069,8 +1090,7 @@ impl Document {
                 el.selection = None;
             }
         }
-        self.mark_dirty();
-        self.mark_node_mutated(node);
+        self.mark_tree_mutated(node);
     }
 
     pub fn inner_html(&self, node: NodeId) -> String {
@@ -1114,8 +1134,7 @@ impl Document {
             self.append_child(node, child);
         }
         self.end_children(node);
-        self.mark_dirty();
-        self.mark_node_mutated(node);
+        self.mark_tree_mutated(node);
     }
 
     pub fn import_subtree(&mut self, other: &Document, other_id: NodeId) -> NodeId {

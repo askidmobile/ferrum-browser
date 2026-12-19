@@ -203,6 +203,9 @@ pub struct JsRuntime {
     /// True while the embedder is handling active user input (scroll/wheel);
     /// idle callbacks yield until the input burst settles.
     pub suppress_idle: bool,
+    /// Optional tight frame deadline (in `now_ms()` units) active while
+    /// servicing a scroll frame so microtask/observer/passive-wheel drains stay bounded.
+    pub(crate) scroll_deadline: Option<f64>,
     pub node_bounds: HashMap<NodeId, (f32, f32, f32, f32)>,
     pub viewport_size: (f32, f32),
     /// Physical screen size and work area (`width`, `height`, `availWidth`, `availHeight`).
@@ -543,6 +546,7 @@ impl JsRuntime {
             view: crate::view::View::default(),
             dom_queries: Default::default(),
             suppress_idle: false,
+            scroll_deadline: None,
             node_bounds: HashMap::new(),
             viewport_size: (1280.0, 720.0),
             screen_size: ferrum_platform::screen_metrics()
@@ -2153,6 +2157,12 @@ impl JsRuntime {
         if self.call_depth != 0 {
             return;
         }
+        // Defer routine stop-the-world GC pauses during an active scroll frame
+        // so wheel flicks never hitch for 30-50 ms; still collect under heavy
+        // allocation pressure (`>= 524_288`) and immediately on the next idle tick.
+        if self.scroll_deadline.is_some() && self.allocs_since_gc < 524_288 {
+            return;
+        }
         let (objects, envs) = self.gc_live_counts();
         let live = objects + envs;
         let threshold = (live / 2).clamp(2048, 524_288);
@@ -2747,10 +2757,23 @@ impl JsRuntime {
         self.with_canvas_batch(Self::tick_timers_and_raf_inner)
     }
 
-    /// Lightweight frame tick for active scroll gestures: keeps CSS/WAAPI
-    /// animations, budgeted `requestAnimationFrame` callbacks, `IntersectionObserver`/
-    /// `ResizeObserver` notifications, media queries, and playing media running
-    /// without executing heavy `setTimeout` hydration or idle work.
+    /// Executes `f` under a bounded scroll-frame deadline (`budget_ms`) so
+    /// nested microtask checkpoints and observer drains yield cleanly instead
+    /// of overrunning the 16.67 ms 60 FPS budget.
+    pub fn with_scroll_budget<R>(&mut self, budget_ms: f64, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.scroll_deadline;
+        let next = self.now_ms() + budget_ms;
+        self.scroll_deadline = Some(prev.map_or(next, |p| p.min(next)));
+        let res = f(self);
+        self.scroll_deadline = prev;
+        res
+    }
+
+    /// Lightweight frame tick for active scroll gestures: keeps coalesced
+    /// `scroll` events, CSS/WAAPI animations, budgeted `requestAnimationFrame`
+    /// callbacks, budgeted `IntersectionObserver`/`ResizeObserver` notifications,
+    /// media queries, playing media/audio, and a strictly bounded `<= 2ms` timer
+    /// slice running without executing unbounded hydration or idle work.
     pub fn tick_scroll_frame(&mut self) -> bool {
         self.with_canvas_batch(Self::tick_scroll_frame_inner)
     }
@@ -2762,6 +2785,9 @@ impl JsRuntime {
         self.begin_task();
         self.view.begin_tick();
         let now = self.now_ms();
+        let prev_deadline = self.scroll_deadline;
+        let frame_cap = now + 4.0;
+        self.scroll_deadline = Some(prev_deadline.map_or(frame_cap, |p| p.min(frame_cap)));
         let mut ran_any = self.checkpoint_pending
             || !self.microtasks.is_empty()
             || self.doc.mutations.busy();
@@ -2772,30 +2798,64 @@ impl JsRuntime {
             macro_rules! dispatch {
                 ($source:expr) => {{
                     if crate::interrupt::requested() {
+                        self.scroll_deadline = prev_deadline;
                         return ran_any;
                     }
                     ran_any |= $source;
                     if self.checkpoint_pending || crate::interrupt::requested() {
+                        self.scroll_deadline = prev_deadline;
                         return true;
                     }
                 }};
             }
-            dispatch!(crate::requests::drain(self));
-            dispatch!(crate::media_query::tick(self));
-            if self.has_playing_media() {
+            // 1. Coalesced `scroll` events and active video/audio presentation first.
+            dispatch!(self.flush_scroll_events());
+            if self.has_playing_media() && !crate::interrupt::yield_requested() {
                 dispatch!(crate::media::tick(self));
+                dispatch!(crate::web_apis::audio::tick(self));
             }
-            if self.page_visible {
+            // 2. Visible CSS/WAAPI animations, budgeted rAF, and budgeted observers.
+            if self.page_visible && !crate::interrupt::yield_requested() {
                 dispatch!(crate::animations::tick(self, self.now_ms()));
-                dispatch!(self.run_frame_with_budget(now, Some(6.0)));
+                if self.now_ms() < frame_cap && !crate::interrupt::yield_requested() {
+                    let raf_budget = (frame_cap - self.now_ms()).clamp(1.0, 2.0);
+                    dispatch!(self.run_frame_with_budget(now, Some(raf_budget)));
+                }
             }
-            dispatch!(crate::observers::tick(self));
+            if self.now_ms() < frame_cap && !crate::interrupt::yield_requested() {
+                let obs_budget = (frame_cap - self.now_ms()).clamp(1.0, 2.0);
+                dispatch!(crate::observers::tick_with_budget(self, Some(obs_budget)));
+            }
+            dispatch!(crate::media_query::tick(self));
+            // 3. Strictly bounded background fetch/channel/timer slice (`<= 1.5ms`)
+            //    only when >= 2ms of frame budget remains, so hydration bursts
+            //    and fetch microtask chains never hitch active wheel scrolling.
+            if self.now_ms() + 2.0 < frame_cap && !crate::interrupt::yield_requested() {
+                let bg_deadline = (self.now_ms() + 1.5).min(frame_cap);
+                let prev_inner = self.scroll_deadline;
+                self.scroll_deadline = Some(bg_deadline);
+                let req_ran = crate::requests::drain(self);
+                self.scroll_deadline = prev_inner;
+                ran_any |= req_ran;
+                if self.checkpoint_pending || crate::interrupt::requested() {
+                    self.scroll_deadline = prev_deadline;
+                    return true;
+                }
+            }
+            if self.now_ms() + 2.0 < frame_cap && !crate::interrupt::yield_requested() {
+                let timer_deadline = (self.now_ms() + 1.5).min(frame_cap);
+                dispatch!(crate::channels::tick(self, timer_deadline));
+                if self.now_ms() < timer_deadline && !crate::interrupt::yield_requested() {
+                    dispatch!(self.run_timers_bounded(now, timer_deadline, 1, false));
+                }
+            }
         }
+        self.scroll_deadline = prev_deadline;
         if ran_any {
             if !self.checkpoint_pending && !crate::interrupt::requested() {
                 self.drain_microtasks_reclaiming();
             }
-            if !crate::interrupt::requested() {
+            if !crate::interrupt::requested() && self.allocs_since_gc >= 524_288 {
                 self.maybe_collect_garbage();
             }
         }
@@ -2878,23 +2938,39 @@ impl JsRuntime {
         dispatch!(self.tick_waiters());
         dispatch!(crate::workers::tick(self));
         dispatch!(crate::channels::tick(self, frame_deadline));
+        if crate::interrupt::yield_requested() {
+            return ran_any;
+        }
         dispatch!(crate::storage::tick(self));
         dispatch!(crate::indexed::tick(self));
         dispatch!(crate::realtime::tick(self));
         dispatch!(crate::media::tick(self));
         dispatch!(crate::web_apis::audio::tick(self));
         dispatch!(crate::webcrypto::tick(self));
+        if crate::interrupt::yield_requested() {
+            return ran_any;
+        }
         dispatch!(self.run_timers(now, frame_deadline));
+        if crate::interrupt::yield_requested() {
+            return ran_any;
+        }
+        dispatch!(self.flush_scroll_events());
         if self.page_visible {
             dispatch!(crate::animations::tick(self, self.now_ms()));
-            dispatch!(self.run_frame(now));
+            if !crate::interrupt::yield_requested() {
+                dispatch!(self.run_frame(now));
+            }
         }
-
+        if crate::interrupt::yield_requested() {
+            return ran_any;
+        }
         dispatch!(crate::observers::tick(self));
         dispatch!(crate::performance::tick(self));
         dispatch!(self.run_cleanups());
-        dispatch!(self.run_idle(now));
-        if !crate::interrupt::requested() {
+        if !crate::interrupt::yield_requested() {
+            dispatch!(self.run_idle(now));
+        }
+        if !crate::interrupt::requested() && !crate::interrupt::yield_requested() {
             ran_any |= timers::pump_ready_tasks(self, now, frame_deadline);
         }
         ran_any
@@ -3051,7 +3127,9 @@ impl JsRuntime {
         };
         for index in 0..4096 {
             self.flush_mutations();
-            if remaining == 0 || crate::interrupt::requested()
+            if remaining == 0
+                || crate::interrupt::requested()
+                || (index != 0 && crate::interrupt::yield_requested())
                 || (index != 0 && end.is_finite() && self.now_ms() >= end)
             {
                 break;

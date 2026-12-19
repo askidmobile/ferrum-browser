@@ -59,6 +59,29 @@ pub fn reduced_motion() -> Option<bool> {
     { None }
 }
 
+/// OS-configured vertical scroll granularity per mouse wheel detent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WheelScrollSetting {
+    /// Scroll by `N` lines per wheel notch (Windows default is `3`).
+    Lines(u32),
+    /// Scroll one full viewport page per wheel notch (`WHEEL_PAGESCROLL`).
+    Page,
+}
+
+impl Default for WheelScrollSetting {
+    fn default() -> Self {
+        Self::Lines(3)
+    }
+}
+
+/// Queries the OS wheel scroll-lines setting (`SPI_GETWHEELSCROLLLINES` on Windows).
+pub fn wheel_scroll_setting() -> WheelScrollSetting {
+    #[cfg(windows)]
+    { windows::wheel_scroll_setting() }
+    #[cfg(not(windows))]
+    { WheelScrollSetting::default() }
+}
+
 /// Physical screen size and work area in CSS pixels (`None` if unavailable).
 pub fn screen_metrics() -> Option<(f64, f64, f64, f64)> {
     #[cfg(windows)]

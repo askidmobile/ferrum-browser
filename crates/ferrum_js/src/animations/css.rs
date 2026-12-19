@@ -558,7 +558,7 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
         let Some(entry) = tracks.tracked.get_mut(&key) else {
             continue;
         };
-        if entry.ended {
+        if entry.ended || rt.animations.culled.contains(&entry.id) {
             continue;
         }
         let Some(a) = animation(rt, entry.id) else {
@@ -635,7 +635,31 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
         return;
     }
     rt.animations.css = tracks;
-    for n in notices {
+    if notices.is_empty() {
+        return;
+    }
+    let scroll_cap = rt.scroll_deadline.map(|d| (d - 2.0).min(rt.now_ms() + 1.0));
+    let mut dispatched_any = false;
+    let mut iter = notices.into_iter();
+    while let Some(n) = iter.next() {
+        if !rt.has_animation_event_listener_kind(n.kind) {
+            continue;
+        }
+        if crate::interrupt::requested()
+            || (dispatched_any && crate::interrupt::yield_requested())
+            || scroll_cap.is_some_and(|d| rt.now_ms() >= d)
+        {
+            if rt.animations.css.notices.len() < 1024 {
+                rt.animations.css.notices.push_back(n);
+                for rem in iter {
+                    if rt.animations.css.notices.len() >= 1024 {
+                        break;
+                    }
+                    rt.animations.css.notices.push_back(rem);
+                }
+            }
+            break;
+        }
         let ev = events::create(rt, n.kind, true);
         let attr = if n.kind.starts_with("animation") {
             "animationName"
@@ -648,6 +672,7 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
         rt.set_prop_raw(ev, "bubbles", JsVal::Bool(true));
         events::dispatch_dom(rt, Some(n.node), ev);
         rt.drain_microtasks();
+        dispatched_any = true;
     }
 }
 pub(super) fn install(rt: &mut JsRuntime, base: ObjId) {
