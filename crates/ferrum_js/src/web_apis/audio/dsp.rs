@@ -87,117 +87,143 @@ impl ParamEvent {
     }
 }
 
-pub(super) fn eval_param_events(base_value: f64, events: &[ParamEvent], t: f64) -> f64 {
-    if events.is_empty() {
-        return base_value;
-    }
-    let mut prev_t = 0.0_f64;
-    let mut prev_v = base_value;
-    let mut active_target: Option<(f64, f64, f64, f64)> = None;
+/// Streaming O(frames + events) evaluator for chronologically non-decreasing
+/// query times across a sorted `ParamEvent` timeline.
+struct ParamEventCursor<'a> {
+    events: &'a [ParamEvent],
+    cursor: usize,
+    prev_t: f64,
+    prev_v: f64,
+    active_target: Option<(f64, f64, f64, f64)>,
+}
 
-    for ev in events {
-        match ev {
-            ParamEvent::SetValue { time, value } => {
-                if t < *time {
-                    break;
-                }
-                active_target = None;
-                prev_t = *time;
-                prev_v = *value;
-            }
-            ParamEvent::LinearRamp { end_time, value } => {
-                if let Some((t0, v0, target, tau)) = active_target.take()
-                    && *end_time >= t0
-                {
-                    prev_v = eval_target(t0, v0, target, tau, prev_t.max(t0));
-                }
-                if t < *end_time {
-                    let span = *end_time - prev_t;
-                    if span <= 0.0 {
-                        return *value;
-                    }
-                    let frac = ((t - prev_t) / span).clamp(0.0, 1.0);
-                    return prev_v + (*value - prev_v) * frac;
-                }
-                prev_t = *end_time;
-                prev_v = *value;
-            }
-            ParamEvent::ExponentialRamp { end_time, value } => {
-                if let Some((t0, v0, target, tau)) = active_target.take()
-                    && *end_time >= t0
-                {
-                    prev_v = eval_target(t0, v0, target, tau, prev_t.max(t0));
-                }
-                if t < *end_time {
-                    let span = *end_time - prev_t;
-                    if span <= 0.0 {
-                        return *value;
-                    }
-                    let frac = ((t - prev_t) / span).clamp(0.0, 1.0);
-                    if prev_v * *value > 0.0 {
-                        return prev_v * (*value / prev_v).powf(frac);
-                    }
-                    return prev_v;
-                }
-                prev_t = *end_time;
-                prev_v = *value;
-            }
-            ParamEvent::SetTarget {
-                start_time,
-                target,
-                time_constant,
-            } => {
-                if t < *start_time {
-                    break;
-                }
-                let v0 = if let Some((t0, tv0, tt, tau)) = active_target {
-                    eval_target(t0, tv0, tt, tau, *start_time)
-                } else {
-                    prev_v
-                };
-                active_target = Some((*start_time, v0, *target, *time_constant));
-                prev_t = *start_time;
-                prev_v = v0;
-            }
-            ParamEvent::SetValueCurve {
-                start_time,
-                duration,
-                values,
-                cancel_time,
-            } => {
-                if t < *start_time {
-                    break;
-                }
-                active_target = None;
-                let full_end = *start_time + *duration;
-                let eff_end = cancel_time.map_or(full_end, |ct| ct.min(full_end));
-                if !values.is_empty() {
-                    let eval_curve = |time: f64| -> f64 {
-                        if values.len() == 1 || *duration <= 0.0 {
-                            return values[0];
-                        }
-                        let pos = ((time - *start_time) / *duration).clamp(0.0, 1.0)
-                            * ((values.len() - 1) as f64);
-                        let idx = (pos.floor() as usize).min(values.len() - 1);
-                        let next = (idx + 1).min(values.len() - 1);
-                        let frac = pos - idx as f64;
-                        values[idx] + (values[next] - values[idx]) * frac
-                    };
-                    if t < eff_end {
-                        return eval_curve(t);
-                    }
-                    prev_t = eff_end;
-                    prev_v = eval_curve(eff_end);
-                }
-            }
+impl<'a> ParamEventCursor<'a> {
+    fn new(base_value: f64, events: &'a [ParamEvent]) -> Self {
+        Self {
+            events,
+            cursor: 0,
+            prev_t: 0.0,
+            prev_v: base_value,
+            active_target: None,
         }
     }
 
-    if let Some((t0, v0, target, tau)) = active_target {
-        eval_target(t0, v0, target, tau, t)
-    } else {
-        prev_v
+    #[inline]
+    fn eval_curve(values: &[f64], start_time: f64, duration: f64, time: f64) -> f64 {
+        if values.len() == 1 || duration <= 0.0 {
+            return values[0];
+        }
+        let pos = ((time - start_time) / duration).clamp(0.0, 1.0) * ((values.len() - 1) as f64);
+        let idx = (pos.floor() as usize).min(values.len() - 1);
+        let next = (idx + 1).min(values.len() - 1);
+        let frac = pos - idx as f64;
+        values[idx] + (values[next] - values[idx]) * frac
     }
+
+    #[inline]
+    fn eval_at(&mut self, t: f64) -> f64 {
+        while self.cursor < self.events.len() {
+            match &self.events[self.cursor] {
+                ParamEvent::SetValue { time, value } => {
+                    if t < *time {
+                        break;
+                    }
+                    self.active_target = None;
+                    self.prev_t = *time;
+                    self.prev_v = *value;
+                    self.cursor += 1;
+                }
+                ParamEvent::LinearRamp { end_time, value } => {
+                    if let Some((t0, v0, target, tau)) = self.active_target.take()
+                        && *end_time >= t0
+                    {
+                        self.prev_v = eval_target(t0, v0, target, tau, self.prev_t.max(t0));
+                    }
+                    if t < *end_time {
+                        let span = *end_time - self.prev_t;
+                        if span <= 0.0 {
+                            return *value;
+                        }
+                        let frac = ((t - self.prev_t) / span).clamp(0.0, 1.0);
+                        return self.prev_v + (*value - self.prev_v) * frac;
+                    }
+                    self.prev_t = *end_time;
+                    self.prev_v = *value;
+                    self.cursor += 1;
+                }
+                ParamEvent::ExponentialRamp { end_time, value } => {
+                    if let Some((t0, v0, target, tau)) = self.active_target.take()
+                        && *end_time >= t0
+                    {
+                        self.prev_v = eval_target(t0, v0, target, tau, self.prev_t.max(t0));
+                    }
+                    if t < *end_time {
+                        let span = *end_time - self.prev_t;
+                        if span <= 0.0 {
+                            return *value;
+                        }
+                        let frac = ((t - self.prev_t) / span).clamp(0.0, 1.0);
+                        if self.prev_v * *value > 0.0 {
+                            return self.prev_v * (*value / self.prev_v).powf(frac);
+                        }
+                        return self.prev_v;
+                    }
+                    self.prev_t = *end_time;
+                    self.prev_v = *value;
+                    self.cursor += 1;
+                }
+                ParamEvent::SetTarget {
+                    start_time,
+                    target,
+                    time_constant,
+                } => {
+                    if t < *start_time {
+                        break;
+                    }
+                    let v0 = if let Some((t0, tv0, tt, tau)) = self.active_target {
+                        eval_target(t0, tv0, tt, tau, *start_time)
+                    } else {
+                        self.prev_v
+                    };
+                    self.active_target = Some((*start_time, v0, *target, *time_constant));
+                    self.prev_t = *start_time;
+                    self.prev_v = v0;
+                    self.cursor += 1;
+                }
+                ParamEvent::SetValueCurve {
+                    start_time,
+                    duration,
+                    values,
+                    cancel_time,
+                } => {
+                    if t < *start_time {
+                        break;
+                    }
+                    self.active_target = None;
+                    let full_end = *start_time + *duration;
+                    let eff_end = cancel_time.map_or(full_end, |ct| ct.min(full_end));
+                    if !values.is_empty() {
+                        if t < eff_end {
+                            return Self::eval_curve(values, *start_time, *duration, t);
+                        }
+                        self.prev_t = eff_end;
+                        self.prev_v = Self::eval_curve(values, *start_time, *duration, eff_end);
+                    }
+                    self.cursor += 1;
+                }
+            }
+        }
+
+        if let Some((t0, v0, target, tau)) = self.active_target {
+            eval_target(t0, v0, target, tau, t)
+        } else {
+            self.prev_v
+        }
+    }
+}
+
+pub(super) fn eval_param_events(base_value: f64, events: &[ParamEvent], t: f64) -> f64 {
+    ParamEventCursor::new(base_value, events).eval_at(t)
 }
 
 /// Applies W3C Web Audio `AudioParam.cancelAndHoldAtTime(cancelTime)`,
@@ -297,8 +323,22 @@ impl AutomationRate {
     }
 }
 
+#[inline]
+fn sanitize_param_value(v: f64, default_value: f64) -> f64 {
+    if v.is_nan() { default_value } else { v }
+}
+
+/// Rendered multi-channel buffer together with its per-128-frame-quantum active
+/// channel count (W3C Web Audio node lifetime: inactive sources collapse to 1
+/// silent channel so downstream `channelCountMode = 'max'` nodes do not upmix).
+struct RenderedSignal {
+    channels: Vec<Vec<f32>>,
+    quantum_channels: Vec<usize>,
+}
+
 pub(super) struct ParamSnapshot {
     pub(super) base_value: f64,
+    pub(super) default_value: f64,
     pub(super) automation_rate: AutomationRate,
     pub(super) events: Vec<ParamEvent>,
     pub(super) mod_inputs: Vec<ObjId>,
@@ -337,8 +377,10 @@ impl ParamSnapshot {
             return None;
         }
         match self.events.as_slice() {
-            [] => Some(self.base_value),
-            [ParamEvent::SetValue { time, value }] if *time <= 0.0 => Some(*value),
+            [] => Some(sanitize_param_value(self.base_value, self.default_value)),
+            [ParamEvent::SetValue { time, value }] if *time <= 0.0 => {
+                Some(sanitize_param_value(*value, self.default_value))
+            }
             _ => None,
         }
     }
@@ -358,7 +400,7 @@ impl ParamSnapshot {
         &self,
         length: usize,
         sample_rate: f64,
-        rendered: &HashMap<ObjId, Vec<Vec<f32>>>,
+        rendered: &HashMap<ObjId, RenderedSignal>,
     ) -> ParamValues {
         let has_mods = self
             .mod_inputs
@@ -366,42 +408,51 @@ impl ParamSnapshot {
             .any(|id| rendered.contains_key(id));
         if !has_mods {
             match self.events.as_slice() {
-                [] => return ParamValues::Constant(self.base_value),
+                [] => {
+                    return ParamValues::Constant(sanitize_param_value(
+                        self.base_value,
+                        self.default_value,
+                    ));
+                }
                 [ParamEvent::SetValue { time, value }] if *time <= 0.0 => {
-                    return ParamValues::Constant(*value);
+                    return ParamValues::Constant(sanitize_param_value(*value, self.default_value));
                 }
                 _ => {}
             }
         }
         let inv_sr = 1.0 / sample_rate;
+        let mut cursor = ParamEventCursor::new(self.base_value, &self.events);
         if self.automation_rate == AutomationRate::KRate {
             let num_blocks = length.div_ceil(RENDER_QUANTUM_FRAMES);
             let mut blocks = Vec::with_capacity(num_blocks);
             for b in 0..num_blocks {
                 let i = b * RENDER_QUANTUM_FRAMES;
-                let mut v = eval_param_events(self.base_value, &self.events, i as f64 * inv_sr);
+                let mut v = cursor.eval_at(i as f64 * inv_sr);
                 for mod_id in &self.mod_inputs {
-                    if let Some(buf) = rendered.get(mod_id)
-                        && !buf.is_empty()
+                    if let Some(sig) = rendered.get(mod_id)
+                        && !sig.channels.is_empty()
                     {
-                        v += sample_to_mono_speaker(buf, i);
+                        let active_ch = sig.quantum_channels[b].min(sig.channels.len());
+                        v += sample_to_mono_speaker(&sig.channels[..active_ch], i);
                     }
                 }
-                blocks.push(v);
+                blocks.push(sanitize_param_value(v, self.default_value));
             }
             return ParamValues::KRate(blocks);
         }
         let mut out = Vec::with_capacity(length);
         for i in 0..length {
-            let mut v = eval_param_events(self.base_value, &self.events, i as f64 * inv_sr);
+            let q = i / RENDER_QUANTUM_FRAMES;
+            let mut v = cursor.eval_at(i as f64 * inv_sr);
             for mod_id in &self.mod_inputs {
-                if let Some(buf) = rendered.get(mod_id)
-                    && !buf.is_empty()
+                if let Some(sig) = rendered.get(mod_id)
+                    && !sig.channels.is_empty()
                 {
-                    v += sample_to_mono_speaker(buf, i);
+                    let active_ch = sig.quantum_channels[q].min(sig.channels.len());
+                    v += sample_to_mono_speaker(&sig.channels[..active_ch], i);
                 }
             }
-            out.push(v);
+            out.push(sanitize_param_value(v, self.default_value));
         }
         ParamValues::ARate(out)
     }
@@ -693,7 +744,7 @@ pub(super) fn detect_buffer_source_ended(
     let (loop_lo, loop_hi) = compute_loop_bounds(loop_playback, loop_start, loop_end, buf_sr, src_len);
     let loop_active = loop_playback && loop_hi > loop_lo;
     let loop_span = loop_hi - loop_lo;
-    let empty_rendered: HashMap<ObjId, Vec<Vec<f32>>> = HashMap::new();
+    let empty_rendered: HashMap<ObjId, RenderedSignal> = HashMap::new();
     let rate_vals = playback_rate.sample(length, sample_rate, &empty_rendered);
     let detune_vals = detune.sample(length, sample_rate, &empty_rendered);
     let rate_scale = buf_sr / sample_rate;
@@ -1043,19 +1094,28 @@ fn sample_to_mono_speaker(buf: &[Vec<f32>], i: usize) -> f64 {
     }
 }
 
-/// W3C Web Audio §1.27 channel up-mixing and down-mixing for both `speakers`
-/// (standard 1/2/4/6 layouts with discrete fallback) and `discrete` interpretations.
-fn mix_into(dst: &mut [Vec<f32>], src: &[Vec<f32>], interpretation: ChannelInterpretation) {
-    if src.is_empty() || dst.is_empty() {
+/// W3C Web Audio §1.27 channel up-mixing and down-mixing for a single render
+/// quantum `[start, end)` using the active channel counts `src_ch` and `dst_ch`.
+fn mix_quantum_into(
+    dst: &mut [Vec<f32>],
+    dst_ch: usize,
+    src: &[Vec<f32>],
+    src_ch: usize,
+    start: usize,
+    end: usize,
+    interpretation: ChannelInterpretation,
+) {
+    let dst = &mut dst[..dst_ch.min(dst.len())];
+    let src = &src[..src_ch.min(src.len())];
+    if src.is_empty() || dst.is_empty() || start >= end {
         return;
     }
-    let len = dst[0].len();
     if interpretation == ChannelInterpretation::Discrete || src.len() == dst.len() {
         let count = src.len().min(dst.len());
         for c in 0..count {
             let dst_ch = &mut dst[c];
             let src_ch = &src[c];
-            for i in 0..len {
+            for i in start..end {
                 dst_ch[i] += src_ch[i];
             }
         }
@@ -1067,14 +1127,14 @@ fn mix_into(dst: &mut [Vec<f32>], src: &[Vec<f32>], interpretation: ChannelInter
             let m = &src[0];
             let (l, rest) = dst.split_at_mut(1);
             let r = &mut rest[0];
-            for i in 0..len {
+            for i in start..end {
                 l[0][i] += m[i];
                 r[i] += m[i];
             }
         }
         (1, 4) => {
             let m = &src[0];
-            for i in 0..len {
+            for i in start..end {
                 dst[0][i] += m[i];
                 dst[1][i] += m[i];
             }
@@ -1082,18 +1142,18 @@ fn mix_into(dst: &mut [Vec<f32>], src: &[Vec<f32>], interpretation: ChannelInter
         (1, 6) => {
             let m = &src[0];
             let c = &mut dst[2];
-            for i in 0..len {
+            for i in start..end {
                 c[i] += m[i];
             }
         }
         (2, 4) | (2, 6) => {
-            for i in 0..len {
+            for i in start..end {
                 dst[0][i] += src[0][i];
                 dst[1][i] += src[1][i];
             }
         }
         (4, 6) => {
-            for i in 0..len {
+            for i in start..end {
                 dst[0][i] += src[0][i];
                 dst[1][i] += src[1][i];
                 dst[4][i] += src[2][i];
@@ -1103,41 +1163,41 @@ fn mix_into(dst: &mut [Vec<f32>], src: &[Vec<f32>], interpretation: ChannelInter
         // Down-mixing (speaker)
         (2, 1) => {
             let mono = &mut dst[0];
-            for i in 0..len {
+            for i in start..end {
                 mono[i] += 0.5 * (src[0][i] + src[1][i]);
             }
         }
         (4, 1) => {
             let mono = &mut dst[0];
-            for i in 0..len {
+            for i in start..end {
                 mono[i] += 0.25 * (src[0][i] + src[1][i] + src[2][i] + src[3][i]);
             }
         }
         (6, 1) => {
             // 5.1 -> mono: SQRT(0.5)*(L + R) + C + 0.5*(SL + SR), excluding LFE (ch 3).
             let mono = &mut dst[0];
-            for i in 0..len {
+            for i in start..end {
                 mono[i] += FRAC_1_SQRT_2 * (src[0][i] + src[1][i])
                     + src[2][i]
                     + 0.5 * (src[4][i] + src[5][i]);
             }
         }
         (4, 2) => {
-            for i in 0..len {
+            for i in start..end {
                 dst[0][i] += 0.5 * (src[0][i] + src[2][i]);
                 dst[1][i] += 0.5 * (src[1][i] + src[3][i]);
             }
         }
         (6, 2) => {
             // 5.1 -> stereo: L + SQRT(0.5)*(C + SL), R + SQRT(0.5)*(C + SR), excluding LFE (ch 3).
-            for i in 0..len {
+            for i in start..end {
                 dst[0][i] += src[0][i] + FRAC_1_SQRT_2 * (src[2][i] + src[4][i]);
                 dst[1][i] += src[1][i] + FRAC_1_SQRT_2 * (src[2][i] + src[5][i]);
             }
         }
         (6, 4) => {
             // 5.1 -> quad: L + SQRT(0.5)*C, R + SQRT(0.5)*C, SL, SR, excluding LFE (ch 3).
-            for i in 0..len {
+            for i in start..end {
                 dst[0][i] += src[0][i] + FRAC_1_SQRT_2 * src[2][i];
                 dst[1][i] += src[1][i] + FRAC_1_SQRT_2 * src[2][i];
                 dst[2][i] += src[4][i];
@@ -1148,7 +1208,7 @@ fn mix_into(dst: &mut [Vec<f32>], src: &[Vec<f32>], interpretation: ChannelInter
         (s, d) => {
             let count = s.min(d);
             for c in 0..count {
-                for i in 0..len {
+                for i in start..end {
                     dst[c][i] += src[c][i];
                 }
             }
@@ -1469,22 +1529,38 @@ pub(super) fn render_graph(
         }
     }
 
-    let mut rendered: HashMap<ObjId, Vec<Vec<f32>>> = HashMap::with_capacity(order.len());
+    let mut rendered: HashMap<ObjId, RenderedSignal> = HashMap::with_capacity(order.len());
     let mut compressor_reductions = Vec::new();
     let mut ended_sources: Vec<(f64, ObjId)> = Vec::new();
     let render_dur = length as f64 / sample_rate;
+    let num_quanta = length.div_ceil(RENDER_QUANTUM_FRAMES);
 
     for id in order {
         let node = &nodes[&id];
         let out = match &node.kind {
             GraphNodeKind::Destination => {
                 let mut buf = vec![vec![0.0_f32; length]; ctx_channels];
-                for src_id in &node.inputs {
-                    if let Some(src) = rendered.get(src_id) {
-                        mix_into(&mut buf, src, node.channel_config.interpretation);
+                for q in 0..num_quanta {
+                    let q_start = q * RENDER_QUANTUM_FRAMES;
+                    let q_end = (q_start + RENDER_QUANTUM_FRAMES).min(length);
+                    for src_id in &node.inputs {
+                        if let Some(src) = rendered.get(src_id) {
+                            mix_quantum_into(
+                                &mut buf,
+                                ctx_channels,
+                                &src.channels,
+                                src.quantum_channels[q],
+                                q_start,
+                                q_end,
+                                node.channel_config.interpretation,
+                            );
+                        }
                     }
                 }
-                buf
+                RenderedSignal {
+                    channels: buf,
+                    quantum_channels: vec![ctx_channels; num_quanta],
+                }
             }
             GraphNodeKind::Oscillator {
                 waveform,
@@ -1577,7 +1653,10 @@ pub(super) fn render_graph(
                         }
                     }
                 }
-                vec![ch]
+                RenderedSignal {
+                    channels: vec![ch],
+                    quantum_channels: vec![1; num_quanta],
+                }
             }
             GraphNodeKind::BufferSource {
                 buffer,
@@ -1592,10 +1671,12 @@ pub(super) fn render_graph(
                 detune,
             } => {
                 let mut ended_at: Option<f64> = None;
-                let out = if let Some(buf) = buffer {
+                let mut quantum_channels = vec![1usize; num_quanta];
+                let channels = if let Some(buf) = buffer {
                     let src_ch = buf.channels.len().max(1);
                     let src_len = buf.channels.first().map_or(0, Vec::len);
-                    let mut out = vec![vec![0.0_f32; length]; src_ch];
+                    let mut active_any = false;
+                    let mut out: Option<Vec<Vec<f32>>> = None;
                     if let Some(t0) = *start_time {
                         let start_sec = t0.max(0.0);
                         let start_frame = start_sec * sample_rate;
@@ -1675,6 +1756,9 @@ pub(super) fn render_graph(
                                 }
 
                                 if !exhausted {
+                                    let dst = out.get_or_insert_with(|| {
+                                        vec![vec![0.0_f32; length]; src_ch]
+                                    });
                                     for sample_i in start_idx..end_idx {
                                         if max_content_samples
                                             .is_some_and(|limit| consumed_samples + 1e-9 >= limit)
@@ -1700,6 +1784,8 @@ pub(super) fn render_graph(
                                             );
                                             break;
                                         }
+                                        active_any = true;
+                                        quantum_channels[sample_i / RENDER_QUANTUM_FRAMES] = src_ch;
                                         let idx0 = (pos.floor() as usize).min(src_len - 1);
                                         let frac = (pos - idx0 as f64) as f32;
                                         let idx1 = if loop_active
@@ -1717,7 +1803,7 @@ pub(super) fn render_graph(
                                         for c in 0..src_ch {
                                             let s0 = buf.channels[c][idx0];
                                             let s1 = buf.channels[c][idx1];
-                                            out[c][sample_i] = s0 + (s1 - s0) * frac;
+                                            dst[c][sample_i] = s0 + (s1 - s0) * frac;
                                         }
                                         let step = rate_vals.at(sample_i)
                                             * 2.0_f64.powf(detune_vals.at(sample_i) / 1200.0)
@@ -1764,7 +1850,11 @@ pub(super) fn render_graph(
                             }
                         }
                     }
-                    out
+                    if active_any {
+                        out.unwrap()
+                    } else {
+                        vec![vec![0.0_f32; length]]
+                    }
                 } else {
                     if let Some(t0) = *start_time
                         && t0.max(0.0) * sample_rate <= length as f64 + SAMPLE_TIME_EPS
@@ -1776,17 +1866,20 @@ pub(super) fn render_graph(
                 if let Some(t_end) = ended_at {
                     ended_sources.push((t_end, id));
                 }
-                out
+                RenderedSignal {
+                    channels,
+                    quantum_channels,
+                }
             }
             GraphNodeKind::Gain { gain } => {
-                let mut buf = mix_inputs(node, &rendered, length);
+                let mut sig = mix_inputs(node, &rendered, length);
                 let gain_vals = gain.sample(length, sample_rate, &rendered);
-                for ch in &mut buf {
+                for ch in &mut sig.channels {
                     for (i, sample) in ch.iter_mut().enumerate() {
                         *sample *= gain_vals.at(i) as f32;
                     }
                 }
-                buf
+                sig
             }
             GraphNodeKind::BiquadFilter {
                 filter_type,
@@ -1795,7 +1888,7 @@ pub(super) fn render_graph(
                 q,
                 gain,
             } => {
-                let mut buf = mix_inputs(node, &rendered, length);
+                let mut sig = mix_inputs(node, &rendered, length);
                 let freq_vals = frequency.sample(length, sample_rate, &rendered);
                 let detune_vals = detune.sample(length, sample_rate, &rendered);
                 let q_vals = q.sample(length, sample_rate, &rendered);
@@ -1814,8 +1907,8 @@ pub(super) fn render_graph(
                 } else {
                     (1.0, 0.0, 0.0, 0.0, 0.0)
                 };
-                let mut z1 = vec![0.0_f64; buf.len()];
-                let mut z2 = vec![0.0_f64; buf.len()];
+                let mut z1 = vec![0.0_f64; sig.channels.len()];
+                let mut z2 = vec![0.0_f64; sig.channels.len()];
                 for i in 0..length {
                     if !all_const && i > 0 && (!all_k_or_const || i % RENDER_QUANTUM_FRAMES == 0) {
                         let f0 = freq_vals.at(i) * 2.0_f64.powf(detune_vals.at(i) / 1200.0);
@@ -1828,7 +1921,7 @@ pub(super) fn render_graph(
                         );
                     }
                     let (b0, b1, b2, a1, a2) = coeffs;
-                    for (c, ch) in buf.iter_mut().enumerate() {
+                    for (c, ch) in sig.channels.iter_mut().enumerate() {
                         let x = f64::from(ch[i]);
                         let y = b0 * x + z1[c];
                         z1[c] = b1 * x - a1 * y + z2[c];
@@ -1836,7 +1929,7 @@ pub(super) fn render_graph(
                         ch[i] = y as f32;
                     }
                 }
-                buf
+                sig
             }
             GraphNodeKind::DynamicsCompressor {
                 threshold,
@@ -1845,7 +1938,7 @@ pub(super) fn render_graph(
                 attack,
                 release,
             } => {
-                let mut buf = mix_inputs(node, &rendered, length);
+                let mut sig = mix_inputs(node, &rendered, length);
                 let th_vals = threshold.sample(length, sample_rate, &rendered);
                 let knee_vals = knee.sample(length, sample_rate, &rendered);
                 let ratio_vals = ratio.sample(length, sample_rate, &rendered);
@@ -1853,7 +1946,7 @@ pub(super) fn render_graph(
                 let rel_vals = release.sample(length, sample_rate, &rendered);
                 let delay_samples = (COMPRESSOR_PRE_DELAY_SEC * sample_rate).round() as usize;
                 let mut delay_lines = if delay_samples > 0 {
-                    vec![vec![0.0_f32; delay_samples]; buf.len()]
+                    vec![vec![0.0_f32; delay_samples]; sig.channels.len()]
                 } else {
                     Vec::new()
                 };
@@ -1861,8 +1954,10 @@ pub(super) fn render_graph(
                 let mut env_db = -100.0_f64;
                 let mut last_reduction = 0.0_f64;
                 for i in 0..length {
+                    let q_ch = sig.quantum_channels[i / RENDER_QUANTUM_FRAMES]
+                        .min(sig.channels.len());
                     let mut peak = 0.0_f64;
-                    for ch in &buf {
+                    for ch in &sig.channels[..q_ch] {
                         peak = peak.max(f64::from(ch[i].abs()));
                     }
                     let level_db = if peak > 1e-9 {
@@ -1899,7 +1994,7 @@ pub(super) fn render_graph(
                     last_reduction = gain_db;
                     let gain_lin = 10.0_f64.powf(gain_db / 20.0) as f32;
                     if delay_samples > 0 {
-                        for (c, ch) in buf.iter_mut().enumerate() {
+                        for (c, ch) in sig.channels.iter_mut().enumerate() {
                             let delayed = delay_lines[c][delay_idx];
                             delay_lines[c][delay_idx] = ch[i];
                             ch[i] = delayed * gain_lin;
@@ -1909,13 +2004,22 @@ pub(super) fn render_graph(
                             delay_idx = 0;
                         }
                     } else {
-                        for ch in &mut buf {
+                        for ch in &mut sig.channels {
                             ch[i] *= gain_lin;
                         }
                     }
                 }
+                if delay_samples > 0 && num_quanta > 0 {
+                    let delay_quanta = delay_samples.div_ceil(RENDER_QUANTUM_FRAMES);
+                    let orig = sig.quantum_channels.clone();
+                    for q in 0..num_quanta {
+                        let lo = q.saturating_sub(delay_quanta);
+                        sig.quantum_channels[q] =
+                            orig[lo..=q].iter().copied().max().unwrap_or(1);
+                    }
+                }
                 compressor_reductions.push((id, last_reduction));
-                buf
+                sig
             }
             GraphNodeKind::Analyser => mix_inputs(node, &rendered, length),
         };
@@ -1937,6 +2041,7 @@ pub(super) fn render_graph(
 
     let channels = rendered
         .remove(&destination)
+        .map(|sig| sig.channels)
         .unwrap_or_else(|| vec![vec![0.0_f32; length]; ctx_channels]);
     Ok(RenderOutput {
         channels,
@@ -1948,21 +2053,44 @@ pub(super) fn render_graph(
 
 fn mix_inputs(
     node: &GraphNode,
-    rendered: &HashMap<ObjId, Vec<Vec<f32>>>,
+    rendered: &HashMap<ObjId, RenderedSignal>,
     length: usize,
-) -> Vec<Vec<f32>> {
-    let max_in = node
-        .inputs
-        .iter()
-        .filter_map(|src| rendered.get(src).map(Vec::len))
-        .max()
-        .unwrap_or(1);
-    let ch_count = node.channel_config.computed_channels(max_in);
-    let mut buf = vec![vec![0.0_f32; length]; ch_count];
-    for src_id in &node.inputs {
-        if let Some(src) = rendered.get(src_id) {
-            mix_into(&mut buf, src, node.channel_config.interpretation);
+) -> RenderedSignal {
+    let num_quanta = length.div_ceil(RENDER_QUANTUM_FRAMES);
+    let mut quantum_channels = Vec::with_capacity(num_quanta);
+    let mut max_channels = 1usize;
+    for q in 0..num_quanta {
+        let max_in = node
+            .inputs
+            .iter()
+            .filter_map(|src| rendered.get(src).map(|sig| sig.quantum_channels[q]))
+            .max()
+            .unwrap_or(1);
+        let q_ch = node.channel_config.computed_channels(max_in);
+        max_channels = max_channels.max(q_ch);
+        quantum_channels.push(q_ch);
+    }
+    let mut buf = vec![vec![0.0_f32; length]; max_channels];
+    for q in 0..num_quanta {
+        let q_start = q * RENDER_QUANTUM_FRAMES;
+        let q_end = (q_start + RENDER_QUANTUM_FRAMES).min(length);
+        let dst_ch = quantum_channels[q];
+        for src_id in &node.inputs {
+            if let Some(src) = rendered.get(src_id) {
+                mix_quantum_into(
+                    &mut buf,
+                    dst_ch,
+                    &src.channels,
+                    src.quantum_channels[q],
+                    q_start,
+                    q_end,
+                    node.channel_config.interpretation,
+                );
+            }
         }
     }
-    buf
+    RenderedSignal {
+        channels: buf,
+        quantum_channels,
+    }
 }

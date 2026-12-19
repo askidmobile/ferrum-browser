@@ -43,6 +43,9 @@ pub(crate) struct ContextData {
     current_time: f64,
     state: &'static str,
     destination: ObjId,
+    /// Scheduled `OscillatorNode` / `AudioBufferSourceNode` instances kept alive
+    /// through their owning context until offline completion events are delivered.
+    scheduled_sources: Vec<ObjId>,
     offline: Option<OfflineData>,
 }
 
@@ -185,6 +188,7 @@ impl State {
         }
         if let Some(ctx) = self.contexts.get(&id) {
             out.push(ctx.destination);
+            out.extend_from_slice(&ctx.scheduled_sources);
         }
         if let Some(node) = self.nodes.get(&id) {
             out.push(node.ctx);
@@ -211,6 +215,9 @@ impl State {
         let is_live = |id: &ObjId| marked.get(id.0) == Some(&true);
         self.buffers.retain(|id, _| is_live(id));
         self.contexts.retain(|id, _| is_live(id));
+        for ctx in self.contexts.values_mut() {
+            ctx.scheduled_sources.retain(is_live);
+        }
         self.nodes.retain(|id, _| is_live(id));
         for node in self.nodes.values_mut() {
             node.outputs.retain(is_live);
@@ -850,6 +857,7 @@ fn snapshot_param(rt: &JsRuntime, param_id: ObjId) -> ParamSnapshot {
     if let Some(p) = rt.web_audio.params.get(&param_id) {
         ParamSnapshot {
             base_value,
+            default_value: p.default_value,
             automation_rate: p.automation_rate,
             events: p.events.clone(),
             mod_inputs: p.inputs.clone(),
@@ -857,6 +865,7 @@ fn snapshot_param(rt: &JsRuntime, param_id: ObjId) -> ParamSnapshot {
     } else {
         ParamSnapshot {
             base_value,
+            default_value: base_value,
             automation_rate: AutomationRate::ARate,
             events: Vec::new(),
             mod_inputs: Vec::new(),
@@ -1345,6 +1354,7 @@ fn finish_offline_render(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<Js
 
     if let Some(data) = rt.web_audio.contexts.get_mut(&ctx) {
         data.state = "closed";
+        data.scheduled_sources.clear();
         if let Some(off) = &data.offline {
             data.current_time = f64::from(off.length) / f64::from(data.sample_rate).max(1.0);
         }
@@ -1913,15 +1923,20 @@ pub(super) fn install(rt: &mut JsRuntime) {
             None | Some(JsVal::Undefined) => 0.0,
             Some(_) => read_non_negative_time(rt, args, 0, "when")?,
         };
-        let NodeKind::Oscillator { start_time, .. } =
-            &mut rt.web_audio.nodes.get_mut(&id).unwrap().kind
-        else {
-            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        let ctx_id = {
+            let node = rt.web_audio.nodes.get_mut(&id).unwrap();
+            let NodeKind::Oscillator { start_time, .. } = &mut node.kind else {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            };
+            if start_time.is_some() {
+                return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+            }
+            *start_time = Some(when);
+            node.ctx
         };
-        if start_time.is_some() {
-            return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+        if let Some(ctx) = rt.web_audio.contexts.get_mut(&ctx_id) {
+            ctx.scheduled_sources.push(id);
         }
-        *start_time = Some(when);
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(osc_proto, "stop", |rt, this, args| {
@@ -2023,19 +2038,20 @@ pub(super) fn install(rt: &mut JsRuntime) {
             None | Some(JsVal::Undefined) => None,
             Some(_) => Some(read_non_negative_time(rt, args, 2, "duration")?),
         };
-        let buf_to_acquire = {
+        let (ctx_id, buf_to_acquire) = {
+            let node = &rt.web_audio.nodes[&id];
             let NodeKind::BufferSource {
                 buffer,
                 start_time,
                 ..
-            } = &rt.web_audio.nodes[&id].kind
+            } = &node.kind
             else {
                 return Err(rt.throw_str("TypeError: Illegal invocation"));
             };
             if start_time.is_some() {
                 return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
             }
-            *buffer
+            (node.ctx, *buffer)
         };
         let acquired = buf_to_acquire.and_then(|buf_id| acquire_buffer_snapshot(rt, buf_id));
         if let NodeKind::BufferSource {
@@ -2050,6 +2066,9 @@ pub(super) fn install(rt: &mut JsRuntime) {
             *start_time = Some(when);
             *start_offset = offset;
             *start_duration = duration;
+        }
+        if let Some(ctx) = rt.web_audio.contexts.get_mut(&ctx_id) {
+            ctx.scheduled_sources.push(id);
         }
         Ok(JsVal::Undefined)
     });
@@ -2372,6 +2391,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
                     current_time: 0.0,
                     state: "suspended",
                     destination: dest,
+                    scheduled_sources: Vec::new(),
                     offline: None,
                 },
             );
@@ -2460,6 +2480,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
                     current_time: 0.0,
                     state: "suspended",
                     destination: dest,
+                    scheduled_sources: Vec::new(),
                     offline: Some(OfflineData {
                         number_of_channels: channels,
                         length,
@@ -2512,6 +2533,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
             Err(err) => {
                 if let Some(ctx) = rt.web_audio.contexts.get_mut(&id) {
                     ctx.state = "closed";
+                    ctx.scheduled_sources.clear();
                 }
                 return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
             }

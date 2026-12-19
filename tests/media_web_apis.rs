@@ -1592,3 +1592,154 @@ fn offline_audio_disconnected_automation_ended_and_compressor_lookahead() {
     assert_eq!(eval(&mut rt, "r7.discEnded"), "resumed-ended");
     assert_eq!(eval(&mut rt, "r7.compDelay"), "true|true|true");
 }
+
+#[test]
+fn offline_audio_inactive_source_channels_gc_disconnected_nan_param_and_cursor_perf() {
+    let mut rt = page("https://audio-dsp-r8.test/");
+    eval(
+        &mut rt,
+        r#"
+        var r8 = {};
+
+        // 1. Inactive multichannel source (scheduled beyond render interval) collapses to
+        //    single-channel silence so downstream `max` GainNode does NOT upmix mono to 5.1.
+        var ctxInact = new OfflineAudioContext(2, 384, 3000);
+        var mono1 = ctxInact.createBuffer(1, 384, 3000);
+        mono1.getChannelData(0).fill(1.0);
+        var sMono = ctxInact.createBufferSource();
+        sMono.buffer = mono1;
+        var sixCh = ctxInact.createBuffer(6, 128, 3000);
+        var sLate = ctxInact.createBufferSource();
+        sLate.buffer = sixCh;
+        var gMix = ctxInact.createGain();
+        sMono.connect(gMix);
+        sLate.connect(gMix);
+        gMix.connect(ctxInact.destination);
+        sMono.start(0);
+        sLate.start(10); // well past render duration -> must stay 1-channel silence
+        ctxInact.startRendering().then(function(out) {
+            var l = out.getChannelData(0), r = out.getChannelData(1);
+            r8.inactiveMax = [
+                Math.abs(l[0] - 1.0) < 1e-5,
+                Math.abs(r[0] - 1.0) < 1e-5,
+                Math.abs(l[256] - 1.0) < 1e-5,
+                Math.abs(r[256] - 1.0) < 1e-5
+            ].join('|');
+        });
+
+        // Also test a 6-ch source active ONLY during quantum 1 (128..256):
+        // quantum 0 -> [1, 1], quantum 1 -> [SQRT1_2, SQRT1_2], quantum 2 -> [1, 1].
+        var ctxMid = new OfflineAudioContext(2, 384, 3000);
+        var mono2 = ctxMid.createBuffer(1, 384, 3000);
+        mono2.getChannelData(0).fill(1.0);
+        var sm2 = ctxMid.createBufferSource();
+        sm2.buffer = mono2;
+        var sMid = ctxMid.createBufferSource();
+        sMid.buffer = ctxMid.createBuffer(6, 128, 3000);
+        var gMid = ctxMid.createGain();
+        sm2.connect(gMid);
+        sMid.connect(gMid);
+        gMid.connect(ctxMid.destination);
+        sm2.start(0);
+        sMid.start(128 / 3000);
+        ctxMid.startRendering().then(function(out) {
+            var l = out.getChannelData(0), r = out.getChannelData(1);
+            var s = Math.SQRT1_2;
+            r8.midActive = [
+                Math.abs(l[0] - 1.0) < 1e-5 && Math.abs(r[0] - 1.0) < 1e-5,
+                Math.abs(l[128] - s) < 1e-4 && Math.abs(r[128] - s) < 1e-4,
+                Math.abs(l[256] - 1.0) < 1e-5 && Math.abs(r[256] - 1.0) < 1e-5
+            ].join('|');
+        });
+
+        // 2. Disconnected started source with `onended` survives GC before startRendering().
+        globalThis._gcDiscCtx = new OfflineAudioContext(1, 64, 3000);
+        globalThis._gcDiscFired = false;
+        (function() {
+            var b = _gcDiscCtx.createBuffer(1, 10, 3000);
+            b.getChannelData(0).fill(0.5);
+            var s = _gcDiscCtx.createBufferSource();
+            s.buffer = b;
+            s.onended = function() { globalThis._gcDiscFired = true; };
+            s.start(0); // intentionally disconnected and local ref dropped
+        })();
+
+        // 3. NaN AudioParam modulator sum substitutes parameter's `defaultValue` (a-rate & k-rate).
+        var ctxNan = new OfflineAudioContext(1, 256, 3000);
+        var halfBuf = ctxNan.createBuffer(1, 256, 3000);
+        halfBuf.getChannelData(0).fill(0.5);
+        var nanBuf = ctxNan.createBuffer(1, 256, 3000);
+        nanBuf.getChannelData(0).fill(NaN);
+
+        var sSig = ctxNan.createBufferSource();
+        sSig.buffer = halfBuf;
+        var sNan = ctxNan.createBufferSource();
+        sNan.buffer = nanBuf;
+        var gNan = ctxNan.createGain();
+        gNan.gain.value = 0.25; // defaultValue is 1.0, NOT 0.25!
+        sSig.connect(gNan).connect(ctxNan.destination);
+        sNan.connect(gNan.gain);
+        sSig.start(0);
+        sNan.start(0);
+        ctxNan.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            r8.nanARate = [
+                Number.isFinite(d[0]) && Math.abs(d[0] - 0.5) < 1e-5,
+                Number.isFinite(d[255]) && Math.abs(d[255] - 0.5) < 1e-5
+            ].join('|');
+        });
+
+        var ctxNanK = new OfflineAudioContext(1, 256, 3000);
+        var sSigK = ctxNanK.createBufferSource();
+        sSigK.buffer = halfBuf;
+        var sNanK = ctxNanK.createBufferSource();
+        sNanK.buffer = nanBuf;
+        var gNanK = ctxNanK.createGain();
+        gNanK.gain.automationRate = 'k-rate';
+        gNanK.gain.value = 0.25;
+        sSigK.connect(gNanK).connect(ctxNanK.destination);
+        sNanK.connect(gNanK.gain);
+        sSigK.start(0);
+        sNanK.start(0);
+        ctxNanK.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            r8.nanKRate = [
+                Number.isFinite(d[0]) && Math.abs(d[0] - 0.5) < 1e-5,
+                Number.isFinite(d[200]) && Math.abs(d[200] - 0.5) < 1e-5
+            ].join('|');
+        });
+
+        // 4. Heavy automation timeline (4000 events across 8000 samples) renders accurately in O(N+E).
+        var ctxMany = new OfflineAudioContext(1, 8000, 8000);
+        var onesMany = ctxMany.createBuffer(1, 8000, 8000);
+        onesMany.getChannelData(0).fill(1.0);
+        var sMany = ctxMany.createBufferSource();
+        sMany.buffer = onesMany;
+        var gMany = ctxMany.createGain();
+        for (var k = 0; k < 4000; k++) {
+            gMany.gain.setValueAtTime((k + 1) / 4000, k / 4000);
+        }
+        sMany.connect(gMany).connect(ctxMany.destination);
+        sMany.start(0);
+        ctxMany.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            r8.manyEvents = [
+                Math.abs(d[0] - (1 / 4000)) < 1e-5,
+                Math.abs(d[4000] - (2001 / 4000)) < 1e-4,
+                Math.abs(d[7999] - 1.0) < 1e-4
+            ].join('|');
+        });
+        "#,
+    );
+    // Force GC BEFORE startRendering() on `_gcDiscCtx` to verify disconnected scheduled source retention.
+    rt.collect_garbage();
+    eval(&mut rt, "_gcDiscCtx.startRendering();");
+    rt.drain_microtasks();
+
+    assert_eq!(eval(&mut rt, "r8.inactiveMax"), "true|true|true|true");
+    assert_eq!(eval(&mut rt, "r8.midActive"), "true|true|true");
+    assert_eq!(eval(&mut rt, "_gcDiscFired"), "true");
+    assert_eq!(eval(&mut rt, "r8.nanARate"), "true|true");
+    assert_eq!(eval(&mut rt, "r8.nanKRate"), "true|true");
+    assert_eq!(eval(&mut rt, "r8.manyEvents"), "true|true|true");
+}
