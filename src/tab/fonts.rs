@@ -29,6 +29,13 @@ pub(super) fn decode(resp: &HttpResponse) -> Option<TrueTypeFont> {
 }
 
 impl FontSet {
+    /// Drops in-flight `Loading` entries while preserving already-decoded
+    /// `Ready` web fonts across visual mirror re-snapshots.
+    pub(super) fn retain_ready(&mut self) {
+        self.resources
+            .retain(|_, state| matches!(state, State::Ready(_)));
+    }
+
     pub(super) fn finish(&mut self, key: &str, font: Option<TrueTypeFont>, js: &mut JsRuntime) {
         let Some(state) = self.resources.get_mut(key) else {
             return;

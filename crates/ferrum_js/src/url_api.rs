@@ -85,22 +85,21 @@ pub(crate) fn set(rt: &mut JsRuntime, o: ObjId, k: &str, v: &JsVal) -> Result<bo
     }
     Ok(true)
 }
-pub(crate) fn location_target(rt: &mut JsRuntime, k: &str, v: &JsVal) -> bool {
+pub(crate) fn location_target(rt: &mut JsRuntime, k: &str, v: &JsVal) -> Result<bool, JsVal> {
     if !supported(k) || k == "origin" {
-        return false;
+        return Ok(false);
     }
     let s = rt.val_to_string(v);
     let mut u = rt.base_url.clone();
     if k == "href" {
-        rt.pending_navigation = Some(s);
+        crate::realms::navigate_location(rt, 0, s, false)?;
     } else {
         update(&mut u, k, &s);
         if u != rt.base_url {
-            rt.pending_navigation = Some(u.to_string());
+            crate::realms::navigate_location(rt, 0, u.to_string(), false)?;
         }
     }
-    rt.replace_navigation = false;
-    true
+    Ok(true)
 }
 fn hyperlink(rt: &JsRuntime, id: NodeId, k: &str) -> bool {
     k != "href"
@@ -114,10 +113,11 @@ pub(crate) fn link_get(rt: &JsRuntime, id: NodeId, k: &str) -> Option<JsVal> {
     if !hyperlink(rt, id, k) {
         return None;
     }
+    let base = rt.node_base_url(id);
     Some(
         rt.doc
             .get_attribute(id, "href")
-            .and_then(|href| Url::parse_web(&href, Some(&rt.document_base_url)).ok())
+            .and_then(|href| Url::parse_web(&href, Some(base)).ok())
             .map(|url| field(&url, k))
             .unwrap_or_else(|| JsVal::str(if k == "protocol" { ":" } else { "" })),
     )
@@ -126,8 +126,9 @@ pub(crate) fn link_set(rt: &mut JsRuntime, id: NodeId, k: &str, v: &JsVal) -> bo
     if !hyperlink(rt, id, k) {
         return false;
     }
+    let base = rt.node_base_url(id).clone();
     if let Some(href) = rt.doc.get_attribute(id, "href")
-        && let Ok(mut url) = Url::parse_web(&href, Some(&rt.document_base_url))
+        && let Ok(mut url) = Url::parse_web(&href, Some(&base))
     {
         let value = rt.val_to_string(v);
         update(&mut url, k, &value);

@@ -107,6 +107,12 @@ impl State {
         self.counters.retain(|o,_|marked[o.0]);
         self.storage.retain(|o, _| marked[o.0]);
     }
+    pub(crate) fn observes(&self, id: ObjId, name: &str) -> bool {
+        self.other
+            .get(&id)
+            .and_then(|m| m.get(name))
+            .is_some_and(|v| !v.is_empty())
+    }
     pub(crate) fn observes_any(&self, id: ObjId) -> bool {
         self.handlers.get(&id).is_some_and(|h| !h.is_empty())
             || self
@@ -156,7 +162,7 @@ fn event_type(rt: &JsRuntime, id: ObjId) -> String {
 }
 
 fn list<'a>(rt: &'a mut JsRuntime, id: ObjId, name: &str) -> &'a mut Vec<Listener> {
-    if id == rt.global_obj {
+    if id == rt.realms.main_global_obj() {
         return rt.win_listeners.entry(name.to_owned()).or_default();
     }
     match kind(rt, id) {
@@ -172,7 +178,7 @@ fn list<'a>(rt: &'a mut JsRuntime, id: ObjId, name: &str) -> &'a mut Vec<Listene
     }
 }
 fn get_list<'a>(rt: &'a JsRuntime, id: ObjId, name: &str) -> Option<&'a Vec<Listener>> {
-    if id == rt.global_obj {
+    if id == rt.realms.main_global_obj() {
         return rt.win_listeners.get(name);
     }
     match kind(rt, id) {
@@ -248,8 +254,20 @@ pub(crate) fn add(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResul
         name.as_str(),
         "touchstart" | "touchmove" | "wheel" | "mousewheel"
     ) && (target == rt.global_obj
+        || rt.realms.realm_for_global(target).is_some()
         || kind(rt, target).is_some_and(|n| {
-            n == rt.doc.root() || Some(n) == rt.doc.body() || Some(n) == rt.doc.document_element()
+            let owner = rt.doc.nodes.get(n.0).map_or(rt.doc.root(), |node| node.owner_doc);
+            if n == owner {
+                return true;
+            }
+            let doc_el = rt.doc.child_ids(owner).find(|&c| rt.doc.as_element(c).is_some());
+            if doc_el == Some(n) {
+                return true;
+            }
+            doc_el.is_some_and(|html| {
+                rt.doc.nodes[n.0].parent == Some(html)
+                    && rt.doc.as_element(n).is_some_and(|e| e.tag_name == "body")
+            })
         }));
     let mut once = false;
     let mut signal = None;
@@ -314,6 +332,74 @@ pub(crate) fn is_event(rt: &JsRuntime, id: ObjId) -> bool {
     rt.events.events.contains(&id)
 }
 
+/// WHATWG HTML §7.5.1 `document.open()`: erase all event listeners and
+/// event-handler registrations on the reopened document, its descendants,
+/// and its associated Window so previous document callbacks do not fire
+/// against the replacement tree.
+pub(crate) fn clear_reopened_document_listeners(
+    rt: &mut JsRuntime,
+    doc_nid: NodeId,
+    realm: Option<crate::realms::RealmId>,
+) {
+    let mut sub_nodes: HashSet<NodeId> = HashSet::new();
+    sub_nodes.insert(doc_nid);
+    for nid in rt.doc.descendant_ids(doc_nid) {
+        sub_nodes.insert(nid);
+    }
+    rt.node_listeners.retain(|(nid, _), _| !sub_nodes.contains(nid));
+
+    let mut targets: Vec<ObjId> = Vec::new();
+    if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid)
+        && doc_obj.0 != 0
+    {
+        targets.push(doc_obj);
+    }
+    if let Some(&doc_wrap) = rt.dom_wrappers.get(&doc_nid)
+        && !targets.contains(&doc_wrap)
+    {
+        targets.push(doc_wrap);
+    }
+    if let Some(r) = realm
+        && let Some(meta) = rt.realms.meta(r)
+        && meta.global_obj.0 != 0
+        && !targets.contains(&meta.global_obj)
+    {
+        targets.push(meta.global_obj);
+    }
+    for nid in &sub_nodes {
+        if let Some(&w) = rt.dom_wrappers.get(nid)
+            && !targets.contains(&w)
+        {
+            targets.push(w);
+        }
+    }
+    for obj in targets {
+        rt.events.other.remove(&obj);
+        let removed_handlers = rt.events.handlers.remove(&obj);
+        let mut keys_to_clear: Vec<String> = Vec::new();
+        if let Some(handlers) = removed_handlers {
+            for name in handlers.into_keys() {
+                keys_to_clear.push(format!("on{name}"));
+            }
+        }
+        if let Some(heap_obj) = rt.heap.get(obj.0) {
+            for k in heap_obj.props.keys() {
+                let name: &str = k;
+                if crate::trusted::handler(name)
+                    && !keys_to_clear.iter().any(|existing| existing == name)
+                {
+                    keys_to_clear.push(name.to_owned());
+                }
+            }
+        }
+        if let Some(heap_obj) = rt.heap.get_mut(obj.0) {
+            for k in keys_to_clear {
+                heap_obj.props.remove(k.as_str());
+            }
+        }
+    }
+}
+
 impl JsRuntime {
     /// Fast check for whether any `wheel` or `mousewheel` listener (capture or bubble,
     /// on window/document/any element) or `onwheel`/`onmousewheel` property/attribute
@@ -328,6 +414,10 @@ impl JsRuntime {
                     || self.doc_listeners.get(ty).is_some_and(|v| !v.is_empty())
             }) || self.node_listeners.iter().any(|((_, ty), v)| {
                 matches!(ty.as_str(), "wheel" | "mousewheel") && !v.is_empty()
+            }) || self.events.other.values().any(|m| {
+                ["wheel", "mousewheel"]
+                    .iter()
+                    .any(|&ty| m.get(ty).is_some_and(|v| !v.is_empty()))
             }) || self
                 .events
                 .handlers
@@ -398,7 +488,7 @@ fn call(rt: &mut JsRuntime, callback: ObjId, id: ObjId, event: ObjId, handler: b
     // passes (message, filename, lineno, colno, error) for ErrorEvent instances
     // and cancels the event only when the handler strictly returns `true`.
     let on_error_handler = handler
-        && id == rt.global_obj
+        && (id == rt.global_obj || rt.realms.realm_for_global(id).is_some())
         && event_type(rt, event) == "error"
         && event_is_brand(rt, event, "ErrorEvent");
     let one_arg = [JsVal::Object(event)];
@@ -451,29 +541,66 @@ fn property(rt: &mut JsRuntime, id: ObjId, name: &str, event: ObjId) {
             && rt.is_callable(f)
         {
             call(rt, f, id, event, true);
+            return;
         }
-        return;
+        if !(name == "load" && rt.realms.realm_for_global(id).is_some()) {
+            return;
+        }
     }
-    let node = if id == rt.global_obj && name == "load" {
-        rt.doc.body()
+    let node = if name == "load" && rt.realms.realm_for_global(id).is_some() {
+        let doc_root = rt
+            .realms
+            .realm_for_global(id)
+            .and_then(|r| rt.realms.meta(r))
+            .map_or_else(|| rt.doc.root(), |m| m.document_root);
+        rt.doc
+            .element_children(doc_root)
+            .into_iter()
+            .next()
+            .and_then(|de| {
+                rt.doc
+                    .element_children(de)
+                    .into_iter()
+                    .find(|&c| rt.doc.as_element(c).is_some_and(|e| e.tag_name == "body"))
+            })
     } else {
         kind(rt, id)
     };
     // Inline source belongs to the node's own realm and CSP. A frame copy
     // can expose attributes to its same-origin parent, but must never run
     // its handler a second time in that parent or revive sandboxed code.
-    if node.is_some_and(|n| rt.doc.nodes[n.0].owner_doc != rt.doc.root()) {
-        return;
-    }
+    let target_realm = if let Some(n) = node {
+        let owner = rt.doc.nodes[n.0].owner_doc;
+        if owner == rt.doc.root() {
+            0
+        } else if let Some(r) = rt.realms.active_realm_for_doc(owner) {
+            if !rt.realms.scripts_allowed(r) {
+                return;
+            }
+            r
+        } else {
+            return;
+        }
+    } else {
+        rt.realms.current
+    };
     if crate::trusted::handler(&key)
         && let Some(code) = node.and_then(|n| rt.doc.get_attribute(n, &key))
-        && rt
-            .csp
-            .as_ref()
-            .is_none_or(|p| p.allows_handler_source(&code))
-        && let Ok(JsVal::Object(f)) = rt.eval_script(&format!("(function(event) {{ {code}\n}})"))
     {
-        call(rt, f, id, event, true);
+        let compiled = rt.with_realm(target_realm, |rt| {
+            if rt
+                .csp
+                .as_ref()
+                .is_some_and(|p| !p.allows_handler_source(&code))
+            {
+                return None;
+            }
+            rt.eval_script(&format!("(function(event) {{ {code}\n}})"))
+                .ok()
+        });
+        if let Some(JsVal::Object(f)) = compiled {
+            call(rt, f, id, event, true);
+        }
     }
 }
 fn phase(rt: &mut JsRuntime, id: ObjId, name: &str, ev: ObjId, capture: bool, at_target: bool) {
@@ -683,9 +810,12 @@ fn dispatch_inner(
             }
         }
         // Detached elements, fragments and documents without a browsing
-        // context never propagate events to this window.
-        if name != "load" && path.last().and_then(|&o| kind(rt, o)) == Some(rt.doc.root()) {
-            path.push(rt.global_obj);
+        // context never propagate events to any window.
+        if name != "load"
+            && let Some(doc_node) = path.last().and_then(|&o| kind(rt, o))
+            && let Some(win_obj) = rt.realms.window_for_doc(doc_node)
+        {
+            path.push(win_obj);
         }
     }
     // Compute targets before listeners run. A handler is allowed to
@@ -716,8 +846,12 @@ fn dispatch_inner(
     }
     path.truncate(positions.len());
     rt.events.paths.insert(ev, path);
-    let previous = own(rt, rt.global_obj, "event");
-    rt.set_prop_raw(rt.global_obj, "event", JsVal::Object(ev));
+    let event_window = rt
+        .realms
+        .meta(rt.heap[id.0].realm)
+        .map_or(rt.global_obj, |m| m.global_obj);
+    let previous = own(rt, event_window, "event");
+    rt.set_prop_raw(event_window, "event", JsVal::Object(ev));
     let run = |rt: &mut JsRuntime, (o, target, rel): &(ObjId, JsVal, JsVal), capture: bool| {
         let at_target = matches!(target,JsVal::Object(t) if *o==*t);
         if !capture && !bubbles && !at_target {
@@ -781,7 +915,7 @@ fn dispatch_inner(
             );
         }
     }
-    rt.set_prop_raw(rt.global_obj, "event", previous);
+    rt.set_prop_raw(event_window, "event", previous);
     set_event_field(rt, ev, "eventPhase", JsVal::Number(0.0));
     set_event_field(rt, ev, "currentTarget", JsVal::Null);
     for k in ["_stopped", "_imm_stopped", "cancelBubble"] {
@@ -1621,8 +1755,9 @@ pub(crate) fn abort(rt: &mut JsRuntime, id: ObjId, reason: JsVal) {
     if rt.events.signals.get(&id).is_none_or(|s| s.aborted) {
         return;
     }
+    let sig_realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
     let why = if matches!(reason, JsVal::Undefined) {
-        throw_dom_exception(rt, 20, "AbortError")
+        rt.with_realm(sig_realm, |rt| throw_dom_exception(rt, 20, "AbortError"))
     } else {
         reason
     };
@@ -1655,9 +1790,19 @@ pub(crate) fn abort(rt: &mut JsRuntime, id: ObjId, reason: JsVal) {
         listeners.retain(|l| l.signal.is_none_or(|id| !affected.contains(&id)));
     }
     for o in affected {
-        crate::streams::signal_aborted(rt, o, why.clone());
-        let e = create(rt, "abort", true);
-        dispatch(rt, o, e);
+        let o_realm = rt.heap.get(o.0).map_or(0, |obj| obj.realm);
+        rt.with_realm(o_realm, |rt| {
+            crate::streams::signal_aborted(rt, o, why.clone());
+            let e = create(rt, "abort", true);
+            dispatch(rt, o, e);
+        });
+    }
+}
+pub(crate) fn discard_realm_signals(rt: &mut JsRuntime, realm: u16) {
+    for (&id, sig) in &mut rt.events.signals {
+        if rt.heap.get(id.0).map_or(0, |o| o.realm) == realm {
+            sig.deadline = None;
+        }
     }
 }
 pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
@@ -1667,11 +1812,22 @@ pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
         .iter()
         .filter_map(|(&id, s)| s.deadline.is_some_and(|d| now >= d).then_some(id))
         .collect::<Vec<_>>();
+    let mut fired = false;
     for &id in &due {
-        let why = throw_dom_exception(rt, 23, "TimeoutError");
-        abort(rt, id, why);
+        let realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
+        if realm != 0 && !rt.realms.is_active(realm) {
+            if let Some(s) = rt.events.signals.get_mut(&id) {
+                s.deadline = None;
+            }
+            continue;
+        }
+        fired = true;
+        rt.with_realm(realm, |rt| {
+            let why = throw_dom_exception(rt, 23, "TimeoutError");
+            abort(rt, id, why);
+        });
     }
-    !due.is_empty()
+    fired
 }
 fn install_signals(rt: &mut JsRuntime) {
     let base = prototype(rt, "EventTarget").unwrap_or(rt.object_proto);
@@ -1764,8 +1920,22 @@ impl JsRuntime {
                     .any(|item| item.capture || bubbles || at_target)
             })
         };
-        if listens(self.win_listeners.get(name), false)
-            || listens(self.doc_listeners.get(name), false)
+        let win_list = if self.realms.current == 0 {
+            self.win_listeners.get(name)
+        } else {
+            self.events
+                .other
+                .get(&self.global_obj)
+                .and_then(|m| m.get(name))
+        };
+        let doc_lookup = (self.current_doc_root(), name.to_owned());
+        let doc_list = if self.realms.current == 0 {
+            self.doc_listeners.get(name)
+        } else {
+            self.node_listeners.get(&doc_lookup)
+        };
+        if listens(win_list, false)
+            || listens(doc_list, false)
             || bubbles && self.heap[self.global_obj.0].props.contains_key(&key)
         {
             return true;
@@ -1816,24 +1986,37 @@ impl JsRuntime {
             .capture
             .get(&pointer_id)
             .copied()
-            .filter(|&n| crate::web_apis::is_connected_to_main_doc(&self.doc, n))
+            .filter(|&n| crate::realms::is_connected_in_active_doc(self, n))
+    }
+
+    /// Returns `(realm, node)` for an active or pending pointer capture target,
+    /// if the capturing node is connected to the main document or an active child realm.
+    pub fn pointer_capture_realm(&self, pointer_id: i32) -> Option<(u16, NodeId)> {
+        let node = self
+            .events
+            .pointer_capture
+            .capture
+            .get(&pointer_id)
+            .or_else(|| self.events.pointer_capture.pending.get(&pointer_id))
+            .copied()?;
+        let realm = crate::realms::active_realm_for_node(self, node)?;
+        Some((realm, node))
     }
 
     pub fn has_any_pointer_capture(&self, pointer_id: i32) -> bool {
-        let connected = |id: NodeId| crate::web_apis::is_connected_to_main_doc(&self.doc, id);
         self.events
             .pointer_capture
             .capture
             .get(&pointer_id)
             .copied()
-            .is_some_and(connected)
+            .is_some_and(|id| crate::realms::is_connected_in_active_doc(self, id))
             || self
                 .events
                 .pointer_capture
                 .pending
                 .get(&pointer_id)
                 .copied()
-                .is_some_and(connected)
+                .is_some_and(|id| crate::realms::is_connected_in_active_doc(self, id))
     }
 
     /// Runs W3C Pointer Events §10.1 "Process Pending Pointer Capture", firing
@@ -1848,13 +2031,13 @@ impl JsRuntime {
             let active = self.events.pointer_capture.capture.get(&pointer_id).copied();
             let mut pend = self.events.pointer_capture.pending.get(&pointer_id).copied();
             if let Some(p) = pend
-                && !crate::web_apis::is_connected_to_main_doc(&self.doc, p)
+                && !crate::realms::is_connected_in_active_doc(self, p)
             {
                 self.events.pointer_capture.pending.remove(&pointer_id);
                 pend = None;
             }
             let active_connected = active
-                .is_some_and(|a| crate::web_apis::is_connected_to_main_doc(&self.doc, a));
+                .is_some_and(|a| crate::realms::is_connected_in_active_doc(self, a));
             if active == pend && (active.is_none() || active_connected) {
                 break;
             }
@@ -1865,56 +2048,74 @@ impl JsRuntime {
                 {
                     self.events.pointer_capture.pending.remove(&pointer_id);
                 }
-                let lost_target = if active_connected {
-                    Some(old)
+                let owner_doc = self
+                    .doc
+                    .nodes
+                    .get(old.0)
+                    .map_or_else(|| self.doc.root(), |n| n.owner_doc);
+                let lost_realm = if active_connected {
+                    crate::realms::active_realm_for_node(self, old)
+                } else if owner_doc == self.doc.root() {
+                    Some(0)
                 } else {
-                    Some(self.doc.root())
+                    self.realms.active_realm_for_doc(owner_doc)
                 };
-                let (ox, oy) = if active_connected
-                    && let Some((left, top, _, _)) = self.client_box(old)
-                {
-                    (base_init.client_x - left, base_init.client_y - top)
-                } else {
-                    (base_init.offset_x, base_init.offset_y)
-                };
-                crate::dispatch_dom_event(
-                    self,
-                    lost_target,
-                    crate::DomEventInit {
-                        event_type: String::from("lostpointercapture"),
-                        bubbles: true,
-                        cancelable: false,
-                        button: 0,
-                        offset_x: ox,
-                        offset_y: oy,
-                        pointer_id: Some(pointer_id),
-                        ..base_init.clone()
-                    },
-                );
+                if let Some(target_realm) = lost_realm {
+                    let lost_target = if active_connected {
+                        Some(old)
+                    } else {
+                        Some(owner_doc)
+                    };
+                    let (ox, oy) = if active_connected
+                        && let Some((left, top, _, _)) = self.client_box(old)
+                    {
+                        (base_init.client_x - left, base_init.client_y - top)
+                    } else {
+                        (base_init.offset_x, base_init.offset_y)
+                    };
+                    self.with_realm(target_realm, |rt| {
+                        crate::dispatch_dom_event(
+                            rt,
+                            lost_target,
+                            crate::DomEventInit {
+                                event_type: String::from("lostpointercapture"),
+                                bubbles: true,
+                                cancelable: false,
+                                button: 0,
+                                offset_x: ox,
+                                offset_y: oy,
+                                pointer_id: Some(pointer_id),
+                                ..base_init.clone()
+                            },
+                        );
+                    });
+                }
             }
             let next_pend = self.events.pointer_capture.pending.get(&pointer_id).copied();
             if let Some(new_node) = next_pend {
-                if crate::web_apis::is_connected_to_main_doc(&self.doc, new_node) {
+                if let Some(target_realm) = crate::realms::active_realm_for_node(self, new_node) {
                     self.events.pointer_capture.capture.insert(pointer_id, new_node);
                     let (ox, oy) = if let Some((left, top, _, _)) = self.client_box(new_node) {
                         (base_init.client_x - left, base_init.client_y - top)
                     } else {
                         (base_init.offset_x, base_init.offset_y)
                     };
-                    crate::dispatch_dom_event(
-                        self,
-                        Some(new_node),
-                        crate::DomEventInit {
-                            event_type: String::from("gotpointercapture"),
-                            bubbles: true,
-                            cancelable: false,
-                            button: 0,
-                            offset_x: ox,
-                            offset_y: oy,
-                            pointer_id: Some(pointer_id),
-                            ..base_init.clone()
-                        },
-                    );
+                    self.with_realm(target_realm, |rt| {
+                        crate::dispatch_dom_event(
+                            rt,
+                            Some(new_node),
+                            crate::DomEventInit {
+                                event_type: String::from("gotpointercapture"),
+                                bubbles: true,
+                                cancelable: false,
+                                button: 0,
+                                offset_x: ox,
+                                offset_y: oy,
+                                pointer_id: Some(pointer_id),
+                                ..base_init.clone()
+                            },
+                        );
+                    });
                 } else {
                     self.events.pointer_capture.pending.remove(&pointer_id);
                 }
@@ -1941,7 +2142,7 @@ impl JsRuntime {
             .capture
             .iter()
             .filter_map(|(&pid, &node)| {
-                (!crate::web_apis::is_connected_to_main_doc(&self.doc, node)).then_some(pid)
+                (!crate::realms::is_connected_in_active_doc(self, node)).then_some(pid)
             })
             .collect();
         for pid in disconnected {
@@ -1951,11 +2152,18 @@ impl JsRuntime {
             };
             let _ = self.process_pending_pointer_capture(pid, &init);
         }
-        let doc = &self.doc;
-        self.events
+        let stale_pending: Vec<i32> = self
+            .events
             .pointer_capture
             .pending
-            .retain(|_, &mut node| crate::web_apis::is_connected_to_main_doc(doc, node));
+            .iter()
+            .filter_map(|(&pid, &node)| {
+                (!crate::realms::is_connected_in_active_doc(self, node)).then_some(pid)
+            })
+            .collect();
+        for pid in stale_pending {
+            self.events.pointer_capture.pending.remove(&pid);
+        }
     }
 }
 

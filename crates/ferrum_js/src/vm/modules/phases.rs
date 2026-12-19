@@ -61,6 +61,7 @@ impl JsRuntime {
         }
         let specs = r.program.requests.clone();
         let entry = &self.modules.entries[id];
+        let realm = entry.realm;
         let base = entry.base.clone();
         let mut options = entry.options.clone();
         // SRI metadata is local to the outer request.
@@ -74,11 +75,11 @@ impl JsRuntime {
             options.kind = kind;
             let url = self
                 .modules
-                .resolve(&base, &specifier)
+                .resolve(realm, &base, &specifier)
                 .map_err(|e| self.throw_str(format!("TypeError: {e}")))?;
             let i = self
                 .modules
-                .allocate(url, options.clone(), false)
+                .allocate(realm, url, options.clone(), false)
                 .map_err(|e| self.throw_str(format!("TypeError: {e}")))?;
             dependencies.push(i);
         }
@@ -183,10 +184,13 @@ impl JsRuntime {
                 }
             }
         }
-        if !self.run_steps(&steps)? {
-            return Err(self.throw_str("TypeError: deferred evaluation suspended"));
-        }
-        Ok(())
+        let realm = self.modules.entries[id].realm;
+        self.with_realm(realm, |rt| {
+            if !rt.run_steps(&steps)? {
+                return Err(rt.throw_str("TypeError: deferred evaluation suspended"));
+            }
+            Ok(())
+        })
     }
 
     // Keep enter/exit events so an evaluation can detect re-entrant
@@ -329,41 +333,44 @@ impl JsRuntime {
     }
 
     pub(super) fn module_phase(&mut self, id: usize, phase: Phase) -> Result<Option<ObjId>, JsVal> {
-        if phase == Phase::Source {
-            let entry = &self.modules.entries[id];
-            if let Some(e) = &entry.error {
-                return Err(e.clone());
+        let realm = self.modules.entries[id].realm;
+        self.with_realm(realm, |rt| {
+            if phase == Phase::Source {
+                let entry = &rt.modules.entries[id];
+                if let Some(e) = &entry.error {
+                    return Err(e.clone());
+                }
+                let Some(r) = &entry.record else {
+                    return Ok(None);
+                };
+                return r
+                    .source
+                    .map(Some)
+                    .ok_or_else(|| rt.throw_str("SyntaxError: module has no source object"));
             }
-            let Some(r) = &entry.record else {
+            if rt.link_graph(id)?.is_none() {
                 return Ok(None);
-            };
-            return r
-                .source
-                .map(Some)
-                .ok_or_else(|| self.throw_str("SyntaxError: module has no source object"));
-        }
-        if self.link_graph(id)?.is_none() {
-            return Ok(None);
-        }
-        let mut roots = Vec::new();
-        if phase == Phase::Defer {
-            self.modules
-                .gather_async(id, &mut HashSet::new(), &mut roots);
-        } else {
-            roots.push(id)
-        }
-        let plan = self.plan(&roots);
-        self.step_budget = self.task_budget();
-        // A pending root must yield to earlier evaluation jobs. Draining
-        // microtasks here and immediately restarting the same root can
-        // settle an importer before the dependency's own import promise.
-        if !self.run_steps(&plan)? {
-            return Ok(None);
-        }
-        Ok(Some(if phase == Phase::Defer {
-            self.deferred_namespace(id)
-        } else {
-            self.modules.record(id).namespace
-        }))
+            }
+            let mut roots = Vec::new();
+            if phase == Phase::Defer {
+                rt.modules
+                    .gather_async(id, &mut HashSet::new(), &mut roots);
+            } else {
+                roots.push(id)
+            }
+            let plan = rt.plan(&roots);
+            rt.step_budget = rt.task_budget();
+            // A pending root must yield to earlier evaluation jobs. Draining
+            // microtasks here and immediately restarting the same root can
+            // settle an importer before the dependency's own import promise.
+            if !rt.run_steps(&plan)? {
+                return Ok(None);
+            }
+            Ok(Some(if phase == Phase::Defer {
+                rt.deferred_namespace(id)
+            } else {
+                rt.modules.record(id).namespace
+            }))
+        })
     }
 }

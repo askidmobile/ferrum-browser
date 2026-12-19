@@ -13,7 +13,7 @@ pub(super) struct Location {
 #[derive(Default)]
 pub(super) struct Pointer {
     path: Vec<NodeId>, // target first, through slots and shadow hosts
-    last: Option<Location>,
+    pub(super) last: Option<Location>,
     child: Option<NodeId>,
     pub retest: bool,
     retest_after: Option<std::time::Instant>,
@@ -69,7 +69,7 @@ impl Location {
     }
 }
 
-fn boundaries(
+pub(super) fn boundaries(
     js: &mut JsRuntime,
     before: &[NodeId],
     after: &[NodeId],
@@ -194,12 +194,19 @@ impl Tab {
         }
     }
 
-    fn leave_child(&mut self, next: Option<NodeId>) {
-        if let Some(old) = std::mem::replace(&mut self.pointer.child, next)
+    pub(super) fn leave_child(&mut self, next: Option<NodeId>) {
+        let old = std::mem::replace(&mut self.pointer.child, next);
+        if let Some(old) = old
             && next != Some(old)
             && self.frames.has_child(old)
         {
+            if self.frames.is_visual_mirror(old) {
+                self.mirror_leave_pointer();
+            }
             self.in_frame(old, |child| child.leave_pointer());
+            self.needs_repaint = true;
+        } else if next.is_none() && self.frames.mirror_pointer.realm.is_some() {
+            self.mirror_leave_pointer();
             self.needs_repaint = true;
         }
     }
@@ -346,15 +353,19 @@ impl Tab {
         let hit = self.hit_test(loc.vp, loc.x, loc.y);
         self.point(loc, hit.as_ref(), frame.map(|f| f.0), false);
         if let Some((id, vp, x, y)) = frame {
-            self.in_frame(id, |child| {
-                child.pointer.last = Some(Location {
-                    vp,
-                    x,
-                    y,
-                    mods: loc.mods,
+            if self.frames.is_visual_mirror(id) {
+                self.mirror_retest_pointer(id, vp, x, y, loc.mods);
+            } else {
+                self.in_frame(id, |child| {
+                    child.pointer.last = Some(Location {
+                        vp,
+                        x,
+                        y,
+                        mods: loc.mods,
+                    });
+                    child.pointer.retest = true;
                 });
-                child.pointer.retest = true;
-            });
+            }
         }
     }
 }

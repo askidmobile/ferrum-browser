@@ -1105,7 +1105,8 @@ fn mix_quantum_into(
     end: usize,
     interpretation: ChannelInterpretation,
 ) {
-    let dst = &mut dst[..dst_ch.min(dst.len())];
+    let dst_limit = dst_ch.min(dst.len());
+    let dst = &mut dst[..dst_limit];
     let src = &src[..src_ch.min(src.len())];
     if src.is_empty() || dst.is_empty() || start >= end {
         return;

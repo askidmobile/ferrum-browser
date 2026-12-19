@@ -136,20 +136,27 @@ pub(crate) fn notify(rt: &mut JsRuntime) {
         let ObjectKind::MutationObserver(callback) = rt.heap[index].kind else {
             continue;
         };
-        let observer = JsVal::Object(ObjId::new(index));
-        let records = take(rt, ObjId::new(index));
-        if let JsVal::Object(id) = records
-            && matches!(&rt.heap[id.0].kind, ObjectKind::Array(v) if v.is_empty())
-        {
+        let obs_realm = rt.heap.get(index).map_or(0, |o| o.realm);
+        if obs_realm != 0 && !rt.realms.is_active(obs_realm) {
+            let _ = rt.doc.mutations.take(index);
             continue;
         }
-        if let Err(e) = rt.call_function(callback, observer.clone(), &[records, observer]) {
-            let text = rt.format_console_val(&e, 0);
-            rt.console.push(ConsoleEntry {
-                level: LogLevel::Error,
-                text: format!("MutationObserver: {text}"),
-            });
-        }
+        let observer = JsVal::Object(ObjId::new(index));
+        rt.with_realm(obs_realm, |rt| {
+            let records = take(rt, ObjId::new(index));
+            if let JsVal::Object(id) = records
+                && matches!(&rt.heap[id.0].kind, ObjectKind::Array(v) if v.is_empty())
+            {
+                return;
+            }
+            if let Err(e) = rt.call_function(callback, observer.clone(), &[records, observer]) {
+                let text = rt.format_console_val(&e, 0);
+                rt.console.push(ConsoleEntry {
+                    level: LogLevel::Error,
+                    text: format!("MutationObserver: {text}"),
+                });
+            }
+        });
     }
 }
 

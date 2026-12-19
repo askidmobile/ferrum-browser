@@ -157,6 +157,12 @@ impl JsRuntime {
             if self.own_slot(id, key).is_some() {
                 return Ok(true);
             }
+            if self.realms.realm_for_global(id).is_some()
+                && let Some(idx) = array::index(key)
+                && idx < crate::realms::window_frame_count(self, id)
+            {
+                return Ok(true);
+            }
             let Some(next) = self.heap[id.0].proto else {
                 return Ok(false);
             };
@@ -193,7 +199,7 @@ impl JsRuntime {
                 ObjectKind::ModuleNamespace{..}=>return Ok(false),
                 ObjectKind::Storage { persistent } if !key.starts_with("@@")
                     && matches!(receiver,JsVal::Object(dst) if *dst==id) => {
-                    self.write_storage_item(persistent,key,&value)?;
+                    self.write_storage_item(id, persistent, key, &value)?;
                     return Ok(true);
                 }
                 ObjectKind::TypedArray { ref view,.. } if binary::numeric_key(key) => {

@@ -37,17 +37,7 @@ fn attach(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
     if !rt.doc.shadow_host_allowed(id) {
         return Err(unsupported(rt));
     }
-    if rt
-        .custom
-        .elements
-        .get(&id)
-        .is_some_and(|d| d.shadow_disabled)
-        || rt
-            .doc
-            .custom_name(id)
-            .and_then(|name| rt.custom.definitions.get(name))
-            .is_some_and(|d| d.shadow_disabled)
-    {
+    if super::shadow_disabled_for(rt, id) {
         return Err(unsupported(rt));
     }
     let root = rt
@@ -119,10 +109,7 @@ fn access(rt: &mut JsRuntime, this: JsVal, key: &str) -> ResultVal {
         "delegatesFocus" => JsVal::Bool(info.delegates_focus),
         "clonable" => JsVal::Bool(info.clonable),
         "serializable" => JsVal::Bool(info.serializable),
-        "activeElement" => rt
-            .focused_node
-            .and_then(|n| rt.doc.retarget(n, Some(id)))
-            .filter(|&n| rt.doc.tree_root(n) == id)
+        "activeElement" => crate::realms::focused_node_for_root(rt, id)
             .map_or(JsVal::Null, |n| wrap_dom_node(rt, n)),
         _ => JsVal::Undefined,
     })
@@ -164,8 +151,14 @@ fn set_html_unsafe(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal
         "Element setHTMLUnsafe"
     };
     let text = crate::trusted::html(rt, value, sink)?;
+    crate::realms::detach_children(rt, id);
     rt.doc.set_inner_html(id, &text);
     rt.doc.materialize_declarative(id);
+    if crate::realms::connected_active_realm(rt, id).is_some() {
+        for c in rt.doc.children(id) {
+            crate::web_apis::process_connected_nodes(rt, c);
+        }
+    }
     rt.dom_mutated = true;
     Ok(JsVal::Undefined)
 }

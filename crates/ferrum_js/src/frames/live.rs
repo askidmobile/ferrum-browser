@@ -1,7 +1,7 @@
 //! Short-lived links to same-origin child realms. A node in the embedding
 //! document has its own wrapper and arena ID. No heap IDs cross the boundary.
 use super::*;
-use crate::web_apis::{is_connected_to_main_doc, wrap_dom_node};
+use crate::web_apis::wrap_dom_node;
 
 pub(super) struct Mirror {
     frame: NodeId,
@@ -62,12 +62,17 @@ pub(crate) fn sweep_functions(frames: &mut FrameState, marked: &[bool]) {
 }
 
 fn permitted(parent: &JsRuntime, frame: NodeId, child: &JsRuntime) -> bool {
+    let Some(parent_realm) = crate::realms::connected_active_realm(parent, frame) else {
+        return false;
+    };
     !parent.frames.opaque
         && !child.frames.opaque
         && !parent.frames.restricted.contains(&frame)
         && matches!(parent.base_url.scheme.as_str(), "http" | "https")
         && parent.base_url.same_origin(&child.base_url)
-        && is_connected_to_main_doc(&parent.doc, frame)
+        && (parent_realm == 0
+            || (crate::realms::sandbox_allows_chain(parent, parent_realm, "allow-same-origin")
+                && parent.realms.scripts_allowed(parent_realm)))
         && parent.doc.as_element(frame).is_some_and(|el| {
             el.tag_name == "iframe"
                 && el.get_attr("sandbox").is_none_or(|flags| {
@@ -295,7 +300,7 @@ pub(crate) fn connected(rt: &JsRuntime, node: NodeId) -> bool {
         rt.iframe_docs.get(&m.frame) == Some(&doc)
             && !rt.frames.restricted.contains(&m.frame)
             && rt.doc.composed_root(node) == doc
-            && is_connected_to_main_doc(&rt.doc, m.frame)
+            && crate::realms::connected_active_realm(rt, m.frame).is_some()
     })
 }
 

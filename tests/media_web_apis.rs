@@ -1743,3 +1743,79 @@ fn offline_audio_inactive_source_channels_gc_disconnected_nan_param_and_cursor_p
     assert_eq!(eval(&mut rt, "r8.nanKRate"), "true|true");
     assert_eq!(eval(&mut rt, "r8.manyEvents"), "true|true|true");
 }
+
+#[test]
+fn child_iframe_realm_isolates_media_session_capabilities_and_offline_audio() {
+    let mut rt = page("https://realm-media.test/");
+    eval(
+        &mut rt,
+        r#"
+        var rm = {};
+        var f = document.createElement('iframe');
+        document.body.appendChild(f);
+        var cw = f.contentWindow;
+
+        // MediaSession state is isolated per realm.
+        navigator.mediaSession.playbackState = 'paused';
+        cw.navigator.mediaSession.playbackState = 'playing';
+        cw.navigator.mediaSession.metadata = new cw.MediaMetadata({ title: 'Child Track' });
+        rm.session = [
+            navigator.mediaSession !== cw.navigator.mediaSession,
+            navigator.mediaSession.playbackState,
+            cw.navigator.mediaSession.playbackState,
+            navigator.mediaSession.metadata === null,
+            cw.navigator.mediaSession.metadata.title
+        ].join('|');
+
+        // Child OfflineAudioContext creates AudioBuffer & Float32Array in child realm.
+        var childOff = new cw.OfflineAudioContext(1, 8, 3000);
+        var b = childOff.createBuffer(1, 8, 3000);
+        b.getChannelData(0).fill(0.5);
+        var s = childOff.createBufferSource();
+        s.buffer = b;
+        s.connect(childOff.destination);
+        s.start(0);
+        var childEvOk = false;
+        childOff.oncomplete = function(e) {
+            childEvOk = (e instanceof cw.OfflineAudioCompletionEvent) && !(e instanceof OfflineAudioCompletionEvent);
+        };
+        childOff.startRendering().then(function(out) {
+            var ch = out.getChannelData(0);
+            rm.audio = [
+                out instanceof cw.AudioBuffer,
+                !(out instanceof AudioBuffer),
+                ch instanceof cw.Float32Array,
+                !(ch instanceof Float32Array),
+                childEvOk,
+                Math.abs(ch[0] - 0.5) < 1e-5
+            ].join('|');
+        });
+
+        // Child MediaCapabilities & NavigatorUAData work in child realm.
+        cw.navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            audio: { contentType: 'audio/wav' }
+        }).then(function(info) {
+            rm.mc = info.supported;
+        });
+        cw.navigator.userAgentData.getHighEntropyValues(['platformVersion']).then(function(v) {
+            rm.ua = [Object.keys(v).sort().join(','), v.platformVersion].join('|');
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+
+    assert_eq!(
+        eval(&mut rt, "rm.session"),
+        "true|paused|playing|true|Child Track"
+    );
+    assert_eq!(
+        eval(&mut rt, "rm.audio"),
+        "true|true|true|true|true|true"
+    );
+    assert_eq!(eval(&mut rt, "rm.mc"), "true");
+    assert_eq!(
+        eval(&mut rt, "rm.ua"),
+        "brands,mobile,platform,platformVersion|19.0.0"
+    );
+}

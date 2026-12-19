@@ -376,7 +376,16 @@ impl Tab {
             return;
         }
         let connected = js.doc.composed_root(id) == js.doc.root();
-        let resolved = self.resolve_base_url.join_subresource(&selection.source).ok();
+        let owner_doc = js.doc.nodes.get(id.0).map_or(js.doc.root(), |n| n.owner_doc);
+        let child_realm = (owner_doc != js.doc.root())
+            .then(|| js.realm_for_doc(owner_doc))
+            .flatten();
+        let resolve_base = if child_realm.is_some() {
+            js.node_base_url(id).clone()
+        } else {
+            self.resolve_base_url.clone()
+        };
+        let resolved = resolve_base.join_subresource(&selection.source).ok();
         if resolved.is_none() && connected && js.console.len() < 512 {
             js.console.push(ConsoleEntry {
                 level: LogLevel::Warn,
@@ -386,16 +395,15 @@ impl Tab {
                 ),
             });
         }
+        let child_csp = child_realm.and_then(|r| js.realm_csp(r));
+        let eff_csp = child_csp.as_ref().or(self.csp.as_ref());
         let url = resolved.filter(|u| {
             let scheme_ok = matches!(u.scheme.as_str(), "http" | "https" | "data" | "blob")
                 || u.scheme == "file" && self.url.allows_navigation_to(u);
             if !scheme_ok {
                 return false;
             }
-            let csp_ok = self
-                .csp
-                .as_ref()
-                .is_none_or(|p| p.allows_url("img-src", &self.url, u));
+            let csp_ok = eff_csp.is_none_or(|p| p.allows_url("img-src", &self.url, u));
             if !csp_ok && js.console.len() < 512 {
                 js.console.push(ConsoleEntry {
                     level: LogLevel::Warn,

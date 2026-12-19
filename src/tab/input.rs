@@ -40,22 +40,61 @@ pub(super) fn move_focus(js: &mut JsRuntime, next: Option<NodeId>, edited: &mut 
         return;
     }
     let prev = js.focused_node.take();
+    let old_chain = prev
+        .map(|o| js.focused_child_realm_chain(o))
+        .unwrap_or_default();
+    let new_chain = next
+        .map(|n| js.focused_child_realm_chain(n))
+        .unwrap_or_default();
+    let common = old_chain
+        .iter()
+        .zip(new_chain.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
     js.focus_changed = true;
     if let Some(old) = prev {
+        js.doc.mark_tree_mutated(old);
+        let old_realm = js.active_realm_for_node(old);
+        let saved = old_realm.and_then(|r| js.enter_active_realm(r));
         if edited.take() == Some(old) {
             event(js, old, "change", true);
         }
         event(js, old, "blur", false);
         event(js, old, "focusout", true);
+        if let Some(s) = saved {
+            js.leave_realm(s);
+        }
+    }
+    if js.focused_node.is_none() {
+        for &r in old_chain[common..].iter().rev() {
+            if js.focused_node.is_some() {
+                break;
+            }
+            js.dispatch_window_focus_blur(r, "blur");
+        }
     }
     // An onblur handler may have moved focus itself.
     if js.focused_node.is_none()
         && let Some(id) = next
     {
         js.focused_node = Some(id);
-        event(js, id, "focus", false);
+        js.doc.mark_tree_mutated(id);
+        for &r in &new_chain[common..] {
+            if js.focused_node != Some(id) {
+                break;
+            }
+            js.dispatch_window_focus_blur(r, "focus");
+        }
         if js.focused_node == Some(id) {
-            event(js, id, "focusin", true);
+            let next_realm = js.active_realm_for_node(id);
+            let saved = next_realm.and_then(|r| js.enter_active_realm(r));
+            event(js, id, "focus", false);
+            if js.focused_node == Some(id) {
+                event(js, id, "focusin", true);
+            }
+            if let Some(s) = saved {
+                js.leave_realm(s);
+            }
         }
     }
 }
@@ -107,19 +146,74 @@ fn line_position(value: &str, caret: usize, key: Key, ctrl: bool) -> usize {
     }
 }
 impl Tab {
+    /// Synchronizes host focus state and keyboard-routing targets (`interaction.focused`,
+    /// `frames.focus`, `frames.mirror_focus_realm`, and visual-mirror `interaction.focused`)
+    /// from live `JsRuntime` focus changes (including programmatic `element.focus()`/`blur()`).
+    pub(super) fn sync_focus_from_js(&mut self) -> bool {
+        let Some(js) = &mut self.js else {
+            return false;
+        };
+        let stale_mirror_focus = self
+            .frames
+            .mirror_focus_realm
+            .is_some_and(|r| js.realm_doc_root(r).is_none());
+        if !std::mem::take(&mut js.focus_changed) && !stale_mirror_focus {
+            return false;
+        }
+        let main_focused = js.focused_node_in_main_doc();
+        let in_heap_chain = js.focused_in_heap_frame_chain();
+        let mut changed = false;
+        if self.interaction.focused != main_focused {
+            self.interaction.focused = main_focused;
+            changed = true;
+        }
+        match in_heap_chain {
+            Some((top_frame, child_realm)) => {
+                if self.frames.focus != Some(top_frame)
+                    || self.frames.mirror_focus_realm != Some(child_realm)
+                {
+                    self.frames.focus = Some(top_frame);
+                    self.frames.mirror_focus_realm = Some(child_realm);
+                    changed = true;
+                }
+            }
+            None => {
+                let keep_remote = self.frames.focus.is_some_and(|f| {
+                    !self.frames.is_visual_mirror(f)
+                        && self.frames.has_child(f)
+                        && main_focused == Some(f)
+                });
+                if !keep_remote && self.frames.focus.is_some() {
+                    self.frames.focus = None;
+                    changed = true;
+                }
+                if self.frames.mirror_focus_realm.is_some() {
+                    self.frames.mirror_focus_realm = None;
+                    changed = true;
+                }
+            }
+        }
+        if let Some(js) = self.js.as_ref() {
+            changed |= self.frames.sync_mirror_focus(js);
+        }
+        if changed {
+            self.layout_deferrable = false;
+            self.needs_style_and_layout = true;
+            self.video_only_nodes.clear();
+            self.bump_paint_epoch();
+            self.needs_repaint = true;
+        }
+        changed
+    }
+
     fn sync_input(&mut self) {
-        if let Some(js) = &mut self.js {
-            if js.focus_changed {
-                self.interaction.focused = js.focused_node;
-                js.focus_changed = false;
-                self.needs_style_and_layout = true;
-                self.needs_repaint = true;
-            }
-            if js.dom_mutated {
-                // Tab::tick consumes this flag after updating the title.
-                self.needs_style_and_layout = true;
-                self.needs_repaint = true;
-            }
+        let _ = self.sync_focus_from_js();
+        if let Some(js) = &self.js
+            && js.dom_mutated
+        {
+            // Tab::tick consumes this flag after updating the title.
+            self.needs_style_and_layout = true;
+            self.needs_repaint = true;
         }
     }
 
@@ -167,9 +261,14 @@ impl Tab {
             w.post(Command::KeyUp(key,code,key_code,mods));
             return;
         }
+        let _ = self.sync_focus_from_js();
         if let Some(child) = self.frames.keyboard_target() {
             self.needs_repaint = true;
             return child.with_parent(&mut self.js, |frame| frame.handle_key_up(key, code, key_code, mods));
+        }
+        if let Some(realm) = self.frames.mirror_keyboard_realm(self.js.as_ref()) {
+            self.mirror_key_up(realm, key, code, key_code, mods);
+            return;
         }
         self.suppress_char = false;
         self.keyboard_event("keyup", key, code, key_code, mods, false);
@@ -253,9 +352,13 @@ impl Tab {
             w.post(Command::Char(ch));
             return true;
         }
+        let _ = self.sync_focus_from_js();
         if let Some(child) = self.frames.keyboard_target() {
             self.needs_repaint = true;
             return child.with_parent(&mut self.js, |frame| frame.handle_char_input(ch));
+        }
+        if let Some(realm) = self.frames.mirror_keyboard_realm(self.js.as_ref()) {
+            return self.mirror_char_input(realm, ch);
         }
         if std::mem::take(&mut self.suppress_char) || ch.is_control() {
             return false;
@@ -266,53 +369,180 @@ impl Tab {
         self.edit(id, "insertText", ch.encode_utf8(&mut [0; 4]), false)
     }
 
-    fn focus_next(&mut self, backward: bool) -> bool {
-        let Some(js) = &mut self.js else {
-            return false;
-        };
-        let mut order = Vec::new();
-        for id in js.doc.descendants(js.doc.root()) {
-            let Some(el) = js.doc.as_element(id) else {
-                continue;
-            };
-            if el.disabled
-                || el.get_attr("hidden").is_some()
-                || el
-                    .get_attr("type")
-                    .is_some_and(|t| t.eq_ignore_ascii_case("hidden"))
-                || self.styles.get(&id).is_some_and(|s| s.visibility_hidden)
-                || self
-                    .layout
-                    .as_ref()
-                    .is_some_and(|l| !l.node_bounds.contains_key(&id))
+    fn has_hidden_or_inert_ancestor(doc: &Document, id: NodeId) -> bool {
+        let mut cur = doc
+            .nodes
+            .get(id.0)
+            .and_then(|n| n.parent)
+            .or_else(|| doc.shadow(id).map(|s| s.host));
+        let mut hops = 0usize;
+        while let Some(a) = cur {
+            if doc
+                .as_element(a)
+                .is_some_and(|ae| ae.get_attr("hidden").is_some() || ae.get_attr("inert").is_some())
             {
-                continue;
+                return true;
             }
-            let index = el.get_attr("tabindex").and_then(|s| s.parse::<i32>().ok());
-            let focusable = matches!(
-                el.tag_name.as_str(),
-                "input" | "textarea" | "button" | "select" | "summary"
-            ) || (el.tag_name == "a" && el.get_attr("href").is_some());
-            if index.is_some_and(|i| i < 0) || (!focusable && index.is_none()) {
-                continue;
+            hops += 1;
+            if hops > doc.nodes.len() {
+                break;
             }
-            order.push((index.filter(|&i| i > 0).unwrap_or(i32::MAX), id));
+            cur = doc
+                .nodes
+                .get(a.0)
+                .and_then(|n| n.parent)
+                .or_else(|| doc.shadow(a).map(|s| s.host));
         }
-        order.sort_by_key(|item| item.0);
-        if backward {
-            order.reverse();
+        false
+    }
+
+    fn collect_scope_focus_order(
+        &mut self,
+        realm: u16,
+        depth: usize,
+        out_focus: &mut Vec<NodeId>,
+        out_tree: &mut Vec<NodeId>,
+    ) {
+        if depth > 16 {
+            return;
         }
-        if order.is_empty() {
-            return false;
+        let doc_root = {
+            let Some(js) = &mut self.js else {
+                return;
+            };
+            if realm != 0 {
+                js.ensure_child_layout(realm);
+            }
+            let Some(root) = js.realm_doc_root(realm) else {
+                return;
+            };
+            root
+        };
+        #[derive(Clone, Copy)]
+        enum ScopeItem {
+            Control(NodeId),
+            Frame(u16),
         }
-        let i = order
-            .iter()
-            .position(|(_, id)| Some(*id) == self.interaction.focused)
-            .map_or(0, |i| (i + 1) % order.len());
-        let id = order[i].1;
-        move_focus(js, Some(id), &mut self.edited_field);
-        self.sync_input();
-        if let Some(bounds) = self.layout.as_ref().and_then(|l| l.node_bounds.get(&id)) {
+        let mut scope_items: Vec<(i32, ScopeItem)> = Vec::new();
+        let nodes = {
+            let Some(js) = self.js.as_ref() else {
+                return;
+            };
+            js.doc.including_shadow(doc_root)
+        };
+        let has_child_bounds = if realm != 0 {
+            self.js
+                .as_ref()
+                .is_some_and(|js| nodes.iter().any(|n| js.node_bounds.contains_key(n)))
+        } else {
+            false
+        };
+        if let Some(js) = self.js.as_ref() {
+            for &id in &nodes {
+                out_tree.push(id);
+                let Some(el) = js.doc.as_element(id) else {
+                    continue;
+                };
+                if el.get_attr("hidden").is_some()
+                    || el.get_attr("inert").is_some()
+                    || Self::has_hidden_or_inert_ancestor(&js.doc, id)
+                {
+                    continue;
+                }
+                let hidden_by_style_or_layout = if realm == 0 {
+                    self.styles.get(&id).is_some_and(|s| {
+                        s.display == ferrum_css::Display::None || s.visibility_hidden
+                    }) || self
+                        .layout
+                        .as_ref()
+                        .is_some_and(|l| !l.node_bounds.contains_key(&id))
+                } else {
+                    js.view.styles.get(&id).is_some_and(|s| {
+                        s.display == ferrum_css::Display::None || s.visibility_hidden
+                    }) || (has_child_bounds && !js.node_bounds.contains_key(&id))
+                };
+                if hidden_by_style_or_layout {
+                    continue;
+                }
+                let index = el.get_attr("tabindex").and_then(|s| s.trim().parse::<i32>().ok());
+                if index.is_some_and(|i| i < 0) {
+                    continue;
+                }
+                if el.tag_name == "iframe"
+                    && let Some(child_realm) = js.realm_for_frame(id)
+                {
+                    scope_items.push((
+                        index.filter(|&i| i > 0).unwrap_or(i32::MAX),
+                        ScopeItem::Frame(child_realm),
+                    ));
+                    continue;
+                }
+                if ferrum_js::forms::disabled(&js.doc, id)
+                    || el
+                        .get_attr("type")
+                        .is_some_and(|t| t.eq_ignore_ascii_case("hidden"))
+                {
+                    continue;
+                }
+                let focusable = matches!(
+                    el.tag_name.as_str(),
+                    "input" | "textarea" | "button" | "select" | "summary"
+                ) || (el.tag_name == "a" && el.get_attr("href").is_some());
+                if !focusable && index.is_none() {
+                    continue;
+                }
+                scope_items.push((
+                    index.filter(|&i| i > 0).unwrap_or(i32::MAX),
+                    ScopeItem::Control(id),
+                ));
+            }
+        }
+        scope_items.sort_by_key(|(key, _)| *key);
+        for (_, item) in scope_items {
+            match item {
+                ScopeItem::Control(id) => out_focus.push(id),
+                ScopeItem::Frame(child_realm) => {
+                    self.collect_scope_focus_order(child_realm, depth + 1, out_focus, out_tree);
+                }
+            }
+        }
+    }
+
+    fn scroll_focused_target_into_view(&mut self, id: NodeId) {
+        let target_realm = self
+            .js
+            .as_ref()
+            .and_then(|js| js.active_realm_for_node(id))
+            .unwrap_or(0);
+        if target_realm != 0
+            && let Some(js) = &mut self.js
+        {
+            js.scroll_child_node_into_view(target_realm, id);
+            // Walk up enclosing child realms so nested iframes are also scrolled into view.
+            let mut cur_realm = target_realm;
+            for _ in 0..=16 {
+                let Some(parent_realm) = js.realm_parent(cur_realm) else {
+                    break;
+                };
+                if parent_realm == 0 {
+                    break;
+                }
+                if let Some(frame) = js.realm_frame_node(cur_realm) {
+                    js.scroll_child_node_into_view(parent_realm, frame);
+                }
+                cur_realm = parent_realm;
+            }
+        }
+        let main_node = self
+            .js
+            .as_ref()
+            .and_then(|js| js.focused_node_in_main_doc())
+            .unwrap_or(id);
+        if let Some(bounds) = self
+            .layout
+            .as_ref()
+            .and_then(|l| l.node_bounds.get(&main_node))
+        {
             let y = bounds.y * self.zoom;
             let bottom = (bounds.y + bounds.height) * self.zoom;
             if y < self.scroll_y {
@@ -322,7 +552,131 @@ impl Tab {
             }
             self.clamp_scroll();
         }
+    }
+
+    fn focus_next(&mut self, backward: bool) -> bool {
+        let mut order = Vec::new();
+        let mut tree_order = Vec::new();
+        self.collect_scope_focus_order(0, 0, &mut order, &mut tree_order);
+        if order.is_empty() {
+            return false;
+        }
+        if backward {
+            order.reverse();
+        }
+        let cur = self.js.as_ref().and_then(|js| js.focused_node);
+        let next_id = if let Some(cur_id) = cur {
+            if let Some(pos) = order.iter().position(|&id| id == cur_id) {
+                order[(pos + 1) % order.len()]
+            } else if let Some(frame_realm) = self
+                .js
+                .as_ref()
+                .and_then(|js| js.realm_for_frame(cur_id))
+            {
+                // Focused on the background of an in-heap iframe: enter its first/last
+                // sequential control, or advance past the iframe in tree order.
+                self.js
+                    .as_ref()
+                    .and_then(|js| {
+                        order.iter().copied().find(|&id| {
+                            js.focused_child_realm_chain(id).contains(&frame_realm)
+                        })
+                    })
+                    .or_else(|| {
+                        tree_order.iter().position(|&n| n == cur_id).and_then(|cp| {
+                            order.iter().copied().find(|&id| {
+                                tree_order.iter().position(|&n| n == id).is_some_and(|p| {
+                                    if backward { p < cp } else { p > cp }
+                                })
+                            })
+                        })
+                    })
+                    .unwrap_or(order[0])
+            } else {
+                tree_order
+                    .iter()
+                    .position(|&n| n == cur_id)
+                    .and_then(|cp| {
+                        order.iter().copied().find(|&id| {
+                            tree_order.iter().position(|&n| n == id).is_some_and(|p| {
+                                if backward { p < cp } else { p > cp }
+                            })
+                        })
+                    })
+                    .unwrap_or(order[0])
+            }
+        } else {
+            order[0]
+        };
+        if let Some(js) = &mut self.js {
+            move_focus(js, Some(next_id), &mut self.edited_field);
+            js.doc.mark_dirty();
+        }
+        self.sync_input();
+        self.scroll_focused_target_into_view(next_id);
+        self.needs_repaint = true;
         true
+    }
+
+    fn handle_select_popup_key_down(&mut self, key: Key) -> bool {
+        self.sync_select_popup();
+        if self.select_popup.is_none() {
+            return false;
+        }
+        match key {
+            Key::Escape => {
+                self.select_popup = None;
+                self.bump_paint_epoch();
+                self.needs_repaint = true;
+                true
+            }
+            Key::Down | Key::Up | Key::PageDown | Key::PageUp => {
+                let vis = self.select_popup_visible_count();
+                let page = (vis as isize).max(1);
+                let delta = match key {
+                    Key::Down => 1,
+                    Key::Up => -1,
+                    Key::PageDown => page,
+                    _ => -page,
+                };
+                if let Some(popup) = &mut self.select_popup
+                    && popup.move_highlight(delta, vis)
+                {
+                    self.bump_paint_epoch();
+                    self.needs_repaint = true;
+                }
+                true
+            }
+            Key::Home | Key::End => {
+                let vis = self.select_popup_visible_count();
+                if let Some(popup) = &mut self.select_popup
+                    && popup.highlight_edge(key == Key::End, vis)
+                {
+                    self.bump_paint_epoch();
+                    self.needs_repaint = true;
+                }
+                true
+            }
+            Key::Enter | Key::Space => {
+                if let Some(popup) = self.select_popup.take() {
+                    if let Some(opt_id) = popup.highlighted_option() {
+                        self.commit_select_option(popup.select_node, opt_id);
+                    } else {
+                        self.bump_paint_epoch();
+                        self.needs_repaint = true;
+                    }
+                }
+                self.suppress_char = key == Key::Space;
+                true
+            }
+            Key::Tab => {
+                self.select_popup = None;
+                self.bump_paint_epoch();
+                self.needs_repaint = true;
+                false
+            }
+            _ => false,
+        }
     }
 
     pub fn handle_key_down(
@@ -339,9 +693,13 @@ impl Tab {
             w.post(Command::KeyDown(key,code,key_code,mods,repeat));
             return true;
         }
+        let _ = self.sync_focus_from_js();
         if let Some(child) = self.frames.keyboard_target() {
             self.needs_repaint = true;
             return child.with_parent(&mut self.js, |frame| frame.handle_key_down(key, code, key_code, mods, repeat, storage));
+        }
+        if let Some(realm) = self.frames.mirror_keyboard_realm(self.js.as_ref()) {
+            return self.mirror_key_down(realm, key, code, key_code, mods, repeat);
         }
         self.suppress_char = false;
         if !mods.ctrl && !mods.alt && key != Key::Escape && let Some(js)=&mut self.js {js.note_user_input();}
@@ -352,68 +710,15 @@ impl Tab {
             );
             return true;
         }
-        self.sync_select_popup();
-        if self.select_popup.is_some() {
-            match key {
-                Key::Escape => {
-                    self.select_popup = None;
-                    self.bump_paint_epoch();
-                    self.needs_repaint = true;
-                    return true;
-                }
-                Key::Down | Key::Up | Key::PageDown | Key::PageUp => {
-                    let vis = self.select_popup_visible_count();
-                    let page = (vis as isize).max(1);
-                    let delta = match key {
-                        Key::Down => 1,
-                        Key::Up => -1,
-                        Key::PageDown => page,
-                        _ => -page,
-                    };
-                    if let Some(popup) = &mut self.select_popup
-                        && popup.move_highlight(delta, vis)
-                    {
-                        self.bump_paint_epoch();
-                        self.needs_repaint = true;
-                    }
-                    return true;
-                }
-                Key::Home | Key::End => {
-                    let vis = self.select_popup_visible_count();
-                    if let Some(popup) = &mut self.select_popup
-                        && popup.highlight_edge(key == Key::End, vis)
-                    {
-                        self.bump_paint_epoch();
-                        self.needs_repaint = true;
-                    }
-                    return true;
-                }
-                Key::Enter | Key::Space => {
-                    if let Some(popup) = self.select_popup.take() {
-                        if let Some(opt_id) = popup.highlighted_option() {
-                            self.commit_select_option(popup.select_node, opt_id);
-                        } else {
-                            self.bump_paint_epoch();
-                            self.needs_repaint = true;
-                        }
-                    }
-                    self.suppress_char = key == Key::Space;
-                    return true;
-                }
-                Key::Tab => {
-                    self.select_popup = None;
-                    self.bump_paint_epoch();
-                    self.needs_repaint = true;
-                }
-                _ => {}
-            }
+        if self.handle_select_popup_key_down(key) {
+            return true;
         }
         if !mods.ctrl && !mods.alt && self.js.as_mut().is_some_and(|js|js.media_key(code)) {
             self.suppress_char=matches!(key,Key::Char(_)|Key::Space);
             self.needs_repaint=true;
             return true;
         }
-        if mods.ctrl && !mods.alt && key == Key::Char('c') && !self.selected_text.is_empty() {
+        if mods.ctrl && !mods.alt && key == Key::Char('c') && !self.selected_text_str().is_empty() {
             self.copy_selected_text();
             return true;
         }
@@ -659,5 +964,524 @@ impl Tab {
         };
         self.scroll_at_without_wheel(vp, self.viewport_w / 2., self.viewport_h / 2., 0., delta);
         true
+    }
+
+    fn mirror_key_target(js: &JsRuntime, realm: u16) -> Option<NodeId> {
+        let doc_root = js.realm_doc_root(realm)?;
+        if let Some(fid) = js.focused_node
+            && js.doc.composed_root(fid) == doc_root
+        {
+            return Some(fid);
+        }
+        js.doc
+            .child_ids(doc_root)
+            .find(|&id| js.doc.as_element(id).is_some())
+            .and_then(|html| {
+                js.doc
+                    .child_ids(html)
+                    .find(|&id| js.doc.as_element(id).is_some_and(|e| e.tag_name == "body"))
+            })
+            .or(Some(doc_root))
+    }
+
+    fn mirror_focused_node(js: &JsRuntime, realm: u16) -> Option<NodeId> {
+        let doc_root = js.realm_doc_root(realm)?;
+        let fid = js.focused_node?;
+        (js.doc.composed_root(fid) == doc_root).then_some(fid)
+    }
+
+    fn mirror_keyboard_event(
+        &mut self,
+        realm: u16,
+        kind: &str,
+        key: Key,
+        code: &str,
+        key_code: u32,
+        mods: Modifiers,
+        repeat: bool,
+    ) -> bool {
+        let Some(js) = &mut self.js else {
+            return false;
+        };
+        let Some(prev) = js.enter_active_realm(realm) else {
+            return false;
+        };
+        let cancelled = if let Some(target) = Self::mirror_key_target(js, realm) {
+            dispatch_dom_event(
+                js,
+                Some(target),
+                DomEventInit {
+                    event_type: kind.into(),
+                    key: dom_key(key, mods.shift),
+                    code: code.into(),
+                    key_code,
+                    ctrl_key: mods.ctrl,
+                    shift_key: mods.shift,
+                    alt_key: mods.alt,
+                    repeat,
+                    bubbles: true,
+                    cancelable: true,
+                    ..Default::default()
+                },
+            )
+        } else {
+            false
+        };
+        js.doc.mark_dirty();
+        js.leave_realm(prev);
+        self.needs_repaint = true;
+        cancelled
+    }
+
+    fn mirror_edit(
+        &mut self,
+        realm: u16,
+        id: NodeId,
+        kind: &str,
+        insert: &str,
+        word: bool,
+    ) -> bool {
+        let Some(js) = &mut self.js else {
+            return false;
+        };
+        let Some(prev) = js.enter_active_realm(realm) else {
+            return false;
+        };
+        let handled = (|| {
+            let Some(el) = js.doc.as_element(id).filter(|el| el.can_edit()) else {
+                return (false, false);
+            };
+            let text = el.prepare_input(insert);
+            if !insert.is_empty() && text.is_empty() {
+                return (true, false);
+            }
+            let data = if kind.starts_with("delete") || kind == "insertLineBreak" {
+                None
+            } else {
+                Some(text.clone())
+            };
+            let cancelled = dispatch_dom_event(
+                js,
+                Some(id),
+                DomEventInit {
+                    event_type: "beforeinput".into(),
+                    input_type: kind.into(),
+                    data: data.clone(),
+                    bubbles: true,
+                    cancelable: true,
+                    ..Default::default()
+                },
+            );
+            if cancelled || js.focused_node != Some(id) {
+                return (true, false);
+            }
+            let Some(el) = js.doc.as_element_mut(id).filter(|el| el.can_edit()) else {
+                return (true, false);
+            };
+            let mut range = el.selection_range();
+            if range.is_empty() && kind.starts_with("delete") {
+                if kind.ends_with("Backward") {
+                    range.start = next_position(&el.input_value, range.start, false, word);
+                }
+                if kind.ends_with("Forward") {
+                    range.end = next_position(&el.input_value, range.end, true, word);
+                }
+            }
+            if range.is_empty() && text.is_empty() {
+                return (true, false);
+            }
+            let was_empty = el.input_value.is_empty();
+            el.replace_range(range, &text);
+            let placeholder_toggled =
+                was_empty != el.input_value.is_empty() && el.get_attr("placeholder").is_some();
+            el.user_edited = true;
+            self.edited_field = Some(id);
+            js.doc.mark_tree_mutated(id);
+            if placeholder_toggled {
+                js.invalidate_child_layout(realm);
+            }
+            dispatch_dom_event(
+                js,
+                Some(id),
+                DomEventInit {
+                    event_type: "input".into(),
+                    input_type: kind.into(),
+                    data,
+                    bubbles: true,
+                    ..Default::default()
+                },
+            );
+            (true, placeholder_toggled)
+        })();
+        js.leave_realm(prev);
+        if handled.1 {
+            self.needs_style_and_layout = true;
+        }
+        if handled.0 {
+            self.needs_repaint = true;
+        }
+        handled.0
+    }
+
+    fn mirror_key_up(&mut self, realm: u16, key: Key, code: &str, key_code: u32, mods: Modifiers) {
+        self.suppress_char = false;
+        self.mirror_keyboard_event(realm, "keyup", key, code, key_code, mods, false);
+    }
+
+    fn mirror_char_input(&mut self, realm: u16, ch: char) -> bool {
+        if std::mem::take(&mut self.suppress_char) || ch.is_control() {
+            return false;
+        }
+        let focused = self
+            .js
+            .as_ref()
+            .and_then(|js| Self::mirror_focused_node(js, realm));
+        let Some(id) = focused else {
+            return false;
+        };
+        self.mirror_edit(realm, id, "insertText", ch.encode_utf8(&mut [0; 4]), false)
+    }
+
+    fn mirror_key_down(
+        &mut self,
+        realm: u16,
+        key: Key,
+        code: &str,
+        key_code: u32,
+        mods: Modifiers,
+        repeat: bool,
+    ) -> bool {
+        self.suppress_char = false;
+        if !mods.ctrl
+            && !mods.alt
+            && key != Key::Escape
+            && let Some(js) = &mut self.js
+        {
+            js.note_user_input();
+        }
+        if self.mirror_keyboard_event(realm, "keydown", key, code, key_code, mods, repeat) {
+            self.suppress_char = matches!(
+                key,
+                Key::Char(_) | Key::Space | Key::Plus | Key::Minus | Key::Unknown(_)
+            );
+            return true;
+        }
+        if self.handle_select_popup_key_down(key) {
+            return true;
+        }
+        if !mods.ctrl
+            && !mods.alt
+            && let Some(js) = &mut self.js
+            && Self::mirror_focused_node(js, realm).is_some()
+            && let Some(prev) = js.enter_active_realm(realm)
+        {
+            let handled = js.media_key(code);
+            js.leave_realm(prev);
+            if handled {
+                self.suppress_char = matches!(key, Key::Char(_) | Key::Space);
+                self.needs_repaint = true;
+                return true;
+            }
+        }
+        if mods.ctrl
+            && !mods.alt
+            && key == Key::Char('c')
+            && !self.selected_text_str().is_empty()
+            && !self.js.as_ref().is_some_and(|js| {
+                Self::mirror_focused_node(js, realm)
+                    .and_then(|id| js.doc.as_element(id))
+                    .is_some_and(|el| el.is_text_control() && !el.selection_range().is_empty())
+            })
+        {
+            self.copy_selected_text();
+            return true;
+        }
+        if key == Key::Tab && !mods.ctrl && !mods.alt {
+            return self.focus_next(mods.shift);
+        }
+        let Some(id) = self
+            .js
+            .as_ref()
+            .and_then(|js| Self::mirror_focused_node(js, realm))
+        else {
+            return self.mirror_keyboard_scroll(realm, key, mods);
+        };
+        let Some(js) = &mut self.js else {
+            return false;
+        };
+        if ferrum_js::forms::disabled(&js.doc, id) {
+            return self.mirror_keyboard_scroll(realm, key, mods);
+        }
+        let Some(prev) = js.enter_active_realm(realm) else {
+            return false;
+        };
+        if key == Key::Escape {
+            move_focus(js, None, &mut self.edited_field);
+            js.doc.mark_dirty();
+            js.leave_realm(prev);
+            let _ = self.sync_focus_from_js();
+            self.needs_repaint = true;
+            return true;
+        }
+        let control_info = js.doc.as_element(id).map(|el| {
+            (
+                el.is_text_control(),
+                el.tag_name.clone(),
+                el.get_attr("type")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("password")),
+                el.get_attr("role") == Some("combobox"),
+                el.can_edit(),
+                el.selection_ends(),
+                el.selection_range(),
+                el.input_value.clone(),
+            )
+        });
+        let Some((is_text, tag_name, is_password, is_combobox, can_edit, (anchor, caret), range, value)) =
+            control_info
+        else {
+            js.leave_realm(prev);
+            return false;
+        };
+        if is_text {
+            if mods.ctrl && !mods.alt {
+                match key {
+                    Key::Char('a') => {
+                        if let Some(el) = js.doc.as_element_mut(id) {
+                            el.selection = Some((0, el.input_value.len()));
+                        }
+                        js.doc.mark_tree_mutated(id);
+                        js.leave_realm(prev);
+                        self.needs_repaint = true;
+                        return true;
+                    }
+                    Key::Char('c' | 'x') => {
+                        let copied = !is_password
+                            && !range.is_empty()
+                            && set_clipboard(&self.http, &value[range]);
+                        js.leave_realm(prev);
+                        if copied && key == Key::Char('x') {
+                            self.mirror_edit(realm, id, "deleteByCut", "", false);
+                        }
+                        return true;
+                    }
+                    Key::Char('v') => {
+                        js.leave_realm(prev);
+                        if can_edit
+                            && let Some(text) = get_clipboard(&self.http)
+                        {
+                            self.mirror_edit(realm, id, "insertFromPaste", &text, false);
+                        }
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            if !mods.alt {
+                match key {
+                    Key::Left | Key::Right | Key::Home | Key::End | Key::Up | Key::Down => {
+                        let to = match key {
+                            Key::Left | Key::Right if !mods.shift && !range.is_empty() => {
+                                if key == Key::Left {
+                                    range.start
+                                } else {
+                                    range.end
+                                }
+                            }
+                            Key::Left | Key::Right => {
+                                next_position(&value, caret, key == Key::Right, mods.ctrl)
+                            }
+                            Key::Up | Key::Down if is_combobox => {
+                                js.leave_realm(prev);
+                                return true;
+                            }
+                            _ => line_position(&value, caret, key, mods.ctrl),
+                        };
+                        if let Some(el) = js.doc.as_element_mut(id) {
+                            el.selection = Some((if mods.shift { anchor } else { to }, to));
+                        }
+                        js.doc.mark_tree_mutated(id);
+                        js.leave_realm(prev);
+                        self.needs_repaint = true;
+                        return true;
+                    }
+                    Key::Backspace | Key::Delete => {
+                        let kind = match (mods.ctrl, key == Key::Backspace) {
+                            (true, true) => "deleteWordBackward",
+                            (true, false) => "deleteWordForward",
+                            (false, true) => "deleteContentBackward",
+                            (false, false) => "deleteContentForward",
+                        };
+                        js.leave_realm(prev);
+                        self.mirror_edit(realm, id, kind, "", mods.ctrl);
+                        return true;
+                    }
+                    Key::Enter => {
+                        let multiline = tag_name == "textarea";
+                        let form = ferrum_js::forms::owner(&js.doc, id);
+                        if multiline && (mods.shift || !is_combobox || form.is_none()) {
+                            js.leave_realm(prev);
+                            self.mirror_edit(realm, id, "insertLineBreak", "\n", false);
+                            return true;
+                        }
+                        if let Some(form) = form {
+                            if self.edited_field.take() == Some(id) {
+                                event(js, id, "change", true);
+                            }
+                            ferrum_js::forms::implicit_submit(js, form);
+                            js.doc.mark_dirty();
+                        }
+                        js.leave_realm(prev);
+                        self.needs_repaint = true;
+                        return true;
+                    }
+                    Key::Space => {
+                        js.leave_realm(prev);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        } else if js
+            .doc
+            .as_element(id)
+            .is_some_and(|el| el.is_range_control())
+            && !mods.ctrl
+            && !mods.alt
+            && matches!(
+                key,
+                Key::Left
+                    | Key::Right
+                    | Key::Up
+                    | Key::Down
+                    | Key::Home
+                    | Key::End
+                    | Key::PageUp
+                    | Key::PageDown
+            )
+        {
+            let rtl = js.view.styles.get(&id).is_some_and(|s| s.direction_rtl);
+            let changed = if let Some(el) = js.doc.as_element_mut(id) {
+                let spec = el.range_spec();
+                let cur = el.range_value();
+                let old_str = el.range_value_string();
+                let next_val = match key {
+                    Key::Home => spec.min,
+                    Key::End => spec.max,
+                    Key::Left => spec.step_by(
+                        cur,
+                        if rtl {
+                            spec.step_delta()
+                        } else {
+                            -spec.step_delta()
+                        },
+                    ),
+                    Key::Right => spec.step_by(
+                        cur,
+                        if rtl {
+                            -spec.step_delta()
+                        } else {
+                            spec.step_delta()
+                        },
+                    ),
+                    Key::Down => spec.step_by(cur, -spec.step_delta()),
+                    Key::Up => spec.step_by(cur, spec.step_delta()),
+                    Key::PageDown => spec.step_by(cur, -spec.page_delta()),
+                    Key::PageUp => spec.step_by(cur, spec.page_delta()),
+                    _ => cur,
+                };
+                let new_str = spec.format(next_val);
+                if new_str != old_str {
+                    el.assign_value(new_str);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
+                js.doc.mark_tree_mutated(id);
+                ferrum_js::forms::changed(js, id);
+                self.needs_repaint = true;
+            }
+            js.leave_realm(prev);
+            return true;
+        } else if tag_name == "select"
+            && !mods.ctrl
+            && (matches!(key, Key::Space | Key::Enter) || (mods.alt && key == Key::Down))
+        {
+            js.leave_realm(prev);
+            self.open_select_popup(id);
+            self.suppress_char = key == Key::Space;
+            return true;
+        } else if tag_name == "select"
+            && matches!(key, Key::Down | Key::Up | Key::Home | Key::End)
+        {
+            let is_hidden = |node: NodeId| {
+                js.view.styles.get(&node).map_or_else(
+                    || {
+                        js.doc
+                            .as_element(node)
+                            .is_some_and(|e| e.get_attr("hidden").is_some())
+                    },
+                    |st| st.display == ferrum_css::Display::None,
+                )
+            };
+            let all_opts = ferrum_js::forms::options(&js.doc, id);
+            let is_eligible = |n: NodeId| {
+                !ferrum_js::forms::disabled(&js.doc, n)
+                    && !is_hidden(n)
+                    && !js
+                        .doc
+                        .ancestors(n)
+                        .into_iter()
+                        .take_while(|&a| a != id)
+                        .any(|a| {
+                            js.doc
+                                .as_element(a)
+                                .is_some_and(|e| e.tag_name == "optgroup")
+                                && is_hidden(a)
+                        })
+            };
+            let current = ferrum_js::forms::selected(&js.doc, id);
+            let cur_pos = all_opts.iter().position(|n| current.contains(n));
+            let choice = match key {
+                Key::Home => all_opts.iter().copied().find(|&n| is_eligible(n)),
+                Key::End => all_opts.iter().rev().copied().find(|&n| is_eligible(n)),
+                Key::Up => match cur_pos {
+                    Some(pos) => all_opts[..pos].iter().rev().copied().find(|&n| is_eligible(n)),
+                    None => all_opts.iter().copied().find(|&n| is_eligible(n)),
+                },
+                _ => match cur_pos {
+                    Some(pos) => all_opts[pos + 1..].iter().copied().find(|&n| is_eligible(n)),
+                    None => all_opts.iter().copied().find(|&n| is_eligible(n)),
+                },
+            };
+            if let Some(choice) = choice
+                && !current.contains(&choice)
+            {
+                ferrum_js::forms::select_option(&mut js.doc, id, Some(choice));
+                ferrum_js::forms::changed(js, id);
+                self.needs_repaint = true;
+            }
+            js.leave_realm(prev);
+            return true;
+        } else if matches!(key, Key::Enter | Key::Space) && !mods.alt && !mods.ctrl {
+            let trigger = matches!(tag_name.as_str(), "button" | "input" | "summary")
+                || (tag_name == "a" && key == Key::Enter);
+            if trigger {
+                let node = ferrum_js::wrap_dom_node(js, id);
+                if let Ok(ferrum_js::JsVal::Object(cb)) = js.get_prop(&node, "click") {
+                    let _ = js.call_function(cb, node, &[]);
+                }
+                js.doc.mark_dirty();
+                js.leave_realm(prev);
+                self.suppress_char = key == Key::Space;
+                self.needs_repaint = true;
+                return true;
+            }
+        }
+        js.leave_realm(prev);
+        self.mirror_keyboard_scroll(realm, key, mods)
     }
 }

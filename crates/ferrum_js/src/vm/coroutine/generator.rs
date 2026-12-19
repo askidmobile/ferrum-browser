@@ -337,6 +337,16 @@ pub(super) fn drive(
     rt: &mut JsRuntime,
     owner: ObjId,
     first: ObjId,
+    input: Input,
+    request: bool,
+) -> Result<JsVal, JsVal> {
+    let owner_realm = rt.heap[owner.0].realm;
+    rt.with_realm(owner_realm, |rt| drive_in_realm(rt, owner, first, input, request))
+}
+fn drive_in_realm(
+    rt: &mut JsRuntime,
+    owner: ObjId,
+    first: ObjId,
     mut input: Input,
     mut request: bool,
 ) -> Result<JsVal, JsVal> {

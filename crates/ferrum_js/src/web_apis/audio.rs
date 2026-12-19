@@ -1340,34 +1340,49 @@ fn finish_offline_render(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<Js
     let buffer = render.buffer;
     let promise = render.promise;
     let ended_sources = render.ended_sources.clone();
+    let ctx_realm = rt.heap[ctx.0].realm;
+    if ctx_realm != 0 && !rt.realms.is_active(ctx_realm) {
+        if let Some(data) = rt.web_audio.contexts.get_mut(&ctx) {
+            data.state = "closed";
+            data.scheduled_sources.clear();
+        }
+        return Ok(JsVal::Undefined);
+    }
     // Keep `ctx`, `buffer`, `promise`, and `ended_sources` GC-rooted across all
     // JS `onended` / `oncomplete` callbacks triggered below.
     rt.web_audio.active_renders.push(render);
 
-    for (ended_time, src_id) in ended_sources {
-        if let Some(data) = rt.web_audio.contexts.get_mut(&ctx) {
-            data.current_time = ended_time;
+    rt.with_realm(ctx_realm, |rt| {
+        for (ended_time, src_id) in ended_sources {
+            if ctx_realm != 0 && !rt.realms.is_active(ctx_realm) {
+                break;
+            }
+            if let Some(data) = rt.web_audio.contexts.get_mut(&ctx) {
+                data.current_time = ended_time;
+            }
+            let ev = crate::events::create(rt, "ended", true);
+            crate::events::dispatch(rt, src_id, ev);
         }
-        let ev = crate::events::create(rt, "ended", true);
-        crate::events::dispatch(rt, src_id, ev);
-    }
 
-    if let Some(data) = rt.web_audio.contexts.get_mut(&ctx) {
-        data.state = "closed";
-        data.scheduled_sources.clear();
-        if let Some(off) = &data.offline {
-            data.current_time = f64::from(off.length) / f64::from(data.sample_rate).max(1.0);
+        if let Some(data) = rt.web_audio.contexts.get_mut(&ctx) {
+            data.state = "closed";
+            data.scheduled_sources.clear();
+            if let Some(off) = &data.offline {
+                data.current_time = f64::from(off.length) / f64::from(data.sample_rate).max(1.0);
+            }
         }
-    }
-    let ev = crate::events::create_as(rt, "OfflineAudioCompletionEvent", "complete", true);
-    if let Some(&proto) = rt.dom_interfaces.get("OfflineAudioCompletionEvent") {
-        rt.heap[ev.0].proto = Some(proto);
-    }
-    let mut slot = PropSlot::data(JsVal::Object(buffer));
-    slot.writable = false;
-    rt.heap[ev.0].put("renderedBuffer", slot);
-    crate::events::dispatch(rt, ctx, ev);
-    rt.settle_promise(promise, JsVal::Object(buffer), false);
+        if ctx_realm == 0 || rt.realms.is_active(ctx_realm) {
+            let ev = crate::events::create_as(rt, "OfflineAudioCompletionEvent", "complete", true);
+            if let Some(&proto) = rt.dom_interfaces.get("OfflineAudioCompletionEvent") {
+                rt.heap[ev.0].proto = Some(proto);
+            }
+            let mut slot = PropSlot::data(JsVal::Object(buffer));
+            slot.writable = false;
+            rt.heap[ev.0].put("renderedBuffer", slot);
+            crate::events::dispatch(rt, ctx, ev);
+            rt.settle_promise(promise, JsVal::Object(buffer), false);
+        }
+    });
     rt.web_audio.active_renders.retain(|r| r.promise != promise);
     Ok(JsVal::Undefined)
 }
@@ -2284,7 +2299,9 @@ pub(super) fn install(rt: &mut JsRuntime) {
             $(
                 rt.set_native_method(base_proto, $method, |rt, this, _| {
                     let ctx_id = require_context(rt, &this)?;
-                    Ok(JsVal::Object(make_audio_node(rt, ctx_id, $method)))
+                    let ctx_realm = rt.heap[ctx_id.0].realm;
+                    let node = rt.with_realm(ctx_realm, |rt| make_audio_node(rt, ctx_id, $method));
+                    Ok(JsVal::Object(node))
                 });
             )+
         };
@@ -2302,7 +2319,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
     );
 
     rt.set_native_method(base_proto, "createBuffer", |rt, this, args| {
-        let _ = require_context(rt, &this)?;
+        let ctx_id = require_context(rt, &this)?;
         if args.len() < 3 {
             return Err(rt.throw_str(
                 "TypeError: Failed to execute 'createBuffer' on 'BaseAudioContext': 3 arguments required.",
@@ -2310,30 +2327,31 @@ pub(super) fn install(rt: &mut JsRuntime) {
         }
         let (channels, length, sample_rate) =
             validate_audio_params(rt, Some(&args[0]), None, &args[1], &args[2])?;
-        Ok(JsVal::Object(alloc_audio_buffer(
-            rt,
-            None,
-            channels,
-            length,
-            sample_rate,
-            None,
-        )))
+        let ctx_realm = rt.heap[ctx_id.0].realm;
+        let buf = rt.with_realm(ctx_realm, |rt| {
+            alloc_audio_buffer(rt, None, channels, length, sample_rate, None)
+        });
+        Ok(JsVal::Object(buf))
     });
 
     rt.set_native_method(base_proto, "decodeAudioData", |rt, this, args| {
-        if require_context(rt, &this).is_err() {
+        let Ok(ctx_id) = require_context(rt, &this) else {
             let err = rt.throw_str("TypeError: Illegal invocation");
             return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
-        }
-        let buf = alloc_audio_buffer(rt, None, 1, 1, 48_000.0, None);
+        };
+        let ctx_realm = rt.heap[ctx_id.0].realm;
+        let buf = rt.with_realm(ctx_realm, |rt| {
+            alloc_audio_buffer(rt, None, 1, 1, 48_000.0, None)
+        });
         if let Some(JsVal::Object(cb)) = args.get(1)
             && rt.is_callable(*cb)
         {
             let _ = rt.call_function(*cb, JsVal::Undefined, &[JsVal::Object(buf)]);
         }
-        Ok(JsVal::Object(
-            rt.create_promise(PromiseState::Fulfilled(JsVal::Object(buf))),
-        ))
+        let promise = rt.with_realm(ctx_realm, |rt| {
+            rt.create_promise(PromiseState::Fulfilled(JsVal::Object(buf)))
+        });
+        Ok(JsVal::Object(promise))
     });
     idl::finish(
         rt,
@@ -2538,22 +2556,26 @@ pub(super) fn install(rt: &mut JsRuntime) {
                 return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
             }
         };
-        let buffer = alloc_audio_buffer(
-            rt,
-            None,
-            channels,
-            length,
-            sample_rate,
-            Some(&rendered_channels),
-        );
-        let promise = rt.create_promise(PromiseState::Pending);
+        let ctx_realm = rt.heap[id.0].realm;
+        let (buffer, promise, cb) = rt.with_realm(ctx_realm, |rt| {
+            let buffer = alloc_audio_buffer(
+                rt,
+                None,
+                channels,
+                length,
+                sample_rate,
+                Some(&rendered_channels),
+            );
+            let promise = rt.create_promise(PromiseState::Pending);
+            let cb = rt.alloc_native_fn("finishOfflineRender", finish_offline_render);
+            (buffer, promise, cb)
+        });
         rt.web_audio.pending_renders.push_back(PendingRender {
             ctx: id,
             buffer,
             promise,
             ended_sources,
         });
-        let cb = rt.alloc_native_fn("finishOfflineRender", finish_offline_render);
         rt.enqueue_callback_microtask(cb);
         Ok(JsVal::Object(promise))
     });

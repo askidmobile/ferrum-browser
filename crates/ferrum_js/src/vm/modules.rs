@@ -63,6 +63,7 @@ struct Record {
     executing: bool,
 }
 struct Entry {
+    realm: crate::realms::RealmId,
     base: Url,
     options: Options,
     record: Option<Record>,
@@ -204,14 +205,15 @@ impl ImportMap {
 
 type Finished = (usize, Transfer, Result<HttpResponse, String>);
 pub(super) struct ModuleMap {
-    by_url: HashMap<(String, ModuleType), usize>,
+    by_url: HashMap<(crate::realms::RealmId, String, ModuleType), usize>,
     #[cfg(feature = "conformance")]
     fixtures: Option<Rc<HashMap<String, Vec<u8>>>>,
     entries: Vec<Entry>,
     free_slots: Vec<usize>,
+    in_flight: HashSet<usize>,
     aliases: HashMap<EnvId, HashMap<String, Binding>>,
     namespaces: HashMap<ObjId, HashMap<String, Binding>>,
-    import_map: ImportMap,
+    import_maps: HashMap<crate::realms::RealmId, ImportMap>,
     deferred: HashMap<NodeId, usize>,
     jobs: VecDeque<(Target, usize)>,
     queue: VecDeque<usize>,
@@ -230,9 +232,10 @@ impl Default for ModuleMap {
             fixtures: None,
             entries: Vec::new(),
             free_slots: Vec::new(),
+            in_flight: HashSet::new(),
             aliases: HashMap::new(),
             namespaces: HashMap::new(),
-            import_map: ImportMap::default(),
+            import_maps: HashMap::new(),
             deferred: HashMap::new(),
             jobs: VecDeque::new(),
             queue: VecDeque::new(),
@@ -248,23 +251,28 @@ impl Default for ModuleMap {
 pub use ferrum_net::javascript_mime;
 
 impl ModuleMap {
+    fn trace_entry(e: &Entry, obj: &mut impl FnMut(ObjId), env: &mut impl FnMut(EnvId)) {
+        if let Some(JsVal::Object(reason)) = e.error {
+            obj(reason);
+        }
+        if let Some(r) = &e.record {
+            obj(r.namespace);
+            if let Some(o) = r.source {
+                obj(o)
+            }
+            if let Some(o) = r.deferred {
+                obj(o)
+            }
+            env(r.env);
+            if let Some(p) = r.evaluation {
+                obj(p);
+            }
+        }
+    }
     pub(super) fn trace(&self, mut obj: impl FnMut(ObjId), mut env: impl FnMut(EnvId)) {
         for e in &self.entries {
-            if let Some(JsVal::Object(reason)) = e.error {
-                obj(reason);
-            }
-            if let Some(r) = &e.record {
-                obj(r.namespace);
-                if let Some(o) = r.source {
-                    obj(o)
-                }
-                if let Some(o) = r.deferred {
-                    obj(o)
-                }
-                env(r.env);
-                if let Some(p) = r.evaluation {
-                    obj(p);
-                }
+            if e.realm == 0 {
+                Self::trace_entry(e, &mut obj, &mut env);
             }
         }
         for (target, _) in &self.jobs {
@@ -273,13 +281,72 @@ impl ModuleMap {
             }
         }
     }
+    pub(super) fn trace_realm(
+        &self,
+        realm: crate::realms::RealmId,
+        mut obj: impl FnMut(ObjId),
+        mut env: impl FnMut(EnvId),
+    ) {
+        if realm == 0 {
+            return;
+        }
+        for e in &self.entries {
+            if e.realm == realm {
+                Self::trace_entry(e, &mut obj, &mut env);
+            }
+        }
+    }
+    pub(super) fn discard_realm(&mut self, realm: crate::realms::RealmId) {
+        if realm == 0 {
+            return;
+        }
+        let entries = &self.entries;
+        self.deferred.retain(|_, id| entries[*id].realm != realm);
+        self.jobs.retain(|(_, id)| entries[*id].realm != realm);
+        self.queue.retain(|id| entries[*id].realm != realm);
+        self.by_url.retain(|(r, _, _), _| *r != realm);
+        self.import_maps.remove(&realm);
+    }
+    pub(super) fn sweep_realms(&mut self, realm_marked: &[bool]) {
+        let mut reclaimed = false;
+        for (id, e) in self.entries.iter_mut().enumerate() {
+            if e.realm == 0 || realm_marked.get(e.realm as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            if self.in_flight.contains(&id) {
+                continue;
+            }
+            if let Some(r) = e.record.take() {
+                self.aliases.remove(&r.env);
+                self.namespaces.remove(&r.namespace);
+                reclaimed = true;
+            }
+            if e.error.take().is_some() {
+                reclaimed = true;
+            }
+            if !self.free_slots.contains(&id) {
+                self.free_slots.push(id);
+            }
+        }
+        if reclaimed {
+            self.by_url
+                .retain(|(r, _, _), _| *r == 0 || realm_marked.get(*r as usize).copied().unwrap_or(false));
+            self.import_maps
+                .retain(|r, _| *r == 0 || realm_marked.get(*r as usize).copied().unwrap_or(false));
+        }
+    }
     pub(super) fn busy(&self) -> bool {
         self.active > 0
             || !self.queue.is_empty()
             || !self.jobs.is_empty()
             || !self.deferred.is_empty()
     }
-    fn resolve(&self, base: &Url, spec: &str) -> Result<Url, String> {
+    fn resolve(
+        &self,
+        realm: crate::realms::RealmId,
+        base: &Url,
+        spec: &str,
+    ) -> Result<Url, String> {
         let base_url_str = base.to_string();
         let as_url = resolve_url_like_specifier(spec, base);
         let normalized_specifier = as_url
@@ -287,22 +354,28 @@ impl ModuleMap {
             .map(Url::to_string)
             .unwrap_or_else(|| spec.to_owned());
 
-        for (scope_prefix, scope_imports) in &self.import_map.scopes {
-            if (scope_prefix == &base_url_str
-                || (scope_prefix.ends_with('/') && base_url_str.starts_with(scope_prefix.as_str())))
-                && let Some(resolved) =
-                    resolve_imports_match(&normalized_specifier, as_url.as_ref(), scope_imports)?
-            {
+        if let Some(import_map) = self.import_maps.get(&realm) {
+            for (scope_prefix, scope_imports) in &import_map.scopes {
+                if (scope_prefix == &base_url_str
+                    || (scope_prefix.ends_with('/')
+                        && base_url_str.starts_with(scope_prefix.as_str())))
+                    && let Some(resolved) = resolve_imports_match(
+                        &normalized_specifier,
+                        as_url.as_ref(),
+                        scope_imports,
+                    )?
+                {
+                    return Ok(resolved);
+                }
+            }
+
+            if let Some(resolved) = resolve_imports_match(
+                &normalized_specifier,
+                as_url.as_ref(),
+                &import_map.imports,
+            )? {
                 return Ok(resolved);
             }
-        }
-
-        if let Some(resolved) = resolve_imports_match(
-            &normalized_specifier,
-            as_url.as_ref(),
-            &self.import_map.imports,
-        )? {
-            return Ok(resolved);
         }
 
         if let Some(url) = as_url {
@@ -311,11 +384,17 @@ impl ModuleMap {
 
         Err(format!("Unresolved bare module specifier {spec:?}"))
     }
-    fn allocate(&mut self, url: Url, options: Options, inline: bool) -> Result<usize, String> {
+    fn allocate(
+        &mut self,
+        realm: crate::realms::RealmId,
+        url: Url,
+        options: Options,
+        inline: bool,
+    ) -> Result<usize, String> {
         if options.kind == ModuleType::Unsupported {
             return Err("Unsupported import attributes".into());
         }
-        let key = (url.to_string(), options.kind);
+        let key = (realm, url.to_string(), options.kind);
         if !inline && let Some(id) = self.by_url.get(&key) {
             if !options.integrity.is_empty()
                 && options.integrity != self.entries[*id].options.integrity
@@ -329,6 +408,7 @@ impl ModuleMap {
             return Err("Module count limit exceeded".into());
         }
         let entry = Entry {
+            realm,
             base: url,
             options,
             record: None,
@@ -549,8 +629,11 @@ impl JsRuntime {
             Vec::new()
         };
 
+        let realm = self.realms.current;
         self.modules
-            .import_map
+            .import_maps
+            .entry(realm)
+            .or_default()
             .merge(ImportMap { imports, scopes });
     }
     fn parse_module(&mut self, id: usize, text: &str) -> Result<(), JsVal> {
@@ -664,10 +747,11 @@ impl JsRuntime {
     // destination, MIME and CSP checks. Dependencies use this realm's
     // ordinary module loader. Do not fetch the entry a second time.
     pub(crate) fn worker_module(&mut self, source:&str, credentials:Credentials) -> Result<usize,JsVal> {
+        let realm = self.realms.current;
         let url = self.document_base_url.clone();
         let options = Options { credentials, ..Default::default() };
-        let root = self.modules.allocate(url.clone(), options, true).map_err(|e| self.throw_str(e))?;
-        self.modules.by_url.insert((url.to_string(), ModuleType::JavaScript), root);
+        let root = self.modules.allocate(realm, url.clone(), options, true).map_err(|e| self.throw_str(e))?;
+        self.modules.by_url.insert((realm, url.to_string(), ModuleType::JavaScript), root);
         self.parse_module(root, source)?;
         self.pump_modules();
         Ok(root)
@@ -730,51 +814,58 @@ impl JsRuntime {
         });
     }
     fn finish_module(&mut self, target: Target, id: usize) -> bool {
-        let result = match target {
-            Target::Promise(_, phase) => self.module_phase(id, phase),
-            Target::Script(_) => self.evaluate_module(id),
-        };
-        if matches!(&result, Ok(None)) {
-            return false;
+        let realm = self.modules.entries[id].realm;
+        if realm != 0 && (!self.realms.is_active(realm) || !self.realms.scripts_allowed(realm)) {
+            return true;
         }
-        if crate::interrupt::requested() {
-            // Retain interrupted dynamic import jobs in `modules.jobs` so a
-            // following `stop_modules()` rejects their promises (or a resumed
-            // uncancelled turn settles them) instead of stranding them pending.
-            return !matches!(target, Target::Promise(_, _));
-        }
-        match target {
-            Target::Promise(p, _) => match result {
-                Ok(Some(ns)) => self.settle_promise(p, JsVal::Object(ns), false),
-                Err(reason) => self.settle_promise(p, reason, true),
-                _ => {}
-            },
-            Target::Script(nid) => {
-                let external = self.doc.get_attribute(nid, "src").is_some();
-                let name = if let Err(e) = result {
-                    let message = self.format_console_val(&e, 0);
-                    self.module_error(message);
-                    "error"
-                } else if external {
-                    "load"
-                } else {
-                    return true;
-                };
-                crate::dispatch_dom_event(
-                    self,
-                    Some(nid),
-                    crate::DomEventInit {
-                        event_type: name.into(),
-                        ..Default::default()
-                    },
-                );
+        let finished = self.with_realm(realm, |rt| {
+            let result = match target {
+                Target::Promise(_, phase) => rt.module_phase(id, phase),
+                Target::Script(_) => rt.evaluate_module(id),
+            };
+            if matches!(&result, Ok(None)) {
+                return false;
             }
-        }
-        self.drain_microtasks_reclaiming();
-        if self.allocs_since_gc >= 65_536 {
-            self.maybe_collect_garbage();
-        }
-        true
+            if crate::interrupt::requested() {
+                // Retain interrupted dynamic import jobs in `modules.jobs` so a
+                // following `stop_modules()` rejects their promises (or a resumed
+                // uncancelled turn settles them) instead of stranding them pending.
+                return !matches!(target, Target::Promise(_, _));
+            }
+            match target {
+                Target::Promise(p, _) => match result {
+                    Ok(Some(ns)) => rt.settle_promise(p, JsVal::Object(ns), false),
+                    Err(reason) => rt.settle_promise(p, reason, true),
+                    _ => {}
+                },
+                Target::Script(nid) => {
+                    let external = rt.doc.get_attribute(nid, "src").is_some();
+                    let name = if let Err(e) = result {
+                        let message = rt.format_console_val(&e, 0);
+                        rt.module_error(message);
+                        "error"
+                    } else if external {
+                        "load"
+                    } else {
+                        return true;
+                    };
+                    crate::dispatch_dom_event(
+                        rt,
+                        Some(nid),
+                        crate::DomEventInit {
+                            event_type: name.into(),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            rt.drain_microtasks_reclaiming();
+            if rt.allocs_since_gc >= 65_536 {
+                rt.maybe_collect_garbage();
+            }
+            true
+        });
+        finished
     }
     pub fn module_is_deferred(&self, nid: NodeId) -> bool {
         self.modules.deferred.contains_key(&nid)
@@ -796,6 +887,17 @@ impl JsRuntime {
         code: &str,
         defer: bool,
     ) -> bool {
+        self.queue_module_inner(nid, source, code, defer, true)
+    }
+    pub(crate) fn queue_module_inner(
+        &mut self,
+        nid: NodeId,
+        source: Option<Url>,
+        code: &str,
+        defer: bool,
+        parser_inserted: bool,
+    ) -> bool {
+        let realm = self.realms.current;
         let options = Options {
             kind: ModuleType::JavaScript,
             credentials: if self
@@ -809,7 +911,7 @@ impl JsRuntime {
             },
             nonce: self.doc.get_attribute(nid, "nonce"),
             integrity: self.doc.get_attribute(nid, "integrity").unwrap_or_default(),
-            parser_inserted: true,
+            parser_inserted,
             referrer: self
                 .doc
                 .get_attribute(nid, "referrerpolicy")
@@ -834,7 +936,7 @@ impl JsRuntime {
             self.module_error("Blocked by CSP script-src".into());
             return false;
         }
-        let id = match self.modules.allocate(base, options, inline) {
+        let id = match self.modules.allocate(realm, base, options, inline) {
             Ok(id) => id,
             Err(e) => {
                 self.module_error(e);
@@ -863,15 +965,21 @@ impl JsRuntime {
         self.modules.tx = tx;
         self.modules.rx = rx;
         self.modules.active = 0;
+        self.modules.in_flight.clear();
         self.modules.queue.clear();
         self.modules.deferred.clear();
         // Reject outstanding dynamic `import()` promises so surviving page
         // `.catch()` / `.finally()` handlers and awaiting callers can recover.
         let jobs = std::mem::take(&mut self.modules.jobs);
-        for (target, _) in jobs {
+        for (target, id) in jobs {
             if let Target::Promise(p, _) = target {
-                let reason = self.throw_str("AbortError: Module loading stopped");
-                self.settle_promise(p, reason, true);
+                let realm = self.modules.entries[id].realm;
+                if self.realms.meta(realm).is_some() {
+                    self.with_realm(realm, |rt| {
+                        let reason = rt.throw_str("AbortError: Module loading stopped");
+                        rt.settle_promise(p, reason, true);
+                    });
+                }
             }
         }
         // Reset dependency lists on parsed-but-unlinked records so a later
@@ -902,17 +1010,22 @@ impl JsRuntime {
             let Some(id) = self.modules.queue.pop_front() else {
                 break;
             };
+            let realm = self.modules.entries[id].realm;
+            if realm != 0 && !self.realms.is_active(realm) {
+                continue;
+            }
             #[cfg(feature = "conformance")]
             if self.modules.fixtures.is_some() {
                 self.load_conformance_fixture(id);
                 continue;
             }
             self.modules.active += 1;
+            self.modules.in_flight.insert(id);
             let entry = &self.modules.entries[id];
             let url = entry.base.clone();
             let opts = entry.options.clone();
             let origin = self.base_url.clone();
-            let policy = self.csp.clone();
+            let policy = self.realms.csp_for(realm, &self.csp).cloned();
             let http = self.http_client.clone();
             let tx = self.modules.tx.clone();
             let waker = self.requests.net_waker.clone();
@@ -950,28 +1063,35 @@ impl JsRuntime {
         let mut changed = false;
         while let Ok((id, info, result)) = self.modules.rx.try_recv() {
             changed = true;
-            if let Ok(response) = &result {
-                let initial = self.modules.entries[id].base.to_string();
-                self.record_resource(&initial, response, "script");
-            }
-            self.transfers.push(info);
-            let evaluated = result
-                .map_err(|e| self.throw_str(format!("TypeError: {e}")))
-                .and_then(|r| {
-                    if !(200..300).contains(&r.status) {
-                        return Err(self.throw_str(format!(
-                            "TypeError: HTTP {} while loading a module",
-                            r.status
-                        )));
-                    }
-                    let mime = r.content_type().unwrap_or("").to_owned();
-                    self.modules.entries[id].base = r.final_url;
-                    self.accept_module(id, &mime, &r.body)
-                });
-            if let Err(msg) = evaluated {
-                self.modules.entries[id].error = Some(msg);
-            }
+            self.modules.in_flight.remove(&id);
             self.modules.active -= 1;
+            let realm = self.modules.entries[id].realm;
+            self.transfers.push(info);
+            if realm != 0 && !self.realms.is_active(realm) {
+                continue;
+            }
+            self.with_realm(realm, |rt| {
+                if let Ok(response) = &result {
+                    let initial = rt.modules.entries[id].base.to_string();
+                    rt.record_resource(&initial, response, "script");
+                }
+                let evaluated = result
+                    .map_err(|e| rt.throw_str(format!("TypeError: {e}")))
+                    .and_then(|r| {
+                        if !(200..300).contains(&r.status) {
+                            return Err(rt.throw_str(format!(
+                                "TypeError: HTTP {} while loading a module",
+                                r.status
+                            )));
+                        }
+                        let mime = r.content_type().unwrap_or("").to_owned();
+                        rt.modules.entries[id].base = r.final_url;
+                        rt.accept_module(id, &mime, &r.body)
+                    });
+                if let Err(msg) = evaluated {
+                    rt.modules.entries[id].error = Some(msg);
+                }
+            });
         }
         self.pump_modules();
         // Imports made by an evaluating module are scheduled for a later turn.
@@ -984,12 +1104,20 @@ impl JsRuntime {
             };
             if self.finish_module(target, id) {
                 changed = true;
+                if let Target::Script(nid) = target
+                    && self.modules.entries[id].realm != 0
+                {
+                    crate::realms::on_child_external_script_done(self, nid);
+                }
             } else {
                 self.modules.jobs.push_back((target, id));
                 if crate::interrupt::requested() {
                     break;
                 }
             }
+        }
+        if !crate::interrupt::requested() {
+            changed |= crate::realms::tick_deferred_modules(self);
         }
         changed
     }
@@ -1010,6 +1138,7 @@ fn import_phase(
     args: &[JsVal],
     phase: Phase,
 ) -> Result<JsVal, JsVal> {
+    let realm = rt.realms.current;
     let promise = rt.create_promise(PromiseState::Pending);
     let result = (|| {
         if rt.modules.jobs.len() >= MAX_MODULES {
@@ -1033,13 +1162,13 @@ fn import_phase(
         };
         let u = rt
             .modules
-            .resolve(&url, &spec)
+            .resolve(realm, &url, &spec)
             .map_err(|e| rt.throw_str(format!("TypeError: {e}")))?;
         opts.kind = kind;
         opts.integrity.clear();
         opts.parser_inserted = false;
         rt.modules
-            .allocate(u, opts, false)
+            .allocate(realm, u, opts, false)
             .map_err(|e| rt.throw_str(format!("TypeError: {e}")))
     })();
     match result {
@@ -1068,7 +1197,7 @@ mod import_map_tests {
 
     fn resolve_str(rt: &JsRuntime, referrer: &str, spec: &str) -> Result<String, String> {
         let base = Url::parse(referrer).unwrap();
-        rt.modules.resolve(&base, spec).map(|u| u.to_string())
+        rt.modules.resolve(0, &base, spec).map(|u| u.to_string())
     }
 
     #[test]
@@ -1381,7 +1510,7 @@ mod import_map_tests {
         let remote = Url::parse("https://example.com/pending.js").unwrap();
         let pending_id = rt
             .modules
-            .allocate(remote.clone(), Options::default(), false)
+            .allocate(0, remote.clone(), Options::default(), false)
             .unwrap();
         rt.modules.deferred.insert(s2, pending_id);
         rt.modules.jobs.push_back((Target::Script(s2), pending_id));
@@ -1397,7 +1526,7 @@ mod import_map_tests {
         assert!(!rt
             .modules
             .by_url
-            .contains_key(&(remote.to_string(), ModuleType::JavaScript)));
+            .contains_key(&(0, remote.to_string(), ModuleType::JavaScript)));
     }
 
     #[test]
@@ -1535,7 +1664,7 @@ mod import_map_tests {
         let a_id = *rt
             .modules
             .by_url
-            .get(&(a_url.clone(), ModuleType::JavaScript))
+            .get(&(0, a_url.clone(), ModuleType::JavaScript))
             .expect("/a.js must be parsed in module map");
         assert!(rt.modules.entries[a_id].record.is_some());
         assert_eq!(
@@ -1563,7 +1692,7 @@ mod import_map_tests {
         assert!(
             !rt.modules
                 .by_url
-                .contains_key(&(b_url.clone(), ModuleType::JavaScript))
+                .contains_key(&(0, b_url.clone(), ModuleType::JavaScript))
         );
 
         // Release `/b.js` and dynamically re-import `/a.js`; it must re-fetch `/b.js` and resolve!
@@ -1608,6 +1737,7 @@ mod import_map_tests {
         let kept_id = rt
             .modules
             .allocate(
+                0,
                 Url::parse("https://example.com/kept.js").unwrap(),
                 Options::default(),
                 true,
@@ -1618,7 +1748,7 @@ mod import_map_tests {
         // Allocate 400 unfinished modules (leaving room within MAX_MODULES = 512), then stop twice.
         for i in 0..400 {
             let url = Url::parse(&format!("https://example.com/m{i}.js")).unwrap();
-            rt.modules.allocate(url, Options::default(), false).unwrap();
+            rt.modules.allocate(0, url, Options::default(), false).unwrap();
         }
         rt.stop_modules();
         rt.stop_modules();
@@ -1629,7 +1759,7 @@ mod import_map_tests {
         for i in 0..400 {
             let url = Url::parse(&format!("https://example.com/m{i}.js")).unwrap();
             rt.modules
-                .allocate(url, Options::default(), false)
+                .allocate(0, url, Options::default(), false)
                 .expect("retrying canceled modules must reuse reclaimed slots");
         }
         assert_eq!(rt.modules.free_slots.len(), 0);
@@ -1638,11 +1768,11 @@ mod import_map_tests {
         // Filling the remaining 111 slots reaches MAX_MODULES = 512, and the 513th fails.
         for i in 400..511 {
             let url = Url::parse(&format!("https://example.com/m{i}.js")).unwrap();
-            rt.modules.allocate(url, Options::default(), false).unwrap();
+            rt.modules.allocate(0, url, Options::default(), false).unwrap();
         }
         let overflow = Url::parse("https://example.com/overflow.js").unwrap();
         assert!(
-            rt.modules.allocate(overflow, Options::default(), false).is_err(),
+            rt.modules.allocate(0, overflow, Options::default(), false).is_err(),
             "MAX_MODULES cap must still be enforced for live entries"
         );
     }
@@ -1672,7 +1802,7 @@ mod import_map_tests {
         let url = Url::parse("https://example.com/slow-dyn.js").unwrap();
         let id = rt
             .modules
-            .allocate(url, Options::default(), false)
+            .allocate(0, url, Options::default(), false)
             .unwrap();
         rt.modules.queue.clear();
         rt.parse_module(

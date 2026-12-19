@@ -192,6 +192,7 @@ fn common_ancestor(doc: &Document, a: NodeId, b: NodeId) -> NodeId {
 
 /// Live DOM pre-remove hook: MUST be called BEFORE detaching `node` from its parent!
 pub fn notify_dom_pre_remove(rt: &mut JsRuntime, node: NodeId) {
+    crate::realms::detach_subtree(rt, node);
     if rt.ranges.is_empty() && rt.node_iterators.is_empty() {
         return;
     }
@@ -630,7 +631,8 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
         if !matches!(this, JsVal::Object(o) if o != rt.global_obj) {
             return Err(rt.throw_str("TypeError: Range requires new"));
         }
-        Ok(create_range(rt, rt.doc.root()))
+        let root = rt.current_doc_root();
+        Ok(create_range(rt, root))
     });
     rt.set_prop_raw(ctor, "prototype", JsVal::Object(obj));
     rt.set_hidden(obj, "constructor", JsVal::Object(ctor));
@@ -1055,6 +1057,7 @@ fn range_insert_node(rt: &mut JsRuntime, idx: usize, node: NodeId) -> Result<(),
         // `start_container.next_sibling` (Acid3 test 12).
         rt.doc.insert_before(parent, right_node, after_ref);
         rt.doc.insert_before(parent, node, Some(right_node));
+        crate::web_apis::process_connected_nodes(rt, node);
 
         let (_, node_ci) = child_index_in_parent(&rt.doc, node).unwrap();
         // Update range so inserted node is at the start of the range (per Acid3 test 12 & WHATWG)
@@ -1078,6 +1081,7 @@ fn range_insert_node(rt: &mut JsRuntime, idx: usize, node: NodeId) -> Result<(),
     };
     rt.doc.set_subtree_owner_doc(node, owner);
     rt.doc.insert_before(r.start_container, node, ref_child);
+    crate::web_apis::process_connected_nodes(rt, node);
     rt.dom_mutated = true;
     Ok(())
 }
@@ -1119,10 +1123,12 @@ fn range_surround_contents(rt: &mut JsRuntime, idx: usize, new_parent: NodeId) -
     }
 
     let frag = range_clone_or_extract(rt, idx, true)?;
+    crate::realms::detach_children(rt, new_parent);
     rt.doc.clear_children(new_parent);
     range_insert_node(rt, idx, new_parent)?;
     for c in rt.doc.children(frag) {
         rt.doc.append_child(new_parent, c);
+        crate::web_apis::process_connected_nodes(rt, c);
     }
     if let Some((p, ci)) = child_index_in_parent(&rt.doc, new_parent) {
         rt.ranges[idx] = RangeState {
@@ -1205,6 +1211,7 @@ fn range_clone_or_extract(
                 let end_i = original_end_off.min(kids.len());
                 for &child in &kids[original_start_off.min(end_i)..end_i] {
                     if extract {
+                        crate::realms::detach_subtree(rt, child);
                         rt.doc.append_child(frag, child);
                     } else {
                         let cl = rt.doc.clone_node(child, true);
@@ -1333,6 +1340,7 @@ fn range_clone_or_extract(
     // 2. Move or clone all fully contained children of `common`
     for c in contained_children {
         if extract {
+            crate::realms::detach_subtree(rt, c);
             rt.doc.append_child(frag, c);
         } else {
             let cl = rt.doc.clone_node(c, true);

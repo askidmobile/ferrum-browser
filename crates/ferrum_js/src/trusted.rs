@@ -49,6 +49,18 @@ pub(crate) struct State {
     scripts: HashMap<NodeId, String>,
 }
 impl State {
+    pub(crate) fn swap_realm_handles(
+        &mut self,
+        factory: &mut Option<ObjId>,
+        default: &mut Option<ObjId>,
+        empty: &mut [Option<ObjId>; 2],
+        names: &mut HashSet<JsString>,
+    ) {
+        std::mem::swap(&mut self.factory, factory);
+        std::mem::swap(&mut self.default, default);
+        std::mem::swap(&mut self.empty, empty);
+        std::mem::swap(&mut self.names, names);
+    }
     pub(crate) fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.factory
             .into_iter()

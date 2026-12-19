@@ -3,7 +3,7 @@
 use super::{idl, native_getter_enum, navigator_brand, resolved};
 use crate::value::{JsVal, ObjId, ObjectKind, PromiseState};
 use crate::vm::JsRuntime;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) struct MediaMetadataData {
     title: String,
@@ -13,46 +13,59 @@ pub(crate) struct MediaMetadataData {
 }
 
 #[derive(Default)]
-pub(crate) struct State {
+struct MediaSessionData {
     metadata: Option<ObjId>,
     playback_state: &'static str,
     action_handlers: HashMap<&'static str, ObjId>,
     position_state: Option<(f64, f64, f64)>,
-    metadata_entries: HashMap<ObjId, MediaMetadataData>,
 }
 
-impl State {
-    pub(crate) fn trace(&self, mut mark: impl FnMut(ObjId)) {
-        if let Some(id) = self.metadata {
-            mark(id);
-        }
-        for &cb in self.action_handlers.values() {
-            mark(cb);
-        }
-    }
-
-    pub(crate) fn owners(&self) -> impl Iterator<Item = ObjId> + '_ {
-        self.metadata_entries.keys().copied()
-    }
-
-    pub(crate) fn edges(&self, id: ObjId) -> impl Iterator<Item = ObjId> + '_ {
-        self.metadata_entries
-            .get(&id)
-            .map(|m| m.artwork)
-            .into_iter()
-    }
-
-    pub(crate) fn sweep(&mut self, marked: &[bool]) {
-        self.metadata_entries
-            .retain(|id, _| marked.get(id.0) == Some(&true));
-    }
-
+impl MediaSessionData {
     fn playback_state(&self) -> &'static str {
         if self.playback_state.is_empty() {
             "none"
         } else {
             self.playback_state
         }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    sessions: HashMap<ObjId, MediaSessionData>,
+    capabilities: HashSet<ObjId>,
+    metadata_entries: HashMap<ObjId, MediaMetadataData>,
+}
+
+impl State {
+    pub(crate) fn trace(&self, _mark: impl FnMut(ObjId)) {}
+
+    pub(crate) fn owners(&self) -> impl Iterator<Item = ObjId> + '_ {
+        self.metadata_entries
+            .keys()
+            .copied()
+            .chain(self.sessions.keys().copied())
+    }
+
+    pub(crate) fn edges(&self, id: ObjId) -> Vec<ObjId> {
+        let mut out = Vec::new();
+        if let Some(m) = self.metadata_entries.get(&id) {
+            out.push(m.artwork);
+        }
+        if let Some(s) = self.sessions.get(&id) {
+            if let Some(meta) = s.metadata {
+                out.push(meta);
+            }
+            out.extend(s.action_handlers.values().copied());
+        }
+        out
+    }
+
+    pub(crate) fn sweep(&mut self, marked: &[bool]) {
+        let is_live = |id: &ObjId| marked.get(id.0) == Some(&true);
+        self.metadata_entries.retain(|id, _| is_live(id));
+        self.sessions.retain(|id, _| is_live(id));
+        self.capabilities.retain(is_live);
     }
 }
 
@@ -200,7 +213,7 @@ fn validate_channels(raw: &str) -> bool {
 }
 
 fn mc_brand(rt: &JsRuntime, this: &JsVal) -> bool {
-    matches!(this, JsVal::Object(id) if rt.dom_interfaces.get("@nav.mediaCapabilities") == Some(id))
+    matches!(this, JsVal::Object(id) if rt.media_session.capabilities.contains(id))
 }
 
 fn decoding_info_inner(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
@@ -398,6 +411,7 @@ pub(super) fn install_media_capabilities(rt: &mut JsRuntime, nav_proto: ObjId) {
     );
     let mc = rt.alloc_obj(Some(mc_proto), ObjectKind::Ordinary);
     rt.dom_interfaces.insert("@nav.mediaCapabilities", mc);
+    rt.media_session.capabilities.insert(mc);
     rt.set_native_method(mc_proto, "decodingInfo", |rt, this, args| {
         match decoding_info_inner(rt, &this, args) {
             Ok(val) => Ok(resolved(rt, val)),
@@ -512,8 +526,13 @@ fn metadata_id(rt: &mut JsRuntime, this: &JsVal) -> Result<ObjId, JsVal> {
     Err(rt.throw_str("TypeError: Illegal invocation"))
 }
 
-fn media_session_brand(rt: &JsRuntime, this: &JsVal) -> bool {
-    matches!(this, JsVal::Object(id) if rt.dom_interfaces.get("@nav.mediaSession") == Some(id))
+fn require_media_session(rt: &mut JsRuntime, this: &JsVal) -> Result<ObjId, JsVal> {
+    if let JsVal::Object(id) = this
+        && rt.media_session.sessions.contains_key(id)
+    {
+        return Ok(*id);
+    }
+    Err(rt.throw_str("TypeError: Illegal invocation"))
 }
 
 fn parse_action(action: &str) -> Option<&'static str> {
@@ -704,6 +723,9 @@ pub(super) fn install_media_session(rt: &mut JsRuntime, nav_proto: ObjId) {
     );
     let ms = rt.alloc_obj(Some(ms_proto), ObjectKind::Ordinary);
     rt.dom_interfaces.insert("@nav.mediaSession", ms);
+    rt.media_session
+        .sessions
+        .insert(ms, MediaSessionData::default());
 
     native_accessor_enum(
         rt,
@@ -711,26 +733,22 @@ pub(super) fn install_media_session(rt: &mut JsRuntime, nav_proto: ObjId) {
         "metadata",
         "get metadata",
         |rt, this, _| {
-            if !media_session_brand(rt, &this) {
-                return Err(rt.throw_str("TypeError: Illegal invocation"));
-            }
-            Ok(match rt.media_session.metadata {
+            let sid = require_media_session(rt, &this)?;
+            Ok(match rt.media_session.sessions[&sid].metadata {
                 Some(id) => JsVal::Object(id),
                 None => JsVal::Null,
             })
         },
         "set metadata",
         |rt, this, args| {
-            if !media_session_brand(rt, &this) {
-                return Err(rt.throw_str("TypeError: Illegal invocation"));
-            }
+            let sid = require_media_session(rt, &this)?;
             match args.first() {
                 None | Some(JsVal::Null) | Some(JsVal::Undefined) => {
-                    rt.media_session.metadata = None;
+                    rt.media_session.sessions.get_mut(&sid).unwrap().metadata = None;
                     Ok(JsVal::Undefined)
                 }
                 Some(JsVal::Object(id)) if rt.media_session.metadata_entries.contains_key(id) => {
-                    rt.media_session.metadata = Some(*id);
+                    rt.media_session.sessions.get_mut(&sid).unwrap().metadata = Some(*id);
                     Ok(JsVal::Undefined)
                 }
                 _ => Err(rt.throw_str(
@@ -745,23 +763,20 @@ pub(super) fn install_media_session(rt: &mut JsRuntime, nav_proto: ObjId) {
         "playbackState",
         "get playbackState",
         |rt, this, _| {
-            if !media_session_brand(rt, &this) {
-                return Err(rt.throw_str("TypeError: Illegal invocation"));
-            }
-            Ok(JsVal::str(rt.media_session.playback_state()))
+            let sid = require_media_session(rt, &this)?;
+            Ok(JsVal::str(rt.media_session.sessions[&sid].playback_state()))
         },
         "set playbackState",
         |rt, this, args| {
-            if !media_session_brand(rt, &this) {
-                return Err(rt.throw_str("TypeError: Illegal invocation"));
-            }
+            let sid = require_media_session(rt, &this)?;
             let val = args.first().unwrap_or(&JsVal::Undefined);
             let text = rt.checked_text(val)?;
             // Per WebIDL enum attribute setter rules, unrecognized values are ignored.
+            let session = rt.media_session.sessions.get_mut(&sid).unwrap();
             match &*text {
-                "none" => rt.media_session.playback_state = "none",
-                "paused" => rt.media_session.playback_state = "paused",
-                "playing" => rt.media_session.playback_state = "playing",
+                "none" => session.playback_state = "none",
+                "paused" => session.playback_state = "paused",
+                "playing" => session.playback_state = "playing",
                 _ => {}
             }
             Ok(JsVal::Undefined)
@@ -769,9 +784,7 @@ pub(super) fn install_media_session(rt: &mut JsRuntime, nav_proto: ObjId) {
     );
 
     rt.set_native_method(ms_proto, "setActionHandler", |rt, this, args| {
-        if !media_session_brand(rt, &this) {
-            return Err(rt.throw_str("TypeError: Illegal invocation"));
-        }
+        let sid = require_media_session(rt, &this)?;
         if args.len() < 2 {
             return Err(rt.throw_str(
                 "TypeError: Failed to execute 'setActionHandler' on 'MediaSession': 2 arguments required.",
@@ -785,11 +798,22 @@ pub(super) fn install_media_session(rt: &mut JsRuntime, nav_proto: ObjId) {
         };
         match &args[1] {
             JsVal::Null | JsVal::Undefined => {
-                rt.media_session.action_handlers.remove(action);
+                rt.media_session
+                    .sessions
+                    .get_mut(&sid)
+                    .unwrap()
+                    .action_handlers
+                    .remove(action);
                 Ok(JsVal::Undefined)
             }
             JsVal::Object(f) if rt.is_callable(*f) => {
-                rt.media_session.action_handlers.insert(action, *f);
+                let handler = *f;
+                rt.media_session
+                    .sessions
+                    .get_mut(&sid)
+                    .unwrap()
+                    .action_handlers
+                    .insert(action, handler);
                 Ok(JsVal::Undefined)
             }
             _ => Err(rt.throw_str(
@@ -799,15 +823,21 @@ pub(super) fn install_media_session(rt: &mut JsRuntime, nav_proto: ObjId) {
     });
 
     rt.set_native_method(ms_proto, "setPositionState", |rt, this, args| {
-        if !media_session_brand(rt, &this) {
-            return Err(rt.throw_str("TypeError: Illegal invocation"));
-        }
+        let sid = require_media_session(rt, &this)?;
         let Some(state) = args.first() else {
-            rt.media_session.position_state = None;
+            rt.media_session
+                .sessions
+                .get_mut(&sid)
+                .unwrap()
+                .position_state = None;
             return Ok(JsVal::Undefined);
         };
         if state.is_nullish() {
-            rt.media_session.position_state = None;
+            rt.media_session
+                .sessions
+                .get_mut(&sid)
+                .unwrap()
+                .position_state = None;
             return Ok(JsVal::Undefined);
         }
         if !matches!(state, JsVal::Object(_)) {
@@ -822,7 +852,11 @@ pub(super) fn install_media_session(rt: &mut JsRuntime, nav_proto: ObjId) {
             && matches!(rate_val, JsVal::Undefined)
             && matches!(pos_val, JsVal::Undefined)
         {
-            rt.media_session.position_state = None;
+            rt.media_session
+                .sessions
+                .get_mut(&sid)
+                .unwrap()
+                .position_state = None;
             return Ok(JsVal::Undefined);
         }
         if matches!(dur_val, JsVal::Undefined) {
@@ -858,7 +892,11 @@ pub(super) fn install_media_session(rt: &mut JsRuntime, nav_proto: ObjId) {
             }
             p
         };
-        rt.media_session.position_state = Some((duration, playback_rate, position));
+        rt.media_session
+            .sessions
+            .get_mut(&sid)
+            .unwrap()
+            .position_state = Some((duration, playback_rate, position));
         Ok(JsVal::Undefined)
     });
 

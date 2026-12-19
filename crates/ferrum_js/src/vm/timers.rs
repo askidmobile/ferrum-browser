@@ -11,12 +11,14 @@ pub struct TimerTask {
     pub fire_at_ms: f64,
     pub interval_ms: Option<f64>,
     pub(super) nesting: u8,
+    pub(crate) realm: u16,
 }
 
 #[derive(Default)]
 pub(super) struct Scheduling {
     nesting: u8,
-    idle: BTreeMap<u32, (ObjId, f64)>,
+    idle: BTreeMap<u32, (ObjId, f64, u16)>,
+    raf_realms: HashMap<u32, u16>,
 }
 impl Scheduling {
     pub(super) fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
@@ -24,6 +26,13 @@ impl Scheduling {
     }
     pub(super) fn busy(&self) -> bool {
         !self.idle.is_empty()
+    }
+    pub(crate) fn raf_realm(&self, id: u32) -> u16 {
+        self.raf_realms.get(&id).copied().unwrap_or(0)
+    }
+    pub(crate) fn discard_realm(&mut self, realm: u16) {
+        self.idle.retain(|_, (_, _, r)| *r != realm);
+        self.raf_realms.retain(|_, r| *r != realm);
     }
 }
 
@@ -36,6 +45,28 @@ fn callback(rt: &mut JsRuntime, a: &[JsVal]) -> Result<ObjId, JsVal> {
     Err(rt.throw_str("TypeError: expected a function"))
 }
 impl JsRuntime {
+    pub(crate) fn discard_realm_tasks(&mut self, realm: u16) {
+        self.timers.retain(|_, task| task.realm != realm);
+        self.raf_queue
+            .retain(|id, _| self.scheduling.raf_realm(*id) != realm);
+        self.scheduling.discard_realm(realm);
+        self.modules.discard_realm(realm);
+        self.workers.discard_realm(realm);
+        self.realtime.discard_realm(realm, &self.heap);
+        self.channels.discard_realm(realm, &self.heap);
+        self.indexed.discard_realm(realm, &self.heap);
+        self.animations.discard_realm(realm, &self.heap);
+        self.queries.discard_realm(realm);
+        self.view.observers.discard_realm(realm, &self.heap);
+        self.image_tasks.discard_realm(realm, &self.heap);
+        self.requests.discard_realm(realm, &self.heap);
+        self.streams.discard_realm(realm, &self.heap);
+        crate::file_reader::discard_realm(self, realm);
+        crate::events::discard_realm_signals(self, realm);
+        self.discard_realm_waiters(realm);
+        let doc_root = self.realms.meta(realm).map(|m| m.document_root);
+        self.media.discard_realm(realm, &self.doc, doc_root);
+    }
     pub(crate) fn install_timers(&mut self) {
         install(self);
     }
@@ -124,11 +155,17 @@ impl JsRuntime {
             let Some(task) = self.timers.get(&id).cloned() else {
                 continue;
             };
+            if !self.realms.is_active(task.realm) {
+                self.timers.remove(&id);
+                continue;
+            }
             if task.interval_ms.is_none() {
                 self.timers.remove(&id);
             }
             let saved = std::mem::replace(&mut self.scheduling.nesting, task.nesting);
-            self.run_scheduled(task.callback, &[], "Timer");
+            self.with_realm(task.realm, |rt| {
+                rt.run_scheduled(task.callback, &[], "Timer")
+            });
             self.scheduling.nesting = saved;
             ran = true;
             let fired = self.now_ms();
@@ -160,7 +197,13 @@ impl JsRuntime {
                 break;
             }
             if let Some(cb) = self.raf_queue.remove(&id) {
-                self.run_scheduled(cb, &[JsVal::Number(now)], "rAF");
+                let realm = self.scheduling.raf_realms.remove(&id).unwrap_or(0);
+                if !self.realms.is_active(realm) {
+                    continue;
+                }
+                self.with_realm(realm, |rt| {
+                    rt.run_scheduled(cb, &[JsVal::Number(now)], "rAF")
+                });
                 ran = true;
                 if self.checkpoint_pending || crate::interrupt::requested() {
                     break;
@@ -187,7 +230,7 @@ impl JsRuntime {
         // tasks rather than marking every handle at the start of the turn.
         let mut due = Vec::new();
         let mut ordinary = Vec::new();
-        for (&id, &(_, timeout)) in &self.scheduling.idle {
+        for (&id, &(_, timeout, _)) in &self.scheduling.idle {
             if timeout <= start + 12. {
                 due.push((timeout, id));
             }
@@ -226,14 +269,19 @@ impl JsRuntime {
             };
             // Both snapshots may mention this handle. Delivery or
             // cancellation removes it from the sole live registry.
-            let Some((cb, _)) = self.scheduling.idle.remove(&id) else {
+            let Some((cb, _, realm)) = self.scheduling.idle.remove(&id) else {
                 continue;
             };
-            let d = self.alloc_obj(
-                Some(self.dom_interfaces["IdleDeadline"]),
-                ObjectKind::IdleDeadline(if late { 0. } else { end.max(time) }),
-            );
-            self.run_scheduled(cb, &[JsVal::Object(d)], "Idle callback");
+            if !self.realms.is_active(realm) {
+                continue;
+            }
+            self.with_realm(realm, |rt| {
+                let d = rt.alloc_obj(
+                    Some(rt.dom_interfaces["IdleDeadline"]),
+                    ObjectKind::IdleDeadline(if late { 0. } else { end.max(time) }),
+                );
+                rt.run_scheduled(cb, &[JsVal::Object(d)], "Idle callback");
+            });
             count += 1;
         }
         count > 0
@@ -313,6 +361,7 @@ fn schedule(rt: &mut JsRuntime, _: JsVal, args: &[JsVal], repeat: bool) -> Resul
             fire_at_ms: rt.now_ms() + delay,
             interval_ms: repeat.then_some(delay),
             nesting: rt.scheduling.nesting.saturating_add(1),
+            realm: rt.realms.current,
         },
     );
     Ok(JsVal::Number(id as f64))
@@ -324,7 +373,13 @@ pub(super) fn install(rt: &mut JsRuntime) {
         rt.set_global_fn(name, |rt, _, args| {
             if let Some(v) = args.first() {
                 let id = integer_bits(rt.number_checked(v)?);
-                rt.timers.remove(&id);
+                if rt
+                    .timers
+                    .get(&id)
+                    .is_some_and(|t| t.realm == rt.realms.current)
+                {
+                    rt.timers.remove(&id);
+                }
             }
             Ok(JsVal::Undefined)
         })
@@ -333,6 +388,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
         let cb = callback(rt, args)?;
         let id = rt.task_id()?;
         rt.raf_queue.insert(id, cb);
+        rt.scheduling.raf_realms.insert(id, rt.realms.current);
         Ok(JsVal::Number(id as f64))
     });
     rt.set_global_fn("cancelAnimationFrame", |rt, _, args| {
@@ -340,7 +396,10 @@ pub(super) fn install(rt: &mut JsRuntime) {
             return Err(rt.throw_str("TypeError: expected a handle"));
         };
         let id = integer_bits(rt.number_checked(value)?);
-        rt.raf_queue.remove(&id);
+        if rt.scheduling.raf_realms.get(&id).copied().unwrap_or(0) == rt.realms.current {
+            rt.raf_queue.remove(&id);
+            rt.scheduling.raf_realms.remove(&id);
+        }
         Ok(JsVal::Undefined)
     });
     if rt.workers.dedicated() {
@@ -399,7 +458,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
             }
         }
         let id = rt.task_id()?;
-        rt.scheduling.idle.insert(id, (cb, end));
+        rt.scheduling.idle.insert(id, (cb, end, rt.realms.current));
         Ok(JsVal::Number(id as f64))
     });
     rt.set_global_fn("cancelIdleCallback", |rt, _, args| {
@@ -407,7 +466,14 @@ pub(super) fn install(rt: &mut JsRuntime) {
             return Err(rt.throw_str("TypeError: expected a handle"));
         };
         let id = integer_bits(rt.number_checked(id)?);
-        rt.scheduling.idle.remove(&id);
+        if rt
+            .scheduling
+            .idle
+            .get(&id)
+            .is_some_and(|(_, _, r)| *r == rt.realms.current)
+        {
+            rt.scheduling.idle.remove(&id);
+        }
         Ok(JsVal::Undefined)
     });
 }
