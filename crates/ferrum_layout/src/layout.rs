@@ -1115,8 +1115,10 @@ fn collect_flow_items(
             }
             // CSS2.1 §9.2.1.1: unwrap non-replaced inline wrappers containing block children
             // (e.g. Acid1 `<form style="display: inline"><p>...</p><p>...</p></form>`)
+            // while preserving their `::before` and `::after` generated flow items.
             if st.display == Display::Inline
                 && st.float == FloatMode::None
+                && st.content_url.is_none()
                 && !is_out_of_flow(st)
                 && !matches!(
                     el.tag_name.as_str(),
@@ -1135,7 +1137,27 @@ fn collect_flow_items(
                 )
                 && has_in_flow_block_descendant(doc, styles, cid, 0)
             {
+                if st
+                    .before_block
+                    .as_deref()
+                    .is_some_and(|b| b.display != Display::None && !is_out_of_flow(b))
+                {
+                    out.push(FlowItem::Pseudo {
+                        owner: cid,
+                        before: true,
+                    });
+                }
                 collect_flow_items(doc, styles, cid, depth + 1, out);
+                if st
+                    .after_block
+                    .as_deref()
+                    .is_some_and(|a| a.display != Display::None && !is_out_of_flow(a))
+                {
+                    out.push(FlowItem::Pseudo {
+                        owner: cid,
+                        before: false,
+                    });
+                }
                 continue;
             }
         }
@@ -4238,6 +4260,10 @@ enum InlineAtom {
         style_node: NodeId,
         style: ComputedStyle,
         text: String,
+        /// Untransformed original word text when `style.text_transform` changed `text`,
+        /// so `::first-line` / `::first-letter` overrides (e.g. `text-transform: none`)
+        /// transform from the original casing.
+        raw_text: Option<String>,
         width: f32,
         ascent: f32,
         line_h: f32,
@@ -4340,24 +4366,30 @@ fn collect_inline_atoms(
                     cur = ctx.doc.nodes.get(anc.0).and_then(|n| n.parent);
                     steps += 1;
                 }
-                let transformed = apply_text_transform(raw_text, eff_style.text_transform);
                 let asc = Strut::new(ctx.fonts, &eff_style).baseline;
                 let sp_w = ctx.fonts.measure_style(" ", &eff_style);
 
                 if matches!(eff_style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap) {
-                    for (li, line_str) in transformed.split('\n').enumerate() {
+                    for (li, line_str) in raw_text.split('\n').enumerate() {
                         if li > 0 {
                             out.push(InlineAtom::LineBreak);
                         }
                         let clean = line_str.trim_end_matches('\r').replace('\t', "    ");
                         if !clean.is_empty() {
                             if eff_style.white_space == WhiteSpace::Pre {
-                                let w = ctx.fonts.measure_style(&clean, &eff_style);
+                                let text_owned =
+                                    apply_text_transform(&clean, eff_style.text_transform)
+                                        .into_owned();
+                                let saved_raw = (eff_style.text_transform != TextTransform::None
+                                    && text_owned != clean)
+                                    .then_some(clean);
+                                let w = ctx.fonts.measure_style(&text_owned, &eff_style);
                                 out.push(InlineAtom::Word {
                                     text_node: nid,
                                     style_node: eff_node,
                                     style: eff_style.clone(),
-                                    text: clean,
+                                    text: text_owned,
+                                    raw_text: saved_raw,
                                     width: w,
                                     ascent: asc,
                                     line_h: eff_style.line_height,
@@ -4387,7 +4419,7 @@ fn collect_inline_atoms(
                 } else {
                     push_wrappable_words(
                         ctx,
-                        &transformed,
+                        raw_text,
                         nid,
                         eff_node,
                         &eff_style,
@@ -4549,6 +4581,7 @@ fn collect_inline_atoms(
                         style_node: nid,
                         style: cst.clone(),
                         text: String::new(),
+                        raw_text: None,
                         width: extra_left,
                         ascent: 0.0,
                         line_h: 0.0,
@@ -4602,6 +4635,7 @@ fn collect_inline_atoms(
                         style_node: nid,
                         style: cst.clone(),
                         text: String::new(),
+                        raw_text: None,
                         width: extra_right,
                         ascent: 0.0,
                         line_h: 0.0,
@@ -4770,6 +4804,7 @@ fn push_wrappable_words(
                 style_node,
                 style: st.clone(),
                 text: String::new(),
+                raw_text: None,
                 width: 0.0,
                 ascent: asc,
                 line_h: st.line_height,
@@ -4795,27 +4830,43 @@ fn push_wrappable_words(
             vec![*word]
         };
 
-        for (u_idx, unit) in units.into_iter().enumerate() {
+        for (u_idx, raw_unit) in units.into_iter().enumerate() {
             let lead = if u_idx == 0 { word_lead } else { 0.0 };
+            let transformed = apply_text_transform(raw_unit, st.text_transform);
+            let unit = transformed.as_ref();
             let w = ctx.fonts.measure_style(unit, st);
 
             // Break super-long unbroken tokens (like 150-char URLs) at grapheme boundaries.
             if w > max_line_w && max_line_w > st.font_size * 3.0 && allow_wrap {
                 let bounds: Vec<usize> = ferrum_render::text::grapheme_boundaries(unit).collect();
-                let mut start = 0usize;
+                let raw_bounds: Vec<usize> = if st.text_transform != TextTransform::None {
+                    ferrum_render::text::grapheme_boundaries(raw_unit).collect()
+                } else {
+                    Vec::new()
+                };
+                let same_grapheme_count = raw_bounds.len() == bounds.len();
+                let mut start_g = 0usize;
                 let mut first_chunk = true;
-                let mut prev = 0usize;
-                for &b in bounds.iter().skip(1) {
+                let mut prev_g = 0usize;
+                for (gi, &b) in bounds.iter().enumerate().skip(1) {
+                    let start = bounds[start_g];
                     let candidate = &unit[start..b];
                     let cw = ctx.fonts.measure_style(candidate, st);
-                    if cw > max_line_w * 0.92 && prev > start {
-                        let fit = &unit[start..prev];
+                    if cw > max_line_w * 0.92 && prev_g > start_g {
+                        let fit = &unit[start..bounds[prev_g]];
                         let w_fit = ctx.fonts.measure_style(fit, st);
+                        let raw_chunk = if same_grapheme_count {
+                            let rf = &raw_unit[raw_bounds[start_g]..raw_bounds[prev_g]];
+                            (rf != fit).then(|| rf.to_owned())
+                        } else {
+                            None
+                        };
                         out.push(InlineAtom::Word {
                             text_node,
                             style_node,
                             style: st.clone(),
                             text: fit.to_owned(),
+                            raw_text: raw_chunk,
                             width: w_fit,
                             ascent: asc,
                             line_h: st.line_height,
@@ -4825,18 +4876,26 @@ fn push_wrappable_words(
                             first_line_blocked,
                         });
                         first_chunk = false;
-                        start = prev;
+                        start_g = prev_g;
                     }
-                    prev = b;
+                    prev_g = gi;
                 }
+                let start = bounds[start_g];
                 if start < unit.len() {
                     let tail = &unit[start..];
                     let cw = ctx.fonts.measure_style(tail, st);
+                    let raw_chunk = if same_grapheme_count {
+                        let rt = &raw_unit[raw_bounds[start_g]..];
+                        (rt != tail).then(|| rt.to_owned())
+                    } else {
+                        None
+                    };
                     out.push(InlineAtom::Word {
                         text_node,
                         style_node,
                         style: st.clone(),
                         text: tail.to_owned(),
+                        raw_text: raw_chunk,
                         width: cw,
                         ascent: asc,
                         line_h: st.line_height,
@@ -4847,11 +4906,14 @@ fn push_wrappable_words(
                     });
                 }
             } else {
+                let saved_raw = (st.text_transform != TextTransform::None && unit != raw_unit)
+                    .then(|| raw_unit.to_owned());
                 out.push(InlineAtom::Word {
                     text_node,
                     style_node,
                     style: st.clone(),
                     text: unit.to_owned(),
+                    raw_text: saved_raw,
                     width: w,
                     ascent: asc,
                     line_h: st.line_height,
@@ -4871,6 +4933,7 @@ fn push_wrappable_words(
             style_node,
             style: st.clone(),
             text: String::new(),
+            raw_text: None,
             width: 0.0,
             ascent: asc,
             line_h: st.line_height,
@@ -5233,6 +5296,7 @@ fn layout_inline_atoms_ex(
                 style_node,
                 mut style,
                 mut text,
+                mut raw_text,
                 mut width,
                 mut ascent,
                 mut line_h,
@@ -5274,7 +5338,9 @@ fn layout_inline_atoms_ex(
                     let ctext = if (fl.own_text_props & tp::TEXT_TRANSFORM) != 0
                         && (first_line_blocked & tp::TEXT_TRANSFORM) == 0
                     {
-                        apply_text_transform(&text, fl.text_transform).into_owned()
+                        cs.text_transform = fl.text_transform;
+                        let orig = raw_text.as_deref().unwrap_or(&text);
+                        apply_text_transform(orig, fl.text_transform).into_owned()
                     } else {
                         text.clone()
                     };
@@ -5313,6 +5379,9 @@ fn layout_inline_atoms_ex(
                 } else {
                     pen_x += sp;
                     if let Some((cs, cbg, ctext, cw_word, casc, clh, _)) = fl_cand {
+                        if raw_text.is_none() && ctext != text {
+                            raw_text = Some(text);
+                        }
                         style = cs;
                         inline_bg = cbg;
                         text = ctext;
@@ -5333,7 +5402,12 @@ fn layout_inline_atoms_ex(
                     let split_at = ferrum_render::text::grapheme_boundaries(&text)
                         .nth(1)
                         .unwrap_or(text.len());
-                    let first_raw = &text[..split_at];
+                    let orig_str = raw_text.as_deref().unwrap_or(&text);
+                    let orig_split_at = ferrum_render::text::grapheme_boundaries(orig_str)
+                        .nth(1)
+                        .unwrap_or(orig_str.len());
+                    let first_from_orig = &orig_str[..orig_split_at];
+                    let first_from_text = &text[..split_at];
                     if fl.float != FloatMode::None {
                         // CSS Pseudo-Elements 4 §2.2 / CSS 2.1 §9.5: floated `::first-letter`
                         // forms an out-of-flow float box outside line 0's metrics, adding an
@@ -5371,11 +5445,14 @@ fn layout_inline_atoms_ex(
                             float_style.underline |= style.underline;
                             float_style.line_through |= style.line_through;
                         }
-                        if (fl_own & tp::TEXT_TRANSFORM) == 0 {
+                        let float_source = if (fl_own & tp::TEXT_TRANSFORM) != 0 {
+                            first_from_orig
+                        } else {
                             float_style.text_transform = TextTransform::None;
-                        }
+                            first_from_text
+                        };
                         let (fpad, fbdr, fmar) = resolve_edges(&float_style, avail_w);
-                        let f_vis = apply_text_transform(first_raw, float_style.text_transform);
+                        let f_vis = apply_text_transform(float_source, float_style.text_transform);
                         let f_text_w = ctx.fonts.measure_style(&f_vis, &float_style);
                         let f_edges = fpad.horizontal() + fbdr.horizontal() + fmar.horizontal();
                         let f_fit = if float_style.width.is_auto()
@@ -5389,7 +5466,7 @@ fn layout_inline_atoms_ex(
                             ctx,
                             parent_dom,
                             &float_style,
-                            first_raw,
+                            float_source,
                             start_x,
                             area.0,
                             avail_w,
@@ -5412,6 +5489,7 @@ fn layout_inline_atoms_ex(
                             continue;
                         }
                         text = text[split_at..].to_owned();
+                        raw_text = None;
                         width = ctx.fonts.measure_style(&text, &style);
                     } else {
                         let mut first_style = style.clone();
@@ -5425,9 +5503,10 @@ fn layout_inline_atoms_ex(
                             false,
                         );
                         let first_text = if (fl.own_text_props & tp::TEXT_TRANSFORM) != 0 {
-                            apply_text_transform(first_raw, fl.text_transform).into_owned()
+                            first_style.text_transform = fl.text_transform;
+                            apply_text_transform(first_from_orig, fl.text_transform).into_owned()
                         } else {
-                            first_raw.to_owned()
+                            first_from_text.to_owned()
                         };
                         let first_w = ctx.fonts.measure_style(&first_text, &first_style);
                         let first_asc = Strut::new(ctx.fonts, &first_style).baseline;
@@ -5461,6 +5540,7 @@ fn layout_inline_atoms_ex(
                                 style_node,
                                 style: first_style,
                                 text: first_text,
+                                raw_text: None,
                                 width: first_w,
                                 ascent: first_asc,
                                 line_h: first_lh,
@@ -5496,6 +5576,7 @@ fn layout_inline_atoms_ex(
                                     style_node,
                                     style,
                                     text: rest_text,
+                                    raw_text: None,
                                     width: rest_w,
                                     ascent,
                                     line_h,
@@ -5536,6 +5617,7 @@ fn layout_inline_atoms_ex(
                         style_node,
                         style,
                         text,
+                        raw_text,
                         width,
                         ascent,
                         line_h,
@@ -5885,6 +5967,7 @@ fn layout_inline_atoms_ex(
                                     style_node,
                                     style: style.clone(),
                                     text: part.to_owned(),
+                                    raw_text: None,
                                     width: pw,
                                     ascent,
                                     line_h,
@@ -7796,5 +7879,57 @@ mod overlay_and_scroll_tests {
         assert_eq!(inherited.style.color, ferrum_css::CssColor::rgb(255, 0, 0));
         assert_eq!(inherited.style.font_size, 32.0);
         assert_eq!(inherited.style.font_weight, 700);
+    }
+
+    #[test]
+    fn flattened_inline_wrapper_preserves_pseudos_and_first_line_restores_original_case() {
+        let (_doc, tree) = layout_for(
+            r#"<div id="wrap"><span id="outer"><span><div>body</div></span></span></div>
+               <p id="p1">mixed Case wraps onto secondLine</p>
+               <p id="p2">mixed</p>
+               <p id="p3">mixed</p>"#,
+            "body{margin:0;font:16px/20px monospace}
+             #outer::before{content:'prefix'}
+             #outer::after{content:'suffix'}
+             #p1{width:110px;text-transform:uppercase}
+             #p1::first-line{text-transform:none}
+             #p2{text-transform:uppercase}
+             #p2::first-letter{text-transform:none}
+             #p3{text-transform:uppercase}
+             #p3::first-letter{float:left;text-transform:none}",
+            400.0,
+            400.0,
+        );
+        fn collect_runs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a TextRun>) {
+            out.extend(node.text_runs.iter());
+            for ch in &node.children {
+                collect_runs(ch, out);
+            }
+        }
+        let mut runs = Vec::new();
+        collect_runs(&tree.root, &mut runs);
+        let texts: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
+        // Flattened nested inline wrapper preserves both ::before and ::after around <div>body</div>.
+        assert!(texts.contains(&"prefix"), "expected #outer::before 'prefix', got {texts:?}");
+        assert!(texts.contains(&"body"), "expected inner 'body', got {texts:?}");
+        assert!(texts.contains(&"suffix"), "expected #outer::after 'suffix', got {texts:?}");
+
+        // #p1: first line has `text-transform: none` -> original casing "mixed" & "Case";
+        // wrapped words on subsequent lines retain parent `text-transform: uppercase` -> "SECONDLINE".
+        assert!(texts.contains(&"mixed"), "expected original 'mixed' on ::first-line, got {texts:?}");
+        assert!(texts.contains(&"Case"), "expected original 'Case' on ::first-line, got {texts:?}");
+        assert!(texts.contains(&"SECONDLINE"), "expected wrapped 'SECONDLINE', got {texts:?}");
+
+        // #p2 (inline ::first-letter) and #p3 (floated ::first-letter): original lowercase 'm' + uppercase 'IXED'.
+        assert_eq!(
+            texts.iter().filter(|&&t| t == "m").count(),
+            2,
+            "expected lowercase 'm' from both inline and floated ::first-letter, got {texts:?}"
+        );
+        assert_eq!(
+            texts.iter().filter(|&&t| t == "IXED").count(),
+            2,
+            "expected uppercase 'IXED' tails for #p2 and #p3, got {texts:?}"
+        );
     }
 }

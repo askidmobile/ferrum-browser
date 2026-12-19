@@ -164,7 +164,6 @@ fn text_atoms(
     atoms: &mut Vec<InlineAtom>,
 ) {
     let ascent = Strut::new(ctx.fonts, pseudo).baseline;
-    let text = apply_text_transform(text, pseudo.text_transform);
     let space = ctx.fonts.measure_style(" ", pseudo);
     if matches!(pseudo.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap) {
         for (i, line) in text.split('\n').enumerate() {
@@ -174,12 +173,19 @@ fn text_atoms(
             if line.is_empty() {
                 continue;
             }
+            let transformed = apply_text_transform(line, pseudo.text_transform);
+            let raw_text = (pseudo.text_transform != TextTransform::None
+                && transformed.as_ref() != line)
+                .then(|| line.to_owned());
+            let text_owned = transformed.into_owned();
+            let w = ctx.fonts.measure_style(&text_owned, pseudo);
             atoms.push(InlineAtom::Word {
                 text_node: owner,
                 style_node: owner,
                 style: pseudo.clone(),
-                text: line.to_owned(),
-                width: ctx.fonts.measure_style(line, pseudo),
+                text: text_owned,
+                raw_text,
+                width: w,
                 ascent,
                 line_h: pseudo.line_height,
                 leading_space: 0.,
@@ -191,7 +197,7 @@ fn text_atoms(
     } else {
         push_wrappable_words(
             ctx,
-            &text,
+            text,
             owner,
             owner,
             pseudo,
