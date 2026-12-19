@@ -674,7 +674,10 @@ impl JsRuntime {
             return;
         }
         if self.view.visual_generation == Some(self.doc.visual_generation) {
-            return;
+            if !self.needs_transform_sync_for(Some(id)) || self.sync_animated_layers(Some(id)) {
+                return;
+            }
+            self.view.visual_generation = None;
         }
         self.reflow(Some(id), false);
     }
@@ -755,7 +758,12 @@ impl JsRuntime {
         if !self.needs_transform_sync_for(target) {
             return false;
         }
-        let Some((layers, true)) = self.animation_sample() else {
+        let sample = if self.has_culled_animations() {
+            self.animation_sample_including_culled()
+        } else {
+            self.animation_sample()
+        };
+        let Some((layers, true)) = sample else {
             return false;
         };
         let Some(tree) = self.view.layout.as_mut() else {
@@ -784,10 +792,13 @@ impl JsRuntime {
             return;
         }
         if self.view.visual_generation == Some(self.doc.visual_generation) {
-            if !rendering {
-                self.sync_animated_layers(target);
+            if rendering {
+                return;
             }
-            return;
+            if !self.needs_transform_sync_for(target) || self.sync_animated_layers(target) {
+                return;
+            }
+            self.view.visual_generation = None;
         }
         // A script may interleave mutations and geometry reads in a loop.
         // Bound forced reflows per event turn. The next paint always

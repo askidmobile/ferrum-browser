@@ -1337,7 +1337,7 @@ impl JsRuntime {
             }
         }
         self.animations.underlying = underlying;
-        self.animations.compositable = self.apply_effects(styles);
+        self.animations.compositable = self.apply_effects_inner(styles, true);
         if !self.animations.mirrored.is_empty() {
             apply_mirrored_list(&self.animations.mirrored, self.viewport_size, styles);
         }
@@ -1548,12 +1548,26 @@ impl JsRuntime {
     pub fn animation_changed(&self) -> bool {
         self.animations.dirty
     }
+    pub(crate) fn has_active_animation_targets(&self) -> bool {
+        !self.animations.active.is_empty() && !self.animations.underlying.is_empty()
+    }
+    pub(crate) fn has_culled_animations(&self) -> bool {
+        !self.animations.culled.is_empty()
+    }
     pub fn acknowledge_animation(&mut self) {
         self.animations.dirty = false;
     }
     /// Resample properties which can reuse existing line breaks, containing
     /// blocks and resources. Other effects need the full layout pipeline.
     pub fn animation_sample(&self) -> Option<(HashMap<NodeId, ComputedStyle>,bool)> {
+        self.animation_sample_inner(false)
+    }
+
+    pub(crate) fn animation_sample_including_culled(&self) -> Option<(HashMap<NodeId, ComputedStyle>, bool)> {
+        self.animation_sample_inner(true)
+    }
+
+    fn animation_sample_inner(&self, include_culled: bool) -> Option<(HashMap<NodeId, ComputedStyle>, bool)> {
         // If an effect was just added to a rendered node, the underlying
         // values have not been captured yet. Recascade once in that case.
         for &id in &self.animations.active {
@@ -1562,7 +1576,7 @@ impl JsRuntime {
                 return None;
             }
         }
-        let mut samples = if self.animations.culled.is_empty() {
+        let mut samples = if include_culled || self.animations.culled.is_empty() {
             self.animations.underlying.clone()
         } else {
             let mut active_visible: HashSet<NodeId> = HashSet::new();
@@ -1588,7 +1602,8 @@ impl JsRuntime {
             }
             out
         };
-        let mut paint_only=self.apply_effects(&mut samples) && self.animations.compositable;
+        let mut paint_only = self.apply_effects_inner(&mut samples, include_culled)
+            && self.animations.compositable;
         if paint_only
             && samples.iter().any(|(id, st)| {
                 self.view.styles.get(id).is_none_or(|old| {
@@ -1616,11 +1631,17 @@ impl JsRuntime {
         Some((samples,paint_only))
     }
     pub(crate) fn needs_transform_sync_for(&self, target: Option<NodeId>) -> bool {
-        if !self.animations.dirty || self.animations.active.is_empty() {
+        if self.animations.active.is_empty() {
+            return false;
+        }
+        if !self.animations.dirty && self.animations.culled.is_empty() {
             return false;
         }
         let mut transform_targets = Vec::new();
         for &id in &self.animations.active {
+            if !self.animations.dirty && !self.animations.culled.contains(&id) {
+                continue;
+            }
             let Some(anim) = animation(self, id) else {
                 continue;
             };
@@ -1657,9 +1678,19 @@ impl JsRuntime {
         false
     }
 
-    pub(crate) fn sample_node_animation(&self, node: NodeId) -> Option<ComputedStyle> {
+    pub(crate) fn sample_node_animation_for_pseudo(
+        &self,
+        node: NodeId,
+        pseudo: i8,
+    ) -> Option<ComputedStyle> {
         let base = self.animations.underlying.get(&node)?;
+        let want_pseudo = match pseudo {
+            -1 => PseudoTarget::Before,
+            1 => PseudoTarget::After,
+            _ => PseudoTarget::None,
+        };
         let mut style = base.clone();
+        let mut matched = false;
         let time = self.now_ms();
         for &id in &self.animations.active {
             let Some(anim) = animation(self, id) else {
@@ -1668,14 +1699,18 @@ impl JsRuntime {
             let Some(e) = effect(self, anim.effect) else {
                 continue;
             };
-            if e.target != Some(node) || e.pseudo != PseudoTarget::None {
+            if e.target != Some(node) || e.pseudo != want_pseudo {
                 continue;
             }
             let Some((progress, _)) = e.timing.sample(anim.time(time)) else {
                 continue;
             };
+            matched = true;
+            let Some(dst) = want_pseudo.style_mut(&mut style) else {
+                continue;
+            };
             let ctx = UnitContext {
-                font_size: style.font_size,
+                font_size: dst.font_size,
                 viewport_w: self.viewport_size.0,
                 viewport_h: self.viewport_size.1,
                 ..Default::default()
@@ -1683,27 +1718,31 @@ impl JsRuntime {
             if let Some((key, from, to)) = &e.transition {
                 from.clone()
                     .interpolate(to.clone(), progress as f32)
-                    .apply(key, &mut style);
+                    .apply(key, dst);
             } else {
                 for (key, val) in ferrum_css::motion::sample(
                     &e.frames,
                     progress,
-                    &style,
+                    dst,
                     ctx,
                     e.interval_easing.as_deref(),
                 ) {
-                    val.apply(&key, &mut style);
+                    val.apply(&key, dst);
                 }
             }
         }
-        Some(style)
+        matched.then_some(style)
     }
 
-    fn apply_effects(&self, styles: &mut HashMap<NodeId, ComputedStyle>) -> bool {
+    fn apply_effects_inner(
+        &self,
+        styles: &mut HashMap<NodeId, ComputedStyle>,
+        include_culled: bool,
+    ) -> bool {
         let mut layers = true;
         let time = self.now_ms();
         for &id in &self.animations.active {
-            if self.animations.culled.contains(&id) {
+            if !include_culled && self.animations.culled.contains(&id) {
                 continue;
             }
             let Some(anim) = animation(self, id) else {

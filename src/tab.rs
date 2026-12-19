@@ -4851,17 +4851,67 @@ impl Tab {
                 }) {
                     return false;
                 }
-                let old_ok = self.styles.get(&nid).is_some_and(|old_st| {
-                    !old_st.transforms.active()
-                        && old_st.filters.is_none()
-                        && old_st.text_shadow.is_none()
-                        && old_st.box_shadows.is_empty()
-                });
-                old_ok
-                    && !new_st.transforms.active()
-                    && new_st.filters.is_none()
-                    && new_st.text_shadow.is_none()
-                    && new_st.box_shadows.is_empty()
+                let Some(old_st) = self.styles.get(&nid) else {
+                    return false;
+                };
+                if old_st.transforms.active()
+                    || new_st.transforms.active()
+                    || old_st.filters.is_some()
+                    || new_st.filters.is_some()
+                    || old_st.text_shadow.is_some()
+                    || new_st.text_shadow.is_some()
+                    || !old_st.box_shadows.is_empty()
+                    || !new_st.box_shadows.is_empty()
+                    || (old_st.outline_visible
+                        && old_st.outline_width + old_st.outline_offset.max(0.0) > 4.0)
+                    || (new_st.outline_visible
+                        && new_st.outline_width + new_st.outline_offset.max(0.0) > 4.0)
+                {
+                    return false;
+                }
+                let pseudo_ok =
+                    |old_p: Option<&ComputedStyle>, new_p: Option<&ComputedStyle>| -> bool {
+                        if old_p == new_p {
+                            return true;
+                        }
+                        let (Some(op), Some(np)) = (old_p, new_p) else {
+                            return false;
+                        };
+                        if op.filters.is_some()
+                            || np.filters.is_some()
+                            || !op.box_shadows.is_empty()
+                            || !np.box_shadows.is_empty()
+                            || op.position == ferrum_css::Position::Fixed
+                            || np.position == ferrum_css::Position::Fixed
+                        {
+                            return false;
+                        }
+                        tree.node_clips_pseudo_children(nid)
+                    };
+                if !pseudo_ok(
+                    old_st.before_block.as_deref(),
+                    new_st.before_block.as_deref(),
+                ) || !pseudo_ok(
+                    old_st.after_block.as_deref(),
+                    new_st.after_block.as_deref(),
+                ) {
+                    return false;
+                }
+                let affects_descendants = old_st.opacity != new_st.opacity
+                    || old_st.visibility_hidden != new_st.visibility_hidden
+                    || old_st.clip_rect != new_st.clip_rect
+                    || old_st.clip_path != new_st.clip_path
+                    || old_st.clip_inset != new_st.clip_inset
+                    || old_st.has_clip_path != new_st.has_clip_path
+                    || old_st.mix_blend_mode_non_normal != new_st.mix_blend_mode_non_normal
+                    || old_st.has_backdrop_filter != new_st.has_backdrop_filter
+                    || old_st.has_mask_image != new_st.has_mask_image
+                    || old_st.mask_image_url != new_st.mask_image_url
+                    || old_st.mask_gradients != new_st.mask_gradients;
+                if affects_descendants && !tree.node_is_leaf_or_clipped(nid) {
+                    return false;
+                }
+                true
             });
         let changed_ids: Vec<NodeId> = if localized_hover_ok {
             changed.keys().copied().collect()
@@ -11522,6 +11572,46 @@ mod scroll_blit_tests {
         assert!(
             saw_peer_before_noisy_finished,
             "round-robin budgeted worker drain must deliver second worker's message before noisy first worker drains all 64 messages"
+        );
+    }
+
+    #[test]
+    fn hover_opacity_on_unclipped_container_repaints_overflowing_child() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff;}
+            #card{position:relative;width:40px;height:40px;background:#3b82f6;opacity:1;}
+            #card:hover{opacity:0.25;}
+            #badge{position:absolute;left:100px;top:0;width:40px;height:40px;background:#ef4444;}
+        </style></head><body>
+            <div id="card"><div id="badge"></div></div>
+        </body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/hover-opacity-overflow").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 200.0, height: 100.0 };
+        let mut tab = Tab::empty(87, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(200, 100);
+        let mut ref_p = Painter::new(200, 100);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let badge_before = fast_p.pixels[20 * 200 + 120];
+        assert_eq!(badge_before, 0xFF_EF_44_44);
+
+        let _ = tab.handle_mouse_move(vp, 20.0, 20.0, Modifiers::default(), &mut fonts);
+        tab.apply_hover_styles();
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let saved = std::mem::take(&mut tab.retained_scroll_bufs);
+        tab.paint(&mut ref_p, &mut fonts, vp, false);
+        tab.retained_scroll_bufs = saved;
+        assert_eq!(
+            fast_p.pixels, ref_p.pixels,
+            "hover opacity change on unclipped container must match full repaint bit-for-bit"
+        );
+        assert_ne!(
+            fast_p.pixels[20 * 200 + 120],
+            badge_before,
+            "overflowing abspos child outside #card border box must repaint with hovered opacity"
         );
     }
 }

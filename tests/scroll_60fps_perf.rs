@@ -1623,3 +1623,71 @@ fn opacity_zero_parent_transform_still_triggers_child_intersection_observer() {
     );
     app.shutdown();
 }
+
+#[test]
+fn culled_animation_resamples_on_get_computed_style_and_bounding_rect() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;background:#ffffff;}
+        @keyframes fade { 0% { opacity: 0.1; } 100% { opacity: 0.9; } }
+        @keyframes slide { 0% { transform: translateX(0px); } 100% { transform: translateX(200px); } }
+        #wrap{opacity:0;}
+        #a{width:40px;height:40px;animation:fade 1200ms linear infinite;}
+        #a::before{content:"";display:block;width:10px;height:10px;animation:fade 1200ms linear infinite;}
+        #b{width:40px;height:40px;animation:slide 1200ms linear infinite;}
+    </style></head><body>
+        <div id="wrap"><div id="a"></div><div id="b"></div></div>
+    </body></html>"#;
+    let (mut app, mut win, vp) = open_isolated(html, 260, 200);
+    app.set_reduced_motion(ReducedMotionPreference::Off);
+    let mut fonts = FontSystem::new();
+    let mut painter = Painter::new(260, 200);
+    app.tick(&mut win);
+    app.cur_tab_mut().paint(&mut painter, &mut fonts, vp, false);
+
+    let op0: f64 = eval(&mut app, "getComputedStyle(document.getElementById('a')).opacity")
+        .parse()
+        .unwrap();
+    let pop0: f64 = eval(
+        &mut app,
+        "getComputedStyle(document.getElementById('a'), '::before').opacity",
+    )
+    .parse()
+    .unwrap();
+    let x0: f64 = eval(&mut app, "String(document.getElementById('b').getBoundingClientRect().left)")
+        .parse()
+        .unwrap();
+
+    std::thread::sleep(Duration::from_millis(160));
+    let mut storage = BrowserStorage::in_memory();
+    let _ = app.cur_tab_mut().tick_input(&mut storage);
+    assert!(
+        !app.cur_tab().js.as_ref().unwrap().animation_changed(),
+        "animations under opacity:0 parent must stay culled for painting"
+    );
+
+    let op1: f64 = eval(&mut app, "getComputedStyle(document.getElementById('a')).opacity")
+        .parse()
+        .unwrap();
+    let pop1: f64 = eval(
+        &mut app,
+        "getComputedStyle(document.getElementById('a'), '::before').opacity",
+    )
+    .parse()
+    .unwrap();
+    let x1: f64 = eval(&mut app, "String(document.getElementById('b').getBoundingClientRect().left)")
+        .parse()
+        .unwrap();
+    assert!(
+        op1 - op0 > 0.05,
+        "getComputedStyle(el).opacity must resample culled animation synchronously ({op0} -> {op1})"
+    );
+    assert!(
+        pop1 - pop0 > 0.05,
+        "getComputedStyle(el, '::before').opacity must resample culled animation synchronously ({pop0} -> {pop1})"
+    );
+    assert!(
+        x1 - x0 > 12.0,
+        "getBoundingClientRect() must resample culled transform animation synchronously ({x0} -> {x1})"
+    );
+    app.shutdown();
+}
