@@ -11308,4 +11308,107 @@ mod scroll_blit_tests {
             "inner scroll under sibling box-shadow must match fresh full paint bit-for-bit"
         );
     }
+
+    #[test]
+    fn inner_scrollport_with_stationary_abspos_descendant_skips_scroll_blit() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff;position:relative;}
+            #sc{width:160px;height:140px;overflow-y:auto;background:#ffffff;}
+            .band{height:50px;}
+            .a{background:#fde68a;}
+            .b{background:#bfdbfe;}
+            .c{background:#bbf7d0;}
+            #badge{position:absolute;left:20px;top:20px;width:40px;height:40px;background:#ef4444;}
+        </style></head><body>
+            <div id="sc">
+                <div class="band a"></div><div class="band b"></div>
+                <div class="band c"></div><div class="band a"></div>
+                <div class="band b"></div><div class="band c"></div>
+                <div id="badge"></div>
+            </div>
+        </body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/static-scroller-abspos-badge").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 200.0, height: 180.0 };
+        let mut tab = Tab::empty(83, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(200, 180);
+        let mut ref_p = Painter::new(200, 180);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+
+        let sc_id = tab.doc().unwrap().get_element_by_id("sc").unwrap();
+        assert!(
+            tab.layout
+                .as_ref()
+                .unwrap()
+                .inner_scroll_blit_spec(sc_id, 0.0, 0.0, None)
+                .is_none(),
+            "static scroller with stationary abspos descendant anchored outside scroller must reject inner_scroll_blit_spec"
+        );
+        tab.scroll_at(vp, 80.0, 80.0, 0.0, 45.0);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let saved = std::mem::take(&mut tab.retained_scroll_bufs);
+        tab.paint(&mut ref_p, &mut fonts, vp, false);
+        tab.retained_scroll_bufs = saved;
+        assert_eq!(
+            fast_p.pixels, ref_p.pixels,
+            "inner scroll under stationary abspos descendant must match fresh full paint bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn fetch_response_progresses_during_sustained_scroll_with_busy_raf() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;height:4000px;background:#fff;}
+        </style></head><body>
+            <script>
+                window.__fetched = '';
+                window.__rafs = 0;
+                function spinRaf() {
+                    window.__rafs++;
+                    const t0 = performance.now();
+                    while (performance.now() - t0 < 4.5) {}
+                    requestAnimationFrame(spinRaf);
+                }
+                requestAnimationFrame(spinRaf);
+                const u = URL.createObjectURL(new Blob(['fetch-ok'], { type: 'text/plain' }));
+                fetch(u).then(r => r.text()).then(t => { window.__fetched = t; });
+            </script>
+        </body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/busy-raf-fetch").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 400.0, height: 300.0 };
+        let mut tab = Tab::empty(84, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        tab.ensure_layout(&mut fonts);
+
+        let read_str = |tab: &mut Tab, expr: &str| -> String {
+            let js = tab.js.as_mut().unwrap();
+            let v = js.eval_script(expr).unwrap();
+            js.val_to_string(&v)
+        };
+        let start = std::time::Instant::now();
+        let mut i = 0usize;
+        while start.elapsed() < std::time::Duration::from_secs(3) {
+            let dy = if i % 2 == 0 { 40.0 } else { -20.0 };
+            i += 1;
+            tab.scroll_at(vp, 100.0, 100.0, 0.0, dy);
+            let _ = tab.tick_input(&mut storage);
+            if read_str(&mut tab, "window.__fetched") == "fetch-ok" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            read_str(&mut tab, "window.__fetched"),
+            "fetch-ok",
+            "fetch() response must complete during sustained scroll ticks even when recurring rAF exceeds 4ms"
+        );
+        let rafs: usize = read_str(&mut tab, "String(window.__rafs)").parse().unwrap();
+        assert!(rafs >= 1, "busy rAF should have executed during the scroll loop");
+    }
 }

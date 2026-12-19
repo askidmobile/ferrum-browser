@@ -968,16 +968,29 @@ impl LayoutTree {
             width: x1 - x0,
             height: y1 - y0,
         };
-        // Verify no non-fixed, non-sticky, non-descendant layer paints above this
-        // scrollport and overlaps its interior (fixed/sticky overlays are handled
+        // Verify no non-fixed, non-sticky layer that does NOT scroll with this
+        // container (including higher-z siblings AND stationary `position: absolute`
+        // descendants whose containing block lies outside this scroller) paints above
+        // this scrollport and overlaps its interior (fixed/sticky overlays are handled
         // separately via `fixed_sticky_rects`).
         let mut seen_self = false;
-        let is_descendant = |mut cand: usize| -> bool {
-            while let Some(p) = self.static_nodes[cand].parent {
-                if p == index {
-                    return true;
+        let scrolls_with_index = |mut cand: usize| -> bool {
+            while cand != index {
+                let csn = &self.static_nodes[cand];
+                if csn.is_top_layer || csn.node_is_fixed {
+                    return false;
                 }
-                cand = p;
+                let next = match csn.position {
+                    Position::Fixed => csn.fixed_cb,
+                    Position::Absolute => csn.abs_cb,
+                    _ => csn.parent,
+                };
+                match next {
+                    Some(p) if p == index => return true,
+                    Some(p) if p < index => return false,
+                    Some(p) => cand = p,
+                    None => return false,
+                }
             }
             false
         };
@@ -992,7 +1005,7 @@ impl LayoutTree {
             }
             let sit = placed.item(si);
             let ssn = &self.static_nodes[si];
-            if sit.fixed || ssn.position == Position::Sticky || is_descendant(si) {
+            if sit.fixed || ssn.position == Position::Sticky || scrolls_with_index(si) {
                 continue;
             }
             let sln = placed.node(si);

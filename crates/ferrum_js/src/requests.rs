@@ -524,7 +524,8 @@ pub(crate) fn drain(rt: &mut JsRuntime) -> bool {
         })
         .collect();
     for (id, timeout) in check {
-        if crate::interrupt::requested()
+        if rt.agent_checkpoint_pending()
+            || crate::interrupt::requested()
             || crate::interrupt::yield_requested()
             || (changed && rt.scroll_deadline.is_some_and(|d| rt.now_ms() >= d))
         {
@@ -544,7 +545,8 @@ pub(crate) fn drain(rt: &mut JsRuntime) -> bool {
     }
     // Bound script callbacks per tick, including those that enqueue another request.
     for _ in 0..MAX_RUNNING_TOTAL {
-        if crate::interrupt::requested()
+        if rt.agent_checkpoint_pending()
+            || crate::interrupt::requested()
             || crate::interrupt::yield_requested()
             || (changed && rt.scroll_deadline.is_some_and(|d| rt.now_ms() >= d))
         {
