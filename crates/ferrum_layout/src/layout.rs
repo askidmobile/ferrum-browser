@@ -151,6 +151,9 @@ struct LayoutSession<'a, 'b> {
     /// non-block-container in-flow child, preventing subsequent siblings from
     /// inheriting ancestor `::first-line` / `::first-letter`.
     consumed_first_line: bool,
+    /// True if any text run in the built tree received `::first-line` or
+    /// `::first-letter` styling (enables O(1) fast-path skip in paint-only updates).
+    has_typographic_pseudo_runs: bool,
 }
 
 /// Relative to the formatting parent's content box. The parent can still
@@ -222,6 +225,7 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
         depth: 0,
         pending_typo: None,
         consumed_first_line: false,
+        has_typographic_pseudo_runs: false,
     };
 
     let mut root_box = LayoutNode::new(Some(root_dom), root_style);
@@ -235,6 +239,7 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
     let viewport = Rect { x: 0.0, y: 0.0, width: vw, height: vh };
     place_visual_box(&mut root_box, viewport, (0.,0.));
     layout_positioned(&mut session, &mut root_box, viewport, None);
+    let has_typographic_pseudo_runs = session.has_typographic_pseudo_runs;
     let mut node_bounds = HashMap::new();
     let mut max_y = vh;
     record_bounds(&mut root_box, &mut node_bounds, &mut max_y, false, None);
@@ -259,6 +264,7 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
         viewport_height: vh,
         content_height: max_y,
         node_bounds,
+        has_typographic_pseudo_runs,
     }
 }
 
@@ -382,9 +388,30 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         && old.filters == new.filters
         && old.first_letter == new.first_letter
         && old.first_line == new.first_line
+        && ((old.first_letter.is_none() && old.first_line.is_none()) || old == new)
 }
 
 impl LayoutTree {
+    /// Returns `true` when any changed node styles a text run carrying
+    /// `::first-line` or `::first-letter` overrides (requiring relayout so
+    /// paint-only updates neither drop nor leave stale typographic pseudo styles).
+    pub fn affects_typographic_pseudo_runs(&self, changed: &HashMap<NodeId, ComputedStyle>) -> bool {
+        if !self.has_typographic_pseudo_runs || changed.is_empty() {
+            return false;
+        }
+        fn visit(node: &LayoutNode, changed: &HashMap<NodeId, ComputedStyle>) -> bool {
+            if node
+                .text_runs
+                .iter()
+                .any(|run| run.has_typographic_pseudo && changed.contains_key(&run.style_node))
+            {
+                return true;
+            }
+            node.children.iter().any(|c| visit(c, changed))
+        }
+        visit(&self.root, changed)
+    }
+
     /// Apply paint-only style updates (e.g. `:hover` color/background/underline/opacity)
     /// directly onto the existing `LayoutTree` without running layout.
     pub fn update_paint_styles(&mut self, changed: &HashMap<NodeId, ComputedStyle>) {
@@ -422,6 +449,9 @@ impl LayoutTree {
                 }
             }
             for run in &mut node.text_runs {
+                if run.has_typographic_pseudo {
+                    continue;
+                }
                 if let Some(st) = changed.get(&run.style_node) {
                     let bg_changed = run.style.background_color != st.background_color;
                     // Preserve the line-resolved bidi direction assigned during layout.
@@ -2939,6 +2969,7 @@ fn layout_positioned(
                     text: ap.content.clone(),
                     inline_bg: None,
                     space_before: false,
+                    has_typographic_pseudo: false,
                 });
                 ln.children.push(pnode);
             }
@@ -3065,6 +3096,7 @@ fn place_oof_pseudo_blocks(
                     text: text.to_owned(),
                     inline_bg: None,
                     space_before: false,
+                    has_typographic_pseudo: false,
                 });
             }
             if before && insert_before_at_front {
@@ -5429,6 +5461,7 @@ fn layout_inline_atoms_ex(
         atom: InlineAtom,
         space_before: bool,
         rtl_level: bool,
+        has_typographic_pseudo: bool,
     }
 
     let align = parent.style.text_align.physical(parent.style.direction_rtl);
@@ -5715,6 +5748,7 @@ fn layout_inline_atoms_ex(
                 } else {
                     pending_space.max(eff_lead)
                 };
+                let mut fl_applied = false;
                 if !no_break_before && !cur_line.is_empty() && pen_x + sp + eff_w > area.2 + 0.5 {
                     finish_line(
                         &floats,
@@ -5739,6 +5773,8 @@ fn layout_inline_atoms_ex(
                         width = cw_word;
                         ascent = casc;
                         line_h = clh;
+                        fl_applied = true;
+                        ctx.has_typographic_pseudo_runs = true;
                     }
                 }
                 pending_space = 0.0;
@@ -5862,6 +5898,10 @@ fn layout_inline_atoms_ex(
                                 pos_cb,
                                 f_fit,
                             );
+                            for r in &mut fbox.text_runs {
+                                r.has_typographic_pseudo = true;
+                            }
+                            ctx.has_typographic_pseudo_runs = true;
                             let fmb = fbox.dims.margin_box();
                             let (fy, band_x, band_w) = float_band(&floats, area.0, fmb.width);
                             let target_x = if float_style.float == FloatMode::Left {
@@ -5928,6 +5968,7 @@ fn layout_inline_atoms_ex(
                             }
                             let first_x = pen_x;
                             pen_x += first_w;
+                            ctx.has_typographic_pseudo_runs = true;
                             cur_line.push(PlacedItem {
                                 x_rel: first_x,
                                 vertical: first_vert,
@@ -5947,6 +5988,7 @@ fn layout_inline_atoms_ex(
                                 },
                                 space_before: had_space,
                                 rtl_level: false,
+                                has_typographic_pseudo: true,
                             });
                             if split_at < text.len() {
                                 let rest_text = text[split_at..].to_owned();
@@ -5983,6 +6025,7 @@ fn layout_inline_atoms_ex(
                                     },
                                     space_before: false,
                                     rtl_level: false,
+                                    has_typographic_pseudo: fl_applied,
                                 });
                             }
                             continue;
@@ -6025,6 +6068,7 @@ fn layout_inline_atoms_ex(
                     },
                     space_before: had_space,
                     rtl_level: false,
+                    has_typographic_pseudo: fl_applied,
                 });
             }
             InlineAtom::AtomicBox { node: b, outer_ws } => {
@@ -6072,6 +6116,7 @@ fn layout_inline_atoms_ex(
                     atom: InlineAtom::AtomicBox { node: b, outer_ws },
                     space_before: had_space,
                     rtl_level: false,
+                    has_typographic_pseudo: false,
                 });
             }
         }
@@ -6384,6 +6429,7 @@ fn layout_inline_atoms_ex(
                                 },
                                 space_before: if pi == 0 { placed.space_before } else { false },
                                 rtl_level: false,
+                                has_typographic_pseudo: placed.has_typographic_pseudo,
                             });
                             resolved_items.push((if pi == 0 { sp.gap_before } else { None }, lvl));
                             cursor_x += pw;
@@ -6716,6 +6762,7 @@ fn layout_inline_atoms_ex(
                         text,
                         inline_bg,
                         space_before: placed.space_before,
+                        has_typographic_pseudo: placed.has_typographic_pseudo,
                     });
                 }
                 InlineAtom::AtomicBox { node: mut abox, .. } => {
@@ -8792,5 +8839,119 @@ mod overlay_and_scroll_tests {
 
         // #p5: `text-transform: capitalize` on `ßmno` with `::first-letter { text-transform: none }` -> `ß` + `mno`.
         assert!(texts.contains(&"mno"), "expected lowercase 'mno' tail, got {texts:?}");
+    }
+
+    #[test]
+    fn paint_only_update_preserves_typographic_pseudo_styles() {
+        let doc = parse_html(
+            r#"<p id="p"><span id="s">hello</span> world</p>
+               <p id="fl">Drop cap</p>
+               <div id="other">plain</div>"#,
+        );
+        let sheet = parse_stylesheet(
+            "body{margin:0;color:black;font:16px/20px monospace}
+             #p{width:300px}
+             #p::first-line{font-size:32px;line-height:40px;color:red}
+             #p:hover{background:yellow}
+             #s:hover{background:cyan}
+             #fl::first-letter{color:green;font-size:28px}
+             #fl:hover{background:yellow}
+             #other:hover{color:blue}",
+        );
+        let vp = MediaViewport {
+            width: 400.0,
+            height: 300.0,
+            ..Default::default()
+        };
+        let p_id = doc.get_element_by_id("p").unwrap();
+        let s_id = doc.get_element_by_id("s").unwrap();
+        let fl_id = doc.get_element_by_id("fl").unwrap();
+        let other_id = doc.get_element_by_id("other").unwrap();
+
+        let base = compute_styles(&doc, &[sheet.clone()], vp, &InteractionState::default());
+        let mut fonts = FontSystem::new();
+        let mut tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &base,
+            fonts: &mut fonts,
+            images: &HashMap::new(),
+            viewport_w: 400.0,
+            viewport_h: 300.0,
+        });
+
+        // 1. Hovering `#p` (changes only background on a `::first-line` block) must NOT
+        //    qualify for `is_paint_only_change`, while an unchanged clone still does.
+        let hover_p = compute_styles(
+            &doc,
+            &[sheet.clone()],
+            vp,
+            &InteractionState {
+                hovered: std::collections::HashSet::from([p_id]),
+                ..Default::default()
+            },
+        );
+        assert!(is_paint_only_change(&base[&p_id], &base[&p_id].clone()));
+        assert!(!is_paint_only_change(&base[&p_id], &hover_p[&p_id]));
+
+        // 2. Hovering `#fl` (non-floated `::first-letter`) also requires relayout.
+        let hover_fl = compute_styles(
+            &doc,
+            &[sheet.clone()],
+            vp,
+            &InteractionState {
+                hovered: std::collections::HashSet::from([fl_id]),
+                ..Default::default()
+            },
+        );
+        assert!(!is_paint_only_change(&base[&fl_id], &hover_fl[&fl_id]));
+
+        // 3. Hovering descendant `#s` inside `#p::first-line` is caught by
+        //    `affects_typographic_pseudo_runs`, while unrelated `#other` is not.
+        let hover_s = compute_styles(
+            &doc,
+            &[sheet.clone()],
+            vp,
+            &InteractionState {
+                hovered: std::collections::HashSet::from([s_id]),
+                ..Default::default()
+            },
+        );
+        let changed_s = HashMap::from([(s_id, hover_s[&s_id].clone())]);
+        assert!(tree.affects_typographic_pseudo_runs(&changed_s));
+        let hover_other = compute_styles(
+            &doc,
+            &[sheet],
+            vp,
+            &InteractionState {
+                hovered: std::collections::HashSet::from([other_id]),
+                ..Default::default()
+            },
+        );
+        let changed_other = HashMap::from([(other_id, hover_other[&other_id].clone())]);
+        assert!(!tree.affects_typographic_pseudo_runs(&changed_other));
+
+        // 4. Even if `update_paint_styles` is called directly, runs with typographic pseudo
+        //    overrides keep their `::first-line` / `::first-letter` styles intact.
+        let direct = HashMap::from([
+            (p_id, hover_p[&p_id].clone()),
+            (s_id, hover_s[&s_id].clone()),
+            (fl_id, hover_fl[&fl_id].clone()),
+        ]);
+        tree.update_paint_styles(&direct);
+        fn collect_runs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a TextRun>) {
+            out.extend(node.text_runs.iter());
+            for ch in &node.children {
+                collect_runs(ch, out);
+            }
+        }
+        let mut runs = Vec::new();
+        collect_runs(&tree.root, &mut runs);
+        let world = runs.iter().find(|r| r.text == "world").expect("world run");
+        assert_eq!(world.style.color, ferrum_css::CssColor::rgb(255, 0, 0));
+        assert_eq!(world.style.font_size, 32.0);
+        assert_eq!(world.style.line_height, 40.0);
+        let d = runs.iter().find(|r| r.text == "D").expect("D first-letter run");
+        assert_eq!(d.style.color, ferrum_css::CssColor::rgb(0, 128, 0));
+        assert_eq!(d.style.font_size, 28.0);
     }
 }

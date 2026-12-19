@@ -2671,7 +2671,7 @@ fn extract_presentational_attrs(el: &ferrum_html::ElementData) -> Vec<Declaratio
 
     if el.namespace == ferrum_html::Namespace::Svg {
         for name in [
-            "fill", "stroke", "color", "opacity", "fill-opacity", "stroke-opacity",
+            "display", "fill", "stroke", "color", "opacity", "fill-opacity", "stroke-opacity",
             "stroke-width", "stroke-linecap", "stroke-dashoffset", "stroke-dasharray", "fill-rule",
             "text-anchor", "dominant-baseline", "pointer-events", "overflow",
         ] {

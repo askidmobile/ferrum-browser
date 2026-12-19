@@ -984,6 +984,7 @@ impl JsRuntime {
             .filter(|&(n, old_d)| styles.get(&n).is_some_and(|s| s.display != old_d))
             .collect();
         if !display_changed.is_empty() {
+            self.animations.compositable = false;
             display_changed.sort_by_key(|&(n, _)| flat_depth_of(&self.doc, n));
             let vp = ferrum_css::MediaViewport {
                 width: self.viewport_size.0,
@@ -991,15 +992,34 @@ impl JsRuntime {
                 dark_mode: self.dark_mode,
                 reduced_motion: self.reduced_motion,
             };
-            let active_targets: Vec<NodeId> =
-                self.animations.underlying.keys().copied().collect();
-            for (n, old_disp) in display_changed {
+            // Collect all active animation targets directly from `self.animations.active`
+            // (including descendants that lacked styles prior to subtree materialization when
+            // a `display: none` ancestor is revealed by a display animation).
+            let mut active_targets: Vec<NodeId> = Vec::new();
+            let mut seen_targets = std::collections::HashSet::new();
+            for &id in &self.animations.active {
+                if let Some(target) = animation(self, id)
+                    .and_then(|a| effect(self, a.effect))
+                    .and_then(|e| e.target)
+                    && seen_targets.insert(target)
+                {
+                    active_targets.push(target);
+                }
+            }
+            active_targets.sort_by_key(|&n| flat_depth_of(&self.doc, n));
+
+            let mut queue: std::collections::VecDeque<(NodeId, ferrum_css::Display)> =
+                display_changed.into_iter().collect();
+            let mut expanded: HashMap<NodeId, ferrum_css::Display> = HashMap::new();
+            while let Some((n, old_disp)) = queue.pop_front() {
                 let doc_root = self.doc.tree_root(n);
                 ferrum_css::style::adjust_box_for_node(&self.doc, doc_root, n, vp, styles);
                 let new_disp = styles
                     .get(&n)
                     .map_or(ferrum_css::Display::None, |s| s.display);
-                if display_subtree_context_changed(old_disp, new_disp) {
+                if display_subtree_context_changed(old_disp, new_disp)
+                    && expanded.insert(n, new_disp) != Some(new_disp)
+                {
                     ferrum_css::style::compute_subtree_styles(
                         &self.doc,
                         doc_root,
@@ -1009,12 +1029,15 @@ impl JsRuntime {
                         &self.view.sources.interaction,
                         styles,
                     );
-                    // Preserve active animations targeting descendants inside the recomputed subtree.
+                    // Sample active animations targeting descendants inside the recomputed
+                    // subtree, including newly materialized descendants of revealed parents.
                     for &desc in &active_targets {
-                        if desc != n && is_flat_descendant_of(&self.doc, n, desc) {
-                            if let Some(fresh) = styles.get(&desc).cloned() {
-                                self.animations.underlying.insert(desc, fresh);
-                            }
+                        if desc != n
+                            && is_flat_descendant_of(&self.doc, n, desc)
+                            && let Some(fresh) = styles.get(&desc).cloned()
+                        {
+                            let desc_old_disp = fresh.display;
+                            self.animations.underlying.insert(desc, fresh);
                             self.apply_effects_for_node(desc, styles);
                             ferrum_css::style::adjust_box_for_node(
                                 &self.doc,
@@ -1023,6 +1046,14 @@ impl JsRuntime {
                                 vp,
                                 styles,
                             );
+                            let desc_new_disp = styles
+                                .get(&desc)
+                                .map_or(ferrum_css::Display::None, |s| s.display);
+                            if desc_new_disp != desc_old_disp
+                                && display_subtree_context_changed(desc_old_disp, desc_new_disp)
+                            {
+                                queue.push_back((desc, desc_old_disp));
+                            }
                         }
                     }
                     if !self.animations.mirrored.is_empty() {
@@ -1034,15 +1065,27 @@ impl JsRuntime {
                             .cloned()
                             .collect();
                         if !sub_mirrored.is_empty() {
+                            let pre_mirror: Vec<(NodeId, ferrum_css::Display)> = sub_mirrored
+                                .iter()
+                                .filter_map(|m| styles.get(&m.target).map(|s| (m.target, s.display)))
+                                .collect();
                             apply_mirrored_list(&sub_mirrored, self.viewport_size, styles);
-                            for m in &sub_mirrored {
+                            for (target, m_old_disp) in pre_mirror {
                                 ferrum_css::style::adjust_box_for_node(
                                     &self.doc,
-                                    self.doc.tree_root(m.target),
-                                    m.target,
+                                    self.doc.tree_root(target),
+                                    target,
                                     vp,
                                     styles,
                                 );
+                                let m_new_disp = styles
+                                    .get(&target)
+                                    .map_or(ferrum_css::Display::None, |s| s.display);
+                                if m_new_disp != m_old_disp
+                                    && display_subtree_context_changed(m_old_disp, m_new_disp)
+                                {
+                                    queue.push_back((target, m_old_disp));
+                                }
                             }
                         }
                     }

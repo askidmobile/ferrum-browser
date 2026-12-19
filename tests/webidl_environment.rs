@@ -1342,4 +1342,48 @@ fn css_supports_compat_mode_svg_dompoint_and_discrete_display_transitions() {
     assert_eq!(anim_styles[&s2_id].display, ferrum_css::Display::Inline);
     // `animation_sample()` must yield `None` when `display` is animated so `Tab` runs full subtree adjustment.
     assert!(anim_rt.animation_sample().is_none());
+
+    // 6. Revealing a `display: none` ancestor via Web Animation must sample active animations
+    //    on newly materialized descendants (even nested revealed subtrees that lacked initial styles).
+    let mut rev_rt = JsRuntime::new(
+        parse_html(
+            "<!doctype html><div id='outer' style='display:none'><div id='mid' style='display:none'><div id='leaf' style='opacity:1'>hi</div></div><div id='child' style='opacity:1'>ok</div></div>",
+        ),
+        Url::parse("https://event.test/").unwrap(),
+        HttpClient::new(),
+    );
+    let outer_id = rev_rt.doc.get_element_by_id("outer").unwrap();
+    let mid_id = rev_rt.doc.get_element_by_id("mid").unwrap();
+    let child_id = rev_rt.doc.get_element_by_id("child").unwrap();
+    let leaf_id = rev_rt.doc.get_element_by_id("leaf").unwrap();
+    let rev_init = ferrum_css::compute_styles(&rev_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    assert_eq!(rev_init[&outer_id].display, ferrum_css::Display::None);
+    assert!(!rev_init.contains_key(&child_id), "initial display:none cascade omits descendant");
+    assert!(!rev_init.contains_key(&leaf_id), "initial display:none cascade omits grandchild");
+    rev_rt.view.styles = rev_init.into();
+    eval(
+        &mut rev_rt,
+        "document.getElementById('outer').animate([{display:'block'},{display:'block'}], {duration:1000, fill:'forwards'});
+         document.getElementById('child').animate([{opacity:0.25},{opacity:0.25}], {duration:1000, fill:'forwards'});
+         document.getElementById('mid').animate([{display:'block'},{display:'block'}], {duration:1000, fill:'forwards'});
+         document.getElementById('leaf').animate([{opacity:0.4},{opacity:0.4}], {duration:1000, fill:'forwards'});",
+    );
+    let mut rev_styles = ferrum_css::compute_styles(&rev_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    rev_rt.sample_animations(&mut rev_styles, &[]);
+    assert_eq!(rev_styles[&outer_id].display, ferrum_css::Display::Block);
+    assert_eq!(rev_styles[&mid_id].display, ferrum_css::Display::Block);
+    assert!(
+        (rev_styles[&child_id].opacity - 0.25).abs() < 0.01,
+        "newly materialized child animation must be sampled, got opacity={}",
+        rev_styles[&child_id].opacity
+    );
+    assert!(
+        (rev_styles[&leaf_id].opacity - 0.4).abs() < 0.01,
+        "nested newly materialized leaf animation must be sampled, got opacity={}",
+        rev_styles[&leaf_id].opacity
+    );
+    assert_eq!(
+        eval(&mut rev_rt, "getComputedStyle(document.getElementById('child')).opacity + ',' + getComputedStyle(document.getElementById('leaf')).opacity"),
+        "0.25,0.4"
+    );
 }

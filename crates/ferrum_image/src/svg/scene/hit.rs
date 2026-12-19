@@ -1146,4 +1146,49 @@ mod tests {
         assert_eq!(pos.len(), 2);
         assert!((pos[0].0 - 30.0).abs() < 0.01 && (pos[0].1 - 55.0).abs() < 0.01);
     }
+
+    #[test]
+    fn svg_display_none_presentation_attr_cascades_and_excludes_pointer_events_all_hits() {
+        let doc = parse_html(
+            r##"
+            <svg id="s" viewBox="0 0 120 60">
+                <rect id="below" x="0" y="0" width="40" height="40" fill="#00ff00"/>
+                <rect id="hidden_all" display="none" pointer-events="all" x="0" y="0" width="40" height="40" fill="#ff0000"/>
+                <rect id="revealed" display="none" pointer-events="all" x="60" y="0" width="40" height="40" fill="#0000ff"/>
+            </svg>
+            "##,
+        );
+        let sheet = ferrum_css::parse_stylesheet("#revealed { display: inline; }");
+        let styles = ferrum_css::compute_styles(
+            &doc,
+            &[sheet],
+            ferrum_css::MediaViewport::default(),
+            &ferrum_css::InteractionState::default(),
+        );
+        let hidden_id = doc.get_element_by_id("hidden_all").unwrap();
+        let revealed_id = doc.get_element_by_id("revealed").unwrap();
+        assert_eq!(styles[&hidden_id].display, ferrum_css::Display::None);
+        assert_eq!(styles[&revealed_id].display, ferrum_css::Display::Inline);
+
+        let root = doc.get_element_by_id("s").unwrap();
+        let mut svg = InlineSvg::new(&doc, &styles);
+        let img = svg.image(root, 120, 60, [0, 0, 0, 255]).unwrap();
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let off = ((y * 120 + x) * 4) as usize;
+            [img.data[off], img.data[off + 1], img.data[off + 2], img.data[off + 3]]
+        };
+
+        // `<rect display="none" pointer-events="all">` must neither paint nor intercept clicks over `#below`.
+        assert_eq!(px(20, 20), [0, 255, 0, 255]);
+        assert_eq!(
+            svg.hit_test(root, 120.0, 60.0, 20.0, 20.0),
+            doc.get_element_by_id("below")
+        );
+        // Author CSS `#revealed { display: inline }` overrides `display="none"` presentation attr.
+        assert_eq!(px(80, 20), [0, 0, 255, 255]);
+        assert_eq!(
+            svg.hit_test(root, 120.0, 60.0, 80.0, 20.0),
+            Some(revealed_id)
+        );
+    }
 }
