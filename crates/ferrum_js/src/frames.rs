@@ -97,6 +97,7 @@ pub enum ChildTarget {
     ParentWindow,
     Sibling(NodeId),
     TopChild(NodeId),
+    RemotePath(FramePath),
 }
 
 /// Pure-data entry describing one connected child `<iframe>` in an ancestor document.
@@ -105,7 +106,7 @@ pub struct FrameEntry {
     pub node_id: NodeId,
     pub name: String,
     pub target: ChildTarget,
-    pub child_count: usize,
+    pub children: Vec<FrameEntry>,
 }
 
 /// Remote browsing-context navigation request queued by a `WindowProxy` / `Location`
@@ -163,6 +164,7 @@ pub struct FrameState {
     pub host_managed: bool,
     pub waiting: usize,
     pub depth: usize,
+    pub self_path: FramePath,
     pub parent_path: FramePath,
     pub grandparent_path: FramePath,
     pub frame_name: String,
@@ -170,7 +172,7 @@ pub struct FrameState {
     pub parent_frames: Vec<FrameEntry>,
     pub top_frames: Vec<FrameEntry>,
     pub parent_frames_synced: bool,
-    pub child_frame_counts: HashMap<NodeId, usize>,
+    pub child_frame_entries: HashMap<NodeId, Vec<FrameEntry>>,
     pub child_frame_names: HashMap<NodeId, String>,
     pub name_updates: HashMap<NodeId, String>,
     pub(crate) parent_frame_node: Option<NodeId>,
@@ -931,7 +933,33 @@ fn resolve_child_target(rt: &mut JsRuntime, target: &ChildTarget) -> JsVal {
         ChildTarget::ParentWindow => proxy(rt, Endpoint::Parent),
         ChildTarget::Sibling(nid) => proxy(rt, Endpoint::Sibling(nid)),
         ChildTarget::TopChild(nid) => proxy(rt, Endpoint::TopChild(nid)),
+        ChildTarget::RemotePath(path) => {
+            if rt.frames.depth > 0 && path == rt.frames.self_path {
+                JsVal::Object(rt.global_obj)
+            } else if rt.frames.depth > 1 && path == rt.frames.parent_path {
+                proxy(rt, Endpoint::Parent)
+            } else if rt.frames.depth == 0 && path.len == 1 {
+                proxy(rt, Endpoint::Child(path.nodes[0]))
+            } else if rt.frames.depth == 1 && path.len == 1 {
+                proxy(rt, Endpoint::Sibling(path.nodes[0]))
+            } else if path.len == 1 {
+                proxy(rt, Endpoint::TopChild(path.nodes[0]))
+            } else {
+                proxy(rt, Endpoint::RemotePath(path))
+            }
+        }
     }
+}
+
+fn find_entry_by_path(mut list: &[FrameEntry], path: FramePath) -> Option<&FrameEntry> {
+    let mut found: Option<&FrameEntry> = None;
+    for i in 0..usize::from(path.len) {
+        let nid = path.nodes[i];
+        let entry = list.iter().find(|e| e.node_id == nid)?;
+        found = Some(entry);
+        list = &entry.children;
+    }
+    found
 }
 
 fn ancestor_frame_list(rt: &JsRuntime, ep: Endpoint) -> Option<&[FrameEntry]> {
@@ -942,6 +970,43 @@ fn ancestor_frame_list(rt: &JsRuntime, ep: Endpoint) -> Option<&[FrameEntry]> {
                 Some(&rt.frames.parent_frames)
             } else {
                 Some(&rt.frames.top_frames)
+            }
+        }
+        Endpoint::Sibling(nid) => rt
+            .frames
+            .parent_frames
+            .iter()
+            .find(|e| matches!(e.target, ChildTarget::Sibling(n) if n == nid))
+            .map(|e| e.children.as_slice()),
+        Endpoint::TopChild(nid) => {
+            let list = if rt.frames.depth <= 1 {
+                &rt.frames.parent_frames
+            } else {
+                &rt.frames.top_frames
+            };
+            list.iter()
+                .find(|e| e.node_id == nid)
+                .map(|e| e.children.as_slice())
+        }
+        Endpoint::RemotePath(path) => {
+            if rt.frames.depth == 0 {
+                if path.len == 0 {
+                    return None;
+                }
+                let first = rt.frames.child_frame_entries.get(&path.nodes[0])?;
+                if path.len == 1 {
+                    return Some(first.as_slice());
+                }
+                let mut rest = path;
+                rest.pop_front();
+                find_entry_by_path(first, rest).map(|e| e.children.as_slice())
+            } else {
+                let root_list = if rt.frames.depth <= 1 {
+                    &rt.frames.parent_frames
+                } else {
+                    &rt.frames.top_frames
+                };
+                find_entry_by_path(root_list, path).map(|e| e.children.as_slice())
             }
         }
         _ => None,
@@ -976,6 +1041,30 @@ fn remote_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
                             .top_frames
                             .iter()
                             .any(|e| matches!(e.target, ChildTarget::TopChild(n) if n == nid))
+                }
+                Endpoint::RemotePath(path) => {
+                    if rt.frames.depth == 0 {
+                        if path.len == 0 {
+                            false
+                        } else if let Some(first) = rt.frames.child_frame_entries.get(&path.nodes[0]) {
+                            if path.len == 1 {
+                                false
+                            } else {
+                                let mut rest = path;
+                                rest.pop_front();
+                                find_entry_by_path(first, rest).is_none()
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        let root_list = if rt.frames.depth <= 1 {
+                            &rt.frames.parent_frames
+                        } else {
+                            &rt.frames.top_frames
+                        };
+                        rt.frames.parent_frames_synced && find_entry_by_path(root_list, path).is_none()
+                    }
                 }
                 _ => false,
             };
@@ -1027,6 +1116,10 @@ fn remote_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
                         let parent_path = path.parent_prefix().unwrap();
                         if rt.frames.depth == 0 && parent_path.len == 1 {
                             proxy(rt, Endpoint::Child(parent_path.nodes[0]))
+                        } else if rt.frames.depth > 0 && parent_path == rt.frames.self_path {
+                            JsVal::Object(rt.global_obj)
+                        } else if rt.frames.depth == 1 && parent_path.len == 1 {
+                            proxy(rt, Endpoint::Sibling(parent_path.nodes[0]))
                         } else if rt.frames.depth > 1 && parent_path == rt.frames.parent_path {
                             proxy(rt, Endpoint::Parent)
                         } else if parent_path.len == 1 {
@@ -1040,29 +1133,7 @@ fn remote_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
             });
         }
         "length" => {
-            let len = match ep {
-                Endpoint::Parent => rt.frames.parent_frames.len(),
-                Endpoint::Top => {
-                    if rt.frames.depth <= 1 {
-                        rt.frames.parent_frames.len()
-                    } else {
-                        rt.frames.top_frames.len()
-                    }
-                }
-                Endpoint::Sibling(nid) => rt
-                    .frames
-                    .parent_frames
-                    .iter()
-                    .find(|e| matches!(e.target, ChildTarget::Sibling(n) if n == nid))
-                    .map_or(0, |e| e.child_count),
-                Endpoint::TopChild(nid) => rt
-                    .frames
-                    .top_frames
-                    .iter()
-                    .find(|e| matches!(e.target, ChildTarget::TopChild(n) if n == nid))
-                    .map_or(0, |e| e.child_count),
-                _ => 0,
-            };
+            let len = ancestor_frame_list(rt, ep).map_or(0, |l| l.len());
             return Ok(JsVal::Number(len as f64));
         }
         _ => {}
@@ -1720,32 +1791,57 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
         "focus" => return cached_method(rt, handler, "__focus", "focus", window_focus_proxy),
         "blur" => return cached_method(rt, handler, "__blur", "blur", window_blur_proxy),
         "length" => {
-            let len = rt.frames.child_frame_counts.get(&frame).copied().unwrap_or(0);
+            let len = rt
+                .frames
+                .child_frame_entries
+                .get(&frame)
+                .map_or(0, Vec::len);
             return Ok(JsVal::Number(len as f64));
         }
         "location" => return child_location_proxy(rt, frame, handler),
-        _ if restricted => {
-            if is_cross_origin_fallback_key(&key) {
-                return Ok(JsVal::Undefined);
-            }
-            return Err(security_error(rt));
-        }
-        "document" => {
-            let sub = if let Some(&doc) = rt.iframe_docs.get(&frame) {
-                doc
-            } else {
-                let doc = create_blank_html_subdoc(rt, "");
-                rt.iframe_docs.insert(frame, doc);
-                doc
-            };
-            let doc_val = wrap_sub_document(rt, sub);
-            if let JsVal::Object(doc_obj) = doc_val {
-                rt.set_prop_raw(doc_obj, "defaultView", proxy_val);
-                return Ok(JsVal::Object(doc_obj));
-            }
-            return Ok(doc_val);
-        }
         _ => {}
+    }
+    if let Some(idx) = crate::vm::array::index(&key)
+        && let Some(target) = rt
+            .frames
+            .child_frame_entries
+            .get(&frame)
+            .and_then(|list| list.get(idx))
+            .map(|e| e.target.clone())
+    {
+        return Ok(resolve_child_target(rt, &target));
+    }
+    if restricted {
+        if is_cross_origin_fallback_key(&key) {
+            return Ok(JsVal::Undefined);
+        }
+        if !key.is_empty()
+            && !key.starts_with("@@")
+            && let Some(target) = rt
+                .frames
+                .child_frame_entries
+                .get(&frame)
+                .and_then(|list| list.iter().find(|e| e.name == key))
+                .map(|e| e.target.clone())
+        {
+            return Ok(resolve_child_target(rt, &target));
+        }
+        return Err(security_error(rt));
+    }
+    if key == "document" {
+        let sub = if let Some(&doc) = rt.iframe_docs.get(&frame) {
+            doc
+        } else {
+            let doc = create_blank_html_subdoc(rt, "");
+            rt.iframe_docs.insert(frame, doc);
+            doc
+        };
+        let doc_val = wrap_sub_document(rt, sub);
+        if let JsVal::Object(doc_obj) = doc_val {
+            rt.set_prop_raw(doc_obj, "defaultView", proxy_val);
+            return Ok(JsVal::Object(doc_obj));
+        }
+        return Ok(doc_val);
     }
     if let Some(slot) = rt.heap[target.0].props.get(key.as_str()).cloned() {
         if slot.accessor || slot.configurable {
@@ -1768,7 +1864,33 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
         return rt.get_prop(&JsVal::Object(target), &key);
     }
     if let Some(result) = live::window_get(rt, frame, &key) {
-        return result;
+        let val = result?;
+        if !matches!(val, JsVal::Undefined) {
+            return Ok(val);
+        }
+        if !key.is_empty()
+            && !key.starts_with("@@")
+            && let Some(target) = rt
+                .frames
+                .child_frame_entries
+                .get(&frame)
+                .and_then(|list| list.iter().find(|e| e.name == key))
+                .map(|e| e.target.clone())
+        {
+            return Ok(resolve_child_target(rt, &target));
+        }
+        return Ok(val);
+    }
+    if !key.is_empty()
+        && !key.starts_with("@@")
+        && let Some(target) = rt
+            .frames
+            .child_frame_entries
+            .get(&frame)
+            .and_then(|list| list.iter().find(|e| e.name == key))
+            .map(|e| e.target.clone())
+    {
+        return Ok(resolve_child_target(rt, &target));
     }
     let global = rt.global_obj;
     let val = rt.get_prop(&JsVal::Object(global), &key)?;
@@ -1879,6 +2001,15 @@ fn frame_window_has(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
     let key = trap_key(rt, args.get(1));
     let JsVal::Object(handler) = this else { return Ok(JsVal::Bool(false)) };
     let Some(frame) = current_frame(rt, handler) else { return Ok(JsVal::Bool(key == "closed")) };
+    if let Some(idx) = crate::vm::array::index(&key)
+        && rt
+            .frames
+            .child_frame_entries
+            .get(&frame)
+            .is_some_and(|list| idx < list.len())
+    {
+        return Ok(JsVal::Bool(true));
+    }
     if rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame) {
         if matches!(
             key.as_str(),
@@ -1900,6 +2031,16 @@ fn frame_window_has(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
         }
         if is_cross_origin_fallback_key(&key) {
             return Ok(JsVal::Bool(false));
+        }
+        if !key.is_empty()
+            && !key.starts_with("@@")
+            && rt
+                .frames
+                .child_frame_entries
+                .get(&frame)
+                .is_some_and(|list| list.iter().any(|e| e.name == key))
+        {
+            return Ok(JsVal::Bool(true));
         }
         return Err(security_error(rt));
     }
@@ -1934,6 +2075,16 @@ fn frame_window_has(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
     {
         return Ok(JsVal::Bool(found));
     }
+    if !key.is_empty()
+        && !key.starts_with("@@")
+        && rt
+            .frames
+            .child_frame_entries
+            .get(&frame)
+            .is_some_and(|list| list.iter().any(|e| e.name == key))
+    {
+        return Ok(JsVal::Bool(true));
+    }
     if rt.has_property(rt.global_obj, &key)? {
         return Ok(JsVal::Bool(true));
     }
@@ -1958,6 +2109,13 @@ fn child_window_own_keys(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Res
             }
         }
     };
+    if let Some(entries) = rt.frames.child_frame_entries.get(&frame) {
+        let count = entries.len();
+        for i in 0..count {
+            let idx = i.to_string();
+            push_key(&idx, &mut keys);
+        }
+    }
     if rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame) {
         for k in [
             "window",
@@ -1973,6 +2131,20 @@ fn child_window_own_keys(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Res
             "opener",
             "parent",
             "postMessage",
+        ] {
+            push_key(k, &mut keys);
+        }
+        if let Some(entries) = rt.frames.child_frame_entries.get(&frame) {
+            let names: Vec<String> = entries
+                .iter()
+                .filter(|e| !e.name.is_empty())
+                .map(|e| e.name.clone())
+                .collect();
+            for name in names {
+                push_key(&name, &mut keys);
+            }
+        }
+        for k in [
             "then",
             "@@toStringTag",
             "@@hasInstance",
@@ -2048,6 +2220,17 @@ fn child_window_gopd(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
         args.get(1).cloned().unwrap_or(JsVal::Undefined),
         proxy_val,
     ];
+    if let Some(idx) = crate::vm::array::index(&key)
+        && let Some(target) = rt
+            .frames
+            .child_frame_entries
+            .get(&frame)
+            .and_then(|list| list.get(idx))
+            .map(|e| e.target.clone())
+    {
+        let val = resolve_child_target(rt, &target);
+        return Ok(make_descriptor(rt, val, false, true, true));
+    }
     let restricted =
         rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame);
     if restricted {
@@ -2071,6 +2254,18 @@ fn child_window_gopd(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
                 | "blur"
         ) {
             let val = frame_window_get(rt, this, &get_args)?;
+            return Ok(make_descriptor(rt, val, false, false, true));
+        }
+        if !key.is_empty()
+            && !key.starts_with("@@")
+            && let Some(target) = rt
+                .frames
+                .child_frame_entries
+                .get(&frame)
+                .and_then(|list| list.iter().find(|e| e.name == key))
+                .map(|e| e.target.clone())
+        {
+            let val = resolve_child_target(rt, &target);
             return Ok(make_descriptor(rt, val, false, false, true));
         }
         return Err(security_error(rt));
@@ -2134,6 +2329,18 @@ fn child_window_gopd(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
             .unwrap_or(JsVal::Undefined));
     }
     if !is_std {
+        if !key.is_empty()
+            && !key.starts_with("@@")
+            && let Some(target) = rt
+                .frames
+                .child_frame_entries
+                .get(&frame)
+                .and_then(|list| list.iter().find(|e| e.name == key))
+                .map(|e| e.target.clone())
+        {
+            let val = resolve_child_target(rt, &target);
+            return Ok(make_descriptor(rt, val, false, false, true));
+        }
         return Ok(JsVal::Undefined);
     }
     let val = frame_window_get(rt, this, &get_args)?;
@@ -2994,9 +3201,11 @@ pub fn embedded(
 
 pub fn set_ancestor_paths(
     rt: &mut JsRuntime,
+    self_path: FramePath,
     parent_path: FramePath,
     grandparent_path: FramePath,
 ) {
+    rt.frames.self_path = self_path;
     rt.frames.parent_path = parent_path;
     rt.frames.grandparent_path = grandparent_path;
 }
@@ -3016,8 +3225,16 @@ pub fn sync_remote_state(
     }
 }
 
-pub fn set_child_frame_count(rt: &mut JsRuntime, frame: NodeId, count: usize) {
-    rt.frames.child_frame_counts.insert(frame, count);
+pub fn set_child_frame_entries(rt: &mut JsRuntime, frame: NodeId, entries: Vec<FrameEntry>) {
+    rt.frames.child_frame_entries.insert(frame, entries);
+}
+
+pub fn navigate_in_heap_frame(rt: &mut JsRuntime, frame: NodeId, url: Url, replace: bool) -> bool {
+    let Some(realm) = active_realm_for_frame(rt, frame) else {
+        return false;
+    };
+    let _ = crate::realms::navigate_location(rt, realm, url.to_string(), replace);
+    true
 }
 
 pub fn set_child_frame_name(rt: &mut JsRuntime, frame: NodeId, name: Option<String>) {
@@ -3115,7 +3332,7 @@ pub fn detach(rt: &mut JsRuntime, id: NodeId) {
         clear_child_proxy_target(rt, win);
     }
     rt.frames.location_proxies.remove(&Endpoint::Child(id));
-    rt.frames.child_frame_counts.remove(&id);
+    rt.frames.child_frame_entries.remove(&id);
     rt.frames.child_frame_names.remove(&id);
     rt.frames.name_updates.remove(&id);
     if let Some(sub) = rt.iframe_docs.remove(&id) {

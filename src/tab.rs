@@ -2447,6 +2447,7 @@ impl Tab {
             );
             ferrum_js::frames::set_ancestor_paths(
                 &mut rt,
+                context.self_path,
                 context.parent_path,
                 context.grandparent_path,
             );

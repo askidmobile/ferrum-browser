@@ -1015,6 +1015,90 @@ impl Tab {
         }
     }
 
+    fn frame_entry_name(
+        &self,
+        js: &JsRuntime,
+        nid: NodeId,
+        parent_non_opaque: bool,
+        parent_http: bool,
+    ) -> String {
+        if let Some(child) = self.frames.children.get(&nid)
+            && !child.is_visual_mirror()
+        {
+            let same_origin_child = !child.tab.frames.denied
+                && parent_non_opaque
+                && parent_http
+                && child.tab.frames.context.as_ref().is_none_or(|c| !c.opaque)
+                && self.url.same_origin(&child.tab.url);
+            if same_origin_child {
+                child
+                    .tab
+                    .js
+                    .as_ref()
+                    .map(bridge::window_name)
+                    .or_else(|| {
+                        child
+                            .tab
+                            .frames
+                            .context
+                            .as_ref()
+                            .map(|c| c.frame_name.clone())
+                    })
+                    .unwrap_or_else(|| js.doc.get_attribute(nid, "name").unwrap_or_default())
+            } else {
+                js.doc.get_attribute(nid, "name").unwrap_or_default()
+            }
+        } else if !js.frames.restricted.contains(&nid)
+            && let Some(realm) = bridge::active_realm_for_frame(js, nid)
+        {
+            bridge::window_name_for_realm(js, realm)
+                .unwrap_or_else(|| js.doc.get_attribute(nid, "name").unwrap_or_default())
+        } else {
+            js.doc.get_attribute(nid, "name").unwrap_or_default()
+        }
+    }
+
+    fn build_descendant_frame_entries(
+        &self,
+        parent_realm: u16,
+        prefix_path: bridge::FramePath,
+        depth_left: usize,
+    ) -> Vec<bridge::FrameEntry> {
+        if depth_left == 0 {
+            return Vec::new();
+        }
+        let Some(js) = self.js.as_ref() else {
+            return Vec::new();
+        };
+        let connected = bridge::connected_iframes_in_realm(js, parent_realm);
+        let parent_non_opaque = self.frames.context.as_ref().is_none_or(|c| !c.opaque);
+        let parent_http = matches!(self.url.scheme.as_str(), "http" | "https");
+        let mut out = Vec::with_capacity(connected.len());
+        for nid in connected {
+            let mut path = prefix_path;
+            path.push_back(nid);
+            let name = self.frame_entry_name(js, nid, parent_non_opaque, parent_http);
+            let children = if let Some(child) = self.frames.children.get(&nid)
+                && !child.is_visual_mirror()
+            {
+                child
+                    .tab
+                    .build_descendant_frame_entries(0, path, depth_left - 1)
+            } else if let Some(realm) = bridge::active_realm_for_frame(js, nid) {
+                self.build_descendant_frame_entries(realm, path, depth_left - 1)
+            } else {
+                Vec::new()
+            };
+            out.push(bridge::FrameEntry {
+                node_id: nid,
+                name,
+                target: bridge::ChildTarget::RemotePath(path),
+                children,
+            });
+        }
+        out
+    }
+
     fn build_parent_frame_entries(
         &self,
         parent_realm: u16,
@@ -1026,52 +1110,26 @@ impl Tab {
         let connected = bridge::connected_iframes_in_realm(js, parent_realm);
         let parent_non_opaque = self.frames.context.as_ref().is_none_or(|c| !c.opaque);
         let parent_http = matches!(self.url.scheme.as_str(), "http" | "https");
+        let parent_prefix = self
+            .frames
+            .context
+            .as_ref()
+            .map_or_else(bridge::FramePath::default, |c| c.self_path);
         let mut out = Vec::with_capacity(connected.len());
         for nid in connected {
-            let name = if let Some(child) = self.frames.children.get(&nid)
+            let mut path = parent_prefix;
+            path.push_back(nid);
+            let name = self.frame_entry_name(js, nid, parent_non_opaque, parent_http);
+            let children = if let Some(child) = self.frames.children.get(&nid)
                 && !child.is_visual_mirror()
             {
-                let same_origin_child = !child.tab.frames.denied
-                    && parent_non_opaque
-                    && parent_http
-                    && child.tab.frames.context.as_ref().is_none_or(|c| !c.opaque)
-                    && self.url.same_origin(&child.tab.url);
-                if same_origin_child {
-                    child
-                        .tab
-                        .js
-                        .as_ref()
-                        .map(bridge::window_name)
-                        .or_else(|| {
-                            child
-                                .tab
-                                .frames
-                                .context
-                                .as_ref()
-                                .map(|c| c.frame_name.clone())
-                        })
-                        .unwrap_or_else(|| js.doc.get_attribute(nid, "name").unwrap_or_default())
-                } else {
-                    js.doc.get_attribute(nid, "name").unwrap_or_default()
-                }
-            } else if !js.frames.restricted.contains(&nid)
-                && let Some(realm) = bridge::active_realm_for_frame(js, nid)
-            {
-                bridge::window_name_for_realm(js, realm).unwrap_or_else(|| {
-                    js.doc.get_attribute(nid, "name").unwrap_or_default()
-                })
-            } else {
-                js.doc.get_attribute(nid, "name").unwrap_or_default()
-            };
-            let child_count = if let Some(child) = self.frames.children.get(&nid)
-                && !child.is_visual_mirror()
-                && let Some(rt) = child.tab.js.as_ref()
-            {
-                bridge::connected_iframes_in_realm(rt, 0).len()
+                child
+                    .tab
+                    .build_descendant_frame_entries(0, path, MAX_DEPTH)
             } else if let Some(realm) = bridge::active_realm_for_frame(js, nid) {
-                bridge::connected_iframes_in_realm(js, realm).len()
+                self.build_descendant_frame_entries(realm, path, MAX_DEPTH)
             } else {
-                0
+                Vec::new()
             };
             let target = if nid == self_frame {
                 bridge::ChildTarget::SelfWindow
@@ -1082,7 +1140,7 @@ impl Tab {
                 node_id: nid,
                 name,
                 target,
-                child_count,
+                children,
             });
         }
         out
@@ -1120,8 +1178,9 @@ impl Tab {
                         bridge::ChildTarget::Sibling(n) | bridge::ChildTarget::TopChild(n) => {
                             bridge::ChildTarget::TopChild(n)
                         }
+                        bridge::ChildTarget::RemotePath(p) => bridge::ChildTarget::RemotePath(p),
                     },
-                    child_count: e.child_count,
+                    children: e.children,
                 })
                 .collect();
         };
@@ -1151,8 +1210,9 @@ impl Tab {
                     bridge::ChildTarget::Sibling(n) | bridge::ChildTarget::TopChild(n) => {
                         bridge::ChildTarget::TopChild(n)
                     }
+                    bridge::ChildTarget::RemotePath(p) => bridge::ChildTarget::RemotePath(p),
                 },
-                child_count: e.child_count,
+                children: e.children.clone(),
             })
             .collect()
     }
@@ -1214,12 +1274,18 @@ impl Tab {
                 })
                 .unwrap_or((None, false));
             let container_src_origin = self.container_src_origin(id, parent_realm);
-            let child_count = self
+            let mut child_path = self
+                .frames
+                .context
+                .as_ref()
+                .map_or_else(bridge::FramePath::default, |c| c.self_path);
+            child_path.push_back(id);
+            let child_entries = self
                 .frames
                 .children
                 .get(&id)
-                .and_then(|c| c.tab.js.as_ref())
-                .map_or(0, |rt| bridge::connected_iframes_in_realm(rt, 0).len());
+                .map(|c| c.tab.build_descendant_frame_entries(0, child_path, MAX_DEPTH))
+                .unwrap_or_default();
             let child_name_for_parent = self.frames.children.get(&id).and_then(|c| {
                 let child_opaque = c.tab.frames.context.as_ref().is_some_and(|ctx| ctx.opaque);
                 let same_origin_child = !c.tab.frames.denied
@@ -1244,7 +1310,7 @@ impl Tab {
                 container_allow,
                 container_allow_fs,
                 container_src_origin,
-                child_count,
+                child_entries,
                 child_name_for_parent,
             ));
         }
@@ -1255,12 +1321,12 @@ impl Tab {
             container_allow,
             container_allow_fs,
             container_src_origin,
-            child_count,
+            child_entries,
             child_name_for_parent,
         ) in updates
         {
             if let Some(js) = self.js.as_mut() {
-                bridge::set_child_frame_count(js, id, child_count);
+                bridge::set_child_frame_entries(js, id, child_entries);
                 bridge::set_child_frame_name(js, id, child_name_for_parent);
             }
             if let Some(child) = self.frames.children.get_mut(&id) {
@@ -1345,20 +1411,109 @@ impl Tab {
         }
     }
 
-    fn navigate_along_path(&mut self, mut target_path: bridge::FramePath, url: Url) {
+    fn navigate_child_frame(
+        &mut self,
+        target_id: NodeId,
+        url: Url,
+        replace: bool,
+        storage: &mut BrowserStorage,
+    ) {
+        if let Some(child) = self.frames.children.get_mut(&target_id)
+            && !child.is_visual_mirror()
+            && !child.tab.frames.denied
+        {
+            let committed = child.doc_exposed == Some(child.tab.nav_generation)
+                || child.loaded == Some(child.tab.nav_generation);
+            let current_url = child
+                .tab
+                .js
+                .as_ref()
+                .map_or(&child.tab.url, |rt| &rt.base_url);
+            if committed && url.fragment.is_some() && same_document_url(current_url, &url) {
+                let parent_realm = child.parent_realm;
+                let url_for_nav = url.clone();
+                child
+                    .tab
+                    .with_parent_in_realm(parent_realm, &mut self.js, |tab| {
+                        if let Some(rt) = tab.js.as_mut() {
+                            rt.apply_same_document_fragment(url_for_nav, replace);
+                            tab.apply_history_changes();
+                        } else {
+                            tab.fragment_entry(url_for_nav, !replace);
+                        }
+                    });
+                let updated_url = self.frames.children.get(&target_id).map(|c| {
+                    c.tab
+                        .js
+                        .as_ref()
+                        .map_or_else(|| c.tab.url.clone(), |rt| rt.base_url.clone())
+                });
+                if let (Some(js), Some(updated_url)) = (self.js.as_mut(), updated_url) {
+                    bridge::sync_mirror_url(js, target_id, &updated_url);
+                }
+                self.needs_repaint = true;
+                return;
+            }
+            if matches!(url.scheme.as_str(), "http" | "https")
+                && child.tab.frames.context.as_ref().is_some_and(|ctx| {
+                    ctx.policy.allows(&url) && !ctx.policy.ancestors.iter().any(|a| a == &url)
+                })
+                && self.url.allows_navigation_to(&url)
+            {
+                let next_restricted = self.frames.context.as_ref().is_some_and(|c| c.opaque)
+                    || self.js.as_ref().is_some_and(|js| {
+                        js.frames.opaque
+                            || !js.doc.as_element(target_id).is_some_and(|el| {
+                                el.get_attr("sandbox").is_none_or(|flags| {
+                                    flags
+                                        .split_ascii_whitespace()
+                                        .any(|s| s.eq_ignore_ascii_case("allow-same-origin"))
+                                })
+                            })
+                    })
+                    || !self.url.same_origin(&url);
+                if let Some(js) = self.js.as_mut() {
+                    js.frames.pending_child_ops.retain(|(id, _)| *id != target_id);
+                    // Never lift `restricted` early before the new document commits.
+                    if next_restricted {
+                        js.frames.restricted.insert(target_id);
+                    }
+                }
+                let mut req = HttpRequest::subresource_get(url, &self.url);
+                req.referrer_policy = child.spec.referrer;
+                req.initiator_url = Some(self.url.clone());
+                child.tab.send_request(req, !replace, storage);
+                return;
+            }
+        }
+        if let Some(js) = self.js.as_mut() {
+            if bridge::navigate_in_heap_frame(js, target_id, url.clone(), replace) {
+                return;
+            }
+            bridge::schedule_child_nav(js, target_id, url);
+        }
+    }
+
+    fn navigate_along_path(
+        &mut self,
+        mut target_path: bridge::FramePath,
+        url: Url,
+        replace: bool,
+        storage: &mut BrowserStorage,
+    ) {
         let Some(next_id) = target_path.pop_front() else {
             return;
         };
         if target_path.is_empty() {
-            if let Some(js) = self.js.as_mut() {
-                bridge::schedule_child_nav(js, next_id, url);
-            }
+            self.navigate_child_frame(next_id, url, replace, storage);
             return;
         }
         if let Some(child) = self.frames.children.get_mut(&next_id)
             && !child.is_visual_mirror()
         {
-            child.tab.navigate_along_path(target_path, url);
+            child
+                .tab
+                .navigate_along_path(target_path, url, replace, storage);
         }
     }
 
@@ -1568,19 +1723,20 @@ impl Tab {
         let mut inbox: Vec<(u16, Endpoint, Message)> = Vec::new();
         let mut sibling_msgs: Vec<(Endpoint, NodeId, Message)> = Vec::new();
         let mut path_msgs: Vec<(bridge::FramePath, bridge::FramePath, Message)> = Vec::new();
-        let mut path_navs: Vec<(bridge::FramePath, Url)> = Vec::new();
+        let mut child_navs: Vec<(NodeId, Url, bool)> = Vec::new();
+        let mut path_navs: Vec<(bridge::FramePath, Url, bool)> = Vec::new();
         let mut focus_ops: Vec<(NodeId, bool)> = Vec::new();
         let mut path_focus_ops: Vec<(bridge::FramePath, bool)> = Vec::new();
         for nav in std::mem::take(&mut js.frames.nav_outbox) {
             match nav.to {
                 Endpoint::Child(id) => {
-                    bridge::schedule_child_nav(js, id, nav.url);
+                    child_navs.push((id, nav.url, nav.replace));
                 }
                 Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
-                    bridge::schedule_child_nav(js, target_id, nav.url);
+                    child_navs.push((target_id, nav.url, nav.replace));
                 }
                 Endpoint::RemotePath(path) if self.frames.context.is_none() => {
-                    path_navs.push((path, nav.url));
+                    path_navs.push((path, nav.url, nav.replace));
                 }
                 Endpoint::Parent
                 | Endpoint::Top
@@ -1842,7 +1998,7 @@ impl Tab {
                                     if let Some((parent_frame, _)) =
                                         bridge::frame_for_realm(js, parent_realm)
                                     {
-                                        bridge::schedule_child_nav(js, parent_frame, nav.url);
+                                        child_navs.push((parent_frame, nav.url, nav.replace));
                                     }
                                 } else if self.frames.context.is_some() || allows_top_nav {
                                     js.pending_navigation = Some(nav.url.to_string());
@@ -1860,14 +2016,14 @@ impl Tab {
                                 }
                             }
                             Endpoint::Sibling(target_id) => {
-                                bridge::schedule_child_nav(js, target_id, nav.url);
+                                child_navs.push((target_id, nav.url, nav.replace));
                             }
                             Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
-                                bridge::schedule_child_nav(js, target_id, nav.url);
+                                child_navs.push((target_id, nav.url, nav.replace));
                             }
                             Endpoint::TopChild(_) => js.frames.nav_outbox.push_back(nav),
                             Endpoint::RemotePath(path) if self.frames.context.is_none() => {
-                                path_navs.push((path, nav.url));
+                                path_navs.push((path, nav.url, nav.replace));
                             }
                             Endpoint::RemotePath(_) => js.frames.nav_outbox.push_back(nav),
                             _ => rt.frames.nav_outbox.push_back(nav),
@@ -2042,8 +2198,11 @@ impl Tab {
         for (target_path, source_path, msg) in path_msgs {
             self.deliver_along_path(target_path, source_path, msg);
         }
-        for (target_path, url) in path_navs {
-            self.navigate_along_path(target_path, url);
+        for (target_id, url, replace) in child_navs {
+            self.navigate_child_frame(target_id, url, replace, storage);
+        }
+        for (target_path, url, replace) in path_navs {
+            self.navigate_along_path(target_path, url, replace, storage);
         }
         for (target_id, focus) in focus_ops {
             self.focus_remote_child(target_id, focus);

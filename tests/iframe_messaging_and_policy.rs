@@ -2613,3 +2613,216 @@ fn codex_round12_nested_sibling_and_child_focus_propagation_and_port_ancestor_ch
     );
     srv.join().unwrap();
 }
+
+#[test]
+fn codex_round13_sibling_topchild_indexed_children_and_same_doc_fragment_nav() {
+    // 1. Indexed and named children of `Sibling`, `TopChild`, and `Child` proxies
+    //    resolve nested browsing contexts (instead of throwing `SecurityError`)
+    //    and route `postMessage` + reply identity across sibling subtrees.
+    // 2. Sibling `location.href` / `location.replace` to the target's current URL
+    //    with a different fragment performs same-document navigation (preserving
+    //    live JS state, firing `hashchange`, and honoring replace vs push history
+    //    mode) instead of recreating the child Tab.
+    let (other_base, other_srv) = server(3, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/b" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>
+                <iframe name="c" src="/c"></iframe>
+                <script>
+                window.__alive = 'yes';
+                window.__initCount = (window.__initCount || 0) + 1;
+                const baseLen = history.length;
+                window.addEventListener('hashchange', e => {
+                    top.postMessage({
+                        bHash: [
+                            location.hash,
+                            window.__alive,
+                            window.__initCount,
+                            history.length - baseLen,
+                        ].join('|'),
+                    }, '*');
+                });
+                top.postMessage({ bReady: location.href }, '*');
+                </script></body>"#,
+            ),
+            "/c" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                window.addEventListener('message', e => {
+                    if (e.data === 'ping-from-a') {
+                        e.source.postMessage('pong-from-c-to-a', '*');
+                    } else if (e.data === 'ping-from-d') {
+                        e.source.postMessage('pong-from-c-to-d', '*');
+                    } else if (e.data === 'ping-from-top') {
+                        e.source.postMessage('pong-from-c-to-top', '*');
+                    }
+                });
+                top.postMessage('c-ready', '*');
+                </script>"#,
+            ),
+            "/b-replaced" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                top.postMessage({ bReplaced: location.pathname + '|' + history.length }, '*');
+                </script>"#,
+            ),
+            other => panic!("unexpected other path: {other}"),
+        }
+    });
+
+    let b_url = format!("{other_base}/b");
+    let b_replaced = format!("{other_base}/b-replaced");
+    let (base, srv) = server(4, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!(
+                    r#"<!doctype html><body>
+                    <iframe id="a" name="a" src="/a"></iframe>
+                    <iframe id="b" name="b" src="{b_url}"></iframe>
+                    <script>
+                    window.__bUrl = '';
+                    window.__cReady = false;
+                    window.__dReady = false;
+                    window.__aReport = '';
+                    window.__dReport = '';
+                    window.__topPong = '';
+                    window.__bHashes = [];
+                    window.__bReplaced = '';
+                    function maybeStart() {{
+                        if (window.__bUrl && window.__cReady && window.__dReady && !window.__started) {{
+                            window.__started = true;
+                            const bWin = document.getElementById('b').contentWindow;
+                            const cFromTop = bWin[0];
+                            window.__topC = cFromTop;
+                            cFromTop.postMessage('ping-from-top', '*');
+                            document.getElementById('a').contentWindow.postMessage({{
+                                start: true,
+                                bUrl: window.__bUrl,
+                                bReplaced: {b_replaced:?},
+                            }}, '*');
+                        }}
+                    }}
+                    window.addEventListener('message', e => {{
+                        if (!e.data) return;
+                        if (e.data.bReady) {{
+                            window.__bUrl = e.data.bReady;
+                            maybeStart();
+                        }} else if (e.data === 'c-ready') {{
+                            window.__cReady = true;
+                            maybeStart();
+                        }} else if (e.data === 'd-ready') {{
+                            window.__dReady = true;
+                            maybeStart();
+                        }} else if (e.data === 'pong-from-c-to-top') {{
+                            window.__topPong = String(e.source === window.__topC);
+                        }} else if (e.data.aReport) {{
+                            window.__aReport = e.data.aReport;
+                        }} else if (e.data.dReport) {{
+                            window.__dReport = e.data.dReport;
+                        }} else if (e.data.bHash) {{
+                            window.__bHashes.push(e.data.bHash);
+                            if (window.__bHashes.length === 1) {{
+                                document.getElementById('a').contentWindow.postMessage('step-frag2', '*');
+                            }} else if (window.__bHashes.length === 2) {{
+                                document.getElementById('a').contentWindow.postMessage('step-replace-doc', '*');
+                            }}
+                        }} else if (e.data.bReplaced) {{
+                            window.__bReplaced = e.data.bReplaced;
+                        }}
+                    }});
+                    </script></body>"#
+                ),
+            ),
+            "/a" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>
+                <iframe id="d" name="d" src="/d"></iframe>
+                <script>
+                let bUrl = '';
+                let bReplaced = '';
+                let cProxy = null;
+                let aMeta = '';
+                window.addEventListener('message', e => {
+                    if (!e.data) return;
+                    if (e.data.start) {
+                        bUrl = e.data.bUrl;
+                        bReplaced = e.data.bReplaced;
+                        const b = parent.frames['b'];
+                        const cByIdx = b.frames[0];
+                        const cByName = b.frames['c'];
+                        cProxy = cByIdx;
+                        aMeta = [
+                            b.length === 1,
+                            cByIdx === cByName,
+                            cByIdx.parent === b,
+                            ('0' in b) && ('c' in b),
+                        ].join('|');
+                        cByIdx.postMessage('ping-from-a', '*');
+                        document.getElementById('d').contentWindow.postMessage('ping-c', '*');
+                        // Push same-document fragment navigation on sibling B
+                        b.location.href = bUrl + '#frag1';
+                    } else if (e.data === 'pong-from-c-to-a') {
+                        top.postMessage({ aReport: aMeta + '|' + (e.source === cProxy) }, '*');
+                    } else if (e.data === 'step-frag2') {
+                        // Replace same-document fragment navigation on sibling B
+                        parent.frames['b'].location.replace(bUrl + '#frag2');
+                    } else if (e.data === 'step-replace-doc') {
+                        // Cross-document replace navigation on sibling B
+                        parent.frames['b'].location.replace(bReplaced);
+                    }
+                });
+                </script></body>"#,
+            ),
+            "/d" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                let cProxy = null;
+                let dMeta = '';
+                window.addEventListener('message', e => {
+                    if (e.data === 'ping-c') {
+                        const b = top.frames['b'];
+                        const c = b.frames[0];
+                        cProxy = c;
+                        dMeta = [b.length === 1, c === b.frames['c'], c.parent === b].join('|');
+                        c.postMessage('ping-from-d', '*');
+                    } else if (e.data === 'pong-from-c-to-d') {
+                        top.postMessage({ dReport: dMeta + '|' + (e.source === cProxy) }, '*');
+                    }
+                });
+                top.postMessage('d-ready', '*');
+                </script>"#,
+            ),
+            "/favicon.ico" => response("204 No Content", "", ""),
+            other => panic!("unexpected path: {other}"),
+        }
+    });
+
+    let mut page = Page::open_nowait(&format!("{base}/"));
+    page.wait_until(
+        "Boolean(window.__topPong && window.__aReport && window.__dReport && window.__bHashes.length === 2 && window.__bReplaced) ? 'done' : JSON.stringify({topPong: window.__topPong, a: window.__aReport, d: window.__dReport, h: window.__bHashes, rep: window.__bReplaced})",
+        "done",
+        Duration::from_secs(10),
+    );
+    assert_eq!(page.eval("window.__topPong"), "true");
+    assert_eq!(page.eval("window.__aReport"), "true|true|true|true|true");
+    assert_eq!(page.eval("window.__dReport"), "true|true|true|true");
+    // `#frag1` pushed (+1), `#frag2` replaced (+1 unchanged), JS state survived both!
+    assert_eq!(
+        page.eval("window.__bHashes.join(',')"),
+        "#frag1|yes|1|1,#frag2|yes|1|1"
+    );
+    // Cross-document `location.replace('/b-replaced')` replaced the current history entry (length stays 2)!
+    assert_eq!(page.eval("window.__bReplaced"), "/b-replaced|2");
+    srv.join().unwrap();
+    other_srv.join().unwrap();
+}
