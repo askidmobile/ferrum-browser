@@ -125,6 +125,33 @@ pub fn parse_selector_list(input: &str) -> Result<Vec<ComplexSelector>, String> 
     parse_list(input, 0)
 }
 
+fn is_supported_complex_selector(sel: &ComplexSelector) -> bool {
+    sel.parts.iter().all(|part| {
+        part.pseudos.iter().all(|ps| match ps {
+            PseudoClass::Unknown(_) => false,
+            PseudoClass::Not(list)
+            | PseudoClass::HostContext(list)
+            | PseudoClass::Slotted(list) => {
+                !list.is_empty() && list.iter().all(is_supported_complex_selector)
+            }
+            PseudoClass::Host(list) => list.iter().all(is_supported_complex_selector),
+            PseudoClass::Has(list) => list
+                .iter()
+                .all(|r| is_supported_complex_selector(&r.selector)),
+            // `:is()` and `:where()` take forgiving selector lists per Selectors 4.
+            PseudoClass::Is(_) | PseudoClass::Where(_) => true,
+            _ => true,
+        })
+    })
+}
+
+/// Evaluates a CSS Conditional Rules 4 `selector(<complex-selector>)` query.
+/// Rejects selector lists (top-level commas) and unsupported pseudo-classes /
+/// pseudo-elements that parse as `PseudoClass::Unknown`.
+pub fn is_supported_selector(input: &str) -> bool {
+    parse_complex_selector(input, 0).is_ok_and(|sel| is_supported_complex_selector(&sel))
+}
+
 fn parse_list(input: &str, depth: u8) -> Result<Vec<ComplexSelector>, String> {
     if depth > 32 {
         return Err("Too many nested selector functions".into());

@@ -1893,7 +1893,7 @@ fn eval_supports_in_parens(s: &str) -> Option<bool> {
     if lower.starts_with("selector(")
         && let Some(raw_inner) = strip_one_wrapping_parens(&s[8..])
     {
-        return Some(crate::selector::parse_selector_list(raw_inner).is_ok());
+        return Some(crate::selector::is_supported_selector(raw_inner));
     }
     let inner = strip_one_wrapping_parens(s)?.trim();
     if inner.is_empty() {
@@ -2272,6 +2272,20 @@ mod tests {
             "flex-basis: 0.0; flex: 1 1 0.0; grid-template-columns: 0.0 1fr",
         );
         assert_eq!(zero_decls.len(), 3);
+
+        // `@supports selector(...)` requires a single supported complex selector.
+        assert!(eval_supports_condition("selector(div > .item)"));
+        assert!(eval_supports_condition("selector(:has(> span))"));
+        assert!(eval_supports_condition("selector(::before)"));
+        assert!(eval_supports_condition("selector(:is(:totally-unknown))"));
+        assert!(!eval_supports_condition("selector(:totally-unknown)"));
+        assert!(!eval_supports_condition("selector(::totally-unknown)"));
+        assert!(!eval_supports_condition("selector(:not(:totally-unknown))"));
+        assert!(!eval_supports_condition("selector(a, b)"));
+        assert!(!eval_supports_condition("selector(a,)"));
+        assert!(!eval_supports_condition("selector()"));
+        assert!(eval_supports_condition("not selector(:totally-unknown)"));
+        assert!(eval_supports_condition("not selector(::totally-unknown)"));
     }
 
     #[test]

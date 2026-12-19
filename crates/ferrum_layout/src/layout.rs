@@ -811,6 +811,33 @@ fn resolve_box_width(
     intrinsic: IntrinsicWidths,
     allow_auto_margins: bool,
 ) -> f32 {
+    resolve_box_width_in_slot(
+        style,
+        containing_w,
+        containing_w,
+        containing_h,
+        pad,
+        bdr,
+        mar,
+        shrink_to_fit,
+        intrinsic,
+        allow_auto_margins,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_box_width_in_slot(
+    style: &ComputedStyle,
+    containing_w: f32,
+    available_w: f32,
+    containing_h: f32,
+    pad: &EdgeSizes,
+    bdr: &EdgeSizes,
+    mar: &mut EdgeSizes,
+    shrink_to_fit: Option<f32>,
+    intrinsic: IntrinsicWidths,
+    allow_auto_margins: bool,
+) -> f32 {
     let horiz_pb = pad.horizontal() + bdr.horizontal();
     let preferred = style.width.resolve(containing_w).or_else(|| {
         if style.width.is_auto() && !style.width_intrinsic.is_intrinsic() {
@@ -838,10 +865,10 @@ fn resolve_box_width(
         if keep_unwrapped || style.float != FloatMode::None {
             raw_fit
         } else {
-            raw_fit.min((containing_w - horiz_pb - mar.horizontal()).max(0.0))
+            raw_fit.min((available_w - horiz_pb - mar.horizontal()).max(0.0))
         }
     } else {
-        (containing_w - horiz_pb - mar.horizontal()).max(0.0)
+        (available_w - horiz_pb - mar.horizontal()).max(0.0)
     };
 
     if let Some(max_w) = style.max_width.resolve(containing_w) {
@@ -865,9 +892,9 @@ fn resolve_box_width(
         content_w = content_w.max(mw.max(0.0));
     }
 
-    // Horizontal auto-margin centering for block boxes with constrained width
+    // Horizontal auto-margin centering for block boxes within the available slot.
     let total_used = content_w + horiz_pb;
-    let remaining = containing_w - total_used;
+    let remaining = available_w - total_used;
     if remaining > 0.0 && allow_auto_margins {
         match (style.margin_left.is_auto(), style.margin_right.is_auto()) {
             (true, true) => {
@@ -2333,7 +2360,20 @@ fn layout_block(
     containing_w: f32,
     pos_cb: Rect,
 ) {
-    layout_box_internal(ctx, ln, origin_x, origin_y, containing_w, pos_cb, None);
+    layout_box_internal_in_slot(ctx, ln, origin_x, origin_y, containing_w, containing_w, pos_cb, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_block_in_slot(
+    ctx: &mut LayoutSession<'_, '_>,
+    ln: &mut LayoutNode,
+    origin_x: f32,
+    origin_y: f32,
+    containing_w: f32,
+    available_w: f32,
+    pos_cb: Rect,
+) {
+    layout_box_internal_in_slot(ctx, ln, origin_x, origin_y, containing_w, available_w, pos_cb, None);
 }
 
 fn layout_box_internal(
@@ -2345,6 +2385,29 @@ fn layout_box_internal(
     pos_cb: Rect,
     shrink_to_fit: Option<f32>,
 ) {
+    layout_box_internal_in_slot(
+        ctx,
+        ln,
+        origin_x,
+        origin_y,
+        containing_w,
+        containing_w,
+        pos_cb,
+        shrink_to_fit,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_box_internal_in_slot(
+    ctx: &mut LayoutSession<'_, '_>,
+    ln: &mut LayoutNode,
+    origin_x: f32,
+    origin_y: f32,
+    containing_w: f32,
+    available_w: f32,
+    pos_cb: Rect,
+    shrink_to_fit: Option<f32>,
+) {
     if ctx.depth >= 256 || ferrum_platform::stack_is_low() {
         return;
     }
@@ -2353,16 +2416,18 @@ fn layout_box_internal(
         ln.style.overflow_hidden=false;
         ln.style.overflow_y_scrollable=false;
     }
-    layout_normal_flow(ctx, ln, origin_x, origin_y, containing_w, pos_cb, shrink_to_fit);
+    layout_normal_flow(ctx, ln, origin_x, origin_y, containing_w, available_w, pos_cb, shrink_to_fit);
     ctx.depth -= 1;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_normal_flow(
     ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
     origin_x: f32,
     origin_y: f32,
     containing_w: f32,
+    available_w: f32,
     pos_cb: Rect,
     shrink_to_fit: Option<f32>,
 ) {
@@ -2376,7 +2441,7 @@ fn layout_normal_flow(
             // Apply horizontal `margin: auto` centering for block-level replaced elements (`svg { display: block; margin: auto; }`)
             if ln.style.display.is_block_outside() && shrink_to_fit.is_none() {
                 let total_used = rw + pad.horizontal() + bdr.horizontal();
-                let remaining = containing_w - total_used;
+                let remaining = available_w - total_used;
                 if remaining > 0.0 {
                     match (ln.style.margin_left.is_auto(), ln.style.margin_right.is_auto()) {
                         (true, true) => {
@@ -2407,7 +2472,7 @@ fn layout_normal_flow(
     }
 
     let allow_auto_margins = shrink_to_fit.is_none();
-    let avail_content = (containing_w - pad.horizontal() - bdr.horizontal() - mar.horizontal()).max(0.0);
+    let avail_content = (available_w - pad.horizontal() - bdr.horizontal() - mar.horizontal()).max(0.0);
     let intrinsic = IntrinsicWidths {
         width: if shrink_to_fit.is_none()
             && ln.style.width.is_auto()
@@ -2457,9 +2522,10 @@ fn layout_normal_flow(
             None
         },
     };
-    let content_w = resolve_box_width(
+    let content_w = resolve_box_width_in_slot(
         &ln.style,
         containing_w,
+        available_w,
         pos_cb.height,
         &pad,
         &bdr,
@@ -3948,16 +4014,35 @@ fn layout_block_and_inline_children(
         if explicit_bfc {
             // CSS 2.1 §9.5: an independent BFC (e.g. `display: flow-root`) must not overlap
             // outer floats. Narrow it to the space between floats, or drop below the higher
-            // float if its definite outer width does not fit.
+            // float if its definite outer width does not fit. Percentage sizing remains
+            // relative to the original containing block width `cw`.
             let (cpad, cbdr, cmar) = resolve_edges(&cst, cw);
-            let req_w = cst.width.resolve(cw).map(|w| {
-                let bb = if cst.box_sizing == BoxSizing::BorderBox {
-                    w.max(cpad.horizontal() + cbdr.horizontal())
+            let horiz_pb = cpad.horizontal() + cbdr.horizontal();
+            let to_content = |v: f32| {
+                if cst.box_sizing == BoxSizing::BorderBox {
+                    (v - horiz_pb).max(0.0)
                 } else {
-                    w.max(0.0) + cpad.horizontal() + cbdr.horizontal()
-                };
-                bb + cmar.horizontal()
-            });
+                    v.max(0.0)
+                }
+            };
+            let req_w = cst
+                .width
+                .resolve(cw)
+                .map(|w| {
+                    let mut content = to_content(w);
+                    if let Some(max_w) = cst.max_width.resolve(cw) {
+                        content = content.min(to_content(max_w));
+                    }
+                    if let Some(min_w) = cst.min_width.resolve(cw) {
+                        content = content.max(to_content(min_w));
+                    }
+                    content + horiz_pb + cmar.horizontal()
+                })
+                .or_else(|| {
+                    cst.min_width
+                        .resolve(cw)
+                        .map(|mw| to_content(mw) + horiz_pb + cmar.horizontal())
+                });
             loop {
                 let cur_l = if child_start_y < left_float_bottom { left_float_x } else { 0.0 };
                 let cur_r = if child_start_y < right_float_bottom { right_float_x } else { cw };
@@ -3998,7 +4083,7 @@ fn layout_block_and_inline_children(
                 }
             }
         }
-        layout_block(ctx, &mut cbox, slot_x, cy + child_start_y, slot_w, pos_cb);
+        layout_block_in_slot(ctx, &mut cbox, slot_x, cy + child_start_y, cw, slot_w, pos_cb);
 
         // CSS2.1 §9.5: propagate floats from non-BFC block children (e.g. Acid1 `<ul>`, `<dl>`)
         // up to the enclosing BFC so sibling floats and `clear` see them accurately.
@@ -7465,6 +7550,28 @@ mod overlay_and_scroll_tests {
         assert_eq!(r("ffr").height, 40.0);
         // #side avoids the preceding 20px left float.
         assert_eq!(r("side").x, 20.0);
+
+        // Percentage-sized BFC beside a float resolves width/padding/margins against the
+        // original containing block width (200px), not the reduced float slot (100px).
+        let (doc2, tree2) = layout_for(
+            r#"<div id="cb"><div id="lfl"></div><div id="pct"></div></div>
+               <div id="cb2"><div id="lfl2"></div><div id="pad"></div></div>"#,
+            "body{margin:0}
+             #cb,#cb2{width:200px;display:flow-root}
+             #lfl,#lfl2{float:left;width:100px;height:40px}
+             #pct{display:flex;width:50%;height:20px}
+             #pad{display:flow-root;width:30%;padding-left:10%;margin-left:10%;height:20px}",
+            400.0,
+            300.0,
+        );
+        let r2 = |id| tree2.node_bounds[&doc2.get_element_by_id(id).unwrap()];
+        assert_eq!(r2("pct").x, 100.0);
+        assert_eq!(r2("pct").y, 0.0);
+        assert_eq!(r2("pct").width, 100.0, "50% of 200px CB must stay 100px beside 100px float");
+        // #pad: width 30% (60) + padding-left 10% (20) + margin-left 10% (20) = 100px outer, fits beside float!
+        assert_eq!(r2("pad").y, r2("cb2").y);
+        assert_eq!(r2("pad").x, 120.0, "100px float + 10% of 200px margin-left = 120px");
+        assert_eq!(r2("pad").width, 80.0, "30% content (60) + 10% padding-left (20) = 80px border-box");
     }
 
     #[test]
