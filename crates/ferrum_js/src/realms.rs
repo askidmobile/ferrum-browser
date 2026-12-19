@@ -3247,6 +3247,35 @@ pub(crate) fn navigate_location_inner(
     navigate_location_with_referrer(rt, realm, raw_url, replace, user_activation, None)
 }
 
+pub(crate) fn is_same_document_fragment(current: &Url, target: &Url) -> bool {
+    current.scheme == target.scheme
+        && current.host == target.host
+        && current.port == target.port
+        && current.path == target.path
+        && current.query == target.query
+        && current.opaque == target.opaque
+        && current.username() == target.username()
+        && current.password() == target.password()
+        && target.fragment.is_some()
+}
+
+pub(crate) fn navigate_location_hash(rt: &mut JsRuntime, target: Url) -> Result<(), JsVal> {
+    let initiator = if rt.realms.current != 0 {
+        rt.realms.current
+    } else {
+        rt.realms.caller
+    };
+    if initiator != 0 && !sandbox_allows_top_nav(rt, initiator, false) {
+        return Err(crate::web_apis::throw_dom_exception(
+            rt,
+            18,
+            "SecurityError",
+        ));
+    }
+    rt.apply_same_document_fragment(target, false);
+    Ok(())
+}
+
 pub(crate) fn navigate_location_with_referrer(
     rt: &mut JsRuntime,
     realm: RealmId,
@@ -3267,6 +3296,18 @@ pub(crate) fn navigate_location_with_referrer(
                 18,
                 "SecurityError",
             ));
+        }
+        let trimmed = raw_url.trim();
+        let base_url = rt
+            .realms
+            .document_base_url_for(0, &rt.document_base_url)
+            .clone();
+        if !trimmed.is_empty()
+            && let Ok(target) = base_url.join(trimmed)
+            && is_same_document_fragment(&rt.base_url, &target)
+        {
+            rt.apply_same_document_fragment(target, replace);
+            return Ok(());
         }
         rt.pending_navigation = Some(raw_url);
         rt.replace_navigation = replace;

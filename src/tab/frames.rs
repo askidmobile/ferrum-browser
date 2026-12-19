@@ -48,6 +48,7 @@ pub(super) struct Host {
     pub(super) mirror_pointer: MirrorPointer,
     pub(super) mirror_press: Option<(u16, NodeId, MouseButton)>,
     pub(super) mirror_press_remote: Option<(NodeId, Rect, f32, f32)>,
+    pub(super) ancestor_microtasks_pending: bool,
 }
 
 // Only the duration of a parent callback may see a child's runtime.
@@ -134,7 +135,81 @@ impl Host {
         self.mirror_pointer = MirrorPointer::default();
         self.mirror_press = None;
         self.mirror_press_remote = None;
+        self.ancestor_microtasks_pending = false;
         self.denied = false;
+    }
+
+    fn is_committed_same_origin_child(
+        parent_ctx: Option<&Context>,
+        parent: &JsRuntime,
+        id: NodeId,
+        child: &Child,
+    ) -> bool {
+        if child.is_visual_mirror() {
+            return false;
+        }
+        let tab = child.tab.as_ref();
+        let Some(inner) = tab.js.as_ref() else {
+            return false;
+        };
+        child.loaded == Some(tab.nav_generation)
+            && !tab.frames.denied
+            && tab.js_enabled
+            && !parent.frames.opaque
+            && !inner.frames.opaque
+            && parent_ctx.is_none_or(|ctx| !ctx.opaque)
+            && tab.frames.context.as_ref().is_some_and(|ctx| !ctx.opaque)
+            && !parent.frames.restricted.contains(&id)
+            && !parent.is_restricted_iframe_node(id)
+            && parent.iframe_docs.contains_key(&id)
+            && parent.is_connected_frame_node(id)
+            && matches!(parent.base_url.scheme.as_str(), "http" | "https")
+            && parent.base_url.same_origin(&inner.base_url)
+    }
+
+    fn has_same_origin_subtree_microtasks(&self, parent: &JsRuntime) -> bool {
+        if self.children.is_empty() || parent.frames.opaque {
+            return false;
+        }
+        self.children.iter().any(|(&id, child)| {
+            Self::is_committed_same_origin_child(self.context.as_ref(), parent, id, child)
+                && child.tab.js.as_ref().is_some_and(|inner| {
+                    inner.has_pending_microtasks()
+                        || child.tab.frames.has_same_origin_subtree_microtasks(inner)
+                })
+        })
+    }
+
+    fn has_other_same_origin_subtree_microtasks(
+        &self,
+        parent: &JsRuntime,
+        exclude: NodeId,
+    ) -> bool {
+        if self.children.len() <= 1 || parent.frames.opaque {
+            return false;
+        }
+        self.children.iter().any(|(&id, child)| {
+            id != exclude
+                && Self::is_committed_same_origin_child(self.context.as_ref(), parent, id, child)
+                && child.tab.js.as_ref().is_some_and(|inner| {
+                    inner.has_pending_microtasks()
+                        || child.tab.frames.has_same_origin_subtree_microtasks(inner)
+                })
+        })
+    }
+
+    pub(super) fn has_same_origin_descendant_microtasks(&self, parent: &JsRuntime) -> bool {
+        if self.children.is_empty() || parent.frames.opaque {
+            return false;
+        }
+        self.children.iter().any(|(&id, child)| {
+            Self::is_committed_same_origin_child(self.context.as_ref(), parent, id, child)
+                && child
+                    .tab
+                    .js
+                    .as_ref()
+                    .is_some_and(|inner| child.tab.frames.has_same_origin_subtree_microtasks(inner))
+        })
     }
     pub(super) fn has_child(&self, id: NodeId) -> bool {
         self.children.contains_key(&id)
@@ -315,6 +390,17 @@ impl Spec {
     }
 }
 
+fn same_document_url(a: &Url, b: &Url) -> bool {
+    a.scheme == b.scheme
+        && a.host == b.host
+        && a.port == b.port
+        && a.path == b.path
+        && a.query == b.query
+        && a.opaque == b.opaque
+        && a.username() == b.username()
+        && a.password() == b.password()
+}
+
 impl Tab {
     /// Committed same-origin children available to native diagnostics.
     /// Never include an opaque document, a stale navigation, or an
@@ -385,10 +471,28 @@ impl Tab {
         result
     }
 
+    fn drain_parent_microtasks_linked(&mut self) {
+        let Some(js) = self.js.as_mut() else {
+            return;
+        };
+        if !js.has_pending_microtasks() {
+            return;
+        }
+        self.frames.with_children(js, JsRuntime::tick_microtasks_only);
+        if js.dom_mutated {
+            self.needs_style_and_layout = true;
+            self.needs_repaint = true;
+        } else if js.canvas_dirty {
+            self.needs_repaint = true;
+        }
+    }
+
     pub(super) fn in_frame<T>(&mut self, id: NodeId, f: impl FnOnce(&mut Tab) -> T) -> T {
         let child = self.frames.children.get_mut(&id).unwrap();
         let parent_realm = child.parent_realm;
-        child.tab.with_parent_in_realm(parent_realm, &mut self.js, f)
+        let result = child.tab.with_parent_in_realm(parent_realm, &mut self.js, f);
+        self.drain_parent_microtasks_linked();
+        result
     }
 
     fn embed(
@@ -778,6 +882,88 @@ impl Tab {
 
     pub(super) fn tick_frames(&mut self, storage: &mut BrowserStorage) {
         self.discover_frames(storage);
+        let child_ops = match self.js.as_mut() {
+            Some(js) => std::mem::take(&mut js.frames.pending_child_ops),
+            None => return,
+        };
+        for (id, op) in child_ops {
+            let allowed_by_parent = self.js.as_ref().is_some_and(|p| {
+                !self.frames.context.as_ref().is_some_and(|c| c.opaque)
+                    && !p.frames.opaque
+                    && !p.frames.restricted.contains(&id)
+                    && !p.is_restricted_iframe_node(id)
+                    && p.is_connected_frame_node(id)
+            });
+            if !allowed_by_parent {
+                continue;
+            }
+            let Some(child) = self.frames.children.get_mut(&id) else {
+                continue;
+            };
+            if child.is_visual_mirror()
+                || child.tab.frames.denied
+                || child.tab.frames.context.as_ref().is_none_or(|c| c.opaque)
+                || !self.url.same_origin(&child.tab.url)
+            {
+                continue;
+            }
+            match op {
+                bridge::ChildLocationOp::Fragment { url, replace } => {
+                    if child.loaded != Some(child.tab.nav_generation)
+                        || !same_document_url(&child.tab.url, &url)
+                    {
+                        continue;
+                    }
+                    if let Some(rt) = child.tab.js.as_mut() {
+                        rt.apply_same_document_fragment(url, replace);
+                        child.tab.apply_history_changes();
+                    } else {
+                        child.tab.fragment_entry(url, !replace);
+                    }
+                    let updated_url = child.tab.url.clone();
+                    if let Some(js) = self.js.as_mut() {
+                        bridge::sync_mirror_url(js, id, &updated_url);
+                    }
+                    self.needs_repaint = true;
+                }
+                bridge::ChildLocationOp::Reload => {
+                    let mut ran_inline = false;
+                    match &child.spec.source {
+                        Source::Inline(html) | Source::Written(_, html) => {
+                            let html = html.clone();
+                            let parent_url = self.url.clone();
+                            let parent_csp = self.csp.clone();
+                            let parent_realm = child.parent_realm;
+                            child.tab.with_parent_in_realm(
+                                parent_realm,
+                                &mut self.js,
+                                |frame| {
+                                    frame.install_html_document(
+                                        parent_url,
+                                        html,
+                                        None,
+                                        parent_csp,
+                                        storage,
+                                    )
+                                },
+                            );
+                            ran_inline = true;
+                        }
+                        Source::Remote(_, _) | Source::RemoteForm(_, _) => {
+                            let mut req =
+                                HttpRequest::subresource_get(child.tab.url.clone(), &self.url);
+                            req.referrer_policy = child.spec.referrer;
+                            req.cache_mode = ferrum_net::CacheMode::NoCache;
+                            child.tab.send_request(req, false, storage);
+                        }
+                        Source::Blocked | Source::VisualMirror(..) => {}
+                    }
+                    if ran_inline {
+                        self.drain_parent_microtasks_linked();
+                    }
+                }
+            }
+        }
         let Some(js) = self.js.as_mut() else {
             return;
         };
@@ -799,6 +985,7 @@ impl Tab {
                             }
                         });
                     }
+                    self.drain_parent_microtasks_linked();
                 }
             }
         }
@@ -810,7 +997,14 @@ impl Tab {
         let mut installed_mirror_gens: HashMap<u16, u64> = HashMap::new();
         let mut mirror_link_events: Vec<(u16, NodeId, &'static str)> = Vec::new();
         let mut mirror_anim_notices: Vec<(u16, NodeId, ferrum_js::CssAnimationNotice)> = Vec::new();
-        for (&id, child) in &mut self.frames.children {
+        let child_ids: Vec<NodeId> = self.frames.children.keys().copied().collect();
+        for id in child_ids {
+            let sibling_pending = self.js.as_ref().is_some_and(|p| {
+                self.frames.has_other_same_origin_subtree_microtasks(p, id)
+            });
+            let Some(child) = self.frames.children.get_mut(&id) else {
+                continue;
+            };
             let visual_mirror = child.is_visual_mirror();
             let parent_realm = child.parent_realm;
             let mirror_host = child.mirror_host;
@@ -856,67 +1050,95 @@ impl Tab {
                 }
                 continue;
             }
-            let tab = &mut child.tab;
-            tab.with_parent_in_realm(parent_realm, &mut self.js, |child| {
-                child.set_page_activity(self.page_visible,focused);
-                child.tick(storage)
-            });
-            let js = self.js.as_mut().unwrap();
-            if !tab.frames.denied
-                && tab.js.is_some()
-                && (tab.needs_repaint
-                    || tab.needs_style_and_layout
-                    || !self.frames.surfaces.contains_key(&id))
             {
-                if let Some(host_id) = mirror_host {
-                    dirty_mirrors.push(host_id);
-                    self.video_only_nodes.clear();
-                    self.needs_repaint = true;
-                } else if self.layout.as_ref().is_none_or(|layout| {
-                    layout.node_bounds.get(&id).and_then(|r| surface_size(r, self.zoom)).is_some()
-                }) {
-                    self.video_only_nodes.clear();
-                    self.needs_repaint = true;
+                let same_origin_for_gate = self.js.as_ref().is_some_and(|p| {
+                    Host::is_committed_same_origin_child(self.frames.context.as_ref(), p, id, child)
+                });
+                let peer_pending = same_origin_for_gate
+                    && (self.frames.ancestor_microtasks_pending
+                        || sibling_pending
+                        || self
+                            .js
+                            .as_ref()
+                            .is_some_and(JsRuntime::has_pending_microtasks));
+                let tab = &mut child.tab;
+                tab.frames.ancestor_microtasks_pending = peer_pending;
+                tab.with_parent_in_realm(parent_realm, &mut self.js, |child| {
+                    child.set_page_activity(self.page_visible, focused);
+                    child.tick(storage)
+                });
+                tab.frames.ancestor_microtasks_pending = false;
+                let js = self.js.as_mut().unwrap();
+                if !tab.frames.denied
+                    && tab.js.is_some()
+                    && (tab.needs_repaint
+                        || tab.needs_style_and_layout
+                        || !self.frames.surfaces.contains_key(&id))
+                {
+                    if let Some(host_id) = mirror_host {
+                        dirty_mirrors.push(host_id);
+                        self.video_only_nodes.clear();
+                        self.needs_repaint = true;
+                    } else if self.layout.as_ref().is_none_or(|layout| {
+                        layout
+                            .node_bounds
+                            .get(&id)
+                            .and_then(|r| surface_size(r, self.zoom))
+                            .is_some()
+                    }) {
+                        self.video_only_nodes.clear();
+                        self.needs_repaint = true;
+                    }
                 }
-            }
-            if let Some(rt) = &mut tab.js {
-                let batch = std::mem::take(&mut rt.frames.outbox);
-                for m in batch {
-                    match m.to {
-                        Endpoint::Parent => inbox.push((parent_realm, Endpoint::Child(id), m)),
-                        Endpoint::Top if self.frames.context.is_none() => {
-                            inbox.push((0, Endpoint::Child(id), m))
+                if let Some(rt) = &mut tab.js {
+                    let batch = std::mem::take(&mut rt.frames.outbox);
+                    for m in batch {
+                        match m.to {
+                            Endpoint::Parent => inbox.push((parent_realm, Endpoint::Child(id), m)),
+                            Endpoint::Top if self.frames.context.is_none() => {
+                                inbox.push((0, Endpoint::Child(id), m))
+                            }
+                            Endpoint::Top => js.frames.outbox.push_back(m),
+                            _ => rt.frames.outbox.push_back(m),
                         }
-                        Endpoint::Top => js.frames.outbox.push_back(m),
-                        _ => rt.frames.outbox.push_back(m),
+                    }
+                }
+                if child.loaded == Some(tab.nav_generation) {
+                    if let Some(rt) = &tab.js {
+                        bridge::refresh_child(js, id, rt);
+                    }
+                } else {
+                    let ready = tab.frames.denied
+                        || (!tab.is_loading() && (tab.window_load_fired || !tab.js_enabled));
+                    if !ready {
+                        if child.loaded.take().is_some() {
+                            bridge::set_document(js, id, None);
+                        }
+                        waiting += 1;
+                    } else {
+                        child.loaded = Some(tab.nav_generation);
+                        let same_origin = !tab.frames.denied
+                            && !tab.frames.context.as_ref().unwrap().opaque
+                            && self.url.same_origin(&tab.url);
+                        let child_url = tab.js.as_ref().map_or(&tab.url, |rt| &rt.base_url);
+                        bridge::set_document(
+                            js,
+                            id,
+                            if same_origin {
+                                tab.doc().map(|doc| (doc, child_url))
+                            } else {
+                                None
+                            },
+                        );
+                        loaded.push((id, parent_realm));
+                        if let Some(host_id) = mirror_host {
+                            dirty_mirrors.push(host_id);
+                        }
+                        self.needs_repaint = true;
                     }
                 }
             }
-            if child.loaded == Some(tab.nav_generation) {
-                if let Some(rt) = &tab.js {
-                    bridge::refresh_child(js, id, rt);
-                }
-                continue;
-            }
-            let ready = tab.frames.denied
-                || (!tab.is_loading() && (tab.window_load_fired || !tab.js_enabled));
-            if !ready {
-                if child.loaded.take().is_some() {
-                    bridge::set_document(js, id, None);
-                }
-                waiting += 1;
-                continue;
-            }
-            child.loaded = Some(tab.nav_generation);
-            let same_origin = !tab.frames.denied
-                && !tab.frames.context.as_ref().unwrap().opaque
-                && self.url.same_origin(&tab.url);
-            bridge::set_document(js, id, if same_origin { tab.doc() } else { None });
-            loaded.push((id, parent_realm));
-            if let Some(host_id) = mirror_host {
-                dirty_mirrors.push(host_id);
-            }
-            self.needs_repaint = true;
+            self.drain_parent_microtasks_linked();
         }
         for host_id in dirty_mirrors {
             if let Some(host) = self.frames.children.get_mut(&host_id) {

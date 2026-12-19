@@ -826,6 +826,11 @@ impl JsRuntime {
         self.realms.owns_frame(frame)
     }
 
+    /// Returns `true` if the `<iframe>` node is currently restricted from same-origin access.
+    pub fn is_restricted_iframe_node(&self, frame: NodeId) -> bool {
+        crate::realms::is_restricted_iframe(self, frame)
+    }
+
     /// Returns `(sub_doc, live_generation)` when an active in-heap iframe has
     /// renderable or mutated DOM content that needs live visual mirroring in `Tab`.
     pub fn in_heap_frame_live_version(&self, frame: NodeId) -> Option<(NodeId, u64)> {
@@ -2774,6 +2779,25 @@ impl JsRuntime {
         self.with_canvas_batch(Self::tick_scroll_frame_inner)
     }
 
+    /// Drains pending microtasks (including linked same-origin peers) without
+    /// dispatching macrotasks such as timers or `requestAnimationFrame`.
+    pub fn tick_microtasks_only(&mut self) -> bool {
+        self.with_canvas_batch(|rt| {
+            if crate::interrupt::requested() {
+                return false;
+            }
+            rt.begin_task();
+            let ran_any = rt.agent_checkpoint_pending() || rt.has_pending_microtasks();
+            if ran_any {
+                rt.drain_microtasks_reclaiming();
+                if !crate::interrupt::requested() {
+                    rt.maybe_collect_garbage();
+                }
+            }
+            ran_any
+        })
+    }
+
     fn tick_scroll_frame_inner(&mut self) -> bool {
         if crate::interrupt::requested() {
             return false;
@@ -2784,13 +2808,13 @@ impl JsRuntime {
         let prev_deadline = self.scroll_deadline;
         let frame_cap = now + 4.0;
         self.scroll_deadline = Some(prev_deadline.map_or(frame_cap, |p| p.min(frame_cap)));
-        let mut ran_any = self.checkpoint_pending
+        let mut ran_any = self.agent_checkpoint_pending()
             || !self.microtasks.is_empty()
             || self.doc.mutations.busy();
-        if self.checkpoint_pending {
+        if self.agent_checkpoint_pending() {
             self.drain_microtasks_reclaiming();
         }
-        if !self.checkpoint_pending && !crate::interrupt::requested() {
+        if !self.agent_checkpoint_pending() && !crate::interrupt::requested() {
             macro_rules! dispatch {
                 ($source:expr) => {{
                     if crate::interrupt::requested() {
@@ -2798,7 +2822,7 @@ impl JsRuntime {
                         return ran_any;
                     }
                     ran_any |= $source;
-                    if self.checkpoint_pending || crate::interrupt::requested() {
+                    if self.agent_checkpoint_pending() || crate::interrupt::requested() {
                         self.scroll_deadline = prev_deadline;
                         return true;
                     }
@@ -2848,7 +2872,7 @@ impl JsRuntime {
         }
         self.scroll_deadline = prev_deadline;
         if ran_any {
-            if !self.checkpoint_pending && !crate::interrupt::requested() {
+            if !self.agent_checkpoint_pending() && !crate::interrupt::requested() {
                 self.drain_microtasks_reclaiming();
             }
             if !crate::interrupt::requested() && self.allocs_since_gc >= 524_288 {
@@ -2867,16 +2891,17 @@ impl JsRuntime {
         let now = self.now_ms();
         let frame_deadline = self.frame_deadline(now);
         // A bounded checkpoint can yield to the host for input or painting,
-        // but later tasks must not overtake its remaining Promise jobs.
-        let mut ran_any = self.checkpoint_pending;
-        if self.checkpoint_pending {
+        // but later tasks must not overtake its remaining Promise jobs across
+        // this runtime or any linked same-origin frames in the agent.
+        let mut ran_any = self.agent_checkpoint_pending();
+        if ran_any {
             self.drain_microtasks_reclaiming();
         }
-        if !self.checkpoint_pending && !crate::interrupt::requested() {
+        if !self.agent_checkpoint_pending() && !crate::interrupt::requested() {
             ran_any |= self.dispatch_ready_tasks(now, frame_deadline);
         }
         if ran_any {
-            if !self.checkpoint_pending && !crate::interrupt::requested() {
+            if !self.agent_checkpoint_pending() && !crate::interrupt::requested() {
                 self.drain_microtasks_reclaiming();
             }
             if !crate::interrupt::requested() {
@@ -2897,7 +2922,7 @@ impl JsRuntime {
                     return ran_any;
                 }
                 ran_any |= $source;
-                if self.checkpoint_pending || crate::interrupt::requested() {
+                if self.agent_checkpoint_pending() || crate::interrupt::requested() {
                     return true;
                 }
                 if self.allocs_since_gc >= 65_536 {
@@ -2913,7 +2938,7 @@ impl JsRuntime {
             }
             crate::components::flush(self);
             ran_any = true;
-            if self.checkpoint_pending || crate::interrupt::requested() {
+            if self.agent_checkpoint_pending() || crate::interrupt::requested() {
                 return true;
             }
             if self.allocs_since_gc >= 65_536 {
@@ -2927,7 +2952,7 @@ impl JsRuntime {
         dispatch!(self.tick_modules());
 
         self.drain_microtasks_reclaiming();
-        if self.checkpoint_pending || crate::interrupt::requested() {
+        if self.agent_checkpoint_pending() || crate::interrupt::requested() {
             return true;
         }
         dispatch!(crate::file_reader::tick(self));
@@ -3020,9 +3045,15 @@ impl JsRuntime {
             || self.events.busy()
             || self.realms.busy()
             || self.has_pending_requests()
+            || self.checkpoint_pending
             || !self.microtasks.is_empty()
             || self.doc.mutations.busy()
             || self.doc.pending_reactions()
+            || self.pending_navigation.is_some()
+            || self.pending_reload
+            || self.pending_form.is_some()
+            || self.history.has_pending()
+            || !self.frames.pending_child_ops.is_empty()
     }
 
     /// Returns `true` when the runtime has active work that needs interactive
@@ -3107,7 +3138,59 @@ impl JsRuntime {
         self.checkpoint_inner(limit, false);
     }
 
+    pub fn has_pending_microtasks(&self) -> bool {
+        self.checkpoint_pending || !self.microtasks.is_empty() || self.doc.mutations.busy()
+    }
+
+    #[inline]
+    pub(crate) fn is_checkpoint_idle(&self) -> bool {
+        self.call_depth == 0 && !self.draining
+    }
+
+    #[inline]
+    pub(crate) fn mark_pending_microtasks(&mut self) {
+        if !self.microtasks.is_empty() || self.doc.mutations.busy() {
+            self.checkpoint_pending = true;
+        }
+    }
+
+    pub(crate) fn agent_checkpoint_pending(&self) -> bool {
+        self.checkpoint_pending
+            || crate::frames::live::any_child_microtasks_pending(self)
+            || crate::frames::parent_microtasks_pending(self)
+    }
+
     fn checkpoint_inner(&mut self, limit: usize, allow_gc: bool) {
+        let mut remaining = limit;
+        let mut jobs_left = 4096usize;
+        let mut ran_any = false;
+        let has_work = !self.microtasks.is_empty()
+            || self.doc.mutations.busy()
+            || crate::frames::live::any_child_microtasks_pending(self);
+        let mut time_budget_ms = if has_work {
+            self.frame_budget_ms()
+        } else {
+            f64::INFINITY
+        };
+        self.checkpoint_budgeted(
+            limit,
+            &mut remaining,
+            &mut jobs_left,
+            &mut time_budget_ms,
+            &mut ran_any,
+            allow_gc,
+        );
+    }
+
+    pub(crate) fn checkpoint_budgeted(
+        &mut self,
+        limit: usize,
+        remaining: &mut usize,
+        jobs_left: &mut usize,
+        time_budget_ms: &mut f64,
+        ran_any: &mut bool,
+        allow_gc: bool,
+    ) {
         // A new job must not inherit an exhausted counter. Bound the total
         // work between checkpoints too, without popping an unstarted job.
         if self.call_depth != 0 || self.draining {
@@ -3115,44 +3198,78 @@ impl JsRuntime {
         }
         self.draining = true;
         let outer = self.step_budget;
-        let mut remaining = limit;
-        let start = self.now_ms();
-        let end = if self.microtasks.is_empty() {
-            f64::INFINITY
-        } else {
-            self.frame_deadline(start)
-        };
-        for index in 0..4096 {
+        if !self.microtasks.is_empty() || self.doc.mutations.busy() {
+            *time_budget_ms = time_budget_ms.min(self.frame_budget_ms());
+        }
+        let start_now = self.now_ms();
+        let mut last_now = start_now;
+        while *jobs_left > 0 {
             self.flush_mutations();
-            if remaining == 0
+            if *remaining == 0
                 || crate::interrupt::requested()
-                || (index != 0 && end.is_finite() && self.now_ms() >= end)
-                || (index != 0
+                || (*ran_any && *time_budget_ms <= 0.0)
+                || (*ran_any
                     && crate::interrupt::yield_requested()
-                    && self.now_ms() >= start + 4.0)
+                    && self.now_ms() >= start_now + 4.0)
             {
                 break;
             }
             self.step_budget = limit;
             match self.microtasks.pop_front() {
-                Some(Job::Promise(task)) => self.run_reaction(task),
-                Some(Job::Thenable{promise,then,receiver}) => self.run_executor(promise,then,JsVal::Object(receiver)),
+                Some(Job::Promise(task)) => {
+                    *jobs_left -= 1;
+                    *ran_any = true;
+                    self.run_reaction(task);
+                }
+                Some(Job::Thenable {
+                    promise,
+                    then,
+                    receiver,
+                }) => {
+                    *jobs_left -= 1;
+                    *ran_any = true;
+                    self.run_executor(promise, then, JsVal::Object(receiver));
+                }
                 Some(Job::Callback(callback)) => {
-                    if let Err(e)=self.call_function(callback,JsVal::Undefined,&[]) {
+                    *jobs_left -= 1;
+                    *ran_any = true;
+                    if let Err(e) = self.call_function(callback, JsVal::Undefined, &[]) {
                         self.report_job_exception(e);
                     }
-                },
-                Some(Job::Mutations) => crate::mutations::notify(self),
+                }
+                Some(Job::Mutations) => {
+                    *jobs_left -= 1;
+                    *ran_any = true;
+                    crate::mutations::notify(self);
+                }
                 None => {
                     // A slotchange listener can enqueue promises or cause
                     // more distribution changes. Never recurse into a second
                     // checkpoint while dispatching the current one.
-                    if !self.doc.has_shadow_trees() || !crate::components::shadow::notify(self) {
+                    if self.doc.has_shadow_trees() && crate::components::shadow::notify(self) {
+                        *jobs_left -= 1;
+                        *ran_any = true;
+                    } else if crate::frames::live::drain_child_microtasks(
+                        self,
+                        limit,
+                        remaining,
+                        jobs_left,
+                        time_budget_ms,
+                        ran_any,
+                    ) {
+                        last_now = self.now_ms();
+                        continue;
+                    } else {
                         break;
                     }
                 }
             }
-            remaining = remaining.saturating_sub(limit.saturating_sub(self.step_budget));
+            let now = self.now_ms();
+            if time_budget_ms.is_finite() {
+                *time_budget_ms -= (now - last_now).max(0.0);
+            }
+            last_now = now;
+            *remaining = remaining.saturating_sub(limit.saturating_sub(self.step_budget));
             if allow_gc && self.call_depth == 0 && self.allocs_since_gc >= 16_384 {
                 self.maybe_collect_garbage();
             }
@@ -4714,7 +4831,7 @@ impl JsRuntime {
         if key == "location"
             && let Some(win_realm) = self.realms.realm_for_global(obj_id)
         {
-            let raw = self.val_to_string(&val);
+            let raw = self.checked_text(&val)?.to_string();
             crate::realms::navigate_location(self, win_realm, raw, false)?;
             return Ok(());
         }
