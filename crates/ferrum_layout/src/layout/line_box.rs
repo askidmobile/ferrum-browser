@@ -104,10 +104,15 @@ impl Metrics {
     }
 }
 
-/// Inline blocks export their last in-flow line, unless clipped. Flex
-/// containers export the first baseline of their first flex line.
+/// Inline blocks export their last in-flow line, unless clipped. Inline tables
+/// export the baseline of their first row (ignoring captions), and flex/grid
+/// containers export the first baseline of their first line.
 pub(super) fn atomic_baseline(item: &LayoutNode) -> f32 {
     let margin = item.dims.margin_box();
+    if item.style.display == Display::InlineTable {
+        return table_first_baseline_y(item)
+            .map_or(margin.height, |y| y - margin.y);
+    }
     if matches!(item.style.display, Display::InlineFlex | Display::InlineGrid) {
         return first_baseline_offset(item);
     }

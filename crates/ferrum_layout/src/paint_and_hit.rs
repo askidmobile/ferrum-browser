@@ -152,30 +152,64 @@ pub fn paint_with_sprites(
     let scale = params.zoom.max(0.1);
     let placed = layout_ref.placements(params.scroll_x / scale, params.scroll_y / scale, params.elem_scroll_y);
 
-    // If `<body>`'s background propagated to the root canvas and includes a
-    // gradient or image, paint it onto the canvas BEFORE the display list so
-    // `z-index: -1` descendants appear in front of it.
+    // CSS Backgrounds & Borders 3 §2.11.2: if the canvas background (from
+    // `<html>` or propagated from `<body>`) includes a gradient or image, paint
+    // it onto the root canvas BEFORE the display list so `z-index: -1`
+    // descendants appear in front of it, while sizing/positioning against the
+    // root element's box geometry rather than the canvas bounds.
     let skip_body_bg = body_propagated_to_canvas && !is_fullscreen_non_root;
-    if skip_body_bg
-        && let Some(bst) = body_st
-        && (bst.background_image_url.is_some()
-            || bst.background_gradient.is_some()
-            || bst
+    let skip_html_bg = !body_propagated_to_canvas && !is_fullscreen_non_root && canvas_source_st.is_some();
+    if !is_fullscreen_non_root
+        && let Some(cst) = canvas_source_st
+        && (cst.background_image_url.is_some()
+            || cst.background_gradient.is_some()
+            || cst
                 .background_layers
                 .iter()
                 .any(|l| !matches!(l.image, ferrum_css::BackgroundLayerImage::None)))
     {
-        let cw = (layout_ref.viewport_width * scale).max(vp.width);
-        let ch = (layout_ref.content_height * scale).max(vp.height);
-        background::paint(
+        let (origin_bounds, origin_edges) = if let Some(&root_idx) =
+            html_id.and_then(|id| layout_ref.dom_to_index.get(&id))
+        {
+            let root_place = placed.get(root_idx);
+            let root_ln = root_place.node;
+            let bb = root_ln.dims.border_box();
+            let sx = vp.x + (bb.x - root_place.x_scroll) * scale;
+            let sy = if root_place.fixed {
+                vp.y + (bb.y - root_place.extra_y) * scale
+            } else {
+                vp.y + (bb.y - root_place.extra_y) * scale - params.scroll_y
+            };
+            (
+                Rect {
+                    x: sx,
+                    y: sy,
+                    width: bb.width * scale,
+                    height: bb.height * scale,
+                },
+                [root_ln.dims.border, root_ln.dims.padding],
+            )
+        } else {
+            let cw = (layout_ref.viewport_width * scale).max(vp.width);
+            let ch = (layout_ref.content_height * scale).max(vp.height);
+            (
+                Rect {
+                    x: vp.x - params.scroll_x,
+                    y: vp.y - params.scroll_y,
+                    width: cw,
+                    height: ch,
+                },
+                Default::default(),
+            )
+        };
+        background::paint_canvas(
             painter,
             &params,
-            Rect { x: vp.x - params.scroll_x, y: vp.y - params.scroll_y, width: cw, height: ch },
-            [0.0; 4],
-            Default::default(),
+            origin_bounds,
+            origin_edges,
+            clip_vp,
             1.0,
-            bst,
-            false,
+            cst,
         );
     }
     let elem_scroll_empty = params.elem_scroll_y.is_none_or(|m| m.vertical().is_empty() && m.horizontal().is_none());
@@ -257,6 +291,13 @@ pub fn paint_with_sprites(
                     ml = ml.max(128.0 * scale);
                     mt = mt.max(32.0 * scale);
                     mb = mb.max(32.0 * scale);
+                }
+                if ln.style.outline_visible && ln.style.outline_width > 0.0 {
+                    let oe = (ln.style.outline_width + ln.style.outline_offset.max(0.0)) * scale + 2.0;
+                    ml = ml.max(oe);
+                    mr = mr.max(oe);
+                    mt = mt.max(oe);
+                    mb = mb.max(oe);
                 }
                 for sh_spec in &ln.style.box_shadows {
                     if !sh_spec.inset {
@@ -349,6 +390,13 @@ pub fn paint_with_sprites(
                         mt = mt.max(32.0 * scale);
                         mb = mb.max(32.0 * scale);
                     }
+                    if ln.style.outline_visible && ln.style.outline_width > 0.0 {
+                        let oe = (ln.style.outline_width + ln.style.outline_offset.max(0.0)) * scale + 2.0;
+                        ml = ml.max(oe);
+                        mr = mr.max(oe);
+                        mt = mt.max(oe);
+                        mb = mb.max(oe);
+                    }
                     for sh_spec in &ln.style.box_shadows {
                         if !sh_spec.inset {
                             let p = (sh_spec.blur.max(0.5) * 1.6 + sh_spec.spread.max(0.0)) * scale + 2.0;
@@ -430,7 +478,8 @@ pub fn paint_with_sprites(
             &place,
             step.phase,
             image_transform,
-            skip_body_bg && body_id == place.node.dom_node,
+            (skip_body_bg && body_id == place.node.dom_node)
+                || (skip_html_bg && html_id == place.node.dom_node),
             sn,
         );
         for _ in 0..count {
@@ -687,21 +736,10 @@ fn paint_node_pass(
             painter.stroke_rounded_border(sx, sy, sw, sh, radii, bwidths, bcolors);
         }
 
-        // The outline is outside the border and does not consume layout
-        // space. In particular, a zero-width inline may still have a height.
-        if ln.style.outline_visible && ln.style.outline_width > 0. && (sw > 0. || sh > 0.) {
-            let width = ln.style.outline_width * z;
-            let expand = width + ln.style.outline_offset * z;
-            let color = ln.style.outline_color.unwrap_or(ln.style.color)
-                .with_opacity(opacity).to_rgba_array();
-            let corners = radii.map(|r| if r > 0. && sw > 0. && sh > 0. { (r + expand).max(0.) } else { 0. });
-            painter.stroke_rounded_border(
-                sx - expand, sy - expand, sw + 2. * expand, sh + 2. * expand,
-                corners, [width; 4], [color; 4],
-            );
-        } else if ln.dom_node.is_some()
+        if ln.dom_node.is_some()
             && ln.dom_node == params.focused_node
             && !ln.style.outline_none
+            && !(ln.style.outline_visible && ln.style.outline_width > 0.)
             && ln.style.outline_width > 0.
         {
             painter.stroke_rounded_border(
@@ -856,6 +894,39 @@ fn paint_node_pass(
                 );
             }
         }
+    }
+
+    // CSS 2.2 Appendix E §E.2 Step 10: outlines paint after floats and inline content.
+    if phase == Phase::Outline
+        && !ln.style.visibility_hidden
+        && ln.style.outline_visible
+        && ln.style.outline_width > 0.
+        && (sw > 0. || sh > 0.)
+    {
+        let width = ln.style.outline_width * z;
+        let expand = width + ln.style.outline_offset * z;
+        let color = ln
+            .style
+            .outline_color
+            .unwrap_or(ln.style.color)
+            .with_opacity(opacity)
+            .to_rgba_array();
+        let corners = radii.map(|r| {
+            if r > 0. && sw > 0. && sh > 0. {
+                (r + expand).max(0.)
+            } else {
+                0.
+            }
+        });
+        painter.stroke_rounded_border(
+            sx - expand,
+            sy - expand,
+            sw + 2. * expand,
+            sh + 2. * expand,
+            corners,
+            [width; 4],
+            [color; 4],
+        );
     }
 
     if phase == Phase::Scrollbar && sh > 16. && sw > 16. {
@@ -1243,7 +1314,7 @@ fn paint_replaced_element(
             painter.push_clip(cx, cy, cw, ch);
             let fs = ln.style.font_size * z;
             let (asc, _) = fonts.font_vertical_metrics(&ln.style.font_family, fs, 400, false);
-            let txt = crate::controls::select_display_label(params.doc, dom_id, el);
+            let txt = crate::controls::select_display_label(params.doc, params.styles, dom_id, el);
             painter.draw_text(
                 fonts,
                 cx + 2.0,
@@ -1447,7 +1518,7 @@ fn visit_hits(
                     continue;
                 }
             }
-            Phase::Scrollbar => continue,
+            Phase::Scrollbar | Phase::Outline => continue,
         }
         let it = placed.item(step.index);
         let (x, y) = if it.world == Affine::IDENTITY {
@@ -1482,7 +1553,7 @@ fn visit_hits(
                     }
                 }
             }
-            Phase::Scrollbar => continue,
+            Phase::Scrollbar | Phase::Outline => continue,
         }
         // Each overflow clip belongs to the plane of its ancestor, not
         // that of the transformed content passing underneath it.

@@ -49,8 +49,28 @@ fn inherited(name: &str) -> bool {
     )
 }
 
+fn text_prop_mask(name: &str) -> u16 {
+    use super::text_prop_bits::*;
+    match name {
+        "color" => COLOR,
+        "font-weight" => FONT_WEIGHT,
+        "font-style" => FONT_STYLE,
+        "font-size" => FONT_SIZE,
+        "line-height" => LINE_HEIGHT,
+        "font-family" => FONT_FAMILY,
+        "font" => FONT_WEIGHT | FONT_STYLE | FONT_SIZE | LINE_HEIGHT | FONT_FAMILY,
+        "letter-spacing" => LETTER_SPACING,
+        "text-transform" => TEXT_TRANSFORM,
+        "visibility" => VISIBILITY,
+        "text-decoration" | "text-decoration-line" => TEXT_DECORATION,
+        _ => 0,
+    }
+}
+
 pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &str) {
-    let unset = value.eq_ignore_ascii_case("unset");
+    let unset = value.eq_ignore_ascii_case("unset")
+        || value.eq_ignore_ascii_case("revert")
+        || value.eq_ignore_ascii_case("revert-layer");
     let inherit = value.eq_ignore_ascii_case("inherit") || unset && inherited(name);
     if name == "all" {
         let mut reset = if inherit {
@@ -59,6 +79,11 @@ pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, 
             ComputedStyle::inherit_from(parent)
         } else {
             ComputedStyle::default()
+        };
+        reset.own_text_props = if inherit || unset {
+            0
+        } else {
+            super::text_prop_bits::ALL_FIRST_LINE
         };
         // Custom properties are excluded. Generated content belongs to
         // the pseudo-elements and is cascaded separately.
@@ -71,22 +96,49 @@ pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, 
         reset.after_positioned = None;
         reset.before_block = None;
         reset.after_block = None;
+        reset.first_letter = None;
+        reset.first_line = None;
         *st = reset;
         return;
     }
+    let mask = text_prop_mask(name);
     if inherit {
         copy(st, parent, name);
+        st.own_text_props &= !mask;
     } else {
         INITIAL.with(|initial| copy(st, initial, name));
+        st.own_text_props |= mask;
     }
 }
 
-fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
+pub(super) fn copy_all(st: &mut ComputedStyle, from: &ComputedStyle) {
+    let mut reset = from.clone();
+    reset.custom_props = st.custom_props.clone();
+    reset.direction_rtl = st.direction_rtl;
+    reset.before_content = st.before_content.take();
+    reset.after_content = st.after_content.take();
+    reset.before_out_of_flow = st.before_out_of_flow;
+    reset.after_out_of_flow = st.after_out_of_flow;
+    reset.after_positioned = None;
+    reset.before_block = None;
+    reset.after_block = None;
+    reset.first_letter = None;
+    reset.first_line = None;
+    *st = reset;
+}
+
+pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
     macro_rules! fields {
         ($($field:ident),+) => {{ $(st.$field=from.$field.clone();)+ }};
     }
+    let text_mask = text_prop_mask(name);
+    if text_mask != 0 {
+        st.own_text_props = (st.own_text_props & !text_mask) | (from.own_text_props & text_mask);
+    }
     match name {
         "display" => fields!(display),
+        "reading-flow" => fields!(reading_flow),
+        "reading-order" => fields!(reading_order),
         "box-sizing" => fields!(box_sizing),
         "position" => fields!(position),
         "top" | "inset-block-start" => fields!(top),
@@ -407,6 +459,7 @@ fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "outline-width" => fields!(outline_width),
         "outline-offset" => fields!(outline_offset),
         "outline-color" => fields!(outline_color),
+        "content" => fields!(content_url),
         _ => {}
     }
 }

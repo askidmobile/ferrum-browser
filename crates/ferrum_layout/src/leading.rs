@@ -27,12 +27,13 @@ pub fn resolve_line_heights(styles: &mut HashMap<NodeId, ComputedStyle>, fonts: 
                 st.line_height = height;
             }
         }
-        // Generated inline boxes have their own font shorthand and size.
-        for after in [false, true] {
-            let part = if after {
-                &st.after_block
-            } else {
-                &st.before_block
+        // Generated and typographic pseudo-elements have their own font shorthand and size.
+        for kind in 0..4u8 {
+            let part = match kind {
+                0 => &st.before_block,
+                1 => &st.after_block,
+                2 => &st.first_letter,
+                _ => &st.first_line,
             };
             let Some(pseudo) = part.as_ref().filter(|p| p.has_normal_line_height()) else {
                 continue;
@@ -44,10 +45,11 @@ pub fn resolve_line_heights(styles: &mut HashMap<NodeId, ComputedStyle>, fonts: 
                 pseudo.italic,
             );
             if height != pseudo.line_height {
-                let part = if after {
-                    &mut st.after_block
-                } else {
-                    &mut st.before_block
+                let part = match kind {
+                    0 => &mut st.before_block,
+                    1 => &mut st.after_block,
+                    2 => &mut st.first_letter,
+                    _ => &mut st.first_line,
                 };
                 part.as_mut().unwrap().line_height = height;
             }
@@ -90,6 +92,36 @@ mod tests {
         assert_eq!(
             auto.line_height,
             fonts.normal_line_height(&auto.font_family, 24., auto.font_weight, auto.italic)
+        );
+    }
+
+    #[test]
+    fn resolves_normal_line_height_for_first_letter_and_first_line() {
+        let doc = parse_html("<p id='p'>Hello</p>");
+        let css = "#p { font-size: 16px; } #p::first-letter { float: left; font-size: 32px; } #p::first-line { font-size: 20px; }";
+        let mut styles = compute_styles(
+            &doc,
+            &[parse_stylesheet(css)],
+            MediaViewport {
+                width: 640.,
+                height: 480.,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let mut fonts = FontSystem::new();
+        resolve_line_heights(&mut styles, &mut fonts);
+        let p = &styles[&doc.get_element_by_id("p").unwrap()];
+        let fl = p.first_letter.as_deref().expect("first-letter style");
+        let fline = p.first_line.as_deref().expect("first-line style");
+        assert_eq!(
+            fl.line_height,
+            fonts.normal_line_height(&fl.font_family, 32., fl.font_weight, fl.italic)
+        );
+        assert_eq!(
+            fline.line_height,
+            fonts.normal_line_height(&fline.font_family, 20., fline.font_weight, fline.italic)
         );
     }
 }

@@ -230,6 +230,92 @@ impl<'a> InlineSvg<'a> {
         };
         scene.hit_test_all(content_w, content_h, local_x, local_y)
     }
+
+    /// Resolves character start positions `(x, y)` in local SVG user space for `target`
+    /// (`<text>` or `<tspan>` / `<a>` inside `<text>`) using the exact SVG text layout
+    /// cursor (inherited `x`/`y`, `dx`/`dy`, preceding spans, `text-anchor`, and
+    /// `display: none` / `display: contents` rules).
+    pub fn text_char_positions(
+        &mut self,
+        target: NodeId,
+        viewport: (f32, f32),
+    ) -> Option<Vec<(f32, f32)>> {
+        let mut text_node: Option<NodeId> = None;
+        let mut svg_root: Option<NodeId> = None;
+        let mut cur = Some(target);
+        for _ in 0..64 {
+            let Some(id) = cur else { break };
+            if let Some(el) = self.doc.as_element(id)
+                && el.namespace == Namespace::Svg
+            {
+                if text_node.is_none() && el.tag_name == "text" {
+                    text_node = Some(id);
+                }
+                if el.tag_name == "svg" {
+                    svg_root = Some(id);
+                }
+            }
+            cur = self.doc.nodes.get(id.0).and_then(|n| n.parent);
+        }
+        let (text_node, svg_root) = (text_node?, svg_root?);
+        let scene = self.build_scene(svg_root, viewport)?;
+        let root_el = scene.nodes.first()?;
+        let vb = geometry::view_box(root_el);
+        let init_w = viewport.0.max(1.0);
+        let init_h = viewport.1.max(1.0);
+        let initial = vb.unwrap_or([0.0, 0.0, init_w, init_h]);
+        let w = root_el.length("width", initial[2], initial[2]).max(1.0);
+        let h = root_el.length("height", initial[3], initial[3]).max(1.0);
+        let rect = vb.unwrap_or([0.0, 0.0, w, h]);
+        let mut base = SvgStyle::default();
+        base.viewport = (rect[2], rect[3]);
+
+        // Walk the scene tree from root to `text_node`, inheriting styles and enforcing
+        // `display: none` and CSS Display 3 Appendix B `display: contents` suppression.
+        fn find_text_state(
+            scene: &Scene,
+            id: usize,
+            parent: &SvgStyle,
+            text_dom: NodeId,
+        ) -> Option<(usize, SvgStyle)> {
+            let e = &scene.nodes[id];
+            if hit::is_display_none(e) {
+                return None;
+            }
+            let mut state = apply_style_attrs(parent, &e.attrs, &e.css);
+            let is_contents = hit::is_display_contents(e);
+            if is_contents {
+                if !hit::is_contents_unboxable(e, id) {
+                    return None;
+                }
+                state.opacity = 1.0;
+                state.transform = parent.transform;
+            } else if e.name == "svg" && id != 0 {
+                let (vw, vh) = state.viewport;
+                let (nw, nh) = (e.length("width", vw, vw), e.length("height", vh, vh));
+                if nw <= 0.0 || nh <= 0.0 {
+                    return None;
+                }
+                let vb = geometry::view_box(e).unwrap_or([0.0, 0.0, nw, nh]);
+                state.viewport = (vb[2], vb[3]);
+            }
+            if e.dom_id == Some(text_dom) {
+                return Some((id, state));
+            }
+            for child in scene.children(id) {
+                if let Some(found) = find_text_state(scene, child, &state, text_dom) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+
+        let Some((text_scene_id, text_state)) = find_text_state(&scene, 0, &base, text_node) else {
+            return Some(Vec::new());
+        };
+        let mut budget = Budget::new();
+        Some(scene.text_char_positions(text_scene_id, &text_state, self.doc, target, &mut budget))
+    }
 }
 
 struct Builder {

@@ -13,6 +13,7 @@ pub mod selector;
 pub mod style;
 pub mod transform;
 pub mod ua;
+pub mod validate;
 pub mod values;
 pub mod variables;
 
@@ -24,7 +25,11 @@ pub use style::{
     compute_styles, AlignItems, BackgroundLayer, BackgroundLayerImage, BgBox, BgDim, BgPattern, BgPos, BgRepeat, BgSize,
     BoxSizing, ClearMode, ClipPath, ComputedStyle, Display, FlexDirection, FlexWrap, FloatMode, GridLine,
     GridPlacement, GridTrack, IntrinsicSize, JustifyContent, ListStyleType, ObjectFit, PointerEvents, Position,
-    TextAlign, TextTransform, VerticalAlign, WhiteSpace,
+    ReadingFlow, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
+};
+pub use validate::{
+    eval_supports_condition, eval_supports_declaration, eval_supports_single_arg,
+    is_supported_css_property, validate_property_value,
 };
 pub use values::{BoxShadow, CssColor, LengthVal, LinearGradient, UnitContext};
 

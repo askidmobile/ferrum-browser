@@ -17,6 +17,118 @@ pub struct LayoutContext<'a> {
     pub viewport_h: f32,
 }
 
+#[derive(Clone)]
+pub(super) struct InheritedTypoPseudo {
+    pseudo: ComputedStyle,
+    base: ComputedStyle,
+    blocked: u16,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct TypoPropagation {
+    first_line: Vec<InheritedTypoPseudo>,
+    first_letter: Vec<InheritedTypoPseudo>,
+}
+
+impl TypoPropagation {
+    fn is_empty(&self) -> bool {
+        self.first_line.is_empty() && self.first_letter.is_empty()
+    }
+}
+
+/// Returns `true` for Unicode punctuation categories `Ps` (Open), `Pe` (Close),
+/// `Pi` (Initial quote), `Pf` (Final quote), and `Po` (Other) included in
+/// `::first-letter` per CSS Pseudo-Elements Level 4 §2.2.1.
+fn is_first_letter_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        // ASCII Ps / Pe / Po (excludes Pd '-' and Pc '_')
+        '!' | '"' | '#' | '%' | '&' | '\'' | '(' | ')' | '*' | ',' | '.' | '/'
+            | ':' | ';' | '?' | '@' | '[' | '\\' | ']' | '{' | '}'
+            // Latin-1 Ps / Pe / Pi / Pf / Po
+            | '\u{00A1}' | '\u{00A7}' | '\u{00AB}' | '\u{00B6}' | '\u{00B7}'
+            | '\u{00BB}' | '\u{00BF}'
+            // General Punctuation: quotes (Pi/Pf/Ps/Pe) & Po (excludes Pd dashes)
+            | '\u{2016}'..='\u{2027}'
+            | '\u{2030}'..='\u{203E}'
+            | '\u{2041}'..='\u{2043}'
+            | '\u{2045}'..='\u{2051}'
+            | '\u{2053}'
+            | '\u{2055}'..='\u{205E}'
+            // Brackets & supplemental punctuation
+            | '\u{207D}' | '\u{207E}' | '\u{208D}' | '\u{208E}'
+            | '\u{2308}'..='\u{230B}'
+            | '\u{2329}' | '\u{232A}'
+            | '\u{2768}'..='\u{2775}'
+            | '\u{27C5}' | '\u{27C6}'
+            | '\u{27E6}'..='\u{27EF}'
+            | '\u{2983}'..='\u{2998}'
+            | '\u{29D8}'..='\u{29DB}'
+            | '\u{29FC}' | '\u{29FD}'
+            | '\u{2E00}'..='\u{2E16}'
+            | '\u{2E18}'..='\u{2E19}'
+            | '\u{2E1B}' | '\u{2E1E}'..='\u{2E29}'
+            | '\u{2E2A}'..='\u{2E39}'
+            | '\u{2E3C}'..='\u{2E3F}'
+            | '\u{2E41}'..='\u{2E49}'
+            // CJK Symbols & Punctuation (Ps/Pe/Po)
+            | '\u{3001}'..='\u{3003}'
+            | '\u{3008}'..='\u{3011}'
+            | '\u{3014}'..='\u{301B}'
+            | '\u{301D}'..='\u{301F}'
+            | '\u{30FB}'
+            // Fullwidth & Halfwidth Ps / Pe / Po
+            | '\u{FE10}'..='\u{FE19}'
+            | '\u{FE35}'..='\u{FE44}'
+            | '\u{FE47}' | '\u{FE48}'
+            | '\u{FE50}'..='\u{FE52}'
+            | '\u{FE54}'..='\u{FE57}'
+            | '\u{FE59}'..='\u{FE61}'
+            | '\u{FE68}' | '\u{FE6A}' | '\u{FE6B}'
+            | '\u{FF01}'..='\u{FF03}'
+            | '\u{FF05}'..='\u{FF0A}'
+            | '\u{FF0C}' | '\u{FF0E}' | '\u{FF0F}'
+            | '\u{FF1A}' | '\u{FF1B}' | '\u{FF1F}' | '\u{FF20}'
+            | '\u{FF3B}'..='\u{FF3D}'
+            | '\u{FF5B}' | '\u{FF5D}'
+            | '\u{FF5F}'..='\u{FF65}'
+    )
+}
+
+/// Computes the byte end offset of the `::first-letter` selection within `s`
+/// per CSS Pseudo-Elements Level 4 §2.2.1: any leading `Ps/Pe/Pi/Pf/Po`
+/// punctuation, followed by one typographic letter unit (grapheme cluster),
+/// followed by any adjacent trailing `Ps/Pe/Pi/Pf/Po` punctuation.
+/// Returns `None` if `s` contains no non-punctuation grapheme cluster.
+fn first_letter_end_offset(s: &str) -> Option<usize> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut bounds: Vec<usize> = ferrum_render::text::grapheme_boundaries(s).collect();
+    if bounds.last().copied() != Some(s.len()) {
+        bounds.push(s.len());
+    }
+    if bounds.len() < 2 {
+        return None;
+    }
+    let is_punct_cluster = |start: usize, end: usize| {
+        s[start..end].chars().next().is_some_and(is_first_letter_punct)
+    };
+    let mut idx = 0usize;
+    let count = bounds.len() - 1;
+    while idx < count && is_punct_cluster(bounds[idx], bounds[idx + 1]) {
+        idx += 1;
+    }
+    if idx >= count {
+        return None;
+    }
+    idx += 1;
+    while idx < count && is_punct_cluster(bounds[idx], bounds[idx + 1]) {
+        idx += 1;
+    }
+    Some(bounds[idx])
+}
+
 struct LayoutSession<'a, 'b> {
     ctx: &'a mut LayoutContext<'b>,
     intrinsic_cache: HashMap<NodeId, f32>,
@@ -32,6 +144,204 @@ struct LayoutSession<'a, 'b> {
     depth: usize,
     flex_pass: u8,
     viewport_overflow: NodeId,
+    /// Typographic pseudo-elements (`::first-line` / `::first-letter`) propagated
+    /// from enclosing block containers down the first in-flow block path.
+    pending_typo: Option<TypoPropagation>,
+    /// Set when the current block subtree formats a first line or hits a
+    /// non-block-container in-flow child, preventing subsequent siblings from
+    /// inheriting ancestor `::first-line` / `::first-letter`.
+    consumed_first_line: bool,
+    /// True if any text run in the built tree received `::first-line` or
+    /// `::first-letter` styling (enables O(1) fast-path skip in paint-only updates).
+    has_typographic_pseudo_runs: bool,
+    /// Precomputed DOM-order `list-item` counter ordinals for element boxes
+    /// (ensuring block, inline-level, floated, flex, grid, and positioned list
+    /// items share consistent numbering regardless of layout pass order).
+    list_ordinals: HashMap<NodeId, usize>,
+    /// Precomputed DOM-order `list-item` counter ordinals for `::before`/`::after`
+    /// pseudo-elements (`(owner_id, is_before)`).
+    pseudo_list_ordinals: HashMap<(NodeId, bool), usize>,
+}
+
+impl LayoutSession<'_, '_> {
+    fn list_ordinal(&self, id: NodeId) -> usize {
+        self.list_ordinals.get(&id).copied().unwrap_or(1)
+    }
+
+    fn pseudo_list_ordinal(&self, owner: NodeId, before: bool) -> usize {
+        self.pseudo_list_ordinals
+            .get(&(owner, before))
+            .copied()
+            .unwrap_or(1)
+    }
+}
+
+fn collect_list_item_ordinals(
+    doc: &Document,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    root: NodeId,
+) -> (HashMap<NodeId, usize>, HashMap<(NodeId, bool), usize>) {
+    let any_list_item = styles.values().any(|s| {
+        s.display.is_list_item()
+            || s.before_block
+                .as_deref()
+                .is_some_and(|b| b.display.is_list_item())
+            || s.after_block
+                .as_deref()
+                .is_some_and(|a| a.display.is_list_item())
+    });
+    if !any_list_item {
+        return (HashMap::new(), HashMap::new());
+    }
+
+    fn is_list_scope_element(doc: &Document, id: NodeId) -> bool {
+        doc.as_element(id)
+            .is_some_and(|el| matches!(el.tag_name.as_str(), "ol" | "ul" | "menu" | "dir"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        doc: &Document,
+        styles: &HashMap<NodeId, ComputedStyle>,
+        parent: NodeId,
+        counter: &mut usize,
+        has_explicit_scope: bool,
+        depth: usize,
+        out_elems: &mut HashMap<NodeId, usize>,
+        out_pseudos: &mut HashMap<(NodeId, bool), usize>,
+    ) {
+        if depth >= 256 || ferrum_platform::stack_is_low() {
+            return;
+        }
+        if let Some(pst) = styles.get(&parent)
+            && pst.before_content.is_some()
+            && pst
+                .before_block
+                .as_deref()
+                .is_some_and(|b| b.display != Display::None && b.display.is_list_item())
+        {
+            *counter += 1;
+            out_pseudos.insert((parent, true), *counter);
+        }
+        for child in doc.flat_elements(parent) {
+            let Some(st) = styles.get(&child) else {
+                continue;
+            };
+            let disp = used_display(doc, child, st);
+            if disp == Display::None
+                || (disp == Display::Contents && contents_acts_as_none(doc, child))
+            {
+                continue;
+            }
+            if disp == Display::Contents {
+                if is_list_scope_element(doc, child) {
+                    let mut child_counter = 0usize;
+                    walk(
+                        doc,
+                        styles,
+                        child,
+                        &mut child_counter,
+                        true,
+                        depth + 1,
+                        out_elems,
+                        out_pseudos,
+                    );
+                } else {
+                    walk(
+                        doc,
+                        styles,
+                        child,
+                        counter,
+                        has_explicit_scope,
+                        depth + 1,
+                        out_elems,
+                        out_pseudos,
+                    );
+                }
+                continue;
+            }
+            if disp.is_list_item() {
+                *counter += 1;
+                out_elems.insert(child, *counter);
+            }
+            if is_list_scope_element(doc, child) {
+                let mut child_counter = 0usize;
+                walk(
+                    doc,
+                    styles,
+                    child,
+                    &mut child_counter,
+                    true,
+                    depth + 1,
+                    out_elems,
+                    out_pseudos,
+                );
+            } else if has_explicit_scope
+                || (!disp.is_list_item()
+                    && matches!(
+                        disp,
+                        Display::Inline | Display::Ruby | Display::RubyBase | Display::RubyText
+                    ))
+            {
+                walk(
+                    doc,
+                    styles,
+                    child,
+                    counter,
+                    has_explicit_scope,
+                    depth + 1,
+                    out_elems,
+                    out_pseudos,
+                );
+            } else {
+                let mut child_counter = 0usize;
+                walk(
+                    doc,
+                    styles,
+                    child,
+                    &mut child_counter,
+                    false,
+                    depth + 1,
+                    out_elems,
+                    out_pseudos,
+                );
+            }
+        }
+        if let Some(pst) = styles.get(&parent)
+            && pst.after_content.is_some()
+            && pst
+                .after_block
+                .as_deref()
+                .is_some_and(|a| a.display != Display::None && a.display.is_list_item())
+        {
+            *counter += 1;
+            out_pseudos.insert((parent, false), *counter);
+        }
+    }
+
+    let mut out_elems = HashMap::new();
+    let mut out_pseudos = HashMap::new();
+    if let Some(st) = styles.get(&root) {
+        let disp = used_display(doc, root, st);
+        if disp != Display::None {
+            if disp.is_list_item() {
+                out_elems.insert(root, 1);
+            }
+            let mut counter = 0usize;
+            let explicit = is_list_scope_element(doc, root);
+            walk(
+                doc,
+                styles,
+                root,
+                &mut counter,
+                explicit,
+                0,
+                &mut out_elems,
+                &mut out_pseudos,
+            );
+        }
+    }
+    (out_elems, out_pseudos)
 }
 
 /// Relative to the formatting parent's content box. The parent can still
@@ -70,7 +380,7 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
 
     let root_dom = ctx.doc.fullscreen.last().copied()
         .or_else(||ctx.doc.document_element()).unwrap_or_else(|| ctx.doc.root());
-    let root_style = ctx
+    let mut root_style = ctx
         .styles
         .get(&root_dom)
         .cloned()
@@ -79,11 +389,16 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
             style.display=Display::Block;
             style
         });
+    if root_style.display == Display::Contents {
+        root_style.display = Display::Block;
+    }
 
     // CSS Overflow 3 §3.3. The used overflow on the propagating box is
     // visible. Clipping it to its content height would hide absolute apps
     // in otherwise empty bodies and scroll the root twice.
     let viewport_overflow = viewport_overflow_element(ctx.doc,ctx.styles).unwrap_or(root_dom);
+    let (list_ordinals, pseudo_list_ordinals) =
+        collect_list_item_ordinals(ctx.doc, ctx.styles, root_dom);
     let mut session = LayoutSession {
         viewport_overflow,
         ctx: &mut ctx,
@@ -98,6 +413,11 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
         positioned: HashMap::new(),
         flex_pass: 0,
         depth: 0,
+        pending_typo: None,
+        consumed_first_line: false,
+        has_typographic_pseudo_runs: false,
+        list_ordinals,
+        pseudo_list_ordinals,
     };
 
     let mut root_box = LayoutNode::new(Some(root_dom), root_style);
@@ -111,6 +431,7 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
     let viewport = Rect { x: 0.0, y: 0.0, width: vw, height: vh };
     place_visual_box(&mut root_box, viewport, (0.,0.));
     layout_positioned(&mut session, &mut root_box, viewport, None);
+    let has_typographic_pseudo_runs = session.has_typographic_pseudo_runs;
     let mut node_bounds = HashMap::new();
     let mut max_y = vh;
     record_bounds(&mut root_box, &mut node_bounds, &mut max_y, false, None);
@@ -135,6 +456,7 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
         viewport_height: vh,
         content_height: max_y,
         node_bounds,
+        has_typographic_pseudo_runs,
     }
 }
 
@@ -146,6 +468,8 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         return true;
     }
     old.display == new.display
+        && old.original_display_inline == new.original_display_inline
+        && old.own_text_props == new.own_text_props
         && old.box_sizing == new.box_sizing
         && old.position == new.position
         && old.top == new.top
@@ -254,6 +578,9 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         && old.background_image_urls() == new.background_image_urls()
         && old.content_url == new.content_url
         && old.filters == new.filters
+        && old.first_letter == new.first_letter
+        && old.first_line == new.first_line
+        && ((old.first_letter.is_none() && old.first_line.is_none()) || old == new)
 }
 
 /// Area slack (in squared CSS or device pixels) permitted when coalescing
@@ -294,6 +621,26 @@ pub struct InnerScrollBlitSpec {
 }
 
 impl LayoutTree {
+    /// Returns `true` when any changed node styles a text run carrying
+    /// `::first-line` or `::first-letter` overrides (requiring relayout so
+    /// paint-only updates neither drop nor leave stale typographic pseudo styles).
+    pub fn affects_typographic_pseudo_runs(&self, changed: &HashMap<NodeId, ComputedStyle>) -> bool {
+        if !self.has_typographic_pseudo_runs || changed.is_empty() {
+            return false;
+        }
+        fn visit(node: &LayoutNode, changed: &HashMap<NodeId, ComputedStyle>) -> bool {
+            if node
+                .text_runs
+                .iter()
+                .any(|run| run.has_typographic_pseudo && changed.contains_key(&run.style_node))
+            {
+                return true;
+            }
+            node.children.iter().any(|c| visit(c, changed))
+        }
+        visit(&self.root, changed)
+    }
+
     /// Apply paint-only style updates (e.g. `:hover` color/background/underline/opacity)
     /// directly onto the existing `LayoutTree` without running layout.
     pub fn update_paint_styles(&mut self, changed: &HashMap<NodeId, ComputedStyle>) {
@@ -312,6 +659,9 @@ impl LayoutTree {
                     || node.style.clip_path != st.clip_path
                     || node.style.clip_inset != st.clip_inset
                     || node.style.box_shadows.len() != st.box_shadows.len()
+                    || node.style.outline_visible != st.outline_visible
+                    || (node.style.outline_width - st.outline_width).abs() > 1e-4
+                    || (node.style.outline_offset - st.outline_offset).abs() > 1e-4
                     || node.style.stacking_context_flags() != st.stacking_context_flags()
                 {
                     *stacking_changed = true;
@@ -328,6 +678,9 @@ impl LayoutTree {
                 }
             }
             for run in &mut node.text_runs {
+                if run.has_typographic_pseudo {
+                    continue;
+                }
                 if let Some(st) = changed.get(&run.style_node) {
                     let bg_changed = run.style.background_color != st.background_color;
                     // Preserve the line-resolved bidi direction assigned during layout.
@@ -1550,6 +1903,33 @@ fn resolve_box_width(
     intrinsic: IntrinsicWidths,
     allow_auto_margins: bool,
 ) -> f32 {
+    resolve_box_width_in_slot(
+        style,
+        containing_w,
+        containing_w,
+        containing_h,
+        pad,
+        bdr,
+        mar,
+        shrink_to_fit,
+        intrinsic,
+        allow_auto_margins,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_box_width_in_slot(
+    style: &ComputedStyle,
+    containing_w: f32,
+    available_w: f32,
+    containing_h: f32,
+    pad: &EdgeSizes,
+    bdr: &EdgeSizes,
+    mar: &mut EdgeSizes,
+    shrink_to_fit: Option<f32>,
+    intrinsic: IntrinsicWidths,
+    allow_auto_margins: bool,
+) -> f32 {
     let horiz_pb = pad.horizontal() + bdr.horizontal();
     let preferred = style.width.resolve(containing_w).or_else(|| {
         if style.width.is_auto() && !style.width_intrinsic.is_intrinsic() {
@@ -1577,10 +1957,10 @@ fn resolve_box_width(
         if keep_unwrapped || style.float != FloatMode::None {
             raw_fit
         } else {
-            raw_fit.min((containing_w - horiz_pb - mar.horizontal()).max(0.0))
+            raw_fit.min((available_w - horiz_pb - mar.horizontal()).max(0.0))
         }
     } else {
-        (containing_w - horiz_pb - mar.horizontal()).max(0.0)
+        (available_w - horiz_pb - mar.horizontal()).max(0.0)
     };
 
     if let Some(max_w) = style.max_width.resolve(containing_w) {
@@ -1604,9 +1984,9 @@ fn resolve_box_width(
         content_w = content_w.max(mw.max(0.0));
     }
 
-    // Horizontal auto-margin centering for block boxes with constrained width
+    // Horizontal auto-margin centering for block boxes within the available slot.
     let total_used = content_w + horiz_pb;
-    let remaining = containing_w - total_used;
+    let remaining = available_w - total_used;
     if remaining > 0.0 && allow_auto_margins {
         match (style.margin_left.is_auto(), style.margin_right.is_auto()) {
             (true, true) => {
@@ -1669,7 +2049,10 @@ fn apply_explicit_height_constraints(
         };
         h = h.max(mh);
     }
-    if matches!(style.display, Display::Table | Display::TableCell | Display::TableRow) {
+    if matches!(
+        style.display,
+        Display::Table | Display::InlineTable | Display::TableCell | Display::TableRow
+    ) {
         h.max(auto_content_h)
     } else {
         h
@@ -1680,14 +2063,112 @@ fn is_out_of_flow(st: &ComputedStyle) -> bool {
     matches!(st.position, Position::Absolute | Position::Fixed)
 }
 
-/// Flattens `display: contents` wrapper elements so their children participate directly
-/// in the parent's block/flex/grid/inline formatting context (CSS Display 3 §2.2).
-fn collect_flow_children(
+/// CSS Display 3 Appendix B: elements for which `display: contents` behaves as `display: none`.
+fn contents_acts_as_none(doc: &Document, id: NodeId) -> bool {
+    let Some(el) = doc.as_element(id) else {
+        return false;
+    };
+    if el.namespace == ferrum_html::Namespace::Svg {
+        if el.tag_name == "svg" {
+            let parent_is_svg = doc.nodes[id.0]
+                .parent
+                .and_then(|p| doc.as_element(p))
+                .is_some_and(|pe| pe.namespace == ferrum_html::Namespace::Svg);
+            return !parent_is_svg;
+        }
+        return !matches!(el.tag_name.as_str(), "g" | "use" | "tspan" | "a");
+    }
+    matches!(
+        el.tag_name.as_str(),
+        "br" | "wbr"
+            | "meter"
+            | "progress"
+            | "canvas"
+            | "embed"
+            | "object"
+            | "audio"
+            | "iframe"
+            | "img"
+            | "video"
+            | "frame"
+            | "frameset"
+            | "input"
+            | "textarea"
+            | "select"
+    )
+}
+
+/// Effective used `Display` value in layout (CSS Display 3 §2.5 & Appendix B).
+/// Computed `display` stays intact for `getComputedStyle`.
+pub(super) fn used_display(doc: &Document, id: NodeId, st: &ComputedStyle) -> Display {
+    if st.display == Display::Contents && contents_acts_as_none(doc, id) {
+        return Display::None;
+    }
+    if st.display.is_layout_internal()
+        && let Some(el) = doc.as_element(id)
+    {
+        if st.content_url.is_some() {
+            return Display::Inline;
+        }
+        if el.tag_name == "fieldset" {
+            return Display::Block;
+        }
+        if matches!(
+            el.tag_name.as_str(),
+            "img"
+                | "svg"
+                | "canvas"
+                | "video"
+                | "audio"
+                | "input"
+                | "button"
+                | "textarea"
+                | "select"
+                | "iframe"
+        ) {
+            return Display::InlineBlock;
+        }
+    }
+    st.display
+}
+
+/// Returns the flat-tree DOM parent element of a text node (crossing `<slot>` /
+/// `display: contents` boundaries) so text inherits its DOM parent's computed style.
+pub(super) fn text_style_owner(
+    doc: &Document,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    text_id: NodeId,
+    fallback_id: NodeId,
+) -> NodeId {
+    let mut cur = doc.assigned_slot(text_id).or(doc.nodes[text_id.0].parent);
+    let mut steps = 0;
+    while let Some(p) = cur {
+        if steps > 64 {
+            break;
+        }
+        steps += 1;
+        if styles.contains_key(&p) {
+            return p;
+        }
+        cur = doc.assigned_slot(p).or(doc.nodes[p.0].parent);
+    }
+    fallback_id
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FlowItem {
+    Node(NodeId),
+    Pseudo { owner: NodeId, before: bool },
+}
+
+/// Flattens `display: contents` wrapper elements (preserving their `::before` and `::after`
+/// generated content) and non-replaced inline wrappers containing block children.
+fn collect_flow_items(
     doc: &Document,
     styles: &HashMap<NodeId, ComputedStyle>,
     parent_id: NodeId,
     depth: usize,
-    out: &mut Vec<NodeId>,
+    out: &mut Vec<FlowItem>,
 ) {
     if depth > 16 {
         return;
@@ -1697,38 +2178,153 @@ fn collect_flow_children(
             && let Some(st) = styles.get(&cid)
         {
             if st.display == Display::Contents {
-                collect_flow_children(doc, styles, cid, depth + 1, out);
+                if contents_acts_as_none(doc, cid) {
+                    continue;
+                }
+                if st
+                    .before_block
+                    .as_deref()
+                    .is_some_and(|b| b.display != Display::None && !is_out_of_flow(b))
+                {
+                    out.push(FlowItem::Pseudo {
+                        owner: cid,
+                        before: true,
+                    });
+                }
+                collect_flow_items(doc, styles, cid, depth + 1, out);
+                if st
+                    .after_block
+                    .as_deref()
+                    .is_some_and(|a| a.display != Display::None && !is_out_of_flow(a))
+                {
+                    out.push(FlowItem::Pseudo {
+                        owner: cid,
+                        before: false,
+                    });
+                }
                 continue;
             }
             // CSS2.1 §9.2.1.1: unwrap non-replaced inline wrappers containing block children
             // (e.g. Acid1 `<form style="display: inline"><p>...</p><p>...</p></form>`)
+            // while preserving their `::before` and `::after` generated flow items.
             if st.display == Display::Inline
                 && st.float == FloatMode::None
+                && st.content_url.is_none()
                 && !is_out_of_flow(st)
                 && !matches!(
                     el.tag_name.as_str(),
-                    "img" | "svg" | "canvas" | "video" | "audio" | "input" | "textarea" | "select" | "button" | "object" | "br"
+                    "img"
+                        | "svg"
+                        | "canvas"
+                        | "video"
+                        | "audio"
+                        | "input"
+                        | "textarea"
+                        | "select"
+                        | "button"
+                        | "fieldset"
+                        | "object"
+                        | "br"
                 )
-                && doc.flat_elements(cid).iter().any(|&gc| {
-                    styles.get(&gc).is_some_and(|gst| {
-                        gst.float == FloatMode::None
-                            && !is_out_of_flow(gst)
-                            && matches!(
-                                gst.display,
-                                Display::Block
-                                    | Display::ListItem
-                                    | Display::Flex
-                                    | Display::Grid
-                                    | Display::Table
-                            )
-                    })
-                })
+                && has_in_flow_block_descendant(doc, styles, cid, 0)
             {
-                collect_flow_children(doc, styles, cid, depth + 1, out);
+                if st
+                    .before_block
+                    .as_deref()
+                    .is_some_and(|b| b.display != Display::None && !is_out_of_flow(b))
+                {
+                    out.push(FlowItem::Pseudo {
+                        owner: cid,
+                        before: true,
+                    });
+                }
+                collect_flow_items(doc, styles, cid, depth + 1, out);
+                if st
+                    .after_block
+                    .as_deref()
+                    .is_some_and(|a| a.display != Display::None && !is_out_of_flow(a))
+                {
+                    out.push(FlowItem::Pseudo {
+                        owner: cid,
+                        before: false,
+                    });
+                }
                 continue;
             }
         }
-        out.push(cid);
+        out.push(FlowItem::Node(cid));
+    }
+}
+
+fn has_in_flow_block_descendant(
+    doc: &Document,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    id: NodeId,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    for gc in doc.flat_elements(id) {
+        let Some(gst) = styles.get(&gc) else {
+            continue;
+        };
+        if gst.display == Display::Contents {
+            if !contents_acts_as_none(doc, gc)
+                && has_in_flow_block_descendant(doc, styles, gc, depth + 1)
+            {
+                return true;
+            }
+            continue;
+        }
+        if gst.float == FloatMode::None && !is_out_of_flow(gst) {
+            let used = used_display(doc, gc, gst);
+            if used.is_block_outside() {
+                return true;
+            }
+            if used == Display::Inline
+                && gst.content_url.is_none()
+                && doc.as_element(gc).is_some_and(|e| {
+                    !matches!(
+                        e.tag_name.as_str(),
+                        "img"
+                            | "svg"
+                            | "canvas"
+                            | "video"
+                            | "audio"
+                            | "input"
+                            | "textarea"
+                            | "select"
+                            | "button"
+                            | "fieldset"
+                            | "object"
+                            | "br"
+                    )
+                })
+                && has_in_flow_block_descendant(doc, styles, gc, depth + 1)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Flattens `display: contents` wrapper elements so their DOM node children participate
+/// directly in table/other contexts.
+fn collect_flow_children(
+    doc: &Document,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    parent_id: NodeId,
+    depth: usize,
+    out: &mut Vec<NodeId>,
+) {
+    let mut items = Vec::new();
+    collect_flow_items(doc, styles, parent_id, depth, &mut items);
+    for item in items {
+        if let FlowItem::Node(id) = item {
+            out.push(id);
+        }
     }
 }
 
@@ -1744,7 +2340,9 @@ fn collect_element_flow_children(
     }
     for cid in doc.flat_elements(parent_id) {
         if styles.get(&cid).map(|s| s.display) == Some(Display::Contents) {
-            collect_element_flow_children(doc, styles, cid, depth + 1, out);
+            if !contents_acts_as_none(doc, cid) {
+                collect_element_flow_children(doc, styles, cid, depth + 1, out);
+            }
         } else {
             out.push(cid);
         }
@@ -1755,22 +2353,20 @@ fn is_inline_level_child(doc: &Document, styles: &HashMap<NodeId, ComputedStyle>
     match &doc.nodes[id.0].kind {
         NodeKind::Text(t) => !t.is_empty(),
         NodeKind::Element(el) => {
+            let Some(st) = styles.get(&id) else {
+                return el.tag_name == "br";
+            };
+            let disp = used_display(doc, id, st);
+            if disp == Display::None {
+                return false;
+            }
             if el.tag_name == "br" {
                 return true;
-            }
-            let Some(st) = styles.get(&id) else {
-                return false;
-            };
-            if st.display == Display::None {
-                return false;
             }
             if is_out_of_flow(st) || st.float != FloatMode::None {
                 return false;
             }
-            matches!(
-                st.display,
-                Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
-            )
+            disp.is_inline_outside()
         }
         _ => false,
     }
@@ -1790,13 +2386,23 @@ fn is_replaced_or_atomic_inline(
     }
     if matches!(
         el.tag_name.as_str(),
-        "img" | "svg" | "canvas" | "video" | "audio" | "input" | "button" | "textarea" | "select" | "iframe"
+        "img"
+            | "svg"
+            | "canvas"
+            | "video"
+            | "audio"
+            | "input"
+            | "button"
+            | "fieldset"
+            | "textarea"
+            | "select"
+            | "iframe"
     ) {
         return true;
     }
     ctx.styles
         .get(&id)
-        .map(|s| matches!(s.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid))
+        .map(|s| s.content_url.is_some() || used_display(ctx.doc, id, s).is_atomic_inline())
         .unwrap_or(false)
 }
 
@@ -1811,7 +2417,14 @@ fn intrinsic_replaced_size(
     let tag = el.tag_name.as_str();
 
     let mut button_input = false;
-    let (nat_w, nat_h) = match tag {
+    let (nat_w, nat_h) = if let Some(ref content_url) = style.content_url {
+        if let Some(img) = ctx.images.get(content_url) {
+            (img.width as f32, img.height as f32)
+        } else {
+            (0.0, 0.0)
+        }
+    } else {
+        match tag {
         "iframe" => (300.0, 150.0),
         "audio" => if el.get_attr("controls").is_some() { (300.,54.) } else { (0.,0.) },
         "video" => {
@@ -1951,6 +2564,7 @@ fn intrinsic_replaced_size(
             )
         }
         _ => return None,
+        }
     };
 
     let horiz_pb = style.padding_left.resolve_or(containing_w, 0.0)
@@ -2265,6 +2879,21 @@ fn measure_intrinsic_width_inner(
         }
         return result;
     }
+    if st.display.is_table() {
+        ctx.depth += 1;
+        let content_w = table::intrinsic_width(ctx, node_id, &st, false);
+        ctx.depth -= 1;
+        let raw_outer = content_w + extra;
+        let result = if !ignore_self_width && width_applies {
+            apply_intrinsic_max_constraints(ctx, node_id, &st, mar, extra, Some(raw_outer), raw_outer)
+        } else {
+            raw_outer
+        };
+        if !ignore_self_width {
+            ctx.intrinsic_cache.insert(node_id, result);
+        }
+        return result;
+    }
     ctx.depth += 1;
     let mut sum_inline = 0.0f32;
     // At inline boundaries the trailing space of one text run collapses
@@ -2275,60 +2904,138 @@ fn measure_intrinsic_width_inner(
     let mut pending = 0.0f32;
     let mut max_block = 0.0f32;
     let mut children = Vec::new();
-    collect_flow_children(ctx.doc, ctx.styles, node_id, 0, &mut children);
+    collect_flow_items(ctx.doc, ctx.styles, node_id, 0, &mut children);
     let flex = matches!(st.display, Display::Flex | Display::InlineFlex);
     let is_row_flex = flex && matches!(st.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+    let mut in_flex_text_run = false;
     if let Some((pseudo, text)) = generated::part(&st, true) {
-        generated::intrinsic_text(ctx.fonts, pseudo, text, flex, &mut sum_inline, &mut leading, &mut pending);
+        let is_contents = pseudo.display == Display::Contents;
+        generated::intrinsic_pseudo(
+            ctx.fonts,
+            pseudo,
+            text,
+            flex && !is_contents,
+            &mut sum_inline,
+            &mut leading,
+            &mut pending,
+        );
+        if flex && is_contents && !text.is_empty() {
+            in_flex_text_run = true;
+        }
     }
-    for child in children {
-        match &ctx.ctx.doc.nodes[child.0].kind {
-            // Flexbox §4: an anonymous flex item containing only document
-            // whitespace is not rendered, even with white-space: pre.
-            // Match layout_flex_children before computing the flex basis.
-            NodeKind::Text(t) if flex && t.chars().all(is_css_collapsible_ws) => continue,
-            NodeKind::Text(t) => generated::intrinsic_text(
-                ctx.ctx.fonts, &st, t, flex, &mut sum_inline, &mut leading, &mut pending,
-            ),
-            NodeKind::Element(_) => {
-                if ctx.styles.get(&child).is_none_or(|s| s.display == Display::None || is_out_of_flow(s)) {
-                    continue;
-                }
-                if ctx.doc.as_element(child).is_some_and(|e| e.tag_name == "br") {
-                    max_block = max_block.max(sum_inline);
-                    sum_inline = 0.;
-                    leading = 0.;
-                    pending = 0.;
-                    continue;
-                }
-                let cw = measure_intrinsic_width_inner(ctx, child, false, false);
-                // A column's flex items are blockified. Adding the widths
-                // of inline siblings would make a shrink-to-fit dialog as wide
-                // as all of its labels laid out on a single line.
-                if is_row_flex || !flex && is_inline_level_child(ctx.doc, ctx.styles, child) {
-                    if sum_inline > 0. && is_row_flex && cw > 0. { sum_inline += st.column_gap; }
-                    if !flex {
-                        let (before,after) = ctx.inline_spaces.get(&child).copied().unwrap_or_default();
-                        pending = pending.max(before);
-                        if cw > 0. {
-                            if sum_inline > 0. { sum_inline += pending; } else { leading = leading.max(pending); }
-                            pending = after;
-                        } else {
-                            pending = pending.max(after);
-                        }
+    for item in children {
+        match item {
+            FlowItem::Pseudo { owner, before } => {
+                if let Some(ost) = ctx.ctx.styles.get(&owner)
+                    && let Some((pseudo, text)) = generated::part(ost, before)
+                {
+                    let is_contents = pseudo.display == Display::Contents;
+                    if flex && !is_contents {
+                        in_flex_text_run = false;
+                        pending = 0.;
                     }
-                    sum_inline += cw;
-                } else {
-                    max_block = max_block.max(cw).max(sum_inline);
-                    sum_inline = 0.;
-                    pending = 0.;
+                    generated::intrinsic_pseudo(
+                        ctx.ctx.fonts,
+                        pseudo,
+                        text,
+                        flex && !is_contents,
+                        &mut sum_inline,
+                        &mut leading,
+                        &mut pending,
+                    );
+                    if flex && is_contents && !text.is_empty() {
+                        in_flex_text_run = true;
+                    }
                 }
             }
-            _ => {}
+            FlowItem::Node(child) => match &ctx.ctx.doc.nodes[child.0].kind {
+                // Flexbox §4: leading/isolated whitespace outside a contiguous text run
+                // does not create an anonymous flex item, while spaces inside a contiguous
+                // run (including across `display: contents` boundaries) are preserved.
+                NodeKind::Text(t) if flex && !in_flex_text_run && t.chars().all(is_css_collapsible_ws) => {
+                    continue;
+                }
+                NodeKind::Text(t) => {
+                    let owner = text_style_owner(ctx.ctx.doc, ctx.ctx.styles, child, node_id);
+                    let run_style = ctx.ctx.styles.get(&owner).unwrap_or(&st);
+                    let slice = if flex && !in_flex_text_run {
+                        if sum_inline > 0. && is_row_flex {
+                            sum_inline += st.column_gap;
+                        }
+                        pending = 0.;
+                        t.trim_start_matches(is_css_collapsible_ws)
+                    } else {
+                        t.as_str()
+                    };
+                    let before_sum = sum_inline;
+                    generated::intrinsic_text(
+                        ctx.ctx.fonts,
+                        run_style,
+                        slice,
+                        false,
+                        &mut sum_inline,
+                        &mut leading,
+                        &mut pending,
+                    );
+                    if flex && (sum_inline > before_sum || !slice.chars().all(is_css_collapsible_ws)) {
+                        in_flex_text_run = true;
+                    }
+                }
+                NodeKind::Element(_) => {
+                    if ctx.styles.get(&child).is_none_or(|s| {
+                        used_display(ctx.doc, child, s) == Display::None || is_out_of_flow(s)
+                    }) {
+                        continue;
+                    }
+                    if flex {
+                        in_flex_text_run = false;
+                        pending = 0.;
+                    }
+                    if ctx.doc.as_element(child).is_some_and(|e| e.tag_name == "br") {
+                        max_block = max_block.max(sum_inline);
+                        sum_inline = 0.;
+                        leading = 0.;
+                        pending = 0.;
+                        continue;
+                    }
+                    let cw = measure_intrinsic_width_inner(ctx, child, false, false);
+                    // A column's flex items are blockified. Adding the widths
+                    // of inline siblings would make a shrink-to-fit dialog as wide
+                    // as all of its labels laid out on a single line.
+                    if is_row_flex || !flex && is_inline_level_child(ctx.doc, ctx.styles, child) {
+                        if sum_inline > 0. && is_row_flex && cw > 0. { sum_inline += st.column_gap; }
+                        if !flex {
+                            let (before, after) = ctx.inline_spaces.get(&child).copied().unwrap_or_default();
+                            pending = pending.max(before);
+                            if cw > 0. {
+                                if sum_inline > 0. { sum_inline += pending; } else { leading = leading.max(pending); }
+                                pending = after;
+                            } else {
+                                pending = pending.max(after);
+                            }
+                        }
+                        sum_inline += cw;
+                    } else {
+                        max_block = max_block.max(cw).max(sum_inline);
+                        sum_inline = 0.;
+                        pending = 0.;
+                    }
+                }
+                _ => {}
+            },
         }
     }
     if let Some((pseudo, text)) = generated::part(&st, false) {
-        generated::intrinsic_text(ctx.fonts, pseudo, text, flex, &mut sum_inline, &mut leading, &mut pending);
+        let is_contents = pseudo.display == Display::Contents;
+        generated::intrinsic_pseudo(
+            ctx.fonts,
+            pseudo,
+            text,
+            flex && !is_contents,
+            &mut sum_inline,
+            &mut leading,
+            &mut pending,
+        );
     }
     ctx.depth -= 1;
     if st.display == Display::Inline && (leading > 0. || pending > 0.) {
@@ -2631,6 +3338,19 @@ fn min_width_contribution(
         if preferred && !ignore_self_width { ctx.min_cache.insert(id, value); }
         return value;
     }
+    if style.display.is_table() {
+        ctx.depth += 1;
+        let raw_min = table::intrinsic_width(ctx, id, &style, true);
+        ctx.depth -= 1;
+        let content = if !ignore_self_width && width_applies {
+            apply_intrinsic_min_constraints(ctx, id, &style, horizontal_pb, raw_min)
+        } else {
+            raw_min
+        };
+        let value = content + edges;
+        if preferred && !ignore_self_width { ctx.min_cache.insert(id, value); }
+        return value;
+    }
     let row = matches!(style.display, Display::Flex | Display::InlineFlex)
         && matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse)
         && style.flex_wrap == FlexWrap::Nowrap;
@@ -2646,15 +3366,36 @@ fn min_width_contribution(
     }
     let mut row_sum = 0_f32;
     ctx.depth += 1;
-    for child in ctx.doc.flat_children(id) {
-        let part = match &ctx.ctx.doc.nodes[child.0].kind {
-            NodeKind::Text(text) => min_content_text_width(
-                ctx.ctx.fonts,
-                &apply_text_transform(text, style.text_transform),
-                &style,
-            ),
-            NodeKind::Element(_) => min_content_width(ctx, child),
-            _ => continue,
+    let mut children = Vec::new();
+    collect_flow_items(ctx.doc, ctx.styles, id, 0, &mut children);
+    for item in children {
+        let part = match item {
+            FlowItem::Pseudo { owner, before } => {
+                if let Some(ost) = ctx.ctx.styles.get(&owner)
+                    && let Some((pseudo, text)) = generated::part(ost, before)
+                {
+                    min_content_text_width(
+                        ctx.ctx.fonts,
+                        &apply_text_transform(text, pseudo.text_transform),
+                        pseudo,
+                    )
+                } else {
+                    continue;
+                }
+            }
+            FlowItem::Node(child) => match &ctx.ctx.doc.nodes[child.0].kind {
+                NodeKind::Text(text) => {
+                    let owner = text_style_owner(ctx.ctx.doc, ctx.ctx.styles, child, id);
+                    let run_style = ctx.ctx.styles.get(&owner).unwrap_or(&style);
+                    min_content_text_width(
+                        ctx.ctx.fonts,
+                        &apply_text_transform(text, run_style.text_transform),
+                        run_style,
+                    )
+                }
+                NodeKind::Element(_) => min_content_width(ctx, child),
+                _ => continue,
+            },
         };
         width = width.max(part);
         if row && part > 0. {
@@ -2733,7 +3474,20 @@ fn layout_block(
     containing_w: f32,
     pos_cb: Rect,
 ) {
-    layout_box_internal(ctx, ln, origin_x, origin_y, containing_w, pos_cb, None);
+    layout_box_internal_in_slot(ctx, ln, origin_x, origin_y, containing_w, containing_w, pos_cb, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_block_in_slot(
+    ctx: &mut LayoutSession<'_, '_>,
+    ln: &mut LayoutNode,
+    origin_x: f32,
+    origin_y: f32,
+    containing_w: f32,
+    available_w: f32,
+    pos_cb: Rect,
+) {
+    layout_box_internal_in_slot(ctx, ln, origin_x, origin_y, containing_w, available_w, pos_cb, None);
 }
 
 fn layout_box_internal(
@@ -2745,6 +3499,29 @@ fn layout_box_internal(
     pos_cb: Rect,
     shrink_to_fit: Option<f32>,
 ) {
+    layout_box_internal_in_slot(
+        ctx,
+        ln,
+        origin_x,
+        origin_y,
+        containing_w,
+        containing_w,
+        pos_cb,
+        shrink_to_fit,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_box_internal_in_slot(
+    ctx: &mut LayoutSession<'_, '_>,
+    ln: &mut LayoutNode,
+    origin_x: f32,
+    origin_y: f32,
+    containing_w: f32,
+    available_w: f32,
+    pos_cb: Rect,
+    shrink_to_fit: Option<f32>,
+) {
     if ctx.depth >= 256 || ferrum_platform::stack_is_low() {
         return;
     }
@@ -2753,19 +3530,29 @@ fn layout_box_internal(
         ln.style.overflow_hidden=false;
         ln.style.overflow_y_scrollable=false;
     }
-    layout_normal_flow(ctx, ln, origin_x, origin_y, containing_w, pos_cb, shrink_to_fit);
+    layout_normal_flow(ctx, ln, origin_x, origin_y, containing_w, available_w, pos_cb, shrink_to_fit);
+    if let Some(dom_id) = ln.dom_node
+        && ln.style.display.is_list_item()
+    {
+        let st = ln.style.clone();
+        let ord = ctx.list_ordinal(dom_id);
+        attach_list_marker(ctx, ln, &st, pos_cb, ord);
+    }
     ctx.depth -= 1;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_normal_flow(
     ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
     origin_x: f32,
     origin_y: f32,
     containing_w: f32,
+    available_w: f32,
     pos_cb: Rect,
     shrink_to_fit: Option<f32>,
 ) {
+    let incoming_typo = ctx.pending_typo.take();
     let (pad, bdr, mut mar) = resolve_edges(&ln.style, containing_w);
 
     // Check if this is a replaced element (`<img>`, `<canvas>`, `<svg>`, `<input>`, etc.)
@@ -2773,10 +3560,11 @@ fn layout_normal_flow(
         if let Some((rw, rh)) =
             intrinsic_replaced_size(ctx, dom_id, &ln.style, containing_w, pos_cb.height)
         {
+            ctx.consumed_first_line = true;
             // Apply horizontal `margin: auto` centering for block-level replaced elements (`svg { display: block; margin: auto; }`)
-            if ln.style.display == Display::Block && shrink_to_fit.is_none() {
+            if ln.style.display.is_block_outside() && shrink_to_fit.is_none() {
                 let total_used = rw + pad.horizontal() + bdr.horizontal();
-                let remaining = containing_w - total_used;
+                let remaining = available_w - total_used;
                 if remaining > 0.0 {
                     match (ln.style.margin_left.is_auto(), ln.style.margin_right.is_auto()) {
                         (true, true) => {
@@ -2807,7 +3595,7 @@ fn layout_normal_flow(
     }
 
     let allow_auto_margins = shrink_to_fit.is_none();
-    let avail_content = (containing_w - pad.horizontal() - bdr.horizontal() - mar.horizontal()).max(0.0);
+    let avail_content = (available_w - pad.horizontal() - bdr.horizontal() - mar.horizontal()).max(0.0);
     let intrinsic = IntrinsicWidths {
         width: if shrink_to_fit.is_none()
             && ln.style.width.is_auto()
@@ -2857,9 +3645,10 @@ fn layout_normal_flow(
             None
         },
     };
-    let content_w = resolve_box_width(
+    let content_w = resolve_box_width_in_slot(
         &ln.style,
         containing_w,
+        available_w,
         pos_cb.height,
         &pad,
         &bdr,
@@ -2926,10 +3715,19 @@ fn layout_normal_flow(
     // belongs to its spot in normal flow, not the end of the parent.
     // Dispatch formatting context based on `display`
     let auto_h = match ln.style.display {
-        Display::Flex | Display::InlineFlex => layout_flex_children(ctx, ln, child_pos_cb, own_definite_h, parent_cb_h),
-        Display::Grid | Display::InlineGrid => layout_grid_children(ctx, ln, child_pos_cb, own_definite_h),
-        Display::Table => layout_table_children(ctx, ln, child_pos_cb),
-        _ => layout_block_and_inline_children(ctx, ln, child_pos_cb),
+        Display::Flex | Display::InlineFlex => {
+            ctx.consumed_first_line = true;
+            layout_flex_children(ctx, ln, child_pos_cb, own_definite_h, parent_cb_h)
+        }
+        Display::Grid | Display::InlineGrid => {
+            ctx.consumed_first_line = true;
+            layout_grid_children(ctx, ln, child_pos_cb, own_definite_h)
+        }
+        Display::Table | Display::InlineTable => {
+            ctx.consumed_first_line = true;
+            layout_table_children(ctx, ln, child_pos_cb)
+        }
+        _ => layout_block_and_inline_children(ctx, ln, child_pos_cb, incoming_typo),
     };
 
     // Size containment computes the principal box as though its contents
@@ -2984,8 +3782,14 @@ fn layout_normal_flow(
         let mut pending = Vec::new();
         while let Some(id)=children.pop() {
             let Some(style)=ctx.ctx.styles.get(&id) else{continue};
-            if style.display==Display::None{continue}
-            if style.after_positioned.is_some() || is_out_of_flow(style) {
+            if used_display(ctx.ctx.doc, id, style) == Display::None { continue }
+            let has_oof_contents_pseudo = style.display == Display::Contents
+                && (style.before_block.as_deref().is_some_and(is_out_of_flow)
+                    || style.after_block.as_deref().is_some_and(is_out_of_flow));
+            if style.after_positioned.is_some()
+                || has_oof_contents_pseudo
+                || (style.display != Display::Contents && is_out_of_flow(style))
+            {
                 let position = ctx.static_positions.remove(&id)
                     .unwrap_or(StaticPosition { x: 0., y: auto_h });
                 pending.push((id, position));
@@ -3112,10 +3916,14 @@ fn layout_positioned(
                     text: ap.content.clone(),
                     inline_bg: None,
                     space_before: false,
+                    has_typographic_pseudo: false,
                 });
                 ln.children.push(pnode);
             }
-            if cst.display == Display::None || !is_out_of_flow(&cst) {
+            if cst.display == Display::Contents {
+                place_oof_pseudo_blocks(ctx, ln, Some(child_id), &cst, pos_cb, fixed_cb, origin, false);
+            }
+            if matches!(cst.display, Display::None | Display::Contents) || !is_out_of_flow(&cst) {
                 continue;
             }
             let (cb, origin) = if cst.position == Position::Absolute
@@ -3150,13 +3958,46 @@ fn layout_positioned(
     }
     // Generated boxes participate in positioning and stacking, but never
     // consume a line or move the contents of a button/scroll container.
-    for before in [true,false] {
-        let pseudo=if before {ln.style.before_block.as_deref()}else{ln.style.after_block.as_deref()};
-        if let Some(style)=pseudo.filter(|s|is_out_of_flow(s)) {
+    let self_style = ln.style.clone();
+    place_oof_pseudo_blocks(
+        ctx,
+        ln,
+        ln.dom_node,
+        &self_style,
+        pos_cb,
+        fixed_cb,
+        StaticPosition::default(),
+        true,
+    );
+
+    for child in &mut ln.children {
+        layout_positioned(ctx, child, pos_cb, fixed_cb);
+    }
+    ctx.depth -= 1;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_oof_pseudo_blocks(
+    ctx: &mut LayoutSession<'_, '_>,
+    ln: &mut LayoutNode,
+    owner: Option<NodeId>,
+    host_style: &ComputedStyle,
+    pos_cb: Rect,
+    fixed_cb: Option<Rect>,
+    origin: StaticPosition,
+    insert_before_at_front: bool,
+) {
+    for before in [true, false] {
+        let pseudo = if before {
+            host_style.before_block.as_deref()
+        } else {
+            host_style.after_block.as_deref()
+        };
+        if let Some(style) = pseudo.filter(|s| is_out_of_flow(s)) {
             let pseudo_text = if before {
-                ln.style.before_content.as_deref()
-            } else if ln.style.after_positioned.is_none() {
-                ln.style.after_content.as_deref()
+                host_style.before_content.as_deref()
+            } else if host_style.after_positioned.is_none() {
+                host_style.after_content.as_deref()
             } else {
                 None
             };
@@ -3170,42 +4011,59 @@ fn layout_positioned(
                 let (pad, border, _) = resolve_edges(style, pos_cb.width);
                 let include_edges = style.box_sizing == BoxSizing::BorderBox;
                 if style.width.is_auto() && (style.left.is_auto() || style.right.is_auto()) {
-                    let edges = if include_edges { pad.horizontal() + border.horizontal() } else { 0. };
+                    let edges = if include_edges {
+                        pad.horizontal() + border.horizontal()
+                    } else {
+                        0.
+                    };
                     sized.width = LengthVal::Px(ctx.fonts.measure_style(text, style) + edges);
                 }
                 if style.height.is_auto() && (style.top.is_auto() || style.bottom.is_auto()) {
-                    let edges = if include_edges { pad.vertical() + border.vertical() } else { 0. };
+                    let edges = if include_edges {
+                        pad.vertical() + border.vertical()
+                    } else {
+                        0.
+                    };
                     sized.height = LengthVal::Px(style.line_height + edges);
                 }
                 &sized
             } else {
                 style
             };
-            let mut generated = place_absolute(ctx, ln, None, box_style, pos_cb, fixed_cb, StaticPosition::default());
-            generated.pseudo_origin = ln.dom_node.map(|id| {
+            let mut generated = place_absolute(ctx, ln, None, box_style, pos_cb, fixed_cb, origin);
+            generated.pseudo_origin = owner.map(|id| {
                 if before {
                     PseudoOrigin::Before(id)
                 } else {
                     PseudoOrigin::After(id)
                 }
             });
-            if let (Some(owner), Some(text)) = (ln.dom_node, text) {
+            if let (Some(owner), Some(text)) = (owner, text) {
                 let baseline = Strut::new(ctx.fonts, style).baseline;
                 let rect = generated.dims.content;
-                generated.text_runs.push(TextRun{
-                    text_node:owner,style_node:owner,style:style.clone(),rect,
-                    baseline_y:rect.y+baseline,text:text.to_owned(),inline_bg:None,
-                    space_before:false,
+                generated.text_runs.push(TextRun {
+                    text_node: owner,
+                    style_node: owner,
+                    style: style.clone(),
+                    rect,
+                    baseline_y: rect.y + baseline,
+                    text: text.to_owned(),
+                    inline_bg: None,
+                    space_before: false,
+                    has_typographic_pseudo: false,
                 });
             }
-            if before {ln.children.insert(0,generated)}else{ln.children.push(generated)}
+            if style.display.is_list_item() {
+                let ord = owner.map_or(1, |id| ctx.pseudo_list_ordinal(id, before));
+                attach_list_marker(ctx, &mut generated, style, pos_cb, ord);
+            }
+            if before && insert_before_at_front {
+                ln.children.insert(0, generated);
+            } else {
+                ln.children.push(generated);
+            }
         }
     }
-
-    for child in &mut ln.children {
-        layout_positioned(ctx, child, pos_cb, fixed_cb);
-    }
-    ctx.depth -= 1;
 }
 
 /// Positions are resolved after the normal flow has acquired its final
@@ -3544,6 +4402,78 @@ fn collect_nested_floats(
     }
 }
 
+fn first_text_baseline(node: &LayoutNode) -> Option<f32> {
+    if let Some(run) = node.text_runs.first() {
+        return Some(run.baseline_y);
+    }
+    for child in &node.children {
+        if !is_out_of_flow(&child.style)
+            && child.style.float == FloatMode::None
+            && let Some(y) = first_text_baseline(child)
+        {
+            return Some(y);
+        }
+    }
+    None
+}
+
+fn attach_list_marker(
+    ctx: &mut LayoutSession<'_, '_>,
+    box_node: &mut LayoutNode,
+    cst: &ComputedStyle,
+    pos_cb: Rect,
+    li_ordinal: usize,
+) {
+    if !cst.display.is_list_item() || cst.list_style_type == ListStyleType::None {
+        return;
+    }
+    // An outside list marker still establishes the first line of
+    // an otherwise empty item. Consecutive bullets cannot overlap.
+    if box_node.dims.content.height == 0.
+        && cst.height.is_auto()
+        && box_node.children.is_empty()
+        && box_node.text_runs.is_empty()
+        && box_node.natural_height.is_some()
+        && cst.container_type != ferrum_css::ContainerType::Size
+    {
+        box_node.dims.content.height = apply_explicit_height_constraints(
+            cst,
+            pos_cb.height,
+            &box_node.dims.padding,
+            &box_node.dims.border,
+            cst.line_height,
+        );
+    }
+    let ord = li_ordinal.max(1);
+    let marker_str = match cst.list_style_type {
+        ListStyleType::Disc => String::from("•"),
+        ListStyleType::Circle => String::from("◦"),
+        ListStyleType::Square => String::from("▪"),
+        ListStyleType::Decimal => format!("{ord}."),
+        ListStyleType::None => String::new(),
+    };
+    let (asc, _) = ctx.fonts.font_vertical_metrics(
+        &cst.font_family,
+        cst.font_size,
+        cst.font_weight,
+        false,
+    );
+    let mw = ctx.fonts.measure_text(
+        &marker_str,
+        &cst.font_family,
+        cst.font_size,
+        cst.font_weight,
+        false,
+        0.0,
+    );
+    let baseline_y = first_text_baseline(box_node).unwrap_or(box_node.dims.content.y + asc);
+    box_node.list_marker = Some((
+        box_node.dims.border_box().x - mw - 7.0,
+        baseline_y,
+        marker_str,
+    ));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn place_float_box(
     ctx: &mut LayoutSession<'_, '_>,
@@ -3594,9 +4524,22 @@ fn place_float_box(
     layout_box_internal(ctx, &mut fbox, cx, cy + *cursor_y, cw, pos_cb, fit_w);
     let mb = fbox.dims.margin_box();
     if cst.float == FloatMode::Left {
-        if *left_float_x + mb.width > *right_float_x && *left_float_x > 0.0 {
-            *cursor_y = *left_float_bottom;
-            *left_float_x = 0.0;
+        while *left_float_x + mb.width > *right_float_x
+            && (*left_float_x > 0.0 || *right_float_x < cw)
+        {
+            let next_y = match (*left_float_x > 0.0, *right_float_x < cw) {
+                (true, true) => (*left_float_bottom).min(*right_float_bottom),
+                (true, false) => *left_float_bottom,
+                (false, true) => *right_float_bottom,
+                (false, false) => break,
+            };
+            if !(next_y > *cursor_y) {
+                break;
+            }
+            *cursor_y = next_y;
+            if *cursor_y >= *left_float_bottom {
+                *left_float_x = 0.0;
+            }
             if *cursor_y >= *right_float_bottom {
                 *right_float_x = cw;
             }
@@ -3607,11 +4550,24 @@ fn place_float_box(
         *left_float_x += mb.width;
         *left_float_bottom = (*left_float_bottom).max(*cursor_y + mb.height);
     } else {
-        if *right_float_x - mb.width < *left_float_x && *right_float_x < cw {
-            *cursor_y = *right_float_bottom;
-            *right_float_x = cw;
+        while *right_float_x - mb.width < *left_float_x
+            && (*right_float_x < cw || *left_float_x > 0.0)
+        {
+            let next_y = match (*right_float_x < cw, *left_float_x > 0.0) {
+                (true, true) => (*right_float_bottom).min(*left_float_bottom),
+                (true, false) => *right_float_bottom,
+                (false, true) => *left_float_bottom,
+                (false, false) => break,
+            };
+            if !(next_y > *cursor_y) {
+                break;
+            }
+            *cursor_y = next_y;
             if *cursor_y >= *left_float_bottom {
                 *left_float_x = 0.0;
+            }
+            if *cursor_y >= *right_float_bottom {
+                *right_float_x = cw;
             }
         }
         *right_float_x -= mb.width;
@@ -3623,10 +4579,104 @@ fn place_float_box(
     ln.children.push(fbox);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn place_float_pseudo_box(
+    ctx: &mut LayoutSession<'_, '_>,
+    ln: &mut LayoutNode,
+    owner: NodeId,
+    before: bool,
+    p_st: &ComputedStyle,
+    content: &str,
+    cx: f32,
+    cy: f32,
+    cw: f32,
+    pos_cb: Rect,
+    cursor_y: &mut f32,
+    left_float_bottom: &mut f32,
+    right_float_bottom: &mut f32,
+    left_float_x: &mut f32,
+    right_float_x: &mut f32,
+) {
+    let fit_w = if content.is_empty() {
+        0.0
+    } else {
+        let text = apply_text_transform(content, p_st.text_transform);
+        ctx.fonts.measure_style(&text, p_st).min(cw)
+    };
+    let mut pbox = generated::layout_block_pseudo(
+        ctx,
+        owner,
+        Some(before),
+        p_st,
+        content,
+        cx,
+        cy + *cursor_y,
+        cw,
+        pos_cb,
+        Some(fit_w),
+    );
+    let mb = pbox.dims.margin_box();
+    if p_st.float == FloatMode::Left {
+        while *left_float_x + mb.width > *right_float_x
+            && (*left_float_x > 0.0 || *right_float_x < cw)
+        {
+            let next_y = match (*left_float_x > 0.0, *right_float_x < cw) {
+                (true, true) => (*left_float_bottom).min(*right_float_bottom),
+                (true, false) => *left_float_bottom,
+                (false, true) => *right_float_bottom,
+                (false, false) => break,
+            };
+            if !(next_y > *cursor_y) {
+                break;
+            }
+            *cursor_y = next_y;
+            if *cursor_y >= *left_float_bottom {
+                *left_float_x = 0.0;
+            }
+            if *cursor_y >= *right_float_bottom {
+                *right_float_x = cw;
+            }
+        }
+        let dx = (cx + *left_float_x) - mb.x;
+        let dy = (cy + *cursor_y) - mb.y;
+        pbox.translate_subtree(dx, dy);
+        *left_float_x += mb.width;
+        *left_float_bottom = (*left_float_bottom).max(*cursor_y + mb.height);
+    } else {
+        while *right_float_x - mb.width < *left_float_x
+            && (*right_float_x < cw || *left_float_x > 0.0)
+        {
+            let next_y = match (*right_float_x < cw, *left_float_x > 0.0) {
+                (true, true) => (*right_float_bottom).min(*left_float_bottom),
+                (true, false) => *right_float_bottom,
+                (false, true) => *left_float_bottom,
+                (false, false) => break,
+            };
+            if !(next_y > *cursor_y) {
+                break;
+            }
+            *cursor_y = next_y;
+            if *cursor_y >= *left_float_bottom {
+                *left_float_x = 0.0;
+            }
+            if *cursor_y >= *right_float_bottom {
+                *right_float_x = cw;
+            }
+        }
+        *right_float_x -= mb.width;
+        let dx = (cx + *right_float_x) - mb.x;
+        let dy = (cy + *cursor_y) - mb.y;
+        pbox.translate_subtree(dx, dy);
+        *right_float_bottom = (*right_float_bottom).max(*cursor_y + mb.height);
+    }
+    ln.children.push(pbox);
+}
+
 fn layout_block_and_inline_children(
     ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
     pos_cb: Rect,
+    incoming_typo: Option<TypoPropagation>,
 ) -> f32 {
     let Some(dom_id) = ln.dom_node else {
         return 0.0;
@@ -3635,16 +4685,41 @@ fn layout_block_and_inline_children(
     let cy = ln.dims.content.y;
     let cw = ln.dims.content.width;
 
-    let mut raw_kids = Vec::new();
-    collect_flow_children(ctx.doc, ctx.styles, dom_id, 0, &mut raw_kids);
-    if let Some(h) = table::anonymous_table(ctx, ln, &raw_kids, pos_cb) {
-        return h;
+    // CSS Pseudo-Elements 4 §2.1 & §2.2: build the active `::first-line` and
+    // `::first-letter` stack by combining ancestor pseudos propagated down the
+    // first in-flow block path with this block container's own pseudos.
+    // Explicit text declarations on this block override ancestor `::first-line`,
+    // whereas `::first-letter` sits innermost around the first letter.
+    let mut active_typo = incoming_typo.unwrap_or_default();
+    if ln.style.own_text_props != 0 {
+        for entry in &mut active_typo.first_line {
+            entry.blocked |= ln.style.own_text_props;
+        }
     }
+    if ln.style.display != Display::Contents {
+        if let Some(fl) = ln.style.first_line.as_deref() {
+            active_typo.first_line.push(InheritedTypoPseudo {
+                pseudo: fl.clone(),
+                base: ln.style.clone(),
+                blocked: 0,
+            });
+        }
+        if let Some(flet) = ln.style.first_letter.as_deref() {
+            active_typo.first_letter.push(InheritedTypoPseudo {
+                pseudo: flet.clone(),
+                base: ln.style.clone(),
+                blocked: 0,
+            });
+        }
+    }
+    let mut first_line_open = true;
+
+    let mut raw_kids = Vec::new();
+    collect_flow_items(ctx.doc, ctx.styles, dom_id, 0, &mut raw_kids);
     let mut cursor_y = 0.0f32;
     let mut prev_margin_bottom = 0.0f32;
     let mut has_prev_block = false;
-    let mut inline_batch: Vec<NodeId> = Vec::new();
-    let mut li_counter = 0usize;
+    let mut inline_batch: Vec<FlowItem> = Vec::new();
 
     let mut left_float_bottom = 0.0f32;
     let mut right_float_bottom = 0.0f32;
@@ -3656,48 +4731,62 @@ fn layout_block_and_inline_children(
     // `content:""; display:block; padding-top:100%; float:left`) participates in
     // BFC float placement and must not advance the normal-flow cursor.
     if let Some(ref b_st) = ln.style.before_block && !is_out_of_flow(b_st) && generated::block(b_st) {
-        let mut pbox = LayoutNode::new(None, (**b_st).clone());
-        pbox.pseudo_origin = ln.dom_node.map(PseudoOrigin::Before);
-        if b_st.float != FloatMode::None {
-            let content = ln.style.before_content.as_deref().unwrap_or("");
-            let fit_w = if content.is_empty() {
-                0.0
-            } else {
-                let text = apply_text_transform(content, b_st.text_transform);
-                ctx.fonts.measure_style(&text, b_st).min(cw)
-            };
-            layout_box_internal(ctx, &mut pbox, cx, cy + cursor_y, cw, pos_cb, Some(fit_w));
-            let mb = pbox.dims.margin_box();
-            if b_st.float == FloatMode::Left {
-                if left_float_x + mb.width > right_float_x && left_float_x > 0.0 {
-                    cursor_y = left_float_bottom;
-                    left_float_x = 0.0;
-                    if cursor_y >= right_float_bottom {
-                        right_float_x = cw;
-                    }
-                }
-                let dx = (cx + left_float_x) - mb.x;
-                let dy = (cy + cursor_y) - mb.y;
-                pbox.translate_subtree(dx, dy);
-                left_float_x += mb.width;
-                left_float_bottom = left_float_bottom.max(cursor_y + mb.height);
-            } else {
-                if right_float_x - mb.width < left_float_x && right_float_x < cw {
-                    cursor_y = right_float_bottom;
-                    right_float_x = cw;
-                    if cursor_y >= left_float_bottom {
-                        left_float_x = 0.0;
-                    }
-                }
-                right_float_x -= mb.width;
-                let dx = (cx + right_float_x) - mb.x;
-                let dy = (cy + cursor_y) - mb.y;
-                pbox.translate_subtree(dx, dy);
-                right_float_bottom = right_float_bottom.max(cursor_y + mb.height);
-            }
-            ln.children.push(pbox);
+        let content = ln.style.before_content.as_deref().unwrap_or("").to_owned();
+        let b_st_cloned = (**b_st).clone();
+        if b_st_cloned.float != FloatMode::None {
+            place_float_pseudo_box(
+                ctx,
+                ln,
+                dom_id,
+                true,
+                &b_st_cloned,
+                &content,
+                cx,
+                cy,
+                cw,
+                pos_cb,
+                &mut cursor_y,
+                &mut left_float_bottom,
+                &mut right_float_bottom,
+                &mut left_float_x,
+                &mut right_float_x,
+            );
         } else {
-            layout_block(ctx, &mut pbox, cx, cy + cursor_y, cw, pos_cb);
+            let can_typo = first_line_open
+                && !active_typo.is_empty()
+                && matches!(
+                    b_st_cloned.display,
+                    Display::Block | Display::FlowRoot | Display::ListItem | Display::FlowRootListItem
+                );
+            let before_typo = can_typo.then(|| {
+                let mut t = active_typo.clone();
+                if b_st_cloned.own_text_props != 0 {
+                    for entry in &mut t.first_line {
+                        entry.blocked |= b_st_cloned.own_text_props;
+                    }
+                }
+                t
+            });
+            let prev_consumed = ctx.consumed_first_line;
+            ctx.consumed_first_line = false;
+            let pbox = generated::layout_block_pseudo_with_typo(
+                ctx,
+                dom_id,
+                Some(true),
+                &b_st_cloned,
+                &content,
+                cx,
+                cy + cursor_y,
+                cw,
+                pos_cb,
+                None,
+                before_typo.as_ref(),
+            );
+            let pseudo_consumed = ctx.consumed_first_line;
+            ctx.consumed_first_line = prev_consumed || pseudo_consumed;
+            if pseudo_consumed {
+                first_line_open = false;
+            }
             let pmb = pbox.dims.margin_box();
             prev_margin_bottom = pbox.dims.margin.bottom;
             cursor_y = (pmb.y - cy) + pmb.height;
@@ -3709,10 +4798,15 @@ fn layout_block_and_inline_children(
     let mut first_batch = true;
     let mut flush_inline = |ctx: &mut LayoutSession<'_, '_>,
                         ln: &mut LayoutNode,
-                        batch: &mut Vec<NodeId>,
+                        batch: &mut Vec<FlowItem>,
                         cur_y: &mut f32,
                         prev_mb: &mut f32,
                         has_prev: &mut bool,
+                        first_line_open: &mut bool,
+                        left_fb: &mut f32,
+                        right_fb: &mut f32,
+                        left_fx: &mut f32,
+                        right_fx: &mut f32,
                         last: bool| {
         let before = std::mem::take(&mut first_batch) && generated::part(&ln.style, true).is_some();
         let after = last && generated::part(&ln.style, false).is_some();
@@ -3721,23 +4815,293 @@ fn layout_block_and_inline_children(
         }
         let items = std::mem::take(batch);
         // Skip purely ASCII-whitespace inline batches between blocks (preserve `\u{00A0}` `&nbsp;`!)
-        let only_ws = items.iter().all(|&id| match &ctx.doc.nodes[id.0].kind {
-            NodeKind::Text(t) => t.chars().all(is_css_collapsible_ws),
-            _ => false,
+        let only_ws = items.iter().all(|item| match *item {
+            FlowItem::Node(id) => match &ctx.doc.nodes[id.0].kind {
+                NodeKind::Text(t) => t.chars().all(is_css_collapsible_ws),
+                _ => false,
+            },
+            FlowItem::Pseudo { .. } => false,
         });
         if only_ws && !before && !after {
             return;
         }
-        let used_h = layout_inline_fragments(ctx, ln, &items, cx, cy + *cur_y, cw, pos_cb, before, after);
+        let before_children = ln.children.len();
+        let prev_consumed = ctx.consumed_first_line;
+        ctx.consumed_first_line = false;
+        let used_h = layout_inline_flow_items_ex(
+            ctx,
+            ln,
+            &items,
+            cx,
+            cy + *cur_y,
+            cw,
+            pos_cb,
+            before,
+            after,
+            (*first_line_open && !active_typo.is_empty()).then_some(&active_typo),
+        );
+        let inline_consumed = ctx.consumed_first_line;
+        ctx.consumed_first_line = prev_consumed || inline_consumed;
+        let mut emitted_float = false;
+        for fc in &ln.children[before_children..] {
+            if fc.style.float == FloatMode::None {
+                continue;
+            }
+            emitted_float = true;
+            let fmb = fc.dims.margin_box();
+            let fy_top = fmb.y - cy;
+            let fy_bot = (fmb.y + fmb.height) - cy;
+            if fc.style.float == FloatMode::Left {
+                let fx_right = (fmb.x + fmb.width - cx).max(0.0);
+                if fy_top >= *left_fb - 0.5 {
+                    *left_fx = fx_right;
+                } else if fy_bot > *left_fb - 0.5 {
+                    *left_fx = (*left_fx).max(fx_right);
+                }
+                *left_fb = (*left_fb).max(fy_bot);
+            } else if fc.style.float == FloatMode::Right {
+                let fx_left = (fmb.x - cx).max(0.0);
+                if fy_top >= *right_fb - 0.5 {
+                    *right_fx = fx_left;
+                } else if fy_bot > *right_fb - 0.5 {
+                    *right_fx = (*right_fx).min(fx_left);
+                }
+                *right_fb = (*right_fb).max(fy_bot);
+            }
+        }
+        if inline_consumed || emitted_float {
+            *first_line_open = false;
+            ctx.consumed_first_line = true;
+        }
         if used_h == 0.0 {
+            if emitted_float {
+                *has_prev = true;
+            }
             return;
         }
         *cur_y += used_h;
         *prev_mb = 0.0;
         *has_prev = true;
+        *first_line_open = false;
+        ctx.consumed_first_line = true;
     };
 
-    for child_id in raw_kids {
+    let mut kid_idx = 0usize;
+    while kid_idx < raw_kids.len() {
+        let item = raw_kids[kid_idx];
+        kid_idx += 1;
+        let child_id = match item {
+            FlowItem::Pseudo { owner, before } => {
+                let Some(ost) = ctx.styles.get(&owner).cloned() else {
+                    continue;
+                };
+                let (Some(p_st), content) = (
+                    if before { ost.before_block.as_deref() } else { ost.after_block.as_deref() },
+                    if before { ost.before_content.as_deref().unwrap_or("") } else { ost.after_content.as_deref().unwrap_or("") },
+                ) else {
+                    continue;
+                };
+                if !generated::block(p_st) {
+                    inline_batch.push(item);
+                    continue;
+                }
+                if p_st.float != FloatMode::None && p_st.clear == ClearMode::None {
+                    place_float_pseudo_box(
+                        ctx,
+                        ln,
+                        owner,
+                        before,
+                        p_st,
+                        content,
+                        cx,
+                        cy,
+                        cw,
+                        pos_cb,
+                        &mut cursor_y,
+                        &mut left_float_bottom,
+                        &mut right_float_bottom,
+                        &mut left_float_x,
+                        &mut right_float_x,
+                    );
+                    continue;
+                }
+                flush_inline(
+                    ctx,
+                    ln,
+                    &mut inline_batch,
+                    &mut cursor_y,
+                    &mut prev_margin_bottom,
+                    &mut has_prev_block,
+                    &mut first_line_open,
+                    &mut left_float_bottom,
+                    &mut right_float_bottom,
+                    &mut left_float_x,
+                    &mut right_float_x,
+                    false,
+                );
+                let clear_target = match p_st.clear {
+                    ClearMode::Left => left_float_bottom,
+                    ClearMode::Right => right_float_bottom,
+                    ClearMode::Both => left_float_bottom.max(right_float_bottom),
+                    ClearMode::None => 0.0,
+                };
+                if p_st.clear != ClearMode::None && clear_target > cursor_y {
+                    cursor_y = cursor_y.max(clear_target);
+                }
+                if cursor_y >= left_float_bottom {
+                    left_float_x = 0.0;
+                }
+                if cursor_y >= right_float_bottom {
+                    right_float_x = cw;
+                }
+                if p_st.float != FloatMode::None {
+                    place_float_pseudo_box(
+                        ctx,
+                        ln,
+                        owner,
+                        before,
+                        p_st,
+                        content,
+                        cx,
+                        cy,
+                        cw,
+                        pos_cb,
+                        &mut cursor_y,
+                        &mut left_float_bottom,
+                        &mut right_float_bottom,
+                        &mut left_float_x,
+                        &mut right_float_x,
+                    );
+                    continue;
+                }
+                let child_mt = p_st.margin_top.resolve_or(cw, 0.0);
+                let start_y = if has_prev_block {
+                    cursor_y - child_mt + if child_mt >= 0.0 && prev_margin_bottom >= 0.0 {
+                        child_mt.max(prev_margin_bottom) - prev_margin_bottom
+                    } else {
+                        child_mt
+                    }
+                } else {
+                    cursor_y
+                };
+                let can_typo = first_line_open
+                    && !active_typo.is_empty()
+                    && matches!(
+                        p_st.display,
+                        Display::Block | Display::FlowRoot | Display::ListItem | Display::FlowRootListItem
+                    );
+                let pseudo_typo = can_typo.then(|| {
+                    let mut t = active_typo.clone();
+                    let mut extra_blocked = p_st.own_text_props;
+                    let mut cur = Some(owner);
+                    let mut steps = 0usize;
+                    while let Some(anc) = cur {
+                        if anc == dom_id || steps > 64 {
+                            break;
+                        }
+                        if let Some(st) = ctx.styles.get(&anc) {
+                            extra_blocked |= st.own_text_props;
+                        }
+                        cur = ctx.doc.nodes.get(anc.0).and_then(|n| n.parent);
+                        steps += 1;
+                    }
+                    if extra_blocked != 0 {
+                        for entry in &mut t.first_line {
+                            entry.blocked |= extra_blocked;
+                        }
+                    }
+                    t
+                });
+                let prev_consumed = ctx.consumed_first_line;
+                ctx.consumed_first_line = false;
+                let pbox = generated::layout_block_pseudo_with_typo(
+                    ctx,
+                    owner,
+                    Some(before),
+                    p_st,
+                    content,
+                    cx,
+                    cy + start_y,
+                    cw,
+                    pos_cb,
+                    None,
+                    pseudo_typo.as_ref(),
+                );
+                let pseudo_consumed = ctx.consumed_first_line;
+                ctx.consumed_first_line = prev_consumed || pseudo_consumed;
+                if pseudo_consumed {
+                    first_line_open = false;
+                }
+                let pmb = pbox.dims.margin_box();
+                prev_margin_bottom = pbox.dims.margin.bottom;
+                cursor_y = (pmb.y - cy) + pmb.height;
+                has_prev_block = true;
+                ln.children.push(pbox);
+                continue;
+            }
+            FlowItem::Node(id) => id,
+        };
+
+        // CSS 2.1 §17.2.1: wrap contiguous runs of table-internal siblings (including
+        // across `display: contents` boundaries and mixed with non-table siblings) in
+        // an anonymous `Display::Table` box.
+        if table::is_table_internal_child(ctx.doc, ctx.styles, child_id) {
+            flush_inline(
+                ctx,
+                ln,
+                &mut inline_batch,
+                &mut cursor_y,
+                &mut prev_margin_bottom,
+                &mut has_prev_block,
+                &mut first_line_open,
+                &mut left_float_bottom,
+                &mut right_float_bottom,
+                &mut left_float_x,
+                &mut right_float_x,
+                false,
+            );
+            let mut run = vec![child_id];
+            while kid_idx < raw_kids.len() {
+                match raw_kids[kid_idx] {
+                    FlowItem::Node(next_id) => {
+                        if table::is_table_internal_child(ctx.doc, ctx.styles, next_id) {
+                            run.push(next_id);
+                            kid_idx += 1;
+                        } else if matches!(&ctx.doc.nodes[next_id.0].kind, NodeKind::Text(t) if t.chars().all(is_css_collapsible_ws)) {
+                            kid_idx += 1;
+                        } else if let Some(nst) = ctx.styles.get(&next_id)
+                            && (used_display(ctx.doc, next_id, nst) == Display::None || is_out_of_flow(nst))
+                        {
+                            if is_out_of_flow(nst) && nst.top.is_auto() && nst.bottom.is_auto() {
+                                ctx.static_positions.insert(next_id, StaticPosition { x: 0., y: cursor_y });
+                            }
+                            kid_idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    FlowItem::Pseudo { .. } => break,
+                }
+            }
+            let table_box = table::layout_anonymous_table_run(
+                ctx,
+                ln,
+                &run,
+                cx,
+                cy + cursor_y,
+                cw,
+                pos_cb,
+            );
+            let tmb = table_box.dims.margin_box();
+            cursor_y = ((tmb.y + tmb.height) - cy).max(cursor_y);
+            prev_margin_bottom = 0.0;
+            has_prev_block = true;
+            first_line_open = false;
+            ctx.consumed_first_line = true;
+            ln.children.push(table_box);
+            continue;
+        }
+
         if is_inline_level_child(ctx.doc, ctx.styles, child_id) {
             let mut nested_floats = Vec::new();
             collect_nested_floats(ctx, child_id, &mut nested_floats);
@@ -3760,21 +5124,25 @@ fn layout_block_and_inline_children(
                     );
                 }
             }
-            inline_batch.push(child_id);
+            inline_batch.push(FlowItem::Node(child_id));
             continue;
         }
 
-        let Some(cst) = ctx.styles.get(&child_id).cloned() else {
+        let Some(mut cst) = ctx.styles.get(&child_id).cloned() else {
             continue;
         };
-        if cst.display == Display::None {
+        let used_disp = used_display(ctx.doc, child_id, &cst);
+        if used_disp == Display::None {
             continue;
+        }
+        if used_disp != cst.display {
+            cst.display = used_disp;
         }
         if is_out_of_flow(&cst) {
             if needs_inline_position(&cst)
                 || (!inline_batch.is_empty() && cst.top.is_auto() && cst.bottom.is_auto())
             {
-                inline_batch.push(child_id);
+                inline_batch.push(FlowItem::Node(child_id));
             } else if cst.top.is_auto() && cst.bottom.is_auto() {
                 ctx.static_positions.insert(child_id, StaticPosition { x: 0., y: cursor_y });
             }
@@ -3809,6 +5177,11 @@ fn layout_block_and_inline_children(
             &mut cursor_y,
             &mut prev_margin_bottom,
             &mut has_prev_block,
+            &mut first_line_open,
+            &mut left_float_bottom,
+            &mut right_float_bottom,
+            &mut left_float_x,
+            &mut right_float_x,
             false,
         );
 
@@ -3876,14 +5249,7 @@ fn layout_block_and_inline_children(
             && ln.style.float == FloatMode::None
             && !is_out_of_flow(&ln.style)
             && !ln.style.overflow_hidden
-            && !matches!(
-                ln.style.display,
-                Display::InlineBlock
-                    | Display::TableCell
-                    | Display::Flex
-                    | Display::Grid
-                    | Display::InlineGrid
-            );
+            && !ln.style.display.establishes_bfc();
         let child_start_y = if cleared_float {
             // CSS2.1 §9.5.2: clearance puts the element's border-top edge at `clear_target`
             clear_target - child_mt
@@ -3894,7 +5260,7 @@ fn layout_block_and_inline_children(
         } else {
             cursor_y
         };
-        let child_start_y = if cst.clear != ClearMode::None && clear_target > 0.0 {
+        let mut child_start_y = if cst.clear != ClearMode::None && clear_target > 0.0 {
             child_start_y.max(clear_target-child_mt)
         } else {child_start_y};
         let mut slot_x = cx;
@@ -3904,44 +5270,123 @@ fn layout_block_and_inline_children(
             || cst.border_right_width > 0.0
             || cst.border_bottom_width > 0.0
             || cst.border_left_width > 0.0;
-        let avoids_floats = cst.overflow_hidden
-            || matches!(
-                cst.display,
-                Display::Table
-                    | Display::Flex
-                    | Display::InlineFlex
-                    | Display::Grid
-                    | Display::InlineGrid
-            )
-            || (cst.width.is_auto() && !has_box_chrome);
-        if avoids_floats && child_start_y < left_float_bottom && left_float_x > 0.0 {
-            let l_used = left_float_x;
-            if slot_w - l_used >= 40.0 {
-                slot_x += l_used;
-                slot_w -= l_used;
+        let explicit_bfc = cst.overflow_hidden || cst.display.establishes_bfc();
+        let avoids_floats = explicit_bfc || (cst.width.is_auto() && !has_box_chrome);
+        if explicit_bfc {
+            // CSS 2.1 §9.5: an independent BFC (e.g. `display: flow-root`) must not overlap
+            // outer floats. Narrow it to the space between floats, or drop below the higher
+            // float if its definite outer width does not fit. Percentage sizing remains
+            // relative to the original containing block width `cw`.
+            let (cpad, cbdr, cmar) = resolve_edges(&cst, cw);
+            let horiz_pb = cpad.horizontal() + cbdr.horizontal();
+            let to_content = |v: f32| {
+                if cst.box_sizing == BoxSizing::BorderBox {
+                    (v - horiz_pb).max(0.0)
+                } else {
+                    v.max(0.0)
+                }
+            };
+            let req_w = cst
+                .width
+                .resolve(cw)
+                .map(|w| {
+                    let mut content = to_content(w);
+                    if let Some(max_w) = cst.max_width.resolve(cw) {
+                        content = content.min(to_content(max_w));
+                    }
+                    if let Some(min_w) = cst.min_width.resolve(cw) {
+                        content = content.max(to_content(min_w));
+                    }
+                    content + horiz_pb + cmar.horizontal()
+                })
+                .or_else(|| {
+                    cst.min_width
+                        .resolve(cw)
+                        .map(|mw| to_content(mw) + horiz_pb + cmar.horizontal())
+                });
+            loop {
+                let cur_l = if child_start_y < left_float_bottom { left_float_x } else { 0.0 };
+                let cur_r = if child_start_y < right_float_bottom { right_float_x } else { cw };
+                let raw_avail = cur_r - cur_l;
+                let avail = raw_avail.max(0.0);
+                let fits = match req_w {
+                    Some(rw) => raw_avail + 0.01 >= rw,
+                    None => raw_avail >= 0.0,
+                };
+                if fits || (cur_l == 0.0 && cur_r == cw) {
+                    slot_x = cx + cur_l;
+                    slot_w = avail;
+                    break;
+                }
+                let next_y = match (child_start_y < left_float_bottom, child_start_y < right_float_bottom) {
+                    (true, true) => left_float_bottom.min(right_float_bottom),
+                    (true, false) => left_float_bottom,
+                    (false, true) => right_float_bottom,
+                    (false, false) => break,
+                };
+                if next_y <= child_start_y {
+                    break;
+                }
+                child_start_y = next_y;
+            }
+        } else if avoids_floats {
+            if child_start_y < left_float_bottom && left_float_x > 0.0 {
+                let l_used = left_float_x;
+                if slot_w - l_used >= 40.0 {
+                    slot_x += l_used;
+                    slot_w -= l_used;
+                }
+            }
+            if child_start_y < right_float_bottom && right_float_x < cw {
+                let r_used = cw - right_float_x;
+                if slot_w - r_used >= 40.0 {
+                    slot_w -= r_used;
+                }
             }
         }
-        if avoids_floats && child_start_y < right_float_bottom && right_float_x < cw {
-            let r_used = cw - right_float_x;
-            if slot_w - r_used >= 40.0 {
-                slot_w -= r_used;
+        let can_propagate_typo = first_line_open
+            && matches!(
+                cbox.style.display,
+                Display::Block | Display::FlowRoot | Display::ListItem | Display::FlowRootListItem
+            );
+        if can_propagate_typo && !active_typo.is_empty() {
+            let mut contents_blocked = 0u16;
+            let mut cur = ctx.doc.nodes.get(child_id.0).and_then(|n| n.parent);
+            let mut steps = 0usize;
+            while let Some(anc) = cur {
+                if anc == dom_id || steps > 64 {
+                    break;
+                }
+                if let Some(st) = ctx.styles.get(&anc) {
+                    contents_blocked |= st.own_text_props;
+                }
+                cur = ctx.doc.nodes.get(anc.0).and_then(|n| n.parent);
+                steps += 1;
             }
+            let mut child_typo = active_typo.clone();
+            if contents_blocked != 0 {
+                for entry in &mut child_typo.first_line {
+                    entry.blocked |= contents_blocked;
+                }
+            }
+            ctx.pending_typo = Some(child_typo);
         }
-        layout_block(ctx, &mut cbox, slot_x, cy + child_start_y, slot_w, pos_cb);
+        let prev_consumed = ctx.consumed_first_line;
+        ctx.consumed_first_line = false;
+        layout_block_in_slot(ctx, &mut cbox, slot_x, cy + child_start_y, cw, slot_w, pos_cb);
+        ctx.pending_typo = None;
+        let child_consumed = ctx.consumed_first_line || !can_propagate_typo;
+        ctx.consumed_first_line = prev_consumed || child_consumed;
+        if child_consumed {
+            first_line_open = false;
+        }
 
         // CSS2.1 §9.5: propagate floats from non-BFC block children (e.g. Acid1 `<ul>`, `<dl>`)
         // up to the enclosing BFC so sibling floats and `clear` see them accurately.
         let child_is_bfc = cbox.style.float != FloatMode::None
             || is_out_of_flow(&cbox.style)
             || cbox.style.overflow_hidden
-            || matches!(
-                cbox.style.display,
-                Display::InlineBlock
-                    | Display::TableCell
-                    | Display::Flex
-                    | Display::Grid
-                    | Display::InlineGrid
-            );
+            || cbox.style.display.establishes_bfc();
         if !child_is_bfc {
             for fc in &cbox.children {
                 if fc.style.float == FloatMode::None {
@@ -3970,43 +5415,25 @@ fn layout_block_and_inline_children(
                     right_float_bottom = right_float_bottom.max(fy_bot);
                 }
             }
-        }
-
-        if cst.display == Display::ListItem && cst.list_style_type != ListStyleType::None {
-            // An outside list marker still establishes the first line of
-            // an otherwise empty item. Consecutive bullets cannot overlap.
-            if cbox.dims.content.height == 0. && cst.height.is_auto() && cbox.children.is_empty() {
-                cbox.dims.content.height = apply_explicit_height_constraints(
-                    &cst, pos_cb.height, &cbox.dims.padding, &cbox.dims.border, cst.line_height,
-                );
+            // CSS 2.1 §9.5.2: a non-BFC child whose `::after` clears floats (e.g.
+            // `.clearfix::after { clear: both }`) clears floats in the enclosing BFC.
+            if let Some(a_st) = cbox.style.after_block.as_deref()
+                && a_st.clear != ClearMode::None
+                && !is_out_of_flow(a_st)
+                && generated::block(a_st)
+                && cbox.style.height.is_auto()
+            {
+                let parent_clear = match a_st.clear {
+                    ClearMode::Left => left_float_bottom,
+                    ClearMode::Right => right_float_bottom,
+                    ClearMode::Both => left_float_bottom.max(right_float_bottom),
+                    ClearMode::None => 0.0,
+                };
+                let cbox_bot = cbox.dims.border_box().bottom() - cy;
+                if parent_clear > cbox_bot {
+                    cbox.dims.content.height += parent_clear - cbox_bot;
+                }
             }
-            li_counter += 1;
-            let marker_str = match cst.list_style_type {
-                ListStyleType::Disc => String::from("•"),
-                ListStyleType::Circle => String::from("◦"),
-                ListStyleType::Square => String::from("▪"),
-                ListStyleType::Decimal => format!("{li_counter}."),
-                ListStyleType::None => String::new(),
-            };
-            let (asc, _) = ctx.fonts.font_vertical_metrics(
-                &cst.font_family,
-                cst.font_size,
-                cst.font_weight,
-                false,
-            );
-            let mw = ctx.fonts.measure_text(
-                &marker_str,
-                &cst.font_family,
-                cst.font_size,
-                cst.font_weight,
-                false,
-                0.0,
-            );
-            cbox.list_marker = Some((
-                cbox.dims.border_box().x - mw - 7.0,
-                cbox.dims.content.y + asc,
-                marker_str,
-            ));
         }
 
         let c_bb = cbox.dims.border_box();
@@ -4033,13 +5460,17 @@ fn layout_block_and_inline_children(
         &mut cursor_y,
         &mut prev_margin_bottom,
         &mut has_prev_block,
+        &mut first_line_open,
+        &mut left_float_bottom,
+        &mut right_float_bottom,
+        &mut left_float_x,
+        &mut right_float_x,
         true,
     );
 
     // Emit block-level `::after` pseudo-element (e.g. Acid2 `.nose div :after`)
     if let Some(ref a_st) = ln.style.after_block && !is_out_of_flow(a_st) && generated::block(a_st) {
-        let mut pbox = LayoutNode::new(None, (**a_st).clone());
-        pbox.pseudo_origin = ln.dom_node.map(PseudoOrigin::After);
+        let content = ln.style.after_content.as_deref().unwrap_or("");
         let child_mt = a_st.margin_top.resolve_or(cw, 0.0);
         let start_y = if has_prev_block {
             cursor_y - child_mt + if child_mt >= 0.0 && prev_margin_bottom >= 0.0 {
@@ -4063,7 +5494,34 @@ fn layout_block_and_inline_children(
         } else {
             start_y
         };
-        layout_block(ctx, &mut pbox, cx, cy + start_y, cw, pos_cb);
+        let can_typo = first_line_open
+            && !active_typo.is_empty()
+            && matches!(
+                a_st.display,
+                Display::Block | Display::FlowRoot | Display::ListItem | Display::FlowRootListItem
+            );
+        let after_typo = can_typo.then(|| {
+            let mut t = active_typo.clone();
+            if a_st.own_text_props != 0 {
+                for entry in &mut t.first_line {
+                    entry.blocked |= a_st.own_text_props;
+                }
+            }
+            t
+        });
+        let pbox = generated::layout_block_pseudo_with_typo(
+            ctx,
+            dom_id,
+            Some(false),
+            a_st,
+            content,
+            cx,
+            cy + start_y,
+            cw,
+            pos_cb,
+            None,
+            after_typo.as_ref(),
+        );
         let pmb = pbox.dims.margin_box();
         cursor_y = (pmb.y - cy) + pmb.height;
         ln.children.push(pbox);
@@ -4073,10 +5531,7 @@ fn layout_block_and_inline_children(
         || ln.style.float != FloatMode::None
         || is_out_of_flow(&ln.style)
         || ln.style.overflow_hidden
-        || matches!(
-            ln.style.display,
-            Display::InlineBlock | Display::TableCell | Display::Flex | Display::Grid
-        );
+        || ln.style.display.establishes_bfc();
     if establishes_bfc {
         cursor_y.max(left_float_bottom).max(right_float_bottom)
     } else {
@@ -4094,15 +5549,24 @@ enum InlineAtom {
         style_node: NodeId,
         style: ComputedStyle,
         text: String,
+        /// Untransformed original word text when `style.text_transform` changed `text`,
+        /// so `::first-line` / `::first-letter` overrides (e.g. `text-transform: none`)
+        /// transform from the original casing.
+        raw_text: Option<String>,
         width: f32,
         ascent: f32,
         line_h: f32,
         leading_space: f32,
         inline_bg: Option<[u8; 4]>,
+        no_inline_box: bool,
+        first_line_blocked: u16,
     },
     LineBreak,
     Anchor(InlineAnchor),
-    AtomicBox(LayoutNode),
+    AtomicBox {
+        node: LayoutNode,
+        outer_ws: WhiteSpace,
+    },
 }
 
 enum InlineAnchor {
@@ -4113,63 +5577,132 @@ enum InlineAnchor {
 }
 
 fn needs_inline_position(style: &ComputedStyle) -> bool {
-    matches!(style.display, Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid)
+    (style.original_display_inline || style.display.is_inline_outside())
         && ((style.top.is_auto() && style.bottom.is_auto())
             || (style.left.is_auto() && style.right.is_auto()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_inline_atoms(
     ctx: &mut LayoutSession<'_, '_>,
-    nodes: &[NodeId],
+    items: &[FlowItem],
     inherited_style_node: NodeId,
     inherited_style: &ComputedStyle,
     inline_bg: Option<[u8; 4]>,
     containing_w: f32,
     pos_cb: Rect,
+    blocked_text_props: u16,
     out: &mut Vec<InlineAtom>,
 ) {
     if ctx.depth >= 256 || ferrum_platform::stack_is_low() {
         return;
     }
     ctx.depth += 1;
-    for &nid in nodes {
+    for &item in items {
+        let nid = match item {
+            FlowItem::Pseudo { owner, before } => {
+                if let Some(ost) = ctx.styles.get(&owner).cloned() {
+                    let mut owner_blocked = blocked_text_props;
+                    let mut cur = Some(owner);
+                    let mut steps = 0usize;
+                    while let Some(anc) = cur {
+                        if anc == inherited_style_node || steps > 64 {
+                            break;
+                        }
+                        if let Some(st) = ctx.styles.get(&anc) {
+                            owner_blocked |= st.own_text_props;
+                        }
+                        cur = ctx.doc.nodes.get(anc.0).and_then(|n| n.parent);
+                        steps += 1;
+                    }
+                    generated::append(
+                        ctx,
+                        owner,
+                        &ost,
+                        before,
+                        inline_bg,
+                        containing_w,
+                        pos_cb,
+                        owner_blocked,
+                        out,
+                    );
+                }
+                continue;
+            }
+            FlowItem::Node(id) => id,
+        };
         match &ctx.doc.nodes[nid.0].kind {
             NodeKind::Text(raw_text) => {
-                let transformed = apply_text_transform(raw_text, inherited_style.text_transform);
-                let asc = Strut::new(ctx.fonts, inherited_style).baseline;
-                let sp_w = ctx.fonts.measure_style(" ", &inherited_style);
+                let owner_id = text_style_owner(ctx.doc, ctx.styles, nid, inherited_style_node);
+                let (eff_node, eff_style, no_inline_box) = if owner_id != inherited_style_node
+                    && let Some(ost) = ctx.styles.get(&owner_id)
+                {
+                    let nib = ost.display == Display::Contents
+                        && !inherited_style.has_normal_line_height();
+                    (owner_id, ost.clone(), nib)
+                } else {
+                    (inherited_style_node, inherited_style.clone(), false)
+                };
+                // Accumulate explicit text property declarations from any flattened
+                // `display: contents` ancestors between this text node and `inherited_style_node`.
+                let mut text_blocked = blocked_text_props;
+                let mut cur = ctx.doc.nodes.get(nid.0).and_then(|n| n.parent);
+                let mut steps = 0usize;
+                while let Some(anc) = cur {
+                    if anc == inherited_style_node || steps > 64 {
+                        break;
+                    }
+                    if let Some(ost) = ctx.styles.get(&anc) {
+                        text_blocked |= ost.own_text_props;
+                    }
+                    cur = ctx.doc.nodes.get(anc.0).and_then(|n| n.parent);
+                    steps += 1;
+                }
+                let asc = Strut::new(ctx.fonts, &eff_style).baseline;
+                let sp_w = ctx.fonts.measure_style(" ", &eff_style);
 
-                if matches!(inherited_style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap) {
-                    for (li, line_str) in transformed.split('\n').enumerate() {
+                if matches!(eff_style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap) {
+                    for (li, line_str) in raw_text.split('\n').enumerate() {
                         if li > 0 {
                             out.push(InlineAtom::LineBreak);
                         }
                         let clean = line_str.trim_end_matches('\r').replace('\t', "    ");
                         if !clean.is_empty() {
-                            if inherited_style.white_space == WhiteSpace::Pre {
-                                let w = ctx.fonts.measure_style(&clean, &inherited_style);
+                            if eff_style.white_space == WhiteSpace::Pre {
+                                let text_owned =
+                                    apply_text_transform(&clean, eff_style.text_transform)
+                                        .into_owned();
+                                let saved_raw = (eff_style.text_transform != TextTransform::None
+                                    && text_owned != clean)
+                                    .then_some(clean);
+                                let w = ctx.fonts.measure_style(&text_owned, &eff_style);
                                 out.push(InlineAtom::Word {
                                     text_node: nid,
-                                    style_node: inherited_style_node,
-                                    style: inherited_style.clone(),
-                                    text: clean,
+                                    style_node: eff_node,
+                                    style: eff_style.clone(),
+                                    text: text_owned,
+                                    raw_text: saved_raw,
                                     width: w,
                                     ascent: asc,
-                                    line_h: inherited_style.line_height,
+                                    line_h: eff_style.line_height,
                                     leading_space: 0.0,
                                     inline_bg,
+                                    no_inline_box,
+                                    first_line_blocked: text_blocked,
                                 });
                             } else {
                                 push_wrappable_words(
                                     ctx,
                                     &clean,
                                     nid,
-                                    inherited_style_node,
-                                    inherited_style,
+                                    eff_node,
+                                    &eff_style,
                                     asc,
                                     sp_w,
                                     inline_bg,
                                     containing_w,
+                                    no_inline_box,
+                                    text_blocked,
                                     out,
                                 );
                             }
@@ -4178,47 +5711,107 @@ fn collect_inline_atoms(
                 } else {
                     push_wrappable_words(
                         ctx,
-                        &transformed,
+                        raw_text,
                         nid,
-                        inherited_style_node,
-                        inherited_style,
+                        eff_node,
+                        &eff_style,
                         asc,
                         sp_w,
                         inline_bg,
                         containing_w,
+                        no_inline_box,
+                        text_blocked,
                         out,
                     );
                 }
             }
             NodeKind::Element(el) => {
+                let Some(mut cst) = ctx.styles.get(&nid).cloned() else {
+                    if el.tag_name == "br" {
+                        out.push(InlineAtom::LineBreak);
+                    }
+                    continue;
+                };
+                if cst.display == Display::None
+                    || (cst.display == Display::Contents && contents_acts_as_none(ctx.doc, nid))
+                {
+                    continue;
+                }
                 if el.tag_name == "br" {
                     out.push(InlineAtom::LineBreak);
                     continue;
                 }
-                let Some(cst) = ctx.styles.get(&nid).cloned() else {
+                if cst.display == Display::Contents {
+                    let next_blocked = blocked_text_props | cst.own_text_props;
+                    generated::append(
+                        ctx,
+                        nid,
+                        &cst,
+                        true,
+                        inline_bg,
+                        containing_w,
+                        pos_cb,
+                        next_blocked,
+                        out,
+                    );
+                    let kids: Vec<FlowItem> = ctx
+                        .doc
+                        .flat_children(nid)
+                        .into_iter()
+                        .map(FlowItem::Node)
+                        .collect();
+                    collect_inline_atoms(
+                        ctx,
+                        &kids,
+                        inherited_style_node,
+                        inherited_style,
+                        inline_bg,
+                        containing_w,
+                        pos_cb,
+                        next_blocked,
+                        out,
+                    );
+                    generated::append(
+                        ctx,
+                        nid,
+                        &cst,
+                        false,
+                        inline_bg,
+                        containing_w,
+                        pos_cb,
+                        next_blocked,
+                        out,
+                    );
                     continue;
-                };
+                }
                 if is_out_of_flow(&cst) {
-                    if cst.display != Display::None && (needs_inline_position(&cst)
-                        || (cst.top.is_auto() && cst.bottom.is_auto()))
+                    if needs_inline_position(&cst)
+                        || (cst.top.is_auto() && cst.bottom.is_auto())
                     {
                         out.push(InlineAtom::Anchor(InlineAnchor::Positioned(nid)));
                     }
                     continue;
                 }
-                if cst.display == Display::None || cst.float != FloatMode::None {
+                if cst.float != FloatMode::None {
                     continue;
                 }
 
-                if cst.display == Display::Contents {
-                    let kids = ctx.doc.flat_children(nid);
-                    collect_inline_atoms(ctx, &kids, nid, &cst, inline_bg, containing_w, pos_cb, out);
+                let used_disp = used_display(ctx.doc, nid, &cst);
+                if used_disp == Display::None {
                     continue;
+                }
+                if used_disp != cst.display {
+                    cst.display = used_disp;
                 }
 
                 if is_replaced_or_atomic_inline(ctx, nid)
-                    || !matches!(cst.display, Display::Inline)
+                    || !matches!(cst.display, Display::Inline | Display::Ruby | Display::RubyBase | Display::RubyText)
                 {
+                    let outer_owner = text_style_owner(ctx.doc, ctx.styles, nid, inherited_style_node);
+                    let outer_ws = ctx
+                        .styles
+                        .get(&outer_owner)
+                        .map_or(inherited_style.white_space, |s| s.white_space);
                     let fit = if cst.width.is_auto() && !cst.width_intrinsic.is_intrinsic() {
                         Some(measure_intrinsic_width(ctx, nid).min(containing_w))
                     } else {
@@ -4226,13 +5819,18 @@ fn collect_inline_atoms(
                     };
                     let mut abox = LayoutNode::new(Some(nid), cst);
                     layout_box_internal(ctx, &mut abox, 0.0, 0.0, containing_w, pos_cb, fit);
-                    out.push(InlineAtom::AtomicBox(abox));
+                    out.push(InlineAtom::AtomicBox { node: abox, outer_ws });
                     continue;
                 }
 
                 ctx.inline_insets |= cst.position==Position::Relative;
                 let container = cst.position != Position::Static || cst.establishes_containing_block();
-                let kids = ctx.doc.flat_children(nid);
+                let kids: Vec<FlowItem> = ctx
+                    .doc
+                    .flat_children(nid)
+                    .into_iter()
+                    .map(FlowItem::Node)
+                    .collect();
                 if kids.is_empty() && cst.before_block.is_none() && cst.after_block.is_none() {
                     let (padding, border, margin) = resolve_edges(&cst, containing_w);
                     if padding.horizontal() > 0. || border.horizontal() > 0.
@@ -4250,8 +5848,16 @@ fn collect_inline_atoms(
                         inline.dims.content.y = padding.top + border.top;
                         inline.dims.content.height =
                             (cst.line_height - padding.vertical() - border.vertical()).max(0.);
+                        let outer_owner = text_style_owner(ctx.doc, ctx.styles, nid, inherited_style_node);
+                        let outer_ws = ctx
+                            .styles
+                            .get(&outer_owner)
+                            .map_or(inherited_style.white_space, |s| s.white_space);
                         inline.last_baseline = Some(Strut::new(ctx.fonts, &cst).baseline - inline.dims.content.y);
-                        out.push(InlineAtom::AtomicBox(inline));
+                        out.push(InlineAtom::AtomicBox {
+                            node: inline,
+                            outer_ws,
+                        });
                     } else {
                         // Retain geometry for DOM anchors and scrollIntoView
                         // without inserting a line, a space or a break.
@@ -4280,17 +5886,51 @@ fn collect_inline_atoms(
                         style_node: nid,
                         style: cst.clone(),
                         text: String::new(),
+                        raw_text: None,
                         width: extra_left,
                         ascent: 0.0,
                         line_h: 0.0,
                         leading_space: 0.0,
                         inline_bg: None,
+                        no_inline_box: false,
+                        first_line_blocked: 0,
                     });
                 }
 
-                generated::append(ctx, nid, &cst, true, child_bg, containing_w, out);
-                collect_inline_atoms(ctx, &kids, nid, &cst, child_bg, containing_w, pos_cb, out);
-                generated::append(ctx, nid, &cst, false, child_bg, containing_w, out);
+                let next_blocked = blocked_text_props | cst.own_text_props;
+                generated::append(
+                    ctx,
+                    nid,
+                    &cst,
+                    true,
+                    child_bg,
+                    containing_w,
+                    pos_cb,
+                    next_blocked,
+                    out,
+                );
+                collect_inline_atoms(
+                    ctx,
+                    &kids,
+                    nid,
+                    &cst,
+                    child_bg,
+                    containing_w,
+                    pos_cb,
+                    next_blocked,
+                    out,
+                );
+                generated::append(
+                    ctx,
+                    nid,
+                    &cst,
+                    false,
+                    child_bg,
+                    containing_w,
+                    pos_cb,
+                    next_blocked,
+                    out,
+                );
                 if container {
                     out.push(InlineAtom::Anchor(InlineAnchor::End(nid)));
                 }
@@ -4300,11 +5940,14 @@ fn collect_inline_atoms(
                         style_node: nid,
                         style: cst.clone(),
                         text: String::new(),
+                        raw_text: None,
                         width: extra_right,
                         ascent: 0.0,
                         line_h: 0.0,
                         leading_space: 0.0,
                         inline_bg: None,
+                        no_inline_box: false,
+                        first_line_blocked: 0,
                     });
                 }
             }
@@ -4447,6 +6090,8 @@ fn push_wrappable_words(
     sp_w: f32,
     inline_bg: Option<[u8; 4]>,
     max_line_w: f32,
+    no_inline_box: bool,
+    first_line_blocked: u16,
     out: &mut Vec<InlineAtom>,
 ) {
     let starts_with_ws = raw.starts_with(is_css_collapsible_ws);
@@ -4464,11 +6109,14 @@ fn push_wrappable_words(
                 style_node,
                 style: st.clone(),
                 text: String::new(),
+                raw_text: None,
                 width: 0.0,
                 ascent: asc,
                 line_h: st.line_height,
                 leading_space: sp_w,
                 inline_bg: None,
+                no_inline_box,
+                first_line_blocked,
             });
         }
         return;
@@ -4487,64 +6135,97 @@ fn push_wrappable_words(
             vec![*word]
         };
 
-        for (u_idx, unit) in units.into_iter().enumerate() {
+        for (u_idx, raw_unit) in units.into_iter().enumerate() {
             let lead = if u_idx == 0 { word_lead } else { 0.0 };
+            let transformed = apply_text_transform(raw_unit, st.text_transform);
+            let unit = transformed.as_ref();
             let w = ctx.fonts.measure_style(unit, st);
 
             // Break super-long unbroken tokens (like 150-char URLs) at grapheme boundaries.
             if w > max_line_w && max_line_w > st.font_size * 3.0 && allow_wrap {
                 let bounds: Vec<usize> = ferrum_render::text::grapheme_boundaries(unit).collect();
-                let mut start = 0usize;
+                let raw_bounds: Vec<usize> = if st.text_transform != TextTransform::None {
+                    ferrum_render::text::grapheme_boundaries(raw_unit).collect()
+                } else {
+                    Vec::new()
+                };
+                let same_grapheme_count = raw_bounds.len() == bounds.len();
+                let mut start_g = 0usize;
                 let mut first_chunk = true;
-                let mut prev = 0usize;
-                for &b in bounds.iter().skip(1) {
+                let mut prev_g = 0usize;
+                for (gi, &b) in bounds.iter().enumerate().skip(1) {
+                    let start = bounds[start_g];
                     let candidate = &unit[start..b];
                     let cw = ctx.fonts.measure_style(candidate, st);
-                    if cw > max_line_w * 0.92 && prev > start {
-                        let fit = &unit[start..prev];
+                    if cw > max_line_w * 0.92 && prev_g > start_g {
+                        let fit = &unit[start..bounds[prev_g]];
                         let w_fit = ctx.fonts.measure_style(fit, st);
+                        let raw_chunk = if same_grapheme_count {
+                            let rf = &raw_unit[raw_bounds[start_g]..raw_bounds[prev_g]];
+                            (rf != fit).then(|| rf.to_owned())
+                        } else {
+                            None
+                        };
                         out.push(InlineAtom::Word {
                             text_node,
                             style_node,
                             style: st.clone(),
                             text: fit.to_owned(),
+                            raw_text: raw_chunk,
                             width: w_fit,
                             ascent: asc,
                             line_h: st.line_height,
                             leading_space: if first_chunk { lead } else { 0.0 },
                             inline_bg,
+                            no_inline_box,
+                            first_line_blocked,
                         });
                         first_chunk = false;
-                        start = prev;
+                        start_g = prev_g;
                     }
-                    prev = b;
+                    prev_g = gi;
                 }
+                let start = bounds[start_g];
                 if start < unit.len() {
                     let tail = &unit[start..];
                     let cw = ctx.fonts.measure_style(tail, st);
+                    let raw_chunk = if same_grapheme_count {
+                        let rt = &raw_unit[raw_bounds[start_g]..];
+                        (rt != tail).then(|| rt.to_owned())
+                    } else {
+                        None
+                    };
                     out.push(InlineAtom::Word {
                         text_node,
                         style_node,
                         style: st.clone(),
                         text: tail.to_owned(),
+                        raw_text: raw_chunk,
                         width: cw,
                         ascent: asc,
                         line_h: st.line_height,
                         leading_space: if first_chunk { lead } else { 0.0 },
                         inline_bg,
+                        no_inline_box,
+                        first_line_blocked,
                     });
                 }
             } else {
+                let saved_raw = (st.text_transform != TextTransform::None && unit != raw_unit)
+                    .then(|| raw_unit.to_owned());
                 out.push(InlineAtom::Word {
                     text_node,
                     style_node,
                     style: st.clone(),
                     text: unit.to_owned(),
+                    raw_text: saved_raw,
                     width: w,
                     ascent: asc,
                     line_h: st.line_height,
                     leading_space: lead,
                     inline_bg,
+                    no_inline_box,
+                    first_line_blocked,
                 });
             }
         }
@@ -4557,13 +6238,58 @@ fn push_wrappable_words(
             style_node,
             style: st.clone(),
             text: String::new(),
+            raw_text: None,
             width: 0.0,
             ascent: asc,
             line_h: st.line_height,
             leading_space: sp_w,
             inline_bg: None,
+            no_inline_box,
+            first_line_blocked,
         });
     }
+}
+
+fn measure_flow_items_intrinsic_width(
+    ctx: &mut LayoutSession<'_, '_>,
+    items: &[FlowItem],
+    fallback_style: &ComputedStyle,
+) -> f32 {
+    let mut sum = 0.0f32;
+    let mut pending = 0.0f32;
+    for &item in items {
+        match item {
+            FlowItem::Pseudo { owner, before } => {
+                if let Some(ost) = ctx.styles.get(&owner).cloned()
+                    && let Some((pst, ptext)) = generated::part(&ost, before)
+                {
+                    let mut lead = 0.0;
+                    generated::intrinsic_pseudo(ctx.fonts, pst, ptext, false, &mut sum, &mut lead, &mut pending);
+                }
+            }
+            FlowItem::Node(id) => {
+                if let NodeKind::Text(t) = &ctx.doc.nodes[id.0].kind {
+                    let owner = text_style_owner(ctx.doc, ctx.styles, id, NodeId(0));
+                    let st = ctx.styles.get(&owner).unwrap_or(fallback_style);
+                    let collapsed = collapse_whitespace(t);
+                    let lead = t.starts_with(is_css_collapsible_ws);
+                    let trail = t.ends_with(is_css_collapsible_ws);
+                    let sp = ctx.fonts.measure_style(" ", st);
+                    if !collapsed.is_empty() {
+                        let tx = apply_text_transform(&collapsed, st.text_transform);
+                        if sum > 0.0 && (pending > 0.0 || lead) {
+                            sum += pending.max(if lead { sp } else { 0.0 });
+                        }
+                        sum += ctx.fonts.measure_style(&tx, st);
+                        pending = if trail { sp } else { 0.0 };
+                    } else if !t.is_empty() && sum > 0.0 {
+                        pending = pending.max(sp);
+                    }
+                }
+            }
+        }
+    }
+    sum
 }
 
 fn layout_inline_run_group(
@@ -4575,14 +6301,15 @@ fn layout_inline_run_group(
     avail_w: f32,
     pos_cb: Rect,
 ) -> f32 {
-    layout_inline_fragments(ctx, parent, items, start_x, start_y, avail_w, pos_cb, false, false)
+    let flow_items: Vec<FlowItem> = items.iter().copied().map(FlowItem::Node).collect();
+    layout_inline_flow_items(ctx, parent, &flow_items, start_x, start_y, avail_w, pos_cb, false, false)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn layout_inline_fragments(
+fn layout_inline_flow_items(
     ctx: &mut LayoutSession<'_, '_>,
     parent: &mut LayoutNode,
-    items: &[NodeId],
+    items: &[FlowItem],
     start_x: f32,
     start_y: f32,
     avail_w: f32,
@@ -4590,12 +6317,40 @@ fn layout_inline_fragments(
     before: bool,
     after: bool,
 ) -> f32 {
+    layout_inline_flow_items_ex(
+        ctx, parent, items, start_x, start_y, avail_w, pos_cb, before, after, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_inline_flow_items_ex(
+    ctx: &mut LayoutSession<'_, '_>,
+    parent: &mut LayoutNode,
+    items: &[FlowItem],
+    start_x: f32,
+    start_y: f32,
+    avail_w: f32,
+    pos_cb: Rect,
+    before: bool,
+    after: bool,
+    typo: Option<&TypoPropagation>,
+) -> f32 {
     let parent_dom = parent.dom_node.unwrap_or(NodeId(0));
     let columns = multicol::Columns::new(parent, avail_w, pos_cb.height);
     let avail_w = columns.map_or(avail_w, |columns| columns.width);
     let mut atoms = Vec::new();
     if before {
-        generated::append(ctx, parent_dom, &parent.style, true, None, avail_w, &mut atoms);
+        generated::append(
+            ctx,
+            parent_dom,
+            &parent.style,
+            true,
+            None,
+            avail_w,
+            pos_cb,
+            0,
+            &mut atoms,
+        );
     }
     collect_inline_atoms(
         ctx,
@@ -4605,12 +6360,34 @@ fn layout_inline_fragments(
         None,
         avail_w,
         pos_cb,
+        0,
         &mut atoms,
     );
     if after {
-        generated::append(ctx, parent_dom, &parent.style, false, None, avail_w, &mut atoms);
+        generated::append(
+            ctx,
+            parent_dom,
+            &parent.style,
+            false,
+            None,
+            avail_w,
+            pos_cb,
+            0,
+            &mut atoms,
+        );
     }
-    layout_inline_atoms(ctx, parent, parent_dom, atoms, start_x, start_y, avail_w, columns)
+    layout_inline_atoms_ex(
+        ctx,
+        parent,
+        parent_dom,
+        atoms,
+        start_x,
+        start_y,
+        avail_w,
+        pos_cb,
+        columns,
+        typo,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4624,6 +6401,25 @@ fn layout_inline_atoms(
     avail_w: f32,
     columns: Option<multicol::Columns>,
 ) -> f32 {
+    let pos_cb = parent.dims.content;
+    layout_inline_atoms_ex(
+        ctx, parent, parent_dom, atoms, start_x, start_y, avail_w, pos_cb, columns, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_inline_atoms_ex(
+    ctx: &mut LayoutSession<'_, '_>,
+    parent: &mut LayoutNode,
+    parent_dom: NodeId,
+    atoms: Vec<InlineAtom>,
+    start_x: f32,
+    start_y: f32,
+    avail_w: f32,
+    pos_cb: Rect,
+    columns: Option<multicol::Columns>,
+    typo: Option<&TypoPropagation>,
+) -> f32 {
     if atoms.is_empty() {
         return 0.0;
     }
@@ -4634,22 +6430,23 @@ fn layout_inline_atoms(
         atom: InlineAtom,
         space_before: bool,
         rtl_level: bool,
+        has_typographic_pseudo: bool,
     }
 
-    let nowrap = parent.style.white_space == WhiteSpace::Nowrap;
     let align = parent.style.text_align.physical(parent.style.direction_rtl);
 
     // Floats shorten only the lines that overlap their margin box. Re-evaluate
-    // the available interval after each line, including explicit line breaks.
-    let floats: Vec<_> = parent.children.iter()
+    // the available interval after each line, including explicit line breaks
+    // and floated `::first-letter` drop caps placed during line 0.
+    let mut floats: Vec<(FloatMode, Rect)> = parent.children.iter()
         .filter(|n| n.style.float != FloatMode::None)
         .map(|n| (n.style.float, n.dims.margin_box()))
         .filter(|(_, r)| r.bottom() > start_y)
         .collect();
-    let band = |mut y: f32, min_width: f32| {
+    let float_band = |floats: &[(FloatMode, Rect)], mut y: f32, min_width: f32| {
         loop {
             let (mut x, mut end, mut bottom) = (start_x, start_x + avail_w, f32::INFINITY);
-            for &(side, r) in &floats {
+            for &(side, r) in floats {
                 if r.y > y + 0.01 || r.bottom() <= y + 0.01 { continue; }
                 if side == FloatMode::Left {
                     x = x.max(r.x + r.width);
@@ -4674,7 +6471,84 @@ fn layout_inline_atoms(
         bidi_reordered: bool,
         hard_break_after: bool,
     }
-    let mut area = band(start_y, 1.);
+    // Apply `::first-line` and `::first-letter` typographic overrides during line
+    // construction using explicit declaration provenance (`own_text_props` / `blocked`)
+    // rather than computed-value equality so explicit descendant declarations matching
+    // the originating block's value still take precedence over `::first-line`.
+    let apply_typographic_pseudo =
+        |fonts: &mut FontSystem,
+         dst: &mut ComputedStyle,
+         dst_bg: &mut Option<[u8; 4]>,
+         base: &ComputedStyle,
+         pseudo: &ComputedStyle,
+         blocked: u16,
+         is_first_line: bool| {
+            use ferrum_css::style::text_prop_bits as tp;
+            let p_own = pseudo.own_text_props;
+            let mut font_changed = false;
+            if (p_own & tp::COLOR) != 0 && (blocked & tp::COLOR) == 0 {
+                dst.color = pseudo.color;
+            }
+            if pseudo.background_color != base.background_color
+                && pseudo.background_color.a > 0
+                && (!is_first_line || dst_bg.is_none())
+            {
+                *dst_bg = Some(pseudo.background_color.to_rgba_array());
+            }
+            if (p_own & tp::FONT_WEIGHT) != 0 && (blocked & tp::FONT_WEIGHT) == 0 {
+                dst.font_weight = pseudo.font_weight;
+                font_changed = true;
+            }
+            if (p_own & tp::FONT_STYLE) != 0 && (blocked & tp::FONT_STYLE) == 0 {
+                dst.italic = pseudo.italic;
+                font_changed = true;
+            }
+            if (p_own & tp::FONT_FAMILY) != 0 && (blocked & tp::FONT_FAMILY) == 0 {
+                dst.font_family = pseudo.font_family.clone();
+                font_changed = true;
+            }
+            if (p_own & tp::FONT_SIZE) != 0 && (blocked & tp::FONT_SIZE) == 0 {
+                dst.font_size = pseudo.font_size;
+                font_changed = true;
+            }
+            if (p_own & tp::LINE_HEIGHT) != 0 && (blocked & tp::LINE_HEIGHT) == 0 {
+                dst.copy_line_height_from(pseudo);
+                if dst.has_normal_line_height() {
+                    dst.line_height = fonts.normal_line_height(
+                        &dst.font_family,
+                        dst.font_size,
+                        dst.font_weight,
+                        dst.italic,
+                    );
+                }
+            } else if font_changed {
+                if let Some(ratio) = dst.line_height_ratio() {
+                    dst.line_height = dst.font_size * ratio;
+                } else if dst.has_normal_line_height() {
+                    dst.line_height = fonts.normal_line_height(
+                        &dst.font_family,
+                        dst.font_size,
+                        dst.font_weight,
+                        dst.italic,
+                    );
+                }
+            }
+            if (p_own & tp::TEXT_DECORATION) != 0 && (blocked & tp::TEXT_DECORATION) == 0 {
+                dst.underline = pseudo.underline;
+                dst.line_through = pseudo.line_through;
+            }
+            if (p_own & tp::LETTER_SPACING) != 0 && (blocked & tp::LETTER_SPACING) == 0 {
+                dst.letter_spacing = pseudo.letter_spacing;
+            }
+            if (p_own & tp::VISIBILITY) != 0 && (blocked & tp::VISIBILITY) == 0 {
+                dst.visibility_hidden = pseudo.visibility_hidden;
+            }
+        };
+    let first_line_chain: &[InheritedTypoPseudo] = typo.map_or(&[], |t| &t.first_line);
+    let first_letter_chain: &[InheritedTypoPseudo] = typo.map_or(&[], |t| &t.first_letter);
+    let mut applied_first_letter = false;
+
+    let mut area = float_band(&floats, start_y, 1.);
     let mut lines = Vec::new();
     let mut cur_line: Vec<PlacedItem> = Vec::new();
     // These markers have no width, baseline or break opportunity. Record
@@ -4682,15 +6556,37 @@ fn layout_inline_atoms(
     let mut anchors = Vec::new();
     let mut pen_x = 0.0f32;
     let mut pending_space = 0.0f32;
+    let mut pending_space_wrappable = false;
     let mut had_break = false;
+    let no_soft_wrap = |ws: WhiteSpace| matches!(ws, WhiteSpace::Nowrap | WhiteSpace::Pre);
     let strut = Strut::new(ctx.fonts, &parent.style);
-    let mut metrics = strut.metrics();
+    let first_line_strut = if first_line_chain.is_empty() {
+        strut
+    } else {
+        let mut fl_strut_style = parent.style.clone();
+        let mut unused_bg = None;
+        for entry in first_line_chain {
+            apply_typographic_pseudo(
+                ctx.fonts,
+                &mut fl_strut_style,
+                &mut unused_bg,
+                &entry.base,
+                &entry.pseudo,
+                entry.blocked,
+                true,
+            );
+        }
+        Strut::new(ctx.fonts, &fl_strut_style)
+    };
+    let mut metrics = first_line_strut.metrics();
 
-    let finish_line = |lines: &mut Vec<Line>,
+    let finish_line = |floats: &[(FloatMode, Rect)],
+                       lines: &mut Vec<Line>,
                        area: &mut (f32, f32, f32),
                        cur: &mut Vec<PlacedItem>,
                        pen_x: &mut f32,
                        pending_sp: &mut f32,
+                       pending_sp_wrappable: &mut bool,
                        metrics: &mut line_box::Metrics,
                        hard_break_after: bool| {
         let (ascent, height) = metrics.finish();
@@ -4703,9 +6599,10 @@ fn layout_inline_atoms(
             bidi_reordered: false,
             hard_break_after,
         });
-        *area = band(area.0 + height, 1.);
+        *area = float_band(floats, area.0 + height, 1.);
         *pen_x = 0.0;
         *pending_sp = 0.0;
+        *pending_sp_wrappable = false;
         *metrics = strut.metrics();
     };
 
@@ -4723,84 +6620,451 @@ fn layout_inline_atoms(
             }
             InlineAtom::LineBreak => {
                 finish_line(
+                    &floats,
                     &mut lines,
                     &mut area,
                     &mut cur_line,
                     &mut pen_x,
                     &mut pending_space,
+                    &mut pending_space_wrappable,
                     &mut metrics,
                     true,
                 );
                 had_break = true;
             }
             InlineAtom::Word {
-                leading_space,
-                ref text,
-                width,
-                ascent,
-                line_h,
-                ref style,
+                text_node,
                 style_node,
-                ..
+                mut style,
+                mut text,
+                mut raw_text,
+                mut width,
+                mut ascent,
+                mut line_h,
+                leading_space,
+                mut inline_bg,
+                no_inline_box,
+                first_line_blocked,
             } => {
                 if text.is_empty() {
                     if !cur_line.is_empty() {
                         pending_space = pending_space.max(leading_space + width);
+                        if !no_soft_wrap(style.white_space) {
+                            pending_space_wrappable = true;
+                        }
                     }
                     continue;
                 }
                 let had_space = had_break || pending_space > 0.0 || leading_space > 0.0;
                 had_break = false;
+                let prev_is_nowrap = cur_line.last().is_some_and(|p| match &p.atom {
+                    InlineAtom::Word { style: ps, .. } => no_soft_wrap(ps.white_space),
+                    InlineAtom::AtomicBox { outer_ws, .. } => no_soft_wrap(*outer_ws),
+                    _ => false,
+                });
+                let no_break_before =
+                    !pending_space_wrappable && no_soft_wrap(style.white_space) && prev_is_nowrap;
+
+                // Evaluate `::first-line` candidate metrics while still on line 0 so wrapping
+                // decides using the actual first-line width and wrapped words revert to base style.
+                let fl_cand = if lines.is_empty() && !first_line_chain.is_empty() {
+                    use ferrum_css::style::text_prop_bits as tp;
+                    let mut cs = style.clone();
+                    let mut cbg = inline_bg;
+                    let mut fl_tt: Option<TextTransform> = None;
+                    for entry in first_line_chain {
+                        let eff_blocked = entry.blocked | first_line_blocked;
+                        apply_typographic_pseudo(
+                            ctx.fonts,
+                            &mut cs,
+                            &mut cbg,
+                            &entry.base,
+                            &entry.pseudo,
+                            eff_blocked,
+                            true,
+                        );
+                        if (entry.pseudo.own_text_props & tp::TEXT_TRANSFORM) != 0
+                            && (eff_blocked & tp::TEXT_TRANSFORM) == 0
+                        {
+                            fl_tt = Some(entry.pseudo.text_transform);
+                        }
+                    }
+                    let ctext = if let Some(tt) = fl_tt {
+                        cs.text_transform = tt;
+                        let orig = raw_text.as_deref().unwrap_or(&text);
+                        apply_text_transform(orig, tt).into_owned()
+                    } else {
+                        text.clone()
+                    };
+                    let cw_word = ctx.fonts.measure_style(&ctext, &cs);
+                    let casc = Strut::new(ctx.fonts, &cs).baseline;
+                    let clh = cs.line_height;
+                    let clead = if leading_space > 0.0 {
+                        ctx.fonts.measure_style(" ", &cs)
+                    } else {
+                        0.0
+                    };
+                    Some((cs, cbg, ctext, cw_word, casc, clh, clead))
+                } else {
+                    None
+                };
+
+                let (eff_lead, eff_w) = fl_cand
+                    .as_ref()
+                    .map_or((leading_space, width), |c| (c.6, c.3));
                 let sp = if cur_line.is_empty() {
                     0.0
                 } else {
-                    pending_space.max(leading_space)
+                    pending_space.max(eff_lead)
                 };
-                if !nowrap && !cur_line.is_empty() && pen_x + sp + width > area.2 + 0.5 {
+                let mut fl_applied = false;
+                if !no_break_before && !cur_line.is_empty() && pen_x + sp + eff_w > area.2 + 0.5 {
                     finish_line(
+                        &floats,
                         &mut lines,
                         &mut area,
                         &mut cur_line,
                         &mut pen_x,
                         &mut pending_space,
+                        &mut pending_space_wrappable,
                         &mut metrics,
                         false,
                     );
                 } else {
                     pen_x += sp;
+                    if let Some((cs, cbg, ctext, cw_word, casc, clh, _)) = fl_cand {
+                        if raw_text.is_none() && ctext != text {
+                            raw_text = Some(text);
+                        }
+                        style = cs;
+                        inline_bg = cbg;
+                        text = ctext;
+                        width = cw_word;
+                        ascent = casc;
+                        line_h = clh;
+                        fl_applied = true;
+                        ctx.has_typographic_pseudo_runs = true;
+                    }
                 }
                 pending_space = 0.0;
-                if cur_line.is_empty() && width > area.2 && !floats.is_empty() {
-                    area = band(area.0, width);
+                pending_space_wrappable = false;
+                let active_strut = if lines.is_empty() { first_line_strut } else { strut };
+
+                if lines.is_empty() && !applied_first_letter && !first_letter_chain.is_empty() {
+                    use ferrum_css::style::text_prop_bits as tp;
+                    applied_first_letter = true;
+                    let orig_str = raw_text.as_deref().unwrap_or(&text);
+                    if let Some(orig_split_at) = first_letter_end_offset(orig_str) {
+                        // Map the original first-letter boundary through `style.text_transform`
+                        // so expanding transforms (e.g. `ß` -> `SS`, `ﬃ` -> `FFI`) consume the
+                        // entire transformed cluster instead of duplicating tail characters.
+                        let split_at = if raw_text.is_some() {
+                            let mapped = apply_text_transform(
+                                &orig_str[..orig_split_at],
+                                style.text_transform,
+                            )
+                            .len();
+                            if mapped <= text.len() && text.is_char_boundary(mapped) {
+                                mapped
+                            } else {
+                                first_letter_end_offset(&text).unwrap_or(text.len())
+                            }
+                        } else {
+                            orig_split_at
+                        };
+                        let first_from_orig = &orig_str[..orig_split_at];
+                        let first_from_text = &text[..split_at];
+                        let float_idx = first_letter_chain
+                            .iter()
+                            .rposition(|e| e.pseudo.float != FloatMode::None);
+                        if let Some(fidx) = float_idx {
+                            // CSS Pseudo-Elements 4 §2.2 / CSS 2.1 §9.5: floated `::first-letter`
+                            // forms an out-of-flow float box outside line 0's metrics, adding an
+                            // exclusion band so line 0 and subsequent lines wrap alongside it.
+                            let fl = &first_letter_chain[fidx].pseudo;
+                            let mut float_style = fl.clone();
+                            let combined_own: u16 = first_letter_chain
+                                .iter()
+                                .fold(0u16, |acc, e| acc | e.pseudo.own_text_props);
+                            if (combined_own & tp::COLOR) == 0 {
+                                float_style.color = style.color;
+                            }
+                            if (combined_own & tp::FONT_WEIGHT) == 0 {
+                                float_style.font_weight = style.font_weight;
+                            }
+                            if (combined_own & tp::FONT_STYLE) == 0 {
+                                float_style.italic = style.italic;
+                            }
+                            if (combined_own & tp::FONT_FAMILY) == 0 {
+                                float_style.font_family = style.font_family.clone();
+                            }
+                            if (combined_own & tp::FONT_SIZE) == 0 {
+                                float_style.font_size = style.font_size;
+                            }
+                            if (combined_own & tp::LINE_HEIGHT) == 0 {
+                                float_style.copy_line_height_from(&style);
+                                if float_style.has_normal_line_height() {
+                                    float_style.line_height = ctx.fonts.normal_line_height(
+                                        &float_style.font_family,
+                                        float_style.font_size,
+                                        float_style.font_weight,
+                                        float_style.italic,
+                                    );
+                                }
+                            }
+                            if (combined_own & tp::LETTER_SPACING) == 0 {
+                                float_style.letter_spacing = style.letter_spacing;
+                            }
+                            if (combined_own & tp::VISIBILITY) == 0 {
+                                float_style.visibility_hidden = style.visibility_hidden;
+                            }
+                            if (combined_own & tp::TEXT_DECORATION) == 0 {
+                                float_style.underline |= style.underline;
+                                float_style.line_through |= style.line_through;
+                            }
+                            let mut unused_bg = None;
+                            let mut fl_tt: Option<TextTransform> = None;
+                            for entry in first_letter_chain {
+                                apply_typographic_pseudo(
+                                    ctx.fonts,
+                                    &mut float_style,
+                                    &mut unused_bg,
+                                    &entry.base,
+                                    &entry.pseudo,
+                                    0,
+                                    false,
+                                );
+                                if (entry.pseudo.own_text_props & tp::TEXT_TRANSFORM) != 0 {
+                                    fl_tt = Some(entry.pseudo.text_transform);
+                                }
+                            }
+                            let float_source = if let Some(tt) = fl_tt {
+                                float_style.text_transform = tt;
+                                first_from_orig
+                            } else {
+                                float_style.text_transform = TextTransform::None;
+                                first_from_text
+                            };
+                            let (fpad, fbdr, fmar) = resolve_edges(&float_style, avail_w);
+                            let f_vis = apply_text_transform(float_source, float_style.text_transform);
+                            let f_text_w = ctx.fonts.measure_style(&f_vis, &float_style);
+                            let f_edges = fpad.horizontal() + fbdr.horizontal() + fmar.horizontal();
+                            let f_fit = if float_style.width.is_auto()
+                                && !float_style.width_intrinsic.is_intrinsic()
+                            {
+                                Some(f_text_w + f_edges)
+                            } else {
+                                None
+                            };
+                            let mut fbox = generated::layout_block_pseudo(
+                                ctx,
+                                parent_dom,
+                                None,
+                                &float_style,
+                                float_source,
+                                start_x,
+                                area.0,
+                                avail_w,
+                                pos_cb,
+                                f_fit,
+                            );
+                            for r in &mut fbox.text_runs {
+                                r.has_typographic_pseudo = true;
+                            }
+                            ctx.has_typographic_pseudo_runs = true;
+                            let fmb = fbox.dims.margin_box();
+                            let (fy, band_x, band_w) = float_band(&floats, area.0, fmb.width);
+                            let target_x = if float_style.float == FloatMode::Left {
+                                band_x
+                            } else {
+                                (band_x + band_w - fmb.width).max(band_x)
+                            };
+                            fbox.translate_subtree(target_x - fmb.x, fy - fmb.y);
+                            let placed_mb = fbox.dims.margin_box();
+                            floats.push((float_style.float, placed_mb));
+                            parent.children.push(fbox);
+                            area = float_band(&floats, area.0, 1.);
+                            if split_at >= text.len() {
+                                continue;
+                            }
+                            text = text[split_at..].to_owned();
+                            raw_text = None;
+                            width = ctx.fonts.measure_style(&text, &style);
+                        } else {
+                            let mut first_style = style.clone();
+                            let mut first_bg = inline_bg;
+                            let mut fl_tt: Option<TextTransform> = None;
+                            for entry in first_letter_chain {
+                                apply_typographic_pseudo(
+                                    ctx.fonts,
+                                    &mut first_style,
+                                    &mut first_bg,
+                                    &entry.base,
+                                    &entry.pseudo,
+                                    0,
+                                    false,
+                                );
+                                if (entry.pseudo.own_text_props & tp::TEXT_TRANSFORM) != 0 {
+                                    fl_tt = Some(entry.pseudo.text_transform);
+                                }
+                            }
+                            let first_text = if let Some(tt) = fl_tt {
+                                first_style.text_transform = tt;
+                                apply_text_transform(first_from_orig, tt).into_owned()
+                            } else {
+                                first_from_text.to_owned()
+                            };
+                            let first_w = ctx.fonts.measure_style(&first_text, &first_style);
+                            let first_asc = Strut::new(ctx.fonts, &first_style).baseline;
+                            let first_lh = first_style.line_height;
+                            let total_w = if split_at < text.len() {
+                                first_w + ctx.fonts.measure_style(&text[split_at..], &style)
+                            } else {
+                                first_w
+                            };
+                            if cur_line.is_empty() && total_w > area.2 && !floats.is_empty() {
+                                area = float_band(&floats, area.0, total_w);
+                            }
+                            let first_vert = if style_node == parent_dom
+                                || no_inline_box
+                                || first_style.display == Display::Contents
+                            {
+                                Placement::Baseline(first_asc)
+                            } else {
+                                active_strut.position(&first_style, first_asc, first_lh)
+                            };
+                            if !no_inline_box {
+                                metrics.include(first_vert, first_lh);
+                            }
+                            let first_x = pen_x;
+                            pen_x += first_w;
+                            ctx.has_typographic_pseudo_runs = true;
+                            cur_line.push(PlacedItem {
+                                x_rel: first_x,
+                                vertical: first_vert,
+                                atom: InlineAtom::Word {
+                                    text_node,
+                                    style_node,
+                                    style: first_style,
+                                    text: first_text,
+                                    raw_text: None,
+                                    width: first_w,
+                                    ascent: first_asc,
+                                    line_h: first_lh,
+                                    leading_space,
+                                    inline_bg: first_bg,
+                                    no_inline_box,
+                                    first_line_blocked: 0,
+                                },
+                                space_before: had_space,
+                                rtl_level: false,
+                                has_typographic_pseudo: true,
+                            });
+                            if split_at < text.len() {
+                                let rest_text = text[split_at..].to_owned();
+                                let rest_w = ctx.fonts.measure_style(&rest_text, &style);
+                                let rest_vert = if style_node == parent_dom
+                                    || no_inline_box
+                                    || style.display == Display::Contents
+                                {
+                                    Placement::Baseline(ascent)
+                                } else {
+                                    active_strut.position(&style, ascent, line_h)
+                                };
+                                if !no_inline_box {
+                                    metrics.include(rest_vert, line_h);
+                                }
+                                let rest_x = pen_x;
+                                pen_x += rest_w;
+                                cur_line.push(PlacedItem {
+                                    x_rel: rest_x,
+                                    vertical: rest_vert,
+                                    atom: InlineAtom::Word {
+                                        text_node,
+                                        style_node,
+                                        style,
+                                        text: rest_text,
+                                        raw_text: None,
+                                        width: rest_w,
+                                        ascent,
+                                        line_h,
+                                        leading_space: 0.0,
+                                        inline_bg,
+                                        no_inline_box,
+                                        first_line_blocked,
+                                    },
+                                    space_before: false,
+                                    rtl_level: false,
+                                    has_typographic_pseudo: fl_applied,
+                                });
+                            }
+                            continue;
+                        }
+                    }
                 }
-                let vertical = if style_node == parent_dom {
+
+                if cur_line.is_empty() && width > area.2 && !floats.is_empty() {
+                    area = float_band(&floats, area.0, width);
+                }
+                let vertical = if style_node == parent_dom
+                    || no_inline_box
+                    || style.display == Display::Contents
+                {
                     Placement::Baseline(ascent)
                 } else {
-                    strut.position(style, ascent, line_h)
+                    active_strut.position(&style, ascent, line_h)
                 };
-                metrics.include(vertical, line_h);
+                if !no_inline_box {
+                    metrics.include(vertical, line_h);
+                }
                 let x_rel = pen_x;
                 pen_x += width;
                 cur_line.push(PlacedItem {
                     x_rel,
                     vertical,
-                    atom,
+                    atom: InlineAtom::Word {
+                        text_node,
+                        style_node,
+                        style,
+                        text,
+                        raw_text,
+                        width,
+                        ascent,
+                        line_h,
+                        leading_space,
+                        inline_bg,
+                        no_inline_box,
+                        first_line_blocked,
+                    },
                     space_before: had_space,
                     rtl_level: false,
+                    has_typographic_pseudo: fl_applied,
                 });
             }
-            InlineAtom::AtomicBox(b) => {
+            InlineAtom::AtomicBox { node: b, outer_ws } => {
+                if lines.is_empty() {
+                    applied_first_letter = true;
+                }
                 let had_space = had_break || pending_space > 0.0;
                 had_break = false;
                 let mb = b.dims.margin_box();
                 let sp = if cur_line.is_empty() { 0.0 } else { pending_space };
-                if !nowrap && !cur_line.is_empty() && pen_x + sp + mb.width > area.2 + 0.5 {
+                let prev_is_nowrap = cur_line.last().is_some_and(|p| match &p.atom {
+                    InlineAtom::Word { style: ps, .. } => no_soft_wrap(ps.white_space),
+                    InlineAtom::AtomicBox { outer_ws: pws, .. } => no_soft_wrap(*pws),
+                    _ => false,
+                });
+                let no_break_before =
+                    !pending_space_wrappable && no_soft_wrap(outer_ws) && prev_is_nowrap;
+                if !no_break_before && !cur_line.is_empty() && pen_x + sp + mb.width > area.2 + 0.5 {
                     finish_line(
+                        &floats,
                         &mut lines,
                         &mut area,
                         &mut cur_line,
                         &mut pen_x,
                         &mut pending_space,
+                        &mut pending_space_wrappable,
                         &mut metrics,
                         false,
                     );
@@ -4808,8 +7072,9 @@ fn layout_inline_atoms(
                     pen_x += sp;
                 }
                 pending_space = 0.0;
+                pending_space_wrappable = false;
                 if cur_line.is_empty() && mb.width > area.2 && !floats.is_empty() {
-                    area = band(area.0, mb.width);
+                    area = float_band(&floats, area.0, mb.width);
                 }
                 let vertical = strut.position(&b.style, line_box::atomic_baseline(&b), mb.height);
                 metrics.include(vertical, mb.height);
@@ -4818,9 +7083,10 @@ fn layout_inline_atoms(
                 cur_line.push(PlacedItem {
                     x_rel,
                     vertical,
-                    atom: InlineAtom::AtomicBox(b),
+                    atom: InlineAtom::AtomicBox { node: b, outer_ws },
                     space_before: had_space,
                     rtl_level: false,
+                    has_typographic_pseudo: false,
                 });
             }
         }
@@ -4930,7 +7196,7 @@ fn layout_inline_atoms(
     let classify_atom = |atom: &InlineAtom| -> LineDir {
         match atom {
             InlineAtom::Word { text, .. } => classify_text(text),
-            InlineAtom::AtomicBox(abox) => {
+            InlineAtom::AtomicBox { node: abox, .. } => {
                 if !abox.style.direction_rtl {
                     // Explicit `dir="ltr"` atomic inline (e.g. `<span dir="ltr">`).
                     if parent.style.direction_rtl {
@@ -4959,7 +7225,7 @@ fn layout_inline_atoms(
     let atom_width = |atom: &InlineAtom| -> f32 {
         match atom {
             InlineAtom::Word { width, .. } => *width,
-            InlineAtom::AtomicBox(abox) => abox.dims.margin_box().width,
+            InlineAtom::AtomicBox { node: abox, .. } => abox.dims.margin_box().width,
             _ => 0.0,
         }
     };
@@ -4982,7 +7248,7 @@ fn layout_inline_atoms(
                 InlineAtom::Word { text, .. } => text
                     .chars()
                     .any(|ch| ferrum_render::text::is_rtl_char(ch) || matches!(ch, '\u{0660}'..='\u{0669}')),
-                InlineAtom::AtomicBox(_) => classify_atom(&p.atom) == LineDir::R,
+                InlineAtom::AtomicBox { .. } => classify_atom(&p.atom) == LineDir::R,
                 _ => false,
             })
         });
@@ -5093,6 +7359,7 @@ fn layout_inline_atoms(
                             line_h,
                             leading_space,
                             inline_bg,
+                            no_inline_box,
                             ..
                         } = placed.atom
                     {
@@ -5121,14 +7388,18 @@ fn layout_inline_atoms(
                                     style_node,
                                     style: style.clone(),
                                     text: part.to_owned(),
+                                    raw_text: None,
                                     width: pw,
                                     ascent,
                                     line_h,
                                     leading_space: if pi == 0 { leading_space } else { 0.0 },
                                     inline_bg,
+                                    no_inline_box,
+                                    first_line_blocked: 0,
                                 },
                                 space_before: if pi == 0 { placed.space_before } else { false },
                                 rtl_level: false,
+                                has_typographic_pseudo: placed.has_typographic_pseudo,
                             });
                             resolved_items.push((if pi == 0 { sp.gap_before } else { None }, lvl));
                             cursor_x += pw;
@@ -5416,6 +7687,7 @@ fn layout_inline_atoms(
     }
 
     let mut line_y = start_y;
+    let had_lines = !lines.is_empty();
     for Line { items: items_in_line, width: line_w, ascent: line_asc, height: line_h, area: (y, start_x, avail_w), bidi_reordered, .. } in lines {
         line_y = y;
         let align_offset = align_offset(avail_w, line_w);
@@ -5460,9 +7732,10 @@ fn layout_inline_atoms(
                         text,
                         inline_bg,
                         space_before: placed.space_before,
+                        has_typographic_pseudo: placed.has_typographic_pseudo,
                     });
                 }
-                InlineAtom::AtomicBox(mut abox) => {
+                InlineAtom::AtomicBox { node: mut abox, .. } => {
                     let mb = abox.dims.margin_box();
                     let target_y = line_y + placed.vertical.top(line_asc, line_h, mb.height);
                     abox.translate_subtree(abs_x - mb.x, target_y - mb.y);
@@ -5474,6 +7747,10 @@ fn layout_inline_atoms(
         line_y += line_h;
     }
 
+    if had_lines || applied_first_letter {
+        ctx.consumed_first_line = true;
+    }
+
     fragmented.map_or(line_y - start_y, |(_, height)| height)
 }
 
@@ -5481,10 +7758,88 @@ fn layout_inline_atoms(
 // Flexbox Formatting Context
 // ============================================================================
 
+fn table_first_row(table: &LayoutNode) -> Option<&LayoutNode> {
+    for child in &table.children {
+        if is_out_of_flow(&child.style) || child.style.display == Display::TableCaption {
+            continue;
+        }
+        if matches!(
+            child.style.display,
+            Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
+        ) {
+            if let Some(row) = child.children.iter().find(|n| !is_out_of_flow(&n.style)) {
+                return Some(row);
+            }
+            continue;
+        }
+        return Some(child);
+    }
+    None
+}
+
+fn first_inflow_baseline_y(node: &LayoutNode) -> Option<f32> {
+    if matches!(node.style.display, Display::Table | Display::InlineTable) {
+        return table_first_baseline_y(node);
+    }
+    if let Some(run) = node.text_runs.first() {
+        return Some(run.baseline_y);
+    }
+    for child in &node.children {
+        if is_out_of_flow(&child.style) {
+            continue;
+        }
+        if let Some(y) = first_inflow_baseline_y(child) {
+            return Some(y);
+        }
+    }
+    None
+}
+
+pub(super) fn table_first_baseline_y(table: &LayoutNode) -> Option<f32> {
+    let row = table_first_row(table)?;
+    // CSS 2.2 §17.5.3 / CSS Align 3 §9.1: a table's first baseline comes from
+    // its first row's baseline-aligned cells (ignoring captions); if no cell
+    // exports an in-flow text baseline, fall back to the row's content bottom.
+    let mut best_baseline: Option<f32> = None;
+    for cell in &row.children {
+        if is_out_of_flow(&cell.style) || cell.style.cell_align != ferrum_css::style::CellAlign::Baseline {
+            continue;
+        }
+        if let Some(y) = first_inflow_baseline_y(cell) {
+            best_baseline = Some(best_baseline.map_or(y, |cur| cur.max(y)));
+        }
+    }
+    if best_baseline.is_some() {
+        return best_baseline;
+    }
+    for cell in &row.children {
+        if is_out_of_flow(&cell.style) {
+            continue;
+        }
+        if let Some(y) = first_inflow_baseline_y(cell) {
+            return Some(y);
+        }
+    }
+    row.children
+        .iter()
+        .filter(|c| !is_out_of_flow(&c.style))
+        .map(|c| c.dims.content.bottom())
+        .reduce(f32::max)
+        .or_else(|| Some(row.dims.content.bottom()))
+}
+
 fn first_baseline_offset(item: &LayoutNode) -> f32 {
-    let mut child = item;
     let top = item.dims.margin_box().y;
+    if matches!(item.style.display, Display::Table | Display::InlineTable) {
+        return table_first_baseline_y(item)
+            .map_or(item.dims.margin_box().height, |y| y - top);
+    }
+    let mut child = item;
     loop {
+        if matches!(child.style.display, Display::Table | Display::InlineTable) {
+            return table_first_baseline_y(child)
+                .map_or(child.dims.border_box().bottom() - top, |y| y - top);
+        }
         if let Some(run) = child.text_runs.first() {
             return run.baseline_y - top;
         }
@@ -5495,19 +7850,36 @@ fn first_baseline_offset(item: &LayoutNode) -> f32 {
     }
 }
 
-#[derive(Clone, Copy)]
 enum FlexChild {
     Node(NodeId),
-    Before,
-    After,
+    TextRun(Vec<FlowItem>),
+    Pseudo { owner: Option<NodeId>, before: bool },
 }
 
 impl FlexChild {
-    fn generated(self, parent: &ComputedStyle) -> Option<(&ComputedStyle, &str)> {
-        let (style, text) = match self {
-            Self::Node(_) => return None,
-            Self::Before => (parent.before_block.as_deref()?, parent.before_content.as_deref()?),
-            Self::After => (parent.after_block.as_deref()?, parent.after_content.as_deref()?),
+    fn pseudo_owner(&self) -> Option<NodeId> {
+        match *self {
+            Self::Pseudo { owner, .. } => owner,
+            _ => None,
+        }
+    }
+
+    fn generated<'a>(
+        &self,
+        styles: &'a HashMap<NodeId, ComputedStyle>,
+        parent: &'a ComputedStyle,
+    ) -> Option<(&'a ComputedStyle, &'a str)> {
+        let Self::Pseudo { owner, before } = *self else {
+            return None;
+        };
+        let host = match owner {
+            Some(id) => styles.get(&id)?,
+            None => parent,
+        };
+        let (style, text) = if before {
+            (host.before_block.as_deref()?, host.before_content.as_deref()?)
+        } else {
+            (host.after_block.as_deref()?, host.after_content.as_deref()?)
         };
         (style.display != Display::None && !is_out_of_flow(style)).then_some((style, text))
     }
@@ -5525,28 +7897,106 @@ fn layout_flex_children(
     };
     let is_row = matches!(ln.style.flex_direction,FlexDirection::Row | FlexDirection::RowReverse);
 
-    // Collect normal-flow flex items (elements + non-empty text nodes), flattening `display: contents`
+    // Collect normal-flow flex items (elements, pseudo-elements, and contiguous runs of
+    // text nodes across `display: contents` boundaries per CSS Flexbox §4).
     let mut raw_flex_kids = Vec::new();
-    collect_flow_children(ctx.doc, ctx.styles, dom_id, 0, &mut raw_flex_kids);
-    let mut item_ids = Vec::with_capacity(raw_flex_kids.len() + 2);
-    if FlexChild::Before.generated(&ln.style).is_some() {
-        item_ids.push(FlexChild::Before);
+    collect_flow_items(ctx.doc, ctx.styles, dom_id, 0, &mut raw_flex_kids);
+    let mut item_ids: Vec<FlexChild> = Vec::with_capacity(raw_flex_kids.len() + 2);
+    let mut text_run: Vec<FlowItem> = Vec::new();
+    let flush_text_run =
+        |doc: &Document,
+         styles: &HashMap<NodeId, ComputedStyle>,
+         host_style: &ComputedStyle,
+         run: &mut Vec<FlowItem>,
+         out: &mut Vec<FlexChild>| {
+            if run.is_empty() {
+                return;
+            }
+            let items = std::mem::take(run);
+            let has_content = items.iter().any(|it| match *it {
+                FlowItem::Pseudo { owner, before } => {
+                    let host = if owner == dom_id {
+                        Some(host_style)
+                    } else {
+                        styles.get(&owner)
+                    };
+                    host.and_then(|st| generated::part(st, before))
+                        .is_some_and(|(pseudo, text)| {
+                            pseudo.mask_image_url.is_some()
+                                || pseudo.content_url.is_some()
+                                || !text.chars().all(is_css_collapsible_ws)
+                        })
+                }
+                FlowItem::Node(id) => matches!(
+                    &doc.nodes[id.0].kind,
+                    NodeKind::Text(t) if !t.chars().all(is_css_collapsible_ws)
+                ),
+            });
+            if has_content {
+                out.push(FlexChild::TextRun(items));
+            }
+        };
+
+    if let Some(p) = ln.style.before_block.as_deref()
+        && p.display != Display::None
+        && !is_out_of_flow(p)
+        && ln.style.before_content.is_some()
+    {
+        if p.display == Display::Contents {
+            text_run.push(FlowItem::Pseudo { owner: dom_id, before: true });
+        } else {
+            item_ids.push(FlexChild::Pseudo { owner: None, before: true });
+        }
     }
-    for cid in raw_flex_kids {
-        match &ctx.doc.nodes[cid.0].kind {
-            NodeKind::Element(_) => {
-                if let Some(st) = ctx.styles.get(&cid) {
-                    if st.display != Display::None && !is_out_of_flow(st) {
-                        item_ids.push(FlexChild::Node(cid));
+    for flow in raw_flex_kids {
+        match flow {
+            FlowItem::Pseudo { owner, before } => {
+                let Some(ost) = ctx.styles.get(&owner) else {
+                    continue;
+                };
+                let pst = if before {
+                    ost.before_block.as_deref()
+                } else {
+                    ost.after_block.as_deref()
+                };
+                if let Some(p) = pst {
+                    if p.display == Display::Contents {
+                        text_run.push(flow);
+                    } else if p.display != Display::None && !is_out_of_flow(p) {
+                        flush_text_run(ctx.doc, ctx.styles, &ln.style, &mut text_run, &mut item_ids);
+                        item_ids.push(FlexChild::Pseudo { owner: Some(owner), before });
                     }
                 }
             }
-            NodeKind::Text(t) if !t.chars().all(is_css_collapsible_ws) => item_ids.push(FlexChild::Node(cid)),
-            _ => {}
+            FlowItem::Node(cid) => match &ctx.doc.nodes[cid.0].kind {
+                NodeKind::Element(_) => {
+                    if let Some(st) = ctx.styles.get(&cid) {
+                        let used = used_display(ctx.doc, cid, st);
+                        if used != Display::None && !is_out_of_flow(st) {
+                            flush_text_run(ctx.doc, ctx.styles, &ln.style, &mut text_run, &mut item_ids);
+                            item_ids.push(FlexChild::Node(cid));
+                        }
+                    }
+                }
+                NodeKind::Text(_) => text_run.push(flow),
+                _ => {}
+            },
         }
     }
-    if FlexChild::After.generated(&ln.style).is_some() {
-        item_ids.push(FlexChild::After);
+    if let Some(p) = ln.style.after_block.as_deref()
+        && p.display != Display::None
+        && !is_out_of_flow(p)
+        && ln.style.after_content.is_some()
+    {
+        if p.display == Display::Contents {
+            text_run.push(FlowItem::Pseudo { owner: dom_id, before: false });
+            flush_text_run(ctx.doc, ctx.styles, &ln.style, &mut text_run, &mut item_ids);
+        } else {
+            flush_text_run(ctx.doc, ctx.styles, &ln.style, &mut text_run, &mut item_ids);
+            item_ids.push(FlexChild::Pseudo { owner: None, before: false });
+        }
+    } else {
+        flush_text_run(ctx.doc, ctx.styles, &ln.style, &mut text_run, &mut item_ids);
     }
     if item_ids.is_empty() {
         return 0.0;
@@ -5554,7 +8004,8 @@ fn layout_flex_children(
     // CSS Flexbox §5.4: sort items stably by `order`
     let order = |item: &FlexChild| match item {
         FlexChild::Node(id) => ctx.styles.get(id).map_or(0, |style| style.order),
-        _ => item.generated(&ln.style).map_or(0, |(style, _)| style.order),
+        FlexChild::TextRun(_) => 0,
+        FlexChild::Pseudo { .. } => item.generated(ctx.styles, &ln.style).map_or(0, |(style, _)| style.order),
     };
     if item_ids.iter().any(|item| order(item) != 0) {
         item_ids.sort_by_key(order);
@@ -6698,5 +9149,913 @@ mod overlay_and_scroll_tests {
         }));
         assert!(is_paint_only_change(&with_ap, &with_ap.clone()));
         assert!(!is_paint_only_change(&base[&a], &with_ap));
+
+        // Changing a `position: absolute` element between `display: inline` and `display: block`
+        // keeps computed `display == Block`, but flips `original_display_inline` and must trigger relayout.
+        let doc2 = ferrum_html::parse_html("<!doctype html><div>text<span id='abs'>x</span></div>");
+        let sheet2 = parse_stylesheet(
+            "#abs { position: absolute; display: inline; top: 0; } #abs:hover { display: block; }",
+        );
+        let abs = doc2.get_element_by_id("abs").unwrap();
+        let before_hover = compute_styles(&doc2, std::slice::from_ref(&sheet2), vp, &InteractionState::default());
+        let mut hovered_abs = InteractionState::default();
+        hovered_abs.hovered.insert(abs);
+        let after_hover = compute_styles(&doc2, std::slice::from_ref(&sheet2), vp, &hovered_abs);
+        assert_eq!(before_hover[&abs].display, Display::Block);
+        assert_eq!(after_hover[&abs].display, Display::Block);
+        assert!(before_hover[&abs].original_display_inline);
+        assert!(!after_hover[&abs].original_display_inline);
+        assert!(
+            !is_paint_only_change(&before_hover[&abs], &after_hover[&abs]),
+            "pre-blockification display change on abspos element must trigger relayout"
+        );
+    }
+
+    #[test]
+    fn floated_first_letter_exposes_float_exclusion_outside_line_metrics() {
+        let (doc, tree) = layout_for(
+            r#"<p id="p">Hello world wrapping beside drop cap and then continuing underneath on later lines once past float height</p>
+               <p id="bfc">A</p>
+               <p id="rf">Right float first letter text wraps beside right drop cap cleanly</p>"#,
+            "body{margin:0;font:16px/20px monospace}
+             #p{width:220px;margin:0}
+             #p::first-letter{float:left;font-size:60px;line-height:60px;margin-right:8px}
+             #bfc{display:flow-root;width:220px;margin:0}
+             #bfc::first-letter{float:left;font-size:60px;line-height:60px}
+             #rf{width:220px;margin:0}
+             #rf::first-letter{float:right;font-size:60px;line-height:60px;margin-left:8px}",
+            400.0,
+            400.0,
+        );
+        fn find_node<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a LayoutNode> {
+            if node.dom_node == Some(id) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|c| find_node(c, id))
+        }
+
+        let p_id = doc.get_element_by_id("p").unwrap();
+        let p_node = find_node(&tree.root, p_id).expect("p layout node");
+        let drop_cap = p_node
+            .children
+            .iter()
+            .find(|c| c.style.float == FloatMode::Left)
+            .expect("floated ::first-letter box");
+        let cap_mb = drop_cap.dims.margin_box();
+        assert!(cap_mb.height >= 59.0, "drop cap height should be ~60px, got {}", cap_mb.height);
+        assert_eq!(drop_cap.text_runs.len(), 1);
+        assert_eq!(drop_cap.text_runs[0].text, "H");
+
+        // Remaining text starts with "ello" on line 0 beside the float at normal 20px line height.
+        let first_run = p_node.text_runs.first().expect("first inline text run");
+        assert_eq!(first_run.text, "ello");
+        assert!(
+            first_run.rect.x >= cap_mb.right() - 0.5,
+            "line 0 should start after drop cap right edge ({}), got {}",
+            cap_mb.right(),
+            first_run.rect.x
+        );
+        assert!(
+            first_run.rect.height <= 20.5,
+            "line 0 must keep normal 20px height instead of 60px drop cap height, got {}",
+            first_run.rect.height
+        );
+
+        // Second line must start at ~20px (beside the 60px drop cap), NOT below 60px!
+        let line1_run = p_node
+            .text_runs
+            .iter()
+            .find(|r| r.rect.y > first_run.rect.y + 10.0)
+            .expect("second wrapped line");
+        assert!(
+            line1_run.rect.y < cap_mb.bottom() - 10.0,
+            "line 1 (y={}) must sit beside drop cap (bottom={})",
+            line1_run.rect.y,
+            cap_mb.bottom()
+        );
+        assert!(
+            line1_run.rect.x >= cap_mb.right() - 0.5,
+            "line 1 (x={}) must wrap beside drop cap (right={})",
+            line1_run.rect.x,
+            cap_mb.right()
+        );
+
+        // Once below the 60px drop cap, lines return to the left edge `p_node.dims.content.x`.
+        let below_run = p_node
+            .text_runs
+            .iter()
+            .find(|r| r.rect.y >= cap_mb.bottom() - 0.5)
+            .expect("line below drop cap");
+        assert!(
+            (below_run.rect.x - p_node.dims.content.x).abs() < 0.5,
+            "lines below drop cap should return to left edge {}, got {}",
+            p_node.dims.content.x,
+            below_run.rect.x
+        );
+
+        // Single-letter BFC (`display: flow-root`) must enclose its floated `::first-letter`.
+        let bfc_id = doc.get_element_by_id("bfc").unwrap();
+        assert!(
+            tree.node_bounds[&bfc_id].height >= 59.0,
+            "BFC must enclose single-letter floated ::first-letter, got {}",
+            tree.node_bounds[&bfc_id].height
+        );
+
+        // `float: right` ::first-letter creates a right float box aligned to the right edge.
+        let rf_id = doc.get_element_by_id("rf").unwrap();
+        let rf_node = find_node(&tree.root, rf_id).expect("rf layout node");
+        let rcap = rf_node
+            .children
+            .iter()
+            .find(|c| c.style.float == FloatMode::Right)
+            .expect("right-floated ::first-letter box");
+        let rmb = rcap.dims.margin_box();
+        assert!(
+            (rmb.right() - rf_node.dims.content.right()).abs() < 1.0,
+            "right drop cap right edge ({}) should align with container right ({})",
+            rmb.right(),
+            rf_node.dims.content.right()
+        );
+        assert!(
+            rf_node
+                .text_runs
+                .iter()
+                .filter(|r| r.rect.y < rmb.bottom() - 0.5)
+                .all(|r| r.rect.right() <= rmb.x + 1.0),
+            "lines beside right drop cap must stay left of {}",
+            rmb.x
+        );
+    }
+
+    #[test]
+    fn flow_root_bfc_prevents_margin_collapse_contains_and_avoids_floats() {
+        let (doc, tree) = layout_for(
+            r#"<div id="wrap"><span id="fr"><div id="inner">x</div></span></div>
+               <div id="fwrap"><span id="ffr"><div class="fl"></div></span></div>
+               <div id="avoid"><div class="fl"></div><div id="side">y</div></div>"#,
+            "body{margin:0;font:16px/1 monospace}
+             #wrap,#fwrap{border:1px solid black}
+             #fr{display:flow-root;margin:20px 0}
+             #inner{margin:20px 0}
+             #ffr{display:flow-root}
+             .fl{float:left;width:20px;height:40px}
+             #side{display:flow-root}",
+            400.0,
+            300.0,
+        );
+        let r = |id| tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+        // Margin of #fr (20px) + margin of #inner (20px) do NOT collapse: 20 + 16 + 20 = 56px.
+        assert_eq!(r("fr").height, 56.0);
+        assert_eq!(r("wrap").height, 98.0);
+        // #ffr contains its 40px child float.
+        assert_eq!(r("ffr").height, 40.0);
+        // #side avoids the preceding 20px left float.
+        assert_eq!(r("side").x, 20.0);
+
+        // Percentage-sized BFC beside a float resolves width/padding/margins against the
+        // original containing block width (200px), not the reduced float slot (100px).
+        let (doc2, tree2) = layout_for(
+            r#"<div id="cb"><div id="lfl"></div><div id="pct"></div></div>
+               <div id="cb2"><div id="lfl2"></div><div id="pad"></div></div>"#,
+            "body{margin:0}
+             #cb,#cb2{width:200px;display:flow-root}
+             #lfl,#lfl2{float:left;width:100px;height:40px}
+             #pct{display:flex;width:50%;height:20px}
+             #pad{display:flow-root;width:30%;padding-left:10%;margin-left:10%;height:20px}",
+            400.0,
+            300.0,
+        );
+        let r2 = |id| tree2.node_bounds[&doc2.get_element_by_id(id).unwrap()];
+        assert_eq!(r2("pct").x, 100.0);
+        assert_eq!(r2("pct").y, 0.0);
+        assert_eq!(r2("pct").width, 100.0, "50% of 200px CB must stay 100px beside 100px float");
+        // #pad: width 30% (60) + padding-left 10% (20) + margin-left 10% (20) = 100px outer, fits beside float!
+        assert_eq!(r2("pad").y, r2("cb2").y);
+        assert_eq!(r2("pad").x, 120.0, "100px float + 10% of 200px margin-left = 120px");
+        assert_eq!(r2("pad").width, 80.0, "30% content (60) + 10% padding-left (20) = 80px border-box");
+    }
+
+    #[test]
+    fn display_contents_preserves_text_style_pseudos_tables_and_suppresses_oof() {
+        let (doc, tree) = layout_for(
+            r#"<div id="host"><span id="c">hello</span></div>
+               <div id="oof" style="display:contents;position:absolute;right:0"><span id="oof_child">ok</span></div>
+               <div id="tbl"><div style="display:contents"><div id="c1" style="display:table-cell;width:40px;height:20px">a</div><div id="c2" style="display:table-cell;width:40px;height:20px">b</div></div></div>"#,
+            "body{margin:0}
+             #host{color:rgb(255,0,0)}
+             #c{display:contents;color:rgb(0,128,0)}
+             #c::before{content:'pre'}
+             #c::after{content:'post'}",
+            400.0,
+            300.0,
+        );
+        // `#oof` itself generates no box (`node_bounds` has no entry), while its child lays out in normal flow.
+        assert!(!tree.node_bounds.contains_key(&doc.get_element_by_id("oof").unwrap()));
+        assert!(tree.node_bounds.contains_key(&doc.get_element_by_id("c1").unwrap()));
+        let c1 = tree.node_bounds[&doc.get_element_by_id("c1").unwrap()];
+        let c2 = tree.node_bounds[&doc.get_element_by_id("c2").unwrap()];
+        assert_eq!(c1.y, c2.y, "cells unwrapped from display:contents must share an anonymous table row");
+        assert!(c2.x >= c1.x + c1.width - 0.5);
+
+        fn collect_runs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a TextRun>) {
+            out.extend(node.text_runs.iter());
+            for ch in &node.children {
+                collect_runs(ch, out);
+            }
+        }
+        let mut runs = Vec::new();
+        collect_runs(&tree.root, &mut runs);
+        assert!(runs.iter().any(|r| r.text == "pre"), "expected ::before of display:contents");
+        assert!(runs.iter().any(|r| r.text == "post"), "expected ::after of display:contents");
+        let hello = runs.iter().find(|r| r.text == "hello").expect("hello run");
+        assert_eq!(hello.style.color, ferrum_css::CssColor::rgb(0, 128, 0));
+    }
+
+    #[test]
+    fn first_line_preserves_explicit_descendant_styles_even_when_equal_to_parent() {
+        let (_doc, tree) = layout_for(
+            r#"<p id="p"><span style="color:rgb(0,0,0);font-size:16px;font-weight:400"><em>explicit</em></span> <span style="display:contents;color:rgb(0,0,0)">contents_explicit</span> <span style="color:inherit">inherited</span></p>"#,
+            "body{margin:0}
+             #p{color:rgb(0,0,0);font-size:16px;font-weight:400}
+             #p::first-line{color:rgb(255,0,0);font-size:32px;font-weight:700}",
+            600.0,
+            200.0,
+        );
+        fn collect_runs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a TextRun>) {
+            out.extend(node.text_runs.iter());
+            for ch in &node.children {
+                collect_runs(ch, out);
+            }
+        }
+        let mut runs = Vec::new();
+        collect_runs(&tree.root, &mut runs);
+        let explicit = runs.iter().find(|r| r.text == "explicit").expect("explicit run");
+        assert_eq!(explicit.style.color, ferrum_css::CssColor::rgb(0, 0, 0));
+        assert_eq!(explicit.style.font_size, 16.0);
+        assert_eq!(explicit.style.font_weight, 400);
+
+        let contents_exp = runs
+            .iter()
+            .find(|r| r.text == "contents_explicit")
+            .expect("contents_explicit run");
+        assert_eq!(contents_exp.style.color, ferrum_css::CssColor::rgb(0, 0, 0));
+        assert_eq!(contents_exp.style.font_size, 32.0);
+
+        let inherited = runs.iter().find(|r| r.text == "inherited").expect("inherited run");
+        assert_eq!(inherited.style.color, ferrum_css::CssColor::rgb(255, 0, 0));
+        assert_eq!(inherited.style.font_size, 32.0);
+        assert_eq!(inherited.style.font_weight, 700);
+    }
+
+    #[test]
+    fn flattened_inline_wrapper_preserves_pseudos_and_first_line_restores_original_case() {
+        let (_doc, tree) = layout_for(
+            r#"<div id="wrap"><span id="outer"><span><div>body</div></span></span></div>
+               <p id="p1">mixed Case wraps onto secondLine</p>
+               <p id="p2">mixed</p>
+               <p id="p3">mixed</p>"#,
+            "body{margin:0;font:16px/20px monospace}
+             #outer::before{content:'prefix'}
+             #outer::after{content:'suffix'}
+             #p1{width:110px;text-transform:uppercase}
+             #p1::first-line{text-transform:none}
+             #p2{text-transform:uppercase}
+             #p2::first-letter{text-transform:none}
+             #p3{text-transform:uppercase}
+             #p3::first-letter{float:left;text-transform:none}",
+            400.0,
+            400.0,
+        );
+        fn collect_runs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a TextRun>) {
+            out.extend(node.text_runs.iter());
+            for ch in &node.children {
+                collect_runs(ch, out);
+            }
+        }
+        let mut runs = Vec::new();
+        collect_runs(&tree.root, &mut runs);
+        let texts: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
+        // Flattened nested inline wrapper preserves both ::before and ::after around <div>body</div>.
+        assert!(texts.contains(&"prefix"), "expected #outer::before 'prefix', got {texts:?}");
+        assert!(texts.contains(&"body"), "expected inner 'body', got {texts:?}");
+        assert!(texts.contains(&"suffix"), "expected #outer::after 'suffix', got {texts:?}");
+
+        // #p1: first line has `text-transform: none` -> original casing "mixed" & "Case";
+        // wrapped words on subsequent lines retain parent `text-transform: uppercase` -> "SECONDLINE".
+        assert!(texts.contains(&"mixed"), "expected original 'mixed' on ::first-line, got {texts:?}");
+        assert!(texts.contains(&"Case"), "expected original 'Case' on ::first-line, got {texts:?}");
+        assert!(texts.contains(&"SECONDLINE"), "expected wrapped 'SECONDLINE', got {texts:?}");
+
+        // #p2 (inline ::first-letter) and #p3 (floated ::first-letter): original lowercase 'm' + uppercase 'IXED'.
+        assert_eq!(
+            texts.iter().filter(|&&t| t == "m").count(),
+            2,
+            "expected lowercase 'm' from both inline and floated ::first-letter, got {texts:?}"
+        );
+        assert_eq!(
+            texts.iter().filter(|&&t| t == "IXED").count(),
+            2,
+            "expected uppercase 'IXED' tails for #p2 and #p3, got {texts:?}"
+        );
+    }
+
+    #[test]
+    fn nowrap_preserved_across_atomic_inline_and_honors_descendant_override() {
+        let (doc, tree) = layout_for(
+            r#"<div id="a"><span id="ib" style="display:inline-block;width:90px;height:10px;white-space:normal"></span> hello world</div>
+               <div id="b">hello <span id="ib2" style="display:inline-block;width:90px;height:10px"></span></div>
+               <div id="c"><span style="white-space:normal">hello world</span></div>
+               <div id="d"><span style="white-space:nowrap">alpha</span> <span style="white-space:nowrap">beta</span></div>"#,
+            "body{margin:0;font:16px/20px monospace}
+             #a,#b{width:100px;white-space:nowrap}
+             #c{width:70px;white-space:nowrap}
+             #d{width:50px;white-space:normal}",
+            400.0,
+            400.0,
+        );
+        fn find<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a LayoutNode> {
+            if node.dom_node == Some(id) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|c| find(c, id))
+        }
+        // #a: 90px inline-block + "hello world" in 100px nowrap box stays on a single line.
+        let a = find(&tree.root, doc.get_element_by_id("a").unwrap()).unwrap();
+        let ib = tree.node_bounds[&doc.get_element_by_id("ib").unwrap()];
+        let hello = a.text_runs.iter().find(|r| r.text == "hello").expect("hello");
+        let world = a.text_runs.iter().find(|r| r.text == "world").expect("world");
+        assert!(
+            (hello.rect.y - world.rect.y).abs() < 0.5,
+            "expected nowrap words on same line: hello={:?} world={:?}",
+            hello.rect,
+            world.rect
+        );
+        assert!(
+            hello.rect.x >= ib.right() - 0.5 && (hello.rect.y - ib.y).abs() < 20.0,
+            "expected 'hello' to stay on same line after 90px inline-block: ib={ib:?} hello={:?}",
+            hello.rect
+        );
+        assert!(a.dims.content.height <= 22.0, "expected single line height, got {}", a.dims.content.height);
+
+        // #b: text followed by 90px inline-block in 100px nowrap box stays on one line.
+        let b = find(&tree.root, doc.get_element_by_id("b").unwrap()).unwrap();
+        let ib2 = tree.node_bounds[&doc.get_element_by_id("ib2").unwrap()];
+        let b_hello = b.text_runs.iter().find(|r| r.text == "hello").expect("b hello");
+        assert!(
+            ib2.x >= b_hello.rect.right() - 0.5,
+            "expected inline-block to stay on same line after 'hello': hello={:?} ib2={ib2:?}",
+            b_hello.rect
+        );
+
+        // #c: descendant `white-space: normal` inside `nowrap` parent still wraps.
+        let c = find(&tree.root, doc.get_element_by_id("c").unwrap()).unwrap();
+        let c_hello = c.text_runs.iter().find(|r| r.text == "hello").expect("c hello");
+        let c_world = c.text_runs.iter().find(|r| r.text == "world").expect("c world");
+        assert!(
+            c_world.rect.y > c_hello.rect.y + 5.0,
+            "expected explicit white-space:normal descendant to wrap: hello={:?} world={:?}",
+            c_hello.rect,
+            c_world.rect
+        );
+
+        // #d: normal space between two nowrap spans in a narrow normal container still wraps.
+        let d = find(&tree.root, doc.get_element_by_id("d").unwrap()).unwrap();
+        let alpha = d.text_runs.iter().find(|r| r.text == "alpha").expect("alpha");
+        let beta = d.text_runs.iter().find(|r| r.text == "beta").expect("beta");
+        assert!(
+            beta.rect.y > alpha.rect.y + 5.0,
+            "expected normal space between nowrap spans to wrap: alpha={:?} beta={:?}",
+            alpha.rect,
+            beta.rect
+        );
+    }
+
+    #[test]
+    fn empty_and_whitespace_display_contents_pseudos_do_not_create_flex_items() {
+        let (doc, tree) = layout_for(
+            r#"<div id="f1" class="flex"><div class="empty"></div><div id="r1" class="real"></div></div>
+               <div id="f2" class="flex"><div class="ws"></div><div id="r2" class="real"></div></div>
+               <div id="f3" class="flex"><div class="nonempty"></div><div id="r3" class="real"></div></div>"#,
+            "body{margin:0;font:16px/20px monospace}
+             .flex{display:flex;gap:20px;width:300px}
+             .empty,.ws,.nonempty{display:contents}
+             .empty::before{content:'';display:contents}
+             .ws::before{content:'   \t\n';display:contents}
+             .nonempty::before{content:'Hi';display:contents}
+             .real{width:40px;height:20px}",
+            400.0,
+            200.0,
+        );
+        let r1 = tree.node_bounds[&doc.get_element_by_id("r1").unwrap()];
+        let r2 = tree.node_bounds[&doc.get_element_by_id("r2").unwrap()];
+        let r3 = tree.node_bounds[&doc.get_element_by_id("r3").unwrap()];
+        assert!(
+            r1.x.abs() < 0.5,
+            "empty display:contents ::before must not create phantom flex item/gap: r1={r1:?}"
+        );
+        assert!(
+            r2.x.abs() < 0.5,
+            "whitespace-only display:contents ::before must not create phantom flex item/gap: r2={r2:?}"
+        );
+        assert!(
+            r3.x >= 25.0,
+            "non-empty display:contents ::before must create anonymous flex item + 20px gap: r3={r3:?}"
+        );
+    }
+
+    #[test]
+    fn typographic_pseudos_propagate_into_first_in_flow_block_descendant() {
+        let (_doc, tree) = layout_for(
+            r#"<div id="outer"><div>hello world</div><div>second</div></div>
+               <div id="deep"><div><div>deep line</div></div></div>
+               <div id="ovr"><div style="color:blue">override</div></div>
+               <div id="flt"><div style="float:left">floated</div><div>inflow</div></div>
+               <div id="flx"><div style="display:flex"><div>flexitem</div></div><div>afterflex</div></div>"#,
+            "body{margin:0;color:black;font:16px/20px monospace}
+             #outer::first-line{color:red}
+             #deep::first-line{color:green}
+             #deep::first-letter{font-size:40px}
+             #ovr::first-line{color:red;font-size:28px}
+             #ovr::first-letter{color:green}
+             #flt::first-line{color:red}
+             #flx::first-line{color:red}",
+            400.0,
+            400.0,
+        );
+        fn collect_runs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a TextRun>) {
+            out.extend(node.text_runs.iter());
+            for ch in &node.children {
+                collect_runs(ch, out);
+            }
+        }
+        let mut runs = Vec::new();
+        collect_runs(&tree.root, &mut runs);
+        let run = |t: &str| {
+            runs.iter()
+                .find(|r| r.text == t)
+                .unwrap_or_else(|| panic!("missing run {t:?}, have {:?}", runs.iter().map(|r| &r.text).collect::<Vec<_>>()))
+        };
+        let black = ferrum_css::CssColor::rgb(0, 0, 0);
+        let red = ferrum_css::CssColor::rgb(255, 0, 0);
+        let green = ferrum_css::CssColor::rgb(0, 128, 0);
+        let blue = ferrum_css::CssColor::rgb(0, 0, 255);
+
+        // #outer: first block child receives ::first-line; second sibling does not.
+        assert_eq!(run("hello").style.color, red);
+        assert_eq!(run("world").style.color, red);
+        assert_eq!(run("second").style.color, black);
+
+        // #deep: nested block descendants receive both ::first-line and ::first-letter.
+        assert_eq!(run("d").style.color, green);
+        assert_eq!(run("d").style.font_size, 40.0);
+        assert_eq!(run("eep").style.color, green);
+        assert_eq!(run("eep").style.font_size, 16.0);
+        assert_eq!(run("line").style.color, green);
+
+        // #ovr: child explicit `color: blue` overrides #ovr::first-line color while
+        // inheriting #ovr::first-line font-size; #ovr::first-letter sits innermost (green).
+        assert_eq!(run("o").style.color, green);
+        assert_eq!(run("o").style.font_size, 28.0);
+        assert_eq!(run("verride").style.color, blue);
+        assert_eq!(run("verride").style.font_size, 28.0);
+
+        // #flt: float is out-of-flow so in-flow child still receives #flt::first-line.
+        assert_eq!(run("floated").style.color, black);
+        assert_eq!(run("inflow").style.color, red);
+
+        // #flx: flex container is not a block container, so neither flexitem nor afterflex gets ::first-line.
+        assert_eq!(run("flexitem").style.color, black);
+        assert_eq!(run("afterflex").style.color, black);
+    }
+
+    #[test]
+    fn first_letter_includes_adjacent_leading_and_trailing_punctuation() {
+        let (_doc, tree) = layout_for(
+            r#"<p id="p1">“Hello” world</p>
+               <p id="p2">“A” test</p>
+               <p id="p3">“(Bravo)” next</p>
+               <p id="p4">I'm fine</p>
+               <p id="p5">... end</p>
+               <div id="p6"><div>“Drop” cap</div></div>"#,
+            "body{margin:0;color:black;font:16px/20px monospace}
+             #p1::first-letter{float:left;font-size:60px}
+             #p2::first-letter{color:red}
+             #p3::first-letter{color:green}
+             #p4::first-letter{color:blue}
+             #p5::first-letter{color:red}
+             #p6::first-letter{float:left;font-size:50px}",
+            400.0,
+            600.0,
+        );
+        fn collect_runs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a TextRun>) {
+            out.extend(node.text_runs.iter());
+            for ch in &node.children {
+                collect_runs(ch, out);
+            }
+        }
+        let mut runs = Vec::new();
+        collect_runs(&tree.root, &mut runs);
+        let texts: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
+        let run = |t: &str| {
+            runs.iter()
+                .find(|r| r.text == t)
+                .unwrap_or_else(|| panic!("missing run {t:?}, have {texts:?}"))
+        };
+        let black = ferrum_css::CssColor::rgb(0, 0, 0);
+        let red = ferrum_css::CssColor::rgb(255, 0, 0);
+        let green = ferrum_css::CssColor::rgb(0, 128, 0);
+        let blue = ferrum_css::CssColor::rgb(0, 0, 255);
+
+        // #p1: floated drop cap includes opening quote + 'H', leaving "ello”".
+        assert_eq!(run("“H").style.font_size, 60.0);
+        assert_eq!(run("ello”").style.font_size, 16.0);
+
+        // #p2: single letter wrapped in quotes includes both leading and trailing quotes.
+        assert_eq!(run("“A”").style.color, red);
+        assert_eq!(run("test").style.color, black);
+
+        // #p3: multiple leading punctuation marks + first letter.
+        assert_eq!(run("“(B").style.color, green);
+        assert_eq!(run("ravo)”").style.color, black);
+
+        // #p4: trailing apostrophe included with first letter.
+        assert_eq!(run("I'").style.color, blue);
+        assert_eq!(run("m").style.color, black);
+
+        // #p5: punctuation-only first word does not match ::first-letter.
+        assert_eq!(run("...").style.color, black);
+        assert_eq!(run("end").style.color, black);
+
+        // #p6: propagated floated ::first-letter into first block child includes opening quote.
+        assert_eq!(run("“D").style.font_size, 50.0);
+        assert_eq!(run("rop”").style.font_size, 16.0);
+    }
+
+    #[test]
+    fn first_line_recomputes_inherited_unitless_leading_but_preserves_fixed_leading() {
+        let (doc, tree) = layout_for(
+            r#"<p id="unitless">hello nextline</p>
+               <p id="fixed">alpha beta</p>
+               <p id="pct">gamma delta</p>
+               <p id="fl_ratio"><span style="font-size:40px">big</span></p>"#,
+            "body{margin:0;font-family:monospace}
+             #unitless{width:130px;font-size:16px;line-height:2}
+             #unitless::first-line{font-size:32px}
+             #fixed{width:130px;font-size:16px;line-height:20px}
+             #fixed::first-line{font-size:32px}
+             #pct{width:130px;font-size:16px;line-height:150%}
+             #pct::first-line{font-size:32px}
+             #fl_ratio{font-size:16px;line-height:1}
+             #fl_ratio::first-line{line-height:2}",
+            400.0,
+            600.0,
+        );
+        fn find<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a LayoutNode> {
+            if node.dom_node == Some(id) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|c| find(c, id))
+        }
+
+        // #unitless: `line-height: 2` inherits as ratio -> 32px * 2 = 64px on line 0; line 1 starts 64px below line 0.
+        let unitless = find(&tree.root, doc.get_element_by_id("unitless").unwrap()).unwrap();
+        let hello = unitless.text_runs.iter().find(|r| r.text == "hello").expect("hello");
+        let next = unitless.text_runs.iter().find(|r| r.text == "nextline").expect("nextline");
+        assert_eq!(hello.style.font_size, 32.0);
+        assert_eq!(hello.style.line_height, 64.0);
+        assert_eq!(next.style.font_size, 16.0);
+        assert_eq!(next.style.line_height, 32.0);
+        assert!(
+            (next.rect.y - hello.rect.y - 64.0).abs() < 1.0,
+            "expected line 1 to start 64px below line 0 (unitless line-height: 2 * 32px), got hello={:?} next={:?}",
+            hello.rect,
+            next.rect
+        );
+
+        // #fixed: `line-height: 20px` is fixed length -> stays 20px even with 32px ::first-line font-size.
+        let fixed = find(&tree.root, doc.get_element_by_id("fixed").unwrap()).unwrap();
+        let alpha = fixed.text_runs.iter().find(|r| r.text == "alpha").expect("alpha");
+        let beta = fixed.text_runs.iter().find(|r| r.text == "beta").expect("beta");
+        assert_eq!(alpha.style.font_size, 32.0);
+        assert_eq!(alpha.style.line_height, 20.0);
+        assert!(
+            (beta.rect.y - alpha.rect.y - 20.0).abs() < 1.0,
+            "expected fixed 20px line-height to stay 20px: alpha={:?} beta={:?}",
+            alpha.rect,
+            beta.rect
+        );
+
+        // #pct: `line-height: 150%` computes to 24px on <p> and inherits as fixed 24px length.
+        let pct = find(&tree.root, doc.get_element_by_id("pct").unwrap()).unwrap();
+        let gamma = pct.text_runs.iter().find(|r| r.text == "gamma").expect("gamma");
+        assert_eq!(gamma.style.font_size, 32.0);
+        assert_eq!(gamma.style.line_height, 24.0);
+
+        // #fl_ratio: unitless `::first-line { line-height: 2 }` scales with 40px child span -> 80px.
+        let fl_ratio = find(&tree.root, doc.get_element_by_id("fl_ratio").unwrap()).unwrap();
+        let big = fl_ratio.text_runs.iter().find(|r| r.text == "big").expect("big");
+        assert_eq!(big.style.font_size, 40.0);
+        assert_eq!(big.style.line_height, 80.0);
+    }
+
+    #[test]
+    fn first_letter_maps_boundaries_through_expanding_text_transforms() {
+        let (_doc, tree) = layout_for(
+            r#"<p id="p1">ßabc</p>
+               <p id="p2">ßdef</p>
+               <p id="p3">ßghi</p>
+               <p id="p4">ﬃjkl</p>
+               <p id="p5">ßmno</p>"#,
+            "body{margin:0;color:black;font:16px/20px monospace}
+             #p1,#p2,#p3,#p4{text-transform:uppercase}
+             #p1::first-letter{text-transform:none}
+             #p2::first-letter{float:left;text-transform:none}
+             #p3::first-letter{color:red}
+             #p4::first-letter{text-transform:none}
+             #p5{text-transform:capitalize}
+             #p5::first-letter{text-transform:none}",
+            400.0,
+            400.0,
+        );
+        fn collect_runs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a TextRun>) {
+            out.extend(node.text_runs.iter());
+            for ch in &node.children {
+                collect_runs(ch, out);
+            }
+        }
+        let mut runs = Vec::new();
+        collect_runs(&tree.root, &mut runs);
+        let texts: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
+        let run = |t: &str| {
+            runs.iter()
+                .find(|r| r.text == t)
+                .unwrap_or_else(|| panic!("missing run {t:?}, have {texts:?}"))
+        };
+
+        // #p1 (inline) & #p2 (floated): `ß` -> `SS` expansion must NOT leave behind a duplicate `S`.
+        assert!(texts.contains(&"ABC"), "expected 'ABC' without duplicated 'S', got {texts:?}");
+        assert!(!texts.contains(&"SABC"), "unexpected duplicated 'S' in 'SABC': {texts:?}");
+        assert!(texts.contains(&"DEF"), "expected floated tail 'DEF' without duplicated 'S', got {texts:?}");
+        assert!(!texts.contains(&"SDEF"), "unexpected duplicated 'S' in floated 'SDEF': {texts:?}");
+        assert_eq!(texts.iter().filter(|&&t| t == "ß").count(), 3, "expected 3 'ß' first-letters (#p1,#p2,#p5), got {texts:?}");
+
+        // #p3: without text-transform override, both expanded `SS` belong to ::first-letter (red), tail is `GHI` (black).
+        assert_eq!(run("SS").style.color, ferrum_css::CssColor::rgb(255, 0, 0));
+        assert_eq!(run("GHI").style.color, ferrum_css::CssColor::rgb(0, 0, 0));
+
+        // #p4: 3-char expansion `ﬃ` -> `FFI` leaves `JKL`, not `FIJKL`.
+        assert!(texts.contains(&"ﬃ"), "expected 'ﬃ' first-letter, got {texts:?}");
+        assert!(texts.contains(&"JKL"), "expected 'JKL' tail, got {texts:?}");
+
+        // #p5: `text-transform: capitalize` on `ßmno` with `::first-letter { text-transform: none }` -> `ß` + `mno`.
+        assert!(texts.contains(&"mno"), "expected lowercase 'mno' tail, got {texts:?}");
+    }
+
+    #[test]
+    fn paint_only_update_preserves_typographic_pseudo_styles() {
+        let doc = parse_html(
+            r#"<p id="p"><span id="s">hello</span> world</p>
+               <p id="fl">Drop cap</p>
+               <div id="other">plain</div>"#,
+        );
+        let sheet = parse_stylesheet(
+            "body{margin:0;color:black;font:16px/20px monospace}
+             #p{width:300px}
+             #p::first-line{font-size:32px;line-height:40px;color:red}
+             #p:hover{background:yellow}
+             #s:hover{background:cyan}
+             #fl::first-letter{color:green;font-size:28px}
+             #fl:hover{background:yellow}
+             #other:hover{color:blue}",
+        );
+        let vp = MediaViewport {
+            width: 400.0,
+            height: 300.0,
+            ..Default::default()
+        };
+        let p_id = doc.get_element_by_id("p").unwrap();
+        let s_id = doc.get_element_by_id("s").unwrap();
+        let fl_id = doc.get_element_by_id("fl").unwrap();
+        let other_id = doc.get_element_by_id("other").unwrap();
+
+        let base = compute_styles(&doc, &[sheet.clone()], vp, &InteractionState::default());
+        let mut fonts = FontSystem::new();
+        let mut tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &base,
+            fonts: &mut fonts,
+            images: &HashMap::new(),
+            viewport_w: 400.0,
+            viewport_h: 300.0,
+        });
+
+        // 1. Hovering `#p` (changes only background on a `::first-line` block) must NOT
+        //    qualify for `is_paint_only_change`, while an unchanged clone still does.
+        let hover_p = compute_styles(
+            &doc,
+            &[sheet.clone()],
+            vp,
+            &InteractionState {
+                hovered: std::collections::HashSet::from([p_id]),
+                ..Default::default()
+            },
+        );
+        assert!(is_paint_only_change(&base[&p_id], &base[&p_id].clone()));
+        assert!(!is_paint_only_change(&base[&p_id], &hover_p[&p_id]));
+
+        // 2. Hovering `#fl` (non-floated `::first-letter`) also requires relayout.
+        let hover_fl = compute_styles(
+            &doc,
+            &[sheet.clone()],
+            vp,
+            &InteractionState {
+                hovered: std::collections::HashSet::from([fl_id]),
+                ..Default::default()
+            },
+        );
+        assert!(!is_paint_only_change(&base[&fl_id], &hover_fl[&fl_id]));
+
+        // 3. Hovering descendant `#s` inside `#p::first-line` is caught by
+        //    `affects_typographic_pseudo_runs`, while unrelated `#other` is not.
+        let hover_s = compute_styles(
+            &doc,
+            &[sheet.clone()],
+            vp,
+            &InteractionState {
+                hovered: std::collections::HashSet::from([s_id]),
+                ..Default::default()
+            },
+        );
+        let changed_s = HashMap::from([(s_id, hover_s[&s_id].clone())]);
+        assert!(tree.affects_typographic_pseudo_runs(&changed_s));
+        let hover_other = compute_styles(
+            &doc,
+            &[sheet],
+            vp,
+            &InteractionState {
+                hovered: std::collections::HashSet::from([other_id]),
+                ..Default::default()
+            },
+        );
+        let changed_other = HashMap::from([(other_id, hover_other[&other_id].clone())]);
+        assert!(!tree.affects_typographic_pseudo_runs(&changed_other));
+
+        // 4. Even if `update_paint_styles` is called directly, runs with typographic pseudo
+        //    overrides keep their `::first-line` / `::first-letter` styles intact.
+        let direct = HashMap::from([
+            (p_id, hover_p[&p_id].clone()),
+            (s_id, hover_s[&s_id].clone()),
+            (fl_id, hover_fl[&fl_id].clone()),
+        ]);
+        tree.update_paint_styles(&direct);
+        fn collect_runs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a TextRun>) {
+            out.extend(node.text_runs.iter());
+            for ch in &node.children {
+                collect_runs(ch, out);
+            }
+        }
+        let mut runs = Vec::new();
+        collect_runs(&tree.root, &mut runs);
+        let world = runs.iter().find(|r| r.text == "world").expect("world run");
+        assert_eq!(world.style.color, ferrum_css::CssColor::rgb(255, 0, 0));
+        assert_eq!(world.style.font_size, 32.0);
+        assert_eq!(world.style.line_height, 40.0);
+        let d = runs.iter().find(|r| r.text == "D").expect("D first-letter run");
+        assert_eq!(d.style.color, ferrum_css::CssColor::rgb(0, 128, 0));
+        assert_eq!(d.style.font_size, 28.0);
+    }
+
+    #[test]
+    fn inline_level_list_items_generate_markers_and_preserve_list_numbering() {
+        use ferrum_css::{InteractionState, MediaViewport, compute_styles, parse_stylesheet};
+        use ferrum_html::parse_html;
+
+        let html = r#"<!doctype html>
+            <ul id="u1">
+                <li id="u_ifrl" style="display: inline flow-root list-item">item</li>
+                <li id="u_il" style="display: inline list-item">second</li>
+            </ul>
+            <ol id="o1">
+                <li id="o_1">one</li>
+                <li id="o_2" style="display: inline flow-root list-item">two</li>
+                <li id="o_3" style="float: left">three</li>
+                <div style="display: contents">
+                    <li id="o_4" style="display: inline list-item">four</li>
+                </div>
+                <span><li id="o_5" style="display: inline flow-root list-item">five</li></span>
+                <li id="o_6" style="position: absolute; left: 200px; top: 0">six</li>
+                <li id="o_7">seven
+                    <ol id="o_nested">
+                        <li id="on_1" style="display: inline flow-root list-item">sub1</li>
+                        <li id="on_2">sub2</li>
+                    </ol>
+                </li>
+                <li id="o_8">eight</li>
+            </ol>
+            <ol id="o_empty">
+                <li id="oe_1" style="display: inline flow-root list-item"></li>
+            </ol>
+            <ol id="o_pseudo">
+                <li id="op_mid" style="display: inline flow-root list-item">mid</li>
+            </ol>
+        "#;
+        let css = r#"
+            #o_pseudo::before { content: "pre"; display: inline flow-root list-item; }
+            #o_pseudo::after { content: "post"; display: list-item; }
+        "#;
+        let doc = parse_html(html);
+        let sheet = parse_stylesheet(css);
+        let vp = MediaViewport {
+            width: 800.0,
+            height: 600.0,
+            dark_mode: false,
+            reduced_motion: false,
+        };
+        let styles = compute_styles(&doc, &[sheet], vp, &InteractionState::default());
+        let mut fonts = FontSystem::new();
+        let tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &HashMap::new(),
+            viewport_w: 800.0,
+            viewport_h: 600.0,
+        });
+
+        fn find_by_dom<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a LayoutNode> {
+            if node.dom_node == Some(id) {
+                return Some(node);
+            }
+            for ch in &node.children {
+                if let Some(found) = find_by_dom(ch, id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+
+        let u_ifrl = find_by_dom(&tree.root, doc.get_element_by_id("u_ifrl").unwrap())
+            .expect("u_ifrl node");
+        let (mx, my, mtext) = u_ifrl
+            .list_marker
+            .as_ref()
+            .expect("inline flow-root list-item must generate a bullet marker");
+        assert_eq!(mtext, "•");
+        assert!(
+            *mx < u_ifrl.dims.border_box().x,
+            "marker x ({mx}) must sit outside border-start ({})",
+            u_ifrl.dims.border_box().x
+        );
+        let item_baseline = u_ifrl.text_runs[0].baseline_y;
+        assert!(
+            (*my - item_baseline).abs() < 0.5,
+            "marker baseline ({my}) must align with first line baseline ({item_baseline})"
+        );
+
+        let u_il = find_by_dom(&tree.root, doc.get_element_by_id("u_il").unwrap())
+            .expect("u_il node");
+        assert_eq!(
+            u_il.list_marker.as_ref().map(|m| m.2.as_str()),
+            Some("•"),
+            "inline list-item must generate a bullet marker"
+        );
+
+        for (id_name, expected) in [
+            ("o_1", "1."),
+            ("o_2", "2."),
+            ("o_3", "3."),
+            ("o_4", "4."),
+            ("o_5", "5."),
+            ("o_6", "6."),
+            ("o_7", "7."),
+            ("on_1", "1."),
+            ("on_2", "2."),
+            ("o_8", "8."),
+        ] {
+            let n = find_by_dom(&tree.root, doc.get_element_by_id(id_name).unwrap())
+                .unwrap_or_else(|| panic!("missing node {id_name}"));
+            assert_eq!(
+                n.list_marker.as_ref().map(|m| m.2.as_str()),
+                Some(expected),
+                "unexpected marker for #{id_name}"
+            );
+        }
+
+        let oe_1 = find_by_dom(&tree.root, doc.get_element_by_id("oe_1").unwrap())
+            .expect("empty inline list-item");
+        assert_eq!(oe_1.list_marker.as_ref().map(|m| m.2.as_str()), Some("1."));
+        assert!(
+            oe_1.dims.content.height > 0.0,
+            "empty inline flow-root list-item with outside marker must have non-zero line height"
+        );
+
+        let o_pseudo = find_by_dom(&tree.root, doc.get_element_by_id("o_pseudo").unwrap())
+            .expect("o_pseudo");
+        let pseudo_markers: Vec<&str> = o_pseudo
+            .children
+            .iter()
+            .filter_map(|c| c.list_marker.as_ref().map(|m| m.2.as_str()))
+            .collect();
+        assert_eq!(pseudo_markers, vec!["1.", "2.", "3."]);
     }
 }
