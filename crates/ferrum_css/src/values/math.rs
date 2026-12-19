@@ -287,7 +287,14 @@ impl Math<'_> {
                     Value::Dim(LengthVal::Px(n)) => Value::parts(n.abs(), 0., false),
                     Value::Dim(v) => Value::math(Expression::Absolute(v)),
                 },
-                ("sqrt" | "exp" | "log" | "sign" | "sin" | "cos" | "tan", 1) => {
+                ("sign", 1) => match values.pop()? {
+                    Value::Number(n) => Value::scalar(if n == 0. { 0. } else { n.signum() }),
+                    Value::Dim(LengthVal::Px(n) | LengthVal::Percent(n)) => {
+                        Value::scalar(if n == 0. { 0. } else { n.signum() })
+                    }
+                    _ => None,
+                },
+                ("sqrt" | "exp" | "log" | "sin" | "cos" | "tan", 1) => {
                     let Value::Number(n) = values.pop()? else {
                         return None;
                     };
@@ -297,9 +304,7 @@ impl Math<'_> {
                         "log" => n.ln(),
                         "sin" => n.sin(),
                         "cos" => n.cos(),
-                        "tan" => n.tan(),
-                        _ if n == 0. => 0.,
-                        _ => n.signum(),
+                        _ => n.tan(),
                     })
                 }
                 ("pow" | "log" | "mod" | "rem", 2) => {

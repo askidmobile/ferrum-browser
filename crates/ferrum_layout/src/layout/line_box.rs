@@ -108,7 +108,10 @@ impl Metrics {
 /// containers export the first baseline of their first flex line.
 pub(super) fn atomic_baseline(item: &LayoutNode) -> f32 {
     let margin = item.dims.margin_box();
-    if matches!(item.style.display, Display::InlineFlex | Display::InlineGrid) {
+    if matches!(
+        item.style.display,
+        Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+    ) {
         return first_baseline_offset(item);
     }
     if !item.style.overflow_hidden {

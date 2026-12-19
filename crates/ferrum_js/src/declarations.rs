@@ -112,6 +112,7 @@ const RESOLVED: &[&str] = &[
     "text-transform",
     "top",
     "transform",
+    "transition-behavior",
     "transition-delay",
     "transition-duration",
     "transition-property",

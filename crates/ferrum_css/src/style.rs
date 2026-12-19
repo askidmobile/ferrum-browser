@@ -1808,7 +1808,7 @@ fn compute_node<'a, 'b>(
         m.pseudo_el.is_none()
             && (m.decl.value.eq_ignore_ascii_case("revert")
                 || m.decl.value.eq_ignore_ascii_case("revert-layer")
-                || m.decl.value.contains("var("))
+                || m.decl.value.to_ascii_lowercase().contains("var("))
     });
     let mut ua_b: Option<(f32, bool, bool)> = None;
     let mut sheet_b: Option<(f32, bool, bool)> = None;
@@ -1983,9 +1983,13 @@ fn compute_node<'a, 'b>(
                 };
                 if m.decl.property == "all" {
                     wide::copy_all(&mut style, target_style);
+                    legacy_box = false;
                 } else {
                     let prop = map_logical_prop(&m.decl.property, style.direction_rtl);
                     wide::copy(&mut style, target_style, prop);
+                    if prop == "display" {
+                        legacy_box = false;
+                    }
                 }
                 continue;
             }
@@ -2570,8 +2574,11 @@ fn apply_declaration(
     parent_ctx: UnitContext,
 ) {
     let prop = map_logical_prop(prop, st.direction_rtl);
-    if val.eq_ignore_ascii_case("inherit") || val.eq_ignore_ascii_case("initial")
+    if val.eq_ignore_ascii_case("inherit")
+        || val.eq_ignore_ascii_case("initial")
         || val.eq_ignore_ascii_case("unset")
+        || val.eq_ignore_ascii_case("revert")
+        || val.eq_ignore_ascii_case("revert-layer")
     {
         wide::apply(st, parent, prop, val);
         return;

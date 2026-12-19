@@ -296,9 +296,6 @@ impl Planner<'_> {
         if !node.text_runs.is_empty() {
             self.paint(flow, index, Phase::Text, Layer::Inline);
         }
-        if style.outline_visible && style.outline_width > 0. {
-            self.paint(flow, index, Phase::Outline, Layer::Inline);
-        }
         let child_abs_cb = if positioned || establishes_cb {
             Some(index)
         } else {
@@ -348,6 +345,9 @@ impl Planner<'_> {
             }
             border_box.into()
         };
+        if style.outline_visible && style.outline_width > 0. {
+            self.paint(flow, index, Phase::Outline, Layer::Inline);
+        }
         if let Some(first) = scroll_after {
             self.static_nodes[index].scroll_limits = (
                 node.horizontal_scroll_limit(extent),
@@ -2272,5 +2272,28 @@ mod tests {
             }
         }
         assert!(tree.client_boxes_for(scroll, &axes, &[]).is_empty());
+    }
+
+    #[test]
+    fn outline_offscreen_layer_not_clipped_and_paints_over_child_content() {
+        let html = r#"<!doctype html><html><body style="margin:0;background:#fff">
+            <div id="layer" style="margin:20px;width:40px;height:40px;background:#00f;opacity:0.5;outline:10px solid #0f0"></div>
+            <div id="parent" style="margin:20px;width:60px;height:40px;outline:6px solid #00ff00;outline-offset:-6px">
+                <div style="width:60px;height:40px;background:#ff0000"></div>
+            </div>
+            <div id="host" style="display:contents"></div>
+        </body></html>"#;
+        let css = r#"
+            #host::after { content: "x"; position: absolute; left: 10px; top: 150px; width: 20px; height: 20px; background: #0000ff; }
+        "#;
+        let images = HashMap::new();
+        let (_, _, painter) = render_scene(html, css, &images, 200, 200);
+        // 1. Offscreen opacity layer outline outside border-box (at x=15, y=40 -> 5px outside left edge x=20).
+        let (r, g, b) = rgb_at(&painter, 15, 40);
+        assert!(g > 200 && r < 180 && b < 180, "opacity layer outline was clipped: rgb=({r},{g},{b})");
+        // 2. Parent's negative-offset outline paints ON TOP of child's red background (at x=23, y=100).
+        assert_eq!(rgb_at(&painter, 23, 100), (0, 255, 0));
+        // 3. `display: contents` element still generates out-of-flow `::after` box (at x=15, y=155).
+        assert_eq!(rgb_at(&painter, 15, 155), (0, 0, 255));
     }
 }

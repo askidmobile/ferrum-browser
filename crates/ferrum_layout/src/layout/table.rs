@@ -42,7 +42,7 @@ fn span(ctx: &LayoutSession, id: NodeId, attr: &str) -> usize {
 fn visible(ctx: &LayoutSession, id: NodeId) -> bool {
     ctx.styles
         .get(&id)
-        .is_some_and(|st| st.display != Display::None && !is_out_of_flow(st))
+        .is_some_and(|st| used_display(ctx.doc, id, st) != Display::None && !is_out_of_flow(st))
 }
 
 // Table fixup acts on the box tree. A display:contents wrapper contributes
@@ -85,7 +85,7 @@ fn cell_contents<'a>(
 }
 
 fn inline_widths(ctx: &mut LayoutSession, owner: NodeId, nodes: &[NodeId]) -> (f32, f32) {
-    let style = ctx.styles[&owner].clone();
+    let style = ctx.styles.get(&owner).cloned().unwrap_or_default();
     let mut minimum = 0f32;
     let mut widest = 0f32;
     let (mut line, mut leading, mut pending) = (0., 0., 0.);
@@ -234,7 +234,8 @@ impl Model {
                 Display::TableCaption => model.captions.push(child),
                 Display::TableColumn => model.column(ctx, child),
                 Display::TableColumnGroup => {
-                    let cols = ctx.doc.flat_elements(child);
+                    let mut cols = Vec::new();
+                    collect_element_flow_children(ctx.doc, ctx.styles, child, 0, &mut cols);
                     if cols.is_empty() {
                         model.column(ctx, child);
                     }
@@ -466,6 +467,108 @@ impl Model {
     }
 }
 
+/// Computes the intrinsic content-box width (min-content or max-content) of a table
+/// or `inline-table` by summing column track intrinsic widths plus `border-spacing`.
+pub(super) fn intrinsic_width(
+    ctx: &mut LayoutSession,
+    id: NodeId,
+    style: &ComputedStyle,
+    min_only: bool,
+) -> f32 {
+    let model = Model::collect(ctx, id);
+    let xgap = if style.border_collapse {
+        0.
+    } else {
+        style.border_spacing.max(0.)
+    };
+    let n = model.count;
+    let mut table_w = 0f32;
+    if n > 0 {
+        let mut preferred = vec![0f32; n];
+        let mut minimum = vec![0f32; n];
+        let mut explicit = vec![false; n];
+        for (i, col) in model.columns.iter().enumerate() {
+            if let LengthVal::Px(w) = *col {
+                let w = w.max(0.);
+                preferred[i] = w;
+                minimum[i] = w;
+                explicit[i] = true;
+            }
+        }
+        let mut spans = Vec::new();
+        for row in &model.rows {
+            for cell in &row.cells {
+                let (has_explicit, small, normal) = match &cell.content {
+                    CellContent::Element(cid) => {
+                        let has_px = ctx
+                            .styles
+                            .get(cid)
+                            .is_some_and(|s| matches!(s.width, LengthVal::Px(_)));
+                        let small = min_content_width(ctx, *cid);
+                        let normal = if min_only {
+                            small
+                        } else {
+                            measure_intrinsic_width(ctx, *cid)
+                        };
+                        (has_px, small, normal)
+                    }
+                    CellContent::Inline { owner, nodes } => {
+                        let (small, normal) = inline_widths(ctx, *owner, nodes);
+                        (false, small, normal)
+                    }
+                };
+                let pref = normal.max(small);
+                if cell.cols.len() == 1 {
+                    let i = cell.cols.start;
+                    preferred[i] = preferred[i].max(pref);
+                    minimum[i] = minimum[i].max(small);
+                    explicit[i] |= has_explicit;
+                } else {
+                    spans.push((cell.cols.clone(), small, pref));
+                }
+            }
+        }
+        spans.sort_unstable_by_key(|(cols, _, _)| cols.len());
+        for (cols, small, pref) in spans {
+            let gaps = xgap * (cols.len() - 1) as f32;
+            for (tracks, need) in [(&mut minimum, small), (&mut preferred, pref)] {
+                let deficit = need - gaps - tracks[cols.clone()].iter().sum::<f32>();
+                if deficit > 0. {
+                    let auto = explicit[cols.clone()].iter().filter(|&&v| !v).count();
+                    for i in cols.clone() {
+                        if auto == 0 || !explicit[i] {
+                            tracks[i] += deficit
+                                / if auto == 0 {
+                                    cols.len() as f32
+                                } else {
+                                    auto as f32
+                                };
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            preferred[i] = preferred[i].max(minimum[i]);
+        }
+        let tracks_sum: f32 = if min_only {
+            minimum.iter().sum()
+        } else {
+            preferred.iter().sum()
+        };
+        table_w = tracks_sum + xgap * (n + 1) as f32;
+    }
+    for &cap in &model.captions {
+        let cw = if min_only {
+            min_content_width(ctx, cap)
+        } else {
+            measure_intrinsic_width(ctx, cap)
+        };
+        table_w = table_w.max(cw);
+    }
+    table_w
+}
+
 fn captions(
     ctx: &mut LayoutSession,
     ln: &mut LayoutNode,
@@ -632,7 +735,8 @@ fn layout_table_model(
             let mut st = match &cell.content {
                 CellContent::Element(id) => ctx.styles[id].clone(),
                 CellContent::Inline { owner, .. } => {
-                    let mut style = ComputedStyle::inherit_from(&ctx.styles[owner]);
+                    let base = ctx.styles.get(owner).cloned().unwrap_or_default();
+                    let mut style = ComputedStyle::inherit_from(&base);
                     style.display = Display::TableCell;
                     style
                 }
@@ -909,6 +1013,59 @@ mod tests {
                 assert_eq!(b("d").right(), b("b").right());
                 assert_eq!(b("e").x, b("a").x);
                 assert_eq!(b("e").y, b("a").bottom() + 6.);
+            },
+        );
+    }
+
+    #[test]
+    fn inline_table_intrinsic_width_sums_columns_and_exports_first_baseline() {
+        check(
+            r#"<!doctype html><body style="margin:0;font-size:16px">
+            <div style="width:600px">
+                <span id="before">A</span><div id="it" style="display:inline-table;border-spacing:4px">
+                    <div style="display:table-row">
+                        <div id="c1" style="display:table-cell;width:60px;height:20px">X</div>
+                        <div id="c2" style="display:table-cell;width:90px;height:20px">Y</div>
+                    </div>
+                    <div style="display:table-row">
+                        <div style="display:table-cell;height:40px">Z</div>
+                        <div style="display:table-cell;height:40px">W</div>
+                    </div>
+                </div><span id="after">B</span>
+            </div></body>"#,
+            |b| {
+                // Content width = 60 + 90 + 3 * 4px spacing = 162px (not max(60, 90) = 90px!).
+                assert!(
+                    (b("it").width - 162.).abs() < 1.5,
+                    "expected multi-column inline-table width ~162px, got {}",
+                    b("it").width
+                );
+                assert!((b("c2").x - b("c1").right() - 4.).abs() < 1.0);
+                // Inline-table exports first-row baseline so `before` aligns near row 1, not row 2.
+                assert!(
+                    (b("before").y - b("c1").y).abs() < 12.0,
+                    "expected first-row baseline alignment: before.y={} c1.y={}",
+                    b("before").y,
+                    b("c1").y
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn colgroup_with_display_contents_and_root_anonymous_table_do_not_panic() {
+        check(
+            r#"<!doctype html><body style="margin:0">
+            <table style="table-layout:fixed;width:200px;border-spacing:0">
+                <colgroup><span style="display:contents"><col style="width:50px"></span><col></colgroup>
+                <tr><td id="a" style="padding:0">1</td><td id="b" style="padding:0">2</td></tr>
+            </table>
+            <div style="display:contents">raw text<div id="cell" style="display:table-cell;width:40px">cell</div></div>
+            </body>"#,
+            |b| {
+                assert!((b("a").width - 50.).abs() < 0.5);
+                assert!((b("b").width - 150.).abs() < 0.5);
+                assert!((b("cell").width - 40.).abs() < 0.5);
             },
         );
     }

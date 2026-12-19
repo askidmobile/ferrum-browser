@@ -27,7 +27,10 @@ pub use style::{
     GridPlacement, GridTrack, IntrinsicSize, JustifyContent, ListStyleType, ObjectFit, PointerEvents, Position,
     ReadingFlow, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
 };
-pub use validate::{eval_supports_condition, validate_property_value};
+pub use validate::{
+    eval_supports_condition, eval_supports_declaration, eval_supports_single_arg,
+    is_supported_css_property, validate_property_value,
+};
 pub use values::{BoxShadow, CssColor, LengthVal, LinearGradient, UnitContext};
 
 #[cfg(test)]

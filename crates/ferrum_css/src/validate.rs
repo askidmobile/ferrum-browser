@@ -415,31 +415,63 @@ fn has_balanced_delimiters(s: &str) -> bool {
 
 fn contains_var_or_env(val: &str) -> bool {
     let lower = val.to_ascii_lowercase();
-    lower.contains("var(--") || lower.contains("env(")
+    if lower.contains("env(") {
+        return true;
+    }
+    let mut rest = lower.as_str();
+    while let Some(idx) = rest.find("var(") {
+        let after = rest[idx + 4..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if after.starts_with("--") {
+            return true;
+        }
+        rest = &rest[idx + 4..];
+    }
+    false
 }
 
 fn is_math_fn(tok: &str) -> bool {
-    let lower = tok.to_ascii_lowercase();
-    (lower.starts_with("calc(")
-        || lower.starts_with("min(")
-        || lower.starts_with("max(")
-        || lower.starts_with("clamp(")
-        || lower.starts_with("round(")
-        || lower.starts_with("abs(")
-        || lower.starts_with("sign("))
-        && lower.ends_with(')')
+    !tok.starts_with('(')
+        && tok.contains('(')
+        && tok.ends_with(')')
         && has_balanced_delimiters(tok)
 }
 
 fn is_valid_number(tok: &str) -> Option<f64> {
-    if tok.is_empty() {
+    let bytes = tok.as_bytes();
+    if bytes.is_empty() {
         return None;
     }
-    // Reject NaN, inf, leading/trailing whitespace, underscores
-    if !tok
-        .bytes()
-        .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
-    {
+    let mut i = usize::from(matches!(bytes[0], b'+' | b'-'));
+    let mut has_int_digits = false;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        has_int_digits = true;
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        // CSS Syntax 3 §4.3.3: a decimal point must be followed by at least one digit.
+        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    } else if !has_int_digits {
+        return None;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if i != bytes.len() {
         return None;
     }
     let v: f64 = tok.parse().ok()?;
@@ -460,40 +492,10 @@ fn is_valid_integer(tok: &str) -> Option<i32> {
     tok.parse::<i32>().ok()
 }
 
-/// Validates an integer/number-only math function like `calc(34.1)` or `calc(1 + 2)`.
+/// Validates an integer/number-only math function like `calc(34.1)`, `calc(1e-2)`,
+/// `calc(36px / 1rem)`, `sign(10px)`, or `sqrt(4)` via `ferrum_css::values::math`.
 fn is_unitless_math_fn(tok: &str) -> bool {
-    if !is_math_fn(tok) {
-        return false;
-    }
-    let Some(open) = tok.find('(') else {
-        return false;
-    };
-    let inner = tok[open + 1..tok.len() - 1].trim();
-    if inner.is_empty() {
-        return false;
-    }
-    // Reject obvious unit suffixes like px, %, em, rem, vw, vh, deg, etc.
-    let lower = inner.to_ascii_lowercase();
-    if lower.contains('%') {
-        return false;
-    }
-    for word in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.') {
-        if word.is_empty() {
-            continue;
-        }
-        if is_valid_number(word).is_some() {
-            continue;
-        }
-        if matches!(
-            word,
-            "calc" | "min" | "max" | "clamp" | "round" | "abs" | "sign" | "pi" | "e"
-                | "nearest" | "up" | "down" | "to" | "zero"
-        ) {
-            continue;
-        }
-        return false;
-    }
-    true
+    is_math_fn(tok) && crate::values::math::number(tok, crate::UnitContext::default()).is_some()
 }
 
 const LENGTH_UNITS: &[&str] = &[
@@ -523,9 +525,17 @@ fn parse_length_or_pct_value(tok: &str) -> Option<(f64, bool)> {
 
 fn is_nonneg_length_or_pct(tok: &str) -> bool {
     if is_math_fn(tok) {
-        return true;
+        return crate::values::parse_length(tok, crate::UnitContext::default())
+            .is_some_and(|v| !matches!(v, crate::LengthVal::Auto | crate::LengthVal::None));
     }
     parse_length_or_pct_value(tok).is_some_and(|(v, _)| v >= 0.0)
+}
+
+fn is_fit_content_fn(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    lower.starts_with("fit-content(")
+        && tok.ends_with(')')
+        && is_nonneg_length_or_pct(tok[12..tok.len() - 1].trim())
 }
 
 fn is_nonneg_flex_unit(tok: &str) -> bool {
@@ -652,9 +662,8 @@ fn is_valid_track_size(tok: &str) -> bool {
             && is_valid_track_breadth(parts[0].trim(), false)
             && is_valid_track_breadth(parts[1].trim(), true);
     }
-    if lower.starts_with("fit-content(") && tok.ends_with(')') {
-        let inner = &tok[12..tok.len() - 1];
-        return is_nonneg_length_or_pct(inner.trim());
+    if is_fit_content_fn(tok) {
+        return true;
     }
     false
 }
@@ -670,8 +679,100 @@ fn is_valid_line_names(tok: &str) -> bool {
     })
 }
 
+/// Splits a Grid track list or subgrid line-name list into top-level tokens, separating
+/// `[line-names]` groups even when written without surrounding whitespace (e.g.
+/// `[col-start]1fr[col-end]` or `[a]repeat(2,[b]100px)`).
+fn split_track_tokens(val: &str) -> Option<Vec<&str>> {
+    let bytes = val.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        if bytes[i] == b'[' {
+            let mut bracket_depth = 0i32;
+            let mut quote: Option<u8> = None;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(q) = quote {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == q {
+                        quote = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'[' => bracket_depth += 1,
+                    b']' => {
+                        bracket_depth -= 1;
+                        i += 1;
+                        if bracket_depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if bracket_depth != 0 || quote.is_some() {
+                return None;
+            }
+            out.push(&val[start..i]);
+        } else {
+            let mut paren_depth = 0i32;
+            let mut quote: Option<u8> = None;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(q) = quote {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == q {
+                        quote = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'(' => paren_depth += 1,
+                    b')' => {
+                        paren_depth -= 1;
+                        if paren_depth < 0 {
+                            return None;
+                        }
+                    }
+                    b'[' if paren_depth == 0 => break,
+                    _ if paren_depth == 0 && b.is_ascii_whitespace() => break,
+                    _ => {}
+                }
+                i += 1;
+            }
+            if paren_depth != 0 || quote.is_some() {
+                return None;
+            }
+            out.push(&val[start..i]);
+        }
+    }
+    Some(out)
+}
+
 fn validate_track_list(val: &str, allow_repeat: bool) -> bool {
-    let toks = split_top_level_spaces(val);
+    let Some(toks) = split_track_tokens(val) else {
+        return false;
+    };
     if toks.is_empty() {
         return false;
     }
@@ -688,14 +789,18 @@ fn validate_track_list(val: &str, allow_repeat: bool) -> bool {
         prev_was_names = false;
         if allow_repeat {
             let lower = tok.to_ascii_lowercase();
-            if let Some(inner) = lower.strip_prefix("repeat(").and_then(|s| s.strip_suffix(')')) {
-                let Some((count_str, tracks_str)) = inner.split_once(',') else {
+            if lower.starts_with("repeat(") && tok.ends_with(')') {
+                let inner = &tok[7..tok.len() - 1];
+                let parts = crate::values::split_top_level_commas(inner);
+                if parts.len() != 2 {
                     return false;
-                };
-                let c = count_str.trim();
-                let count_ok = matches!(c, "auto-fill" | "auto-fit")
-                    || is_valid_integer(c).is_some_and(|n| n > 0);
-                if !count_ok || !validate_track_list(tracks_str.trim(), false) {
+                }
+                let c = parts[0].trim();
+                let c_low = c.to_ascii_lowercase();
+                let count_ok = matches!(c_low.as_str(), "auto-fill" | "auto-fit")
+                    || is_valid_integer(c).is_some_and(|n| n > 0)
+                    || is_unitless_math_fn(c);
+                if !count_ok || !validate_track_list(parts[1].trim(), false) {
                     return false;
                 }
                 has_track = true;
@@ -708,6 +813,47 @@ fn validate_track_list(val: &str, allow_repeat: bool) -> bool {
         has_track = true;
     }
     has_track
+}
+
+fn validate_subgrid_line_names(rest: &str, allow_repeat: bool) -> bool {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return allow_repeat;
+    }
+    let Some(toks) = split_track_tokens(trimmed) else {
+        return false;
+    };
+    if toks.is_empty() {
+        return allow_repeat;
+    }
+    for tok in toks {
+        if tok.starts_with('[') {
+            if !is_valid_line_names(tok) {
+                return false;
+            }
+            continue;
+        }
+        if allow_repeat {
+            let lower = tok.to_ascii_lowercase();
+            if lower.starts_with("repeat(") && tok.ends_with(')') {
+                let inner = &tok[7..tok.len() - 1];
+                let parts = crate::values::split_top_level_commas(inner);
+                if parts.len() != 2 {
+                    return false;
+                }
+                let c = parts[0].trim();
+                let count_ok = c.eq_ignore_ascii_case("auto-fill")
+                    || is_valid_integer(c).is_some_and(|n| n > 0)
+                    || is_unitless_math_fn(c);
+                if !count_ok || !validate_subgrid_line_names(parts[1].trim(), false) {
+                    return false;
+                }
+                continue;
+            }
+        }
+        return false;
+    }
+    true
 }
 
 fn validate_grid_template_areas(val: &str) -> bool {
@@ -835,7 +981,8 @@ fn validate_flex_shorthand(val: &str) -> Option<String> {
         matches!(
             low.as_str(),
             "auto" | "content" | "min-content" | "max-content" | "fit-content"
-        ) || (t != "0" && is_nonneg_length_or_pct(t))
+        ) || is_fit_content_fn(t)
+            || (t != "0" && is_nonneg_length_or_pct(t))
     };
     // Grammar: <flex-grow> <flex-shrink>? || <flex-basis>
     // Numbers must be contiguous (`flex: 1 10px 2` is invalid!).
@@ -1056,7 +1203,7 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
                 "auto" | "content" | "min-content" | "max-content" | "fit-content"
             ) {
                 Some(low)
-            } else if is_nonneg_length_or_pct(val) {
+            } else if is_fit_content_fn(val) || is_nonneg_length_or_pct(val) {
                 Some(val.to_owned())
             } else {
                 None
@@ -1204,8 +1351,13 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
             let low = val.to_ascii_lowercase();
             if low == "none" {
                 Some("none".to_owned())
-            } else if low == "subgrid" || low.starts_with("subgrid ") {
-                Some(val.to_owned())
+            } else if low == "subgrid"
+                || low
+                    .strip_prefix("subgrid")
+                    .is_some_and(|r| r.starts_with('[') || r.starts_with(|c: char| c.is_ascii_whitespace()))
+            {
+                let rest = &val["subgrid".len()..];
+                validate_subgrid_line_names(rest, true).then(|| val.to_owned())
             } else if validate_track_list(val, true) {
                 Some(val.to_owned())
             } else {
@@ -1215,101 +1367,576 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
         "grid-template-areas" => {
             validate_grid_template_areas(val).then(|| val.to_owned())
         }
+        "transition-behavior" => {
+            let parts = crate::values::split_top_level_commas(val);
+            if parts.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(parts.len());
+            for part in parts {
+                let low = part.trim().to_ascii_lowercase();
+                if matches!(low.as_str(), "normal" | "allow-discrete") {
+                    out.push(low);
+                } else {
+                    return None;
+                }
+            }
+            Some(out.join(", "))
+        }
         // Properties whose full grammar isn't yet restricted here pass through unchanged.
         _ => Some(val.to_owned()),
     }
 }
 
-/// Evaluates an `@supports` condition string (supports `not`, `and`, `or`, parentheses,
-/// `(property: value)` declarations, and `selector(...)`).
-pub fn eval_supports_condition(cond: &str) -> bool {
-    let s = cond.trim();
-    if s.is_empty() {
+/// Honest check of whether Ferrum's CSS engine supports `prop` (kebab-case CSS property name
+/// or custom property `--*`). Shared by `@supports` and `CSS.supports()`.
+pub fn is_supported_css_property(prop: &str) -> bool {
+    let raw = prop.trim();
+    if raw.is_empty() {
         return false;
     }
-    // Strip redundant outer parentheses if they wrap the entire expression.
-    let s = strip_wrapping_parens(s);
+    if raw.starts_with("--") {
+        return !raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b':' | b';' | b'{' | b'}' | b'(' | b')'));
+    }
+    let p = raw.to_ascii_lowercase();
+    matches!(
+        p.as_str(),
+        "all"
+            | "direction"
+            | "display"
+            | "reading-flow"
+            | "reading-order"
+            | "position"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "inset"
+            | "inset-inline"
+            | "inset-block"
+            | "inset-inline-start"
+            | "inset-inline-end"
+            | "inset-block-start"
+            | "inset-block-end"
+            | "z-index"
+            | "float"
+            | "clear"
+            | "width"
+            | "min-width"
+            | "max-width"
+            | "height"
+            | "min-height"
+            | "max-height"
+            | "inline-size"
+            | "min-inline-size"
+            | "max-inline-size"
+            | "block-size"
+            | "min-block-size"
+            | "max-block-size"
+            | "aspect-ratio"
+            | "box-sizing"
+            | "margin"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "margin-inline"
+            | "margin-block"
+            | "margin-inline-start"
+            | "margin-inline-end"
+            | "margin-block-start"
+            | "margin-block-end"
+            | "padding"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "padding-inline"
+            | "padding-block"
+            | "padding-inline-start"
+            | "padding-inline-end"
+            | "padding-block-start"
+            | "padding-block-end"
+            | "border"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
+            | "border-inline-start"
+            | "border-inline-end"
+            | "border-block-start"
+            | "border-block-end"
+            | "border-width"
+            | "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width"
+            | "border-inline-start-width"
+            | "border-inline-end-width"
+            | "border-style"
+            | "border-color"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
+            | "border-inline-start-color"
+            | "border-inline-end-color"
+            | "border-radius"
+            | "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-right-radius"
+            | "border-bottom-left-radius"
+            | "border-collapse"
+            | "border-spacing"
+            | "table-layout"
+            | "caption-side"
+            | "color"
+            | "color-scheme"
+            | "accent-color"
+            | "background"
+            | "background-color"
+            | "background-image"
+            | "background-repeat"
+            | "background-position"
+            | "background-position-x"
+            | "background-position-y"
+            | "background-size"
+            | "background-attachment"
+            | "background-origin"
+            | "background-clip"
+            | "-webkit-background-clip"
+            | "mask"
+            | "mask-image"
+            | "-webkit-mask"
+            | "-webkit-mask-image"
+            | "clip"
+            | "clip-path"
+            | "-webkit-clip-path"
+            | "filter"
+            | "-webkit-filter"
+            | "backdrop-filter"
+            | "-webkit-backdrop-filter"
+            | "mix-blend-mode"
+            | "appearance"
+            | "-webkit-appearance"
+            | "-moz-appearance"
+            | "pointer-events"
+            | "outline"
+            | "outline-width"
+            | "outline-style"
+            | "outline-color"
+            | "outline-offset"
+            | "object-fit"
+            | "-o-object-fit"
+            | "object-position"
+            | "-o-object-position"
+            | "isolation"
+            | "contain"
+            | "will-change"
+            | "text-overflow"
+            | "line-clamp"
+            | "-webkit-line-clamp"
+            | "-webkit-box-orient"
+            | "box-orient"
+            | "fill"
+            | "fill-opacity"
+            | "fill-rule"
+            | "stroke"
+            | "stroke-opacity"
+            | "stroke-width"
+            | "stroke-linecap"
+            | "stroke-dashoffset"
+            | "stroke-dasharray"
+            | "text-anchor"
+            | "dominant-baseline"
+            | "transform"
+            | "-webkit-transform"
+            | "transform-origin"
+            | "-webkit-transform-origin"
+            | "transform-style"
+            | "-webkit-transform-style"
+            | "perspective"
+            | "-webkit-perspective"
+            | "translate"
+            | "rotate"
+            | "scale"
+            | "animation"
+            | "animation-name"
+            | "animation-duration"
+            | "animation-timing-function"
+            | "animation-delay"
+            | "animation-iteration-count"
+            | "animation-direction"
+            | "animation-fill-mode"
+            | "animation-play-state"
+            | "transition"
+            | "transition-property"
+            | "transition-duration"
+            | "transition-timing-function"
+            | "transition-delay"
+            | "transition-behavior"
+            | "box-shadow"
+            | "text-shadow"
+            | "opacity"
+            | "visibility"
+            | "overflow"
+            | "overflow-x"
+            | "overflow-y"
+            | "overflow-inline"
+            | "overflow-block"
+            | "font"
+            | "font-family"
+            | "font-size"
+            | "font-weight"
+            | "font-style"
+            | "font-kerning"
+            | "font-variant-ligatures"
+            | "font-feature-settings"
+            | "line-height"
+            | "letter-spacing"
+            | "text-align"
+            | "text-decoration"
+            | "text-decoration-line"
+            | "text-transform"
+            | "text-wrap"
+            | "text-wrap-mode"
+            | "white-space"
+            | "vertical-align"
+            | "list-style"
+            | "list-style-type"
+            | "columns"
+            | "column-count"
+            | "column-width"
+            | "column-fill"
+            | "cursor"
+            | "content"
+            | "container"
+            | "container-name"
+            | "container-type"
+            | "flex"
+            | "-webkit-flex"
+            | "flex-direction"
+            | "-webkit-flex-direction"
+            | "flex-wrap"
+            | "-webkit-flex-wrap"
+            | "flex-flow"
+            | "-webkit-flex-flow"
+            | "flex-grow"
+            | "-webkit-flex-grow"
+            | "flex-shrink"
+            | "-webkit-flex-shrink"
+            | "flex-basis"
+            | "-webkit-flex-basis"
+            | "order"
+            | "-webkit-order"
+            | "justify-content"
+            | "-webkit-justify-content"
+            | "align-content"
+            | "-webkit-align-content"
+            | "place-content"
+            | "place-items"
+            | "place-self"
+            | "justify-items"
+            | "justify-self"
+            | "align-items"
+            | "-webkit-align-items"
+            | "align-self"
+            | "-webkit-align-self"
+            | "gap"
+            | "row-gap"
+            | "column-gap"
+            | "grid"
+            | "grid-template"
+            | "grid-template-columns"
+            | "grid-template-rows"
+            | "grid-template-areas"
+            | "grid-auto-flow"
+            | "grid-auto-rows"
+            | "grid-auto-columns"
+            | "grid-area"
+            | "grid-column"
+            | "grid-column-start"
+            | "grid-column-end"
+            | "grid-row"
+            | "grid-row-start"
+            | "grid-row-end"
+            | "grid-gap"
+            | "grid-row-gap"
+            | "grid-column-gap"
+    )
+}
 
-    // Split top-level `or` / `and` (CSS Conditional Rules 3 disallows mixing at same level,
-    // but handling `or` then `and` gracefully covers valid expressions).
-    if let Some(parts) = split_top_level_combinator(s, "or") {
-        return parts.into_iter().any(eval_supports_condition);
-    }
-    if let Some(parts) = split_top_level_combinator(s, "and") {
-        return parts.into_iter().all(eval_supports_condition);
-    }
-    let lower = s.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("not")
-        && rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
-    {
-        return !eval_supports_condition(&s[3..]);
-    }
-    if let Some(inner) = lower
-        .strip_prefix("selector(")
-        .and_then(|r| r.strip_suffix(')'))
-    {
-        let raw_inner = &s[9..s.len() - 1];
-        let _ = inner;
-        return crate::selector::parse_selector_list(raw_inner).is_ok();
-    }
-    // Declaration `(property: value)`
-    if let Some((prop, val)) = s.split_once(':') {
-        let p = prop.trim().to_ascii_lowercase();
-        let v = val.trim();
-        let v = if let Some(idx) = v.rfind('!')
-            && v[idx + 1..].trim().eq_ignore_ascii_case("important")
-        {
-            v[..idx].trim()
-        } else {
-            v
-        };
-        if p.is_empty() || v.is_empty() {
-            return false;
+/// Replaces CSS `/* ... */` comments outside quoted strings with a single ASCII space so
+/// adjacent tokens stay separated.
+fn strip_css_comments(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let ch_start = i;
+                i += 1;
+                let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+                out.push_str(&s[ch_start..i]);
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&s[i..i + ch_len]);
+            i += ch_len;
+            continue;
         }
-        // Reject known unsupported drafts so `@supports (display-visibility: ...)` is false.
-        if p == "display-visibility" || p == "reading-flow-grid-lanes" {
-            return false;
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
         }
-        return validate_property_value(&p, v).is_some();
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                i = bytes.len();
+            }
+            out.push(' ');
+            continue;
+        }
+        let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&s[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+fn is_valid_property_ident(prop: &str) -> bool {
+    if prop.is_empty() {
+        return false;
+    }
+    if prop.starts_with("--") {
+        return !prop
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b':' | b';' | b'{' | b'}' | b'(' | b')'));
+    }
+    let bytes = prop.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'-' || bytes[0] == b'_') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Evaluates a single `property: value [!important]` declaration for `@supports` and `CSS.supports`.
+/// Returns `None` if not syntactically a valid single declaration, or `Some(supported)`.
+fn eval_supports_decl_parts(prop: &str, raw_val: &str) -> Option<bool> {
+    let p_raw = prop.trim();
+    if !is_valid_property_ident(p_raw) {
+        return None;
+    }
+    let v_raw = raw_val.trim();
+    if v_raw.is_empty() || !has_balanced_delimiters(v_raw) {
+        return None;
+    }
+    // Reject top-level `;` (multiple declarations) and locate top-level `!` (`!important`).
+    let bytes = v_raw.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut depth = 0i32;
+    let mut bang_idx: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = (depth - 1).max(0),
+            b';' if depth == 0 => return None,
+            b'!' if depth == 0 => {
+                if bang_idx.is_some() {
+                    return Some(false);
+                }
+                bang_idx = Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let val = if let Some(idx) = bang_idx {
+        let priority = v_raw[idx + 1..].trim();
+        if !priority.eq_ignore_ascii_case("important") {
+            return Some(false);
+        }
+        v_raw[..idx].trim()
+    } else {
+        v_raw
+    };
+    if val.is_empty() {
+        return Some(false);
+    }
+    if !is_supported_css_property(p_raw) {
+        return Some(false);
+    }
+    let prop_key = if p_raw.starts_with("--") {
+        p_raw.to_owned()
+    } else {
+        p_raw.to_ascii_lowercase()
+    };
+    Some(validate_property_value(&prop_key, val).is_some())
+}
+
+/// Evaluates `CSS.supports(property, value)` per CSS Conditional Rules 3 §7.1.
+pub fn eval_supports_declaration(prop: &str, val: &str) -> bool {
+    let clean_val = strip_css_comments(val);
+    eval_supports_decl_parts(prop, &clean_val) == Some(true)
+}
+
+/// Evaluates `CSS.supports(conditionText)` (1-argument form) per CSS Conditional Rules 3 §7.1:
+/// accepts either a `<supports-condition>` or a single unparenthesized `<declaration>`.
+pub fn eval_supports_single_arg(cond: &str) -> bool {
+    let clean = strip_css_comments(cond);
+    let trimmed = clean.trim();
+    if let Some(res) = eval_supports_expr(trimmed) {
+        return res;
+    }
+    if let Some((prop, val)) = trimmed.split_once(':') {
+        return eval_supports_decl_parts(prop, val) == Some(true);
     }
     false
 }
 
-fn strip_wrapping_parens(mut s: &str) -> &str {
-    loop {
-        s = s.trim();
-        if !(s.starts_with('(') && s.ends_with(')')) {
-            return s;
+/// Evaluates an `@supports` condition string per CSS Conditional Rules 3 §6
+/// (strictly requires parenthesized declarations, supports `not`, `and`, `or`, `selector(...)`,
+/// comments, and `!important`, and rejects unknown properties and mixed top-level `and`/`or`).
+pub fn eval_supports_condition(cond: &str) -> bool {
+    let clean = strip_css_comments(cond);
+    eval_supports_expr(clean.trim()) == Some(true)
+}
+
+fn eval_supports_expr(s: &str) -> Option<bool> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let or_parts = split_top_level_combinator(s, "or");
+    let and_parts = split_top_level_combinator(s, "and");
+    if or_parts.is_some() && and_parts.is_some() {
+        return None;
+    }
+    if let Some(parts) = or_parts {
+        let mut any_true = false;
+        for part in parts {
+            if eval_supports_in_parens(part)? {
+                any_true = true;
+            }
         }
-        let bytes = s.as_bytes();
-        let mut depth = 0i32;
-        let mut quote: Option<u8> = None;
-        let mut wraps_all = true;
-        for (i, &b) in bytes.iter().enumerate() {
-            if let Some(q) = quote {
-                if b == q && (i == 0 || bytes[i - 1] != b'\\') {
-                    quote = None;
-                }
+        return Some(any_true);
+    }
+    if let Some(parts) = and_parts {
+        let mut all_true = true;
+        for part in parts {
+            if !eval_supports_in_parens(part)? {
+                all_true = false;
+            }
+        }
+        return Some(all_true);
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("not")
+        && rest.starts_with(|c: char| c.is_ascii_whitespace())
+    {
+        return Some(!eval_supports_in_parens(&s[3..])?);
+    }
+    eval_supports_in_parens(s)
+}
+
+fn eval_supports_in_parens(s: &str) -> Option<bool> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("selector(")
+        && let Some(raw_inner) = strip_one_wrapping_parens(&s[8..])
+    {
+        return Some(crate::selector::parse_selector_list(raw_inner).is_ok());
+    }
+    let inner = strip_one_wrapping_parens(s)?.trim();
+    if inner.is_empty() {
+        return None;
+    }
+    if let Some(res) = eval_supports_expr(inner) {
+        return Some(res);
+    }
+    if let Some((prop, val)) = inner.split_once(':') {
+        return eval_supports_decl_parts(prop, val);
+    }
+    None
+}
+
+fn strip_one_wrapping_parens(s: &str) -> Option<&str> {
+    let s = s.trim();
+    if !(s.starts_with('(') && s.ends_with(')')) {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
                 continue;
             }
-            match b {
-                b'"' | b'\'' => quote = Some(b),
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 && i + 1 < bytes.len() {
-                        wraps_all = false;
-                        break;
-                    }
-                }
-                _ => {}
+            if b == q {
+                quote = None;
             }
+            i += 1;
+            continue;
         }
-        if wraps_all && depth == 0 {
-            s = &s[1..s.len() - 1];
-        } else {
-            return s;
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 && i + 1 < bytes.len() {
+                    return None;
+                }
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
         }
+        i += 1;
+    }
+    if quote.is_none() && depth == 0 {
+        Some(&s[1..s.len() - 1])
+    } else {
+        None
     }
 }
 
@@ -1343,7 +1970,7 @@ fn split_top_level_combinator<'a>(s: &'a str, kw: &str) -> Option<Vec<&'a str>> 
                     let before_ok = i > 0
                         && (bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')');
                     let after_ok = i + kw_len < bytes.len()
-                        && (bytes[i + kw_len].is_ascii_whitespace() || bytes[i + kw_len] == b'(');
+                        && bytes[i + kw_len].is_ascii_whitespace();
                     if before_ok && after_ok {
                         parts.push(s[start..i].trim());
                         start = i + kw_len;
@@ -1497,5 +2124,122 @@ mod tests {
             "(content: \"😀\") and (display: inline-table)"
         ));
         assert!(!eval_supports_condition("(display-visibility: none)"));
+    }
+
+    #[test]
+    fn supports_unknown_properties_comments_important_and_parens() {
+        // Unknown / unsupported properties must evaluate to false everywhere.
+        assert!(!is_supported_css_property("position-anchor"));
+        assert!(!is_supported_css_property("anchor-name"));
+        assert!(!is_supported_css_property("field-sizing"));
+        assert!(!is_supported_css_property("display-visibility"));
+        assert!(!eval_supports_condition("(position-anchor: --tooltip)"));
+        assert!(eval_supports_condition("not (position-anchor: --tooltip)"));
+        assert!(!eval_supports_condition("(field-sizing: content)"));
+        assert!(eval_supports_condition("not (field-sizing: content)"));
+
+        // Supported newly added properties.
+        assert!(is_supported_css_property("transition-behavior"));
+        assert!(eval_supports_condition("(transition-behavior: allow-discrete)"));
+        assert!(!eval_supports_condition("(transition-behavior: bogus)"));
+        assert!(eval_supports_declaration("transition-behavior", "allow-discrete"));
+        assert!(!eval_supports_declaration("transition-behavior", "bogus"));
+
+        // `!important` and CSS comments.
+        assert!(eval_supports_declaration("display", "flex !important"));
+        assert!(!eval_supports_declaration("display", "flex !important junk"));
+        assert!(!eval_supports_declaration("display", "flex; color: red"));
+        assert!(eval_supports_condition("(display: /* comment */ flex !important)"));
+        assert!(eval_supports_single_arg("display: /* c */ flex !important"));
+        assert!(eval_supports_single_arg("/* c */ display: flex"));
+
+        // Bare unparenthesized declarations are rejected in `@supports` & compound conditions.
+        assert!(!eval_supports_condition("display: flex"));
+        assert!(!eval_supports_condition("not display: flex"));
+        assert!(!eval_supports_condition("(display: flex) and color: red"));
+        assert!(!eval_supports_condition("(display: flex) and (color: red) or (display: grid)"));
+        assert!(eval_supports_condition("(display: flex) and ((color: red) or (display: grid))"));
+        assert!(eval_supports_single_arg("display: flex"));
+        assert!(!eval_supports_single_arg("not display: flex"));
+        assert!(!eval_supports_single_arg("(display: flex) and color: red"));
+
+        // Escaped backslash before closing quote inside outer parens.
+        assert!(eval_supports_condition(r#"(content: "\\")"#));
+        assert!(eval_supports_condition(r#"(content: "\\") and (display: block)"#));
+        assert!(!eval_supports_condition("selector(div) selector(span)"));
+    }
+
+    #[test]
+    fn validate_var_whitespace_grid_minified_math_numbers_and_fit_content() {
+        // Whitespace inside `var( --w )`.
+        assert!(validate_property_value("display", "var( --disp )").is_some());
+        assert!(validate_property_value("flex-basis", "var(\t--w, 10px)").is_some());
+        assert!(validate_property_value("display", "var(not-custom)").is_none());
+
+        // Minified Grid tracks & subgrid & math-fn repeat counts.
+        assert!(validate_property_value("grid-template-columns", "[col-start]1fr[col-end]").is_some());
+        assert!(validate_property_value("grid-template-columns", "[a]repeat(2,[b]100px)").is_some());
+        assert!(validate_property_value("grid-template-columns", "repeat(calc(2), 1fr)").is_some());
+        assert!(validate_property_value("grid-template-columns", "repeat(max(1, 2), 1fr)").is_some());
+        assert!(validate_property_value("grid-template-columns", "subgrid[a]").is_some());
+        assert!(validate_property_value("grid-template-columns", "subgrid [a] [b]").is_some());
+        assert!(validate_property_value("grid-template-columns", "[a][b] 1fr").is_none());
+        assert!(validate_property_value("grid-template-columns", "subgrid 100px").is_none());
+
+        // Unitless math functions & typed length math validation.
+        assert!(validate_property_value("flex-grow", "calc(1e-2)").is_some());
+        assert!(validate_property_value("flex-grow", "calc(36px / 1rem)").is_some());
+        assert!(validate_property_value("order", "sign(10px)").is_some());
+        assert!(validate_property_value("flex-grow", "sqrt(4)").is_some());
+        assert!(validate_property_value("order", "calc(10px + 20px)").is_none());
+        assert!(validate_property_value("order", "(1)").is_none());
+        assert!(validate_property_value("flex-basis", "calc(100% - 20px)").is_some());
+        assert!(validate_property_value("flex-basis", "calc(-10px)").is_some());
+        assert!(validate_property_value("flex-basis", "calc(2px + 3)").is_none());
+        assert!(validate_property_value("flex-basis", "calc(auto)").is_none());
+        assert!(validate_property_value("flex-basis", "calc(2px+2px)").is_none());
+
+        // CSS Syntax 3 §4.3.3 invalid trailing-dot numbers.
+        assert!(validate_property_value("flex-grow", "1.").is_none());
+        assert!(validate_property_value("flex-grow", "1.e2").is_none());
+        assert!(validate_property_value("flex-basis", "100.px").is_none());
+        assert!(validate_property_value("flex-basis", ".5px").is_some());
+        assert!(validate_property_value("flex-grow", "1.5e-2").is_some());
+
+        // `fit-content(<length-percentage>)` on `flex-basis` and `flex`.
+        assert!(validate_property_value("flex-basis", "fit-content(100px)").is_some());
+        assert!(validate_property_value("flex-basis", "fit-content(50%)").is_some());
+        assert!(validate_property_value("flex-basis", "fit-content(-10px)").is_none());
+        assert!(validate_property_value("flex-basis", "fit-content(auto)").is_none());
+        assert!(validate_property_value("flex", "1 0 fit-content(120px)").is_some());
+    }
+
+    #[test]
+    fn uppercase_var_revert_and_legacy_box_reset() {
+        let doc = ferrum_html::parse_html(
+            "<!doctype html><div id='a'></div><div id='b'></div>",
+        );
+        let sheet = crate::parse_stylesheet(
+            r#"
+            #a { --r: revert; display: -webkit-box; -webkit-box-orient: vertical; display: VAR(--r); }
+            #b { content: url("a.png"); content: revert; }
+            "#,
+        );
+        let styles = crate::compute_styles(
+            &doc,
+            &[sheet],
+            crate::MediaViewport {
+                width: 800.,
+                height: 600.,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &crate::InteractionState::default(),
+        );
+        let a = doc.get_element_by_id("a").unwrap();
+        let b = doc.get_element_by_id("b").unwrap();
+        assert_eq!(styles[&a].display, Display::Block);
+        assert_eq!(styles[&a].flex_direction, crate::FlexDirection::Row);
+        assert_eq!(styles[&b].content_url, None);
     }
 }

@@ -1737,6 +1737,21 @@ fn measure_intrinsic_width_inner(
         }
         return result;
     }
+    if st.display.is_table() {
+        ctx.depth += 1;
+        let content_w = table::intrinsic_width(ctx, node_id, &st, false);
+        ctx.depth -= 1;
+        let raw_outer = content_w + extra;
+        let result = if !ignore_self_width && width_applies {
+            apply_intrinsic_max_constraints(ctx, node_id, &st, mar, extra, Some(raw_outer), raw_outer)
+        } else {
+            raw_outer
+        };
+        if !ignore_self_width {
+            ctx.intrinsic_cache.insert(node_id, result);
+        }
+        return result;
+    }
     ctx.depth += 1;
     let mut sum_inline = 0.0f32;
     // At inline boundaries the trailing space of one text run collapses
@@ -2181,6 +2196,19 @@ fn min_width_contribution(
         if preferred && !ignore_self_width { ctx.min_cache.insert(id, value); }
         return value;
     }
+    if style.display.is_table() {
+        ctx.depth += 1;
+        let raw_min = table::intrinsic_width(ctx, id, &style, true);
+        ctx.depth -= 1;
+        let content = if !ignore_self_width && width_applies {
+            apply_intrinsic_min_constraints(ctx, id, &style, horizontal_pb, raw_min)
+        } else {
+            raw_min
+        };
+        let value = content + edges;
+        if preferred && !ignore_self_width { ctx.min_cache.insert(id, value); }
+        return value;
+    }
     let row = matches!(style.display, Display::Flex | Display::InlineFlex)
         && matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse)
         && style.flex_wrap == FlexWrap::Nowrap;
@@ -2556,8 +2584,12 @@ fn layout_normal_flow(
         while let Some(id)=children.pop() {
             let Some(style)=ctx.ctx.styles.get(&id) else{continue};
             if used_display(ctx.ctx.doc, id, style) == Display::None { continue }
-            if style.display != Display::Contents
-                && (style.after_positioned.is_some() || is_out_of_flow(style))
+            let has_oof_contents_pseudo = style.display == Display::Contents
+                && (style.before_block.as_deref().is_some_and(is_out_of_flow)
+                    || style.after_block.as_deref().is_some_and(is_out_of_flow));
+            if style.after_positioned.is_some()
+                || has_oof_contents_pseudo
+                || (style.display != Display::Contents && is_out_of_flow(style))
             {
                 let position = ctx.static_positions.remove(&id)
                     .unwrap_or(StaticPosition { x: 0., y: auto_h });
@@ -2688,6 +2720,9 @@ fn layout_positioned(
                 });
                 ln.children.push(pnode);
             }
+            if cst.display == Display::Contents {
+                place_oof_pseudo_blocks(ctx, ln, Some(child_id), &cst, pos_cb, fixed_cb, origin, false);
+            }
             if matches!(cst.display, Display::None | Display::Contents) || !is_out_of_flow(&cst) {
                 continue;
             }
@@ -2723,13 +2758,46 @@ fn layout_positioned(
     }
     // Generated boxes participate in positioning and stacking, but never
     // consume a line or move the contents of a button/scroll container.
-    for before in [true,false] {
-        let pseudo=if before {ln.style.before_block.as_deref()}else{ln.style.after_block.as_deref()};
-        if let Some(style)=pseudo.filter(|s|is_out_of_flow(s)) {
+    let self_style = ln.style.clone();
+    place_oof_pseudo_blocks(
+        ctx,
+        ln,
+        ln.dom_node,
+        &self_style,
+        pos_cb,
+        fixed_cb,
+        StaticPosition::default(),
+        true,
+    );
+
+    for child in &mut ln.children {
+        layout_positioned(ctx, child, pos_cb, fixed_cb);
+    }
+    ctx.depth -= 1;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_oof_pseudo_blocks(
+    ctx: &mut LayoutSession<'_, '_>,
+    ln: &mut LayoutNode,
+    owner: Option<NodeId>,
+    host_style: &ComputedStyle,
+    pos_cb: Rect,
+    fixed_cb: Option<Rect>,
+    origin: StaticPosition,
+    insert_before_at_front: bool,
+) {
+    for before in [true, false] {
+        let pseudo = if before {
+            host_style.before_block.as_deref()
+        } else {
+            host_style.after_block.as_deref()
+        };
+        if let Some(style) = pseudo.filter(|s| is_out_of_flow(s)) {
             let pseudo_text = if before {
-                ln.style.before_content.as_deref()
-            } else if ln.style.after_positioned.is_none() {
-                ln.style.after_content.as_deref()
+                host_style.before_content.as_deref()
+            } else if host_style.after_positioned.is_none() {
+                host_style.after_content.as_deref()
             } else {
                 None
             };
@@ -2743,35 +2811,47 @@ fn layout_positioned(
                 let (pad, border, _) = resolve_edges(style, pos_cb.width);
                 let include_edges = style.box_sizing == BoxSizing::BorderBox;
                 if style.width.is_auto() && (style.left.is_auto() || style.right.is_auto()) {
-                    let edges = if include_edges { pad.horizontal() + border.horizontal() } else { 0. };
+                    let edges = if include_edges {
+                        pad.horizontal() + border.horizontal()
+                    } else {
+                        0.
+                    };
                     sized.width = LengthVal::Px(ctx.fonts.measure_style(text, style) + edges);
                 }
                 if style.height.is_auto() && (style.top.is_auto() || style.bottom.is_auto()) {
-                    let edges = if include_edges { pad.vertical() + border.vertical() } else { 0. };
+                    let edges = if include_edges {
+                        pad.vertical() + border.vertical()
+                    } else {
+                        0.
+                    };
                     sized.height = LengthVal::Px(style.line_height + edges);
                 }
                 &sized
             } else {
                 style
             };
-            let mut generated = place_absolute(ctx, ln, None, box_style, pos_cb, fixed_cb, StaticPosition::default());
-            if let (Some(owner), Some(text)) = (ln.dom_node, text) {
+            let mut generated = place_absolute(ctx, ln, None, box_style, pos_cb, fixed_cb, origin);
+            if let (Some(owner), Some(text)) = (owner, text) {
                 let baseline = Strut::new(ctx.fonts, style).baseline;
                 let rect = generated.dims.content;
-                generated.text_runs.push(TextRun{
-                    text_node:owner,style_node:owner,style:style.clone(),rect,
-                    baseline_y:rect.y+baseline,text:text.to_owned(),inline_bg:None,
-                    space_before:false,
+                generated.text_runs.push(TextRun {
+                    text_node: owner,
+                    style_node: owner,
+                    style: style.clone(),
+                    rect,
+                    baseline_y: rect.y + baseline,
+                    text: text.to_owned(),
+                    inline_bg: None,
+                    space_before: false,
                 });
             }
-            if before {ln.children.insert(0,generated)}else{ln.children.push(generated)}
+            if before && insert_before_at_front {
+                ln.children.insert(0, generated);
+            } else {
+                ln.children.push(generated);
+            }
         }
     }
-
-    for child in &mut ln.children {
-        layout_positioned(ctx, child, pos_cb, fixed_cb);
-    }
-    ctx.depth -= 1;
 }
 
 /// Positions are resolved after the normal flow has acquired its final
@@ -3233,7 +3313,7 @@ fn place_float_box(
                 (false, true) => *right_float_bottom,
                 (false, false) => break,
             };
-            if next_y <= *cursor_y {
+            if !(next_y > *cursor_y) {
                 break;
             }
             *cursor_y = next_y;
@@ -3259,7 +3339,7 @@ fn place_float_box(
                 (false, true) => *left_float_bottom,
                 (false, false) => break,
             };
-            if next_y <= *cursor_y {
+            if !(next_y > *cursor_y) {
                 break;
             }
             *cursor_y = next_y;

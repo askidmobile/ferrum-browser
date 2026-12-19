@@ -377,10 +377,12 @@ fn transitions(
             std::slice::from_ref(&named)
         };
         for &name in names {
-            if name == "display" && !spec.allow_discrete {
+            if !seen.insert(name.to_owned()) {
                 continue;
             }
-            if !seen.insert(name.to_owned()) || spec.timing.duration + spec.timing.delay <= 0. {
+            if (name == "display" && !spec.allow_discrete)
+                || spec.timing.duration + spec.timing.delay <= 0.
+            {
                 continue;
             }
             let Some(to) = Value::read(name, s) else {
@@ -476,14 +478,20 @@ fn can_transition_display_to_none(
     if s.display != Display::None || !parent_displayed(&rt.doc, styles, node) {
         return false;
     }
-    let allows_display = motion.transitions().into_iter().any(|spec| {
-        spec.allow_discrete
-            && spec.timing.duration + spec.timing.delay > 0.
-            && {
-                let low = spec.name.to_ascii_lowercase();
-                low == "display" || low == "all"
+    let allows_display = motion
+        .transitions()
+        .into_iter()
+        .rev()
+        .find_map(|spec| {
+            let low = spec.name.to_ascii_lowercase();
+            let named = low.strip_prefix("-webkit-").unwrap_or(&low);
+            if named == "display" || named == "all" {
+                Some(spec.allow_discrete && spec.timing.duration + spec.timing.delay > 0.)
+            } else {
+                None
             }
-    });
+        })
+        .unwrap_or(false);
     if !allows_display {
         return false;
     }
@@ -494,12 +502,14 @@ fn can_transition_display_to_none(
         index: 0,
         transition: true,
     };
-    prev.contains_key(&key)
-        || rt
+    match prev.get(&key) {
+        Some(t) if t.destination.as_ref() == Some(&Value::Display(Display::None)) => !t.ended,
+        _ => rt
             .view
             .styles
             .get(&node)
-            .is_some_and(|before| before.display != Display::None)
+            .is_some_and(|before| before.display != Display::None),
+    }
 }
 
 pub(super) fn sync(
@@ -548,21 +558,17 @@ pub(super) fn sync(
     if !discrete_none_nodes.is_empty() {
         discrete_none_nodes.sort_unstable_by_key(|e| e.0.0);
         for (n, s, motion) in discrete_none_nodes {
-            let list: Vec<Spec> = motion
-                .transitions()
-                .into_iter()
-                .filter(|spec| {
-                    spec.allow_discrete && {
-                        let low = spec.name.to_ascii_lowercase();
-                        low == "display" || low == "all"
-                    }
-                })
-                .map(|mut spec| {
-                    spec.name = "display".into();
-                    spec
-                })
-                .collect();
-            transitions(rt, &mut tracks, &mut prev, n, PseudoTarget::None, s, list);
+            // Pass the full transition list unfiltered so concurrent transitions (e.g.
+            // `opacity` fade-out alongside `display 0.3s allow-discrete`) run together.
+            transitions(
+                rt,
+                &mut tracks,
+                &mut prev,
+                n,
+                PseudoTarget::None,
+                s,
+                motion.transitions(),
+            );
         }
     }
     if !nodes.is_empty() {

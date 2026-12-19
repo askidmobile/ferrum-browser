@@ -50,7 +50,9 @@ fn inherited(name: &str) -> bool {
 }
 
 pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &str) {
-    let unset = value.eq_ignore_ascii_case("unset");
+    let unset = value.eq_ignore_ascii_case("unset")
+        || value.eq_ignore_ascii_case("revert")
+        || value.eq_ignore_ascii_case("revert-layer");
     let inherit = value.eq_ignore_ascii_case("inherit") || unset && inherited(name);
     if name == "all" {
         let mut reset = if inherit {
@@ -427,6 +429,7 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "outline-width" => fields!(outline_width),
         "outline-offset" => fields!(outline_offset),
         "outline-color" => fields!(outline_color),
+        "content" => fields!(content_url),
         _ => {}
     }
 }

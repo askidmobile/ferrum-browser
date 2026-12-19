@@ -176,6 +176,9 @@ pub(crate) fn readonly_rect(rt: &mut JsRuntime, r: [f64; 4]) -> JsVal {
 pub(crate) fn rect(rt: &mut JsRuntime, r: [f64; 4]) -> JsVal {
     alloc(rt, Value::Rect(r), false)
 }
+pub(crate) fn point(rt: &mut JsRuntime, x: f64, y: f64) -> JsVal {
+    alloc(rt, Value::Point([x, y, 0.0, 1.0]), false)
+}
 fn number(args: &[JsVal], i: usize, fallback: f64) -> f64 {
     args.get(i)
         .filter(|v| !matches!(v, JsVal::Undefined))
