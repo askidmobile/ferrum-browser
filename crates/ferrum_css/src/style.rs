@@ -47,20 +47,44 @@ pub enum Display {
     Block,
     Inline,
     InlineBlock,
+    FlowRoot,
+    ListItem,
+    InlineListItem,
+    FlowRootListItem,
+    InlineFlowRootListItem,
     Flex,
     InlineFlex,
     Grid,
     InlineGrid,
     Table,
+    InlineTable,
     TableRowGroup,
-    TableColumn,
-    TableColumnGroup,
-    TableCaption,
+    TableHeaderGroup,
+    TableFooterGroup,
     TableRow,
+    TableColumnGroup,
+    TableColumn,
     TableCell,
-    ListItem,
+    TableCaption,
+    Math,
+    BlockMath,
+    Ruby,
+    BlockRuby,
+    RubyBase,
+    RubyText,
     Contents,
     None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadingFlow {
+    Normal,
+    FlexVisual,
+    FlexFlow,
+    GridRows,
+    GridColumns,
+    GridOrder,
+    SourceOrder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,6 +540,11 @@ impl std::ops::DerefMut for ComputedStyle {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StyleData {
     pub display: Display,
+    /// True if the element's outer display was inline-level before blockification
+    /// (used by layout for hypothetical static position of abspos elements).
+    pub original_display_inline: bool,
+    pub reading_flow: ReadingFlow,
+    pub reading_order: i32,
     pub box_sizing: BoxSizing,
     pub position: Position,
     pub top: LengthVal,
@@ -669,6 +698,8 @@ pub struct StyleData {
     pub after_positioned: Option<Box<PositionedPseudo>>,
     pub before_block: Option<Box<ComputedStyle>>,
     pub after_block: Option<Box<ComputedStyle>>,
+    pub first_letter: Option<Box<ComputedStyle>>,
+    pub first_line: Option<Box<ComputedStyle>>,
     pub cursor_pointer: bool,
     pub cursor: String,
     pub outline_none: bool,
@@ -693,6 +724,9 @@ impl Default for StyleData {
     fn default() -> Self {
         Self {
             display: Display::Inline,
+            original_display_inline: false,
+            reading_flow: ReadingFlow::Normal,
+            reading_order: 0,
             box_sizing: BoxSizing::ContentBox,
             position: Position::Static,
             top: LengthVal::Auto,
@@ -851,6 +885,8 @@ impl Default for StyleData {
             after_positioned: None,
             before_block: None,
             after_block: None,
+            first_letter: None,
+            first_line: None,
             cursor_pointer: false,
             cursor: String::from("auto"),
             outline_none: false,
@@ -1258,6 +1294,150 @@ pub fn compute_element_style_from_root<'a>(
     )
 }
 
+/// Materializes computed styles for flat-tree descendants of `subtree_root` whose
+/// styles were skipped during the main cascade because `subtree_root` cascaded to
+/// `display: none` while an active exit transition still keeps its box visible.
+pub fn compute_subtree_styles<'a>(
+    doc: &Document,
+    doc_root: NodeId,
+    subtree_root: NodeId,
+    author_sheets: impl IntoIterator<Item = &'a Stylesheet>,
+    viewport: MediaViewport,
+    interaction: &InteractionState,
+    styles: &mut HashMap<NodeId, ComputedStyle>,
+) {
+    let Some(root_style) = styles.get(&subtree_root).cloned() else {
+        return;
+    };
+    if root_style.display == Display::None {
+        return;
+    }
+    let Some(html_id) = doc
+        .element_children(doc_root)
+        .into_iter()
+        .find(|&c| doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("html"))
+        .or_else(|| doc.element_children(doc_root).into_iter().next())
+    else {
+        return;
+    };
+    let mut chain = Vec::with_capacity(16);
+    let mut cur = Some(subtree_root);
+    let mut steps = 0usize;
+    while let Some(id) = cur {
+        if doc.as_element(id).is_some() {
+            chain.push(id);
+        }
+        if id == html_id {
+            break;
+        }
+        steps += 1;
+        if steps > 512 {
+            return;
+        }
+        cur = flat_parent(doc, id);
+    }
+    if chain.last().copied() != Some(html_id) {
+        return;
+    }
+    chain.reverse();
+
+    let sheets: Vec<_> = std::iter::once(ua_stylesheet()).chain(author_sheets).collect();
+    let rule_index = RuleIndex::build(&sheets, viewport);
+    let filter_tree = doc_root == doc.root() && !doc.has_shadow_trees();
+    let empty_sizes = HashMap::new();
+    let mut containers = crate::container::Context::new(&empty_sizes, viewport);
+    let mut cand_buf = Vec::with_capacity(64);
+    let mut root_font_size = styles
+        .get(&html_id)
+        .map_or(16.0, |s| s.font_size.max(1.0));
+    let mut anc_filter = Filter::default();
+    let mut item = false;
+    let mut inlinify = false;
+    for &anc in &chain {
+        if filter_tree && let Some(el) = doc.as_element(anc) {
+            anc_filter = Filter::element(anc_filter, el);
+        } else {
+            anc_filter = Filter::unrestricted();
+        }
+        if let Some(st) = styles.get(&anc) {
+            item = matches!(
+                st.display,
+                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+            ) || (item && st.display == Display::Contents);
+            inlinify = st.display.is_ruby_container()
+                || (inlinify && matches!(st.display, Display::Contents | Display::Inline));
+            containers.enter(anc, st);
+        }
+    }
+
+    let base_depth = chain.len();
+    let mut svg_paths = HashSet::new();
+    let mut pending: Vec<(NodeId, NodeId, usize, bool, bool, Filter, bool)> = doc
+        .flat_elements(subtree_root)
+        .into_iter()
+        .rev()
+        .map(|child| (child, subtree_root, base_depth, item, inlinify, anc_filter, false))
+        .collect();
+    while let Some((node, parent, depth, is_item, is_inlinify, ancestor_filter, hidden)) =
+        pending.pop()
+    {
+        let filter = if filter_tree && let Some(el) = doc.as_element(node) {
+            Filter::element(ancestor_filter, el)
+        } else {
+            Filter::unrestricted()
+        };
+        containers.truncate(depth);
+        let inherited = styles.get(&parent).cloned().unwrap_or_default();
+        let mut style = compute_node(
+            doc,
+            node,
+            &inherited,
+            &mut root_font_size,
+            node == html_id,
+            &rule_index,
+            viewport,
+            interaction,
+            filter,
+            &mut cand_buf,
+            &sheets,
+            &containers,
+        );
+        adjust_box(doc, node, node == html_id, is_item, is_inlinify, viewport, &mut style);
+        let next_items = matches!(
+            style.display,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+        ) || (is_item && style.display == Display::Contents);
+        let next_inlinify = style.display.is_ruby_container()
+            || (is_inlinify && matches!(style.display, Display::Contents | Display::Inline));
+        let hides = style.display == Display::None;
+        containers.enter(node, &style);
+        styles.insert(node, style);
+        if depth < 512 {
+            let descend_hidden_svg = if hides && !hidden {
+                mark_svg_paths(doc, node, &mut svg_paths)
+            } else {
+                hidden && !svg_paths.is_empty()
+            };
+            let inside = hidden || hides;
+            if !inside {
+                pending.extend(doc.flat_elements(node).into_iter().rev().map(|child| {
+                    (child, node, depth + 1, next_items, next_inlinify, filter, false)
+                }));
+            } else if descend_hidden_svg {
+                pending.extend(
+                    doc.flat_elements(node)
+                        .into_iter()
+                        .rev()
+                        .filter(|child| svg_paths.contains(child))
+                        .map(|child| {
+                            (child, node, depth + 1, next_items, next_inlinify, filter, true)
+                        }),
+                );
+            }
+        }
+    }
+}
+
 fn flat_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
     if !doc.has_shadow_trees() {
         return doc.nodes.get(node.0).and_then(|n| n.parent);
@@ -1325,6 +1505,7 @@ fn compute_element_style_with_index(
     let mut root_font_size = 16.0f32;
     let mut anc_filter = Filter::default();
     let mut item = false;
+    let mut inlinify = false;
 
     for node in chain {
         let is_root_html = node == html_id;
@@ -1355,13 +1536,15 @@ fn compute_element_style_with_index(
                 sheets,
                 &containers,
             );
-            adjust_box(doc, node, is_root_html, item, viewport, &mut computed);
+            adjust_box(doc, node, is_root_html, item, inlinify, viewport, &mut computed);
             computed
         };
         item = matches!(
             style.display,
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
         ) || (item && style.display == Display::Contents);
+        inlinify = style.display.is_ruby_container()
+            || (inlinify && matches!(style.display, Display::Contents | Display::Inline));
         containers.enter(node, &style);
         anc_filter = filter;
         parent_style = style;
@@ -1402,8 +1585,8 @@ fn cascade(
         // eagerly styled: `<use>`, paint servers, clip paths and masks can
         // reference elements inside a hidden sprite sheet.
         let mut svg_paths = HashSet::new();
-        let mut pending = vec![(html_id, None, 0, false, Filter::default(), false)];
-        while let Some((node, parent, depth, item, ancestor_filter, hidden)) = pending.pop() {
+        let mut pending = vec![(html_id, None, 0, false, false, Filter::default(), false)];
+        while let Some((node, parent, depth, item, inlinify, ancestor_filter, hidden)) = pending.pop() {
             // In a shadow tree the matching ancestors can differ from
             // inheritance and ::slotted/::part can change the subject.
             let filter = if filter_tree && let Some(el) = doc.as_element(node) {
@@ -1424,12 +1607,14 @@ fn cascade(
             // The outer display of flex and grid items is blockified before
             // intrinsic sizing. A display:contents wrapper creates no box.
             if reused.is_none() {
-                adjust_box(doc, node, node == html_id, item, viewport, &mut style);
+                adjust_box(doc, node, node == html_id, item, inlinify, viewport, &mut style);
             }
             let items = matches!(
                 style.display,
                 Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
             ) || item && style.display == Display::Contents;
+            let next_inlinify = style.display.is_ruby_container()
+                || (inlinify && matches!(style.display, Display::Contents | Display::Inline));
             if reused.is_none() && let Some(entries) = cache.as_mut() {
                 entries.store(node,&style);
             }
@@ -1453,11 +1638,11 @@ fn cascade(
                 let inside = hidden || hides;
                 if !inside {
                     pending.extend(doc.flat_elements(node).into_iter().rev()
-                        .map(|child| (child, Some(node), depth + 1, items, filter, false)));
+                        .map(|child| (child, Some(node), depth + 1, items, next_inlinify, filter, false)));
                 } else if descend_hidden_svg {
                     pending.extend(doc.flat_elements(node).into_iter().rev()
                         .filter(|child| svg_paths.contains(child))
-                        .map(|child| (child, Some(node), depth + 1, items, filter, true)));
+                        .map(|child| (child, Some(node), depth + 1, items, next_inlinify, filter, true)));
                 }
             }
         }
@@ -1466,16 +1651,47 @@ fn cascade(
     styles
 }
 
+fn is_mathml_element(doc: &Document, node: NodeId) -> bool {
+    let mut cur = Some(node);
+    let mut steps = 0;
+    while let Some(id) = cur {
+        if steps > 64 {
+            break;
+        }
+        steps += 1;
+        if let Some(el) = doc.as_element(id) {
+            if el.namespace == ferrum_html::Namespace::Svg {
+                return false;
+            }
+            if el.tag_name == "math" {
+                return true;
+            }
+        }
+        cur = doc.nodes.get(id.0).and_then(|n| n.parent);
+    }
+    false
+}
+
 /// Box adjustments which depend on the element's context rather than on
-/// matched declarations: the fullscreen element and blockified flex/grid items.
+/// matched declarations: MathML display normalization, root/float/abspos/item
+/// blockification, ruby inlinification, and fullscreen overrides.
 fn adjust_box(
     doc: &Document,
     node: NodeId,
     is_root_html: bool,
     item: bool,
+    inlinify: bool,
     viewport: MediaViewport,
     style: &mut ComputedStyle,
 ) {
+    // CSS Display 3: `math` / `block math` on non-MathML elements compute to `inline` / `block`.
+    if matches!(style.display, Display::Math | Display::BlockMath) && !is_mathml_element(doc, node) {
+        style.display = if style.display == Display::BlockMath {
+            Display::Block
+        } else {
+            Display::Inline
+        };
+    }
     let fullscreen = doc.fullscreen.contains(&node);
     if !is_root_html && fullscreen {
         style.position = Position::Fixed;
@@ -1501,13 +1717,31 @@ fn adjust_box(
         style.max_height = LengthVal::None;
         if style.object_fit == ObjectFit::Fill { style.object_fit = ObjectFit::Contain; }
     }
-    if item || fullscreen {
-        let display = match style.display {
-            Display::Inline | Display::InlineBlock => Display::Block,
-            Display::InlineFlex => Display::Flex,
-            Display::InlineGrid => Display::Grid,
-            other => other,
-        };
+    // Preserve pre-blockification inline status for abspos static position calculation.
+    style.original_display_inline = style.display.is_inline_outside();
+
+    if is_root_html {
+        if style.display == Display::Contents {
+            style.display = Display::Block;
+        } else if style.display != Display::None {
+            let display = style.display.blockify();
+            if display != style.display {
+                style.display = display;
+            }
+        }
+    } else if item
+        || fullscreen
+        || style.float != FloatMode::None
+        || matches!(style.position, Position::Absolute | Position::Fixed)
+    {
+        if !matches!(style.display, Display::None | Display::Contents) {
+            let display = style.display.blockify();
+            if display != style.display {
+                style.display = display;
+            }
+        }
+    } else if inlinify && !matches!(style.display, Display::None | Display::Contents) {
+        let display = style.display.inlinify();
         if display != style.display {
             style.display = display;
         }
@@ -1714,24 +1948,60 @@ fn compute_node<'a, 'b>(
         viewport_h: viewport.height,
         container: Some(containers.units()),
     };
+    let has_revert = matched.iter().any(|m| {
+        m.pseudo_el.is_none()
+            && (m.decl.value.eq_ignore_ascii_case("revert")
+                || m.decl.value.eq_ignore_ascii_case("revert-layer")
+                || m.decl.value.to_ascii_lowercase().contains("var("))
+    });
+    let mut ua_b: Option<(f32, bool, bool)> = None;
+    let mut sheet_b: Option<(f32, bool, bool)> = None;
+    let mut prev_inline_b = false;
     for m in &matched {
         if m.pseudo_el.is_some() {
             continue;
         }
+        if has_revert {
+            if ua_b.is_none() && m.key.0 >= 1 {
+                ua_b = Some((style.font_size, style.dark_color_scheme, style.direction_rtl));
+            }
+            if m.key.2 == 1 && !prev_inline_b {
+                sheet_b = Some((style.font_size, style.dark_color_scheme, style.direction_rtl));
+            }
+            prev_inline_b = m.key.2 == 1;
+        }
+        let revert_target = |v: &str| -> Option<(f32, bool, bool)> {
+            if v.eq_ignore_ascii_case("revert") {
+                Some(ua_b.unwrap_or((parent_style.font_size, parent_style.dark_color_scheme, parent_style.direction_rtl)))
+            } else if v.eq_ignore_ascii_case("revert-layer") {
+                let snap = if m.key.2 == 1 { sheet_b.or(ua_b) } else { ua_b };
+                Some(snap.unwrap_or((parent_style.font_size, parent_style.dark_color_scheme, parent_style.direction_rtl)))
+            } else {
+                None
+            }
+        };
         if m.decl.property == "direction" {
             // Resolve the writing direction before mapping logical edges
             // even if direction comes last in the declaration list.
             let value = style.custom_props.substitute(&m.decl.value);
-            style.direction_rtl = match value.trim().to_ascii_lowercase().as_str() {
-                "rtl" => true,
-                "ltr" | "initial" => false,
-                "inherit" | "unset" => parent_style.direction_rtl,
-                _ => style.direction_rtl,
-            };
+            let trimmed = value.trim();
+            if let Some((_, _, rtl)) = revert_target(trimmed) {
+                style.direction_rtl = rtl;
+            } else {
+                style.direction_rtl = match trimmed.to_ascii_lowercase().as_str() {
+                    "rtl" => true,
+                    "ltr" | "initial" => false,
+                    "inherit" | "unset" => parent_style.direction_rtl,
+                    _ => style.direction_rtl,
+                };
+            }
         } else if m.decl.property == "all" {
             let value = style.custom_props.substitute(&m.decl.value);
             let value = value.trim();
-            if value.eq_ignore_ascii_case("initial") {
+            if let Some((fs, dark, _)) = revert_target(value) {
+                style.font_size = fs;
+                style.dark_color_scheme = dark;
+            } else if value.eq_ignore_ascii_case("initial") {
                 style.font_size = 16.0;
                 style.dark_color_scheme = false;
             } else if value.eq_ignore_ascii_case("inherit") || value.eq_ignore_ascii_case("unset") {
@@ -1740,26 +2010,37 @@ fn compute_node<'a, 'b>(
             }
         } else if m.decl.property == "color-scheme" {
             let val = style.custom_props.substitute(&m.decl.value);
-            let low = val.trim().to_ascii_lowercase();
-            if low == "dark" || (low.contains("dark") && viewport.dark_mode) {
-                style.dark_color_scheme = true;
-            } else if low == "inherit" || low == "unset" {
-                style.dark_color_scheme = parent_style.dark_color_scheme;
-            } else if low == "light" || low == "normal" || low == "initial" {
-                style.dark_color_scheme = false;
+            let trimmed = val.trim();
+            if let Some((_, dark, _)) = revert_target(trimmed) {
+                style.dark_color_scheme = dark;
+            } else {
+                let low = trimmed.to_ascii_lowercase();
+                if low == "dark" || (low.contains("dark") && viewport.dark_mode) {
+                    style.dark_color_scheme = true;
+                } else if low == "inherit" || low == "unset" {
+                    style.dark_color_scheme = parent_style.dark_color_scheme;
+                } else if low == "light" || low == "normal" || low == "initial" {
+                    style.dark_color_scheme = false;
+                }
             }
         } else if m.decl.property == "font-size" {
             let val = style.custom_props.substitute(&m.decl.value);
-            if let Some(fs) = resolve_font_size(&val, parent_unit_ctx) {
+            let trimmed = val.trim();
+            if let Some((fs, _, _)) = revert_target(trimmed) {
+                style.font_size = fs;
+            } else if let Some(fs) = resolve_font_size(trimmed, parent_unit_ctx) {
                 style.font_size = fs.clamp(0.0, 400.0);
             }
         } else if m.decl.property == "font" {
             let val = style.custom_props.substitute(&m.decl.value);
-            if val.trim().eq_ignore_ascii_case("inherit") || val.trim().eq_ignore_ascii_case("unset") {
+            let trimmed = val.trim();
+            if let Some((fs, _, _)) = revert_target(trimmed) {
+                style.font_size = fs;
+            } else if trimmed.eq_ignore_ascii_case("inherit") || trimmed.eq_ignore_ascii_case("unset") {
                 style.font_size = parent_style.font_size;
-            } else if val.trim().eq_ignore_ascii_case("initial") {
+            } else if trimmed.eq_ignore_ascii_case("initial") {
                 style.font_size = 16.0;
-            } else if let Some(parsed) = parse_font_shorthand(val.trim(), parent_style.font_weight, parent_unit_ctx) {
+            } else if let Some(parsed) = parse_font_shorthand(trimmed, parent_style.font_weight, parent_unit_ctx) {
                 style.font_size = parsed.font_size.clamp(0.0, 400.0);
             }
         }
@@ -1784,8 +2065,13 @@ fn compute_node<'a, 'b>(
     let mut placeholder_decls = Vec::new();
     let mut before_decls: Vec<&Declaration> = Vec::new();
     let mut after_decls: Vec<&Declaration> = Vec::new();
+    let mut first_letter_decls: Vec<&Declaration> = Vec::new();
+    let mut first_line_decls: Vec<&Declaration> = Vec::new();
     let mut before_content_url: Option<String> = None;
     let mut after_content_url: Option<String> = None;
+    let mut ua_snapshot: Option<ComputedStyle> = None;
+    let mut sheet_snapshot: Option<ComputedStyle> = None;
+    let mut prev_inline_c = false;
     for m in &matched {
         if m.pseudo_el == Some(PseudoElement::Placeholder) {
             if el.is_text_control() {
@@ -1798,6 +2084,14 @@ fn compute_node<'a, 'b>(
                 PseudoElement::Placeholder => continue,
                 PseudoElement::Before => before_decls.push(m.decl),
                 PseudoElement::After => after_decls.push(m.decl),
+                PseudoElement::FirstLetter => {
+                    first_letter_decls.push(m.decl);
+                    continue;
+                }
+                PseudoElement::FirstLine => {
+                    first_line_decls.push(m.decl);
+                    continue;
+                }
             }
             if m.decl.property.starts_with("--") {
                 continue;
@@ -1805,16 +2099,52 @@ fn compute_node<'a, 'b>(
         } else if m.decl.property.starts_with("--") {
             continue;
         }
+        if has_revert && m.pseudo_el.is_none() {
+            if ua_snapshot.is_none() && m.key.0 >= 1 {
+                ua_snapshot = Some(style.clone());
+            }
+            if m.key.2 == 1 && !prev_inline_c {
+                sheet_snapshot = Some(style.clone());
+            }
+            prev_inline_c = m.key.2 == 1;
+        }
         let val = style.custom_props.substitute(&m.decl.value);
         if m.pseudo_el.is_none() {
+            let trimmed = val.trim();
+            if trimmed.eq_ignore_ascii_case("revert") || trimmed.eq_ignore_ascii_case("revert-layer") {
+                let fallback;
+                let snap = if trimmed.eq_ignore_ascii_case("revert-layer") && m.key.2 == 1 {
+                    sheet_snapshot.as_ref().or(ua_snapshot.as_ref())
+                } else {
+                    ua_snapshot.as_ref()
+                };
+                let target_style = match snap {
+                    Some(s) => s,
+                    None => {
+                        fallback = ComputedStyle::inherit_from(parent_style);
+                        &fallback
+                    }
+                };
+                if m.decl.property == "all" {
+                    wide::copy_all(&mut style, target_style);
+                    legacy_box = false;
+                } else {
+                    let prop = map_logical_prop(&m.decl.property, style.direction_rtl);
+                    wide::copy(&mut style, target_style, prop);
+                    if prop == "display" {
+                        legacy_box = false;
+                    }
+                }
+                continue;
+            }
             match m.decl.property.as_str() {
-                "display" => legacy_box = val.trim().eq_ignore_ascii_case("-webkit-box")
-                    || val.trim().eq_ignore_ascii_case("-webkit-inline-box"),
+                "display" => legacy_box = trimmed.eq_ignore_ascii_case("-webkit-box")
+                    || trimmed.eq_ignore_ascii_case("-webkit-inline-box"),
                 // The prefixed box model predates flexbox. Its orientation
                 // affects only legacy boxes, even when a shared selector
                 // also matches a modern inline-flex component.
                 "-webkit-box-orient" | "box-orient" => {
-                    match val.trim().to_ascii_lowercase().as_str() {
+                    match trimmed.to_ascii_lowercase().as_str() {
                         "vertical" | "block-axis" => legacy_direction = FlexDirection::Column,
                         "horizontal" | "inline-axis" | "unset" | "initial" => {
                             legacy_direction = FlexDirection::Row;
@@ -1842,7 +2172,9 @@ fn compute_node<'a, 'b>(
                     parse_pseudo_content(&val, el)
                 };
                 match pe {
-                    PseudoElement::Placeholder => continue,
+                    PseudoElement::Placeholder
+                    | PseudoElement::FirstLetter
+                    | PseudoElement::FirstLine => continue,
                     PseudoElement::Before => {
                         before_content_url = url_opt;
                         style.before_content = parsed;
@@ -2003,6 +2335,21 @@ fn compute_node<'a, 'b>(
             apply_declaration(&mut bst, &style, &decl.property, val.trim(), unit_ctx, unit_ctx);
         }
         if style.before_content.is_some() {
+            // CSS Display 3: `math`/`block math` on pseudo-elements computes to `inline`/`block`.
+            if matches!(bst.display, Display::Math | Display::BlockMath) {
+                bst.display = if bst.display == Display::BlockMath {
+                    Display::Block
+                } else {
+                    Display::Inline
+                };
+            }
+            bst.original_display_inline = bst.display.is_inline_outside();
+            if (bst.float != FloatMode::None
+                || matches!(bst.position, Position::Absolute | Position::Fixed))
+                && !matches!(bst.display, Display::None | Display::Contents)
+            {
+                bst.display = bst.display.blockify();
+            }
             bst.content_url = before_content_url;
             bst.finish_line_height();
             finalize_box_paint(&mut bst);
@@ -2045,6 +2392,20 @@ fn compute_node<'a, 'b>(
             apply_declaration(&mut ast, &style, &decl.property, val.trim(), unit_ctx, unit_ctx);
         }
         if style.after_content.is_some() {
+            if matches!(ast.display, Display::Math | Display::BlockMath) {
+                ast.display = if ast.display == Display::BlockMath {
+                    Display::Block
+                } else {
+                    Display::Inline
+                };
+            }
+            ast.original_display_inline = ast.display.is_inline_outside();
+            if (ast.float != FloatMode::None
+                || matches!(ast.position, Position::Absolute | Position::Fixed))
+                && !matches!(ast.display, Display::None | Display::Contents)
+            {
+                ast.display = ast.display.blockify();
+            }
             ast.content_url = after_content_url;
             ast.finish_line_height();
             finalize_box_paint(&mut ast);
@@ -2077,6 +2438,58 @@ fn compute_node<'a, 'b>(
                 style.after_block = Some(Box::new(ast));
             }
         }
+    }
+    if !first_letter_decls.is_empty() {
+        let mut fl = ComputedStyle::inherit_from(&style);
+        fl.display = Display::Inline;
+        fl.custom_props.cascade(
+            first_letter_decls
+                .iter()
+                .filter(|d| d.property.starts_with("--"))
+                .map(|d| (d.property.as_str(), d.value.as_str())),
+        );
+        for decl in &first_letter_decls {
+            if decl.property.starts_with("--") || decl.property == "display" {
+                continue;
+            }
+            let val = fl.custom_props.substitute(&decl.value);
+            apply_declaration(&mut fl, &style, &decl.property, val.trim(), unit_ctx, unit_ctx);
+        }
+        // CSS Display 3 §2.7: ::first-letter is always `inline`, blockified to `block` when floated.
+        fl.display = if fl.float != FloatMode::None {
+            Display::Block
+        } else {
+            Display::Inline
+        };
+        fl.finish_line_height();
+        finalize_box_paint(&mut fl);
+        style.first_letter = Some(Box::new(fl));
+    }
+    if !first_line_decls.is_empty() {
+        let mut fl = ComputedStyle::inherit_from(&style);
+        fl.display = Display::Inline;
+        fl.custom_props.cascade(
+            first_line_decls
+                .iter()
+                .filter(|d| d.property.starts_with("--"))
+                .map(|d| (d.property.as_str(), d.value.as_str())),
+        );
+        for decl in &first_line_decls {
+            if decl.property.starts_with("--")
+                || decl.property == "display"
+                || decl.property == "float"
+            {
+                continue;
+            }
+            let val = fl.custom_props.substitute(&decl.value);
+            apply_declaration(&mut fl, &style, &decl.property, val.trim(), unit_ctx, unit_ctx);
+        }
+        // CSS Display 3 / CSS Pseudo 4: ::first-line is always `inline` and never floated.
+        fl.display = Display::Inline;
+        fl.float = FloatMode::None;
+        fl.finish_line_height();
+        finalize_box_paint(&mut fl);
+        style.first_line = Some(Box::new(fl));
     }
 
     if legacy_box {
@@ -2268,15 +2681,8 @@ pub(crate) fn box_lengths(val: &str, ctx: UnitContext, max: usize, padding: bool
     }).collect()
 }
 
-fn apply_declaration(
-    st: &mut ComputedStyle,
-    parent: &ComputedStyle,
-    prop: &str,
-    val: &str,
-    ctx: UnitContext,
-    parent_ctx: UnitContext,
-) {
-    let prop = if st.direction_rtl {
+fn map_logical_prop(prop: &str, rtl: bool) -> &str {
+    if rtl {
         match prop {
             "inset-inline-start" => "right",
             "inset-inline-end" => "left",
@@ -2300,9 +2706,23 @@ fn apply_declaration(
             "border-inline-end-color" => "border-right-color",
             _ => prop,
         }
-    };
-    if val.eq_ignore_ascii_case("inherit") || val.eq_ignore_ascii_case("initial")
+    }
+}
+
+fn apply_declaration(
+    st: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    prop: &str,
+    val: &str,
+    ctx: UnitContext,
+    parent_ctx: UnitContext,
+) {
+    let prop = map_logical_prop(prop, st.direction_rtl);
+    if val.eq_ignore_ascii_case("inherit")
+        || val.eq_ignore_ascii_case("initial")
         || val.eq_ignore_ascii_case("unset")
+        || val.eq_ignore_ascii_case("revert")
+        || val.eq_ignore_ascii_case("revert-layer")
     {
         wide::apply(st, parent, prop, val);
         return;
@@ -2320,29 +2740,37 @@ fn apply_declaration(
 
     match prop {
         "container" | "container-type" | "container-name" => crate::container::apply(st, prop, val),
+        "content" => {
+            let trimmed = val.trim();
+            if trimmed.eq_ignore_ascii_case("normal") || trimmed.eq_ignore_ascii_case("none") {
+                st.content_url = None;
+            } else if let Some(url) = extract_css_url(trimmed) {
+                st.content_url = Some(url);
+            }
+        }
         "display" => {
-            st.display = match val.to_ascii_lowercase().as_str() {
-                "none" => Display::None,
-                "block" | "flow-root" => Display::Block,
-                "inline" => Display::Inline,
-                "contents" => Display::Contents,
-                "inline-block" => Display::InlineBlock,
-                "flex" | "-webkit-box" | "-webkit-flex" => Display::Flex,
-                "inline-flex" | "-webkit-inline-flex" | "-webkit-inline-box" => Display::InlineFlex,
-                "grid" => Display::Grid,
-                "inline-grid" => Display::InlineGrid,
-                "table" | "inline-table" => Display::Table,
-                "table-row-group" | "table-header-group" | "table-footer-group" => {
-                    Display::TableRowGroup
-                }
-                "table-row" => Display::TableRow,
-                "table-column" => Display::TableColumn,
-                "table-column-group" => Display::TableColumnGroup,
-                "table-caption" => Display::TableCaption,
-                "table-cell" => Display::TableCell,
-                "list-item" => Display::ListItem,
-                _ => st.display,
+            if let Some(d) = Display::parse(val) {
+                st.display = d;
+            }
+        }
+        "reading-flow" => {
+            st.reading_flow = match val.to_ascii_lowercase().as_str() {
+                "normal" => ReadingFlow::Normal,
+                "flex-visual" => ReadingFlow::FlexVisual,
+                "flex-flow" => ReadingFlow::FlexFlow,
+                "grid-rows" => ReadingFlow::GridRows,
+                "grid-columns" => ReadingFlow::GridColumns,
+                "grid-order" => ReadingFlow::GridOrder,
+                "source-order" => ReadingFlow::SourceOrder,
+                _ => st.reading_flow,
             };
+        }
+        "reading-order" => {
+            if let Ok(n) = val.parse::<i32>() {
+                st.reading_order = n;
+            } else if let Some(n) = crate::values::math::number(val, ctx) && n.is_finite() {
+                st.reading_order = n.round() as i32;
+            }
         }
         "box-sizing" => {
             if val.eq_ignore_ascii_case("border-box") {

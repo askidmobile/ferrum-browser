@@ -1131,3 +1131,179 @@ fn webidl_structured_clone_domquad_and_non_serializable_interfaces() {
         "true|true|true"
     );
 }
+
+#[test]
+fn css_supports_compat_mode_svg_dompoint_and_discrete_display_transitions() {
+    // 1. CSS.supports() + getComputedStyle.transitionBehavior
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var d = document.getElementById('host');
+            d.style.transitionBehavior = 'allow-discrete';
+            [
+                CSS.supports('display', 'flex !important'),
+                CSS.supports('display', 'flex !important extra'),
+                CSS.supports('(display: /* c */ flex)'),
+                CSS.supports('transition-behavior', 'allow-discrete'),
+                CSS.supports('transition-behavior', 'bogus'),
+                CSS.supports('not (position-anchor: --a)'),
+                CSS.supports('(position-anchor: --a)'),
+                CSS.supports('not display: flex'),
+                CSS.supports('(display: flex) and color: red'),
+                CSS.supports('display: flex'),
+                'transitionBehavior' in getComputedStyle(d)
+            ].join(',')
+        "#
+        ),
+        "true,false,true,true,false,true,false,false,false,true,true"
+    );
+
+    // 2. document.compatMode across standards, quirks, HTML 4.01, DOMParser, about:blank iframe, createHTMLDocument, standalone SVG
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var p = new DOMParser();
+            var f = document.createElement('iframe');
+            document.body.appendChild(f);
+            [
+                document.compatMode,
+                f.contentDocument.compatMode,
+                p.parseFromString('<div>hi</div>', 'text/html').compatMode,
+                p.parseFromString('<!DOCTYPE html><div>hi</div>', 'text/html').compatMode,
+                p.parseFromString('<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"><div></div>', 'text/html').compatMode,
+                p.parseFromString('<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd"><div></div>', 'text/html').compatMode,
+                p.parseFromString('<svg xmlns="http://www.w3.org/2000/svg"></svg>', 'image/svg+xml').compatMode,
+                document.implementation.createHTMLDocument('t').compatMode
+            ].join(',')
+        "#
+        ),
+        "CSS1Compat,CSS1Compat,BackCompat,CSS1Compat,BackCompat,CSS1Compat,CSS1Compat,CSS1Compat"
+    );
+
+    let mut quirks_rt = JsRuntime::new(
+        parse_html("<div>quirks</div>"),
+        Url::parse("https://event.test/").unwrap(),
+        HttpClient::new(),
+    );
+    assert_eq!(eval(&mut quirks_rt, "document.compatMode"), "BackCompat");
+
+    let mut svg_rt = JsRuntime::new(
+        parse_html(r#"<svg xmlns="http://www.w3.org/2000/svg"><text id="t" x="10" y="20"><tspan id="s">abc</tspan><tspan id="d" dx="5" dy="4">de</tspan><tspan id="c" x="99" y="88" style="display:contents">xy</tspan></text></svg>"#),
+        Url::parse("https://event.test/icon.svg").unwrap(),
+        HttpClient::new(),
+    );
+    let svg_styles = ferrum_css::compute_styles(
+        &svg_rt.doc,
+        &[],
+        ferrum_css::MediaViewport {
+            width: 800.,
+            height: 600.,
+            dark_mode: false,
+            reduced_motion: false,
+        },
+        &ferrum_css::InteractionState::default(),
+    );
+    svg_rt.view.styles = svg_styles.into();
+    assert_eq!(eval(&mut svg_rt, "document.compatMode"), "CSS1Compat");
+    let mut xml_svg_doc = ferrum_html::Document::new();
+    let svg_root = xml_svg_doc.create_element("svg", ferrum_html::Namespace::Svg, Vec::new());
+    xml_svg_doc.append_child(xml_svg_doc.root(), svg_root);
+    let mut xml_svg_rt = JsRuntime::new(
+        xml_svg_doc,
+        Url::parse("https://event.test/").unwrap(),
+        HttpClient::new(),
+    );
+    assert_eq!(eval(&mut xml_svg_rt, "document.compatMode"), "CSS1Compat");
+
+    // 3. SVGTextContentElement.getStartPositionOfChar returns resolved DOMPoint coordinates
+    //    (inheriting <text> x/y, advancing across spans + dx/dy, ignoring x/y on display:contents).
+    assert_eq!(
+        eval(
+            &mut svg_rt,
+            r#"
+            var t = document.getElementById('t');
+            var s = document.getElementById('s');
+            var d = document.getElementById('d');
+            var c = document.getElementById('c');
+            var ptT0 = t.getStartPositionOfChar({ valueOf: function() { return 0; } });
+            var ptS0 = s.getStartPositionOfChar(0);
+            var ptS1 = s.getStartPositionOfChar(1);
+            var ptD0 = d.getStartPositionOfChar(0);
+            var ptT3 = t.getStartPositionOfChar(3);
+            var ptC0 = c.getStartPositionOfChar(0);
+            var ptD1 = d.getStartPositionOfChar(1);
+            var threwNoArg = false;
+            try { t.getStartPositionOfChar(); } catch (e) { threwNoArg = e instanceof TypeError; }
+            var threwBadThis = false;
+            try { t.getStartPositionOfChar.call({}, 0); } catch (e) { threwBadThis = e instanceof TypeError; }
+            [
+                ptT0 instanceof DOMPoint,
+                ptS0 instanceof DOMPoint,
+                ptS0.x === 10 && ptS0.y === 20 && ptS0.z === 0 && ptS0.w === 1,
+                ptS1.x > ptS0.x && ptS1.y === 20,
+                Math.abs(ptD0.x - ptT3.x) < 0.01 && ptD0.y === 24 && ptD0.x > ptS1.x + 5,
+                ptC0 instanceof DOMPoint && ptC0.x > ptD1.x && ptC0.x < 90 && ptC0.y === 24,
+                t.getNumberOfChars() === 7 && s.getNumberOfChars() === 3 && c.getNumberOfChars() === 2,
+                threwNoArg,
+                threwBadThis
+            ].join(',')
+        "#
+        ),
+        "true,true,true,true,true,true,true,true,true"
+    );
+
+    // 4. Discrete display: block -> none transitions: concurrent opacity fade-out, last-wins override,
+    //    descendant style restoration while visible, and no re-trigger after end.
+    let mut tr_rt = JsRuntime::new(
+        parse_html("<!doctype html><div id='a' style='display:block;opacity:1;transition:opacity 1s, display 1s allow-discrete'><p id='child' style='color:rgb(1, 2, 3)'>hi</p></div><div id='b' style='display:block;transition:all 1s allow-discrete, display 1s normal'></div>"),
+        Url::parse("https://event.test/").unwrap(),
+        HttpClient::new(),
+    );
+    let vp = ferrum_css::MediaViewport {
+        width: 800.,
+        height: 600.,
+        dark_mode: false,
+        reduced_motion: false,
+    };
+    let initial = ferrum_css::compute_styles(&tr_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    tr_rt.view.styles = initial.into();
+    eval(&mut tr_rt, "document.getElementById('a').style.display = 'none'; document.getElementById('a').style.opacity = '0'; document.getElementById('b').style.display = 'none';");
+    let mut next = ferrum_css::compute_styles(&tr_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    let child_id = tr_rt.doc.get_element_by_id("child").unwrap();
+    assert!(!next.contains_key(&child_id), "cascade omits descendants of display:none before animation sampling");
+    tr_rt.sample_animations(&mut next, &[]);
+    let a_id = tr_rt.doc.get_element_by_id("a").unwrap();
+    let b_id = tr_rt.doc.get_element_by_id("b").unwrap();
+    assert_eq!(next[&a_id].display, ferrum_css::Display::Block);
+    assert_eq!(
+        next.get(&child_id).map(|s| (s.display, s.color)),
+        Some((ferrum_css::Display::Block, ferrum_css::CssColor::rgb(1, 2, 3))),
+        "exit transition keeping #a visible must restore #child's computed style"
+    );
+    assert_eq!(next[&b_id].display, ferrum_css::Display::None);
+    assert_eq!(
+        eval(&mut tr_rt, "document.getElementById('a').getAnimations().map(function(x){return x.transitionProperty;}).sort().join(',')"),
+        "display,opacity"
+    );
+    assert_eq!(
+        eval(&mut tr_rt, "document.getElementById('b').getAnimations().length"),
+        "0"
+    );
+    // Finish the transitions and confirm display:none does not re-trigger an infinite loop.
+    eval(&mut tr_rt, "document.getElementById('a').getAnimations().forEach(function(x){ x.finish(); });");
+    tr_rt.view.styles = next.clone().into();
+    let mut after_finish = ferrum_css::compute_styles(&tr_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    tr_rt.sample_animations(&mut after_finish, &[]);
+    assert_eq!(after_finish[&a_id].display, ferrum_css::Display::None);
+    tr_rt.view.styles = after_finish.clone().into();
+    let mut after_second = ferrum_css::compute_styles(&tr_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    tr_rt.sample_animations(&mut after_second, &[]);
+    assert_eq!(after_second[&a_id].display, ferrum_css::Display::None);
+    assert_eq!(
+        eval(&mut tr_rt, "document.getElementById('a').getAnimations().length"),
+        "0"
+    );
+}

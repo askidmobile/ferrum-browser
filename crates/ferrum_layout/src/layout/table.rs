@@ -42,7 +42,7 @@ fn span(ctx: &LayoutSession, id: NodeId, attr: &str) -> usize {
 fn visible(ctx: &LayoutSession, id: NodeId) -> bool {
     ctx.styles
         .get(&id)
-        .is_some_and(|st| st.display != Display::None && !is_out_of_flow(st))
+        .is_some_and(|st| used_display(ctx.doc, id, st) != Display::None && !is_out_of_flow(st))
 }
 
 // Table fixup acts on the box tree. A display:contents wrapper contributes
@@ -64,12 +64,6 @@ fn cell_contents<'a>(
     children: &'a [NodeId],
 ) -> impl Iterator<Item = CellContent> + 'a {
     let mut cursor = 0;
-    let owner = move |id: NodeId| {
-        ctx.doc.nodes[id.0]
-            .parent
-            .filter(|p| ctx.styles.contains_key(p))
-            .unwrap_or(parent)
-    };
     std::iter::from_fn(move || {
         let first = *children.get(cursor)?;
         let start = cursor;
@@ -77,10 +71,9 @@ fn cell_contents<'a>(
         if !is_inline_level_child(ctx.doc, ctx.styles, first) {
             return Some(CellContent::Element(first));
         }
-        let source = owner(first);
+        let source = text_style_owner(ctx.doc, ctx.styles, first, parent);
         while let Some(&next) = children.get(cursor)
             && is_inline_level_child(ctx.doc, ctx.styles, next)
-            && owner(next) == source
         {
             cursor += 1;
         }
@@ -92,16 +85,18 @@ fn cell_contents<'a>(
 }
 
 fn inline_widths(ctx: &mut LayoutSession, owner: NodeId, nodes: &[NodeId]) -> (f32, f32) {
-    let style = ctx.styles[&owner].clone();
+    let style = ctx.styles.get(&owner).cloned().unwrap_or_default();
     let mut minimum = 0f32;
     let mut widest = 0f32;
     let (mut line, mut leading, mut pending) = (0., 0., 0.);
     for &id in nodes {
         match &ctx.ctx.doc.nodes[id.0].kind {
             NodeKind::Text(text) => {
+                let st_id = text_style_owner(ctx.ctx.doc, ctx.ctx.styles, id, owner);
+                let run_style = ctx.ctx.styles.get(&st_id).unwrap_or(&style);
                 generated::intrinsic_text(
                     ctx.ctx.fonts,
-                    &style,
+                    run_style,
                     text,
                     false,
                     &mut line,
@@ -110,8 +105,8 @@ fn inline_widths(ctx: &mut LayoutSession, owner: NodeId, nodes: &[NodeId]) -> (f
                 );
                 minimum = minimum.max(min_content_text_width(
                     ctx.ctx.fonts,
-                    &apply_text_transform(text, style.text_transform),
-                    &style,
+                    &apply_text_transform(text, run_style.text_transform),
+                    run_style,
                 ));
             }
             NodeKind::Element(el) if el.tag_name == "br" => {
@@ -140,16 +135,18 @@ fn inline_widths(ctx: &mut LayoutSession, owner: NodeId, nodes: &[NodeId]) -> (f
 
 impl Model {
     fn collect(ctx: &LayoutSession, id: NodeId) -> Self {
+        let kids = table_children(ctx, id);
+        Self::collect_from_children(ctx, id, &kids)
+    }
+
+    fn collect_from_children(ctx: &LayoutSession, id: NodeId, kids: &[NodeId]) -> Self {
         let mut model = Self::default();
         let mut direct = Vec::new();
         let mut anonymous = Vec::new();
-        let flush = |model: &mut Self, direct: &mut Vec<NodeId>, anonymous: &mut Vec<NodeId>| {
-            if !direct.is_empty() {
-                model.group(ctx, None, &std::mem::take(direct));
-            }
-            if !anonymous.is_empty() {
+        let flush_anon_row = |model: &mut Self, parent_id: NodeId, group: Option<NodeId>, anon: &mut Vec<NodeId>| {
+            if !anon.is_empty() {
                 let r = model.rows.len();
-                let cells = cell_contents(ctx, id, anonymous)
+                let cells = cell_contents(ctx, parent_id, anon)
                     .take(MAX_COLS)
                     .enumerate()
                     .map(|(i, content)| Cell {
@@ -158,47 +155,87 @@ impl Model {
                         rows: r..r + 1,
                     })
                     .collect::<Vec<_>>();
-                anonymous.clear();
+                anon.clear();
                 model.count = model.count.max(cells.len());
                 model.rows.push(Row {
                     id: None,
-                    group: None,
+                    group,
                     cells,
                 });
             }
         };
-        let mut footers = Vec::new();
-        for child in table_children(ctx, id) {
-            match ctx
+        let add_row_group = |model: &mut Self, group_id: NodeId| {
+            let group_kids = table_children(ctx, group_id);
+            let mut rows_run = Vec::new();
+            let mut anon_run = Vec::new();
+            for gc in group_kids {
+                let disp = ctx
+                    .styles
+                    .get(&gc)
+                    .map_or(Display::Inline, |s| used_display(ctx.doc, gc, s));
+                if disp == Display::TableRow {
+                    flush_anon_row(model, group_id, Some(group_id), &mut anon_run);
+                    rows_run.push(gc);
+                } else {
+                    if !rows_run.is_empty() {
+                        model.group(ctx, Some(group_id), &std::mem::take(&mut rows_run));
+                    }
+                    anon_run.push(gc);
+                }
+            }
+            if !rows_run.is_empty() {
+                model.group(ctx, Some(group_id), &rows_run);
+            }
+            flush_anon_row(model, group_id, Some(group_id), &mut anon_run);
+        };
+        let flush = |model: &mut Self, direct: &mut Vec<NodeId>, anonymous: &mut Vec<NodeId>| {
+            if !direct.is_empty() {
+                model.group(ctx, None, &std::mem::take(direct));
+            }
+            flush_anon_row(model, id, None, anonymous);
+        };
+        let mut first_header: Option<NodeId> = None;
+        let mut first_footer: Option<NodeId> = None;
+        let mut body_items: Vec<NodeId> = Vec::new();
+        for &child in kids {
+            let disp = ctx
                 .styles
                 .get(&child)
-                .map_or(Display::Inline, |s| s.display)
-            {
+                .map_or(Display::Inline, |s| used_display(ctx.doc, child, s));
+            match disp {
+                Display::TableHeaderGroup if first_header.is_none() => {
+                    first_header = Some(child);
+                }
+                Display::TableFooterGroup if first_footer.is_none() => {
+                    first_footer = Some(child);
+                }
+                _ => body_items.push(child),
+            }
+        }
+        if let Some(hdr) = first_header {
+            add_row_group(&mut model, hdr);
+        }
+        for child in body_items {
+            let disp = ctx
+                .styles
+                .get(&child)
+                .map_or(Display::Inline, |s| used_display(ctx.doc, child, s));
+            match disp {
                 Display::TableRow => {
                     if !anonymous.is_empty() {
                         flush(&mut model, &mut direct, &mut anonymous);
                     }
                     direct.push(child);
                 }
-                Display::TableRowGroup => {
+                Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => {
                     flush(&mut model, &mut direct, &mut anonymous);
-                    let mut group = Vec::new();
-                    collect_element_flow_children(ctx.doc, ctx.styles, child, 0, &mut group);
-                    group.retain(|&r| visible(ctx, r));
-                    if ctx
-                        .doc
-                        .as_element(child)
-                        .is_some_and(|el| el.tag_name == "tfoot")
-                    {
-                        footers.push((child, group));
-                    } else {
-                        model.group(ctx, Some(child), &group);
-                    }
+                    add_row_group(&mut model, child);
                 }
                 Display::TableCaption => model.captions.push(child),
                 Display::TableColumn => model.column(ctx, child),
                 Display::TableColumnGroup => {
-                    let cols = ctx.doc.flat_elements(child);
+                    let mut cols = Vec::new();
+                    collect_element_flow_children(ctx.doc, ctx.styles, child, 0, &mut cols);
                     if cols.is_empty() {
                         model.column(ctx, child);
                     }
@@ -215,8 +252,8 @@ impl Model {
             }
         }
         flush(&mut model, &mut direct, &mut anonymous);
-        for (id, group) in footers {
-            model.group(ctx, Some(id), &group);
+        if let Some(ftr) = first_footer {
+            add_row_group(&mut model, ftr);
         }
         model
     }
@@ -430,6 +467,108 @@ impl Model {
     }
 }
 
+/// Computes the intrinsic content-box width (min-content or max-content) of a table
+/// or `inline-table` by summing column track intrinsic widths plus `border-spacing`.
+pub(super) fn intrinsic_width(
+    ctx: &mut LayoutSession,
+    id: NodeId,
+    style: &ComputedStyle,
+    min_only: bool,
+) -> f32 {
+    let model = Model::collect(ctx, id);
+    let xgap = if style.border_collapse {
+        0.
+    } else {
+        style.border_spacing.max(0.)
+    };
+    let n = model.count;
+    let mut table_w = 0f32;
+    if n > 0 {
+        let mut preferred = vec![0f32; n];
+        let mut minimum = vec![0f32; n];
+        let mut explicit = vec![false; n];
+        for (i, col) in model.columns.iter().enumerate() {
+            if let LengthVal::Px(w) = *col {
+                let w = w.max(0.);
+                preferred[i] = w;
+                minimum[i] = w;
+                explicit[i] = true;
+            }
+        }
+        let mut spans = Vec::new();
+        for row in &model.rows {
+            for cell in &row.cells {
+                let (has_explicit, small, normal) = match &cell.content {
+                    CellContent::Element(cid) => {
+                        let has_px = ctx
+                            .styles
+                            .get(cid)
+                            .is_some_and(|s| matches!(s.width, LengthVal::Px(_)));
+                        let small = min_content_width(ctx, *cid);
+                        let normal = if min_only {
+                            small
+                        } else {
+                            measure_intrinsic_width(ctx, *cid)
+                        };
+                        (has_px, small, normal)
+                    }
+                    CellContent::Inline { owner, nodes } => {
+                        let (small, normal) = inline_widths(ctx, *owner, nodes);
+                        (false, small, normal)
+                    }
+                };
+                let pref = normal.max(small);
+                if cell.cols.len() == 1 {
+                    let i = cell.cols.start;
+                    preferred[i] = preferred[i].max(pref);
+                    minimum[i] = minimum[i].max(small);
+                    explicit[i] |= has_explicit;
+                } else {
+                    spans.push((cell.cols.clone(), small, pref));
+                }
+            }
+        }
+        spans.sort_unstable_by_key(|(cols, _, _)| cols.len());
+        for (cols, small, pref) in spans {
+            let gaps = xgap * (cols.len() - 1) as f32;
+            for (tracks, need) in [(&mut minimum, small), (&mut preferred, pref)] {
+                let deficit = need - gaps - tracks[cols.clone()].iter().sum::<f32>();
+                if deficit > 0. {
+                    let auto = explicit[cols.clone()].iter().filter(|&&v| !v).count();
+                    for i in cols.clone() {
+                        if auto == 0 || !explicit[i] {
+                            tracks[i] += deficit
+                                / if auto == 0 {
+                                    cols.len() as f32
+                                } else {
+                                    auto as f32
+                                };
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            preferred[i] = preferred[i].max(minimum[i]);
+        }
+        let tracks_sum: f32 = if min_only {
+            minimum.iter().sum()
+        } else {
+            preferred.iter().sum()
+        };
+        table_w = tracks_sum + xgap * (n + 1) as f32;
+    }
+    for &cap in &model.captions {
+        let cw = if min_only {
+            min_content_width(ctx, cap)
+        } else {
+            measure_intrinsic_width(ctx, cap)
+        };
+        table_w = table_w.max(cw);
+    }
+    table_w
+}
+
 fn captions(
     ctx: &mut LayoutSession,
     ln: &mut LayoutNode,
@@ -470,51 +609,54 @@ fn row_style(mut style: ComputedStyle, collapsed: bool) -> ComputedStyle {
     style
 }
 
-/// Rows, row groups and cells still require a table formatting context
-/// when the outer element was blockified by a flex or grid container.
-/// Leave the outer box's definite width, background and padding intact.
-pub(super) fn anonymous_table(
+/// Returns true if `id` is an in-flow table-internal element (after used-display
+/// coercion for replaced elements and `<fieldset>`).
+pub(super) fn is_table_internal_child(
+    doc: &Document,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    id: NodeId,
+) -> bool {
+    if !matches!(doc.nodes[id.0].kind, NodeKind::Element(_)) {
+        return false;
+    }
+    let Some(s) = styles.get(&id) else {
+        return false;
+    };
+    if s.display == Display::None || is_out_of_flow(s) || s.float != FloatMode::None {
+        return false;
+    }
+    used_display(doc, id, s).is_table_internal()
+}
+
+/// Wraps a contiguous run of table-internal children into an anonymous `Display::Table` box
+/// per CSS 2.1 §17.2.1 (works across `display: contents` boundaries and mixed siblings).
+pub(super) fn layout_anonymous_table_run(
     ctx: &mut LayoutSession,
-    parent: &mut LayoutNode,
-    kids: &[NodeId],
+    parent: &LayoutNode,
+    run: &[NodeId],
+    origin_x: f32,
+    origin_y: f32,
+    avail_w: f32,
     pos_cb: Rect,
-) -> Option<f32> {
-    let mut any = false;
-    for &id in kids {
-        match &ctx.doc.nodes[id.0].kind {
-            NodeKind::Element(_) => {
-                let s = ctx.styles.get(&id)?;
-                if s.display == Display::None || is_out_of_flow(s) {
-                    continue;
-                }
-                if !matches!(s.display, Display::TableRow | Display::TableRowGroup
-                    | Display::TableCell | Display::TableCaption | Display::TableColumn
-                    | Display::TableColumnGroup)
-                    || ctx.doc.nodes[id.0].parent != parent.dom_node
-                {
-                    return None;
-                }
-                any = true;
-            }
-            NodeKind::Text(s) if !s.chars().all(is_css_collapsible_ws) => return None,
-            _ => {}
-        }
-    }
-    if !any || parent.style.before_block.is_some() || parent.style.after_block.is_some() {
-        return None;
-    }
+) -> LayoutNode {
     let mut style = ComputedStyle::inherit_from(&parent.style);
     style.display = Display::Table;
     style.border_collapse = parent.style.border_collapse;
     style.border_spacing = parent.style.border_spacing;
     style.border_spacing_y = parent.style.border_spacing_y;
     let mut table = LayoutNode::new(parent.dom_node, style);
-    table.dims.content = parent.dims.content;
-    let height = layout_table_children(ctx, &mut table, Rect { height: 0., ..pos_cb });
+    table.dims.content = Rect {
+        x: origin_x,
+        y: origin_y,
+        width: avail_w,
+        height: 0.,
+    };
+    let parent_id = parent.dom_node.unwrap_or(NodeId(0));
+    let model = Model::collect_from_children(ctx, parent_id, run);
+    let height = layout_table_model(ctx, &mut table, parent_id, model, Rect { height: 0., ..pos_cb });
     table.dims.content.height = height;
     table.dom_node = None;
-    parent.children.push(table);
-    Some(height)
+    table
 }
 
 pub(super) fn layout_table_children(
@@ -523,6 +665,17 @@ pub(super) fn layout_table_children(
     pos_cb: Rect,
 ) -> f32 {
     let Some(id) = ln.dom_node else { return 0. };
+    let model = Model::collect(ctx, id);
+    layout_table_model(ctx, ln, id, model, pos_cb)
+}
+
+fn layout_table_model(
+    ctx: &mut LayoutSession,
+    ln: &mut LayoutNode,
+    id: NodeId,
+    model: Model,
+    pos_cb: Rect,
+) -> f32 {
     let xgap = if ln.style.border_collapse {
         0.
     } else {
@@ -533,7 +686,6 @@ pub(super) fn layout_table_children(
     } else {
         ln.style.border_spacing_y
     };
-    let model = Model::collect(ctx, id);
     let widths = model.widths(ctx, &ln.style, ln.dims.content.width, xgap);
     let mut xs = vec![xgap];
     for w in &widths {
@@ -583,7 +735,8 @@ pub(super) fn layout_table_children(
             let mut st = match &cell.content {
                 CellContent::Element(id) => ctx.styles[id].clone(),
                 CellContent::Inline { owner, .. } => {
-                    let mut style = ComputedStyle::inherit_from(&ctx.styles[owner]);
+                    let base = ctx.styles.get(owner).cloned().unwrap_or_default();
+                    let mut style = ComputedStyle::inherit_from(&base);
                     style.display = Display::TableCell;
                     style
                 }
@@ -860,6 +1013,59 @@ mod tests {
                 assert_eq!(b("d").right(), b("b").right());
                 assert_eq!(b("e").x, b("a").x);
                 assert_eq!(b("e").y, b("a").bottom() + 6.);
+            },
+        );
+    }
+
+    #[test]
+    fn inline_table_intrinsic_width_sums_columns_and_exports_first_baseline() {
+        check(
+            r#"<!doctype html><body style="margin:0;font-size:16px">
+            <div style="width:600px">
+                <span id="before">A</span><div id="it" style="display:inline-table;border-spacing:4px">
+                    <div style="display:table-row">
+                        <div id="c1" style="display:table-cell;width:60px;height:20px">X</div>
+                        <div id="c2" style="display:table-cell;width:90px;height:20px">Y</div>
+                    </div>
+                    <div style="display:table-row">
+                        <div style="display:table-cell;height:40px">Z</div>
+                        <div style="display:table-cell;height:40px">W</div>
+                    </div>
+                </div><span id="after">B</span>
+            </div></body>"#,
+            |b| {
+                // Content width = 60 + 90 + 3 * 4px spacing = 162px (not max(60, 90) = 90px!).
+                assert!(
+                    (b("it").width - 162.).abs() < 1.5,
+                    "expected multi-column inline-table width ~162px, got {}",
+                    b("it").width
+                );
+                assert!((b("c2").x - b("c1").right() - 4.).abs() < 1.0);
+                // Inline-table exports first-row baseline so `before` aligns near row 1, not row 2.
+                assert!(
+                    (b("before").y - b("c1").y).abs() < 12.0,
+                    "expected first-row baseline alignment: before.y={} c1.y={}",
+                    b("before").y,
+                    b("c1").y
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn colgroup_with_display_contents_and_root_anonymous_table_do_not_panic() {
+        check(
+            r#"<!doctype html><body style="margin:0">
+            <table style="table-layout:fixed;width:200px;border-spacing:0">
+                <colgroup><span style="display:contents"><col style="width:50px"></span><col></colgroup>
+                <tr><td id="a" style="padding:0">1</td><td id="b" style="padding:0">2</td></tr>
+            </table>
+            <div style="display:contents">raw text<div id="cell" style="display:table-cell;width:40px">cell</div></div>
+            </body>"#,
+            |b| {
+                assert!((b("a").width - 50.).abs() < 0.5);
+                assert!((b("b").width - 150.).abs() < 0.5);
+                assert!((b("cell").width - 40.).abs() < 0.5);
             },
         );
     }

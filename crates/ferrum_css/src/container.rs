@@ -489,7 +489,13 @@ impl<'a> Context<'a> {
                 if a.size.is_none()
                     || matches!(
                         a.style.display,
-                        Display::None | Display::Contents | Display::Inline
+                        Display::None
+                            | Display::Contents
+                            | Display::Inline
+                            | Display::InlineListItem
+                            | Display::Ruby
+                            | Display::RubyBase
+                            | Display::RubyText
                     )
                 {
                     return false;

@@ -327,7 +327,16 @@ impl LayoutTree {
         while let Some(node) = pending.pop() {
             if let Some(id) = node.dom_node
                 && node.style.container_type != ContainerType::Normal
-                && !matches!(node.style.display, Display::Inline | Display::Contents | Display::None)
+                && !matches!(
+                    node.style.display,
+                    Display::Inline
+                        | Display::Contents
+                        | Display::None
+                        | Display::InlineListItem
+                        | Display::Ruby
+                        | Display::RubyBase
+                        | Display::RubyText
+                )
             {
                 let r = node.dims.content;
                 let height = if node.style.container_type == ContainerType::Size { r.height } else { 0. };

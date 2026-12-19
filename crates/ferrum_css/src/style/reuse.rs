@@ -508,6 +508,7 @@ impl StyleCache {
 
             let mut anc_filter = Filter::default();
             let mut parent_items = false;
+            let mut parent_inlinify = false;
             for &anc in &chain {
                 if filter_tree
                     && let Some(el) = doc.as_element(anc)
@@ -521,12 +522,15 @@ impl StyleCache {
                     st.display,
                     Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
                 ) || (parent_items && st.display == Display::Contents);
+                parent_inlinify = st.display.is_ruby_container()
+                    || (parent_inlinify
+                        && matches!(st.display, Display::Contents | Display::Inline));
             }
             let parent_id = chain.last().copied();
             let start_depth = chain.len();
 
-            let mut stack = vec![(root_id, parent_id, start_depth, parent_items, anc_filter, false)];
-            while let Some((node, parent, depth, item, ancestor_filter, force_descend)) = stack.pop() {
+            let mut stack = vec![(root_id, parent_id, start_depth, parent_items, parent_inlinify, anc_filter, false)];
+            while let Some((node, parent, depth, item, inlinify, ancestor_filter, force_descend)) = stack.pop() {
                 if !visited.insert(node) {
                     continue;
                 }
@@ -555,7 +559,7 @@ impl StyleCache {
                     &sheets,
                     &containers,
                 );
-                adjust_box(doc, node, node == root_html, item, viewport, &mut style);
+                adjust_box(doc, node, node == root_html, item, inlinify, viewport, &mut style);
                 let old_opt = current_styles.get(&node);
                 if node == root_html
                     && old_opt.is_some_and(|o| (o.font_size - style.font_size).abs() > 1e-4)
@@ -584,6 +588,8 @@ impl StyleCache {
                     style.display,
                     Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
                 ) || (item && style.display == Display::Contents);
+                let next_inlinify = style.display.is_ruby_container()
+                    || (inlinify && matches!(style.display, Display::Contents | Display::Inline));
                 let descend = next_force || own_differs;
                 updated.insert(node, style);
                 if descend && depth < 512 {
@@ -605,7 +611,7 @@ impl StyleCache {
                             .collect();
                         children.reverse();
                         for child in children {
-                            stack.push((child, Some(node), depth + 1, items, filter, next_force));
+                            stack.push((child, Some(node), depth + 1, items, next_inlinify, filter, next_force));
                         }
                         continue;
                     }
@@ -616,7 +622,7 @@ impl StyleCache {
                     let mut children = doc.flat_elements(node);
                     children.reverse();
                     for child in children {
-                        stack.push((child, Some(node), depth + 1, items, filter, next_force));
+                        stack.push((child, Some(node), depth + 1, items, next_inlinify, filter, next_force));
                     }
                 }
             }

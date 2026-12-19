@@ -91,19 +91,31 @@ fn extent(plan: &[Step], placed: &PlacedView<'_>, vp: Rect, z: f32) -> ClipRect 
         }
         if step.phase == Phase::Box {
             let bounds = p.client_rect(node.dims.border_box());
-            let pad = node
+            let mut pad = node
                 .style
                 .box_shadows
                 .iter()
                 .filter(|s| !s.inset)
                 .map(|s| s.offset_x.abs().max(s.offset_y.abs()) + s.spread.max(0.) + s.blur * 1.6)
                 .fold(2., f32::max);
+            if node.style.outline_visible && node.style.outline_width > 0. {
+                pad = pad.max(node.style.outline_width + node.style.outline_offset.max(0.));
+            }
             include(
                 &mut out,
                 rect(mapped(bounds, relative), z, vp, scale * (pad + 1.)).intersect(clip),
             );
             if let Some(effects) = &node.style.filters {
                 expansion += spread(effects) * scale
+            }
+        } else if step.phase == Phase::Outline {
+            if node.style.outline_visible && node.style.outline_width > 0. {
+                let bounds = p.client_rect(node.dims.border_box());
+                let pad = node.style.outline_width + node.style.outline_offset.max(0.);
+                include(
+                    &mut out,
+                    rect(mapped(bounds, relative), z, vp, scale * (pad + 1.)).intersect(clip),
+                );
             }
         } else if step.phase == Phase::Text {
             for run in &node.text_runs {

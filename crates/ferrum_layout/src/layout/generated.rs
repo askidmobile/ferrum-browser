@@ -15,7 +15,13 @@ pub(super) fn part(style: &ComputedStyle, before: bool) -> Option<(&ComputedStyl
             style.after_content.as_deref()?,
         )
     };
-    if text.is_empty() || is_out_of_flow(pseudo) || block(pseudo) || pseudo.display == Display::None
+    if is_out_of_flow(pseudo) || block(pseudo) || pseudo.display == Display::None {
+        return None;
+    }
+    if text.is_empty()
+        && !pseudo.display.is_atomic_inline()
+        && pseudo.mask_image_url.is_none()
+        && pseudo.content_url.is_none()
     {
         return None;
     }
@@ -23,33 +29,111 @@ pub(super) fn part(style: &ComputedStyle, before: bool) -> Option<(&ComputedStyl
 }
 
 pub(super) fn block(style: &ComputedStyle) -> bool {
-    matches!(
-        style.display,
-        Display::Block | Display::Flex | Display::Grid | Display::ListItem | Display::Table
-    ) || style.mask_image_url.is_some()
-        || style.content_url.is_some()
-        || (style.display == Display::InlineBlock
-            && (style.background_image_url.is_some()
-                || !style.background_layers.is_empty()
-                || style.background_gradient.is_some()
-                || style.background_color.a > 0
-                || !matches!(style.width, LengthVal::Auto | LengthVal::None)
-                || !matches!(style.height, LengthVal::Auto | LengthVal::None)))
+    style.display.is_block_outside()
+        || (!style.display.is_inline_outside()
+            && style.display != Display::Contents
+            && style.display != Display::None)
+        || (style.display == Display::Inline
+            && (style.mask_image_url.is_some() || style.content_url.is_some()))
 }
 
 pub(super) fn append(
-    ctx: &mut LayoutContext<'_>,
+    ctx: &mut LayoutSession<'_, '_>,
     owner: NodeId,
     style: &ComputedStyle,
     before: bool,
     bg: Option<[u8; 4]>,
     width: f32,
+    pos_cb: Rect,
     atoms: &mut Vec<InlineAtom>,
 ) {
     let Some((pseudo, text)) = part(style, before) else {
         return;
     };
-    let bg = if pseudo.background_color.a > 0 {
+    if pseudo.display.is_atomic_inline()
+        || pseudo.mask_image_url.is_some()
+        || pseudo.content_url.is_some()
+    {
+        let mut pbox = LayoutNode::new(None, pseudo.clone());
+        let (pad, bdr, mut mar) = resolve_edges(pseudo, width);
+        let natural_w = if text.is_empty() {
+            0.0
+        } else {
+            let t = apply_text_transform(text, pseudo.text_transform);
+            ctx.fonts.measure_style(&t, pseudo)
+        };
+        let edges = pad.horizontal() + bdr.horizontal() + mar.horizontal();
+        let fit = if pseudo.width.is_auto() && !pseudo.width_intrinsic.is_intrinsic() {
+            Some((natural_w + edges).min(width))
+        } else {
+            None
+        };
+        let content_w = resolve_box_width(
+            pseudo,
+            width,
+            pos_cb.height,
+            &pad,
+            &bdr,
+            &mut mar,
+            fit,
+            IntrinsicWidths::default(),
+            false,
+        );
+        let cx = mar.left + bdr.left + pad.left;
+        let cy = mar.top + bdr.top + pad.top;
+        pbox.dims.padding = pad;
+        pbox.dims.border = bdr;
+        pbox.dims.margin = mar;
+        pbox.dims.content = Rect {
+            x: cx,
+            y: cy,
+            width: content_w,
+            height: 0.0,
+        };
+        let auto_h = if text.is_empty() {
+            // Empty `content: ""` inline-block generates no line boxes and therefore
+            // no baseline (CSS 2.1 §10.8.1 / CSS Display 3).
+            0.0
+        } else {
+            let mut inner_atoms = Vec::new();
+            let text_style = ComputedStyle::inherit_from(pseudo);
+            text_atoms(ctx, owner, &text_style, text, None, content_w, &mut inner_atoms);
+            layout_inline_atoms(ctx, &mut pbox, owner, inner_atoms, cx, cy, content_w, None)
+        };
+        let aspect_h = if pseudo.height.is_auto()
+            && let Some(ar) = pseudo.aspect_ratio
+            && ar > 0.0
+            && content_w > 0.0
+        {
+            let raw_h = if pseudo.box_sizing == BoxSizing::BorderBox {
+                let bb_w = content_w + pad.horizontal() + bdr.horizontal();
+                ((bb_w / ar) - pad.vertical() - bdr.vertical()).max(0.0)
+            } else {
+                (content_w / ar).max(0.0)
+            };
+            Some(apply_explicit_height_constraints(
+                pseudo,
+                pos_cb.height,
+                &pad,
+                &bdr,
+                raw_h,
+            ))
+        } else {
+            None
+        };
+        let eff_auto_h = aspect_h.map_or(auto_h, |ah| ah.max(auto_h));
+        pbox.natural_height = Some(eff_auto_h);
+        pbox.dims.content.height = apply_explicit_height_constraints(
+            pseudo,
+            pos_cb.height,
+            &pad,
+            &bdr,
+            eff_auto_h,
+        );
+        atoms.push(InlineAtom::AtomicBox(pbox));
+        return;
+    }
+    let bg = if pseudo.display != Display::Contents && pseudo.background_color.a > 0 {
         Some(pseudo.background_color.to_rgba_array())
     } else {
         bg
@@ -87,13 +171,52 @@ fn text_atoms(
                 line_h: pseudo.line_height,
                 leading_space: 0.,
                 inline_bg: bg,
+                no_inline_box: false,
             });
         }
     } else {
         push_wrappable_words(
-            ctx, &text, owner, owner, pseudo, ascent, space, bg, width, atoms,
+            ctx, &text, owner, owner, pseudo, ascent, space, bg, width, false, atoms,
         );
     }
+}
+
+pub(super) fn layout_block_pseudo(
+    ctx: &mut LayoutSession<'_, '_>,
+    owner: NodeId,
+    pseudo: &ComputedStyle,
+    text: &str,
+    origin_x: f32,
+    origin_y: f32,
+    containing_w: f32,
+    pos_cb: Rect,
+    shrink_to_fit: Option<f32>,
+) -> LayoutNode {
+    let mut pbox = LayoutNode::new(None, pseudo.clone());
+    layout_box_internal(ctx, &mut pbox, origin_x, origin_y, containing_w, pos_cb, shrink_to_fit);
+    if !text.is_empty() && pbox.text_runs.is_empty() {
+        let mut atoms = Vec::new();
+        let text_style = ComputedStyle::inherit_from(pseudo);
+        let x = pbox.dims.content.x;
+        let y = pbox.dims.content.y;
+        let w = pbox.dims.content.width;
+        text_atoms(ctx, owner, &text_style, text, None, w, &mut atoms);
+        let h = layout_inline_atoms(ctx, &mut pbox, owner, atoms, x, y, w, None);
+        let eff_h = if pseudo.height.is_auto() && pseudo.aspect_ratio.is_some() {
+            h.max(pbox.dims.content.height)
+        } else {
+            h
+        };
+        pbox.natural_height = Some(eff_h);
+        pbox.dims.content.height = apply_explicit_height_constraints(
+            pseudo,
+            pos_cb.height,
+            &pbox.dims.padding,
+            &pbox.dims.border,
+            eff_h,
+        );
+    }
+    pbox
 }
 
 /// Pseudo-elements are first/last in DOM order and take part in flex
@@ -102,12 +225,14 @@ fn text_atoms(
 pub(super) fn flex_box(
     ctx: &mut LayoutSession<'_, '_>,
     parent: &LayoutNode,
-    item: FlexChild,
+    item: &FlexChild,
     outer_width: Option<f32>,
     containing_height: f32,
 ) -> LayoutNode {
-    let (pseudo, text) = item.generated(&parent.style).unwrap();
+    let (pseudo, text) = item.generated(ctx.styles, &parent.style).unwrap();
+    let owner = item.pseudo_owner().or(parent.dom_node).unwrap_or(NodeId(0));
     let mut style = pseudo.clone();
+    let text = text.to_owned();
     style.display = Display::Block;
     style.float = FloatMode::None;
     let cw = parent.dims.content.width;
@@ -116,7 +241,7 @@ pub(super) fn flex_box(
     let width = if let Some(outer) = outer_width {
         (outer - edges).max(0.)
     } else {
-        let natural = ctx.fonts.measure_style(&apply_text_transform(text, style.text_transform), &style);
+        let natural = ctx.fonts.measure_style(&apply_text_transform(&text, style.text_transform), &style);
         resolve_box_width(&style, cw, containing_height, &pad, &border, &mut margin, Some(natural + edges), IntrinsicWidths::default(), false)
     };
     let mut node = LayoutNode::new(None, style);
@@ -131,9 +256,8 @@ pub(super) fn flex_box(
         0.
     } else {
         let mut atoms = Vec::new();
-        let owner = parent.dom_node.unwrap();
         let text_style = ComputedStyle::inherit_from(&node.style);
-        text_atoms(ctx, owner, &text_style, text, None, width, &mut atoms);
+        text_atoms(ctx, owner, &text_style, &text, None, width, &mut atoms);
         layout_inline_atoms(ctx, &mut node, owner, atoms, x, y, width, None)
     };
     node.natural_height = Some(height);
@@ -141,6 +265,38 @@ pub(super) fn flex_box(
         &node.style, containing_height, &pad, &border, height,
     );
     node
+}
+
+pub(super) fn intrinsic_pseudo(
+    fonts: &mut FontSystem,
+    pseudo: &ComputedStyle,
+    text: &str,
+    flex: bool,
+    sum: &mut f32,
+    leading: &mut f32,
+    pending: &mut f32,
+) {
+    if pseudo.display.is_atomic_inline() {
+        let (pad, bdr, mar) = resolve_edges(pseudo, 0.0);
+        let edges = pad.horizontal() + bdr.horizontal() + mar.horizontal();
+        let w = if let Some(explicit) = pseudo.width.resolve(0.0) {
+            if pseudo.box_sizing == BoxSizing::BorderBox {
+                explicit.max(pad.horizontal() + bdr.horizontal()) + mar.horizontal()
+            } else {
+                explicit.max(0.0) + edges
+            }
+        } else {
+            let t = apply_text_transform(text, pseudo.text_transform);
+            fonts.measure_style(&t, pseudo) + edges
+        };
+        if *sum > 0.0 {
+            *sum += *pending;
+        }
+        *pending = 0.0;
+        *sum += w;
+    } else {
+        intrinsic_text(fonts, pseudo, text, flex, sum, leading, pending);
+    }
 }
 
 pub(super) fn intrinsic_text(

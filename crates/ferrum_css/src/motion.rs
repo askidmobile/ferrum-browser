@@ -195,6 +195,7 @@ pub enum Value {
     ClipPath(Option<ClipPath>),
     Transform(crate::transform::List),
     Hidden(bool),
+    Display(crate::Display),
 }
 fn mix(a: f32, b: f32, p: f32) -> f32 {
     a + (b - a) * p
@@ -490,6 +491,7 @@ impl Value {
             "filter" => Self::Filter(s.filters.clone()),
             "clip-path" => Self::ClipPath(s.clip_path.clone()),
             "visibility" => Self::Hidden(s.visibility_hidden),
+            "display" => Self::Display(s.display),
             "transform" | "translate" | "rotate" | "scale" => {
                 Self::Transform(s.transforms.get(name).clone())
             }
@@ -617,6 +619,7 @@ impl Value {
                 }
             }
             "visibility" => Self::Hidden(matches!(v, "hidden" | "collapse")),
+            "display" => Self::Display(crate::Display::parse(v)?),
             "transform" | "translate" | "rotate" | "scale" => {
                 Self::Transform(crate::transform::List::parse(name, v, ctx)?)
             }
@@ -697,6 +700,25 @@ impl Value {
             (Self::ClipPath(a), Self::ClipPath(b)) => Self::ClipPath(mix_clip_path(a, b, p)),
             (Self::Transform(a), Self::Transform(b)) => Self::Transform(a.interpolate(&b, p)),
             (Self::Hidden(x), Self::Hidden(y)) => Self::Hidden(x && y),
+            (Self::Display(a), Self::Display(b)) => {
+                if a == crate::Display::None && b != crate::Display::None {
+                    if p > 0.0 {
+                        Self::Display(b)
+                    } else {
+                        Self::Display(a)
+                    }
+                } else if a != crate::Display::None && b == crate::Display::None {
+                    if p < 1.0 {
+                        Self::Display(a)
+                    } else {
+                        Self::Display(b)
+                    }
+                } else if p < 0.5 {
+                    Self::Display(a)
+                } else {
+                    Self::Display(b)
+                }
+            }
             (x, y) => {
                 if p < 0.5 {
                     x
@@ -822,6 +844,7 @@ impl Value {
                 }
             },
             ("visibility", Self::Hidden(v)) => s.visibility_hidden = v,
+            ("display", Self::Display(d)) => s.display = d,
             (_, Self::Transform(list)) => s.transforms.set(name, list),
             (_, Self::Length(v)) => {
                 match name {
@@ -931,8 +954,11 @@ pub fn sample(
     let mut result = Vec::with_capacity(tracks.len());
     for (name, track) in tracks {
         let index = track.partition_point(|(o, _, _)| *o <= progress);
-        let needs_start = index == 0;
-        let needs_end = index == track.len() && track[index - 1].0 < 1.0;
+        let overshoot_before_zero =
+            index == 0 && track.first().is_some_and(|(o, _, _)| *o == 0.0);
+        let needs_start = index == 0 && !overshoot_before_zero;
+        let needs_end = (index == track.len() && track[index - 1].0 < 1.0)
+            || (overshoot_before_zero && track.len() == 1);
         let base = if needs_start || needs_end {
             match Value::read(name, style) {
                 Some(v) => Some(v),
@@ -943,10 +969,13 @@ pub fn sample(
         };
         let (start, a, easing) = if index > 0 {
             track[index - 1].clone()
+        } else if overshoot_before_zero {
+            track[0].clone()
         } else {
             (0., base.clone().unwrap(), "linear")
         };
-        let (end, b, _) = if let Some(next) = track.get(index) {
+        let next_idx = if overshoot_before_zero { 1 } else { index };
+        let (end, b, _) = if let Some(next) = track.get(next_idx) {
             next.clone()
         } else if let Some(base) = base {
             (1., base, "linear")
@@ -978,6 +1007,7 @@ pub struct Spec {
     pub name: String,
     pub timing: Timing,
     pub paused: bool,
+    pub allow_discrete: bool,
 }
 fn time(s: &str) -> Option<f64> {
     let seconds = if let Some(v) = s.strip_suffix("ms") {
@@ -1017,6 +1047,7 @@ fn shorthand(item: &str, transition: bool) -> Spec {
     let mut name_set = false;
     let mut fill_set = false;
     let mut paused = false;
+    let mut allow_discrete = false;
     let mut first = true;
     for token in crate::values::split_top_level_spaces(item) {
         let low = token.to_ascii_lowercase();
@@ -1051,6 +1082,10 @@ fn shorthand(item: &str, transition: bool) -> Spec {
             fill_set = true;
         } else if !transition && matches!(low.as_str(), "running" | "paused") {
             paused = low == "paused";
+        } else if transition && low == "allow-discrete" {
+            allow_discrete = true;
+        } else if transition && low == "normal" {
+            allow_discrete = false;
         } else if !matches!(low.as_str(), "allow-discrete" | "initial" | "unset" | "revert") {
             name = token;
             name_set = true;
@@ -1060,6 +1095,7 @@ fn shorthand(item: &str, transition: bool) -> Spec {
         name: name.trim_matches(['\'', '"']).into(),
         timing,
         paused,
+        allow_discrete,
     }
 }
 
@@ -1121,6 +1157,14 @@ impl List {
                         }
                     }
                     "-play-state" => spec.paused = value.eq_ignore_ascii_case("paused"),
+                    "-behavior" => {
+                        let low = value.to_ascii_lowercase();
+                        if low == "allow-discrete" {
+                            spec.allow_discrete = true;
+                        } else if low == "normal" {
+                            spec.allow_discrete = false;
+                        }
+                    }
                     "-fill-mode" => {
                         let low = value.to_ascii_lowercase();
                         if matches!(low.as_str(), "none" | "forwards" | "backwards" | "both") {
@@ -1166,6 +1210,7 @@ impl List {
                     "-direction" => spec.timing.direction.clone(),
                     "-fill-mode" => spec.timing.fill.clone(),
                     "-play-state" => if spec.paused { "paused" } else { "running" }.into(),
+                    "-behavior" => if spec.allow_discrete { "allow-discrete" } else { "normal" }.into(),
                     _ => String::new(),
                 })
                 .collect();
@@ -1232,6 +1277,13 @@ impl List {
                             "running".into()
                         }
                     }
+                    "-behavior" => {
+                        if v.eq_ignore_ascii_case("allow-discrete") {
+                            "allow-discrete".into()
+                        } else {
+                            "normal".into()
+                        }
+                    }
                     _ => v.clone(),
                 })
                 .collect();
@@ -1251,6 +1303,7 @@ impl List {
                     "-direction" => spec.timing.direction.clone(),
                     "-fill-mode" => spec.timing.fill.clone(),
                     "-play-state" => if spec.paused { "paused" } else { "running" }.into(),
+                    "-behavior" => if spec.allow_discrete { "allow-discrete" } else { "normal" }.into(),
                     _ => String::new(),
                 })
                 .collect();
@@ -1330,6 +1383,7 @@ impl Declarations {
                         "-direction" => "normal",
                         "-fill-mode" => "none",
                         "-play-state" => "running",
+                        "-behavior" => "normal",
                         _ => "",
                     };
                     if !default_val.is_empty() {
@@ -1382,6 +1436,7 @@ impl Declarations {
             "transition-duration" => (true, "-duration", "0s"),
             "transition-timing-function" => (true, "-timing-function", "ease"),
             "transition-delay" => (true, "-delay", "0s"),
+            "transition-behavior" => (true, "-behavior", "normal"),
             _ => return None,
         };
         let list = motion.map(|m| {
@@ -1822,5 +1877,70 @@ mod tests {
         assert_eq!(st.stroke, SvgPaint::CurrentColor);
         assert_eq!(st.fill.rgba(st.color), Some([128, 0, 128, 255]));
         assert_eq!(st.stroke.rgba(st.color), Some([128, 0, 128, 255]));
+    }
+
+    #[test]
+    fn discrete_display_interpolation_and_transition_behavior() {
+        use crate::Display;
+
+        // Non-none <-> non-none flips at 50%.
+        assert_eq!(
+            Value::Display(Display::Grid).interpolate(Value::Display(Display::Flex), 0.3),
+            Value::Display(Display::Grid)
+        );
+        assert_eq!(
+            Value::Display(Display::Grid).interpolate(Value::Display(Display::Flex), 0.5),
+            Value::Display(Display::Flex)
+        );
+        // Non-none -> none stays non-none until p >= 1.0.
+        assert_eq!(
+            Value::Display(Display::Flex).interpolate(Value::Display(Display::None), 0.7),
+            Value::Display(Display::Flex)
+        );
+        assert_eq!(
+            Value::Display(Display::Flex).interpolate(Value::Display(Display::None), 1.0),
+            Value::Display(Display::None)
+        );
+        // None -> non-none becomes non-none for any p > 0.0.
+        assert_eq!(
+            Value::Display(Display::None).interpolate(Value::Display(Display::Flex), 0.0),
+            Value::Display(Display::None)
+        );
+        assert_eq!(
+            Value::Display(Display::None).interpolate(Value::Display(Display::Flex), 0.3),
+            Value::Display(Display::Flex)
+        );
+
+        // Negative overshoot progress must sample the 0% keyframe, not the underlying style.
+        let mut st = ComputedStyle::default();
+        st.display = Display::Block;
+        let frames = vec![
+            Frame {
+                offset: 0.0,
+                easing: "linear".into(),
+                values: vec![("display".into(), "grid".into())],
+            },
+            Frame {
+                offset: 1.0,
+                easing: "linear".into(),
+                values: vec![("display".into(), "flex".into())],
+            },
+        ];
+        let sampled = sample(&frames, -0.3, &st, UnitContext::default(), Some("linear"));
+        assert_eq!(sampled, vec![("display".into(), Value::Display(Display::Grid))]);
+
+        // `transition-behavior: allow-discrete` parses via both shorthand and longhand.
+        let mut decl = Declarations::default();
+        decl.set("transition", "display 1s allow-discrete");
+        let t = decl.transitions();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].name, "display");
+        assert!(t[0].allow_discrete);
+        assert_eq!(
+            Declarations::computed_property(Some(&decl), "transition-behavior").as_deref(),
+            Some("allow-discrete")
+        );
+        decl.set("transition-behavior", "normal");
+        assert!(!decl.transitions()[0].allow_discrete);
     }
 }

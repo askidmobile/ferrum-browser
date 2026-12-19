@@ -549,7 +549,13 @@ impl Tab {
                 LengthVal::Auto | LengthVal::None => {
                     // Only a normal-flow block container fills its parent's
                     // width without shrink-to-fit sizing.
-                    if pstyle.display != Display::Block
+                    if !matches!(
+                        pstyle.display,
+                        Display::Block
+                            | Display::FlowRoot
+                            | Display::ListItem
+                            | Display::FlowRootListItem
+                    )
                         || pstyle.float != FloatMode::None
                         || matches!(pstyle.position, Position::Absolute | Position::Fixed)
                     {

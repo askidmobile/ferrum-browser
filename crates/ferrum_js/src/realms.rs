@@ -2352,6 +2352,9 @@ fn create_child_realm(
         rt.set_prop_raw(doc_obj, "defaultView", JsVal::Object(global_obj));
         if initial_html.is_some() {
             rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
+        } else {
+            // HTML §7.5.2: the initial `about:blank` document is always in no-quirks mode.
+            rt.set_prop_raw(doc_obj, "compatMode", JsVal::str("CSS1Compat"));
         }
     }
 

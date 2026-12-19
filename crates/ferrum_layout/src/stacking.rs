@@ -11,6 +11,7 @@ pub(crate) enum Phase {
     Box,
     Replaced,
     Text,
+    Outline,
     Scrollbar,
 }
 #[derive(Debug, Clone, Copy)]
@@ -187,12 +188,7 @@ impl Planner<'_> {
             Some((outer, layer))
         } else if !item && style.float != FloatMode::None {
             Some((flow, Layer::Float))
-        } else if item
-            || matches!(
-                style.display,
-                Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
-            )
-        {
+        } else if item || style.display.is_inline_outside() {
             Some((flow, Layer::Inline))
         } else {
             None
@@ -207,7 +203,10 @@ impl Planner<'_> {
             && node.dom_node.is_some()
             && node.children.is_empty()
             && node.natural_height.is_none()
-            && matches!(style.display, Display::Block | Display::ListItem);
+            && matches!(
+                style.display,
+                Display::Block | Display::FlowRoot | Display::ListItem | Display::FlowRootListItem
+            );
 
         self.static_nodes.push(StaticNode {
             parent,
@@ -253,6 +252,11 @@ impl Planner<'_> {
             if node.list_marker.is_some() {
                 mt = mt.max(32.0);
                 mb = mb.max(32.0);
+            }
+            if style.outline_visible && style.outline_width > 0.0 {
+                let oe = style.outline_width + style.outline_offset.max(0.0) + 2.0;
+                mt = mt.max(oe);
+                mb = mb.max(oe);
             }
             for sh_spec in &style.box_shadows {
                 if !sh_spec.inset {
@@ -341,6 +345,9 @@ impl Planner<'_> {
             }
             border_box.into()
         };
+        if style.outline_visible && style.outline_width > 0. {
+            self.paint(flow, index, Phase::Outline, Layer::Inline);
+        }
         if let Some(first) = scroll_after {
             self.static_nodes[index].scroll_limits = (
                 node.horizontal_scroll_limit(extent),
@@ -2265,5 +2272,151 @@ mod tests {
             }
         }
         assert!(tree.client_boxes_for(scroll, &axes, &[]).is_empty());
+    }
+
+    #[test]
+    fn outline_offscreen_layer_not_clipped_and_paints_over_child_content() {
+        let html = r#"<!doctype html><html><body style="margin:0;background:#fff">
+            <div id="layer" style="margin:20px;width:40px;height:40px;background:#00f;opacity:0.5;outline:10px solid #0f0"></div>
+            <div id="parent" style="margin:20px;width:60px;height:40px;outline:6px solid #00ff00;outline-offset:-6px">
+                <div style="width:60px;height:40px;background:#ff0000"></div>
+            </div>
+            <div id="host" style="display:contents"></div>
+        </body></html>"#;
+        let css = r#"
+            #host::after { content: "x"; position: absolute; left: 10px; top: 150px; width: 20px; height: 20px; background: #0000ff; }
+        "#;
+        let images = HashMap::new();
+        let (_, _, painter) = render_scene(html, css, &images, 200, 200);
+        // 1. Offscreen opacity layer outline outside border-box (at x=15, y=40 -> 5px outside left edge x=20).
+        let (r, g, b) = rgb_at(&painter, 15, 40);
+        assert!(g > 200 && r < 180 && b < 180, "opacity layer outline was clipped: rgb=({r},{g},{b})");
+        // 2. Parent's negative-offset outline paints ON TOP of child's red background (at x=23, y=100).
+        assert_eq!(rgb_at(&painter, 23, 100), (0, 255, 0));
+        // 3. `display: contents` element still generates out-of-flow `::after` box (at x=15, y=155).
+        assert_eq!(rgb_at(&painter, 15, 155), (0, 0, 255));
+    }
+
+    #[test]
+    fn first_line_rewraps_and_updates_line_height_and_flattened_float_pseudo_floats() {
+        // 1. Enlarged `::first-line` must re-wrap overflow words onto line 1 with base style
+        //    and advance line 1's Y coordinate below line 0's enlarged height (zero overlap).
+        let html = r#"<!doctype html><html><body style="margin:0">
+            <div id="fl" style="width:90px;font-size:16px;line-height:20px">alpha beta gamma</div>
+            <div id="wrap" style="width:200px"><span id="dc" style="display:contents"></span><span id="beside">hello</span></div>
+        </body></html>"#;
+        let css = r#"
+            #fl::first-line { font-size: 36px; line-height: 44px; letter-spacing: 6px; }
+            #dc::before { content: ""; display: block; float: left; width: 50px; height: 50px; background: #00aa00; }
+        "#;
+        let images = HashMap::new();
+        let (doc, tree, _) = render_scene(html, css, &images, 300, 300);
+
+        fn find_node(
+            n: &crate::LayoutNode,
+            id: ferrum_html::NodeId,
+        ) -> Option<&crate::LayoutNode> {
+            if n.dom_node == Some(id) {
+                return Some(n);
+            }
+            n.children.iter().find_map(|c| find_node(c, id))
+        }
+
+        let fl_id = doc.get_element_by_id("fl").unwrap();
+        let fl_node = find_node(&tree.root, fl_id).unwrap();
+        assert!(fl_node.text_runs.len() >= 2, "expected multiple runs in #fl");
+        let first_y = fl_node.text_runs[0].rect.y;
+        assert!((fl_node.text_runs[0].style.font_size - 36.0).abs() < 0.1);
+        let wrapped = fl_node
+            .text_runs
+            .iter()
+            .find(|r| r.rect.y > first_y + 1.0)
+            .expect("enlarged ::first-line must wrap remaining words onto a second line");
+        assert!(
+            (wrapped.style.font_size - 16.0).abs() < 0.1,
+            "wrapped line 1 must revert to base font-size 16px, got {}",
+            wrapped.style.font_size
+        );
+        assert!(
+            wrapped.rect.y >= first_y + 40.0,
+            "line 1 y={} must clear enlarged line 0 (y={} + ~44px)",
+            wrapped.rect.y,
+            first_y
+        );
+
+        // 2. Flattened floating `::before` on `display: contents` must place following text
+        //    alongside the 50px float rather than pushing it below y=50px.
+        let wrap_id = doc.get_element_by_id("wrap").unwrap();
+        let wrap_node = find_node(&tree.root, wrap_id).unwrap();
+        let run = wrap_node
+            .text_runs
+            .iter()
+            .find(|r| r.text.contains("hello"))
+            .expect("expected 'hello' run inside #wrap");
+        assert!(
+            run.rect.x >= wrap_node.dims.content.x + 49.0,
+            "expected 'hello' beside 50px float, got x={} (wrap.x={})",
+            run.rect.x,
+            wrap_node.dims.content.x
+        );
+        assert!(
+            run.rect.y < wrap_node.dims.content.y + 20.0,
+            "expected 'hello' on top line beside float, got y={} (wrap.y={})",
+            run.rect.y,
+            wrap_node.dims.content.y
+        );
+    }
+
+    #[test]
+    fn first_line_not_repeated_after_block_child_and_atomic_pseudo_keeps_aspect_ratio() {
+        let html = r#"<!doctype html><html><body style="margin:0;background:#fff">
+            <div id="p" style="font-size:16px;color:#000">before<div>middle</div>after</div>
+            <div id="sq"></div>
+        </body></html>"#;
+        let css = r#"
+            #p::first-line { color: #ff0000; font-size: 30px; }
+            #p::first-letter { font-size: 40px; }
+            #sq::before { content: ""; display: inline-block; width: 40px; aspect-ratio: 1; background: #ff0000; }
+        "#;
+        let images = HashMap::new();
+        let (doc, tree, painter) = render_scene(html, css, &images, 200, 200);
+
+        fn find_node(
+            n: &crate::LayoutNode,
+            id: ferrum_html::NodeId,
+        ) -> Option<&crate::LayoutNode> {
+            if n.dom_node == Some(id) {
+                return Some(n);
+            }
+            n.children.iter().find_map(|c| find_node(c, id))
+        }
+
+        let p_node = find_node(&tree.root, doc.get_element_by_id("p").unwrap()).unwrap();
+        let before_first = p_node
+            .text_runs
+            .iter()
+            .find(|r| r.text == "b")
+            .expect("expected 'b' ::first-letter run");
+        let after_run = p_node
+            .text_runs
+            .iter()
+            .find(|r| r.text == "after")
+            .expect("expected intact 'after' run (not split by ::first-letter)");
+        assert!((before_first.style.font_size - 40.0).abs() < 0.1);
+        assert!(
+            (after_run.style.font_size - 16.0).abs() < 0.1,
+            "after-block batch must not inherit ::first-line font-size 30px, got {}",
+            after_run.style.font_size
+        );
+        assert_eq!(after_run.style.color, ferrum_css::CssColor::rgb(0, 0, 0));
+
+        // Atomic `inline-block` pseudo-element with `width: 40px; aspect-ratio: 1` must be 40x40 red.
+        let sq_node = find_node(&tree.root, doc.get_element_by_id("sq").unwrap()).unwrap();
+        let pb = sq_node.children.first().expect("expected ::before atomic box");
+        assert!((pb.dims.content.width - 40.0).abs() < 0.1);
+        assert!((pb.dims.content.height - 40.0).abs() < 0.1);
+        let px_x = (pb.dims.content.x + 20.0) as usize;
+        let px_y = (pb.dims.content.y + 20.0) as usize;
+        assert_eq!(rgb_at(&painter, px_x, px_y), (255, 0, 0));
     }
 }
