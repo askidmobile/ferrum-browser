@@ -1629,43 +1629,24 @@ pub(super) fn install(rt: &mut JsRuntime) {
         |rt, this, args| {
             let id = require_param(rt, &this)?;
             let value = read_finite_arg(rt, args, 0, "value")?;
-            let (ctx_id, inside_curve) = {
-                let p = &rt.web_audio.params[&id];
-                let current_time = rt
-                    .web_audio
-                    .contexts
-                    .get(&p.ctx)
-                    .map_or(0.0, |c| c.current_time);
-                let inside = p.events.iter().any(|ev| match *ev {
-                    ParamEvent::SetValueCurve {
-                        start_time,
-                        duration,
-                        cancel_time,
-                        ..
-                    } => {
-                        let eff_end = curve_effective_end(start_time, duration, cancel_time);
-                        start_time <= current_time && current_time < eff_end
-                    }
-                    _ => false,
-                });
-                (p.ctx, inside)
-            };
+            let ctx_id = rt.web_audio.params[&id].ctx;
             let current_time = rt
                 .web_audio
                 .contexts
                 .get(&ctx_id)
                 .map_or(0.0, |c| c.current_time);
+            // Per W3C Web Audio `#dom-audioparam-value`, setting `.value` has the
+            // effect of `setValueAtTime(value, currentTime)` and propagates any
+            // validation error (such as `NotSupportedError` during an active curve).
+            insert_param_event(
+                rt,
+                id,
+                ParamEvent::SetValue {
+                    time: current_time,
+                    value,
+                },
+            )?;
             rt.web_audio.params.get_mut(&id).unwrap().value = value;
-            if !inside_curve {
-                insert_param_event(
-                    rt,
-                    id,
-                    ParamEvent::SetValue {
-                        time: current_time,
-                        value,
-                    },
-                )?;
-            }
             Ok(JsVal::Undefined)
         },
     );

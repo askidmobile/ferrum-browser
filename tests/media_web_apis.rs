@@ -2245,11 +2245,13 @@ fn offline_audio_param_rejects_overlapping_value_curve_automation() {
         }
         var ctx = new OfflineAudioContext(1, 3000, 3000);
 
-        // 1. Existing curve [0, 1) rejects events inside [0, 1) and overlapping curves,
-        //    but allows events/curves starting right at 1.0.
+        // 1. Existing curve [0, 1) rejects `.value` assignment at currentTime=0,
+        //    events inside [0, 1), and overlapping curves, while allowing events/curves at 1.0.
         var g1 = ctx.createGain();
         g1.gain.setValueCurveAtTime([0, 1], 0, 1);
         window.__r14a = [
+            errName(() => { g1.gain.value = 0.5; }),
+            g1.gain.value === 0 ? 'kept0' : 'mutated',
             errName(() => g1.gain.setValueAtTime(0, 0)),
             errName(() => g1.gain.setValueAtTime(0, 0.5)),
             errName(() => g1.gain.linearRampToValueAtTime(0.5, 0.5)),
@@ -2272,20 +2274,32 @@ fn offline_audio_param_rejects_overlapping_value_curve_automation() {
         ].join('|');
 
         // 3. After cancelAndHoldAtTime(0.5) truncates [0, 1) -> [0, 0.5), events inside [0, 0.5)
-        //    still throw NotSupportedError, while events at >= 0.5 succeed.
+        //    still throw NotSupportedError, while events at >= 0.5 succeed; after cancelScheduledValues(0),
+        //    `.value` assignment succeeds too.
         var g3 = ctx.createGain();
         g3.gain.setValueCurveAtTime([0, 1], 0, 1);
         g3.gain.cancelAndHoldAtTime(0.5);
+        var valBeforeCancel = errName(() => { g3.gain.value = 0.75; });
+        g3.gain.cancelScheduledValues(0);
+        var valAfterCancel = errName(() => { g3.gain.value = 0.75; });
         window.__r14c = [
-            errName(() => g3.gain.setValueAtTime(0, 0.25)),
-            errName(() => g3.gain.setValueAtTime(0.2, 0.5)),
-            errName(() => g3.gain.linearRampToValueAtTime(0.8, 0.75))
+            valBeforeCancel,
+            valAfterCancel,
+            g3.gain.value === 0.75 ? 'set075' : 'wrong'
+        ].join('|');
+        var g4 = ctx.createGain();
+        g4.gain.setValueCurveAtTime([0, 1], 0, 1);
+        g4.gain.cancelAndHoldAtTime(0.5);
+        window.__r14d = [
+            errName(() => g4.gain.setValueAtTime(0, 0.25)),
+            errName(() => g4.gain.setValueAtTime(0.2, 0.5)),
+            errName(() => g4.gain.linearRampToValueAtTime(0.8, 0.75))
         ].join('|');
         "#,
     );
     assert_eq!(
         eval(&mut rt, "window.__r14a"),
-        "NotSupportedError|NotSupportedError|NotSupportedError|NotSupportedError|NotSupportedError|NotSupportedError|NotSupportedError|ok|ok"
+        "NotSupportedError|kept0|NotSupportedError|NotSupportedError|NotSupportedError|NotSupportedError|NotSupportedError|NotSupportedError|NotSupportedError|ok|ok"
     );
     assert_eq!(
         eval(&mut rt, "window.__r14b"),
@@ -2293,6 +2307,10 @@ fn offline_audio_param_rejects_overlapping_value_curve_automation() {
     );
     assert_eq!(
         eval(&mut rt, "window.__r14c"),
+        "NotSupportedError|ok|set075"
+    );
+    assert_eq!(
+        eval(&mut rt, "window.__r14d"),
         "NotSupportedError|ok|ok"
     );
 }
