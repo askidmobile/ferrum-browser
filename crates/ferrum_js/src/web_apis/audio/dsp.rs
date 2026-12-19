@@ -1437,15 +1437,30 @@ fn biquad_coeffs(
             if f >= nyquist {
                 return (1.0, 0.0, 0.0, 0.0, 0.0);
             }
-            let alpha = sin_w / (2.0 * 10.0_f64.powf(q / 20.0));
-            (
-                (1.0 - cos_w) * 0.5,
-                1.0 - cos_w,
-                (1.0 - cos_w) * 0.5,
-                1.0 + alpha,
-                -2.0 * cos_w,
-                1.0 - alpha,
-            )
+            if q < 0.0 {
+                // Multiply numerator and denominator by `2 * g` (`g = 10^(q/20) in [0, 1)`)
+                // so large negative `q` (where `g -> 0`) smoothly reaches `(0, 0, 0, 0, -1)`
+                // without `alpha = sin_w / (2 * g)` overflowing to `Inf` / `NaN`.
+                let g = 10.0_f64.powf(q / 20.0);
+                (
+                    g * (1.0 - cos_w),
+                    2.0 * g * (1.0 - cos_w),
+                    g * (1.0 - cos_w),
+                    2.0 * g + sin_w,
+                    -4.0 * g * cos_w,
+                    2.0 * g - sin_w,
+                )
+            } else {
+                let alpha = 0.5 * sin_w * 10.0_f64.powf(-q / 20.0);
+                (
+                    (1.0 - cos_w) * 0.5,
+                    1.0 - cos_w,
+                    (1.0 - cos_w) * 0.5,
+                    1.0 + alpha,
+                    -2.0 * cos_w,
+                    1.0 - alpha,
+                )
+            }
         }
         FilterType::Highpass => {
             if f <= 0.0 {
@@ -1454,22 +1469,43 @@ fn biquad_coeffs(
             if f >= nyquist {
                 return (0.0, 0.0, 0.0, 0.0, 0.0);
             }
-            let alpha = sin_w / (2.0 * 10.0_f64.powf(q / 20.0));
-            (
-                (1.0 + cos_w) * 0.5,
-                -(1.0 + cos_w),
-                (1.0 + cos_w) * 0.5,
-                1.0 + alpha,
-                -2.0 * cos_w,
-                1.0 - alpha,
-            )
+            if q < 0.0 {
+                let g = 10.0_f64.powf(q / 20.0);
+                (
+                    g * (1.0 + cos_w),
+                    -2.0 * g * (1.0 + cos_w),
+                    g * (1.0 + cos_w),
+                    2.0 * g + sin_w,
+                    -4.0 * g * cos_w,
+                    2.0 * g - sin_w,
+                )
+            } else {
+                let alpha = 0.5 * sin_w * 10.0_f64.powf(-q / 20.0);
+                (
+                    (1.0 + cos_w) * 0.5,
+                    -(1.0 + cos_w),
+                    (1.0 + cos_w) * 0.5,
+                    1.0 + alpha,
+                    -2.0 * cos_w,
+                    1.0 - alpha,
+                )
+            }
         }
         FilterType::Bandpass => {
+            if f <= 0.0 || f >= nyquist {
+                return (0.0, 0.0, 0.0, 0.0, 0.0);
+            }
             let q = q.max(1e-6);
             let alpha = sin_w / (2.0 * q);
             (alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos_w, 1.0 - alpha)
         }
         FilterType::Lowshelf => {
+            if f <= 0.0 {
+                return (1.0, 0.0, 0.0, 0.0, 0.0);
+            }
+            if f >= nyquist {
+                return (a_lin * a_lin, 0.0, 0.0, 0.0, 0.0);
+            }
             let alpha = sin_w * 0.5 * 2.0_f64.sqrt();
             let two_sqrt_a_alpha = 2.0 * a_lin.sqrt() * alpha;
             (
@@ -1482,6 +1518,12 @@ fn biquad_coeffs(
             )
         }
         FilterType::Highshelf => {
+            if f <= 0.0 {
+                return (a_lin * a_lin, 0.0, 0.0, 0.0, 0.0);
+            }
+            if f >= nyquist {
+                return (1.0, 0.0, 0.0, 0.0, 0.0);
+            }
             let alpha = sin_w * 0.5 * 2.0_f64.sqrt();
             let two_sqrt_a_alpha = 2.0 * a_lin.sqrt() * alpha;
             (
@@ -1494,6 +1536,9 @@ fn biquad_coeffs(
             )
         }
         FilterType::Peaking => {
+            if f <= 0.0 || f >= nyquist {
+                return (1.0, 0.0, 0.0, 0.0, 0.0);
+            }
             let q = q.max(1e-6);
             let alpha = sin_w / (2.0 * q);
             (
@@ -1506,6 +1551,9 @@ fn biquad_coeffs(
             )
         }
         FilterType::Notch => {
+            if f <= 0.0 || f >= nyquist {
+                return (1.0, 0.0, 0.0, 0.0, 0.0);
+            }
             let q = q.max(1e-6);
             let alpha = sin_w / (2.0 * q);
             (
@@ -1518,6 +1566,9 @@ fn biquad_coeffs(
             )
         }
         FilterType::Allpass => {
+            if f <= 0.0 || f >= nyquist {
+                return (1.0, 0.0, 0.0, 0.0, 0.0);
+            }
             let q = q.max(1e-6);
             let alpha = sin_w / (2.0 * q);
             (
@@ -1530,10 +1581,19 @@ fn biquad_coeffs(
             )
         }
     };
-    if a0.abs() < 1e-12 {
-        (1.0, 0.0, 0.0, 0.0, 0.0)
+    if !a0.is_finite() || a0 == 0.0 {
+        return (1.0, 0.0, 0.0, 0.0, 0.0);
+    }
+    let out = (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
+    if out.0.is_finite()
+        && out.1.is_finite()
+        && out.2.is_finite()
+        && out.3.is_finite()
+        && out.4.is_finite()
+    {
+        out
     } else {
-        (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+        (1.0, 0.0, 0.0, 0.0, 0.0)
     }
 }
 

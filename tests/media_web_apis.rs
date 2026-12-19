@@ -3004,7 +3004,26 @@ fn offline_audio_biquad_gain_uses_w3c_nominal_range() {
                 };
             });
         }
-        // Extreme negative peaking gain (-20000 dB) must stay finite (no Inf/NaN).
+        // Extreme negative peaking gain (-20000 dB) and extreme negative/positive Q
+        // (-10000 / +10000) on lowpass & highpass must all remain finite (zero NaN/Inf).
+        function renderOscFilter(type, qVal) {
+            var c = new OfflineAudioContext(1, 256, 48000);
+            var osc = c.createOscillator();
+            osc.frequency.value = 440;
+            var flt = c.createBiquadFilter();
+            flt.type = type;
+            flt.frequency.value = 350;
+            flt.Q.value = qVal;
+            osc.connect(flt).connect(c.destination);
+            osc.start(0);
+            return c.startRendering().then(function(out) {
+                var d = out.getChannelData(0);
+                for (var i = 0; i < d.length; i++) {
+                    if (!Number.isFinite(d[i])) return false;
+                }
+                return true;
+            });
+        }
         var ctxPeak = new OfflineAudioContext(1, 64, 48000);
         var bufP = ctxPeak.createBuffer(1, 64, 48000);
         bufP.getChannelData(0).fill(1.0);
@@ -3020,7 +3039,11 @@ fn offline_audio_biquad_gain_uses_w3c_nominal_range() {
         Promise.all([
             renderLowshelf(-60),
             renderLowshelf(60),
-            ctxPeak.startRendering()
+            ctxPeak.startRendering(),
+            renderOscFilter('lowpass', -10000),
+            renderOscFilter('highpass', -10000),
+            renderOscFilter('lowpass', 10000),
+            renderOscFilter('highpass', 10000)
         ]).then(function(res) {
             var rNeg = res[0], rPos = res[1], pOut = res[2].getChannelData(0);
             var peakAllFinite = true;
@@ -3032,11 +3055,15 @@ fn offline_audio_biquad_gain_uses_w3c_nominal_range() {
                 rNeg.maxV > 1541.2 && rNeg.maxV < 1541.3,
                 Math.abs(rNeg.tail - 0.001) < 1e-4,
                 Math.abs(rPos.tail - 1000.0) < 1.0,
-                peakAllFinite
+                peakAllFinite,
+                res[3], res[4], res[5], res[6]
             ].join('|');
         });
         "#,
     );
     rt.drain_microtasks();
-    assert_eq!(eval(&mut rt, "window.__r28.res"), "true|true|true|true|true");
+    assert_eq!(
+        eval(&mut rt, "window.__r28.res"),
+        "true|true|true|true|true|true|true|true|true"
+    );
 }
