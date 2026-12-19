@@ -1161,26 +1161,83 @@ fn snapshot_buffer(rt: &JsRuntime, buf_id: ObjId) -> Option<BufferSnapshot> {
     })
 }
 
-/// Acquires immutable playback contents for `buf_id` per W3C Web Audio §1.25.2.
-/// Shares an `Arc<BufferSnapshot>` across sources started from identical unmodified
-/// buffer contents so repeated starts on a shared buffer do not duplicate memory.
+fn alloc_channel_arrays_from_snapshot(
+    rt: &mut JsRuntime,
+    buf_realm: u16,
+    snap: &BufferSnapshot,
+) -> Vec<ObjId> {
+    rt.with_realm(buf_realm, |rt| {
+        let f32_proto = rt
+            .dom_interfaces
+            .get("Float32Array")
+            .copied()
+            .unwrap_or(rt.typed_array_proto);
+        let mut out = Vec::with_capacity(snap.channels.len());
+        for samples in &snap.channels {
+            let mut bytes = vec![0u8; samples.len() * 4];
+            for (slot, &sample) in bytes.chunks_exact_mut(4).zip(samples.iter()) {
+                slot.copy_from_slice(&sample.to_le_bytes());
+            }
+            let ta = rt.alloc_obj(
+                Some(f32_proto),
+                ObjectKind::TypedArray {
+                    kind: TypedKind::Float32,
+                    view: BufferView::fixed(bytes),
+                },
+            );
+            out.push(ta);
+        }
+        out
+    })
+}
+
+/// Acquires immutable playback contents for `buf_id` per W3C Web Audio §1.25.2
+/// (`#acquire-the-content`): detaches any previously exposed `getChannelData()`
+/// channel views, attaches fresh replacement storage copied from the snapshot,
+/// and shares an `Arc<BufferSnapshot>` across unmodified acquisitions.
 fn acquire_buffer_snapshot(rt: &mut JsRuntime, buf_id: ObjId) -> Option<Arc<BufferSnapshot>> {
-    let existing = {
+    let (existing, exposed, old_channels) = {
         let data = rt.web_audio.buffers.get(&buf_id)?;
-        data.cached_snapshot
-            .as_ref()
-            .map(|snap| (Arc::clone(snap), data.exposed_channel_data))
+        (
+            data.cached_snapshot.as_ref().map(Arc::clone),
+            data.exposed_channel_data,
+            data.channels.clone(),
+        )
     };
-    if let Some((snap, exposed)) = existing
-        && (!exposed || buffer_matches_snapshot(rt, buf_id, &snap))
+    if !exposed
+        && let Some(snap) = existing
     {
         return Some(snap);
     }
-    let fresh = Arc::new(snapshot_buffer(rt, buf_id)?);
-    if let Some(data) = rt.web_audio.buffers.get_mut(&buf_id) {
-        data.cached_snapshot = Some(Arc::clone(&fresh));
+    let snap = match existing {
+        Some(prev) if buffer_matches_snapshot(rt, buf_id, &prev) => prev,
+        _ => Arc::new(snapshot_buffer(rt, buf_id)?),
+    };
+    if exposed {
+        let buf_realm = rt.heap[buf_id.0].realm;
+        for &old_ta in &old_channels {
+            let storage = match &rt.heap[old_ta.0].kind {
+                ObjectKind::TypedArray { view, .. } => Some(view.buffer.clone()),
+                _ => None,
+            };
+            if let Some(storage) = storage {
+                let ta_realm = rt.heap[old_ta.0].realm;
+                let ab_id = rt.with_realm(ta_realm, |rt| {
+                    rt.alloc_obj(None, ObjectKind::ArrayBuffer(storage))
+                });
+                rt.detach_array_buffer(ab_id);
+            }
+        }
+        let replacement = alloc_channel_arrays_from_snapshot(rt, buf_realm, &snap);
+        if let Some(data) = rt.web_audio.buffers.get_mut(&buf_id) {
+            data.channels = replacement;
+            data.exposed_channel_data = false;
+            data.cached_snapshot = Some(Arc::clone(&snap));
+        }
+    } else if let Some(data) = rt.web_audio.buffers.get_mut(&buf_id) {
+        data.cached_snapshot = Some(Arc::clone(&snap));
     }
-    Some(fresh)
+    Some(snap)
 }
 
 fn read_prop_string(rt: &JsRuntime, id: ObjId, key: &str, default: &str) -> String {

@@ -1524,10 +1524,13 @@ fn offline_audio_same_time_ramps_krate_quanta_and_buffer_acquisition() {
             errName(() => { compK.ratio.automationRate = 'a-rate'; })
         ].join('|');
 
-        // 3. Buffer content acquisition at start():
+        // 3. Buffer content acquisition at start() per W3C `#acquire-the-content`:
         //    - copyToChannel(zeros) after start() must NOT alter already-started source.
-        //    - Direct Float32Array mutation via getChannelData() after start() must NOT alter it either.
-        //    - Second source started after mutation sees the mutated values.
+        //    - Starting a source after `getChannelData()` detaches the previously exposed
+        //      Float32Array and attaches replacement storage, so writes through the old view
+        //      do NOT alter either the first source or a second source started afterward.
+        //    - Fetching a fresh `getChannelData()` view returns the new replacement storage,
+        //      and mutating that new view affects only subsequently started sources.
         var ctxAcq = new OfflineAudioContext(1, 8, 3000);
         var acqBuf1 = ctxAcq.createBuffer(1, 8, 3000);
         acqBuf1.copyToChannel(new Float32Array(8).fill(1.0), 0);
@@ -1538,18 +1541,37 @@ fn offline_audio_same_time_ramps_krate_quanta_and_buffer_acquisition() {
         acqBuf1.copyToChannel(new Float32Array(8).fill(0.0), 0);
 
         var acqBuf2 = ctxAcq.createBuffer(1, 8, 3000);
-        var ch2 = acqBuf2.getChannelData(0);
-        ch2.fill(0.5);
+        var ch2Old = acqBuf2.getChannelData(0);
+        var ch2OldBuf = ch2Old.buffer;
+        ch2Old.fill(0.5);
         var sAcq2 = ctxAcq.createBufferSource();
         sAcq2.buffer = acqBuf2;
         sAcq2.connect(ctxAcq.destination);
         sAcq2.start(0);
-        ch2.fill(0.25);
+        // Old view is now detached; .fill() throws TypeError and indexed writes are no-ops,
+        // so neither alters acqBuf2 for sAcq3.
+        var oldDetached = ch2Old.length === 0
+            && ch2OldBuf.detached === true
+            && errName(() => ch2Old.fill(0.25)) === 'TypeError';
+        ch2Old[0] = 99;
         var sAcq3 = ctxAcq.createBufferSource();
         sAcq3.buffer = acqBuf2;
         sAcq3.connect(ctxAcq.destination);
         sAcq3.start(0);
-        ch2.fill(0.0);
+
+        // Fresh getChannelData(0) returns new attached replacement storage with 0.5.
+        var ch2New = acqBuf2.getChannelData(0);
+        var freshReplaced = ch2New !== ch2Old
+            && ch2New instanceof Float32Array
+            && ch2New.length === 8
+            && ch2New[0] === 0.5
+            && acqBuf2.getChannelData(0) === ch2New;
+        ch2New.fill(0.25);
+        var sAcq4 = ctxAcq.createBufferSource();
+        sAcq4.buffer = acqBuf2;
+        sAcq4.connect(ctxAcq.destination);
+        sAcq4.start(0);
+        var newDetachedAfter4 = ch2New.length === 0 && ch2New.buffer.detached === true;
 
         // Also check AudioBufferSourceNode.buffer setter validation.
         r6.bufSetterErr = [
@@ -1559,10 +1581,13 @@ fn offline_audio_same_time_ramps_krate_quanta_and_buffer_acquisition() {
 
         ctxAcq.startRendering().then(function(out) {
             var d = out.getChannelData(0);
-            // sAcq1 (1.0) + sAcq2 (0.5) + sAcq3 (0.25) = 1.75
+            // sAcq1 (1.0) + sAcq2 (0.5) + sAcq3 (0.5) + sAcq4 (0.25) = 2.25
             r6.acquired = [
-                Math.abs(d[0] - 1.75) < 1e-5,
-                Math.abs(d[7] - 1.75) < 1e-5
+                oldDetached,
+                freshReplaced,
+                newDetachedAfter4,
+                Math.abs(d[0] - 2.25) < 1e-5,
+                Math.abs(d[7] - 2.25) < 1e-5
             ].join('|');
         });
         "#,
@@ -1580,7 +1605,7 @@ fn offline_audio_same_time_ramps_krate_quanta_and_buffer_acquisition() {
         "k-rate|k-rate|k-rate|a-rate|k-rate|InvalidStateError|InvalidStateError"
     );
     assert_eq!(eval(&mut rt, "r6.bufSetterErr"), "InvalidStateError|TypeError");
-    assert_eq!(eval(&mut rt, "r6.acquired"), "true|true");
+    assert_eq!(eval(&mut rt, "r6.acquired"), "true|true|true|true|true");
 }
 
 #[test]
