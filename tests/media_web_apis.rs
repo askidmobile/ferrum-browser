@@ -443,8 +443,8 @@ fn offline_audio_context_and_float32_audio_buffer_lifecycle() {
                 ch0Data !== ch1Data,
                 completeEvents.length,
                 allFinite,
-                maxAbs0 > 0.001 && maxAbs0 < 0.1,
-                maxAbs1 > 0.001 && maxAbs1 < 0.1,
+                maxAbs0 > 0.01 && maxAbs0 < 0.5,
+                maxAbs1 > 0.01 && maxAbs1 < 0.5,
                 comp.reduction < -20
             ].join('|');
         });
@@ -2274,4 +2274,86 @@ fn offline_audio_param_rejects_overlapping_value_curve_automation() {
         eval(&mut rt, "window.__r14c"),
         "NotSupportedError|ok|ok"
     );
+}
+
+#[test]
+fn offline_audio_reverse_loop_past_end_stop_before_start_and_compressor_makeup() {
+    let mut rt = page("https://audio.example/r15");
+    eval(
+        &mut rt,
+        r#"
+        window.__r15 = {};
+        function errName(fn) {
+            try { fn(); return 'ok'; } catch (e) { return e.name; }
+        }
+
+        // 1. Reverse looping source starting past loopEnd plays backward into the loop.
+        var cRev = new OfflineAudioContext(1, 8, 3000);
+        var revBuf = cRev.createBuffer(1, 5, 3000);
+        revBuf.getChannelData(0).set([9, 1, 2, 7, 8]);
+        var revSrc = cRev.createBufferSource();
+        revSrc.buffer = revBuf;
+        revSrc.loop = true;
+        revSrc.loopStart = 1 / 3000;
+        revSrc.loopEnd = 3 / 3000;
+        revSrc.playbackRate.value = -1;
+        revSrc.connect(cRev.destination);
+        revSrc.start(0, 4 / 3000);
+        cRev.startRendering().then(function(out) {
+            window.__r15.revPastEnd = Array.from(out.getChannelData(0)).map(x => Math.round(x)).join(',');
+        });
+
+        // 2. Calling stop() before start() throws InvalidStateError without mutating stop_time.
+        var cStop = new OfflineAudioContext(1, 32, 3000);
+        var bStop = cStop.createBuffer(1, 32, 3000);
+        bStop.getChannelData(0).fill(0.5);
+        var sStop = cStop.createBufferSource();
+        sStop.buffer = bStop;
+        var oStop = cStop.createOscillator();
+        oStop.frequency.value = 300;
+        var stopErrs = [
+            errName(() => sStop.stop()),
+            errName(() => oStop.stop()),
+            errName(() => sStop.stop(-1))
+        ];
+        sStop.connect(cStop.destination);
+        sStop.start(0);
+        oStop.start(0);
+        stopErrs.push(errName(() => oStop.stop(0.005)));
+        cStop.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            window.__r15.stopCheck = stopErrs.concat([Math.abs(d[0] - 0.5) < 1e-5, Math.abs(d[31] - 0.5) < 1e-5]).join('|');
+        });
+
+        // 3. DynamicsCompressorNode applies automatic W3C makeup gain:
+        //    threshold=-20 dB, knee=0, ratio=2 => fullRangeGain=-10 dB => makeup=+6 dB (~1.99526x).
+        var cComp = new OfflineAudioContext(1, 128, 3000);
+        var lowBuf = cComp.createBuffer(1, 128, 3000);
+        lowBuf.getChannelData(0).fill(0.01);
+        var lowSrc = cComp.createBufferSource();
+        lowSrc.buffer = lowBuf;
+        var comp = cComp.createDynamicsCompressor();
+        comp.threshold.value = -20;
+        comp.knee.value = 0;
+        comp.ratio.value = 2;
+        lowSrc.connect(comp).connect(cComp.destination);
+        lowSrc.start(0);
+        cComp.startRendering().then(function(out) {
+            var settled = out.getChannelData(0)[100];
+            var expected = 0.01 * Math.pow(10, 6 / 20);
+            window.__r15.makeup = [
+                settled > 0.015,
+                Math.abs(settled - expected) < 1e-4,
+                Math.abs(comp.reduction) < 1e-3
+            ].join('|');
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+    assert_eq!(eval(&mut rt, "window.__r15.revPastEnd"), "8,7,2,1,2,1,2,1");
+    assert_eq!(
+        eval(&mut rt, "window.__r15.stopCheck"),
+        "InvalidStateError|InvalidStateError|RangeError|ok|true|true"
+    );
+    assert_eq!(eval(&mut rt, "window.__r15.makeup"), "true|true|true");
 }

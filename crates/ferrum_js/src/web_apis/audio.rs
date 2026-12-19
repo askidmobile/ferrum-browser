@@ -2146,12 +2146,18 @@ pub(super) fn install(rt: &mut JsRuntime) {
             None | Some(JsVal::Undefined) => 0.0,
             Some(_) => read_non_negative_time(rt, args, 0, "when")?,
         };
-        let NodeKind::Oscillator { stop_time, .. } =
-            &mut rt.web_audio.nodes.get_mut(&id).unwrap().kind
-        else {
-            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        let started = match &rt.web_audio.nodes[&id].kind {
+            NodeKind::Oscillator { start_time, .. } => start_time.is_some(),
+            _ => return Err(rt.throw_str("TypeError: Illegal invocation")),
         };
-        *stop_time = Some(when);
+        if !started {
+            return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+        }
+        if let NodeKind::Oscillator { stop_time, .. } =
+            &mut rt.web_audio.nodes.get_mut(&id).unwrap().kind
+        {
+            *stop_time = Some(when);
+        }
         Ok(JsVal::Undefined)
     });
     idl::finish(rt, "OscillatorNode", Some("AudioNode"), 0, "", "");
@@ -2291,12 +2297,18 @@ pub(super) fn install(rt: &mut JsRuntime) {
             None | Some(JsVal::Undefined) => 0.0,
             Some(_) => read_non_negative_time(rt, args, 0, "when")?,
         };
-        let NodeKind::BufferSource { stop_time, .. } =
-            &mut rt.web_audio.nodes.get_mut(&id).unwrap().kind
-        else {
-            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        let started = match &rt.web_audio.nodes[&id].kind {
+            NodeKind::BufferSource { start_time, .. } => start_time.is_some(),
+            _ => return Err(rt.throw_str("TypeError: Illegal invocation")),
         };
-        *stop_time = Some(when);
+        if !started {
+            return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+        }
+        if let NodeKind::BufferSource { stop_time, .. } =
+            &mut rt.web_audio.nodes.get_mut(&id).unwrap().kind
+        {
+            *stop_time = Some(when);
+        }
         Ok(JsVal::Undefined)
     });
     idl::finish(rt, "AudioBufferSourceNode", Some("AudioNode"), 0, "", "");

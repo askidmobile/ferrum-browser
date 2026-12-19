@@ -795,7 +795,7 @@ pub(super) fn detect_buffer_source_ended(
     let init_rate = rate_vals.at(q_init) * 2.0_f64.powf(detune_vals.at(q_init) / 1200.0);
     let mut pos = start_offset.max(0.0) * buf_sr;
     if loop_active {
-        pos = clamp_initial_loop_pos(pos, init_rate, loop_lo, loop_hi);
+        pos = clamp_initial_loop_pos(pos, init_rate, loop_lo, loop_hi, src_len as f64);
     }
     let mut consumed_samples = 0.0_f64;
     let mut entered_loop = loop_active && pos >= loop_lo && pos < loop_hi;
@@ -810,7 +810,15 @@ pub(super) fn detect_buffer_source_ended(
             rate_vals.at(q_sample) * 2.0_f64.powf(detune_vals.at(q_sample) / 1200.0) * rate_scale;
         if step_init.is_finite() {
             if loop_active {
-                wrap_loop_pos(&mut pos, &mut entered_loop, loop_lo, loop_hi, loop_span);
+                wrap_loop_pos(
+                    &mut pos,
+                    &mut entered_loop,
+                    step_init,
+                    loop_lo,
+                    loop_hi,
+                    loop_span,
+                    src_len as f64,
+                );
             }
             pos += frac_frames * step_init;
             consumed_samples += (frac_frames * step_init).abs();
@@ -821,13 +829,21 @@ pub(super) fn detect_buffer_source_ended(
         if max_content_samples.is_some_and(|limit| consumed_samples + 1e-9 >= limit) {
             return Some((sample_i as f64 / sample_rate).min(render_dur));
         }
+        let step =
+            rate_vals.at(sample_i) * 2.0_f64.powf(detune_vals.at(sample_i) / 1200.0) * rate_scale;
         if loop_active {
-            wrap_loop_pos(&mut pos, &mut entered_loop, loop_lo, loop_hi, loop_span);
+            wrap_loop_pos(
+                &mut pos,
+                &mut entered_loop,
+                if step.is_finite() { step } else { 0.0 },
+                loop_lo,
+                loop_hi,
+                loop_span,
+                src_len as f64,
+            );
         } else if pos < 0.0 || pos >= src_len as f64 {
             return Some((sample_i as f64 / sample_rate).min(render_dur));
         }
-        let step =
-            rate_vals.at(sample_i) * 2.0_f64.powf(detune_vals.at(sample_i) / 1200.0) * rate_scale;
         if step.is_finite() {
             pos += step;
             consumed_samples += step.abs();
@@ -874,14 +890,23 @@ fn compute_loop_bounds(
 
 /// Clamps the initial `AudioBufferSourceNode.start()` buffer position per
 /// W3C Web Audio 1.0 `#dom-audiobuffersourcenode-start` before ordinary loop
-/// wrapping so out-of-range offsets start at the loop boundary rather than
-/// wrapping modulo the loop span.
+/// wrapping:
+/// - for non-negative initial rate, offsets `>= loop_hi` clamp to `loop_hi`
+///   (wrapping immediately to `loop_lo`);
+/// - for negative initial rate, offsets `< loop_lo` clamp to `loop_lo`, while
+///   offsets in `[loop_hi, src_len)` are preserved to play backward into the loop.
 #[inline]
-fn clamp_initial_loop_pos(pos: f64, init_rate: f64, loop_lo: f64, loop_hi: f64) -> f64 {
+fn clamp_initial_loop_pos(
+    pos: f64,
+    init_rate: f64,
+    loop_lo: f64,
+    loop_hi: f64,
+    src_len: f64,
+) -> f64 {
     if init_rate < 0.0 {
         if pos < loop_lo {
             loop_lo
-        } else if pos > loop_hi {
+        } else if pos >= src_len {
             loop_hi
         } else {
             pos
@@ -899,27 +924,35 @@ fn wrap_into_loop(offset: f64, loop_lo: f64, loop_hi: f64, loop_span: f64) -> f6
     if wrapped >= loop_hi { loop_lo } else { wrapped }
 }
 
-/// Tracks entry into `[loop_lo, loop_hi)` and wraps both forward (`>= loop_hi`)
-/// and reverse (`< loop_lo` once entered, or `< 0.0` before entry) playheads.
+/// Tracks entry into `[loop_lo, loop_hi)` and wraps forward and reverse playheads
+/// per W3C Web Audio 1.0 `#playback-AudioBufferSourceNode` without prematurely
+/// wrapping pre-entry reverse positions in `[loop_hi, src_len)`.
 #[inline]
 fn wrap_loop_pos(
     pos: &mut f64,
     entered_loop: &mut bool,
+    step: f64,
     loop_lo: f64,
     loop_hi: f64,
     loop_span: f64,
+    src_len: f64,
 ) {
     if *entered_loop {
         if *pos >= loop_hi || *pos < loop_lo {
             *pos = wrap_into_loop(*pos - loop_lo, loop_lo, loop_hi, loop_span);
+        }
+    } else if *pos >= loop_lo && *pos < loop_hi {
+        *entered_loop = true;
+    } else if step < 0.0 {
+        if *pos < loop_lo || *pos >= src_len {
+            *pos = wrap_into_loop(*pos - loop_lo, loop_lo, loop_hi, loop_span);
+            *entered_loop = true;
         }
     } else if *pos >= loop_hi {
         *pos = wrap_into_loop(*pos - loop_lo, loop_lo, loop_hi, loop_span);
         *entered_loop = true;
     } else if *pos < 0.0 {
         *pos = wrap_into_loop(loop_span + *pos, loop_lo, loop_hi, loop_span);
-        *entered_loop = true;
-    } else if *pos >= loop_lo {
         *entered_loop = true;
     }
 }
@@ -1299,6 +1332,19 @@ fn mix_quantum_into(
                 }
             }
         }
+    }
+}
+
+/// Static W3C Web Audio compression curve gain in dB (`output_db - level_db <= 0`).
+#[inline]
+fn compressor_curve_gain_db(level_db: f64, th: f64, knee_w: f64, ratio_v: f64) -> f64 {
+    if knee_w > 0.0 && (level_db - th).abs() < knee_w * 0.5 {
+        let d = level_db - th + knee_w * 0.5;
+        (1.0 / ratio_v - 1.0) * d * d / (2.0 * knee_w)
+    } else if level_db > th {
+        (th + (level_db - th) / ratio_v) - level_db
+    } else {
+        0.0
     }
 }
 
@@ -1860,7 +1906,13 @@ pub(super) fn render_graph(
                                     * 2.0_f64.powf(detune_vals.at(q_init) / 1200.0);
                                 let mut pos = start_offset.max(0.0) * buf.sample_rate;
                                 if loop_active {
-                                    pos = clamp_initial_loop_pos(pos, init_rate, loop_lo, loop_hi);
+                                    pos = clamp_initial_loop_pos(
+                                        pos,
+                                        init_rate,
+                                        loop_lo,
+                                        loop_hi,
+                                        src_len as f64,
+                                    );
                                 }
                                 let mut consumed_samples = 0.0_f64;
                                 let mut entered_loop =
@@ -1885,9 +1937,11 @@ pub(super) fn render_graph(
                                             wrap_loop_pos(
                                                 &mut pos,
                                                 &mut entered_loop,
+                                                step_init,
                                                 loop_lo,
                                                 loop_hi,
                                                 loop_span,
+                                                src_len as f64,
                                             );
                                         }
                                         pos += frac_frames * step_init;
@@ -1909,13 +1963,18 @@ pub(super) fn render_graph(
                                             );
                                             break;
                                         }
+                                        let step = rate_vals.at(sample_i)
+                                            * 2.0_f64.powf(detune_vals.at(sample_i) / 1200.0)
+                                            * rate_scale;
                                         if loop_active {
                                             wrap_loop_pos(
                                                 &mut pos,
                                                 &mut entered_loop,
+                                                if step.is_finite() { step } else { 0.0 },
                                                 loop_lo,
                                                 loop_hi,
                                                 loop_span,
+                                                src_len as f64,
                                             );
                                         } else if pos < 0.0 || pos >= src_len as f64 {
                                             exhausted = true;
@@ -1945,9 +2004,6 @@ pub(super) fn render_graph(
                                             let s1 = buf.channels[c][idx1];
                                             dst[c][sample_i] = s0 + (s1 - s0) * frac;
                                         }
-                                        let step = rate_vals.at(sample_i)
-                                            * 2.0_f64.powf(detune_vals.at(sample_i) / 1200.0)
-                                            * rate_scale;
                                         if step.is_finite() {
                                             pos += step;
                                             consumed_samples += step.abs();
@@ -2190,16 +2246,14 @@ pub(super) fn render_graph(
                     let th = th_vals.at(i).clamp(-100.0, 0.0);
                     let knee_w = knee_vals.at(i).clamp(0.0, 40.0);
                     let ratio_v = ratio_vals.at(i).clamp(1.0, 20.0);
-                    let gain_db = if knee_w > 0.0 && (env_db - th).abs() < knee_w * 0.5 {
-                        let d = env_db - th + knee_w * 0.5;
-                        (1.0 / ratio_v - 1.0) * d * d / (2.0 * knee_w)
-                    } else if env_db > th {
-                        (th + (env_db - th) / ratio_v) - env_db
-                    } else {
-                        0.0
-                    };
+                    let gain_db = compressor_curve_gain_db(env_db, th, knee_w, ratio_v);
                     last_reduction = gain_db;
-                    let gain_lin = 10.0_f64.powf(gain_db / 20.0) as f32;
+                    // Per W3C Web Audio `#computing-the-makeup-gain`:
+                    // `makeup = (1 / fullRangeGain)^0.6`, where `fullRangeGain` is the
+                    // compression curve evaluated at 0 dBFS (`1.0`).
+                    let full_range_gain_db = compressor_curve_gain_db(0.0, th, knee_w, ratio_v);
+                    let gain_lin =
+                        10.0_f64.powf((gain_db - 0.6 * full_range_gain_db) / 20.0) as f32;
                     if delay_samples > 0 {
                         for (c, ch) in sig.channels.iter_mut().enumerate() {
                             let delayed = delay_lines[c][delay_idx];
