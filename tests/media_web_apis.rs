@@ -202,9 +202,17 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
             type: 'file',
             audio: { contentType: 'video/webm; codecs="vp9"' }
         }));
-        expectTypeError('badChannels', navigator.mediaCapabilities.decodingInfo({
+        expectTypeError('symbolChannels', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            audio: { contentType: 'audio/wav', channels: Symbol('ch') }
+        }));
+        recordInfo('unsupportedChannelsZero', navigator.mediaCapabilities.decodingInfo({
             type: 'file',
             audio: { contentType: 'audio/wav', channels: '0' }
+        }));
+        recordInfo('unsupportedChannelsStereo', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            audio: { contentType: 'audio/wav', channels: 'stereo' }
         }));
         expectTypeError('badSampleRate', navigator.mediaCapabilities.decodingInfo({
             type: 'file',
@@ -315,7 +323,7 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
         "zeroFps",
         "infFps",
         "badAudioMime",
-        "badChannels",
+        "symbolChannels",
         "badSampleRate",
         "ksEmpty",
         "appMultiCodec",
@@ -326,6 +334,14 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
             "expected TypeError for {key}"
         );
     }
+    assert_eq!(
+        eval(&mut rt, "results.unsupportedChannelsZero"),
+        "false,false,false,true"
+    );
+    assert_eq!(
+        eval(&mut rt, "results.unsupportedChannelsStereo"),
+        "false,false,false,true"
+    );
     assert_eq!(eval(&mut rt, "results.ksOnFile"), "false,false,false,true");
     assert_eq!(eval(&mut rt, "results.wavFile"), "true,true,true,true");
     assert_eq!(eval(&mut rt, "results.wavMse"), "false,false,false,true");

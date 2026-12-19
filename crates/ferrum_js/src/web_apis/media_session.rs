@@ -192,7 +192,7 @@ fn validate_positive_f64_field(rt: &mut JsRuntime, obj: &JsVal, key: &str) -> Re
     Ok(n)
 }
 
-fn validate_channels(raw: &str) -> bool {
+fn is_supported_channels(raw: &str) -> bool {
     if raw.is_empty() || !raw.is_ascii() {
         return false;
     }
@@ -331,8 +331,8 @@ fn decoding_info_inner(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Resu
         let channels = rt.get_prop(a, "channels")?;
         if !matches!(channels, JsVal::Undefined) {
             let ch = rt.checked_text(&channels)?;
-            if !validate_channels(&ch) {
-                return Err(rt.throw_str("TypeError: Invalid audio 'channels'"));
+            if !is_supported_channels(&ch) {
+                supported = false;
             }
         }
         let bitrate = rt.get_prop(a, "bitrate")?;
