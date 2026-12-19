@@ -175,7 +175,12 @@ fn time(rt: &mut JsRuntime, v: &JsVal, fallback: f64) -> Result<f64, JsVal> {
             {
                 return Ok(e.start);
             }
-            Err(throw_dom_exception(rt, 12, "SyntaxError"))
+            Err(crate::errors::dom(
+                rt,
+                "SyntaxError",
+                &format!("The mark '{k}' does not exist."),
+                Some(12),
+            ))
         }
     }
 }

@@ -6,6 +6,7 @@ use crate::web_apis::wrap_dom_node;
 pub(super) struct Mirror {
     frame: NodeId,
     child: Parent,
+    pub(super) url: Url,
     local: HashMap<NodeId, NodeId>,
     remote: HashMap<NodeId, NodeId>,
     generation: Option<u64>,
@@ -177,10 +178,11 @@ impl Mirror {
     }
 }
 
-pub(super) fn install(rt: &mut JsRuntime, frame: NodeId, sub: NodeId, doc: &Document) {
+pub(super) fn install(rt: &mut JsRuntime, frame: NodeId, sub: NodeId, doc: &Document, url: &Url) {
     let mut mirror = Mirror {
         frame,
         child: Parent::new(),
+        url: url.clone(),
         local: HashMap::new(),
         remote: HashMap::new(),
         generation: None,
@@ -190,6 +192,10 @@ pub(super) fn install(rt: &mut JsRuntime, frame: NodeId, sub: NodeId, doc: &Docu
     mirror.remember(doc.root(), sub);
     mirror.sync(&mut rt.doc, doc, sub);
     rt.frames.mirrors.insert(sub, mirror);
+}
+
+pub(super) fn mirror_frame(rt: &JsRuntime, sub: NodeId) -> Option<NodeId> {
+    rt.frames.mirrors.get(&sub).map(|m| m.frame)
 }
 
 /// The embedder owns the strong reference for one parent turn only.
@@ -267,6 +273,7 @@ pub fn refresh_child(parent: &mut JsRuntime, frame: NodeId, child: &JsRuntime) {
         && permitted(parent, frame, child)
         && let Some(link) = parent.frames.mirrors.get_mut(&sub)
     {
+        link.url = child.base_url.clone();
         link.sync(&mut parent.doc, &child.doc, sub);
         link.focused = child.focused_node.and_then(|n| link.local.get(&n).copied());
     }
@@ -367,6 +374,7 @@ pub(crate) fn invoke<T>(
     {
         return None;
     }
+    let parent_idle = rt.is_checkpoint_idle();
     let previous = std::mem::replace(&mut child.frames.parent, Rc::downgrade(&slot));
     std::mem::swap(rt, &mut *child);
     drop(child);
@@ -377,6 +385,19 @@ pub(crate) fn invoke<T>(
     };
     turn.active.begin_task();
     let result = turn.active.with_canvas_batch(|inner| call(inner, foreign));
+    // Per HTML §8.1.6, only perform a microtask checkpoint when returning to an
+    // empty JS execution stack. When the parent is mid-stack, mark any queued
+    // child microtasks pending so the enclosing checkpoint drains them before
+    // any macrotask in the similar-origin agent runs.
+    if parent_idle
+        && turn.active.is_checkpoint_idle()
+        && !crate::interrupt::requested()
+        && turn.active.has_pending_microtasks()
+    {
+        turn.active.drain_microtasks_reclaiming();
+    } else {
+        turn.active.mark_pending_microtasks();
+    }
     // A child driven exclusively by calls from the parent may never run an
     // independent timer. Once the call has returned, only copied data and
     // stable DOM IDs can leave this realm. Reuse normal GC thresholds here.
@@ -389,6 +410,103 @@ pub(crate) fn invoke<T>(
         link.generation = None;
     }
     Some(result)
+}
+
+pub(crate) fn any_child_microtasks_pending(rt: &JsRuntime) -> bool {
+    if rt.frames.mirrors.is_empty() {
+        return false;
+    }
+    rt.frames.mirrors.iter().any(|(&sub, link)| {
+        rt.iframe_docs.get(&link.frame) == Some(&sub)
+            && link.child.upgrade().is_some_and(|cell| {
+                cell.try_borrow().is_ok_and(|child| {
+                    child.scripting_enabled
+                        && child.is_checkpoint_idle()
+                        && permitted(rt, link.frame, &child)
+                        && child.has_pending_microtasks()
+                })
+            })
+    })
+}
+
+pub(crate) fn drain_child_microtasks(
+    rt: &mut JsRuntime,
+    limit: usize,
+    remaining: &mut usize,
+    jobs_left: &mut usize,
+    time_budget_ms: &mut f64,
+    ran_any: &mut bool,
+) -> bool {
+    if rt.frames.mirrors.is_empty() || *jobs_left == 0 || *remaining == 0 {
+        return false;
+    }
+    let candidates: Vec<(NodeId, NodeId)> = rt
+        .frames
+        .mirrors
+        .iter()
+        .filter_map(|(&sub, link)| {
+            if rt.iframe_docs.get(&link.frame) != Some(&sub) {
+                return None;
+            }
+            let cell = link.child.upgrade()?;
+            let child = cell.try_borrow().ok()?;
+            (child.scripting_enabled
+                && child.is_checkpoint_idle()
+                && permitted(rt, link.frame, &child)
+                && child.has_pending_microtasks())
+            .then_some((sub, link.frame))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    let before_jobs = *jobs_left;
+    for (sub, frame) in candidates {
+        if *jobs_left == 0
+            || *remaining == 0
+            || crate::interrupt::requested()
+            || (*ran_any && *time_budget_ms <= 0.0)
+            || ferrum_platform::stack_is_low()
+        {
+            break;
+        }
+        let Some(slot) = rt
+            .frames
+            .mirrors
+            .get(&sub)
+            .filter(|link| link.frame == frame && rt.iframe_docs.get(&frame) == Some(&sub))
+            .and_then(|link| link.child.upgrade())
+        else {
+            continue;
+        };
+        let Ok(mut child) = slot.try_borrow_mut() else {
+            continue;
+        };
+        if !child.scripting_enabled
+            || !child.is_checkpoint_idle()
+            || !permitted(rt, frame, &child)
+            || !child.has_pending_microtasks()
+        {
+            continue;
+        }
+        let previous = std::mem::replace(&mut child.frames.parent, Rc::downgrade(&slot));
+        std::mem::swap(rt, &mut *child);
+        drop(child);
+        let turn = Turn {
+            active: rt,
+            slot,
+            previous,
+        };
+        turn.active.with_canvas_batch(|inner| {
+            inner.checkpoint_budgeted(limit, remaining, jobs_left, time_budget_ms, ran_any, true);
+        });
+        let dirty = turn.active.dom_mutated || turn.active.focus_changed;
+        drop(turn);
+        if dirty && let Some(link) = rt.frames.mirrors.get_mut(&sub) {
+            link.generation = None;
+        }
+    }
+    *jobs_left != before_jobs
 }
 
 fn primitive(value: &JsVal) -> Option<JsVal> {
@@ -704,4 +822,185 @@ pub(super) fn window_set(
             .map_err(|e| child.format_console_val(&e, 0))
     })
     .map(|result| result.map_err(|e| rt.throw_str(e)))
+}
+
+pub(super) fn location_get(rt: &mut JsRuntime, frame: NodeId, key: &str) -> Option<JsVal> {
+    if !crate::url_api::supported(key) {
+        return None;
+    }
+    let sub = *rt.iframe_docs.get(&frame)?;
+    if let Some(url) = invoke(rt, sub, |child, _| child.base_url.clone()) {
+        if let Some(link) = rt.frames.mirrors.get_mut(&sub) {
+            link.url = url.clone();
+        }
+        return Some(crate::url_api::field(&url, key));
+    }
+    let mirror = rt.frames.mirrors.get(&sub)?;
+    Some(crate::url_api::field(&mirror.url, key))
+}
+
+fn resolve_frame_nav_url(
+    rt: &mut JsRuntime,
+    raw: &str,
+    restricted: bool,
+) -> Result<Option<Url>, JsVal> {
+    let trimmed = raw.trim();
+    if trimmed
+        .as_bytes()
+        .get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"javascript:"))
+    {
+        return if restricted {
+            Err(throw_dom_exception(rt, 18, "SecurityError"))
+        } else {
+            Ok(None)
+        };
+    }
+    let resolved = Url::parse_web(trimmed, Some(&rt.document_base_url))
+        .map_err(|_| throw_dom_exception(rt, 12, "SyntaxError"))?;
+    if resolved.scheme == "javascript" {
+        return if restricted {
+            Err(throw_dom_exception(rt, 18, "SecurityError"))
+        } else {
+            Ok(None)
+        };
+    }
+    Ok(Some(resolved))
+}
+
+fn queue_frame_nav_override(
+    rt: &mut JsRuntime,
+    frame: NodeId,
+    resolved: Url,
+    restricted: bool,
+) {
+    rt.frames.nav_seq = rt.frames.nav_seq.wrapping_add(1).max(1);
+    let seq = rt.frames.nav_seq;
+    let next_restricted = rt.frames.opaque
+        || !crate::realms::sandbox_allows(&rt.doc, frame, "allow-same-origin")
+        || !matches!(resolved.scheme.as_str(), "http" | "https")
+        || !rt.base_url.same_origin(&resolved);
+    rt.frames.pending_child_ops.retain(|(id, _)| *id != frame);
+    rt.frames
+        .nav_overrides
+        .insert(frame, (seq, FrameNav::Url(resolved, None)));
+    // Never lift `restricted` early before the new document commits.
+    if restricted || next_restricted {
+        rt.frames.restricted.insert(frame);
+    }
+    rt.doc.mark_dirty();
+    rt.dom_mutated = true;
+}
+
+pub(super) fn location_set(
+    rt: &mut JsRuntime,
+    frame: NodeId,
+    key: &str,
+    value: &JsVal,
+) -> Result<bool, JsVal> {
+    if !crate::url_api::supported(key) || key == "origin" {
+        return Ok(false);
+    }
+    let raw = rt.checked_text(value)?.to_string();
+    if key == "href" {
+        location_navigate(rt, frame, raw, false, false)?;
+        return Ok(true);
+    }
+    if let Some(&sub) = rt.iframe_docs.get(&frame)
+        && let Some((result, url)) = invoke(rt, sub, |child, _| {
+            let res = crate::url_api::location_target(child, key, &JsVal::str(raw.clone()))
+                .map_err(|e| child.format_console_val(&e, 0));
+            (res, child.base_url.clone())
+        })
+    {
+        if let Some(link) = rt.frames.mirrors.get_mut(&sub) {
+            link.url = url;
+        }
+        result.map_err(|e| rt.throw_str(e))?;
+        return Ok(true);
+    }
+    // Fallback for scriptless same-origin iframes (e.g. `sandbox="allow-same-origin"`
+    // without `allow-scripts`) or calls outside `with_children`.
+    if let Some(&sub) = rt.iframe_docs.get(&frame)
+        && let Some(mirror) = rt.frames.mirrors.get_mut(&sub)
+    {
+        let mut u = mirror.url.clone();
+        u.set_component(key, &raw);
+        if key == "hash" {
+            if u.fragment != mirror.url.fragment {
+                mirror.url = u.clone();
+                rt.frames.pending_child_ops.push_back((
+                    frame,
+                    super::ChildLocationOp::Fragment {
+                        url: u,
+                        replace: false,
+                    },
+                ));
+            }
+        } else if u != mirror.url {
+            queue_frame_nav_override(rt, frame, u, false);
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn location_navigate(
+    rt: &mut JsRuntime,
+    frame: NodeId,
+    raw: String,
+    replace: bool,
+    restricted: bool,
+) -> Result<(), JsVal> {
+    // Per HTML §7.4.2.3, resolve relative URLs against the initiating
+    // document's base URL before switching to the target browsing context.
+    let Some(resolved) = resolve_frame_nav_url(rt, &raw, restricted)? else {
+        return Ok(());
+    };
+    if !restricted
+        && let Some(&sub) = rt.iframe_docs.get(&frame)
+        && let Some((result, url)) = invoke(rt, sub, |child, _| {
+            let res = crate::realms::navigate_location(child, 0, resolved.to_string(), replace)
+                .map_err(|e| child.format_console_val(&e, 0));
+            (res, child.base_url.clone())
+        })
+    {
+        if let Some(link) = rt.frames.mirrors.get_mut(&sub) {
+            link.url = url;
+        }
+        result.map_err(|e| rt.throw_str(e))?;
+        return Ok(());
+    }
+    if !restricted
+        && let Some(&sub) = rt.iframe_docs.get(&frame)
+        && let Some(mirror) = rt.frames.mirrors.get_mut(&sub)
+        && crate::realms::is_same_document_fragment(&mirror.url, &resolved)
+    {
+        mirror.url = resolved.clone();
+        rt.frames.pending_child_ops.push_back((
+            frame,
+            super::ChildLocationOp::Fragment {
+                url: resolved,
+                replace,
+            },
+        ));
+        return Ok(());
+    }
+    queue_frame_nav_override(rt, frame, resolved, restricted);
+    Ok(())
+}
+
+pub(super) fn location_reload(rt: &mut JsRuntime, frame: NodeId) -> Result<(), JsVal> {
+    let Some(&sub) = rt.iframe_docs.get(&frame) else {
+        return Ok(());
+    };
+    if invoke(rt, sub, |child, _| {
+        child.pending_reload = true;
+    })
+    .is_none()
+    {
+        rt.frames
+            .pending_child_ops
+            .push_back((frame, super::ChildLocationOp::Reload));
+    }
+    Ok(())
 }
