@@ -775,13 +775,18 @@ pub(super) fn detect_buffer_source_ended(
             return Some(t1.max(0.0).min(render_dur));
         }
         if start_frame <= length as f64 + SAMPLE_TIME_EPS {
-            let pos0 = start_offset.max(0.0) * buf_sr;
-            if !loop_active && (pos0 < 0.0 || pos0 >= src_len as f64) {
+            let q = (start_frame.floor() as usize).min(length.saturating_sub(1));
+            let step = if length > 0 {
+                rate_vals.at(q) * 2.0_f64.powf(detune_vals.at(q) / 1200.0) * rate_scale
+            } else {
+                playback_rate.base_value * 2.0_f64.powf(detune.base_value / 1200.0) * rate_scale
+            };
+            let pos0 = (start_offset.max(0.0) * buf_sr).min(src_len as f64);
+            let step_dir = if step.is_finite() { step } else { 0.0 };
+            if !loop_active && is_non_loop_exhausted(pos0, step_dir, src_len as f64) {
                 return Some(start_sec.min(render_dur));
             }
             if let Some(limit) = max_content_samples {
-                let q = (start_frame.floor() as usize).min(length.saturating_sub(1));
-                let step = rate_vals.at(q) * 2.0_f64.powf(detune_vals.at(q) / 1200.0) * rate_scale;
                 let rem_frames = (length as f64 - start_frame).max(0.0);
                 if step.is_finite() && rem_frames * step.abs() + 1e-9 >= limit {
                     return Some(render_dur);
@@ -793,13 +798,20 @@ pub(super) fn detect_buffer_source_ended(
 
     let q_init = (start_frame.floor() as usize).min(length.saturating_sub(1));
     let init_rate = rate_vals.at(q_init) * 2.0_f64.powf(detune_vals.at(q_init) / 1200.0);
+    let init_dir = if init_rate.is_finite() {
+        init_rate
+    } else {
+        0.0
+    };
     let mut pos = start_offset.max(0.0) * buf_sr;
     if loop_active {
         pos = clamp_initial_loop_pos(pos, init_rate, loop_lo, loop_hi, src_len as f64);
+    } else {
+        pos = pos.min(src_len as f64);
     }
     let mut consumed_samples = 0.0_f64;
     let mut entered_loop = loop_active && pos >= loop_lo && pos < loop_hi;
-    if !loop_active && (pos < 0.0 || pos >= src_len as f64) {
+    if !loop_active && is_non_loop_exhausted(pos, init_dir, src_len as f64) {
         return Some(start_sec.min(render_dur));
     }
 
@@ -825,23 +837,26 @@ pub(super) fn detect_buffer_source_ended(
         }
     }
 
+    let mut last_step = init_dir;
     for sample_i in start_idx..end_idx {
         if max_content_samples.is_some_and(|limit| consumed_samples + 1e-9 >= limit) {
             return Some((sample_i as f64 / sample_rate).min(render_dur));
         }
         let step =
             rate_vals.at(sample_i) * 2.0_f64.powf(detune_vals.at(sample_i) / 1200.0) * rate_scale;
+        let step_dir = if step.is_finite() { step } else { 0.0 };
+        last_step = step_dir;
         if loop_active {
             wrap_loop_pos(
                 &mut pos,
                 &mut entered_loop,
-                if step.is_finite() { step } else { 0.0 },
+                step_dir,
                 loop_lo,
                 loop_hi,
                 loop_span,
                 src_len as f64,
             );
-        } else if pos < 0.0 || pos >= src_len as f64 {
+        } else if is_non_loop_exhausted(pos, step_dir, src_len as f64) {
             return Some((sample_i as f64 / sample_rate).min(render_dur));
         }
         if step.is_finite() {
@@ -851,7 +866,7 @@ pub(super) fn detect_buffer_source_ended(
     }
 
     let natural_end = max_content_samples.is_some_and(|limit| consumed_samples + 1e-9 >= limit)
-        || (!loop_active && (pos < 0.0 || pos >= src_len as f64));
+        || (!loop_active && is_non_loop_exhausted(pos, last_step, src_len as f64));
     if natural_end {
         return Some((end_idx as f64 / sample_rate).min(render_dur));
     }
@@ -885,6 +900,21 @@ fn compute_loop_bounds(
         (ls, dur)
     } else {
         (0.0, dur)
+    }
+}
+
+/// Direction-aware exhaustion check for a non-looping `AudioBufferSourceNode`
+/// per W3C Web Audio `#playback-AudioBufferSourceNode`:
+/// - forward/zero rate (`step >= 0`): exhausted outside `[0, src_len)`;
+/// - reverse rate (`step < 0`): exhausted only below `0`, allowing reverse
+///   playback starting at `pos == src_len` (`buffer.duration`) to emit the
+///   boundary sample and advance backward into the buffer.
+#[inline]
+fn is_non_loop_exhausted(pos: f64, step: f64, src_len: f64) -> bool {
+    if step < 0.0 {
+        pos < 0.0
+    } else {
+        pos < 0.0 || pos >= src_len
     }
 }
 
@@ -1904,6 +1934,11 @@ pub(super) fn render_graph(
                                     (start_frame.floor() as usize).min(length.saturating_sub(1));
                                 let init_rate = rate_vals.at(q_init)
                                     * 2.0_f64.powf(detune_vals.at(q_init) / 1200.0);
+                                let init_dir = if init_rate.is_finite() {
+                                    init_rate
+                                } else {
+                                    0.0
+                                };
                                 let mut pos = start_offset.max(0.0) * buf.sample_rate;
                                 if loop_active {
                                     pos = clamp_initial_loop_pos(
@@ -1913,12 +1948,14 @@ pub(super) fn render_graph(
                                         loop_hi,
                                         src_len as f64,
                                     );
+                                } else {
+                                    pos = pos.min(src_len as f64);
                                 }
                                 let mut consumed_samples = 0.0_f64;
                                 let mut entered_loop =
                                     loop_active && pos >= loop_lo && pos < loop_hi;
-                                let mut exhausted =
-                                    !loop_active && (pos < 0.0 || pos >= src_len as f64);
+                                let mut exhausted = !loop_active
+                                    && is_non_loop_exhausted(pos, init_dir, src_len as f64);
                                 if exhausted {
                                     ended_at = Some(start_sec.min(render_dur));
                                 }
@@ -1949,6 +1986,7 @@ pub(super) fn render_graph(
                                     }
                                 }
 
+                                let mut last_step = init_dir;
                                 if !exhausted {
                                     let dst = out.get_or_insert_with(|| {
                                         vec![vec![0.0_f32; length]; src_ch]
@@ -1966,17 +2004,23 @@ pub(super) fn render_graph(
                                         let step = rate_vals.at(sample_i)
                                             * 2.0_f64.powf(detune_vals.at(sample_i) / 1200.0)
                                             * rate_scale;
+                                        let step_dir = if step.is_finite() { step } else { 0.0 };
+                                        last_step = step_dir;
                                         if loop_active {
                                             wrap_loop_pos(
                                                 &mut pos,
                                                 &mut entered_loop,
-                                                if step.is_finite() { step } else { 0.0 },
+                                                step_dir,
                                                 loop_lo,
                                                 loop_hi,
                                                 loop_span,
                                                 src_len as f64,
                                             );
-                                        } else if pos < 0.0 || pos >= src_len as f64 {
+                                        } else if is_non_loop_exhausted(
+                                            pos,
+                                            step_dir,
+                                            src_len as f64,
+                                        ) {
                                             exhausted = true;
                                             ended_at = Some(
                                                 (sample_i as f64 / sample_rate).min(render_dur),
@@ -1985,24 +2029,26 @@ pub(super) fn render_graph(
                                         }
                                         active_any = true;
                                         quantum_channels[sample_i / RENDER_QUANTUM_FRAMES] = src_ch;
-                                        let idx0 = (pos.floor() as usize).min(src_len - 1);
-                                        let frac = (pos - idx0 as f64) as f32;
-                                        let idx1 = if loop_active
-                                            && entered_loop
-                                            && (idx0 as f64) + 1.0 >= loop_hi
-                                        {
-                                            (loop_lo.floor() as usize).min(src_len - 1)
-                                        } else if idx0 + 1 < src_len {
-                                            idx0 + 1
-                                        } else if loop_active {
-                                            (loop_lo.floor() as usize).min(src_len - 1)
-                                        } else {
-                                            idx0
-                                        };
-                                        for c in 0..src_ch {
-                                            let s0 = buf.channels[c][idx0];
-                                            let s1 = buf.channels[c][idx1];
-                                            dst[c][sample_i] = s0 + (s1 - s0) * frac;
+                                        if pos >= 0.0 && pos < src_len as f64 {
+                                            let idx0 = (pos.floor() as usize).min(src_len - 1);
+                                            let frac = (pos - idx0 as f64) as f32;
+                                            let idx1 = if loop_active
+                                                && entered_loop
+                                                && (idx0 as f64) + 1.0 >= loop_hi
+                                            {
+                                                (loop_lo.floor() as usize).min(src_len - 1)
+                                            } else if idx0 + 1 < src_len {
+                                                idx0 + 1
+                                            } else if loop_active {
+                                                (loop_lo.floor() as usize).min(src_len - 1)
+                                            } else {
+                                                idx0
+                                            };
+                                            for c in 0..src_ch {
+                                                let s0 = buf.channels[c][idx0];
+                                                let s1 = buf.channels[c][idx1];
+                                                dst[c][sample_i] = s0 + (s1 - s0) * frac;
+                                            }
                                         }
                                         if step.is_finite() {
                                             pos += step;
@@ -2015,7 +2061,11 @@ pub(super) fn render_graph(
                                     let natural_end = max_content_samples
                                         .is_some_and(|limit| consumed_samples + 1e-9 >= limit)
                                         || (!loop_active
-                                            && (pos < 0.0 || pos >= src_len as f64));
+                                            && is_non_loop_exhausted(
+                                                pos,
+                                                last_step,
+                                                src_len as f64,
+                                            ));
                                     if natural_end {
                                         ended_at =
                                             Some((end_idx as f64 / sample_rate).min(render_dur));
@@ -2031,26 +2081,30 @@ pub(super) fn render_graph(
                             {
                                 ended_at = Some(t1.max(0.0).min(render_dur));
                             } else if start_frame <= length as f64 + SAMPLE_TIME_EPS {
-                                let pos0 = start_offset.max(0.0) * buf.sample_rate;
-                                if !loop_active && (pos0 < 0.0 || pos0 >= src_len as f64) {
+                                let rate_vals =
+                                    playback_rate.sample(length, sample_rate, &rendered);
+                                let detune_vals =
+                                    detune.sample(length, sample_rate, &rendered);
+                                let q = (start_frame.floor() as usize)
+                                    .min(length.saturating_sub(1));
+                                let rate0 = if length > 0 {
+                                    rate_vals.at(q)
+                                        * 2.0_f64.powf(detune_vals.at(q) / 1200.0)
+                                        * (buf.sample_rate / sample_rate)
+                                } else {
+                                    playback_rate.base_value
+                                        * 2.0_f64.powf(detune.base_value / 1200.0)
+                                        * (buf.sample_rate / sample_rate)
+                                };
+                                let pos0 =
+                                    (start_offset.max(0.0) * buf.sample_rate).min(src_len as f64);
+                                let rate0_dir = if rate0.is_finite() { rate0 } else { 0.0 };
+                                if !loop_active
+                                    && is_non_loop_exhausted(pos0, rate0_dir, src_len as f64)
+                                {
                                     ended_at = Some(start_sec.min(render_dur));
                                 } else if let Some(limit) = max_content_samples {
-                                    let rate_vals =
-                                        playback_rate.sample(length, sample_rate, &rendered);
-                                    let detune_vals =
-                                        detune.sample(length, sample_rate, &rendered);
-                                    let q = (start_frame.floor() as usize)
-                                        .min(length.saturating_sub(1));
                                     let rem_frames = (length as f64 - start_frame).max(0.0);
-                                    let rate0 = if length > 0 {
-                                        rate_vals.at(q)
-                                            * 2.0_f64.powf(detune_vals.at(q) / 1200.0)
-                                            * (buf.sample_rate / sample_rate)
-                                    } else {
-                                        playback_rate.base_value
-                                            * 2.0_f64.powf(detune.base_value / 1200.0)
-                                            * (buf.sample_rate / sample_rate)
-                                    };
                                     if rate0.is_finite() && rem_frames * rate0.abs() + 1e-9 >= limit
                                     {
                                         ended_at = Some(render_dur);

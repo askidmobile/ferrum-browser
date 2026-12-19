@@ -2357,3 +2357,43 @@ fn offline_audio_reverse_loop_past_end_stop_before_start_and_compressor_makeup()
     );
     assert_eq!(eval(&mut rt, "window.__r15.makeup"), "true|true|true");
 }
+
+#[test]
+fn offline_audio_non_loop_reverse_playback_from_buffer_end() {
+    let mut rt = page("https://audio.example/r16");
+    eval(
+        &mut rt,
+        r#"
+        window.__r16 = {};
+        function runNonLoop(rate, offsetSamples, connected) {
+            var ctx = new OfflineAudioContext(1, 8, 3000);
+            var buf = ctx.createBuffer(1, 4, 3000);
+            buf.getChannelData(0).set([1, 2, 3, 4]);
+            var src = ctx.createBufferSource();
+            src.buffer = buf;
+            src.playbackRate.value = rate;
+            if (connected) src.connect(ctx.destination);
+            var endedAt = null;
+            src.onended = function() { endedAt = Math.round(ctx.currentTime * 3000); };
+            src.start(0, offsetSamples / 3000);
+            return ctx.startRendering().then(function(out) {
+                var samples = Array.from(out.getChannelData(0)).map(x => Math.round(x)).join(',');
+                return samples + '@' + endedAt;
+            });
+        }
+        Promise.all([
+            runNonLoop(-1, 4, true),
+            runNonLoop(-1, 10, true),
+            runNonLoop(-1, 4, false),
+            runNonLoop(1, 4, true)
+        ]).then(function(res) {
+            window.__r16.res = res.join('|');
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+    assert_eq!(
+        eval(&mut rt, "window.__r16.res"),
+        "0,4,3,2,1,0,0,0@5|0,4,3,2,1,0,0,0@5|0,0,0,0,0,0,0,0@5|0,0,0,0,0,0,0,0@0"
+    );
+}
