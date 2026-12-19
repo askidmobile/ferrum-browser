@@ -2723,3 +2723,133 @@ fn offline_audio_cancel_and_hold_equal_time_and_statechange_events() {
         "close2:ok|resume:InvalidStateError|suspend:InvalidStateError"
     );
 }
+
+#[test]
+fn offline_audio_node_constructors_and_options_render_graph() {
+    let mut rt = page("https://audio.example/r23");
+    eval(
+        &mut rt,
+        r#"
+        window.__r23 = {};
+        function errName(fn) {
+            try { fn(); return 'ok'; } catch (e) { return e.name; }
+        }
+
+        // 1. Construct a full graph using public Web Audio node constructors & options:
+        //    AudioBufferSourceNode -> GainNode(0.5) -> AnalyserNode -> BiquadFilterNode -> DynamicsCompressorNode -> destination
+        var ctx = new OfflineAudioContext(1, 256, 3000);
+        var buf = new AudioBuffer({ numberOfChannels: 1, length: 4, sampleRate: 3000 });
+        buf.getChannelData(0).set([1, 1, 1, 1]);
+
+        var src = new AudioBufferSourceNode(ctx, {
+            buffer: buf,
+            loop: true,
+            loopStart: 0,
+            loopEnd: 4 / 3000,
+            playbackRate: 1,
+            detune: 0
+        });
+        var gain = new GainNode(ctx, {
+            gain: 0.5,
+            channelCount: 1,
+            channelCountMode: 'explicit',
+            channelInterpretation: 'discrete'
+        });
+        var analyser = new AnalyserNode(ctx, {
+            fftSize: 512,
+            minDecibels: -90,
+            maxDecibels: -10,
+            smoothingTimeConstant: 0.5
+        });
+        var filter = new BiquadFilterNode(ctx, {
+            type: 'lowpass',
+            frequency: 1500,
+            Q: 0.7,
+            detune: 0,
+            gain: 0
+        });
+        var comp = new DynamicsCompressorNode(ctx, {
+            threshold: 0,
+            knee: 0,
+            ratio: 1,
+            attack: 0,
+            release: 0,
+            channelCount: 1,
+            channelCountMode: 'explicit'
+        });
+        src.connect(gain).connect(analyser).connect(filter).connect(comp).connect(ctx.destination);
+        src.start(0);
+
+        // Also test OscillatorNode constructor with waveform & frequency options.
+        var ctxOsc = new OfflineAudioContext(1, 64, 3000);
+        var osc = new OscillatorNode(ctxOsc, { type: 'square', frequency: 300, detune: 0 });
+        var oscGain = new GainNode(ctxOsc, { gain: 0.25 });
+        osc.connect(oscGain).connect(ctxOsc.destination);
+        osc.start(0);
+
+        // Cross-realm GainNode constructor uses child realm prototypes.
+        var ifr = document.createElement('iframe');
+        document.body.appendChild(ifr);
+        var cw = ifr.contentWindow;
+        var childCtx = new cw.OfflineAudioContext(1, 16, 3000);
+        var childGain = new cw.GainNode(childCtx, { gain: 0.25 });
+
+        window.__r23.props = [
+            src instanceof AudioBufferSourceNode && src instanceof AudioNode,
+            gain instanceof GainNode && gain.gain.value === 0.5 && gain.gain.defaultValue === 1,
+            gain.channelCount === 1 && gain.channelCountMode === 'explicit' && gain.channelInterpretation === 'discrete',
+            analyser instanceof AnalyserNode && analyser.fftSize === 512 && analyser.frequencyBinCount === 256,
+            analyser.minDecibels === -90 && analyser.maxDecibels === -10 && analyser.smoothingTimeConstant === 0.5,
+            filter instanceof BiquadFilterNode && filter.type === 'lowpass' && filter.frequency.value === 1500 && Math.abs(filter.Q.value - 0.7) < 1e-6,
+            comp instanceof DynamicsCompressorNode && comp.threshold.value === 0 && comp.ratio.value === 1 && comp.channelCount === 1,
+            osc instanceof OscillatorNode && osc.type === 'square' && osc.frequency.value === 300,
+            GainNode.length === 1 && AnalyserNode.length === 1 && BiquadFilterNode.length === 1 && DynamicsCompressorNode.length === 1 && OscillatorNode.length === 1 && AudioBufferSourceNode.length === 1,
+            (childGain instanceof cw.GainNode) && !(childGain instanceof GainNode) && (childGain.gain instanceof cw.AudioParam) && childGain.gain.value === 0.25
+        ].join('|');
+
+        // Validation & AudioDestinationNode remaining illegal
+        var otherBuf = new AudioBuffer({ numberOfChannels: 1, length: 4, sampleRate: 3000 });
+        window.__r23.errs = [
+            errName(() => GainNode(ctx)),
+            errName(() => new GainNode()),
+            errName(() => new GainNode({})),
+            errName(() => new GainNode(ctx, 123)),
+            errName(() => new AudioDestinationNode(ctx)),
+            errName(() => new GainNode(ctx, { gain: NaN })),
+            errName(() => new GainNode(ctx, { channelCountMode: 'bogus' })),
+            errName(() => new AnalyserNode(ctx, { fftSize: 100 })),
+            errName(() => new AnalyserNode(ctx, { minDecibels: -20, maxDecibels: -30 })),
+            errName(() => new AnalyserNode(ctx, { smoothingTimeConstant: 1.5 })),
+            errName(() => new BiquadFilterNode(ctx, { type: 'invalid' })),
+            errName(() => new DynamicsCompressorNode(ctx, { channelCount: 4 })),
+            errName(() => new DynamicsCompressorNode(ctx, { channelCountMode: 'max' })),
+            errName(() => new OscillatorNode(ctx, { type: 'custom' })),
+            errName(() => new OscillatorNode(ctx, { type: 'invalid' })),
+            errName(() => new AudioBufferSourceNode(ctx, { buffer: {} })),
+            errName(() => { src.buffer = otherBuf; })
+        ].join('|');
+
+        Promise.all([ctx.startRendering(), ctxOsc.startRendering()]).then(function(outs) {
+            var d0 = outs[0].getChannelData(0);
+            var d1 = outs[1].getChannelData(0);
+            var oscPeak = 0;
+            for (var i = 0; i < d1.length; i++) oscPeak = Math.max(oscPeak, Math.abs(d1[i]));
+            window.__r23.rendered = [
+                Math.abs(d0[200] - 0.5) < 1e-4,
+                oscPeak > 0.15 && oscPeak < 0.35
+            ].join('|');
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+
+    assert_eq!(
+        eval(&mut rt, "window.__r23.props"),
+        "true|true|true|true|true|true|true|true|true|true"
+    );
+    assert_eq!(
+        eval(&mut rt, "window.__r23.errs"),
+        "TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|IndexSizeError|IndexSizeError|IndexSizeError|TypeError|NotSupportedError|NotSupportedError|InvalidStateError|TypeError|TypeError|InvalidStateError"
+    );
+    assert_eq!(eval(&mut rt, "window.__r23.rendered"), "true|true");
+}

@@ -609,6 +609,15 @@ fn make_audio_param(
 }
 
 fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
+    make_audio_node_into(rt, None, ctx_id, method)
+}
+
+fn make_audio_node_into(
+    rt: &mut JsRuntime,
+    target: Option<ObjId>,
+    ctx_id: ObjId,
+    method: &str,
+) -> ObjId {
     let nyquist = rt
         .web_audio
         .contexts
@@ -829,7 +838,7 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
         .get(iface)
         .or_else(|| rt.dom_interfaces.get("AudioNode"))
         .copied();
-    let node = rt.alloc_obj(proto, ObjectKind::Ordinary);
+    let node = target.unwrap_or_else(|| rt.alloc_obj(proto, ObjectKind::Ordinary));
     rt.set_prop_raw(node, "context", JsVal::Object(ctx_id));
     rt.set_prop_raw(node, "numberOfInputs", JsVal::Number(num_inputs));
     rt.set_prop_raw(node, "numberOfOutputs", JsVal::Number(num_outputs));
@@ -846,6 +855,9 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
         NodeKind::Analyser => {
             rt.set_prop_raw(node, "fftSize", JsVal::Number(2048.0));
             rt.set_prop_raw(node, "frequencyBinCount", JsVal::Number(1024.0));
+            rt.set_prop_raw(node, "minDecibels", JsVal::Number(-100.0));
+            rt.set_prop_raw(node, "maxDecibels", JsVal::Number(-30.0));
+            rt.set_prop_raw(node, "smoothingTimeConstant", JsVal::Number(0.8));
             rt.set_native_method(node, "getByteTimeDomainData", |_, _, _| Ok(JsVal::Undefined));
             rt.set_native_method(node, "getByteFrequencyData", |_, _, _| Ok(JsVal::Undefined));
             rt.set_native_method(node, "getFloatTimeDomainData", |_, _, _| Ok(JsVal::Undefined));
@@ -917,6 +929,138 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
         },
     );
     node
+}
+
+#[derive(Default)]
+struct ParsedNodeOptions {
+    channel_count: Option<u32>,
+    channel_count_mode: Option<ChannelCountMode>,
+    channel_interpretation: Option<ChannelInterpretation>,
+}
+
+fn parse_node_ctor_args(
+    rt: &mut JsRuntime,
+    name: &str,
+    this: &JsVal,
+    args: &[JsVal],
+) -> Result<(ObjId, ObjId, Option<JsVal>), JsVal> {
+    let JsVal::Object(id) = *this else {
+        return Err(rt.throw_str(format!("TypeError: {name} requires new")));
+    };
+    if id == rt.global_obj {
+        return Err(rt.throw_str(format!("TypeError: {name} requires new")));
+    }
+    let Some(ctx_arg) = args.first() else {
+        return Err(rt.throw_str(format!(
+            "TypeError: Failed to construct '{name}': 1 argument required."
+        )));
+    };
+    let ctx_id = require_context(rt, ctx_arg).map_err(|_| {
+        rt.throw_str(format!(
+            "TypeError: Failed to construct '{name}': parameter 1 is not of type 'BaseAudioContext'."
+        ))
+    })?;
+    let opts = match args.get(1) {
+        None | Some(JsVal::Undefined) | Some(JsVal::Null) => None,
+        Some(o @ JsVal::Object(_)) => Some(o.clone()),
+        Some(_) => {
+            return Err(rt.throw_str(format!(
+                "TypeError: Failed to construct '{name}': parameter 2 is not an object."
+            )));
+        }
+    };
+    Ok((id, ctx_id, opts))
+}
+
+fn read_opt_finite(rt: &mut JsRuntime, opts: Option<&JsVal>, key: &str) -> Result<Option<f64>, JsVal> {
+    let Some(o) = opts else {
+        return Ok(None);
+    };
+    let val = rt.get_prop(o, key)?;
+    if matches!(val, JsVal::Undefined) {
+        return Ok(None);
+    }
+    let n = rt.number_checked(&val)?;
+    if !n.is_finite() {
+        return Err(rt.throw_str(format!("TypeError: Non-finite '{key}'")));
+    }
+    Ok(Some(n))
+}
+
+fn parse_audio_node_options(
+    rt: &mut JsRuntime,
+    opts: Option<&JsVal>,
+    is_comp: bool,
+) -> Result<ParsedNodeOptions, JsVal> {
+    let Some(o) = opts else {
+        return Ok(ParsedNodeOptions::default());
+    };
+    let mut parsed = ParsedNodeOptions::default();
+    let ch_val = rt.get_prop(o, "channelCount")?;
+    if !matches!(ch_val, JsVal::Undefined) {
+        let n = integer_bits(rt.number_checked(&ch_val)?);
+        if n == 0 || n > MAX_AUDIO_CHANNELS || (is_comp && n > 2) {
+            return Err(throw_dom_exception(rt, 9, "NotSupportedError"));
+        }
+        parsed.channel_count = Some(n);
+    }
+    let mode_val = rt.get_prop(o, "channelCountMode")?;
+    if !matches!(mode_val, JsVal::Undefined) {
+        let text = rt.checked_text(&mode_val)?;
+        let mode = match &*text {
+            "max" => {
+                if is_comp {
+                    return Err(throw_dom_exception(rt, 9, "NotSupportedError"));
+                }
+                ChannelCountMode::Max
+            }
+            "clamped-max" => ChannelCountMode::ClampedMax,
+            "explicit" => ChannelCountMode::Explicit,
+            _ => {
+                return Err(rt.throw_str(format!(
+                    "TypeError: Invalid channelCountMode '{text}'"
+                )));
+            }
+        };
+        parsed.channel_count_mode = Some(mode);
+    }
+    let interp_val = rt.get_prop(o, "channelInterpretation")?;
+    if !matches!(interp_val, JsVal::Undefined) {
+        let text = rt.checked_text(&interp_val)?;
+        let interp = match &*text {
+            "speakers" => ChannelInterpretation::Speakers,
+            "discrete" => ChannelInterpretation::Discrete,
+            _ => {
+                return Err(rt.throw_str(format!(
+                    "TypeError: Invalid channelInterpretation '{text}'"
+                )));
+            }
+        };
+        parsed.channel_interpretation = Some(interp);
+    }
+    Ok(parsed)
+}
+
+fn apply_parsed_node_options(rt: &mut JsRuntime, node_id: ObjId, parsed: ParsedNodeOptions) {
+    if let Some(node) = rt.web_audio.nodes.get_mut(&node_id) {
+        if let Some(ch) = parsed.channel_count {
+            node.channel_count = ch;
+        }
+        if let Some(mode) = parsed.channel_count_mode {
+            node.channel_count_mode = mode;
+        }
+        if let Some(interp) = parsed.channel_interpretation {
+            node.channel_interpretation = interp;
+        }
+    }
+}
+
+fn set_initial_param_value(rt: &mut JsRuntime, param_id: ObjId, value: Option<f64>) {
+    if let Some(v) = value
+        && let Some(p) = rt.web_audio.params.get_mut(&param_id)
+    {
+        p.value = v;
+    }
 }
 
 fn make_destination(rt: &mut JsRuntime, ctx_id: ObjId, max_channels: u32) -> ObjId {
@@ -2108,19 +2252,234 @@ pub(super) fn install(rt: &mut JsRuntime) {
     });
     idl::finish(rt, "AudioNode", Some("EventTarget"), 0, "connect", "");
 
-    for sub in [
-        "AnalyserNode",
-        "GainNode",
-        "AudioDestinationNode",
-        "DynamicsCompressorNode",
-        "BiquadFilterNode",
-    ] {
-        let _ = crate::channels::interface(rt, sub, illegal, false);
-        idl::finish(rt, sub, Some("AudioNode"), 0, "", "");
-    }
+    let _ = crate::channels::interface(rt, "AudioDestinationNode", illegal, false);
+    idl::finish(rt, "AudioDestinationNode", Some("AudioNode"), 0, "", "");
 
-    // `OscillatorNode` (inherits `AudioNode`)
-    let (_, osc_proto) = crate::channels::interface(rt, "OscillatorNode", illegal, false);
+    // `GainNode(context, options?)`
+    let _ = crate::channels::interface(
+        rt,
+        "GainNode",
+        |rt, this, args| {
+            let (id, ctx_id, opts) = parse_node_ctor_args(rt, "GainNode", &this, args)?;
+            let node_opts = parse_audio_node_options(rt, opts.as_ref(), false)?;
+            let gain_val = read_opt_finite(rt, opts.as_ref(), "gain")?;
+            let realm = rt.heap[id.0].realm;
+            let node = rt.with_realm(realm, |rt| {
+                make_audio_node_into(rt, Some(id), ctx_id, "createGain")
+            });
+            apply_parsed_node_options(rt, node, node_opts);
+            if let NodeKind::Gain { gain } = rt.web_audio.nodes[&node].kind {
+                set_initial_param_value(rt, gain, gain_val);
+            }
+            Ok(JsVal::Object(node))
+        },
+        false,
+    );
+    idl::finish(rt, "GainNode", Some("AudioNode"), 1, "", "");
+
+    // `AnalyserNode(context, options?)`
+    let _ = crate::channels::interface(
+        rt,
+        "AnalyserNode",
+        |rt, this, args| {
+            let (id, ctx_id, opts) = parse_node_ctor_args(rt, "AnalyserNode", &this, args)?;
+            let node_opts = parse_audio_node_options(rt, opts.as_ref(), false)?;
+            let fft_size = if let Some(ref o) = opts {
+                let v = rt.get_prop(o, "fftSize")?;
+                if matches!(v, JsVal::Undefined) {
+                    2048u32
+                } else {
+                    let n = integer_bits(rt.number_checked(&v)?);
+                    if !(32..=32768).contains(&n) || !n.is_power_of_two() {
+                        return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+                    }
+                    n
+                }
+            } else {
+                2048u32
+            };
+            let max_db = read_opt_finite(rt, opts.as_ref(), "maxDecibels")?.unwrap_or(-30.0);
+            let min_db = read_opt_finite(rt, opts.as_ref(), "minDecibels")?.unwrap_or(-100.0);
+            if min_db >= max_db {
+                return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+            }
+            let smoothing =
+                read_opt_finite(rt, opts.as_ref(), "smoothingTimeConstant")?.unwrap_or(0.8);
+            if !(0.0..=1.0).contains(&smoothing) {
+                return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+            }
+            let realm = rt.heap[id.0].realm;
+            let node = rt.with_realm(realm, |rt| {
+                make_audio_node_into(rt, Some(id), ctx_id, "createAnalyser")
+            });
+            apply_parsed_node_options(rt, node, node_opts);
+            rt.set_prop_raw(node, "fftSize", JsVal::Number(f64::from(fft_size)));
+            rt.set_prop_raw(
+                node,
+                "frequencyBinCount",
+                JsVal::Number(f64::from(fft_size / 2)),
+            );
+            rt.set_prop_raw(node, "minDecibels", JsVal::Number(min_db));
+            rt.set_prop_raw(node, "maxDecibels", JsVal::Number(max_db));
+            rt.set_prop_raw(node, "smoothingTimeConstant", JsVal::Number(smoothing));
+            Ok(JsVal::Object(node))
+        },
+        false,
+    );
+    idl::finish(rt, "AnalyserNode", Some("AudioNode"), 1, "", "");
+
+    // `BiquadFilterNode(context, options?)`
+    let _ = crate::channels::interface(
+        rt,
+        "BiquadFilterNode",
+        |rt, this, args| {
+            let (id, ctx_id, opts) = parse_node_ctor_args(rt, "BiquadFilterNode", &this, args)?;
+            let node_opts = parse_audio_node_options(rt, opts.as_ref(), false)?;
+            let filter_type: Option<&'static str> = if let Some(ref o) = opts {
+                let v = rt.get_prop(o, "type")?;
+                if matches!(v, JsVal::Undefined) {
+                    None
+                } else {
+                    let text = rt.checked_text(&v)?;
+                    match &*text {
+                        "lowpass" => Some("lowpass"),
+                        "highpass" => Some("highpass"),
+                        "bandpass" => Some("bandpass"),
+                        "lowshelf" => Some("lowshelf"),
+                        "highshelf" => Some("highshelf"),
+                        "peaking" => Some("peaking"),
+                        "notch" => Some("notch"),
+                        "allpass" => Some("allpass"),
+                        _ => {
+                            return Err(rt.throw_str(format!(
+                                "TypeError: Invalid BiquadFilterType '{text}'"
+                            )));
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            let q_val = read_opt_finite(rt, opts.as_ref(), "Q")?;
+            let detune_val = read_opt_finite(rt, opts.as_ref(), "detune")?;
+            let freq_val = read_opt_finite(rt, opts.as_ref(), "frequency")?;
+            let gain_val = read_opt_finite(rt, opts.as_ref(), "gain")?;
+            let realm = rt.heap[id.0].realm;
+            let node = rt.with_realm(realm, |rt| {
+                make_audio_node_into(rt, Some(id), ctx_id, "createBiquadFilter")
+            });
+            apply_parsed_node_options(rt, node, node_opts);
+            if let Some(ty) = filter_type {
+                rt.set_prop_raw(node, "type", JsVal::str(ty));
+            }
+            if let NodeKind::BiquadFilter {
+                frequency,
+                detune,
+                q,
+                gain,
+            } = rt.web_audio.nodes[&node].kind
+            {
+                set_initial_param_value(rt, q, q_val);
+                set_initial_param_value(rt, detune, detune_val);
+                set_initial_param_value(rt, frequency, freq_val);
+                set_initial_param_value(rt, gain, gain_val);
+            }
+            Ok(JsVal::Object(node))
+        },
+        false,
+    );
+    idl::finish(rt, "BiquadFilterNode", Some("AudioNode"), 1, "", "");
+
+    // `DynamicsCompressorNode(context, options?)`
+    let _ = crate::channels::interface(
+        rt,
+        "DynamicsCompressorNode",
+        |rt, this, args| {
+            let (id, ctx_id, opts) =
+                parse_node_ctor_args(rt, "DynamicsCompressorNode", &this, args)?;
+            let node_opts = parse_audio_node_options(rt, opts.as_ref(), true)?;
+            let attack_val = read_opt_finite(rt, opts.as_ref(), "attack")?;
+            let knee_val = read_opt_finite(rt, opts.as_ref(), "knee")?;
+            let ratio_val = read_opt_finite(rt, opts.as_ref(), "ratio")?;
+            let release_val = read_opt_finite(rt, opts.as_ref(), "release")?;
+            let threshold_val = read_opt_finite(rt, opts.as_ref(), "threshold")?;
+            let realm = rt.heap[id.0].realm;
+            let node = rt.with_realm(realm, |rt| {
+                make_audio_node_into(rt, Some(id), ctx_id, "createDynamicsCompressor")
+            });
+            apply_parsed_node_options(rt, node, node_opts);
+            if let NodeKind::DynamicsCompressor {
+                threshold,
+                knee,
+                ratio,
+                attack,
+                release,
+            } = rt.web_audio.nodes[&node].kind
+            {
+                set_initial_param_value(rt, attack, attack_val);
+                set_initial_param_value(rt, knee, knee_val);
+                set_initial_param_value(rt, ratio, ratio_val);
+                set_initial_param_value(rt, release, release_val);
+                set_initial_param_value(rt, threshold, threshold_val);
+            }
+            Ok(JsVal::Object(node))
+        },
+        false,
+    );
+    idl::finish(rt, "DynamicsCompressorNode", Some("AudioNode"), 1, "", "");
+
+    // `OscillatorNode(context, options?)` (inherits `AudioNode`)
+    let (_, osc_proto) = crate::channels::interface(
+        rt,
+        "OscillatorNode",
+        |rt, this, args| {
+            let (id, ctx_id, opts) = parse_node_ctor_args(rt, "OscillatorNode", &this, args)?;
+            let node_opts = parse_audio_node_options(rt, opts.as_ref(), false)?;
+            let osc_type: Option<&'static str> = if let Some(ref o) = opts {
+                let v = rt.get_prop(o, "type")?;
+                if matches!(v, JsVal::Undefined) {
+                    None
+                } else {
+                    let text = rt.checked_text(&v)?;
+                    match &*text {
+                        "sine" => Some("sine"),
+                        "square" => Some("square"),
+                        "sawtooth" => Some("sawtooth"),
+                        "triangle" => Some("triangle"),
+                        "custom" => {
+                            return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+                        }
+                        _ => {
+                            return Err(rt.throw_str(format!(
+                                "TypeError: Invalid OscillatorType '{text}'"
+                            )));
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            let freq_val = read_opt_finite(rt, opts.as_ref(), "frequency")?;
+            let detune_val = read_opt_finite(rt, opts.as_ref(), "detune")?;
+            let realm = rt.heap[id.0].realm;
+            let node = rt.with_realm(realm, |rt| {
+                make_audio_node_into(rt, Some(id), ctx_id, "createOscillator")
+            });
+            apply_parsed_node_options(rt, node, node_opts);
+            if let Some(ty) = osc_type {
+                rt.set_prop_raw(node, "type", JsVal::str(ty));
+            }
+            if let NodeKind::Oscillator {
+                frequency, detune, ..
+            } = rt.web_audio.nodes[&node].kind
+            {
+                set_initial_param_value(rt, frequency, freq_val);
+                set_initial_param_value(rt, detune, detune_val);
+            }
+            Ok(JsVal::Object(node))
+        },
+        false,
+    );
     rt.set_hidden(osc_proto, "onended", JsVal::Null);
     rt.set_native_method(osc_proto, "start", |rt, this, args| {
         let id = require_node(rt, &this)?;
@@ -2170,10 +2529,81 @@ pub(super) fn install(rt: &mut JsRuntime) {
         }
         Ok(JsVal::Undefined)
     });
-    idl::finish(rt, "OscillatorNode", Some("AudioNode"), 0, "", "");
+    idl::finish(rt, "OscillatorNode", Some("AudioNode"), 1, "", "");
 
-    // `AudioBufferSourceNode` (inherits `AudioNode`)
-    let (_, src_proto) = crate::channels::interface(rt, "AudioBufferSourceNode", illegal, false);
+    // `AudioBufferSourceNode(context, options?)` (inherits `AudioNode`)
+    let (_, src_proto) = crate::channels::interface(
+        rt,
+        "AudioBufferSourceNode",
+        |rt, this, args| {
+            let (id, ctx_id, opts) =
+                parse_node_ctor_args(rt, "AudioBufferSourceNode", &this, args)?;
+            let init_buf: Option<ObjId> = if let Some(ref o) = opts {
+                let v = rt.get_prop(o, "buffer")?;
+                match v {
+                    JsVal::Undefined | JsVal::Null => None,
+                    JsVal::Object(buf_id) if rt.web_audio.buffers.contains_key(&buf_id) => {
+                        Some(buf_id)
+                    }
+                    _ => {
+                        return Err(rt.throw_str(
+                            "TypeError: Failed to construct 'AudioBufferSourceNode': 'buffer' must be an AudioBuffer or null.",
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            let detune_val = read_opt_finite(rt, opts.as_ref(), "detune")?;
+            let loop_flag = if let Some(ref o) = opts {
+                let v = rt.get_prop(o, "loop")?;
+                if matches!(v, JsVal::Undefined) {
+                    None
+                } else {
+                    Some(v.to_bool())
+                }
+            } else {
+                None
+            };
+            let loop_end = read_opt_finite(rt, opts.as_ref(), "loopEnd")?;
+            let loop_start = read_opt_finite(rt, opts.as_ref(), "loopStart")?;
+            let playback_rate_val = read_opt_finite(rt, opts.as_ref(), "playbackRate")?;
+            let realm = rt.heap[id.0].realm;
+            let node = rt.with_realm(realm, |rt| {
+                make_audio_node_into(rt, Some(id), ctx_id, "createBufferSource")
+            });
+            if let Some(buf_id) = init_buf
+                && let NodeKind::BufferSource {
+                    buffer,
+                    buffer_was_set,
+                    ..
+                } = &mut rt.web_audio.nodes.get_mut(&node).unwrap().kind
+            {
+                *buffer = Some(buf_id);
+                *buffer_was_set = true;
+            }
+            if let Some(lp) = loop_flag {
+                rt.set_prop_raw(node, "loop", JsVal::Bool(lp));
+            }
+            if let Some(ls) = loop_start {
+                rt.set_prop_raw(node, "loopStart", JsVal::Number(ls));
+            }
+            if let Some(le) = loop_end {
+                rt.set_prop_raw(node, "loopEnd", JsVal::Number(le));
+            }
+            if let NodeKind::BufferSource {
+                playback_rate,
+                detune,
+                ..
+            } = rt.web_audio.nodes[&node].kind
+            {
+                set_initial_param_value(rt, playback_rate, playback_rate_val);
+                set_initial_param_value(rt, detune, detune_val);
+            }
+            Ok(JsVal::Object(node))
+        },
+        false,
+    );
     rt.set_hidden(src_proto, "onended", JsVal::Null);
     native_accessor_enum(
         rt,
@@ -2321,7 +2751,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
         }
         Ok(JsVal::Undefined)
     });
-    idl::finish(rt, "AudioBufferSourceNode", Some("AudioNode"), 0, "", "");
+    idl::finish(rt, "AudioBufferSourceNode", Some("AudioNode"), 1, "", "");
 
     for iface in ["MediaStream", "MediaStreamTrack"] {
         let p = rt.alloc_plain_obj();
