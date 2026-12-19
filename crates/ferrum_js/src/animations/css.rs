@@ -675,7 +675,8 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
         if !rt.has_animation_event_listener_kind(n.kind) {
             continue;
         }
-        if crate::interrupt::requested()
+        if rt.agent_checkpoint_pending()
+            || crate::interrupt::requested()
             || (dispatched_any && crate::interrupt::yield_requested())
             || scroll_cap.is_some_and(|d| rt.now_ms() >= d)
         {

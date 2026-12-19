@@ -733,6 +733,33 @@ impl LayoutTree {
         })
     }
 
+    /// Returns `true` if `node_id` or any layout ancestor has a CSS `filter`.
+    pub fn node_has_filter_in_chain(&self, node_id: NodeId) -> bool {
+        let Some(&index) = self.dom_to_index.get(&node_id) else {
+            return false;
+        };
+        let mut cur = Some(index);
+        while let Some(i) = cur {
+            let Some(sn) = self.static_nodes.get(i) else {
+                break;
+            };
+            if sn.has_filter {
+                return true;
+            }
+            cur = sn.parent;
+        }
+        false
+    }
+
+    /// Returns `true` if `node_id` has outset paint (`box-shadow`, `outline`, `text-shadow`)
+    /// that can extend beyond its own `border_box` even when `overflow: hidden` is set.
+    pub fn node_has_outset_paint(&self, node_id: NodeId) -> bool {
+        self.dom_to_index
+            .get(&node_id)
+            .and_then(|&i| self.static_nodes.get(i))
+            .is_some_and(|sn| sn.has_outset_paint)
+    }
+
     /// Returns `true` when `node_id` either clips ALL of its descendants on both
     /// axes (no unclipped `position: absolute`/`fixed`/top-layer escapee) or is a
     /// leaf box whose own text stays inside `border_box`, guaranteeing that any
@@ -745,6 +772,11 @@ impl LayoutTree {
         let Some(sn) = self.static_nodes.get(index) else {
             return false;
         };
+        // Outset shadows/outlines and CSS filters (e.g. `drop-shadow`) paint outside
+        // the element's own border box even when `overflow: hidden` clips descendants.
+        if sn.has_outset_paint || sn.has_filter {
+            return false;
+        }
         if sn.clips_both_axes {
             let mut cur = index + 1;
             while let Some(child) = self.static_nodes.get(cur) {
@@ -850,6 +882,25 @@ impl LayoutTree {
             return None;
         }
         let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
+        // Reject any ancestor filter, shape/curved clip, mask, blend mode, or
+        // backdrop-filter because blitting framebuffer pixels shifts already-filtered
+        // or masked stationary scrollport edges instead of matching a full repaint.
+        let mut anc = sn.parent;
+        while let Some(p) = anc {
+            let psn = &self.static_nodes[p];
+            if psn.has_filter || psn.has_shape_clip || psn.has_curved_overflow {
+                return None;
+            }
+            let pst = &placed.node(p).style;
+            if pst.mask_image_url.is_some()
+                || pst.mask_gradients.is_some()
+                || pst.mix_blend_mode_non_normal
+                || pst.has_backdrop_filter
+            {
+                return None;
+            }
+            anc = psn.parent;
+        }
         let item = placed.item(index);
         if item.opacity < 0.999
             || item.curved_parent.is_some()
@@ -894,6 +945,8 @@ impl LayoutTree {
                 .any(|l| !matches!(l.image, ferrum_css::BackgroundLayerImage::None))
             || st.mask_image_url.is_some()
             || st.mask_gradients.is_some()
+            || st.mix_blend_mode_non_normal
+            || st.has_backdrop_filter
             || st.box_shadows.iter().any(|sh| sh.inset)
         {
             return None;

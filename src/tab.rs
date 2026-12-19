@@ -5956,6 +5956,14 @@ impl Tab {
     }
 
     fn flush_pending_passive_wheel(&mut self, budget_ms: Option<f64>) {
+        if self.pending_passive_wheel.is_none()
+            || self
+                .js
+                .as_ref()
+                .is_none_or(JsRuntime::has_pending_microtask_checkpoint)
+        {
+            return;
+        }
         let Some(pw) = self.pending_passive_wheel.take() else {
             return;
         };
@@ -10763,6 +10771,61 @@ mod scroll_blit_tests {
             tab.scroll_blit_hits(),
             hits0,
             "scrolling while filtered iframe is active must not use retained scroll_blit"
+        );
+    }
+
+    #[test]
+    fn inner_scrollport_inside_filtered_ancestor_skips_scroll_blit_and_matches_full_paint() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#111827;}
+            #wrap{margin:20px;filter:blur(4px);}
+            #box{width:160px;height:120px;overflow-y:auto;background:#ffffff;}
+            .band{height:60px;}
+            .a{background:#ef4444;}
+            .b{background:#3b82f6;}
+            .c{background:#10b981;}
+            .d{background:#f59e0b;}
+        </style></head><body>
+            <div id="wrap"><div id="box">
+                <div class="band a"></div><div class="band b"></div>
+                <div class="band c"></div><div class="band d"></div>
+                <div class="band a"></div><div class="band b"></div>
+            </div></div>
+        </body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/filtered-inner-scroll").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 220.0, height: 180.0 };
+        let mut tab = Tab::empty(79, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(220, 180);
+        let mut ref_p = Painter::new(220, 180);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+
+        let box_id = tab.doc().unwrap().get_element_by_id("box").unwrap();
+        assert!(
+            tab.layout
+                .as_ref()
+                .unwrap()
+                .inner_scroll_blit_spec(box_id, 0.0, 0.0, None)
+                .is_none(),
+            "inner scrollport inside a filtered ancestor must reject inner_scroll_blit_spec"
+        );
+        let hits0 = tab.scroll_blit_hits();
+        tab.scroll_at(vp, 80.0, 80.0, 0.0, 40.0);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        assert_eq!(
+            tab.scroll_blit_hits(),
+            hits0,
+            "inner scroll inside a filtered ancestor must not use scroll_blit"
+        );
+        let saved = std::mem::take(&mut tab.retained_scroll_bufs);
+        tab.paint(&mut ref_p, &mut fonts, vp, false);
+        tab.retained_scroll_bufs = saved;
+        assert_eq!(
+            fast_p.pixels, ref_p.pixels,
+            "inner scroll inside a filtered ancestor must match fresh full paint bit-for-bit"
         );
     }
 }

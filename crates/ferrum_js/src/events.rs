@@ -580,18 +580,27 @@ impl JsRuntime {
 
     /// Dispatches all queued coalesced `scroll` events once per frame tick.
     pub fn flush_scroll_events(&mut self) -> bool {
-        if self.events.pending_scroll.is_empty() || !self.scripting_enabled {
+        if !self.scripting_enabled {
             self.events.pending_scroll.clear();
+            return false;
+        }
+        if self.events.pending_scroll.is_empty() || self.agent_checkpoint_pending() {
             return false;
         }
         let queued = std::mem::take(&mut self.events.pending_scroll);
         let mut ran = false;
         for (i, (realm, target)) in queued.iter().copied().enumerate() {
-            if crate::interrupt::requested() {
-                break;
-            }
-            if ran && crate::interrupt::yield_requested() {
-                self.events.pending_scroll.extend_from_slice(&queued[i..]);
+            if self.agent_checkpoint_pending()
+                || crate::interrupt::requested()
+                || (ran && crate::interrupt::yield_requested())
+            {
+                let mut rest = queued[i..].to_vec();
+                for entry in self.events.pending_scroll.drain(..) {
+                    if !rest.contains(&entry) {
+                        rest.push(entry);
+                    }
+                }
+                self.events.pending_scroll = rest;
                 break;
             }
             if realm != 0 && !self.realms.is_active(realm) {

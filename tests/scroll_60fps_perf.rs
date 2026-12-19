@@ -1156,3 +1156,113 @@ fn smooth_scroll_preserves_residual_travel_per_target_container() {
     );
     app.shutdown();
 }
+
+#[test]
+fn offscreen_parent_with_visible_overflowing_child_is_not_culled() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;background:#ffffff;}
+        @keyframes fade { 0% { opacity: 1; } 50% { opacity: 0.1; } 100% { opacity: 1; } }
+        #parent{position:relative;left:-1000px;top:0;width:100px;height:100px;
+                animation:fade 160ms linear infinite;}
+        #child{position:absolute;left:1000px;top:0;width:80px;height:80px;background:rgb(255,0,0);}
+    </style></head><body>
+        <div id="parent"><div id="child"></div></div>
+    </body></html>"#;
+    let (mut app, mut win, vp) = open_isolated(html, 200, 140);
+    app.set_reduced_motion(ReducedMotionPreference::Off);
+    let mut fonts = FontSystem::new();
+    let mut p1 = Painter::new(200, 140);
+    let mut p2 = Painter::new(200, 140);
+    app.tick(&mut win);
+    app.cur_tab_mut().ensure_layout(&mut fonts);
+    app.cur_tab_mut().paint(&mut p1, &mut fonts, vp, false);
+
+    std::thread::sleep(Duration::from_millis(65));
+    app.tick(&mut win);
+    app.cur_tab_mut().ensure_layout(&mut fonts);
+    app.cur_tab_mut().paint(&mut p2, &mut fonts, vp, false);
+
+    assert_ne!(
+        p1.pixels[40 * 200 + 40],
+        p2.pixels[40 * 200 + 40],
+        "offscreen parent with visible overflowing child must NOT be culled"
+    );
+    app.shutdown();
+}
+
+#[test]
+fn queued_scroll_targets_wait_for_first_listener_microtask_checkpoint() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;height:100%;overflow:hidden;}
+        #row{display:flex;width:400px;height:200px;}
+        .box{width:200px;height:200px;overflow-y:auto;}
+        .tall{height:1200px;}
+    </style></head><body>
+        <div id="row">
+            <div id="s1" class="box"><div class="tall"></div></div>
+            <div id="s2" class="box"><div class="tall"></div></div>
+        </div>
+        <script>
+            window.__log = [];
+            document.getElementById('s1').addEventListener('scroll', () => {
+                window.__log.push('s1-scroll');
+                Promise.resolve().then(() => {
+                    const t0 = performance.now();
+                    while (performance.now() - t0 < 8) {}
+                    window.__log.push('s1-micro-1');
+                }).then(() => {
+                    const t0 = performance.now();
+                    while (performance.now() - t0 < 8) {}
+                    window.__log.push('s1-micro-2');
+                }).then(() => {
+                    window.__log.push('s1-micro-end');
+                });
+            });
+            document.getElementById('s2').addEventListener('scroll', () => {
+                window.__log.push('s2-scroll');
+            });
+        </script>
+    </body></html>"#;
+    let (mut app, mut win, vp) = open_isolated(html, 400, 240);
+    app.render_and_present(&mut win);
+
+    app.cur_tab_mut()
+        .scroll_at(vp, vp.x + 80.0, vp.y + 80.0, 0.0, 80.0);
+    app.cur_tab_mut()
+        .scroll_at(vp, vp.x + 300.0, vp.y + 80.0, 0.0, 80.0);
+
+    {
+        let js = app.cur_tab_mut().js.as_mut().unwrap();
+        assert!(js.has_pending_scroll_events());
+        js.with_scroll_budget(4.0, ferrum_js::JsRuntime::flush_scroll_events);
+        assert!(
+            js.has_pending_microtask_checkpoint(),
+            "8ms Promise chain inside 4ms scroll budget must leave checkpoint_pending set"
+        );
+        assert!(
+            js.has_pending_scroll_events(),
+            "second queued scroll target must be preserved when checkpoint_pending is set"
+        );
+        // Calling flush_scroll_events again while checkpoint_pending is true must NOT dispatch #s2!
+        assert!(!js.flush_scroll_events());
+    }
+    let mid = eval(&mut app, "window.__log.join(',')");
+    assert!(
+        !mid.contains("s2-scroll"),
+        "#s2 scroll listener must not fire before #s1 microtask checkpoint completes, got: {mid}"
+    );
+
+    // Finishing the microtask checkpoint on subsequent turns must drain s1-micro-end BEFORE s2-scroll.
+    for _ in 0..8 {
+        app.tick(&mut win);
+        if eval(&mut app, "window.__log.join(',')").contains("s2-scroll") {
+            break;
+        }
+    }
+    let final_log = eval(&mut app, "window.__log.join(',')");
+    assert_eq!(
+        final_log, "s1-scroll,s1-micro-1,s1-micro-2,s1-micro-end,s2-scroll",
+        "scroll target ordering must complete first listener's Promise chain before dispatching next scroll target"
+    );
+    app.shutdown();
+}

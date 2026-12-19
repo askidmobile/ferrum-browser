@@ -1400,7 +1400,7 @@ impl LayoutTree {
     ) -> Option<Rect> {
         let &index = self.dom_to_index.get(&node_id)?;
         let sn = self.static_nodes.get(index)?;
-        if !sn.has_overflow_hidden {
+        if !sn.has_overflow_hidden || self.node_has_filter_in_chain(node_id) {
             return None;
         }
         let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);

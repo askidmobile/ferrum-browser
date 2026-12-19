@@ -618,9 +618,10 @@ fn broadcast(
         if crate::interrupt::requested() {
             break;
         }
-        if ran
-            && (crate::interrupt::yield_requested()
-                || deadline.is_some_and(|d| rt.now_ms() >= d))
+        if rt.agent_checkpoint_pending()
+            || (ran
+                && (crate::interrupt::yield_requested()
+                    || deadline.is_some_and(|d| rt.now_ms() >= d)))
         {
             deferred = true;
             break;
@@ -658,7 +659,10 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
 /// delivers ready ResizeObserver / IntersectionObserver callbacks within the frame
 /// budget and cleanly defers remaining pending observer queues to the next frame.
 pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bool {
-    if rt.view.observers.active.is_empty() || crate::interrupt::requested() {
+    if rt.view.observers.active.is_empty()
+        || crate::interrupt::requested()
+        || rt.agent_checkpoint_pending()
+    {
         return false;
     }
     if rt.animation_changed() && !rt.pending_layout() {
@@ -690,7 +694,7 @@ pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bo
         if crate::interrupt::requested() {
             return ran;
         }
-        if ran && crate::interrupt::yield_requested() {
+        if rt.agent_checkpoint_pending() || (ran && crate::interrupt::yield_requested()) {
             rt.view.observers.dirty = true;
             return ran;
         }

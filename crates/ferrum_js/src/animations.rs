@@ -580,7 +580,9 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
         rt.scroll_pos.1,
         Some(&axes),
     ) else {
-        return true;
+        // `display: none` is already handled above; missing layout boxes (e.g.
+        // flattened `display: inline` / `display: contents`) must not be culled.
+        return false;
     };
     let (vw, vh) = rt.viewport_size;
     let margin = 128.0;
@@ -591,6 +593,27 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
             || r.y > vh + margin
     };
     if !rect_offscreen(vr) {
+        return false;
+    }
+    // Offscreen culling is only sound when the animated target (and any
+    // descendants / pseudo-elements affected by the animation) cannot paint
+    // outside `box_target`'s own border box into the visible viewport.
+    if tree.node_has_filter_in_chain(box_target) {
+        return false;
+    }
+    let paints_within_box = if e.pseudo != PseudoTarget::None {
+        (e.pseudo != PseudoTarget::After || style.after_positioned.is_none())
+            && (tree.node_clips_pseudo_children(box_target)
+                || (!animates_transform && tree.node_is_leaf_or_clipped(box_target)))
+    } else if svg_root.is_some() {
+        // Inline `<svg>` rasterization clips its internal primitives strictly to its box.
+        !tree.node_has_outset_paint(box_target)
+    } else {
+        style.after_positioned.is_none()
+            && style.display != ferrum_css::Display::ListItem
+            && tree.node_is_leaf_or_clipped(box_target)
+    };
+    if !paints_within_box {
         return false;
     }
     // For infinite transform animations on the element itself (e.g. a repeating
@@ -1739,7 +1762,8 @@ pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
     let notice_cap = rt.scroll_deadline.map(|d| (d - 2.0).min(rt.now_ms() + 1.0));
     let mut notice_ran = false;
     for _ in 0..count.min(1024) {
-        if crate::interrupt::requested()
+        if rt.agent_checkpoint_pending()
+            || crate::interrupt::requested()
             || (notice_ran && crate::interrupt::yield_requested())
             || notice_cap.is_some_and(|d| rt.now_ms() >= d)
         {

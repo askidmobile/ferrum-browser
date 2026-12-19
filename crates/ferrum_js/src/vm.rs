@@ -3160,6 +3160,10 @@ impl JsRuntime {
             || crate::frames::parent_microtasks_pending(self)
     }
 
+    pub fn has_pending_microtask_checkpoint(&self) -> bool {
+        self.agent_checkpoint_pending()
+    }
+
     fn checkpoint_inner(&mut self, limit: usize, allow_gc: bool) {
         let mut remaining = limit;
         let mut jobs_left = 4096usize;
