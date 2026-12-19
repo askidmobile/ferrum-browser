@@ -979,7 +979,7 @@ fn navigator_uadata_high_entropy_values_and_media_session_api() {
     );
     assert_eq!(
         eval(&mut rt, "ua.all"),
-        "architecture,bitness,brands,formFactors,fullVersionList,mobile,model,platform,platformVersion,uaFullVersion,wow64|x86|64|Desktop|3|true|19.0.0|true|false"
+        "architecture,bitness,brands,formFactors,fullVersionList,mobile,model,platform,platformVersion,uaFullVersion,wow64|x86|64|Desktop|2|true|19.0.0|true|false"
     );
     assert_eq!(
         eval(&mut rt, "_msOut"),

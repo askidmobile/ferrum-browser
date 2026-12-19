@@ -935,13 +935,9 @@ impl JsRuntime {
 
     /// Returns the effective base URL of an active realm (`0` = main document).
     pub fn realm_base_url(&self, realm: u16) -> ferrum_net::Url {
-        if realm == 0 {
-            return self.document_base_url.clone();
-        }
-        if let Some(sub_doc) = self.realms.meta(realm).map(|m| m.document_root) {
-            return self.node_base_url(sub_doc).clone();
-        }
-        self.document_base_url.clone()
+        self.realms
+            .document_base_url_for(realm, &self.document_base_url)
+            .clone()
     }
 
     /// Returns the active realm's CSP policy (`0` = main document).

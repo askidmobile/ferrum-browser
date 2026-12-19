@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum_js"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ferrum_css",
  "ferrum_html",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "ferrum_net"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ferrum_platform",
 ]

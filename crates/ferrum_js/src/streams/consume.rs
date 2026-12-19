@@ -9,7 +9,13 @@ const MAX_TOTAL: usize = 128 * 1024 * 1024;
 pub(crate) enum Target {
     Body(&'static str, String, u16),
     Wasm(Option<JsVal>),
-    Upload(Box<HttpRequest>, Credentials, Option<ObjId>),
+    Upload(
+        Box<HttpRequest>,
+        Credentials,
+        Option<ObjId>,
+        ferrum_net::Url,
+        Option<ferrum_net::CspPolicy>,
+    ),
     Cache(ObjId, Box<(body::cache::Key, body::cache::Reply)>),
     Bytes(
         std::rc::Rc<std::cell::Cell<Option<Vec<u8>>>>,
@@ -19,7 +25,7 @@ pub(crate) enum Target {
 impl Target {
     fn signal(&self) -> Option<ObjId> {
         match self {
-            Target::Upload(_, _, signal) | Target::Bytes(_, signal) => *signal,
+            Target::Upload(_, _, signal, _, _) | Target::Bytes(_, signal) => *signal,
             _ => None,
         }
     }
@@ -56,9 +62,16 @@ impl Job {
             Target::Body(mode, mime, realm) => {
                 rt.with_realm(realm, |rt| body::convert(rt, mode, &mime, self.data))
             }
-            Target::Upload(mut req, credentials, signal) => {
+            Target::Upload(mut req, credentials, signal, origin, csp) => {
                 req.body = Some(self.data);
-                let network = requests::submit(rt, Ok((*req, credentials, signal)));
+                let realm = rt.heap[self.promise.0].realm;
+                let network = rt.with_realm(realm, |rt| {
+                    requests::submit_with_snapshot(
+                        rt,
+                        Ok((*req, credentials, signal)),
+                        Some((origin, csp)),
+                    )
+                });
                 return react_to(rt, network, self.promise, Step::Upload);
             }
             Target::Cache(id, entry) => indexed::cache::put_bytes(rt, id, *entry, self.data),
