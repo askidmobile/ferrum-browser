@@ -385,12 +385,7 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
             css_supports_prop_val(&prop, &val)
         } else if let Some(first) = args.first() {
             let cond = rt.val_to_string(first);
-            let inner = cond.trim().trim_start_matches('(').trim_end_matches(')');
-            if let Some((p, v)) = inner.split_once(':') {
-                css_supports_prop_val(p.trim(), v.trim())
-            } else {
-                false
-            }
+            ferrum_css::eval_supports_single_arg(&cond)
         } else {
             false
         };
@@ -706,190 +701,11 @@ pub fn is_css_property_name(prop: &str) -> bool {
 
 /// Honest `CSS.supports(property, value)` check against Ferrum's CSS engine.
 pub fn is_supported_css_prop(prop: &str) -> bool {
-    let raw = prop.trim();
-    if raw.is_empty() || raw.starts_with("webkit") || raw.starts_with("moz") || raw.starts_with("ms") || raw.starts_with("o") && raw.len() > 1 && raw.as_bytes()[1].is_ascii_uppercase() {
-        return false;
-    }
-    let p = camel_to_kebab(raw).to_ascii_lowercase();
-    if p.starts_with("--") {
-        return true;
-    }
-    matches!(
-        p.as_str(),
-        "display"
-            | "position"
-            | "top"
-            | "right"
-            | "bottom"
-            | "left"
-            | "inset"
-            | "inset-inline-start"
-            | "inset-inline-end"
-            | "inset-block-start"
-            | "inset-block-end"
-            | "z-index"
-            | "float"
-            | "clear"
-            | "width"
-            | "min-width"
-            | "max-width"
-            | "height"
-            | "min-height"
-            | "max-height"
-            | "aspect-ratio"
-            | "inset-inline"
-            | "inset-block"
-            | "box-sizing"
-            | "margin"
-            | "margin-top"
-            | "margin-right"
-            | "margin-bottom"
-            | "margin-left"
-            | "margin-inline"
-            | "margin-block"
-            | "padding"
-            | "padding-top"
-            | "padding-right"
-            | "padding-bottom"
-            | "padding-left"
-            | "padding-inline"
-            | "padding-block"
-            | "border"
-            | "border-top"
-            | "border-right"
-            | "border-bottom"
-            | "border-left"
-            | "border-width"
-            | "border-top-width"
-            | "border-right-width"
-            | "border-bottom-width"
-            | "border-left-width"
-            | "border-style"
-            | "border-color"
-            | "border-top-color"
-            | "border-right-color"
-            | "border-bottom-color"
-            | "border-left-color"
-            | "border-radius"
-            | "border-top-left-radius"
-            | "border-top-right-radius"
-            | "border-bottom-right-radius"
-            | "border-bottom-left-radius"
-            | "border-collapse"
-            | "border-spacing"
-            | "color"
-            | "color-scheme"
-            | "background"
-            | "background-color"
-            | "background-image"
-            | "background-repeat"
-            | "background-position"
-            | "background-position-x"
-            | "background-position-y"
-            | "background-size"
-            | "background-attachment"
-            | "background-clip"
-            | "-webkit-background-clip"
-            | "mask"
-            | "mask-image"
-            | "-webkit-mask"
-            | "-webkit-mask-image"
-            | "filter"
-            | "-webkit-filter"
-            | "appearance"
-            | "-webkit-appearance"
-            | "-moz-appearance"
-            | "pointer-events"
-            | "outline"
-            | "outline-offset"
-            | "object-fit"
-            | "object-position"
-            | "isolation"
-            | "will-change"
-            | "text-overflow"
-            | "line-clamp"
-            | "-webkit-line-clamp"
-            | "fill"
-            | "stroke"
-            | "transform-origin"
-            | "animation"
-            | "transition"
-            | "box-shadow"
-            | "text-shadow"
-            | "opacity"
-            | "visibility"
-            | "overflow"
-            | "overflow-x"
-            | "overflow-y"
-            | "font"
-            | "font-family"
-            | "font-size"
-            | "font-weight"
-            | "font-style"
-            | "line-height"
-            | "letter-spacing"
-            | "text-align"
-            | "text-decoration"
-            | "text-transform"
-            | "white-space"
-            | "vertical-align"
-            | "list-style"
-            | "list-style-type"
-            | "cursor"
-            | "content"
-            | "transform"
-            | "flex"
-            | "container"
-            | "container-name"
-            | "container-type"
-            | "flex-direction"
-            | "flex-wrap"
-            | "flex-grow"
-            | "flex-shrink"
-            | "flex-basis"
-            | "justify-content"
-            | "align-content"
-            | "place-content"
-            | "place-items"
-            | "place-self"
-            | "justify-items"
-            | "justify-self"
-            | "order"
-            | "flex-flow"
-            | "align-items"
-            | "align-self"
-            | "gap"
-            | "row-gap"
-            | "column-gap"
-            | "grid"
-            | "grid-template"
-            | "grid-template-columns"
-            | "grid-template-rows"
-            | "grid-template-areas"
-            | "grid-auto-flow"
-            | "grid-auto-rows"
-            | "grid-auto-columns"
-            | "grid-area"
-            | "grid-column"
-            | "grid-column-start"
-            | "grid-column-end"
-            | "grid-row"
-            | "grid-row-start"
-            | "grid-row-end"
-            | "grid-gap"
-            | "grid-row-gap"
-            | "grid-column-gap"
-    )
+    ferrum_css::is_supported_css_property(prop)
 }
 
 fn css_supports_prop_val(prop: &str, val: &str) -> bool {
-    let p = prop.trim().to_ascii_lowercase();
-    let v = val.trim();
-    if p.is_empty() || v.is_empty() || !is_supported_css_prop(&p) {
-        return false;
-    }
-    let decls = ferrum_css::parse_declarations(&format!("{p}: {v}"));
-    !decls.is_empty()
+    ferrum_css::eval_supports_declaration(prop, val)
 }
 
 // ============================================================================
@@ -1595,7 +1411,9 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
             let sub_doc = ferrum_html::parser::parse_inert_subdocument(&mut rt.doc, &src);
             let wrapped = wrap_sub_document(rt, sub_doc);
             if let JsVal::Object(oid) = wrapped {
+                let compat = document_compat_mode(&rt.doc, sub_doc, &mime);
                 rt.set_prop_raw(oid, "contentType", JsVal::str(mime));
+                rt.set_prop_raw(oid, "compatMode", JsVal::str(compat));
             }
             Ok(wrapped)
         });
@@ -2495,10 +2313,32 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     });
     rt.set_native_method(dp, "getNumberOfChars", |rt, this, _| {
         let Some(nid) = unwrap_dom_node(rt, &this) else {
-            return Ok(JsVal::Number(0.0));
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
         };
+        if let Some(positions) = svg_text_char_positions(rt, nid) {
+            return Ok(JsVal::Number(positions.len() as f64));
+        }
         let n = JsString::utf16_len_str(&rt.doc.text_content(nid));
         Ok(JsVal::Number(n as f64))
+    });
+    rt.set_native_method(dp, "getStartPositionOfChar", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        };
+        let Some(arg0) = args.first() else {
+            return Err(rt.throw_str(
+                "TypeError: Failed to execute 'getStartPositionOfChar': 1 argument required",
+            ));
+        };
+        let raw_idx = rt.number_checked(arg0)?;
+        let Some(positions) = svg_text_char_positions(rt, nid) else {
+            return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+        };
+        if !raw_idx.is_finite() || raw_idx < 0.0 || (raw_idx as usize) >= positions.len() {
+            return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+        }
+        let (x, y) = positions[raw_idx as usize];
+        Ok(crate::geometry::point(rt, x as f64, y as f64))
     });
     rt.set_native_method(dp, "getRootNode", |rt, this, args| {
         let Some(nid) = unwrap_dom_node(rt, &this) else { return Ok(this); };
@@ -2655,8 +2495,19 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     let JsVal::Object(doc_obj) = wrap_dom_node(rt, doc_root) else {
         unreachable!()
     };
+    let path_low = rt.base_url.path.to_ascii_lowercase();
+    let doc_ct = if path_low.ends_with(".svg") {
+        "image/svg+xml"
+    } else if path_low.ends_with(".xhtml") {
+        "application/xhtml+xml"
+    } else if path_low.ends_with(".xml") {
+        "application/xml"
+    } else {
+        "text/html"
+    };
+    let compat_mode = document_compat_mode(&rt.doc, doc_root, doc_ct);
     rt.set_prop_raw(doc_obj, "readyState", JsVal::str("complete"));
-    rt.set_prop_raw(doc_obj, "compatMode", JsVal::str("CSS1Compat"));
+    rt.set_prop_raw(doc_obj, "compatMode", JsVal::str(compat_mode));
     rt.set_prop_raw(doc_obj, "characterSet", JsVal::str("UTF-8"));
     rt.set_prop_raw(doc_obj, "defaultCharset", JsVal::str("UTF-8"));
     rt.set_prop_raw(doc_obj, "charset", JsVal::str("UTF-8"));
@@ -3251,6 +3102,7 @@ fn create_dom_implementation(rt: &mut JsRuntime) -> ObjId {
                 _ => "application/xml",
             };
             rt.set_prop_raw(oid, "contentType", JsVal::str(content_type));
+            rt.set_prop_raw(oid, "compatMode", JsVal::str("CSS1Compat"));
         }
         Ok(wrapped)
     });
@@ -3260,6 +3112,7 @@ fn create_dom_implementation(rt: &mut JsRuntime) -> ObjId {
         let wrapped = wrap_sub_document(rt, sub_doc);
         if let JsVal::Object(oid) = wrapped {
             rt.set_prop_raw(oid, "contentType", JsVal::str("text/html"));
+            rt.set_prop_raw(oid, "compatMode", JsVal::str("CSS1Compat"));
         }
         Ok(wrapped)
     });
@@ -3564,6 +3417,57 @@ pub(crate) fn compute_element_style_for_js(
         vp,
         &ferrum_css::InteractionState::default(),
     )
+}
+
+fn svg_text_char_positions(rt: &mut JsRuntime, nid: NodeId) -> Option<Vec<(f32, f32)>> {
+    let mut svg_root: Option<NodeId> = None;
+    let mut cur = Some(nid);
+    for _ in 0..64 {
+        let Some(id) = cur else { break };
+        if let Some(el) = rt.doc.as_element(id)
+            && el.namespace == Namespace::Svg
+            && el.tag_name == "svg"
+        {
+            svg_root = Some(id);
+        }
+        cur = rt.doc.nodes.get(id.0).and_then(|n| n.parent);
+    }
+    let svg_root = svg_root?;
+    if rt.pending_layout() || !rt.view.styles.contains_key(&svg_root) {
+        rt.flush_element_layout(svg_root);
+    }
+    let vp = rt
+        .node_bounds
+        .get(&svg_root)
+        .map(|r| (r.2, r.3))
+        .filter(|&(w, h)| w > 0.0 && h > 0.0)
+        .unwrap_or(rt.viewport_size);
+    if rt.view.styles.contains_key(&svg_root) {
+        return ferrum_image::svg::InlineSvg::new(&rt.doc, &rt.view.styles)
+            .with_sprites(Some(&rt.view.svg_sprites))
+            .text_char_positions(nid, vp);
+    }
+    let media_vp = ferrum_css::MediaViewport {
+        width: rt.viewport_size.0.max(120.),
+        height: rt.viewport_size.1.max(120.),
+        dark_mode: rt.dark_mode,
+        reduced_motion: rt.reduced_motion,
+    };
+    let sheets = rt
+        .view
+        .sources
+        .collect_at(&rt.doc, rt.scripting_enabled, rt.csp.as_ref(), media_vp);
+    let owned_sheets: Vec<ferrum_css::Stylesheet> =
+        sheets.iter().map(|s| s.as_ref().clone()).collect();
+    let fresh = ferrum_css::compute_styles(
+        &rt.doc,
+        &owned_sheets,
+        media_vp,
+        &rt.view.sources.interaction,
+    );
+    ferrum_image::svg::InlineSvg::new(&rt.doc, &fresh)
+        .with_sprites(Some(&rt.view.svg_sprites))
+        .text_char_positions(nid, vp)
 }
 
 fn create_svg_animated_length(rt: &mut JsRuntime, val: f64) -> JsVal {
@@ -4259,6 +4163,61 @@ pub(crate) fn create_blank_html_subdoc(rt: &mut JsRuntime, title: &str) -> NodeI
     sub_doc
 }
 
+pub(crate) fn document_compat_mode(
+    doc: &ferrum_html::Document,
+    doc_root: NodeId,
+    content_type: &str,
+) -> &'static str {
+    if content_type.to_ascii_lowercase().contains("xml") {
+        return "CSS1Compat";
+    }
+    let children = doc.children(doc_root);
+    // Standalone SVG documents render in standards mode even without a DOCTYPE.
+    if children.iter().any(|&c| {
+        doc.as_element(c)
+            .is_some_and(|el| el.namespace == Namespace::Svg)
+    }) {
+        return "CSS1Compat";
+    }
+    let Some((name, public_id, system_id)) = children.iter().find_map(|&c| {
+        if let NodeKind::Doctype {
+            name,
+            public_id,
+            system_id,
+        } = &doc.nodes[c.0].kind
+        {
+            Some((name.as_str(), public_id.as_str(), system_id.as_str()))
+        } else {
+            None
+        }
+    }) else {
+        return "BackCompat";
+    };
+    if !name.eq_ignore_ascii_case("html") {
+        return "BackCompat";
+    }
+    let pub_low = public_id.trim().to_ascii_lowercase();
+    if pub_low.is_empty() {
+        return "CSS1Compat";
+    }
+    let sys_empty = system_id.trim().is_empty();
+    if (pub_low.contains("html 4.01 transitional") || pub_low.contains("html 4.01 frameset"))
+        && sys_empty
+    {
+        return "BackCompat";
+    }
+    if pub_low.contains("html 4.0 transitional")
+        || pub_low.contains("html 4.0 frameset")
+        || pub_low.contains("html 3.")
+        || pub_low.contains("html 2.")
+        || pub_low.contains("html level")
+        || pub_low == "html"
+    {
+        return "BackCompat";
+    }
+    "CSS1Compat"
+}
+
 pub(crate) fn wrap_sub_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
     let JsVal::Object(obj) = wrap_dom_node(rt, doc_id) else {
         return JsVal::Null;
@@ -4283,7 +4242,15 @@ pub(crate) fn wrap_sub_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
         JsVal::Null
     };
     rt.set_prop_raw(obj, "defaultView",view);
-    rt.set_prop_raw(obj, "compatMode", JsVal::str("CSS1Compat"));
+    let ct = rt
+        .heap[obj.0]
+        .props
+        .get("contentType")
+        .map(|p| p.value.clone())
+        .map(|v| rt.val_to_string(&v))
+        .unwrap_or_else(|| String::from("text/html"));
+    let compat = document_compat_mode(&rt.doc, doc_id, &ct);
+    rt.set_prop_raw(obj, "compatMode", JsVal::str(compat));
     rt.set_native_method(obj, "getElementById", selectors::get_by_id);
     rt.set_native_method(obj, "createElement", |rt, this, args| {
         let owner = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());

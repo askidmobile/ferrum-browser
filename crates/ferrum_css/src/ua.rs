@@ -119,7 +119,9 @@ table {
     border-spacing: 2px;
     text-align: left;
 }
-thead, tbody, tfoot { display: table-row-group; vertical-align: middle; }
+thead { display: table-header-group; vertical-align: middle; }
+tbody { display: table-row-group; vertical-align: middle; }
+tfoot { display: table-footer-group; vertical-align: middle; }
 caption { display: table-caption; text-align: center; }
 colgroup { display: table-column-group; }
 col { display: table-column; }

@@ -122,6 +122,33 @@ fn stretch(item: &ComputedStyle, parent: &ComputedStyle) -> bool {
         && !item.width_intrinsic.is_intrinsic()
 }
 
+fn initial_text_run(
+    ctx: &mut LayoutSession<'_, '_>,
+    parent: &LayoutNode,
+    run: &[FlowItem],
+    cb: Rect,
+    single: bool,
+) -> LayoutNode {
+    let cw = parent.dims.content.width;
+    let mut tbox = LayoutNode::new(None, ComputedStyle::inherit_from(&parent.style));
+    let width = if single && parent.style.align_items == AlignItems::Stretch {
+        cw
+    } else {
+        measure_flow_items_intrinsic_width(ctx, run, &parent.style).min(cw)
+    };
+    let h = layout_inline_flow_items(ctx, &mut tbox, run, 0.0, 0.0, width.max(1.0), cb, false, false);
+    if let Some(pdom) = parent.dom_node {
+        for tr in &mut tbox.text_runs {
+            if tr.style_node == NodeId(0) {
+                tr.style_node = pdom;
+            }
+        }
+    }
+    tbox.dims.content.width = width;
+    tbox.dims.content.height = h;
+    tbox
+}
+
 fn initial(
     ctx: &mut LayoutSession<'_, '_>,
     parent: &LayoutNode,
@@ -130,26 +157,6 @@ fn initial(
     single: bool,
 ) -> LayoutNode {
     let cw = parent.dims.content.width;
-    if matches!(ctx.doc.nodes[id.0].kind, NodeKind::Text(_)) {
-        let mut tbox = LayoutNode::new(None, ComputedStyle::inherit_from(&parent.style));
-        let width = if single && parent.style.align_items == AlignItems::Stretch {
-            cw
-        } else {
-            let text = collapse_whitespace(&ctx.doc.text_content(id));
-            ctx.fonts.measure_style(&text, &parent.style).min(cw)
-        };
-        let h = layout_inline_run_group(ctx, &mut tbox, &[id], 0.0, 0.0, width, cb);
-        if let Some(pdom) = parent.dom_node {
-            for tr in &mut tbox.text_runs {
-                if tr.style_node == NodeId(0) {
-                    tr.style_node = pdom;
-                }
-            }
-        }
-        tbox.dims.content.width = width;
-        tbox.dims.content.height = h;
-        return tbox;
-    }
 
     let style = ctx.styles[&id].clone();
     let mut item = LayoutNode::new(Some(id), style.clone());
@@ -283,12 +290,13 @@ pub(super) fn arrange(
     let mut lines = Vec::new();
     let mut line = Line::new();
     for child in ids {
-        let item = match child {
-            FlexChild::Node(id) => initial(ctx, parent, id, cb, single),
-            _ => {
-                let (style, _) = child.generated(&parent.style).unwrap();
+        let item = match &child {
+            FlexChild::Node(id) => initial(ctx, parent, *id, cb, single),
+            FlexChild::TextRun(run) => initial_text_run(ctx, parent, run, cb, single),
+            FlexChild::Pseudo { .. } => {
+                let (style, _) = child.generated(ctx.styles, &parent.style).unwrap();
                 let outer = (single && stretch(style, &parent.style)).then_some(width);
-                generated::flex_box(ctx, parent, child, outer, definite.unwrap_or(0.))
+                generated::flex_box(ctx, parent, &child, outer, definite.unwrap_or(0.))
             }
         };
         let size = measure(&item, definite.unwrap_or(0.));

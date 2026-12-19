@@ -155,3 +155,94 @@ fn inherited_shadows_keep_current_color_distinct_from_an_equal_literal() {
     assert_eq!(child.border_top_color, green);
     assert_eq!(child.border_left_color, red);
 }
+
+fn paint_doc(html: &str, css: &str, w: usize, h: usize) -> impl Fn(usize, usize) -> u32 + use<> {
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[parse_stylesheet(css)],
+        MediaViewport {
+            width: w as f32,
+            height: h as f32,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let images = HashMap::new();
+    let mut fonts = FontSystem::new();
+    let layout = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        images: &images,
+        fonts: &mut fonts,
+        viewport_w: w as f32,
+        viewport_h: h as f32,
+    });
+    let mut painter = Painter::new(w as u32, h as u32);
+    paint_webpage(
+        &mut painter,
+        &mut fonts,
+        PaintWebpageParams {
+            doc: &doc,
+            layout: &layout,
+            styles: &styles,
+            images: &images,
+            frame_surfaces: None,
+            svg_cache: &mut HashMap::new(),
+            viewport_rect: Rect {
+                x: 0.,
+                y: 0.,
+                width: w as f32,
+                height: h as f32,
+            },
+            scroll_x: 0.,
+            scroll_y: 0.,
+            zoom: 1.,
+            focused_node: None,
+            caret_visible: false,
+            search_matches: &[],
+            active_match_idx: None,
+            selection_rects: &[],
+            inspected_node: None,
+            elem_scroll_y: None,
+        },
+    );
+    move |x, y| painter.pixels[y * w + x]
+}
+
+#[test]
+fn root_background_preserves_positioning_area_while_extending_paint_to_canvas() {
+    // Non-repeating root gradient sized to html's 100x100 box must NOT stretch across the 200px canvas.
+    let at = paint_doc(
+        "<!doctype html><html><body></body></html>",
+        "html{width:100px;height:100px;background:linear-gradient(to right,red,blue) no-repeat}body{margin:0}",
+        200,
+        150,
+    );
+    let rgb = |px: u32| (((px >> 16) & 0xff) as i32, ((px >> 8) & 0xff) as i32, (px & 0xff) as i32);
+    let (r0, g0, b0) = rgb(at(2, 50));
+    assert!(r0 > 240 && g0 < 10 && b0 < 15, "left edge should be red: {:?}", (r0, g0, b0));
+    let (rm, gm, bm) = rgb(at(50, 50));
+    assert!(
+        (rm - 127).abs() <= 10 && gm < 10 && (bm - 127).abs() <= 10,
+        "midpoint at x=50 should be purple (not stretched across 200px): {:?}",
+        (rm, gm, bm)
+    );
+    let (r98, g98, b98) = rgb(at(98, 50));
+    assert!(r98 < 15 && g98 < 10 && b98 > 240, "right edge at x=98 should be blue: {:?}", (r98, g98, b98));
+    assert_eq!(at(150, 50), WHITE, "x=150 outside 100px no-repeat root image must remain canvas white");
+    assert_eq!(at(50, 120), WHITE, "y=120 outside 100px no-repeat root image must remain canvas white");
+
+    // Repeating root background tiles across the entire canvas anchored at html's (10,10) origin.
+    let rep = paint_doc(
+        "<!doctype html><html><body></body></html>",
+        "html{width:40px;height:40px;margin:10px;background:linear-gradient(to right,red 50%,blue 50%) repeat}body{margin:0}",
+        200,
+        150,
+    );
+    assert_eq!(rep(15, 15), RED, "inside first half of root box should be red");
+    assert_eq!(rep(35, 15), 0xff0000ff, "inside second half of root box should be blue");
+    assert_eq!(rep(55, 15), RED, "tiled past root box right edge should repeat anchored to root origin");
+    assert_eq!(rep(5, 15), 0xff0000ff, "tiled left of root margin should repeat seamlessly");
+    assert_eq!(rep(15, 100), RED, "tiled below root box height should cover canvas");
+}

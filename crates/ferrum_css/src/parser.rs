@@ -390,23 +390,8 @@ fn parse_rules_into(
                         }
                     }
                 } else if lower_hdr.starts_with("@supports") {
-                    let cond = lower_hdr.trim_start_matches("@supports").trim();
-                    // Skip `@supports not (...)` fallback blocks for features Ferrum supports
-                    let skip_not = cond.starts_with("not")
-                        && (cond.contains("display")
-                            || cond.contains("aspect-ratio")
-                            || cond.contains("grid")
-                            || cond.contains("flex")
-                            || cond.contains("overflow")
-                            || cond.contains("container-type")
-                            || cond.contains("gap")
-                            || cond.contains("inset")
-                            || cond.contains("sticky")
-                            || cond.contains("transform")
-                            || cond.contains("filter")
-                            || cond.contains("clip-path")
-                            || cond.contains("selector(:has"));
-                    if !skip_not {
+                    let cond = header["@supports".len()..].trim();
+                    if crate::validate::eval_supports_condition(cond) {
                         parse_rules_into(block_inner, media, sheet, depth + 1, budget);
                     }
                 } else if lower_hdr.starts_with("@keyframes") || lower_hdr.starts_with("@-webkit-keyframes") {
@@ -875,22 +860,8 @@ fn parse_style_block(
                         }
                     }
                 } else if lower_hdr.starts_with("@supports") {
-                    let cond = lower_hdr.trim_start_matches("@supports").trim();
-                    let skip_not = cond.starts_with("not")
-                        && (cond.contains("display")
-                            || cond.contains("aspect-ratio")
-                            || cond.contains("grid")
-                            || cond.contains("flex")
-                            || cond.contains("overflow")
-                            || cond.contains("container-type")
-                            || cond.contains("gap")
-                            || cond.contains("inset")
-                            || cond.contains("sticky")
-                            || cond.contains("transform")
-                            || cond.contains("filter")
-                            || cond.contains("clip-path")
-                            || cond.contains("selector(:has"));
-                    if !skip_not
+                    let cond = header["@supports".len()..].trim();
+                    if crate::validate::eval_supports_condition(cond)
                         && let Some(rem) = budget.nesting_bytes.checked_sub(sel_text.len().max(1))
                     {
                         flush_style_decls(
@@ -1162,9 +1133,10 @@ fn parse_single_declaration(item: &str) -> Option<Declaration> {
     if val.is_empty() {
         return None;
     }
+    let canonical = crate::validate::validate_property_value(&property, val)?;
     Some(Declaration {
         property,
-        value: val.to_owned(),
+        value: canonical,
         important,
     })
 }

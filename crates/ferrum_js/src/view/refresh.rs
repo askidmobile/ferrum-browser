@@ -657,7 +657,17 @@ impl JsRuntime {
         );
     }
 
+    pub(crate) fn flush_element_style(&mut self, id: NodeId) {
+        let force_display = self.has_stale_display_animation_on_ancestor(id);
+        self.flush_element_inner(id, force_display);
+    }
+
     pub(crate) fn flush_element_layout(&mut self, id: NodeId) {
+        let force_display = self.has_stale_display_animation();
+        self.flush_element_inner(id, force_display);
+    }
+
+    fn flush_element_inner(&mut self, id: NodeId, force_display_anim: bool) {
         if !crate::web_apis::is_connected_to_main_doc(&self.doc, id) {
             if let Some(realm) = self.realms.connected_realm_for_node(&self.doc, id) {
                 self.flush_child_realm_layout(realm);
@@ -667,10 +677,10 @@ impl JsRuntime {
             self.node_bounds.remove(&id);
             return;
         }
-        if self.view.generation == Some(self.doc.dirty_generation) {
+        if self.view.generation == Some(self.doc.dirty_generation) && !force_display_anim {
             return;
         }
-        self.reflow(Some(id), false);
+        self.reflow_ex(Some(id), false, force_display_anim);
     }
 
     pub(super) fn flush_box_metric(&mut self, id: NodeId, metric: &str) {
@@ -767,6 +777,11 @@ impl JsRuntime {
     }
 
     fn reflow(&mut self, target: Option<NodeId>, rendering: bool) {
+        let force_display_anim = self.has_stale_display_animation();
+        self.reflow_ex(target, rendering, force_display_anim);
+    }
+
+    fn reflow_ex(&mut self, target: Option<NodeId>, rendering: bool, force_display_anim: bool) {
         if ferrum_platform::stack_is_low() {
             return;
         }
@@ -774,10 +789,10 @@ impl JsRuntime {
         // realm triggered a parent layout flush, switch back to realm 0 so the
         // main document uses its own viewport, scroll offset, and CSP.
         if self.realms.current != 0 {
-            self.with_realm(0, |rt| rt.reflow(target, rendering));
+            self.with_realm(0, |rt| rt.reflow_ex(target, rendering, force_display_anim));
             return;
         }
-        if self.view.generation == Some(self.doc.dirty_generation) {
+        if self.view.generation == Some(self.doc.dirty_generation) && !force_display_anim {
             if !rendering {
                 self.sync_animated_layers(target);
             }

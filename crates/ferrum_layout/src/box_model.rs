@@ -136,6 +136,10 @@ pub struct TextRun {
     /// run from the preceding inline item in source order (false for unspaced
     /// CJK/Thai/inline splits).
     pub space_before: bool,
+    /// True when `::first-line` or `::first-letter` altered this run's effective
+    /// style during layout so paint-only updates will not clobber it with the
+    /// originating element's base style.
+    pub has_typographic_pseudo: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -315,6 +319,7 @@ pub struct LayoutTree {
     pub viewport_height: f32,
     pub content_height: f32,
     pub node_bounds: HashMap<NodeId, Rect>,
+    pub(crate) has_typographic_pseudo_runs: bool,
 }
 
 impl LayoutTree {
@@ -327,7 +332,16 @@ impl LayoutTree {
         while let Some(node) = pending.pop() {
             if let Some(id) = node.dom_node
                 && node.style.container_type != ContainerType::Normal
-                && !matches!(node.style.display, Display::Inline | Display::Contents | Display::None)
+                && !matches!(
+                    node.style.display,
+                    Display::Inline
+                        | Display::Contents
+                        | Display::None
+                        | Display::InlineListItem
+                        | Display::Ruby
+                        | Display::RubyBase
+                        | Display::RubyText
+                )
             {
                 let r = node.dims.content;
                 let height = if node.style.container_type == ContainerType::Size { r.height } else { 0. };

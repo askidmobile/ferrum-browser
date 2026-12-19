@@ -1131,3 +1131,383 @@ fn webidl_structured_clone_domquad_and_non_serializable_interfaces() {
         "true|true|true"
     );
 }
+
+#[test]
+fn css_supports_compat_mode_svg_dompoint_and_discrete_display_transitions() {
+    // 1. CSS.supports() + getComputedStyle.transitionBehavior
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var d = document.getElementById('host');
+            d.style.transitionBehavior = 'allow-discrete';
+            [
+                CSS.supports('display', 'flex !important'),
+                CSS.supports('display', 'flex !important extra'),
+                CSS.supports('(display: /* c */ flex)'),
+                CSS.supports('transition-behavior', 'allow-discrete'),
+                CSS.supports('transition-behavior', 'bogus'),
+                CSS.supports('not (position-anchor: --a)'),
+                CSS.supports('(position-anchor: --a)'),
+                CSS.supports('not display: flex'),
+                CSS.supports('(display: flex) and color: red'),
+                CSS.supports('display: flex'),
+                'transitionBehavior' in getComputedStyle(d)
+            ].join(',')
+        "#
+        ),
+        "true,false,true,true,false,true,false,false,false,true,true"
+    );
+
+    // 2. document.compatMode across standards, quirks, HTML 4.01, DOMParser, about:blank iframe, createHTMLDocument, standalone SVG
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var p = new DOMParser();
+            var f = document.createElement('iframe');
+            document.body.appendChild(f);
+            [
+                document.compatMode,
+                f.contentDocument.compatMode,
+                p.parseFromString('<div>hi</div>', 'text/html').compatMode,
+                p.parseFromString('<!DOCTYPE html><div>hi</div>', 'text/html').compatMode,
+                p.parseFromString('<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"><div></div>', 'text/html').compatMode,
+                p.parseFromString('<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd"><div></div>', 'text/html').compatMode,
+                p.parseFromString('<svg xmlns="http://www.w3.org/2000/svg"></svg>', 'image/svg+xml').compatMode,
+                document.implementation.createHTMLDocument('t').compatMode
+            ].join(',')
+        "#
+        ),
+        "CSS1Compat,CSS1Compat,BackCompat,CSS1Compat,BackCompat,CSS1Compat,CSS1Compat,CSS1Compat"
+    );
+
+    let mut quirks_rt = JsRuntime::new(
+        parse_html("<div>quirks</div>"),
+        Url::parse("https://event.test/").unwrap(),
+        HttpClient::new(),
+    );
+    assert_eq!(eval(&mut quirks_rt, "document.compatMode"), "BackCompat");
+
+    let mut svg_rt = JsRuntime::new(
+        parse_html(r#"<svg xmlns="http://www.w3.org/2000/svg"><text id="t" x="10" y="20"><tspan id="s">abc</tspan><tspan id="d" dx="5" dy="4">de</tspan><tspan id="c" x="99" y="88" style="display:contents">xy</tspan></text></svg>"#),
+        Url::parse("https://event.test/icon.svg").unwrap(),
+        HttpClient::new(),
+    );
+    let svg_styles = ferrum_css::compute_styles(
+        &svg_rt.doc,
+        &[],
+        ferrum_css::MediaViewport {
+            width: 800.,
+            height: 600.,
+            dark_mode: false,
+            reduced_motion: false,
+        },
+        &ferrum_css::InteractionState::default(),
+    );
+    svg_rt.view.styles = svg_styles.into();
+    assert_eq!(eval(&mut svg_rt, "document.compatMode"), "CSS1Compat");
+    let mut xml_svg_doc = ferrum_html::Document::new();
+    let svg_root = xml_svg_doc.create_element("svg", ferrum_html::Namespace::Svg, Vec::new());
+    xml_svg_doc.append_child(xml_svg_doc.root(), svg_root);
+    let mut xml_svg_rt = JsRuntime::new(
+        xml_svg_doc,
+        Url::parse("https://event.test/").unwrap(),
+        HttpClient::new(),
+    );
+    assert_eq!(eval(&mut xml_svg_rt, "document.compatMode"), "CSS1Compat");
+
+    // 3. SVGTextContentElement.getStartPositionOfChar returns resolved DOMPoint coordinates
+    //    (inheriting <text> x/y, advancing across spans + dx/dy, ignoring x/y on display:contents).
+    assert_eq!(
+        eval(
+            &mut svg_rt,
+            r#"
+            var t = document.getElementById('t');
+            var s = document.getElementById('s');
+            var d = document.getElementById('d');
+            var c = document.getElementById('c');
+            var ptT0 = t.getStartPositionOfChar({ valueOf: function() { return 0; } });
+            var ptS0 = s.getStartPositionOfChar(0);
+            var ptS1 = s.getStartPositionOfChar(1);
+            var ptD0 = d.getStartPositionOfChar(0);
+            var ptT3 = t.getStartPositionOfChar(3);
+            var ptC0 = c.getStartPositionOfChar(0);
+            var ptD1 = d.getStartPositionOfChar(1);
+            var threwNoArg = false;
+            try { t.getStartPositionOfChar(); } catch (e) { threwNoArg = e instanceof TypeError; }
+            var threwBadThis = false;
+            try { t.getStartPositionOfChar.call({}, 0); } catch (e) { threwBadThis = e instanceof TypeError; }
+            [
+                ptT0 instanceof DOMPoint,
+                ptS0 instanceof DOMPoint,
+                ptS0.x === 10 && ptS0.y === 20 && ptS0.z === 0 && ptS0.w === 1,
+                ptS1.x > ptS0.x && ptS1.y === 20,
+                Math.abs(ptD0.x - ptT3.x) < 0.01 && ptD0.y === 24 && ptD0.x > ptS1.x + 5,
+                ptC0 instanceof DOMPoint && ptC0.x > ptD1.x && ptC0.x < 90 && ptC0.y === 24,
+                t.getNumberOfChars() === 7 && s.getNumberOfChars() === 3 && c.getNumberOfChars() === 2,
+                threwNoArg,
+                threwBadThis
+            ].join(',')
+        "#
+        ),
+        "true,true,true,true,true,true,true,true,true"
+    );
+
+    // 4. Discrete display: block -> none transitions: concurrent opacity fade-out, last-wins override,
+    //    descendant style restoration while visible, and no re-trigger after end.
+    let mut tr_rt = JsRuntime::new(
+        parse_html("<!doctype html><div id='a' style='display:block;opacity:1;transition:opacity 1s, display 1s allow-discrete'><p id='child' style='color:rgb(1, 2, 3)'>hi</p></div><div id='b' style='display:block;transition:all 1s allow-discrete, display 1s normal'></div>"),
+        Url::parse("https://event.test/").unwrap(),
+        HttpClient::new(),
+    );
+    let vp = ferrum_css::MediaViewport {
+        width: 800.,
+        height: 600.,
+        dark_mode: false,
+        reduced_motion: false,
+    };
+    let initial = ferrum_css::compute_styles(&tr_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    tr_rt.view.styles = initial.into();
+    eval(&mut tr_rt, "document.getElementById('a').style.display = 'none'; document.getElementById('a').style.opacity = '0'; document.getElementById('b').style.display = 'none';");
+    let mut next = ferrum_css::compute_styles(&tr_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    let child_id = tr_rt.doc.get_element_by_id("child").unwrap();
+    assert!(!next.contains_key(&child_id), "cascade omits descendants of display:none before animation sampling");
+    tr_rt.sample_animations(&mut next, &[]);
+    let a_id = tr_rt.doc.get_element_by_id("a").unwrap();
+    let b_id = tr_rt.doc.get_element_by_id("b").unwrap();
+    assert_eq!(next[&a_id].display, ferrum_css::Display::Block);
+    assert_eq!(
+        next.get(&child_id).map(|s| (s.display, s.color)),
+        Some((ferrum_css::Display::Block, ferrum_css::CssColor::rgb(1, 2, 3))),
+        "exit transition keeping #a visible must restore #child's computed style"
+    );
+    assert_eq!(next[&b_id].display, ferrum_css::Display::None);
+    assert_eq!(
+        eval(&mut tr_rt, "document.getElementById('a').getAnimations().map(function(x){return x.transitionProperty;}).sort().join(',')"),
+        "display,opacity"
+    );
+    assert_eq!(
+        eval(&mut tr_rt, "document.getElementById('b').getAnimations().length"),
+        "0"
+    );
+    // Finish the transitions and confirm display:none does not re-trigger an infinite loop.
+    eval(&mut tr_rt, "document.getElementById('a').getAnimations().forEach(function(x){ x.finish(); });");
+    tr_rt.view.styles = next.clone().into();
+    let mut after_finish = ferrum_css::compute_styles(&tr_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    tr_rt.sample_animations(&mut after_finish, &[]);
+    assert_eq!(after_finish[&a_id].display, ferrum_css::Display::None);
+    tr_rt.view.styles = after_finish.clone().into();
+    let mut after_second = ferrum_css::compute_styles(&tr_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    tr_rt.sample_animations(&mut after_second, &[]);
+    assert_eq!(after_second[&a_id].display, ferrum_css::Display::None);
+    assert_eq!(
+        eval(&mut tr_rt, "document.getElementById('a').getAnimations().length"),
+        "0"
+    );
+
+    // 5. Animating a flex container to `display: block` must recompute child box adjustments
+    //    (un-blockifying `<span>` children back to `inline` in both styles and layout).
+    let mut anim_rt = JsRuntime::new(
+        parse_html("<!doctype html><div id='flex' style='display:flex'><span id='s1'>A</span><span id='s2'>B</span></div>"),
+        Url::parse("https://event.test/").unwrap(),
+        HttpClient::new(),
+    );
+    let flex_id = anim_rt.doc.get_element_by_id("flex").unwrap();
+    let s1_id = anim_rt.doc.get_element_by_id("s1").unwrap();
+    let s2_id = anim_rt.doc.get_element_by_id("s2").unwrap();
+    let flex_init = ferrum_css::compute_styles(&anim_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    assert_eq!(flex_init[&s1_id].display, ferrum_css::Display::Block);
+    assert_eq!(flex_init[&s2_id].display, ferrum_css::Display::Block);
+    anim_rt.view.styles = flex_init.into();
+    // Seed initial clean layout generation so the post-animate read exercises stale display animation detection.
+    assert_eq!(
+        eval(&mut anim_rt, "getComputedStyle(document.getElementById('s1')).display"),
+        "block"
+    );
+    eval(&mut anim_rt, "document.getElementById('flex').animate([{display:'block'},{display:'block'}], {duration:1000, fill:'forwards'});");
+    assert_eq!(
+        eval(&mut anim_rt, "getComputedStyle(document.getElementById('flex')).display + ',' + getComputedStyle(document.getElementById('s1')).display + ',' + getComputedStyle(document.getElementById('s2')).display"),
+        "block,inline,inline"
+    );
+    let mut anim_styles = ferrum_css::compute_styles(&anim_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    anim_rt.sample_animations(&mut anim_styles, &[]);
+    assert_eq!(anim_styles[&flex_id].display, ferrum_css::Display::Block);
+    assert_eq!(
+        anim_styles[&s1_id].display,
+        ferrum_css::Display::Inline,
+        "child span must un-blockify to inline when parent flex animates to block"
+    );
+    assert_eq!(anim_styles[&s2_id].display, ferrum_css::Display::Inline);
+    // `animation_sample()` must yield `None` when `display` is animated so `Tab` runs full subtree adjustment.
+    assert!(anim_rt.animation_sample().is_none());
+
+    // 6. Revealing a `display: none` ancestor via Web Animation must sample active animations
+    //    on newly materialized descendants (even nested revealed subtrees that lacked initial styles).
+    let mut rev_rt = JsRuntime::new(
+        parse_html(
+            "<!doctype html><div id='outer' style='display:none'><div id='mid' style='display:none'><div id='leaf' style='opacity:1'>hi</div></div><div id='child' style='opacity:1'>ok</div></div>",
+        ),
+        Url::parse("https://event.test/").unwrap(),
+        HttpClient::new(),
+    );
+    let outer_id = rev_rt.doc.get_element_by_id("outer").unwrap();
+    let mid_id = rev_rt.doc.get_element_by_id("mid").unwrap();
+    let child_id = rev_rt.doc.get_element_by_id("child").unwrap();
+    let leaf_id = rev_rt.doc.get_element_by_id("leaf").unwrap();
+    let rev_init = ferrum_css::compute_styles(&rev_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    assert_eq!(rev_init[&outer_id].display, ferrum_css::Display::None);
+    assert!(!rev_init.contains_key(&child_id), "initial display:none cascade omits descendant");
+    assert!(!rev_init.contains_key(&leaf_id), "initial display:none cascade omits grandchild");
+    rev_rt.view.styles = rev_init.into();
+    eval(
+        &mut rev_rt,
+        "document.getElementById('outer').animate([{display:'block'},{display:'block'}], {duration:1000, fill:'forwards'});
+         document.getElementById('child').animate([{opacity:0.25},{opacity:0.25}], {duration:1000, fill:'forwards'});
+         document.getElementById('mid').animate([{display:'block'},{display:'block'}], {duration:1000, fill:'forwards'});
+         document.getElementById('leaf').animate([{opacity:0.4},{opacity:0.4}], {duration:1000, fill:'forwards'});",
+    );
+    let mut rev_styles = ferrum_css::compute_styles(&rev_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    rev_rt.sample_animations(&mut rev_styles, &[]);
+    assert_eq!(rev_styles[&outer_id].display, ferrum_css::Display::Block);
+    assert_eq!(rev_styles[&mid_id].display, ferrum_css::Display::Block);
+    assert!(
+        (rev_styles[&child_id].opacity - 0.25).abs() < 0.01,
+        "newly materialized child animation must be sampled, got opacity={}",
+        rev_styles[&child_id].opacity
+    );
+    assert!(
+        (rev_styles[&leaf_id].opacity - 0.4).abs() < 0.01,
+        "nested newly materialized leaf animation must be sampled, got opacity={}",
+        rev_styles[&leaf_id].opacity
+    );
+    assert_eq!(
+        eval(&mut rev_rt, "getComputedStyle(document.getElementById('child')).opacity + ',' + getComputedStyle(document.getElementById('leaf')).opacity"),
+        "0.25,0.4"
+    );
+
+    // 7. CSS animations on an element and its descendants must remain active throughout
+    //    a discrete `display` exit transition (`allow-discrete`) and only cancel once
+    //    the exit transition finishes and the subtree actually becomes `display: none`.
+    let exit_css = r#"
+        @keyframes pulse { from { opacity: 0.4; } to { opacity: 0.4; } }
+        @keyframes fadechild { from { opacity: 0.3; } to { opacity: 0.3; } }
+        @keyframes fadeleaf { from { opacity: 0.2; } to { opacity: 0.2; } }
+        #parent {
+            display: block;
+            transition: display 1s allow-discrete;
+            animation: pulse 2s infinite;
+        }
+        #parent.gone { display: none; }
+        #desc { animation: fadechild 2s infinite; }
+        #desc.hide { display: none; }
+        #leaf { animation: fadeleaf 2s infinite; }
+    "#;
+    let exit_sheet = std::rc::Rc::new(ferrum_css::parse_stylesheet(exit_css));
+    let mut exit_rt = JsRuntime::new(
+        parse_html(&format!(
+            "<!doctype html><style>{exit_css}</style><div id='parent'><div id='desc'><span id='leaf'>hi</span></div></div>"
+        )),
+        Url::parse("https://event.test/").unwrap(),
+        HttpClient::new(),
+    );
+    let p_id = exit_rt.doc.get_element_by_id("parent").unwrap();
+    let d_id = exit_rt.doc.get_element_by_id("desc").unwrap();
+    let l_id = exit_rt.doc.get_element_by_id("leaf").unwrap();
+    let sheets = [exit_sheet.clone()];
+    let mut s0 = ferrum_css::compute_styles(
+        &exit_rt.doc,
+        &[(*exit_sheet).clone()],
+        vp,
+        &ferrum_css::InteractionState::default(),
+    );
+    exit_rt.sample_animations(&mut s0, &sheets);
+    assert!((s0[&p_id].opacity - 0.4).abs() < 0.01);
+    assert!((s0[&d_id].opacity - 0.3).abs() < 0.01);
+    assert!((s0[&l_id].opacity - 0.2).abs() < 0.01);
+    exit_rt.view.styles = s0.into();
+
+    // Switch `#parent` to `display: none` with `transition: display 1s allow-discrete`.
+    eval(&mut exit_rt, "document.getElementById('parent').className = 'gone';");
+    let mut s1 = ferrum_css::compute_styles(
+        &exit_rt.doc,
+        &[(*exit_sheet).clone()],
+        vp,
+        &ferrum_css::InteractionState::default(),
+    );
+    assert_eq!(s1[&p_id].display, ferrum_css::Display::None);
+    assert!(!s1.contains_key(&d_id));
+    assert!(!s1.contains_key(&l_id));
+    exit_rt.sample_animations(&mut s1, &sheets);
+    assert_eq!(s1[&p_id].display, ferrum_css::Display::Block, "exit transition keeps parent visible");
+    assert!(
+        (s1[&p_id].opacity - 0.4).abs() < 0.01,
+        "parent CSS animation must NOT snap back during display exit transition, got {}",
+        s1[&p_id].opacity
+    );
+    assert!(
+        (s1[&d_id].opacity - 0.3).abs() < 0.01,
+        "descendant CSS animation must stay active during parent display exit transition, got {}",
+        s1[&d_id].opacity
+    );
+    assert!(
+        (s1[&l_id].opacity - 0.2).abs() < 0.01,
+        "grandchild CSS animation must stay active during parent display exit transition, got {}",
+        s1[&l_id].opacity
+    );
+    exit_rt.view.styles = s1.into();
+    assert_eq!(
+        eval(
+            &mut exit_rt,
+            "document.getElementById('parent').getAnimations().length + ',' + document.getElementById('desc').getAnimations().length + ',' + document.getElementById('leaf').getAnimations().length"
+        ),
+        "2,1,1"
+    );
+    assert_eq!(
+        eval(
+            &mut exit_rt,
+            "getComputedStyle(document.getElementById('parent')).display + ',' + getComputedStyle(document.getElementById('parent')).opacity + ',' + getComputedStyle(document.getElementById('desc')).opacity + ',' + getComputedStyle(document.getElementById('leaf')).opacity"
+        ),
+        "block,0.4,0.3,0.2"
+    );
+
+    // If descendant explicitly hides itself without allow-discrete while parent is still exiting,
+    // descendant and grandchild CSS animations cancel immediately while parent's stays active.
+    eval(&mut exit_rt, "document.getElementById('desc').className = 'hide';");
+    assert_eq!(
+        eval(
+            &mut exit_rt,
+            "document.getElementById('parent').getAnimations().length + ',' + document.getElementById('desc').getAnimations().length + ',' + document.getElementById('leaf').getAnimations().length"
+        ),
+        "2,0,0"
+    );
+    assert_eq!(
+        eval(
+            &mut exit_rt,
+            "getComputedStyle(document.getElementById('parent')).opacity + ',' + getComputedStyle(document.getElementById('desc')).display"
+        ),
+        "0.4,none"
+    );
+
+    // Restore `#desc`, then finish `#parent`'s display exit transition: all CSS animations cancel cleanly.
+    eval(&mut exit_rt, "document.getElementById('desc').className = '';");
+    assert_eq!(
+        eval(
+            &mut exit_rt,
+            "getComputedStyle(document.getElementById('desc')).opacity + ',' + getComputedStyle(document.getElementById('leaf')).opacity"
+        ),
+        "0.3,0.2"
+    );
+    eval(
+        &mut exit_rt,
+        "document.getElementById('parent').getAnimations().filter(a => a.transitionProperty === 'display').forEach(a => a.finish());",
+    );
+    assert_eq!(
+        eval(
+            &mut exit_rt,
+            "getComputedStyle(document.getElementById('parent')).display + ',' + document.getElementById('parent').getAnimations().length + ',' + document.getElementById('desc').getAnimations().length + ',' + document.getElementById('leaf').getAnimations().length"
+        ),
+        "none,0,0,0"
+    );
+}

@@ -438,6 +438,67 @@ fn effect_animates_transform(e: &Effect) -> bool {
         .any(|f| f.values.iter().any(|(k, _)| is_transform_property(k)))
 }
 
+fn effect_animates_display(e: &Effect) -> bool {
+    if let Some((key, _, _)) = &e.transition {
+        return key == "display";
+    }
+    e.frames
+        .iter()
+        .any(|f| f.values.iter().any(|(k, _)| k == "display"))
+}
+
+fn display_subtree_context_changed(
+    old: ferrum_css::Display,
+    new: ferrum_css::Display,
+) -> bool {
+    use ferrum_css::Display;
+    if old == new || new == Display::None {
+        return false;
+    }
+    let flex_grid = |d: Display| {
+        matches!(
+            d,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+        )
+    };
+    old == Display::None
+        || old == Display::Contents
+        || new == Display::Contents
+        || flex_grid(old) != flex_grid(new)
+        || old.is_ruby_container() != new.is_ruby_container()
+}
+
+fn flat_parent_of(doc: &ferrum_html::Document, node: NodeId) -> Option<NodeId> {
+    doc.assigned_slot(node)
+        .or_else(|| doc.nodes.get(node.0).and_then(|n| n.parent))
+        .or_else(|| doc.shadow(node).map(|s| s.host))
+}
+
+fn flat_depth_of(doc: &ferrum_html::Document, mut node: NodeId) -> usize {
+    let mut depth = 0usize;
+    while depth < 512 {
+        let Some(p) = flat_parent_of(doc, node) else {
+            break;
+        };
+        depth += 1;
+        node = p;
+    }
+    depth
+}
+
+fn is_flat_descendant_of(doc: &ferrum_html::Document, anc: NodeId, mut node: NodeId) -> bool {
+    for _ in 0..512 {
+        let Some(p) = flat_parent_of(doc, node) else {
+            return false;
+        };
+        if p == anc {
+            return true;
+        }
+        node = p;
+    }
+    false
+}
+
 fn effect_animates_filter(e: &Effect) -> bool {
     let is_filter = |name: &str| {
         let name = name.strip_prefix("-webkit-").unwrap_or(name);
@@ -893,19 +954,159 @@ impl JsRuntime {
     ) {
         css::sync(self, styles, sheets);
         let mut underlying = HashMap::new();
+        let mut pre_displays: HashMap<NodeId, ferrum_css::Display> = HashMap::new();
         for &id in &self.animations.active {
             if let Some(n) = animation(self, id)
                 .and_then(|a| effect(self, a.effect))
                 .and_then(|e| e.target)
                 && let Some(style) = styles.get(&n)
             {
+                pre_displays.entry(n).or_insert(style.display);
                 underlying.entry(n).or_insert_with(|| style.clone());
+            }
+        }
+        for anim in &self.animations.mirrored {
+            if let Some(style) = styles.get(&anim.target) {
+                pre_displays.entry(anim.target).or_insert(style.display);
             }
         }
         self.animations.underlying = underlying;
         self.animations.compositable = self.apply_effects(styles);
         if !self.animations.mirrored.is_empty() {
             apply_mirrored_list(&self.animations.mirrored, self.viewport_size, styles);
+        }
+        // Whenever an active animation/transition changes `display`, re-run CSS Display 3 §2.7
+        // box adjustments on the target itself and recompute descendant styles whenever the
+        // container's descendant-normalization context changed (e.g. `none -> block`,
+        // `flex -> block`, `block -> flex`, `ruby -> block`, `contents <-> block`).
+        let mut display_changed: Vec<(NodeId, ferrum_css::Display)> = pre_displays
+            .into_iter()
+            .filter(|&(n, old_d)| styles.get(&n).is_some_and(|s| s.display != old_d))
+            .collect();
+        if !display_changed.is_empty() {
+            self.animations.compositable = false;
+            display_changed.sort_by_key(|&(n, _)| flat_depth_of(&self.doc, n));
+            let vp = ferrum_css::MediaViewport {
+                width: self.viewport_size.0,
+                height: self.viewport_size.1,
+                dark_mode: self.dark_mode,
+                reduced_motion: self.reduced_motion,
+            };
+            // Collect all active animation targets directly from `self.animations.active`
+            // (including descendants that lacked styles prior to subtree materialization when
+            // a `display: none` ancestor is revealed by a display animation).
+            let mut active_targets: Vec<NodeId> = Vec::new();
+            let mut seen_targets = std::collections::HashSet::new();
+            for &id in &self.animations.active {
+                if let Some(target) = animation(self, id)
+                    .and_then(|a| effect(self, a.effect))
+                    .and_then(|e| e.target)
+                    && seen_targets.insert(target)
+                {
+                    active_targets.push(target);
+                }
+            }
+            active_targets.sort_by_key(|&n| flat_depth_of(&self.doc, n));
+
+            let mut queue: std::collections::VecDeque<(NodeId, ferrum_css::Display)> =
+                display_changed.into_iter().collect();
+            let mut expanded: HashMap<NodeId, ferrum_css::Display> = HashMap::new();
+            while let Some((n, old_disp)) = queue.pop_front() {
+                let doc_root = self.doc.tree_root(n);
+                ferrum_css::style::adjust_box_for_node(&self.doc, doc_root, n, vp, styles);
+                let new_disp = styles
+                    .get(&n)
+                    .map_or(ferrum_css::Display::None, |s| s.display);
+                if display_subtree_context_changed(old_disp, new_disp)
+                    && expanded.insert(n, new_disp) != Some(new_disp)
+                {
+                    ferrum_css::style::compute_subtree_styles(
+                        &self.doc,
+                        doc_root,
+                        n,
+                        sheets.iter().map(|s| s.as_ref()),
+                        vp,
+                        &self.view.sources.interaction,
+                        styles,
+                    );
+                    // Reconcile CSS animations and transitions for descendants inside
+                    // the freshly materialized subtree (preserving running tracks during
+                    // discrete display exits and starting/stopping newly visible tracks).
+                    css::sync_subtree(self, n, styles, sheets);
+                    active_targets.clear();
+                    seen_targets.clear();
+                    for &id in &self.animations.active {
+                        if let Some(target) = animation(self, id)
+                            .and_then(|a| effect(self, a.effect))
+                            .and_then(|e| e.target)
+                            && seen_targets.insert(target)
+                        {
+                            active_targets.push(target);
+                        }
+                    }
+                    active_targets.sort_by_key(|&t| flat_depth_of(&self.doc, t));
+                    // Sample active animations targeting descendants inside the recomputed
+                    // subtree, including newly materialized descendants of revealed parents.
+                    for &desc in &active_targets {
+                        if desc != n
+                            && is_flat_descendant_of(&self.doc, n, desc)
+                            && let Some(fresh) = styles.get(&desc).cloned()
+                        {
+                            let desc_old_disp = fresh.display;
+                            self.animations.underlying.insert(desc, fresh);
+                            self.apply_effects_for_node(desc, styles);
+                            ferrum_css::style::adjust_box_for_node(
+                                &self.doc,
+                                self.doc.tree_root(desc),
+                                desc,
+                                vp,
+                                styles,
+                            );
+                            let desc_new_disp = styles
+                                .get(&desc)
+                                .map_or(ferrum_css::Display::None, |s| s.display);
+                            if desc_new_disp != desc_old_disp
+                                && display_subtree_context_changed(desc_old_disp, desc_new_disp)
+                            {
+                                queue.push_back((desc, desc_old_disp));
+                            }
+                        }
+                    }
+                    if !self.animations.mirrored.is_empty() {
+                        let sub_mirrored: Vec<MirroredAnimation> = self
+                            .animations
+                            .mirrored
+                            .iter()
+                            .filter(|m| m.target != n && is_flat_descendant_of(&self.doc, n, m.target))
+                            .cloned()
+                            .collect();
+                        if !sub_mirrored.is_empty() {
+                            let pre_mirror: Vec<(NodeId, ferrum_css::Display)> = sub_mirrored
+                                .iter()
+                                .filter_map(|m| styles.get(&m.target).map(|s| (m.target, s.display)))
+                                .collect();
+                            apply_mirrored_list(&sub_mirrored, self.viewport_size, styles);
+                            for (target, m_old_disp) in pre_mirror {
+                                ferrum_css::style::adjust_box_for_node(
+                                    &self.doc,
+                                    self.doc.tree_root(target),
+                                    target,
+                                    vp,
+                                    styles,
+                                );
+                                let m_new_disp = styles
+                                    .get(&target)
+                                    .map_or(ferrum_css::Display::None, |s| s.display);
+                                if m_new_disp != m_old_disp
+                                    && display_subtree_context_changed(m_old_disp, m_new_disp)
+                                {
+                                    queue.push_back((target, m_old_disp));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     /// Installs remapped child-realm Web Animation samples on a visual mirror's runtime.
@@ -1120,16 +1321,32 @@ impl JsRuntime {
     /// Resample properties which can reuse existing line breaks, containing
     /// blocks and resources. Other effects need the full layout pipeline.
     pub fn animation_sample(&self) -> Option<(HashMap<NodeId, ComputedStyle>,bool)> {
-        // If an effect was just added to a rendered node, the underlying
-        // values have not been captured yet. Recascade once in that case.
+        // If an effect was just added to a rendered node, or any active effect
+        // animates `display` (which can alter descendant box blockification /
+        // visibility), fall back to the full cascade + `sample_animations` pass.
         for &id in &self.animations.active {
-            if let Some(n)=animation(self,id).and_then(|a|effect(self,a.effect)).and_then(|e|e.target)
-                && self.view.styles.contains_key(&n) && !self.animations.underlying.contains_key(&n) {
-                return None;
+            if let Some(e) = animation(self, id).and_then(|a| effect(self, a.effect)) {
+                if effect_animates_display(e) {
+                    return None;
+                }
+                if let Some(n) = e.target
+                    && self.view.styles.contains_key(&n)
+                    && !self.animations.underlying.contains_key(&n)
+                {
+                    return None;
+                }
             }
         }
         let mut samples = self.animations.underlying.clone();
         let mut paint_only=self.apply_effects(&mut samples) && self.animations.compositable;
+        if samples.iter().any(|(id, st)| {
+            self.view
+                .styles
+                .get(id)
+                .is_some_and(|old| old.display != st.display)
+        }) {
+            return None;
+        }
         if paint_only
             && samples.iter().any(|(id, st)| {
                 self.view.styles.get(id).is_none_or(|old| {
@@ -1184,8 +1401,63 @@ impl JsRuntime {
         false
     }
 
+    pub(crate) fn has_stale_display_animation(&self) -> bool {
+        self.has_stale_display_animation_matching(None)
+    }
+
+    pub(crate) fn has_stale_display_animation_on_ancestor(&self, node: NodeId) -> bool {
+        self.has_stale_display_animation_matching(Some(node))
+    }
+
+    fn has_stale_display_animation_matching(&self, descendant: Option<NodeId>) -> bool {
+        if self.animations.active.is_empty() {
+            return false;
+        }
+        for &id in &self.animations.active {
+            let Some(anim) = animation(self, id) else {
+                continue;
+            };
+            let Some(e) = effect(self, anim.effect) else {
+                continue;
+            };
+            if e.pseudo != PseudoTarget::None || !effect_animates_display(e) {
+                continue;
+            }
+            let Some(n) = e.target else {
+                continue;
+            };
+            if let Some(desc) = descendant
+                && !is_flat_descendant_of(&self.doc, n, desc)
+            {
+                continue;
+            }
+            let Some(sampled) = self.sample_node_animation(n) else {
+                return true;
+            };
+            let cur = self.view.styles.get(&n).map(|s| s.display);
+            match (cur, descendant) {
+                (Some(old_d), Some(_)) => {
+                    if display_subtree_context_changed(old_d, sampled.display) {
+                        return true;
+                    }
+                }
+                (Some(old_d), None) => {
+                    if old_d != sampled.display {
+                        return true;
+                    }
+                }
+                (None, _) => return true,
+            }
+        }
+        false
+    }
+
     pub(crate) fn sample_node_animation(&self, node: NodeId) -> Option<ComputedStyle> {
-        let base = self.animations.underlying.get(&node)?;
+        let base = self
+            .animations
+            .underlying
+            .get(&node)
+            .or_else(|| self.view.styles.get(&node))?;
         let mut style = base.clone();
         let time = self.now_ms();
         for &id in &self.animations.active {
@@ -1223,7 +1495,68 @@ impl JsRuntime {
                 }
             }
         }
+        if style.display != base.display {
+            let vp = ferrum_css::MediaViewport {
+                width: self.viewport_size.0,
+                height: self.viewport_size.1,
+                dark_mode: self.dark_mode,
+                reduced_motion: self.reduced_motion,
+            };
+            ferrum_css::style::adjust_box_style(
+                &self.doc,
+                self.doc.tree_root(node),
+                node,
+                vp,
+                &self.view.styles,
+                &mut style,
+            );
+        }
         Some(style)
+    }
+
+    fn apply_effects_for_node(&self, target: NodeId, styles: &mut HashMap<NodeId, ComputedStyle>) {
+        let time = self.now_ms();
+        for &id in &self.animations.active {
+            let Some(anim) = animation(self, id) else {
+                continue;
+            };
+            let Some(e) = effect(self, anim.effect) else {
+                continue;
+            };
+            if e.target != Some(target) {
+                continue;
+            }
+            let Some((progress, _)) = e.timing.sample(anim.time(time)) else {
+                continue;
+            };
+            let Some(host_style) = styles.get_mut(&target) else {
+                continue;
+            };
+            let Some(style) = e.pseudo.style_mut(host_style) else {
+                continue;
+            };
+            let ctx = UnitContext {
+                font_size: style.font_size,
+                viewport_w: self.viewport_size.0,
+                viewport_h: self.viewport_size.1,
+                ..Default::default()
+            };
+            if let Some((key, from, to)) = &e.transition {
+                from.clone()
+                    .interpolate(to.clone(), progress as f32)
+                    .apply(key, style);
+            } else {
+                for (key, val) in ferrum_css::motion::sample(
+                    &e.frames,
+                    progress,
+                    style,
+                    ctx,
+                    e.interval_easing.as_deref(),
+                ) {
+                    val.apply(&key, style);
+                }
+            }
+        }
     }
 
     fn apply_effects(&self, styles: &mut HashMap<NodeId, ComputedStyle>) -> bool {

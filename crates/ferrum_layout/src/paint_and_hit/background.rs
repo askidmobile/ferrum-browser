@@ -185,6 +185,58 @@ pub(super) fn paint(
     style: &ComputedStyle,
     paint_color: bool,
 ) {
+    paint_inner(
+        painter,
+        params,
+        bounds,
+        radii,
+        edges,
+        None,
+        opacity,
+        style,
+        paint_color,
+    );
+}
+
+/// Paints the root canvas background per CSS Backgrounds & Borders 3 §2.11.2:
+/// images/gradients are sized and positioned against the root element's box
+/// (`origin_bounds`, `origin_edges`), while the painting area extends across
+/// `canvas_bounds`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_canvas(
+    painter: &mut Painter,
+    params: &PaintWebpageParams<'_>,
+    origin_bounds: Rect,
+    origin_edges: [EdgeSizes; 2],
+    canvas_bounds: Rect,
+    opacity: f32,
+    style: &ComputedStyle,
+) {
+    paint_inner(
+        painter,
+        params,
+        origin_bounds,
+        [0.0; 4],
+        origin_edges,
+        Some(canvas_bounds),
+        opacity,
+        style,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_inner(
+    painter: &mut Painter,
+    params: &PaintWebpageParams<'_>,
+    bounds: Rect,
+    radii: [f32; 4],
+    edges: [EdgeSizes; 2],
+    canvas_clip: Option<Rect>,
+    opacity: f32,
+    style: &ComputedStyle,
+    paint_color: bool,
+) {
     let zoom = params.zoom;
     if style.background_clip_text || zoom <= 0. || opacity <= 0. {
         return;
@@ -212,7 +264,10 @@ pub(super) fn paint(
         );
     }
     let mut draw = |source: Source<'_>, size, px, py, pattern: BgPattern, fixed| {
-        let (clip, radii) = boxes.area(pattern.clip);
+        let (clip, radii) = match canvas_clip {
+            Some(canvas) => (canvas, [0.0; 4]),
+            None => boxes.area(pattern.clip),
+        };
         if clip.width <= 0. || clip.height <= 0. {
             return;
         }

@@ -231,14 +231,13 @@ fn normalize_ws(s: &str, preserve: bool, prev_space: &mut bool) -> String {
 }
 
 impl Scene {
-    pub(super) fn text(
+    fn collect_and_chunk_text(
         &self,
         id: usize,
         state: &SvgStyle,
-        dst: &mut RgbaImage,
+        filter_invisible: bool,
         b: &mut Budget,
-        clip: bool,
-    ) {
+    ) -> Option<(Vec<TextSpan>, Vec<(f32, f32, u8, Vec<usize>)>)> {
         let root = &self.nodes[id];
         let (vw, vh) = state.viewport;
         let preserve = root.attr("xml:space") == Some("preserve");
@@ -250,7 +249,7 @@ impl Scene {
             state,
             1.0,
             preserve,
-            true,
+            filter_invisible,
             &mut prev_space,
             &mut spans,
             b,
@@ -268,7 +267,7 @@ impl Scene {
             }
         }
         if spans.is_empty() {
-            return;
+            return None;
         }
 
         let start_x = first_length(root, "x", vw).unwrap_or(0.)
@@ -294,6 +293,20 @@ impl Scene {
                 last.3.push(idx);
             }
         }
+        Some((spans, chunks))
+    }
+
+    pub(super) fn text(
+        &self,
+        id: usize,
+        state: &SvgStyle,
+        dst: &mut RgbaImage,
+        b: &mut Budget,
+        clip: bool,
+    ) {
+        let Some((spans, chunks)) = self.collect_and_chunk_text(id, state, true, b) else {
+            return;
+        };
 
         // Compute approximate text bounds in local user space for gradient fills.
         let mut min_x = f32::INFINITY;
@@ -512,17 +525,22 @@ impl Scene {
                         dy: 0.0,
                     });
                 }
-            } else if child.name == "tspan" {
+            } else if child.name == "tspan" || child.name == "a" {
                 b.commands -= 1;
                 if filter_invisible {
-                    if child.css.hidden {
+                    if child.css.hidden || hit::is_display_none(child) {
                         continue;
                     }
                 } else if hit::is_display_none(child) {
                     continue;
                 }
+                let is_contents = hit::is_display_contents(child);
                 let mut child_style = apply_style_attrs(parent, &child.attrs, &child.css);
-                let op = (parent_opacity * child_style.opacity).clamp(0.0, 1.0);
+                let op = if is_contents {
+                    parent_opacity
+                } else {
+                    (parent_opacity * child_style.opacity).clamp(0.0, 1.0)
+                };
                 child_style.opacity = 1.0;
                 if filter_invisible && op <= 0.0 {
                     continue;
@@ -532,10 +550,16 @@ impl Scene {
                     Some("default") => false,
                     _ => preserve,
                 };
-                let abs_x = first_length(child, "x", vw);
-                let abs_y = first_length(child, "y", vh);
-                let dx = first_length(child, "dx", vw).unwrap_or(0.0);
-                let dy = first_length(child, "dy", vh).unwrap_or(0.0);
+                let (abs_x, abs_y, dx, dy) = if is_contents {
+                    (None, None, 0.0, 0.0)
+                } else {
+                    (
+                        first_length(child, "x", vw),
+                        first_length(child, "y", vh),
+                        first_length(child, "dx", vw).unwrap_or(0.0),
+                        first_length(child, "dy", vh).unwrap_or(0.0),
+                    )
+                };
                 let before_len = out.len();
                 self.collect_text_spans(
                     child_id,
@@ -562,6 +586,66 @@ impl Scene {
         }
     }
 
+    pub(super) fn text_char_positions(
+        &self,
+        text_id: usize,
+        state: &SvgStyle,
+        doc: &ferrum_html::Document,
+        target: ferrum_html::NodeId,
+        b: &mut Budget,
+    ) -> Vec<(f32, f32)> {
+        let Some((spans, chunks)) = self.collect_and_chunk_text(text_id, state, false, b) else {
+            return Vec::new();
+        };
+        let is_in_target = |span_dom: Option<ferrum_html::NodeId>| -> bool {
+            let Some(mut cur) = span_dom else {
+                return false;
+            };
+            for _ in 0..64 {
+                if cur == target {
+                    return true;
+                }
+                let Some(parent) = doc.nodes.get(cur.0).and_then(|n| n.parent) else {
+                    break;
+                };
+                cur = parent;
+            }
+            false
+        };
+        let mut positions = Vec::new();
+        for (chunk_x, chunk_y, anchor, indices) in chunks {
+            let mut chunk_width = 0.0f32;
+            for &si in &indices {
+                let sp = &spans[si];
+                let adv = sp.style.font_size * 0.62;
+                chunk_width += sp.dx + (sp.text.chars().count() as f32) * adv;
+            }
+            let anchor_shift = match anchor {
+                1 => -chunk_width * 0.5,
+                2 => -chunk_width,
+                _ => 0.0,
+            };
+            let mut pen_x = chunk_x + anchor_shift;
+            let mut pen_y = chunk_y;
+            for si in indices {
+                let sp = &spans[si];
+                pen_x += sp.dx;
+                pen_y += sp.dy;
+                let adv = sp.style.font_size * 0.62;
+                let belongs = is_in_target(sp.dom_id);
+                for ch in sp.text.chars() {
+                    if belongs {
+                        for _ in 0..ch.len_utf16() {
+                            positions.push((pen_x, pen_y));
+                        }
+                    }
+                    pen_x += adv;
+                }
+            }
+        }
+        positions
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn hit_test_text(
         &self,
@@ -574,58 +658,9 @@ impl Scene {
         mut out: Option<&mut Vec<ferrum_html::NodeId>>,
     ) -> Option<hit::SvgHit> {
         let root = &self.nodes[id];
-        let (vw, vh) = state.viewport;
-        let preserve = root.attr("xml:space") == Some("preserve");
-
-        let mut spans = Vec::new();
-        let mut prev_space = true;
-        self.collect_text_spans(
-            id,
-            state,
-            1.0,
-            preserve,
-            clip_mode,
-            &mut prev_space,
-            &mut spans,
-            b,
-            0,
-        );
-        if !preserve {
-            for span in spans.iter_mut().rev() {
-                if !span.text.is_empty() {
-                    if span.text.ends_with(' ') {
-                        span.text.pop();
-                    }
-                    break;
-                }
-            }
-        }
-        if spans.is_empty() {
+        let Some((spans, chunks)) = self.collect_and_chunk_text(id, state, clip_mode, b) else {
             return None;
-        }
-
-        let start_x = first_length(root, "x", vw).unwrap_or(0.)
-            + first_length(root, "dx", vw).unwrap_or(0.);
-        let start_y = first_length(root, "y", vh).unwrap_or(0.)
-            + first_length(root, "dy", vh).unwrap_or(0.);
-
-        let mut chunks: Vec<(f32, f32, u8, Vec<usize>)> = Vec::new();
-        let mut cur_x = start_x;
-        let mut cur_y = start_y;
-        for (idx, span) in spans.iter().enumerate() {
-            let starts_chunk = idx == 0 || span.abs_x.is_some() || span.abs_y.is_some();
-            if starts_chunk {
-                if let Some(ax) = span.abs_x {
-                    cur_x = ax;
-                }
-                if let Some(ay) = span.abs_y {
-                    cur_y = ay;
-                }
-                chunks.push((cur_x, cur_y, span.style.text_anchor, vec![idx]));
-            } else if let Some(last) = chunks.last_mut() {
-                last.3.push(idx);
-            }
-        }
+        };
 
         let mut hit: Option<hit::SvgHit> = None;
         let mut span_hits: Vec<ferrum_html::NodeId> = Vec::new();

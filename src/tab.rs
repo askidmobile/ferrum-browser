@@ -4193,6 +4193,20 @@ impl Tab {
                     &mut js.fonts,
                 );
             }
+            if new_st.first_letter.as_ref().is_some_and(|p| p.has_normal_line_height()) {
+                sync_normal_lh(
+                    old_st.first_letter.as_deref(),
+                    new_st.first_letter.as_deref_mut().unwrap(),
+                    &mut js.fonts,
+                );
+            }
+            if new_st.first_line.as_ref().is_some_and(|p| p.has_normal_line_height()) {
+                sync_normal_lh(
+                    old_st.first_line.as_deref(),
+                    new_st.first_line.as_deref_mut().unwrap(),
+                    &mut js.fonts,
+                );
+            }
             if !ferrum_layout::is_paint_only_change(old_st, new_st) {
                 need_full = true;
                 break;
@@ -4224,6 +4238,12 @@ impl Tab {
             return;
         }
         if changed.is_empty() {
+            return;
+        }
+        if tree.affects_typographic_pseudo_runs(&changed) {
+            self.layout_deferrable = false;
+            self.needs_style_and_layout = true;
+            self.needs_repaint = true;
             return;
         }
 

@@ -95,6 +95,8 @@ const RESOLVED: &[&str] = &[
     "padding-top",
     "pointer-events",
     "position",
+    "reading-flow",
+    "reading-order",
     "right",
     "row-gap",
     "stroke",
@@ -110,6 +112,7 @@ const RESOLVED: &[&str] = &[
     "text-transform",
     "top",
     "transform",
+    "transition-behavior",
     "transition-delay",
     "transition-duration",
     "transition-property",
@@ -332,7 +335,30 @@ fn keyword<T: std::fmt::Debug>(name: T) -> String {
     }
 }
 pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> String {
-    rt.flush_element_layout(n);
+    let needs_layout_box = matches!(
+        k,
+        "width"
+            | "height"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "grid-template-columns"
+            | "grid-template-rows"
+    );
+    if needs_layout_box {
+        rt.flush_element_layout(n);
+    } else {
+        rt.flush_element_style(n);
+    }
     let animated_style = if rt.animation_changed() && pseudo == 0 {
         rt.sample_node_animation(n)
     } else {
@@ -361,7 +387,7 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         return String::new();
     };
     if k == "content" && pseudo != 0 {
-        if pseudo == 2 {
+        if matches!(pseudo, 2 | 3 | 4) {
             return "normal".into();
         }
         let content = if pseudo < 0 {
@@ -374,31 +400,63 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
             .map(|v| format!("{v:?}"))
             .unwrap_or_else(|| "none".into());
     }
+    let pseudo_fallback;
     let s = match pseudo {
         -1 => style.before_block.as_deref().unwrap_or(style),
         1 => style.after_block.as_deref().unwrap_or(style),
         2 => style.placeholder.as_deref().unwrap_or(style),
+        3 => match style.first_letter.as_deref() {
+            Some(fl) => fl,
+            None => {
+                let mut fb = ferrum_css::ComputedStyle::inherit_from(style);
+                fb.display = ferrum_css::Display::Inline;
+                pseudo_fallback = fb;
+                &pseudo_fallback
+            }
+        },
+        4 => match style.first_line.as_deref() {
+            Some(fl) => fl,
+            None => {
+                let mut fb = ferrum_css::ComputedStyle::inherit_from(style);
+                fb.display = ferrum_css::Display::Inline;
+                pseudo_fallback = fb;
+                &pseudo_fallback
+            }
+        },
         _ => style,
     };
     if k.starts_with("--") {
         return s.custom_props.get(k).unwrap_or("").to_owned();
     }
-    let metrics = rt.view.boxes.get(&n);
-    let (width, height) = rt
-        .node_bounds
-        .get(&n)
-        .map(|r| (r.2, r.3))
-        .unwrap_or_default();
+    let has_box = pseudo == 0
+        && !matches!(s.display, ferrum_css::Display::None | ferrum_css::Display::Contents);
+    let metrics = if has_box { rt.view.boxes.get(&n) } else { None };
+    let (width, height) = if has_box {
+        rt.node_bounds
+            .get(&n)
+            .map(|r| (r.2, r.3))
+            .unwrap_or_default()
+    } else {
+        (0.0, 0.0)
+    };
     let parent_width = rt.doc.nodes[n.0]
         .parent
         .and_then(|p| rt.view.boxes.get(&p))
         .map_or(rt.viewport_size.0, |m| m.content_width);
-    let spacing = |v: &LengthVal| px(v.resolve_or(parent_width, 0.));
+    let spacing = |v: &LengthVal| {
+        if !has_box {
+            length(v)
+        } else {
+            px(v.resolve_or(parent_width, 0.))
+        }
+    };
     let margin = |v: &LengthVal, edge: fn(ferrum_layout::EdgeSizes) -> f32| {
-        if pseudo == 0 && v.is_auto() && let Some(m) = metrics {
+        if !has_box {
+            length(v)
+        } else if pseudo == 0 && v.is_auto() && let Some(m) = metrics {
             px(edge(m.margin))
         } else {
-            spacing(v)
+            px(v.resolve_or(parent_width, 0.))
         }
     };
     if let Some(motion_val) =
@@ -407,7 +465,9 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         return motion_val;
     }
     match k {
-        "display" => keyword(s.display),
+        "display" => s.display.css_text().to_owned(),
+        "reading-flow" => keyword(s.reading_flow),
+        "reading-order" => s.reading_order.to_string(),
         "direction" => if s.direction_rtl { "rtl" } else { "ltr" }.into(),
         "position" => keyword(s.position),
         "float" => keyword(s.float),
@@ -726,10 +786,17 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         else {
             return Err(rt.throw_str("TypeError: getComputedStyle requires an Element"));
         };
-        let pseudo = match args.get(1).map(|v| rt.val_to_string(v)).as_deref() {
+        let pseudo = match args
+            .get(1)
+            .filter(|v| !matches!(v, JsVal::Null | JsVal::Undefined))
+            .map(|v| rt.val_to_string(v).to_ascii_lowercase())
+            .as_deref()
+        {
             Some("::before" | ":before") => -1,
             Some("::after" | ":after") => 1,
             Some("::placeholder" | "::-webkit-input-placeholder" | "::-moz-placeholder") => 2,
+            Some("::first-letter" | ":first-letter") => 3,
+            Some("::first-line" | ":first-line") => 4,
             _ => 0,
         };
         let proto = rt.dom_interfaces["CSSStyleDeclaration"];

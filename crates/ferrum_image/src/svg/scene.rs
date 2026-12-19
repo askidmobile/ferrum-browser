@@ -419,6 +419,21 @@ impl Scene {
             return;
         }
         let mut state = apply_style_attrs(parent, &e.attrs, &e.css);
+        if hit::is_display_contents(e) {
+            // CSS Display 3 Appendix B: only <g>, <use>, <a>, <tspan>, and nested <svg>
+            // unbox their contents; all other SVG elements with `display: contents` act as `none`.
+            if !hit::is_contents_unboxable(e, id) {
+                return;
+            }
+            // Boxless `display: contents` elements do not apply box-level effects
+            // (`opacity`, `transform`, `clip-path`, `mask`, `filter`, or nested `<svg>` viewport).
+            state.opacity = 1.0;
+            state.transform = parent.transform;
+            b.active.push(key);
+            self.content(id, &state, dst, b, mode);
+            b.active.pop();
+            return;
+        }
         if state.opacity <= 0. || state.transform.m.iter().any(|x| !x.is_finite()) {
             return;
         }

@@ -418,7 +418,7 @@ fn apply_style_attrs(
             "dominant-baseline" | "alignment-baseline" => {
                 st.dominant_baseline = baseline(value, st.dominant_baseline);
             }
-            "display" if value.eq_ignore_ascii_case("none") => {
+            "display" if css.box_style.is_none() && value.eq_ignore_ascii_case("none") => {
                 hidden = true;
                 st.visible = false;
             }
