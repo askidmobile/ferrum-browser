@@ -611,3 +611,644 @@ fn parent_listeners_observe_child_script_and_real_input_once() {
     p.click_and_type();
     assert_eq!(p.eval("audit.slice(8).join()"), "g,true");
 }
+
+#[test]
+fn cross_frame_microtasks_finish_before_parent_timers_and_raf_even_across_slice_budgets() {
+    let (base, srv) = server(3, |req| {
+        let html = match req.split_whitespace().nth(1).unwrap() {
+            "/" => r#"<!doctype html>
+            <iframe id="frame" src="/child"></iframe>
+            <script>
+              var f = document.getElementById('frame');
+              var log = [], done = false;
+              f.onload = () => {
+                const w = f.contentWindow;
+                w.startTest();
+                // HTML §8.1.6: child microtasks must not preempt parent sync code mid-stack.
+                log.push('parent-sync-after:' + typeof w.onhashchange);
+                setTimeout(() => {
+                  log.push('parent-timeout:' + typeof w.onhashchange + ':' + w.ready);
+                }, 0);
+                requestAnimationFrame(() => {
+                  log.push('parent-raf-before:' + typeof w.onhashchange);
+                  w.openCharts();
+                  log.push('parent-raf-after:' + w.location.hash);
+                  done = true;
+                });
+              };
+            </script>"#,
+            "/child" => r#"<!doctype html>
+            <script>
+              var ready = false, syncSeen = [], hashEvents = [], steps = 0;
+              var startTest;
+              function busyWait(ms) {
+                const end = performance.now() + ms;
+                while (performance.now() < end) {}
+              }
+              const gate = new Promise(resolve => { startTest = resolve; });
+              let chain = gate;
+              for (let i = 0; i < 12; i++) {
+                chain = chain.then(() => {
+                  busyWait(2.5);
+                  steps++;
+                });
+              }
+              chain.then(() => {
+                ready = true;
+                window.onhashchange = () => {
+                  syncSeen.push(location.hash);
+                };
+                window.addEventListener('hashchange', e => {
+                  hashEvents.push(e.oldURL.split('#')[1] || '');
+                  hashEvents.push(e.newURL.split('#')[1] || '');
+                });
+              });
+              function openCharts() {
+                location.hash = '/charts/?pane=4';
+                window.onhashchange();
+              }
+            </script>"#,
+            _ => return response("204 No Content", "", ""),
+        };
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+    let mut p = Page::open(&base);
+    srv.join().unwrap();
+    let start = Instant::now();
+    while p.eval("done") != "true" {
+        p.app.tick(&mut p.win);
+        p.app.render_and_present(&mut p.win);
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "cross-frame microtask test stalled: log={}",
+            p.eval("log.join('|')")
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    p.tick();
+    assert_eq!(
+        p.eval("log.join('|')"),
+        "parent-sync-after:object|parent-timeout:function:true|parent-raf-before:function|parent-raf-after:#/charts/?pane=4"
+    );
+    let child = p.app.cur_tab().embedded_tabs().next().unwrap();
+    let child_errors: Vec<_> = child
+        .js
+        .as_ref()
+        .unwrap()
+        .console
+        .iter()
+        .filter(|e| e.level == ferrum_js::LogLevel::Error)
+        .map(|e| e.text.clone())
+        .collect();
+    let parent_errors: Vec<_> = p
+        .app
+        .cur_tab()
+        .js
+        .as_ref()
+        .unwrap()
+        .console
+        .iter()
+        .filter(|e| e.level == ferrum_js::LogLevel::Error)
+        .map(|e| e.text.clone())
+        .collect();
+    assert!(parent_errors.is_empty(), "parent console errors: {parent_errors:?}");
+    assert!(child_errors.is_empty(), "child console errors: {child_errors:?}");
+    p.eval("var childSummary = ''; requestAnimationFrame(() => { childSummary = f.contentWindow.steps + '|' + f.contentWindow.syncSeen.join(',') + '|' + f.contentWindow.hashEvents.join('>'); });");
+    p.tick();
+    assert_eq!(
+        p.eval("childSummary"),
+        "12|#/charts/?pane=4,#/charts/?pane=4|>/charts/?pane=4"
+    );
+}
+
+#[test]
+fn child_timers_do_not_overtake_parent_multi_slice_microtasks() {
+    let (base, srv) = server(3, |req| {
+        let html = match req.split_whitespace().nth(1).unwrap() {
+            "/" => r#"<!doctype html>
+            <iframe id="frame" src="/child"></iframe>
+            <script>
+              var parentDone = false, parentSteps = 0, childSaw = '';
+              function busyWait(ms) {
+                const end = performance.now() + ms;
+                while (performance.now() < end) {}
+              }
+              function startParentWork() {
+                let p = Promise.resolve();
+                for (let i = 0; i < 10; i++) {
+                  p = p.then(() => { busyWait(2.5); parentSteps++; });
+                }
+                p.then(() => { parentDone = true; });
+              }
+              function report(val) { childSaw = val; }
+            </script>"#,
+            "/child" => r#"<!doctype html>
+            <script>
+              parent.startParentWork();
+              const syncParentDone = parent.parentDone;
+              setTimeout(() => {
+                parent.report(syncParentDone + '|' + parent.parentDone + '|' + parent.parentSteps);
+              }, 0);
+            </script>"#,
+            _ => return response("204 No Content", "", ""),
+        };
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+    let mut p = Page::open(&base);
+    srv.join().unwrap();
+    let start = Instant::now();
+    while p.eval("childSaw").is_empty() {
+        p.app.tick(&mut p.win);
+        p.app.render_and_present(&mut p.win);
+        assert!(start.elapsed() < Duration::from_secs(6), "reverse microtask test stalled");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(p.eval("childSaw"), "false|true|10");
+}
+
+#[test]
+fn same_origin_content_window_location_proxies_child_and_enforces_sop() {
+    let (other, other_srv) = server(1, |_| {
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "<!doctype html><p>cross-origin</p>",
+        )
+    });
+    let (base, srv) = server(7, move |req| {
+        let html = match req.split_whitespace().nth(1).unwrap() {
+            "/" => format!(
+                r#"<!doctype html>
+                <iframe id="frame" src="/child-page?x=1#init"></iframe>
+                <iframe id="other" src="{other}/secret#topsecret"></iframe>
+                <iframe id="scriptless" sandbox="allow-same-origin" src="/scriptless-1"></iframe>
+                <script>
+                  var f = document.getElementById('frame');
+                  var o = document.getElementById('other');
+                  var s = document.getElementById('scriptless');
+                  var audit = [], savedLoc = null, childNavDone = false, otherNavDone = false, scriptlessNavDone = false;
+                  o.onload = () => {{
+                    if (o.contentDocument && o.contentDocument.body && o.contentDocument.body.textContent === 'cross-dest') {{
+                      otherNavDone = true;
+                    }}
+                  }};
+                  s.onload = () => {{
+                    if (s.contentDocument && s.contentDocument.body && s.contentDocument.body.textContent === 'scriptless-2') {{
+                      scriptlessNavDone = true;
+                    }}
+                  }};
+                  f.onload = () => {{
+                    if (!savedLoc) {{
+                      const loc = f.contentWindow.location;
+                      savedLoc = loc;
+                      audit.push(
+                        loc === f.contentWindow.location,
+                        loc === f.contentDocument.location,
+                        loc !== window.location,
+                        loc.pathname,
+                        loc.search,
+                        loc.hash,
+                        String(loc).endsWith('/child-page?x=1#init'),
+                        Object.keys(loc).includes('href'),
+                        Reflect.ownKeys(loc).includes('replace'),
+                        Object.getOwnPropertyDescriptor(loc, 'href').value.endsWith('/child-page?x=1#init'),
+                        Reflect.defineProperty(loc, 'href', {{ value: 'x', configurable: false, writable: false }}),
+                        Reflect.deleteProperty(loc, 'href'),
+                        Object.getPrototypeOf(loc) === Object.prototype,
+                        Reflect.setPrototypeOf(loc, {{}}),
+                        Reflect.preventExtensions(loc)
+                      );
+                      // Checked ToString must propagate Symbol TypeError and custom throwing toString().
+                      const bad = {{ toString() {{ throw new RangeError('boom'); }} }};
+                      const convErrs = [];
+                      for (const fn of [
+                        () => {{ loc.hash = Symbol('s'); }},
+                        () => loc.assign(bad),
+                        () => loc.replace(Symbol('s')),
+                        () => {{ f.contentWindow.location = bad; }},
+                      ]) {{
+                        try {{ fn(); convErrs.push('ok'); }} catch (e) {{ convErrs.push(e.name); }}
+                      }}
+                      audit.push(convErrs.join(','));
+                      loc.hash = '#updated';
+                      audit.push(loc.hash, window.location.hash);
+                      loc.assign('/child-page?x=1#assigned');
+                      audit.push(loc.hash);
+                      loc.replace('/child-page?x=1#replaced');
+                      audit.push(loc.hash, f.contentWindow.location.href.endsWith('#replaced'));
+                    }} else {{
+                      childNavDone = true;
+                      audit.push('nav:' + f.contentWindow.location.pathname);
+                    }}
+                  }};
+                </script>"#
+            ),
+            "/child-page?x=1" => r#"<!doctype html><p>child-1</p>
+                <script>
+                  var childHashes = [];
+                  window.addEventListener('hashchange', e => childHashes.push(e.newURL.split('#')[1] || ''));
+                </script>"#
+                .to_owned(),
+            "/child-next" => "<!doctype html><p>child-2</p>".to_owned(),
+            "/scriptless-1" => "<!doctype html><p>scriptless-1</p>".to_owned(),
+            "/scriptless-2" => "<!doctype html><p>scriptless-2</p>".to_owned(),
+            "/cross-dest" => "<!doctype html><body>cross-dest</body>".to_owned(),
+            _ => return response("204 No Content", "", ""),
+        };
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", &html)
+    });
+    let mut p = Page::open(&base);
+    p.tick();
+    other_srv.join().unwrap();
+    assert_eq!(
+        p.eval("audit.join('|')"),
+        "true|true|true|/child-page|?x=1|#init|true|true|true|true|false|false|true|false|false|TypeError,RangeError,TypeError,RangeError|#updated||#assigned|#replaced|true"
+    );
+    assert_eq!(p.eval("location.hash"), "");
+    p.eval("var childHashSummary = ''; requestAnimationFrame(() => { childHashSummary = f.contentWindow.childHashes.join(','); });");
+    p.tick();
+    assert_eq!(p.eval("childHashSummary"), "updated,assigned,replaced");
+
+    // HTML §7.7.4 cross-origin Location checks on `other.contentWindow.location`:
+    // reads/component writes/reflection/javascript: throw SecurityError, proto is null,
+    // while `replace('/cross-dest')` is permitted cross-origin and navigates the iframe!
+    assert_eq!(
+        p.eval(
+            r#"(() => {
+            const oloc = o.contentWindow.location;
+            const errs = [];
+            for (const fn of [
+              () => oloc.href,
+              () => oloc.hash,
+              () => oloc.toString(),
+              () => oloc.assign,
+              () => oloc.reload,
+              () => { oloc.hash = '#nope'; },
+              () => Object.keys(oloc),
+              () => Reflect.ownKeys(oloc),
+              () => Object.getOwnPropertyDescriptor(oloc, 'href'),
+              () => Object.defineProperty(oloc, 'x', { value: 1 }),
+              () => { delete oloc.href; },
+              () => Object.setPrototypeOf(oloc, {}),
+              () => Object.preventExtensions(oloc),
+              () => { oloc.href = 'javascript:1'; },
+              () => oloc.replace('javascript:1'),
+            ]) {
+              try { fn(); errs.push('ok'); } catch (e) { errs.push(e.name); }
+            }
+            return errs.every(n => n === 'SecurityError') + '|' + (Object.getPrototypeOf(oloc) === null) + '|' + typeof oloc.replace;
+            })()"#
+        ),
+        "true|true|function"
+    );
+    p.eval("o.contentWindow.location.replace('/cross-dest')");
+    p.eval("s.contentWindow.location.href = '/scriptless-2'");
+
+    // Navigate the child iframe via `contentWindow.location = '/child-next'` (parent stays at '/').
+    p.eval("requestAnimationFrame(() => { f.contentWindow.location = '/child-next'; })");
+    let start = Instant::now();
+    while p.eval("childNavDone && otherNavDone && scriptlessNavDone") != "true" {
+        p.app.tick(&mut p.win);
+        p.app.render_and_present(&mut p.win);
+        assert!(start.elapsed() < Duration::from_secs(6), "child location navigation stalled");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    srv.join().unwrap();
+    assert_eq!(p.eval("location.pathname"), "/");
+    assert_eq!(p.eval("f.contentWindow.location.pathname"), "/child-next");
+    assert_eq!(p.eval("audit[audit.length - 1]"), "nav:/child-next");
+    assert_eq!(p.eval("o.contentWindow.location.pathname"), "/cross-dest");
+    assert_eq!(p.eval("s.contentWindow.location.pathname"), "/scriptless-2");
+
+    // Restricting the iframe to an opaque sandbox must immediately revoke retained `Location` reads/reflection.
+    p.eval("f.setAttribute('sandbox', 'allow-scripts')");
+    p.tick();
+    assert_eq!(
+        p.eval(
+            r#"(() => {
+            const errs = [];
+            for (const fn of [
+              () => savedLoc.href,
+              () => { savedLoc.hash = '#nope'; },
+              () => savedLoc.assign,
+              () => savedLoc.reload,
+              () => Object.keys(savedLoc),
+              () => Object.getOwnPropertyDescriptor(savedLoc, 'href'),
+              () => { savedLoc.href = 'javascript:1'; },
+            ]) {
+              try { fn(); errs.push('ok'); } catch (e) { errs.push(e.name); }
+            }
+            return errs.every(n => n === 'SecurityError') + '|' + (Object.getPrototypeOf(savedLoc) === null) + '|' + typeof savedLoc.replace;
+            })()"#
+        ),
+        "true|true|function"
+    );
+
+    // Detaching an iframe synchronously (`remove()`) before `discover_frames()` must immediately
+    // transition its retained `Location` to `Detached` (returning "" instead of stale `mirror.url`).
+    assert_eq!(
+        p.eval(
+            r#"
+            const oSaved = o.contentWindow.location;
+            const before = oSaved.pathname;
+            o.remove();
+            before + '|' + oSaved.href
+            "#
+        ),
+        "/cross-dest|"
+    );
+}
+
+#[test]
+fn sibling_same_origin_iframes_and_interactive_parent_click_respect_microtasks() {
+    let (base, srv) = server(4, |req| {
+        let html = match req.split_whitespace().nth(1).unwrap() {
+            "/" => r#"<!doctype html><body style="margin:0">
+            <button id="start" style="display:block;width:160px;height:48px">Start</button>
+            <iframe id="frameA" src="/child-a" style="width:120px;height:60px"></iframe>
+            <iframe id="frameB" src="/child-b" style="width:120px;height:60px"></iframe>
+            <script>
+              var aReady = false, aSteps = 0, bSaw = '', clickOk = false;
+              function markA(steps) { aSteps = steps; aReady = true; }
+              function reportB(val) { bSaw = val; }
+              document.getElementById('start').addEventListener('click', () => {
+                const a = document.getElementById('frameA').contentWindow;
+                const b = document.getElementById('frameB').contentWindow;
+                clickOk = typeof a.startChain === 'function' && typeof b.scheduleCheck === 'function';
+                a.startChain();
+                b.scheduleCheck();
+              });
+            </script></body>"#,
+            "/child-a" => r#"<!doctype html><script>
+              function busyWait(ms) {
+                const end = performance.now() + ms;
+                while (performance.now() < end) {}
+              }
+              function startChain() {
+                let p = Promise.resolve();
+                for (let i = 0; i < 10; i++) {
+                  p = p.then(() => busyWait(2.5));
+                }
+                p.then(() => parent.markA(10));
+              }
+            </script>"#,
+            "/child-b" => r#"<!doctype html><script>
+              function scheduleCheck() {
+                setTimeout(() => {
+                  parent.reportB(parent.aReady + ':' + parent.aSteps);
+                }, 0);
+              }
+            </script>"#,
+            _ => return response("204 No Content", "", ""),
+        };
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+    let mut p = Page::open(&base);
+    srv.join().unwrap();
+    p.tick();
+
+    // Perform a real interactive user click on the parent's #start button.
+    let (x, y) = {
+        let tab = p.app.cur_tab();
+        let id = tab.doc().unwrap().get_element_by_id("start").unwrap();
+        let rect = tab.layout.as_ref().unwrap().node_bounds[&id];
+        let vp = p.app.chrome_layout.webpage_viewport;
+        (vp.x + rect.x + 40., vp.y + rect.y + 20.)
+    };
+    let modifiers = Modifiers::default();
+    for ev in [
+        WindowEvent::MouseDown {
+            button: MouseButton::Left,
+            x,
+            y,
+            modifiers,
+        },
+        WindowEvent::MouseUp {
+            button: MouseButton::Left,
+            x,
+            y,
+            modifiers,
+        },
+    ] {
+        p.app.handle_event(ev, &mut p.win);
+    }
+
+    let start = Instant::now();
+    while p.eval("bSaw").is_empty() {
+        p.app.tick(&mut p.win);
+        p.app.render_and_present(&mut p.win);
+        assert!(start.elapsed() < Duration::from_secs(6), "sibling microtask test stalled");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(p.eval("clickOk + '|' + bSaw"), "true|true:10");
+}
+
+#[test]
+fn content_window_location_resolves_relative_to_initiator_preserves_doc_on_fallback_fragment_and_reloads() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let page_hits = Arc::new(AtomicUsize::new(0));
+    let scriptless_hits = Arc::new(AtomicUsize::new(0));
+    let page_hits_srv = Arc::clone(&page_hits);
+    let scriptless_hits_srv = Arc::clone(&scriptless_hits);
+    // Requests: /app/index.html, /favicon.ico, /embedded/page.html (x2),
+    // /embedded/scriptless.html (x2), /app/next-linked.html, /app/next-href.html,
+    // /app/next-unlinked.html => 9 total.
+    let (base, srv) = server(9, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap();
+        let html = match path {
+            "/app/index.html" => r#"<!doctype html><body>
+              <iframe id="f" src="/embedded/page.html" onload="window.fLoads = (window.fLoads || 0) + 1"></iframe>
+              <iframe id="s" sandbox="allow-same-origin" src="/embedded/scriptless.html" onload="window.sLoads = (window.sLoads || 0) + 1"></iframe>
+              <script>window.fLoads = 0; window.sLoads = 0;</script>
+            </body>"#,
+            "/embedded/page.html" => {
+                let n = page_hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                return response(
+                    "200 OK",
+                    "Content-Type: text/html; charset=utf-8\r\n",
+                    &format!(
+                        r#"<!doctype html><body style="margin:0">
+                        <div style="height:600px"></div><div id="sec2">S2</div><div id="sec3">S3</div>
+                        <script>
+                          window.__gen = {n};
+                          window.__events = [];
+                          window.addEventListener('hashchange', e => {{
+                            window.__events.push((e.oldURL.split('#')[1] || '') + '->' + (e.newURL.split('#')[1] || ''));
+                          }});
+                          window.snapshot = () => window.__gen + '|' + location.hash + '|' + window.__events.join(',');
+                        </script></body>"#
+                    ),
+                );
+            }
+            "/embedded/scriptless.html" => {
+                scriptless_hits_srv.fetch_add(1, Ordering::SeqCst);
+                r#"<!doctype html><body style="margin:0"><div style="height:600px"></div><div id="sec">Sec</div></body>"#
+            }
+            "/app/next-linked.html" => "<!doctype html><p>linked</p>",
+            "/app/next-href.html" => "<!doctype html><p>href</p>",
+            "/app/next-unlinked.html" => "<!doctype html><p>unlinked</p>",
+            _ => return response("204 No Content", "", ""),
+        };
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut p = Page::open(&format!("{base}/app/index.html"));
+    p.tick();
+    assert_eq!(page_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(scriptless_hits.load(Ordering::SeqCst), 1);
+
+    // 1. Unlinked fallback fragment updates (`p.eval` runs outside `with_children`)
+    // must preserve the existing child document, JS state, and fire `hashchange`.
+    assert_eq!(
+        p.eval(
+            r#"
+            const f = document.getElementById('f');
+            f.contentWindow.location.hash = '#sec2';
+            const h1 = f.contentWindow.location.hash;
+            f.contentWindow.location.replace('/embedded/page.html#sec3');
+            const h2 = f.contentWindow.location.hash;
+            const s = document.getElementById('s');
+            s.contentWindow.location.hash = '#sec';
+            [h1, h2, s.contentWindow.location.hash].join('|')
+            "#
+        ),
+        "#sec2|#sec3|#sec"
+    );
+    p.tick();
+    assert_eq!(
+        page_hits.load(Ordering::SeqCst),
+        1,
+        "fallback fragment update must not reload scripted child"
+    );
+    assert_eq!(
+        scriptless_hits.load(Ordering::SeqCst),
+        1,
+        "fallback fragment update must not reload scriptless child"
+    );
+    // Read child snapshot inside a linked `setTimeout` callback (`with_children`).
+    p.eval(
+        r#"
+        window.__snap = '';
+        setTimeout(() => { window.__snap = document.getElementById('f').contentWindow.snapshot(); }, 0);
+        "#,
+    );
+    let start = Instant::now();
+    while p.eval("window.__snap").is_empty() {
+        p.app.tick(&mut p.win);
+        assert!(start.elapsed() < Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(p.eval("window.__snap"), "1|#sec3|->sec2,sec2->sec3");
+
+    // 2. `location.reload()` must schedule a real reload for both scriptless
+    // `sandbox="allow-same-origin"` frames and unlinked scripted frames.
+    p.eval("document.getElementById('s').contentWindow.location.reload();");
+    p.eval("document.getElementById('f').contentWindow.location.reload();");
+    let start = Instant::now();
+    while p.eval("String(window.sLoads) + ':' + String(window.fLoads)") != "2:2" {
+        p.app.tick(&mut p.win);
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "reload stalled: {}",
+            p.eval("String(window.sLoads) + ':' + String(window.fLoads)")
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(scriptless_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(page_hits.load(Ordering::SeqCst), 2);
+
+    // 3. Relative URL navigation on `contentWindow.location` must resolve against
+    // the initiating document (`/app/index.html`), both inside `with_children`
+    // and outside `with_children`.
+    p.eval("setTimeout(() => { document.getElementById('f').contentWindow.location = 'next-linked.html'; }, 0);");
+    let start = Instant::now();
+    while p.eval("String(window.fLoads)") != "3" {
+        p.app.tick(&mut p.win);
+        assert!(start.elapsed() < Duration::from_secs(6), "linked relative nav stalled");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        p.eval("document.getElementById('f').contentWindow.location.pathname"),
+        "/app/next-linked.html"
+    );
+    p.eval("setTimeout(() => { document.getElementById('f').contentWindow.location.href = 'next-href.html'; }, 0);");
+    let start = Instant::now();
+    while p.eval("String(window.fLoads)") != "4" {
+        p.app.tick(&mut p.win);
+        assert!(start.elapsed() < Duration::from_secs(6), "linked href relative nav stalled");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        p.eval("document.getElementById('f').contentWindow.location.pathname"),
+        "/app/next-href.html"
+    );
+    p.eval("document.getElementById('f').contentWindow.location.replace('next-unlinked.html');");
+    let start = Instant::now();
+    while p.eval("String(window.fLoads)") != "5" {
+        p.app.tick(&mut p.win);
+        assert!(start.elapsed() < Duration::from_secs(6), "unlinked replace relative nav stalled");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        p.eval("document.getElementById('f').contentWindow.location.pathname"),
+        "/app/next-unlinked.html"
+    );
+    srv.join().unwrap();
+}
+
+#[test]
+fn child_timer_parent_promise_runs_with_children_linked_before_child_next_timer() {
+    let (base, srv) = server(3, |req| {
+        let html = match req.split_whitespace().nth(1).unwrap() {
+            "/" => r#"<!doctype html><body>
+              <iframe id="f" src="/child"></iframe>
+              <script>
+                var log = [];
+                var savedChildPing = null;
+                function onChildTick() {
+                  Promise.resolve().then(() => {
+                    try {
+                      log.push('micro:' + savedChildPing('ok'));
+                    } catch (e) {
+                      log.push('err:' + e.name);
+                    }
+                  });
+                }
+                function onChildSecondTimer() {
+                  log.push('timer2');
+                }
+                window.addEventListener('load', () => {
+                  const cw = document.getElementById('f').contentWindow;
+                  savedChildPing = cw.ping;
+                  cw.scheduleBoth();
+                });
+              </script></body>"#,
+            "/child" => r#"<!doctype html><script>
+              function ping(v) { return 'pong:' + v; }
+              function scheduleBoth() {
+                setTimeout(() => parent.onChildTick(), 0);
+                setTimeout(() => parent.onChildSecondTimer(), 0);
+              }
+            </script>"#,
+            _ => return response("204 No Content", "", ""),
+        };
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut p = Page::open(&base);
+    srv.join().unwrap();
+    let start = Instant::now();
+    while p.eval("String(log.length)") != "2" {
+        p.app.tick(&mut p.win);
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "child-to-parent linked microtask test stalled: {}",
+            p.eval("log.join('|')")
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(p.eval("log.join('|')"), "micro:pong:ok|timer2");
+}

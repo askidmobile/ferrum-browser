@@ -249,23 +249,25 @@ impl Tab {
             .focused
             .or_else(|| js.doc.body())
             .unwrap_or_else(|| js.doc.root());
-        let cancelled = dispatch_dom_event(
-            js,
-            Some(target),
-            DomEventInit {
-                event_type: kind.into(),
-                key: dom_key(key, mods.shift),
-                code: code.into(),
-                key_code,
-                ctrl_key: mods.ctrl,
-                shift_key: mods.shift,
-                alt_key: mods.alt,
-                repeat,
-                bubbles: true,
-                cancelable: true,
-                ..Default::default()
-            },
-        );
+        let cancelled = self.frames.with_children(js, |js| {
+            dispatch_dom_event(
+                js,
+                Some(target),
+                DomEventInit {
+                    event_type: kind.into(),
+                    key: dom_key(key, mods.shift),
+                    code: code.into(),
+                    key_code,
+                    ctrl_key: mods.ctrl,
+                    shift_key: mods.shift,
+                    alt_key: mods.alt,
+                    repeat,
+                    bubbles: true,
+                    cancelable: true,
+                    ..Default::default()
+                },
+            )
+        });
         self.sync_input();
         cancelled
     }
@@ -305,18 +307,20 @@ impl Tab {
         } else {
             Some(text.clone())
         };
-        let cancelled = dispatch_dom_event(
-            js,
-            Some(id),
-            DomEventInit {
-                event_type: "beforeinput".into(),
-                input_type: kind.into(),
-                data: data.clone(),
-                bubbles: true,
-                cancelable: true,
-                ..Default::default()
-            },
-        );
+        let cancelled = self.frames.with_children(js, |js| {
+            dispatch_dom_event(
+                js,
+                Some(id),
+                DomEventInit {
+                    event_type: "beforeinput".into(),
+                    input_type: kind.into(),
+                    data: data.clone(),
+                    bubbles: true,
+                    cancelable: true,
+                    ..Default::default()
+                },
+            )
+        });
         if cancelled || js.focused_node != Some(id) {
             self.sync_input();
             return true;
@@ -346,17 +350,19 @@ impl Tab {
         }
         el.user_edited = true;
         self.edited_field = Some(id);
-        dispatch_dom_event(
-            js,
-            Some(id),
-            DomEventInit {
-                event_type: "input".into(),
-                input_type: kind.into(),
-                data,
-                bubbles: true,
-                ..Default::default()
-            },
-        );
+        self.frames.with_children(js, |js| {
+            dispatch_dom_event(
+                js,
+                Some(id),
+                DomEventInit {
+                    event_type: "input".into(),
+                    input_type: kind.into(),
+                    data,
+                    bubbles: true,
+                    ..Default::default()
+                },
+            );
+        });
         self.sync_input();
         self.needs_repaint = true;
         true
@@ -753,7 +759,9 @@ impl Tab {
             && let Some(el) = js.doc.as_element_mut(id)
         {
             if key == Key::Escape {
-                move_focus(js, None, &mut self.edited_field);
+                self.frames.with_children(js, |js| {
+                    move_focus(js, None, &mut self.edited_field);
+                });
                 self.sync_input();
                 return true;
             }
@@ -837,12 +845,14 @@ impl Tab {
                             } else if let Some(form) = form
                                 && js.pending_navigation.is_none()
                             {
-                                if self.edited_field.take() == Some(id) {
-                                    event(js, id, "change", true);
-                                }
-                                if js.pending_form.is_none() {
-                                    ferrum_js::forms::implicit_submit(js, form);
-                                }
+                                self.frames.with_children(js, |js| {
+                                    if self.edited_field.take() == Some(id) {
+                                        event(js, id, "change", true);
+                                    }
+                                    if js.pending_form.is_none() {
+                                        ferrum_js::forms::implicit_submit(js, form);
+                                    }
+                                });
                                 if let Some(req) = js.pending_form.take() {
                                     self.send_request(req, true, storage);
                                 } else {
@@ -888,7 +898,9 @@ impl Tab {
                 let new_str = spec.format(next_val);
                 if new_str != old_str {
                     el.assign_value(new_str);
-                    ferrum_js::forms::changed(js, id);
+                    self.frames.with_children(js, |js| {
+                        ferrum_js::forms::changed(js, id);
+                    });
                     self.sync_input();
                     self.bump_paint_epoch();
                     self.needs_repaint = true;
@@ -939,7 +951,9 @@ impl Tab {
                     && !current.contains(&choice)
                 {
                     ferrum_js::forms::select_option(&mut js.doc, id, Some(choice));
-                    ferrum_js::forms::changed(js, id);
+                    self.frames.with_children(js, |js| {
+                        ferrum_js::forms::changed(js, id);
+                    });
                     self.sync_input();
                     self.bump_paint_epoch();
                     self.needs_repaint = true;
@@ -949,10 +963,12 @@ impl Tab {
                 let trigger = matches!(el.tag_name.as_str(), "button" | "input" | "summary")
                     || (el.tag_name == "a" && key == Key::Enter);
                 if trigger {
-                    let node = ferrum_js::wrap_dom_node(js, id);
-                    if let Ok(ferrum_js::JsVal::Object(cb)) = js.get_prop(&node, "click") {
-                        let _ = js.call_function(cb, node, &[]);
-                    }
+                    self.frames.with_children(js, |js| {
+                        let node = ferrum_js::wrap_dom_node(js, id);
+                        if let Ok(ferrum_js::JsVal::Object(cb)) = js.get_prop(&node, "click") {
+                            let _ = js.call_function(cb, node, &[]);
+                        }
+                    });
                     self.sync_input();
                     return true;
                 }

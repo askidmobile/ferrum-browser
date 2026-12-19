@@ -1462,7 +1462,7 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
                 _ => rt.realms.current,
             };
             if let Some(u) = args.first() {
-                let raw = rt.val_to_string(u);
+                let raw = rt.checked_text(u)?.to_string();
                 crate::realms::navigate_location(rt, realm, raw, false)?;
             }
             Ok(JsVal::Undefined)
@@ -1473,7 +1473,7 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
                 _ => rt.realms.current,
             };
             if let Some(u) = args.first() {
-                let raw = rt.val_to_string(u);
+                let raw = rt.checked_text(u)?.to_string();
                 crate::realms::navigate_location(rt, realm, raw, true)?;
             }
             Ok(JsVal::Undefined)
@@ -1524,14 +1524,14 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
         rt.set_native_method(loc, "toString", |rt, this, _| rt.get_prop(&this, "href"));
         rt.set_native_method(loc, "assign", |rt, _, args| {
             if let Some(u) = args.first() {
-                let raw = rt.val_to_string(u);
+                let raw = rt.checked_text(u)?.to_string();
                 crate::realms::navigate_location(rt, 0, raw, false)?;
             }
             Ok(JsVal::Undefined)
         });
         rt.set_native_method(loc, "replace", |rt, _, args| {
             if let Some(u) = args.first() {
-                let raw = rt.val_to_string(u);
+                let raw = rt.checked_text(u)?.to_string();
                 crate::realms::navigate_location(rt, 0, raw, true)?;
             }
             Ok(JsVal::Undefined)
@@ -4644,6 +4644,9 @@ pub fn get_dom_node_prop(
                 if let Some(loc) = rt.realms.location_for_doc(nid) {
                     return Some(Ok(JsVal::Object(loc)));
                 }
+                if let Some(loc) = crate::frames::location_proxy_for_doc(rt, nid) {
+                    return Some(Ok(loc));
+                }
                 return Some(Ok(JsVal::Null));
             }
             "currentScript" => {
@@ -5240,7 +5243,7 @@ pub fn set_dom_node_prop(
     if nid == rt.doc.root() {
         match key {
             "location" => {
-                let raw = rt.val_to_string(&val);
+                let raw = rt.checked_text(&val)?.to_string();
                 crate::realms::navigate_location(rt, 0, raw, false)?;
                 return Ok(true);
             }
@@ -5262,8 +5265,13 @@ pub fn set_dom_node_prop(
     if matches!(rt.doc.nodes[nid.0].kind, NodeKind::Document) && nid != rt.doc.root() {
         if key == "location" {
             if let Some(realm) = rt.realms.active_realm_for_doc(nid) {
-                let raw = rt.val_to_string(&val);
+                let raw = rt.checked_text(&val)?.to_string();
                 crate::realms::navigate_location(rt, realm, raw, false)?;
+            } else if rt.frames.has_mirror(nid) {
+                let raw = rt.checked_text(&val)?.to_string();
+                if let Some(res) = crate::frames::navigate_mirrored_doc(rt, nid, raw) {
+                    res?;
+                }
             }
             return Ok(true);
         }

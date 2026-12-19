@@ -130,6 +130,19 @@ impl JsRuntime {
         }
     }
 
+    pub(crate) fn frame_budget_ms(&self) -> f64 {
+        if self.page_visible
+            && (!self.raf_queue.is_empty()
+                || self.animations.busy()
+                || self.suppress_idle
+                || self.has_playing_media())
+        {
+            8.0
+        } else {
+            f64::INFINITY
+        }
+    }
+
     pub(super) fn run_timers(&mut self, now: f64, frame_deadline: f64) -> bool {
         if self.timers.is_empty() || crate::interrupt::requested() {
             return false;
@@ -149,7 +162,7 @@ impl JsRuntime {
             }
             // Deliver at least one due timer even if a posted-message
             // callback consumed this turn's entire frame budget.
-            if ran && (self.checkpoint_pending || self.now_ms() >= end) {
+            if ran && (self.agent_checkpoint_pending() || self.now_ms() >= end) {
                 break;
             }
             let Some(task) = self.timers.get(&id).cloned() else {
@@ -205,7 +218,7 @@ impl JsRuntime {
                     rt.run_scheduled(cb, &[JsVal::Number(now)], "rAF")
                 });
                 ran = true;
-                if self.checkpoint_pending || crate::interrupt::requested() {
+                if self.agent_checkpoint_pending() || crate::interrupt::requested() {
                     break;
                 }
             }
@@ -245,7 +258,10 @@ impl JsRuntime {
         let mut starved = 0u8;
         while count < 128 {
             let time = self.now_ms();
-            if self.checkpoint_pending || (count > 0 && time - start >= 12.) || crate::interrupt::requested() {
+            if self.agent_checkpoint_pending()
+                || (count > 0 && time - start >= 12.)
+                || crate::interrupt::requested()
+            {
                 break;
             }
             let (id, late, end) = if let Some((_, id)) = due.next_if(|&(t, _)| t <= time) {
@@ -515,13 +531,13 @@ pub(super) fn pump_ready_tasks(rt: &mut JsRuntime, start: f64, frame_deadline: f
             break;
         }
         let mut did = crate::channels::tick(rt, end);
-        if rt.checkpoint_pending || crate::interrupt::requested() {
+        if rt.agent_checkpoint_pending() || crate::interrupt::requested() {
             return true;
         }
         if rt.now_ms() < end {
             did |= rt.run_timers(now, end);
         }
-        if rt.checkpoint_pending || crate::interrupt::requested() {
+        if rt.agent_checkpoint_pending() || crate::interrupt::requested() {
             return true;
         }
         if rt.now_ms() < end {
@@ -541,7 +557,7 @@ pub(super) fn pump_ready_tasks(rt: &mut JsRuntime, start: f64, frame_deadline: f
             }
             ran = true;
         }
-        if !did || rt.checkpoint_pending || crate::interrupt::requested() {
+        if !did || rt.agent_checkpoint_pending() || crate::interrupt::requested() {
             break;
         }
     }

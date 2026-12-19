@@ -141,6 +141,15 @@ impl FrameNav {
     }
 }
 
+/// Host-applied `Location` operation queued for an existing child `Tab` when
+/// the parent cannot directly invoke the child runtime (e.g. outside
+/// `with_children` or for a scriptless `sandbox="allow-same-origin"` frame).
+#[derive(Clone)]
+pub enum ChildLocationOp {
+    Fragment { url: Url, replace: bool },
+    Reload,
+}
+
 #[derive(Default)]
 pub struct FrameState {
     pub restricted: HashSet<NodeId>,
@@ -170,6 +179,7 @@ pub struct FrameState {
     pub write_seq: u64,
     pub nav_overrides: HashMap<NodeId, (u64, FrameNav)>,
     pub nav_seq: u64,
+    pub pending_child_ops: VecDeque<(NodeId, ChildLocationOp)>,
     mirrors: HashMap<NodeId, live::Mirror>,
     functions: live::Functions,
     embedding: Option<(NodeId, NodeId)>,
@@ -648,13 +658,13 @@ pub fn schedule_child_nav(rt: &mut JsRuntime, frame: NodeId, url: Url) {
         || !crate::realms::sandbox_allows(&rt.doc, frame, "allow-same-origin")
         || !matches!(url.scheme.as_str(), "http" | "https")
         || !rt.base_url.same_origin(&url);
+    rt.frames.pending_child_ops.retain(|(id, _)| *id != frame);
     rt.frames
         .nav_overrides
         .insert(frame, (seq, FrameNav::Url(url, None)));
+    // Never lift `restricted` early before the new document commits.
     if restricted {
         rt.frames.restricted.insert(frame);
-    } else {
-        rt.frames.restricted.remove(&frame);
     }
     rt.doc.mark_dirty();
 }
@@ -1394,7 +1404,7 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
             let len = rt.frames.child_frame_counts.get(&frame).copied().unwrap_or(0);
             return Ok(JsVal::Number(len as f64));
         }
-        "location" if restricted => return Ok(location_proxy(rt, Endpoint::Child(frame))),
+        "location" => return child_location_proxy(rt, frame, handler),
         _ if restricted => {
             if is_cross_origin_fallback_key(&key) {
                 return Ok(JsVal::Undefined);
@@ -1416,7 +1426,6 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
             }
             return Ok(doc_val);
         }
-        "location" => return Ok(JsVal::Object(rt.location)),
         _ => {}
     }
     if rt.heap[target.0].props.contains_key(key.as_str()) {
@@ -1466,12 +1475,18 @@ fn frame_window_set(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
     let Some(frame) = current_frame(rt, handler) else { return Ok(JsVal::Bool(false)) };
     let key = trap_key(rt, args.get(1));
     let val = args.get(2).cloned().unwrap_or(JsVal::Undefined);
+    let restricted =
+        rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame);
+    // Per HTML §7.2.2 (`[PutForwards=href]`) and §7.7.4 (`CrossOriginProperties`),
+    // assigning `contentWindow.location = url` is permitted even cross-origin.
     if key == "location" {
-        let raw = rt.val_to_string(&val);
-        schedule_remote_navigation(rt, Endpoint::Child(frame), &raw, false)?;
+        if crate::realms::connected_active_realm(rt, frame).is_some() {
+            let raw = rt.checked_text(&val)?.to_string();
+            live::location_navigate(rt, frame, raw, false, restricted)?;
+        }
         return Ok(JsVal::Bool(true));
     }
-    if rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame) {
+    if restricted {
         return Err(security_error(rt));
     }
     let Some(JsVal::Object(target)) = args.first() else {
@@ -2072,6 +2087,416 @@ fn get_frame_element(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<JsVal,
     Ok(JsVal::Object(obj))
 }
 
+const CHILD_LOCATION_KEYS: &[&str] = &[
+    "href", "origin", "protocol", "host", "hostname", "port", "pathname", "search", "hash",
+    "username", "password", "assign", "replace", "reload", "toString",
+];
+
+enum LocationAccess {
+    Active(NodeId),
+    Restricted(NodeId),
+    Detached,
+}
+
+fn location_access(rt: &JsRuntime, loc_handler: ObjId) -> LocationAccess {
+    let Some(JsVal::Object(win_handler)) = rt.heap[loc_handler.0]
+        .props
+        .get("__win_handler")
+        .map(|slot| &slot.value)
+    else {
+        return LocationAccess::Detached;
+    };
+    let Some(JsVal::Number(n)) = rt.heap[win_handler.0]
+        .props
+        .get("__frame")
+        .map(|slot| &slot.value)
+    else {
+        return LocationAccess::Detached;
+    };
+    let frame = NodeId(*n as usize);
+    if crate::realms::connected_active_realm(rt, frame).is_none() {
+        return LocationAccess::Detached;
+    }
+    if rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame) {
+        return LocationAccess::Restricted(frame);
+    }
+    if current_frame(rt, *win_handler).is_some() {
+        LocationAccess::Active(frame)
+    } else {
+        LocationAccess::Detached
+    }
+}
+
+fn location_receiver_access(rt: &mut JsRuntime, this: &JsVal) -> Result<LocationAccess, JsVal> {
+    let JsVal::Object(id) = this else {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    };
+    let ObjectKind::Proxy { handler, .. } = rt.heap[id.0].kind else {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    };
+    if !rt.heap[handler.0].props.contains_key("__win_handler") {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    }
+    Ok(location_access(rt, handler))
+}
+
+fn child_location_assign(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let frame = match location_receiver_access(rt, &this)? {
+        LocationAccess::Active(frame) => frame,
+        LocationAccess::Restricted(_) => return Err(throw_dom_exception(rt, 18, "SecurityError")),
+        LocationAccess::Detached => return Ok(JsVal::Undefined),
+    };
+    if let Some(arg) = args.first() {
+        let raw = rt.checked_text(arg)?.to_string();
+        live::location_navigate(rt, frame, raw, false, false)?;
+    }
+    Ok(JsVal::Undefined)
+}
+
+fn child_location_replace(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let (frame, restricted) = match location_receiver_access(rt, &this)? {
+        LocationAccess::Active(frame) => (frame, false),
+        LocationAccess::Restricted(frame) => (frame, true),
+        LocationAccess::Detached => return Ok(JsVal::Undefined),
+    };
+    if let Some(arg) = args.first() {
+        let raw = rt.checked_text(arg)?.to_string();
+        live::location_navigate(rt, frame, raw, true, restricted)?;
+    }
+    Ok(JsVal::Undefined)
+}
+
+fn child_location_reload(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let frame = match location_receiver_access(rt, &this)? {
+        LocationAccess::Active(frame) => frame,
+        LocationAccess::Restricted(_) => return Err(throw_dom_exception(rt, 18, "SecurityError")),
+        LocationAccess::Detached => return Ok(JsVal::Undefined),
+    };
+    live::location_reload(rt, frame)?;
+    Ok(JsVal::Undefined)
+}
+
+fn child_location_to_string(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    match location_receiver_access(rt, &this)? {
+        LocationAccess::Active(_) | LocationAccess::Detached => rt.get_prop(&this, "href"),
+        LocationAccess::Restricted(_) => Err(throw_dom_exception(rt, 18, "SecurityError")),
+    }
+}
+
+fn cached_loc_method(
+    rt: &mut JsRuntime,
+    handler: ObjId,
+    slot: &str,
+    name: &'static str,
+    func: crate::value::NativeFn,
+) -> Result<JsVal, JsVal> {
+    if let JsVal::Object(id) = rt.get_prop(&JsVal::Object(handler), slot)? {
+        return Ok(JsVal::Object(id));
+    }
+    let id = rt.alloc_native_fn(name, func);
+    rt.heap[id.0].constructible = false;
+    rt.set_hidden(handler, slot, JsVal::Object(id));
+    Ok(JsVal::Object(id))
+}
+
+fn frame_location_read_active(
+    rt: &mut JsRuntime,
+    handler: ObjId,
+    frame: NodeId,
+    key: &str,
+) -> Result<Option<JsVal>, JsVal> {
+    match key {
+        "@@toStringTag" => Ok(Some(JsVal::str("Location"))),
+        "toString" => cached_loc_method(rt, handler, "__toString", "toString", child_location_to_string).map(Some),
+        "assign" => cached_loc_method(rt, handler, "__assign", "assign", child_location_assign).map(Some),
+        "replace" => cached_loc_method(rt, handler, "__replace", "replace", child_location_replace).map(Some),
+        "reload" => cached_loc_method(rt, handler, "__reload", "reload", child_location_reload).map(Some),
+        _ if crate::url_api::supported(key) => {
+            if let Some(val) = live::location_get(rt, frame, key) {
+                Ok(Some(val))
+            } else {
+                let blank = Url::parse("about:blank").unwrap();
+                Ok(Some(crate::url_api::field(&blank, key)))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn frame_location_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Err(rt.throw_str("TypeError: invalid frame location receiver"));
+    };
+    let target = match args.first() {
+        Some(JsVal::Object(id)) => *id,
+        _ => return Ok(JsVal::Undefined),
+    };
+    let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let frame = match location_access(rt, handler) {
+        LocationAccess::Active(frame) => frame,
+        LocationAccess::Restricted(_) => {
+            // Per HTML §7.7.4 (`CrossOriginProperties(Location)`), reading `.replace`
+            // is permitted cross-origin; all other reads throw `SecurityError`.
+            if key == "replace" {
+                return cached_loc_method(rt, handler, "__replace", "replace", child_location_replace);
+            }
+            return Err(throw_dom_exception(rt, 18, "SecurityError"));
+        }
+        LocationAccess::Detached => {
+            return match key.as_str() {
+                "@@toStringTag" => Ok(JsVal::str("Location")),
+                "toString" => {
+                    cached_loc_method(rt, handler, "__toString", "toString", child_location_to_string)
+                }
+                "assign" => {
+                    cached_loc_method(rt, handler, "__assign", "assign", child_location_assign)
+                }
+                "replace" => {
+                    cached_loc_method(rt, handler, "__replace", "replace", child_location_replace)
+                }
+                "reload" => {
+                    cached_loc_method(rt, handler, "__reload", "reload", child_location_reload)
+                }
+                _ if crate::url_api::supported(&key) => Ok(JsVal::str("")),
+                _ => Ok(JsVal::Undefined),
+            };
+        }
+    };
+    if let Some(val) = frame_location_read_active(rt, handler, frame, &key)? {
+        Ok(val)
+    } else {
+        rt.get_prop(&JsVal::Object(target), &key)
+    }
+}
+
+fn frame_location_set(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Ok(JsVal::Bool(false));
+    };
+    let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let val = args.get(2).cloned().unwrap_or(JsVal::Undefined);
+    let frame = match location_access(rt, handler) {
+        LocationAccess::Active(frame) => frame,
+        LocationAccess::Restricted(frame) => {
+            // Per HTML §7.7.4 (`CrossOriginProperties(Location)`), assigning `.href`
+            // is permitted cross-origin; all other writes throw `SecurityError`.
+            if key == "href" {
+                let raw = rt.checked_text(&val)?.to_string();
+                live::location_navigate(rt, frame, raw, false, true)?;
+                return Ok(JsVal::Bool(true));
+            }
+            return Err(throw_dom_exception(rt, 18, "SecurityError"));
+        }
+        LocationAccess::Detached => return Ok(JsVal::Bool(false)),
+    };
+    let handled = live::location_set(rt, frame, &key, &val)?;
+    Ok(JsVal::Bool(handled))
+}
+
+fn frame_location_has(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Ok(JsVal::Bool(false));
+    };
+    match location_access(rt, handler) {
+        LocationAccess::Active(_) => {}
+        LocationAccess::Restricted(_) => return Err(throw_dom_exception(rt, 18, "SecurityError")),
+        LocationAccess::Detached => return Ok(JsVal::Bool(false)),
+    }
+    let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+    Ok(JsVal::Bool(
+        crate::url_api::supported(&key)
+            || matches!(key.as_str(), "assign" | "replace" | "reload" | "toString" | "valueOf"),
+    ))
+}
+
+fn frame_location_own_keys(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Ok(JsVal::Object(rt.alloc_array(Vec::new())));
+    };
+    match location_access(rt, handler) {
+        LocationAccess::Active(_) => {
+            let keys = CHILD_LOCATION_KEYS.iter().map(|&k| JsVal::str(k)).collect();
+            Ok(JsVal::Object(rt.alloc_array(keys)))
+        }
+        LocationAccess::Restricted(_) => Err(throw_dom_exception(rt, 18, "SecurityError")),
+        LocationAccess::Detached => Ok(JsVal::Object(rt.alloc_array(Vec::new()))),
+    }
+}
+
+fn frame_location_get_own_property_descriptor(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    args: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Ok(JsVal::Undefined);
+    };
+    let frame = match location_access(rt, handler) {
+        LocationAccess::Active(frame) => frame,
+        LocationAccess::Restricted(_) => return Err(throw_dom_exception(rt, 18, "SecurityError")),
+        LocationAccess::Detached => return Ok(JsVal::Undefined),
+    };
+    let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+    if !CHILD_LOCATION_KEYS.contains(&key.as_str()) {
+        return Ok(JsVal::Undefined);
+    }
+    let Some(value) = frame_location_read_active(rt, handler, frame, &key)? else {
+        return Ok(JsVal::Undefined);
+    };
+    let desc = rt.alloc_plain_obj();
+    rt.set_prop_raw(desc, "value", value);
+    rt.set_prop_raw(
+        desc,
+        "writable",
+        JsVal::Bool(crate::url_api::supported(&key) && key != "origin"),
+    );
+    rt.set_prop_raw(desc, "enumerable", JsVal::Bool(true));
+    // Report `configurable: true` to satisfy Proxy invariants against the empty target.
+    rt.set_prop_raw(desc, "configurable", JsVal::Bool(true));
+    Ok(JsVal::Object(desc))
+}
+
+fn frame_location_define_property(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    _: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Ok(JsVal::Bool(false));
+    };
+    match location_access(rt, handler) {
+        LocationAccess::Restricted(_) => Err(throw_dom_exception(rt, 18, "SecurityError")),
+        LocationAccess::Active(_) | LocationAccess::Detached => Ok(JsVal::Bool(false)),
+    }
+}
+
+fn frame_location_delete_property(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    _: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Ok(JsVal::Bool(false));
+    };
+    match location_access(rt, handler) {
+        LocationAccess::Restricted(_) => Err(throw_dom_exception(rt, 18, "SecurityError")),
+        LocationAccess::Active(_) | LocationAccess::Detached => Ok(JsVal::Bool(false)),
+    }
+}
+
+fn frame_location_get_prototype_of(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    _: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Ok(JsVal::Null);
+    };
+    match location_access(rt, handler) {
+        LocationAccess::Restricted(_) => Ok(JsVal::Null),
+        LocationAccess::Active(_) | LocationAccess::Detached => Ok(JsVal::Object(rt.object_proto)),
+    }
+}
+
+fn frame_location_set_prototype_of(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    args: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Ok(JsVal::Bool(false));
+    };
+    match location_access(rt, handler) {
+        LocationAccess::Restricted(_) => Err(throw_dom_exception(rt, 18, "SecurityError")),
+        LocationAccess::Active(_) | LocationAccess::Detached => {
+            let same = matches!(args.get(1), Some(JsVal::Object(p)) if *p == rt.object_proto);
+            Ok(JsVal::Bool(same))
+        }
+    }
+}
+
+fn frame_location_prevent_extensions(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    _: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Ok(JsVal::Bool(false));
+    };
+    match location_access(rt, handler) {
+        LocationAccess::Restricted(_) => Err(throw_dom_exception(rt, 18, "SecurityError")),
+        LocationAccess::Active(_) | LocationAccess::Detached => Ok(JsVal::Bool(false)),
+    }
+}
+
+fn child_location_proxy(
+    rt: &mut JsRuntime,
+    _frame: NodeId,
+    win_handler: ObjId,
+) -> Result<JsVal, JsVal> {
+    if let JsVal::Object(id) = rt.get_prop(&JsVal::Object(win_handler), "__location")? {
+        return Ok(JsVal::Object(id));
+    }
+    let target = rt.alloc_plain_obj();
+    let handler = rt.alloc_plain_obj();
+    rt.set_hidden(handler, "__win_handler", JsVal::Object(win_handler));
+    rt.set_native_method(handler, "get", frame_location_get);
+    rt.set_native_method(handler, "set", frame_location_set);
+    rt.set_native_method(handler, "has", frame_location_has);
+    rt.set_native_method(handler, "ownKeys", frame_location_own_keys);
+    rt.set_native_method(
+        handler,
+        "getOwnPropertyDescriptor",
+        frame_location_get_own_property_descriptor,
+    );
+    rt.set_native_method(handler, "defineProperty", frame_location_define_property);
+    rt.set_native_method(handler, "deleteProperty", frame_location_delete_property);
+    rt.set_native_method(handler, "getPrototypeOf", frame_location_get_prototype_of);
+    rt.set_native_method(handler, "setPrototypeOf", frame_location_set_prototype_of);
+    rt.set_native_method(
+        handler,
+        "preventExtensions",
+        frame_location_prevent_extensions,
+    );
+    let loc = rt.alloc_obj(
+        Some(rt.object_proto),
+        ObjectKind::Proxy { target, handler },
+    );
+    rt.set_hidden(win_handler, "__location", JsVal::Object(loc));
+    Ok(JsVal::Object(loc))
+}
+
+pub(crate) fn location_proxy_for_doc(rt: &mut JsRuntime, sub: NodeId) -> Option<JsVal> {
+    let frame = live::mirror_frame(rt, sub)?;
+    if crate::realms::connected_active_realm(rt, frame).is_none()
+        || rt.frames.restricted.contains(&frame)
+        || crate::realms::is_restricted_iframe(rt, frame)
+    {
+        return None;
+    }
+    let JsVal::Object(win) = proxy(rt, Endpoint::Child(frame)) else {
+        return None;
+    };
+    let ObjectKind::Proxy { handler, .. } = rt.heap[win.0].kind else {
+        return None;
+    };
+    child_location_proxy(rt, frame, handler).ok()
+}
+
+pub(crate) fn navigate_mirrored_doc(
+    rt: &mut JsRuntime,
+    sub: NodeId,
+    raw: String,
+) -> Option<Result<(), JsVal>> {
+    let frame = live::mirror_frame(rt, sub)?;
+    if crate::realms::connected_active_realm(rt, frame).is_none() {
+        return Some(Ok(()));
+    }
+    let restricted =
+        rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame);
+    Some(live::location_navigate(rt, frame, raw, false, restricted))
+}
+
 pub fn embedded(
     rt: &mut JsRuntime,
     depth: usize,
@@ -2232,10 +2657,19 @@ pub fn detach(rt: &mut JsRuntime, id: NodeId) {
             rt.set_prop_raw(doc_obj, "defaultView", JsVal::Null);
         }
     }
+    rt.frames.pending_child_ops.retain(|(n, _)| *n != id);
     rt.frames.restricted.remove(&id);
 }
 
-pub fn set_document(rt: &mut JsRuntime, id: NodeId, doc: Option<&Document>) {
+pub fn sync_mirror_url(rt: &mut JsRuntime, id: NodeId, url: &Url) {
+    if let Some(&sub) = rt.iframe_docs.get(&id)
+        && let Some(link) = rt.frames.mirrors.get_mut(&sub)
+    {
+        link.url = url.clone();
+    }
+}
+
+pub fn set_document(rt: &mut JsRuntime, id: NodeId, doc: Option<(&Document, &Url)>) {
     if let Some(sub) = rt.iframe_docs.remove(&id) {
         rt.frames.mirrors.remove(&sub);
         if let Some(&doc_obj) = rt.dom_wrappers.get(&sub) {
@@ -2245,13 +2679,14 @@ pub fn set_document(rt: &mut JsRuntime, id: NodeId, doc: Option<&Document>) {
     if let Some(&win) = rt.frames.proxies.get(&Endpoint::Child(id)) {
         clear_child_proxy_target(rt, win);
     }
-    let Some(doc) = doc else {
+    let Some((doc, url)) = doc else {
+        rt.frames.pending_child_ops.retain(|(n, _)| *n != id);
         rt.frames.restricted.insert(id);
         return;
     };
     rt.frames.restricted.remove(&id);
     let sub = rt.doc.alloc_node(NodeKind::Document);
-    live::install(rt, id, sub, doc);
+    live::install(rt, id, sub, doc, url);
     rt.iframe_docs.insert(id, sub);
 }
 
@@ -2279,6 +2714,13 @@ fn same_origin_parent(rt: &JsRuntime) -> Option<Rc<RefCell<JsRuntime>>> {
         !rt.frames.opaque && !outer.frames.opaque && rt.base_url.same_origin(&outer.base_url)
     });
     valid.then_some(p)
+}
+
+pub(crate) fn parent_microtasks_pending(rt: &JsRuntime) -> bool {
+    same_origin_parent(rt).is_some_and(|p| {
+        p.try_borrow()
+            .is_ok_and(|parent| parent.is_checkpoint_idle() && parent.has_pending_microtasks())
+    })
 }
 
 fn callable(rt: &JsRuntime, id: ObjId) -> bool {
@@ -2318,11 +2760,15 @@ fn call_parent(rt: &mut JsRuntime, name: JsVal, args: &[JsVal]) -> Result<JsVal,
             .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))?;
         params.push(restore(&mut parent, data));
     }
+    parent.begin_task();
     let result = parent
         .call_function(target, JsVal::Object(global), &params)
         .map_err(|err| rt.throw_str(parent.format_console_val(&err, 0)))?;
     let data = copy_data(&parent, &result, 0, &mut limit, &mut HashSet::new())
         .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))?;
+    // Defer parent microtasks to a host checkpoint with all same-origin
+    // children linked so retained child callbacks never fail with SecurityError.
+    parent.mark_pending_microtasks();
     Ok(restore(rt, data))
 }
 
@@ -2335,7 +2781,8 @@ fn same_origin_parent_get(rt: &mut JsRuntime, handler: ObjId, key: &str) -> Opti
     {
         if let Some(frame_id) = rt.frames.parent_frame_node
             && let Some(ticket) = live::unwrap_child_function_ticket(&outer, frame_id, *func)
-            && let Some(&(orig_func, _)) = rt.frames.functions.targets.get(&ticket)
+            && let Some(&(orig_func, ref weak)) = rt.frames.functions.targets.get(&*ticket)
+            && weak.ptr_eq(&Rc::downgrade(&ticket))
         {
             drop(outer);
             return Some(JsVal::Object(orig_func));

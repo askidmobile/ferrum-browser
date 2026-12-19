@@ -48,6 +48,7 @@ pub(super) struct Host {
     pub(super) mirror_pointer: MirrorPointer,
     pub(super) mirror_press: Option<(u16, NodeId, MouseButton)>,
     pub(super) mirror_press_remote: Option<(NodeId, Rect, f32, f32)>,
+    pub(super) ancestor_microtasks_pending: bool,
 }
 
 // Only the duration of a parent callback may see a child's runtime.
@@ -134,7 +135,82 @@ impl Host {
         self.mirror_pointer = MirrorPointer::default();
         self.mirror_press = None;
         self.mirror_press_remote = None;
+        self.ancestor_microtasks_pending = false;
         self.denied = false;
+    }
+
+    fn is_committed_same_origin_child(
+        parent_ctx: Option<&Context>,
+        parent: &JsRuntime,
+        id: NodeId,
+        child: &Child,
+    ) -> bool {
+        if child.is_visual_mirror() {
+            return false;
+        }
+        let tab = child.tab.as_ref();
+        let Some(inner) = tab.js.as_ref() else {
+            return false;
+        };
+        (child.doc_exposed == Some(tab.nav_generation)
+            || child.loaded == Some(tab.nav_generation))
+            && !tab.frames.denied
+            && tab.js_enabled
+            && !parent.frames.opaque
+            && !inner.frames.opaque
+            && parent_ctx.is_none_or(|ctx| !ctx.opaque)
+            && tab.frames.context.as_ref().is_some_and(|ctx| !ctx.opaque)
+            && !parent.frames.restricted.contains(&id)
+            && !parent.is_restricted_iframe_node(id)
+            && parent.iframe_docs.contains_key(&id)
+            && parent.is_connected_frame_node(id)
+            && matches!(parent.base_url.scheme.as_str(), "http" | "https")
+            && parent.base_url.same_origin(&inner.base_url)
+    }
+
+    fn has_same_origin_subtree_microtasks(&self, parent: &JsRuntime) -> bool {
+        if self.children.is_empty() || parent.frames.opaque {
+            return false;
+        }
+        self.children.iter().any(|(&id, child)| {
+            Self::is_committed_same_origin_child(self.context.as_ref(), parent, id, child)
+                && child.tab.js.as_ref().is_some_and(|inner| {
+                    inner.has_pending_microtasks()
+                        || child.tab.frames.has_same_origin_subtree_microtasks(inner)
+                })
+        })
+    }
+
+    fn has_other_same_origin_subtree_microtasks(
+        &self,
+        parent: &JsRuntime,
+        exclude: NodeId,
+    ) -> bool {
+        if self.children.len() <= 1 || parent.frames.opaque {
+            return false;
+        }
+        self.children.iter().any(|(&id, child)| {
+            id != exclude
+                && Self::is_committed_same_origin_child(self.context.as_ref(), parent, id, child)
+                && child.tab.js.as_ref().is_some_and(|inner| {
+                    inner.has_pending_microtasks()
+                        || child.tab.frames.has_same_origin_subtree_microtasks(inner)
+                })
+        })
+    }
+
+    pub(super) fn has_same_origin_descendant_microtasks(&self, parent: &JsRuntime) -> bool {
+        if self.children.is_empty() || parent.frames.opaque {
+            return false;
+        }
+        self.children.iter().any(|(&id, child)| {
+            Self::is_committed_same_origin_child(self.context.as_ref(), parent, id, child)
+                && child
+                    .tab
+                    .js
+                    .as_ref()
+                    .is_some_and(|inner| child.tab.frames.has_same_origin_subtree_microtasks(inner))
+        })
     }
     pub(super) fn has_child(&self, id: NodeId) -> bool {
         self.children.contains_key(&id)
@@ -337,6 +413,17 @@ impl Spec {
     }
 }
 
+fn same_document_url(a: &Url, b: &Url) -> bool {
+    a.scheme == b.scheme
+        && a.host == b.host
+        && a.port == b.port
+        && a.path == b.path
+        && a.query == b.query
+        && a.opaque == b.opaque
+        && a.username() == b.username()
+        && a.password() == b.password()
+}
+
 impl Tab {
     /// Committed same-origin children available to native diagnostics.
     /// Never include an opaque document, a stale navigation, or an
@@ -407,10 +494,28 @@ impl Tab {
         result
     }
 
+    fn drain_parent_microtasks_linked(&mut self) {
+        let Some(js) = self.js.as_mut() else {
+            return;
+        };
+        if !js.has_pending_microtasks() {
+            return;
+        }
+        self.frames.with_children(js, JsRuntime::tick_microtasks_only);
+        if js.dom_mutated {
+            self.needs_style_and_layout = true;
+            self.needs_repaint = true;
+        } else if js.canvas_dirty {
+            self.needs_repaint = true;
+        }
+    }
+
     pub(super) fn in_frame<T>(&mut self, id: NodeId, f: impl FnOnce(&mut Tab) -> T) -> T {
         let child = self.frames.children.get_mut(&id).unwrap();
         let parent_realm = child.parent_realm;
-        child.tab.with_parent_in_realm(parent_realm, &mut self.js, f)
+        let result = child.tab.with_parent_in_realm(parent_realm, &mut self.js, f);
+        self.drain_parent_microtasks_linked();
+        result
     }
 
     fn embed(
@@ -1323,6 +1428,89 @@ impl Tab {
     pub(super) fn tick_frames(&mut self, storage: &mut BrowserStorage) {
         self.discover_frames(storage);
         self.sync_children_frame_hierarchy();
+        let child_ops = match self.js.as_mut() {
+            Some(js) => std::mem::take(&mut js.frames.pending_child_ops),
+            None => return,
+        };
+        for (id, op) in child_ops {
+            let allowed_by_parent = self.js.as_ref().is_some_and(|p| {
+                !self.frames.context.as_ref().is_some_and(|c| c.opaque)
+                    && !p.frames.opaque
+                    && !p.frames.restricted.contains(&id)
+                    && !p.is_restricted_iframe_node(id)
+                    && p.is_connected_frame_node(id)
+            });
+            if !allowed_by_parent {
+                continue;
+            }
+            let Some(child) = self.frames.children.get_mut(&id) else {
+                continue;
+            };
+            if child.is_visual_mirror()
+                || child.tab.frames.denied
+                || child.tab.frames.context.as_ref().is_none_or(|c| c.opaque)
+                || !self.url.same_origin(&child.tab.url)
+            {
+                continue;
+            }
+            match op {
+                bridge::ChildLocationOp::Fragment { url, replace } => {
+                    if (child.doc_exposed != Some(child.tab.nav_generation)
+                        && child.loaded != Some(child.tab.nav_generation))
+                        || !same_document_url(&child.tab.url, &url)
+                    {
+                        continue;
+                    }
+                    if let Some(rt) = child.tab.js.as_mut() {
+                        rt.apply_same_document_fragment(url, replace);
+                        child.tab.apply_history_changes();
+                    } else {
+                        child.tab.fragment_entry(url, !replace);
+                    }
+                    let updated_url = child.tab.url.clone();
+                    if let Some(js) = self.js.as_mut() {
+                        bridge::sync_mirror_url(js, id, &updated_url);
+                    }
+                    self.needs_repaint = true;
+                }
+                bridge::ChildLocationOp::Reload => {
+                    let mut ran_inline = false;
+                    match &child.spec.source {
+                        Source::Inline(html) | Source::Written(_, html) => {
+                            let html = html.clone();
+                            let parent_url = self.url.clone();
+                            let parent_csp = self.csp.clone();
+                            let parent_realm = child.parent_realm;
+                            child.tab.with_parent_in_realm(
+                                parent_realm,
+                                &mut self.js,
+                                |frame| {
+                                    frame.install_html_document(
+                                        parent_url,
+                                        html,
+                                        None,
+                                        parent_csp,
+                                        storage,
+                                    )
+                                },
+                            );
+                            ran_inline = true;
+                        }
+                        Source::Remote(_, _) | Source::RemoteForm(_, _) => {
+                            let mut req =
+                                HttpRequest::subresource_get(child.tab.url.clone(), &self.url);
+                            req.referrer_policy = child.spec.referrer;
+                            req.cache_mode = ferrum_net::CacheMode::NoCache;
+                            child.tab.send_request(req, false, storage);
+                        }
+                        Source::Blocked | Source::VisualMirror(..) => {}
+                    }
+                    if ran_inline {
+                        self.drain_parent_microtasks_linked();
+                    }
+                }
+            }
+        }
         let Some(js) = self.js.as_mut() else {
             return;
         };
@@ -1420,6 +1608,7 @@ impl Tab {
                             }
                         });
                     }
+                    self.drain_parent_microtasks_linked();
                 }
             }
         }
@@ -1431,7 +1620,14 @@ impl Tab {
         let mut installed_mirror_gens: HashMap<u16, u64> = HashMap::new();
         let mut mirror_link_events: Vec<(u16, NodeId, &'static str)> = Vec::new();
         let mut mirror_anim_notices: Vec<(u16, NodeId, ferrum_js::CssAnimationNotice)> = Vec::new();
-        for (&id, child) in &mut self.frames.children {
+        let child_ids: Vec<NodeId> = self.frames.children.keys().copied().collect();
+        for id in child_ids {
+            let sibling_pending = self.js.as_ref().is_some_and(|p| {
+                self.frames.has_other_same_origin_subtree_microtasks(p, id)
+            });
+            let Some(child) = self.frames.children.get_mut(&id) else {
+                continue;
+            };
             let visual_mirror = child.is_visual_mirror();
             let parent_realm = child.parent_realm;
             let mirror_host = child.mirror_host;
@@ -1477,244 +1673,282 @@ impl Tab {
                 }
                 continue;
             }
-            let tab = &mut child.tab;
-            // Clear stale document exposure from an earlier navigation before ticking the child.
-            if (child
-                .doc_exposed
-                .is_some_and(|g| g != tab.nav_generation)
-                || child.loaded.is_some_and(|g| g != tab.nav_generation))
-                && tab.synced_parent_doc_gen != Some(tab.nav_generation)
             {
-                child.doc_exposed = None;
-                child.loaded = None;
-                if let Some(js) = self.js.as_mut() {
-                    bridge::set_document(js, id, None);
-                }
-            }
-            tab.with_parent_in_realm(parent_realm, &mut self.js, |child| {
-                child.set_page_activity(self.page_visible,focused);
-                child.tick(storage)
-            });
-            let js = self.js.as_mut().unwrap();
-            if !tab.frames.denied
-                && tab.js.is_some()
-                && (tab.needs_repaint
-                    || tab.needs_style_and_layout
-                    || !self.frames.surfaces.contains_key(&id))
-            {
-                if let Some(host_id) = mirror_host {
-                    dirty_mirrors.push(host_id);
-                    self.video_only_nodes.clear();
-                    self.needs_repaint = true;
-                } else if self.layout.as_ref().is_none_or(|layout| {
-                    layout.node_bounds.get(&id).and_then(|r| surface_size(r, self.zoom)).is_some()
-                }) {
-                    self.video_only_nodes.clear();
-                    self.needs_repaint = true;
-                }
-            }
-            if let Some(rt) = &mut tab.js {
-                let batch = std::mem::take(&mut rt.frames.outbox);
-                for mut m in batch {
-                    match m.to {
-                        Endpoint::Parent => inbox.push((parent_realm, Endpoint::Child(id), m)),
-                        Endpoint::Top => {
-                            m.source_path.push_front(id);
-                            if self.frames.context.is_none() {
-                                let src = if m.source_path.len <= 1 {
-                                    Endpoint::Child(id)
-                                } else {
-                                    Endpoint::RemotePath(m.source_path)
-                                };
-                                inbox.push((0, src, m));
-                            } else {
-                                js.frames.outbox.push_back(m);
-                            }
-                        }
-                        Endpoint::Sibling(target_id) => {
-                            sibling_msgs.push((Endpoint::Sibling(id), target_id, m));
-                        }
-                        Endpoint::TopChild(target_id) => {
-                            m.source_path.push_front(id);
-                            if self.frames.context.is_none() {
-                                let src = if m.source_path.len <= 1 {
-                                    Endpoint::Sibling(id)
-                                } else {
-                                    Endpoint::RemotePath(m.source_path)
-                                };
-                                sibling_msgs.push((src, target_id, m));
-                            } else {
-                                js.frames.outbox.push_back(m);
-                            }
-                        }
-                        Endpoint::RemotePath(target_path) => {
-                            m.source_path.push_front(id);
-                            if self.frames.context.is_none() {
-                                let src_path = m.source_path;
-                                path_msgs.push((target_path, src_path, m));
-                            } else {
-                                js.frames.outbox.push_back(m);
-                            }
-                        }
-                        _ => rt.frames.outbox.push_back(m),
+                let same_origin_for_gate = self.js.as_ref().is_some_and(|p| {
+                    Host::is_committed_same_origin_child(self.frames.context.as_ref(), p, id, child)
+                });
+                let peer_pending = same_origin_for_gate
+                    && (self.frames.ancestor_microtasks_pending
+                        || sibling_pending
+                        || self
+                            .js
+                            .as_ref()
+                            .is_some_and(JsRuntime::has_pending_microtasks));
+                let tab = &mut child.tab;
+                // Clear stale document exposure from an earlier navigation before ticking the child.
+                if (child
+                    .doc_exposed
+                    .is_some_and(|g| g != tab.nav_generation)
+                    || child.loaded.is_some_and(|g| g != tab.nav_generation))
+                    && tab.synced_parent_doc_gen != Some(tab.nav_generation)
+                {
+                    child.doc_exposed = None;
+                    child.loaded = None;
+                    if let Some(js) = self.js.as_mut() {
+                        bridge::set_document(js, id, None);
                     }
                 }
-                let nav_batch = std::mem::take(&mut rt.frames.nav_outbox);
-                let allows_top_nav = child.spec.allows("allow-top-navigation");
-                for nav in nav_batch {
-                    match nav.to {
-                        Endpoint::Parent => {
-                            if parent_realm != 0 {
-                                if let Some((parent_frame, _)) =
-                                    bridge::frame_for_realm(js, parent_realm)
-                                {
-                                    bridge::schedule_child_nav(js, parent_frame, nav.url);
-                                }
-                            } else if self.frames.context.is_some() || allows_top_nav {
-                                js.pending_navigation = Some(nav.url.to_string());
-                                js.replace_navigation = nav.replace;
-                            }
-                        }
-                        Endpoint::Top => {
-                            if allows_top_nav {
+                tab.frames.ancestor_microtasks_pending = peer_pending;
+                tab.with_parent_in_realm(parent_realm, &mut self.js, |child| {
+                    child.set_page_activity(self.page_visible, focused);
+                    child.tick(storage)
+                });
+                tab.frames.ancestor_microtasks_pending = false;
+                let js = self.js.as_mut().unwrap();
+                if !tab.frames.denied
+                    && tab.js.is_some()
+                    && (tab.needs_repaint
+                        || tab.needs_style_and_layout
+                        || !self.frames.surfaces.contains_key(&id))
+                {
+                    if let Some(host_id) = mirror_host {
+                        dirty_mirrors.push(host_id);
+                        self.video_only_nodes.clear();
+                        self.needs_repaint = true;
+                    } else if self.layout.as_ref().is_none_or(|layout| {
+                        layout
+                            .node_bounds
+                            .get(&id)
+                            .and_then(|r| surface_size(r, self.zoom))
+                            .is_some()
+                    }) {
+                        self.video_only_nodes.clear();
+                        self.needs_repaint = true;
+                    }
+                }
+                if let Some(rt) = &mut tab.js {
+                    let batch = std::mem::take(&mut rt.frames.outbox);
+                    for mut m in batch {
+                        match m.to {
+                            Endpoint::Parent => inbox.push((parent_realm, Endpoint::Child(id), m)),
+                            Endpoint::Top => {
+                                m.source_path.push_front(id);
                                 if self.frames.context.is_none() {
+                                    let src = if m.source_path.len <= 1 {
+                                        Endpoint::Child(id)
+                                    } else {
+                                        Endpoint::RemotePath(m.source_path)
+                                    };
+                                    inbox.push((0, src, m));
+                                } else {
+                                    js.frames.outbox.push_back(m);
+                                }
+                            }
+                            Endpoint::Sibling(target_id) => {
+                                sibling_msgs.push((Endpoint::Sibling(id), target_id, m));
+                            }
+                            Endpoint::TopChild(target_id) => {
+                                m.source_path.push_front(id);
+                                if self.frames.context.is_none() {
+                                    let src = if m.source_path.len <= 1 {
+                                        Endpoint::Sibling(id)
+                                    } else {
+                                        Endpoint::RemotePath(m.source_path)
+                                    };
+                                    sibling_msgs.push((src, target_id, m));
+                                } else {
+                                    js.frames.outbox.push_back(m);
+                                }
+                            }
+                            Endpoint::RemotePath(target_path) => {
+                                m.source_path.push_front(id);
+                                if self.frames.context.is_none() {
+                                    let src_path = m.source_path;
+                                    path_msgs.push((target_path, src_path, m));
+                                } else {
+                                    js.frames.outbox.push_back(m);
+                                }
+                            }
+                            _ => rt.frames.outbox.push_back(m),
+                        }
+                    }
+                    let nav_batch = std::mem::take(&mut rt.frames.nav_outbox);
+                    let allows_top_nav = child.spec.allows("allow-top-navigation");
+                    for nav in nav_batch {
+                        match nav.to {
+                            Endpoint::Parent => {
+                                if parent_realm != 0 {
+                                    if let Some((parent_frame, _)) =
+                                        bridge::frame_for_realm(js, parent_realm)
+                                    {
+                                        bridge::schedule_child_nav(js, parent_frame, nav.url);
+                                    }
+                                } else if self.frames.context.is_some() || allows_top_nav {
                                     js.pending_navigation = Some(nav.url.to_string());
                                     js.replace_navigation = nav.replace;
-                                } else {
-                                    js.frames.nav_outbox.push_back(nav);
                                 }
                             }
+                            Endpoint::Top => {
+                                if allows_top_nav {
+                                    if self.frames.context.is_none() {
+                                        js.pending_navigation = Some(nav.url.to_string());
+                                        js.replace_navigation = nav.replace;
+                                    } else {
+                                        js.frames.nav_outbox.push_back(nav);
+                                    }
+                                }
+                            }
+                            Endpoint::Sibling(target_id) => {
+                                bridge::schedule_child_nav(js, target_id, nav.url);
+                            }
+                            Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
+                                bridge::schedule_child_nav(js, target_id, nav.url);
+                            }
+                            Endpoint::TopChild(_) => js.frames.nav_outbox.push_back(nav),
+                            Endpoint::RemotePath(path) if self.frames.context.is_none() => {
+                                path_navs.push((path, nav.url));
+                            }
+                            Endpoint::RemotePath(_) => js.frames.nav_outbox.push_back(nav),
+                            _ => rt.frames.nav_outbox.push_back(nav),
                         }
-                        Endpoint::Sibling(target_id) => {
-                            bridge::schedule_child_nav(js, target_id, nav.url);
-                        }
-                        Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
-                            bridge::schedule_child_nav(js, target_id, nav.url);
-                        }
-                        Endpoint::TopChild(_) => js.frames.nav_outbox.push_back(nav),
-                        Endpoint::RemotePath(path) if self.frames.context.is_none() => {
-                            path_navs.push((path, nav.url));
-                        }
-                        Endpoint::RemotePath(_) => js.frames.nav_outbox.push_back(nav),
-                        _ => rt.frames.nav_outbox.push_back(nav),
                     }
-                }
-                let focus_batch = std::mem::take(&mut rt.frames.focus_outbox);
-                for req in focus_batch {
-                    match req.to {
-                        Endpoint::Local => {
-                            focus_ops.push((id, req.focus));
-                        }
-                        Endpoint::Parent => {
-                            if let Some(prev) = self.frames.focus {
-                                focus_ops.push((prev, false));
+                    let focus_batch = std::mem::take(&mut rt.frames.focus_outbox);
+                    for req in focus_batch {
+                        match req.to {
+                            Endpoint::Local => {
+                                focus_ops.push((id, req.focus));
                             }
-                            if self.frames.focus != Some(id) {
-                                focus_ops.push((id, false));
-                            }
-                            if !req.focus && js.focused_node.is_some() {
-                                input::move_focus(js, None, &mut self.edited_field);
-                                self.interaction.focused = js.focused_node;
-                            }
-                            if self.frames.context.is_some() && js.frames.focus_outbox.len() < 64 {
-                                js.frames.focus_outbox.push_back(bridge::RemoteFocus {
-                                    to: Endpoint::Local,
-                                    focus: req.focus,
-                                });
-                            }
-                        }
-                        Endpoint::Top => {
-                            if self.frames.context.is_none() {
+                            Endpoint::Parent => {
                                 if let Some(prev) = self.frames.focus {
                                     focus_ops.push((prev, false));
+                                }
+                                if self.frames.focus != Some(id) {
+                                    focus_ops.push((id, false));
                                 }
                                 if !req.focus && js.focused_node.is_some() {
                                     input::move_focus(js, None, &mut self.edited_field);
                                     self.interaction.focused = js.focused_node;
                                 }
-                            } else {
-                                if req.focus
-                                    && let Some(prev) = self.frames.focus
+                                if self.frames.context.is_some()
+                                    && js.frames.focus_outbox.len() < 64
                                 {
-                                    focus_ops.push((prev, false));
+                                    js.frames.focus_outbox.push_back(bridge::RemoteFocus {
+                                        to: Endpoint::Local,
+                                        focus: req.focus,
+                                    });
                                 }
-                                js.frames.focus_outbox.push_back(req);
                             }
+                            Endpoint::Top => {
+                                if self.frames.context.is_none() {
+                                    if let Some(prev) = self.frames.focus {
+                                        focus_ops.push((prev, false));
+                                    }
+                                    if !req.focus && js.focused_node.is_some() {
+                                        input::move_focus(js, None, &mut self.edited_field);
+                                        self.interaction.focused = js.focused_node;
+                                    }
+                                } else {
+                                    if req.focus
+                                        && let Some(prev) = self.frames.focus
+                                    {
+                                        focus_ops.push((prev, false));
+                                    }
+                                    js.frames.focus_outbox.push_back(req);
+                                }
+                            }
+                            Endpoint::Sibling(target_id) => {
+                                focus_ops.push((target_id, req.focus));
+                            }
+                            Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
+                                focus_ops.push((target_id, req.focus));
+                            }
+                            Endpoint::TopChild(_) => js.frames.focus_outbox.push_back(req),
+                            Endpoint::RemotePath(path) if self.frames.context.is_none() => {
+                                path_focus_ops.push((path, req.focus));
+                            }
+                            Endpoint::RemotePath(_) => js.frames.focus_outbox.push_back(req),
+                            _ => rt.frames.focus_outbox.push_back(req),
                         }
-                        Endpoint::Sibling(target_id) => {
-                            focus_ops.push((target_id, req.focus));
-                        }
-                        Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
-                            focus_ops.push((target_id, req.focus));
-                        }
-                        Endpoint::TopChild(_) => js.frames.focus_outbox.push_back(req),
-                        Endpoint::RemotePath(path) if self.frames.context.is_none() => {
-                            path_focus_ops.push((path, req.focus));
-                        }
-                        Endpoint::RemotePath(_) => js.frames.focus_outbox.push_back(req),
-                        _ => rt.frames.focus_outbox.push_back(req),
                     }
                 }
-            }
-            // Clear stale document exposure if a new navigation started during `tab.tick()`,
-            // without wiping a replacement document already synchronized by `install_document()`.
-            if child
-                .doc_exposed
-                .is_some_and(|g| g != tab.nav_generation)
-                || child.loaded.is_some_and(|g| g != tab.nav_generation)
-            {
-                child.loaded = None;
-                if tab.synced_parent_doc_gen == Some(tab.nav_generation) {
-                    child.doc_exposed = Some(tab.nav_generation);
-                } else {
-                    child.doc_exposed = None;
-                    bridge::set_document(js, id, None);
+                // Clear stale document exposure if a new navigation started during `tab.tick()`,
+                // without wiping a replacement document already synchronized by `install_document()`.
+                if child
+                    .doc_exposed
+                    .is_some_and(|g| g != tab.nav_generation)
+                    || child.loaded.is_some_and(|g| g != tab.nav_generation)
+                {
+                    child.loaded = None;
+                    if tab.synced_parent_doc_gen == Some(tab.nav_generation) {
+                        child.doc_exposed = Some(tab.nav_generation);
+                    } else {
+                        child.doc_exposed = None;
+                        bridge::set_document(js, id, None);
+                    }
                 }
-            }
-            // Expose same-origin `iframe.contentDocument` immediately on document commit
-            // (`install_document`) instead of waiting for `window.onload`!
-            if tab.frames.denied {
-                if child.doc_exposed != Some(tab.nav_generation) {
-                    bridge::set_document(js, id, None);
-                    child.doc_exposed = Some(tab.nav_generation);
-                }
-            } else if tab.doc_committed_gen == Some(tab.nav_generation) && tab.js.is_some() {
-                if child.doc_exposed != Some(tab.nav_generation) {
-                    if tab.synced_parent_doc_gen != Some(tab.nav_generation) {
-                        let same_origin = !tab.frames.context.as_ref().unwrap().opaque
-                            && self.url.same_origin(&tab.url);
-                        bridge::set_document(js, id, if same_origin { tab.doc() } else { None });
-                        tab.synced_parent_doc_gen = Some(tab.nav_generation);
+                // Expose same-origin `iframe.contentDocument` immediately on document commit
+                // (`install_document`) instead of waiting for `window.onload`!
+                if tab.frames.denied {
+                    if child.doc_exposed != Some(tab.nav_generation) {
+                        bridge::set_document(js, id, None);
+                        child.doc_exposed = Some(tab.nav_generation);
+                    }
+                } else if tab.doc_committed_gen == Some(tab.nav_generation) && tab.js.is_some() {
+                    if child.doc_exposed != Some(tab.nav_generation) {
+                        if tab.synced_parent_doc_gen != Some(tab.nav_generation) {
+                            let same_origin = !tab.frames.context.as_ref().unwrap().opaque
+                                && self.url.same_origin(&tab.url);
+                            let child_url = tab.js.as_ref().map_or(&tab.url, |rt| &rt.base_url);
+                            bridge::set_document(
+                                js,
+                                id,
+                                if same_origin {
+                                    tab.doc().map(|doc| (doc, child_url))
+                                } else {
+                                    None
+                                },
+                            );
+                            tab.synced_parent_doc_gen = Some(tab.nav_generation);
+                        } else if let Some(rt) = &tab.js {
+                            bridge::refresh_child(js, id, rt);
+                        }
+                        child.doc_exposed = Some(tab.nav_generation);
                     } else if let Some(rt) = &tab.js {
                         bridge::refresh_child(js, id, rt);
                     }
-                    child.doc_exposed = Some(tab.nav_generation);
-                } else if let Some(rt) = &tab.js {
-                    bridge::refresh_child(js, id, rt);
+                }
+                if child.loaded != Some(tab.nav_generation) {
+                    let ready = tab.frames.denied
+                        || (!tab.is_loading() && (tab.window_load_fired || !tab.js_enabled));
+                    if !ready {
+                        waiting += 1;
+                    } else {
+                        child.loaded = Some(tab.nav_generation);
+                        if child.doc_exposed != Some(tab.nav_generation) {
+                            let same_origin = !tab.frames.denied
+                                && !tab.frames.context.as_ref().unwrap().opaque
+                                && self.url.same_origin(&tab.url);
+                            let child_url = tab.js.as_ref().map_or(&tab.url, |rt| &rt.base_url);
+                            bridge::set_document(
+                                js,
+                                id,
+                                if same_origin {
+                                    tab.doc().map(|doc| (doc, child_url))
+                                } else {
+                                    None
+                                },
+                            );
+                            child.doc_exposed = Some(tab.nav_generation);
+                        }
+                        loaded.push((id, parent_realm));
+                        if let Some(host_id) = mirror_host {
+                            dirty_mirrors.push(host_id);
+                        }
+                        self.needs_repaint = true;
+                    }
                 }
             }
-            if child.loaded == Some(tab.nav_generation) {
-                continue;
-            }
-            let ready = tab.frames.denied
-                || (!tab.is_loading() && (tab.window_load_fired || !tab.js_enabled));
-            if !ready {
-                waiting += 1;
-                continue;
-            }
-            child.loaded = Some(tab.nav_generation);
-            if child.doc_exposed != Some(tab.nav_generation) {
-                let same_origin = !tab.frames.denied
-                    && !tab.frames.context.as_ref().unwrap().opaque
-                    && self.url.same_origin(&tab.url);
-                bridge::set_document(js, id, if same_origin { tab.doc() } else { None });
-                child.doc_exposed = Some(tab.nav_generation);
-            }
-            loaded.push((id, parent_realm));
-            if let Some(host_id) = mirror_host {
-                dirty_mirrors.push(host_id);
-            }
-            self.needs_repaint = true;
+            self.drain_parent_microtasks_linked();
         }
         // Route sibling-to-sibling and relayed TopChild messages.
         for (source_ep, target_id, msg) in sibling_msgs {

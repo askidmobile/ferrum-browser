@@ -569,8 +569,8 @@ fn same_origin_iframe_content_document_exposed_immediately_on_commit_before_onlo
             const peWin = Reflect.preventExtensions(w);
             const spWinBad = Reflect.setPrototypeOf(w, {});
             const spWinNull = Reflect.setPrototypeOf(w, null);
-            const peLoc = Reflect.preventExtensions(w.location);
-            const spLocBad = Reflect.setPrototypeOf(w.location, {});
+            const peLoc = sec(() => Reflect.preventExtensions(w.location));
+            const spLocBad = sec(() => Reflect.setPrototypeOf(w.location, {}));
             const keys = Reflect.ownKeys(w);
             return [
                 f.contentDocument === null,
@@ -585,8 +585,8 @@ fn same_origin_iframe_content_document_exposed_immediately_on_commit_before_onlo
                 peWin === false,
                 spWinBad === false,
                 spWinNull === true,
-                peLoc === false,
-                spLocBad === false
+                peLoc === 'SecurityError',
+                spLocBad === 'SecurityError'
             ].join('|');
         })()"#),
         "true|true|SecurityError|SecurityError|true|true|true|true|true|true|true|true|true|true"

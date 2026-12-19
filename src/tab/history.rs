@@ -160,10 +160,16 @@ impl Tab {
     pub(super) fn apply_history_changes(&mut self) -> bool {
         let Some(js) = &mut self.js else { return false };
         let changes = js.take_history_changes();
+        let pending_frag_scroll = js.take_pending_fragment_scroll();
         if changes.is_empty() {
+            if let Some(frag) = pending_frag_scroll {
+                self.apply_fragment_scroll(frag);
+            }
             return false;
         }
         self.resolve_base_url = js.document_base_url.clone();
+        let mut last_fragment_scroll = None;
+        let mut had_fragment = false;
         for change in changes {
             self.save_history_scroll();
             let document = self
@@ -172,14 +178,48 @@ impl Tab {
                 .map_or(self.nav_generation, |e| e.document);
             let entry = Entry {
                 document,
-                state: Some(change.state),
+                state: change.state,
                 scroll: None,
             };
             self.url = change.url.clone();
             self.write_entry(change.url, entry, change.replace);
+            if let Some(frag) = change.fragment_scroll {
+                last_fragment_scroll = Some(frag);
+                had_fragment = true;
+            }
+        }
+        if let Some(frag) = last_fragment_scroll.or(pending_frag_scroll) {
+            self.apply_fragment_scroll(frag);
+        }
+        if had_fragment {
+            self.needs_style_and_layout = true;
         }
         self.needs_repaint = true;
         true
+    }
+
+    fn apply_fragment_scroll(&mut self, frag: String) {
+        if frag.is_empty() {
+            self.pending_fragment = None;
+            self.scroll_to_fragment("");
+        } else {
+            let scrolled = self.scroll_to_fragment(&frag);
+            if !scrolled || self.needs_style_and_layout {
+                self.pending_fragment = Some(frag);
+            } else {
+                self.pending_fragment = None;
+            }
+            if !scrolled {
+                return;
+            }
+        }
+        if let Some(js) = &mut self.js {
+            let pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
+            if js.scroll_pos != pos {
+                js.scroll_pos = pos;
+                view::notify(js, None);
+            }
+        }
     }
     pub(super) fn back_is_same_document(&self) -> bool {
         self.js.is_some()
@@ -260,7 +300,7 @@ impl Tab {
             );
             self.restore_entry(url, false);
         } else if let Some(frag) = url.fragment {
-            self.scroll_to_fragment(&frag);
+            self.apply_fragment_scroll(frag);
         }
     }
     fn restore_entry(&mut self, url: Url, pop: bool) {
@@ -283,11 +323,14 @@ impl Tab {
         }
         if !pop || !manual {
             if let Some((x, y)) = scroll {
+                self.pending_fragment = None;
                 self.scroll_x = x * self.zoom;
                 self.scroll_y = y * self.zoom;
                 self.clamp_scroll();
             } else if let Some(frag) = url.fragment {
-                self.scroll_to_fragment(&frag);
+                self.apply_fragment_scroll(frag);
+            } else {
+                self.pending_fragment = None;
             }
         }
         if let Some(js) = &mut self.js {
