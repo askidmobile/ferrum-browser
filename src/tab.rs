@@ -9543,6 +9543,25 @@ fn svg_subtree_fingerprint(
             _ => {}
         }
         if let Some(st) = styles.get(&nid) {
+            mix(&mut h, 1);
+            let mix_str = |h: &mut u64, s: Option<&str>| {
+                if let Some(s) = s {
+                    mix(h, s.len() as u64 + 1);
+                    for b in s.bytes() {
+                        mix(h, u64::from(b));
+                    }
+                } else {
+                    mix(h, 0);
+                }
+            };
+            let mix_opt_f32 = |h: &mut u64, v: Option<f32>| {
+                if let Some(f) = v {
+                    mix(h, 1);
+                    mix(h, u64::from(f.to_bits()));
+                } else {
+                    mix(h, 0);
+                }
+            };
             if let Some(vec_st) = &st.vector {
                 for url in [vec_st.fill_url.as_deref(), vec_st.stroke_url.as_deref()]
                     .into_iter()
@@ -9560,6 +9579,18 @@ fn svg_subtree_fingerprint(
                 && !push_ref(frag, doc, &mut seen, &mut stack)
             {
                 return None;
+            }
+            mix_str(&mut h, st.mask_image_url.as_deref());
+            mix(&mut h, u64::from(st.has_clip_path));
+            if let Some(cp) = &st.clip_path {
+                mix(&mut h, 1);
+                let dbg = format!("{cp:?}");
+                mix(&mut h, dbg.len() as u64);
+                for b in dbg.bytes() {
+                    mix(&mut h, u64::from(b));
+                }
+            } else {
+                mix(&mut h, 0);
             }
             let mix_length = |h: &mut u64, len: &ferrum_css::LengthVal| match len {
                 ferrum_css::LengthVal::Auto => mix(h, 1),
@@ -9651,20 +9682,11 @@ fn svg_subtree_fingerprint(
             mix_paint(&mut h, st.fill, 1);
             mix_paint(&mut h, st.stroke, 2);
             if let Some(vec_st) = &st.vector {
-                let mix_str = |h: &mut u64, s: Option<&str>| {
-                    if let Some(s) = s {
-                        mix(h, s.len() as u64 + 1);
-                        for b in s.bytes() {
-                            mix(h, u64::from(b));
-                        }
-                    } else {
-                        mix(h, 0);
-                    }
-                };
+                mix(&mut h, 1);
                 mix_str(&mut h, vec_st.fill_url.as_deref());
                 mix_str(&mut h, vec_st.stroke_url.as_deref());
-                mix(&mut h, u64::from(vec_st.fill_opacity.map_or(0, f32::to_bits)));
-                mix(&mut h, u64::from(vec_st.stroke_opacity.map_or(0, f32::to_bits)));
+                mix_opt_f32(&mut h, vec_st.fill_opacity);
+                mix_opt_f32(&mut h, vec_st.stroke_opacity);
                 if let Some(sw) = &vec_st.stroke_width {
                     mix(&mut h, 1);
                     mix_length(&mut h, sw);
@@ -9689,7 +9711,11 @@ fn svg_subtree_fingerprint(
                 mix_str(&mut h, vec_st.fill_rule);
                 mix_str(&mut h, vec_st.text_anchor);
                 mix_str(&mut h, vec_st.dominant_baseline);
+            } else {
+                mix(&mut h, 0);
             }
+        } else {
+            mix(&mut h, 0);
         }
         let mut child = node.first_child;
         while let Some(c) = child {
@@ -11835,6 +11861,80 @@ mod scroll_blit_tests {
             fast_p.pixels[50 * 1600 + 115],
             0xFF_FF_FF_FF,
             "100px rect must NOT stretch to ~133px by reusing 1200px SVG raster"
+        );
+    }
+
+    #[test]
+    fn svg_fingerprint_distinguishes_omitted_and_zero_fill_and_stroke_opacity() {
+        let html = r##"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff;}
+            #wrap rect{fill:#ef4444;stroke:#1d4ed8;stroke-width:8px;}
+            #wrap.hide-fill rect{fill-opacity:0;}
+            #wrap.hide-stroke rect{stroke-opacity:0;}
+        </style></head><body>
+            <div id="wrap"><svg id="ic" width="80" height="80" viewBox="0 0 80 80">
+                <rect x="12" y="12" width="56" height="56"/>
+            </svg></div>
+        </body></html>"##;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/svg-zero-opacity").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
+        let mut tab = Tab::empty(91, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(100, 100);
+        let mut ref_p = Painter::new(100, 100);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let svg_id = tab.doc().unwrap().get_element_by_id("ic").unwrap();
+        let fp_default = svg_subtree_fingerprint(tab.doc().unwrap(), &tab.styles, svg_id).unwrap();
+        assert_eq!(fast_p.pixels[40 * 100 + 40], 0xFF_EF_44_44);
+        assert_eq!(fast_p.pixels[12 * 100 + 40], 0xFF_1D_4E_D8);
+
+        // Toggle `fill-opacity: 0` on a shape that already has `VectorStyle` (`stroke-width: 8px`).
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("document.getElementById('wrap').className = 'hide-fill';")
+            .unwrap();
+        tab.needs_style_and_layout = true;
+        tab.ensure_layout(&mut fonts);
+        let fp_zero_fill = svg_subtree_fingerprint(tab.doc().unwrap(), &tab.styles, svg_id).unwrap();
+        assert_ne!(
+            fp_default, fp_zero_fill,
+            "SVG fingerprint must distinguish omitted fill-opacity from explicit fill-opacity: 0"
+        );
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        assert_eq!(
+            fast_p.pixels[40 * 100 + 40],
+            0xFF_FF_FF_FF,
+            "fill-opacity: 0 must evict cached SVG raster and hide interior fill"
+        );
+
+        // Toggle `stroke-opacity: 0` (omitted -> 0.0) and verify cache invalidation & exact match.
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("document.getElementById('wrap').className = 'hide-stroke';")
+            .unwrap();
+        tab.needs_style_and_layout = true;
+        tab.ensure_layout(&mut fonts);
+        let fp_zero_stroke = svg_subtree_fingerprint(tab.doc().unwrap(), &tab.styles, svg_id).unwrap();
+        assert_ne!(
+            fp_default, fp_zero_stroke,
+            "SVG fingerprint must distinguish omitted stroke-opacity from explicit stroke-opacity: 0"
+        );
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        tab.svg_cache.clear();
+        tab.svg_cache_fingerprints.clear();
+        tab.retained_scroll_bufs.clear();
+        tab.paint(&mut ref_p, &mut fonts, vp, false);
+        assert_eq!(fast_p.pixels, ref_p.pixels);
+        assert_eq!(fast_p.pixels[40 * 100 + 40], 0xFF_EF_44_44);
+        assert_eq!(
+            fast_p.pixels[10 * 100 + 40],
+            0xFF_FF_FF_FF,
+            "stroke-opacity: 0 must evict cached SVG raster and hide outer stroke"
         );
     }
 }
