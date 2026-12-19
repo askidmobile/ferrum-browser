@@ -878,6 +878,14 @@ impl Tab {
                                 }
                             }
                             if uses_key {
+                                if js.doc.as_element(nid).is_some_and(|el| {
+                                    matches!(el.tag_name.as_str(), "html" | "body")
+                                }) {
+                                    // `<html>` / `<body>` backgrounds can propagate across
+                                    // the entire viewport canvas beyond the element's border box.
+                                    overflowed = true;
+                                    break;
+                                }
                                 push_target(&mut targets, &mut overflowed, damage_id);
                                 if overflowed {
                                     break;
@@ -886,7 +894,10 @@ impl Tab {
                         }
                     }
                 }
-                if !svg_roots.is_empty() {
+                if overflowed {
+                    self.svg_cache.clear();
+                    self.svg_cache_fingerprints.clear();
+                } else if !svg_roots.is_empty() {
                     self.svg_cache
                         .retain(|&(svg_id, _, _, _), _| !svg_roots.contains(&svg_id));
                     self.svg_cache_fingerprints

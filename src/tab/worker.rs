@@ -1542,10 +1542,7 @@ impl Renderer {
         if version != self.pipe.interrupt.version() {
             return;
         }
-        if !has_task_input
-            && !has_scroll_input
-            && tab.advance_smooth_scroll(std::time::Instant::now())
-        {
+        if !has_task_input && tab.advance_smooth_scroll(std::time::Instant::now()) {
             has_scroll_input = true;
         }
         if has_scroll_input {

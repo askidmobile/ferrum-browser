@@ -1103,3 +1103,56 @@ fn wheel_speed_model_preserves_fractional_high_resolution_travel() {
         "120 fractional 1/120-notch events at 1 line must accumulate ~33px, got {total_px}"
     );
 }
+
+#[test]
+fn smooth_scroll_preserves_residual_travel_per_target_container() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;height:100%;overflow:hidden;}
+        #row{display:flex;width:400px;height:200px;}
+        .box{width:200px;height:200px;overflow-y:auto;}
+        .tall{height:1200px;}
+    </style></head><body>
+        <div id="row">
+            <div id="a" class="box"><div class="tall"></div></div>
+            <div id="b" class="box"><div class="tall"></div></div>
+        </div>
+    </body></html>"#;
+    let (mut app, mut win, vp) = open_isolated(html, 400, 240);
+    app.set_reduced_motion(ReducedMotionPreference::Off);
+    app.cur_tab_mut().set_smooth_wheel_enabled(true);
+    app.render_and_present(&mut win);
+
+    // Wheel container #a (left half), then immediately move pointer to #b (right half) and wheel #b.
+    app.cur_tab_mut()
+        .scroll_at(vp, vp.x + 80.0, vp.y + 80.0, 0.0, 120.0);
+    app.cur_tab_mut()
+        .scroll_at(vp, vp.x + 300.0, vp.y + 80.0, 0.0, 120.0);
+    assert!(app.cur_tab().has_active_smooth_scroll());
+
+    let mut now = Instant::now();
+    for _ in 0..40 {
+        now += Duration::from_millis(16);
+        if !app.cur_tab_mut().advance_smooth_scroll(now) && !app.cur_tab().has_active_smooth_scroll() {
+            break;
+        }
+    }
+    assert!(
+        !app.cur_tab().has_active_smooth_scroll(),
+        "smooth scroll animator should settle within 40 frames"
+    );
+    let a_top: f64 = eval(&mut app, "String(document.getElementById('a').scrollTop)")
+        .parse()
+        .unwrap();
+    let b_top: f64 = eval(&mut app, "String(document.getElementById('b').scrollTop)")
+        .parse()
+        .unwrap();
+    assert!(
+        (a_top - 120.0).abs() <= 1.0,
+        "#a must keep its full 120px smooth travel even after wheeling #b, got {a_top}"
+    );
+    assert!(
+        (b_top - 120.0).abs() <= 1.0,
+        "#b must scroll only its own 120px travel without stealing #a's residual, got {b_top}"
+    );
+    app.shutdown();
+}

@@ -1759,6 +1759,18 @@ impl LayoutTree {
 
     /// Resolve both wheel axes with one hit test. An exhausted inner axis
     /// can bubble to a scrollable ancestor without moving the other axis.
+    /// Returns wheel-scrollable limits `(max_x, max_y)` for `id`, matching
+    /// `wheel_targets_from_index` (`0.0` on axes whose overflow is not wheel-scrollable).
+    pub fn node_wheel_scroll_limits(&self, id: NodeId) -> Option<(f32, f32)> {
+        let &index = self.dom_to_index.get(&id)?;
+        let sn = &self.static_nodes[index];
+        let (lim_x, lim_y) = sn.scroll_limits;
+        Some((
+            if sn.wheel_scroll_x { lim_x } else { 0.0 },
+            if sn.wheel_scroll_y { lim_y } else { 0.0 },
+        ))
+    }
+
     pub fn wheel_targets(
         &self,
         viewport: Rect,

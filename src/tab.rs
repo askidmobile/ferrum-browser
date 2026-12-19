@@ -385,32 +385,48 @@ fn elem_scroll_snapshot(x: &HashMap<NodeId, f32>, y: &HashMap<NodeId, f32>) -> V
     out
 }
 
-/// Exponential 60 Hz smooth wheel scroll animator (`τ ≈ 45 ms`), snapping each
-/// vsync step to exact integer device pixels so `scroll_blit` stays exact-integer
-/// while conserving total wheel travel with zero drift or overshoot.
-#[derive(Clone, Debug, Default)]
-pub struct SmoothWheelAnimator {
-    rem_x: f32,
-    rem_y: f32,
+#[derive(Clone, Debug)]
+struct SmoothScrollEntry {
+    target: Option<NodeId>,
     vp_rect: Rect,
     screen_x: f32,
     screen_y: f32,
+    rem_x: f32,
+    rem_y: f32,
     last_step_at: Option<std::time::Instant>,
+}
+
+impl SmoothScrollEntry {
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.rem_x.abs() >= 0.5 || self.rem_y.abs() >= 0.5
+    }
+}
+
+/// Exponential 60 Hz smooth wheel scroll animator (`τ ≈ 45 ms`), snapping each
+/// vsync step to exact integer device pixels so `scroll_blit` stays exact-integer
+/// while conserving total wheel travel per scroll target with zero drift or cross-target bleed.
+#[derive(Clone, Debug, Default)]
+pub struct SmoothWheelAnimator {
+    entries: Vec<SmoothScrollEntry>,
 }
 
 impl SmoothWheelAnimator {
     const TAU_MS: f32 = 45.0;
     const FIRST_FRAME_DT_MS: f32 = 16.6667;
+    const MAX_TARGETS: usize = 4;
 
     #[inline]
     pub fn is_active(&self) -> bool {
-        self.rem_x.abs() >= 0.5 || self.rem_y.abs() >= 0.5
+        self.entries.iter().any(SmoothScrollEntry::is_active)
     }
 
     pub fn cancel(&mut self) {
-        self.rem_x = 0.0;
-        self.rem_y = 0.0;
-        self.last_step_at = None;
+        self.entries.clear();
+    }
+
+    pub fn cancel_target(&mut self, target: Option<NodeId>) {
+        self.entries.retain(|e| e.target != target);
     }
 
     fn take_step_axis(rem: &mut f32, alpha: f32) -> f32 {
@@ -436,9 +452,8 @@ impl SmoothWheelAnimator {
         step
     }
 
-    /// Adds a new wheel impulse and returns the immediate integer-pixel first-frame
-    /// step so frame 0 responds with zero input latency while remaining distance
-    /// eases out smoothly at 60 Hz.
+    /// Adds a new wheel impulse for the document root (`target = None`) and returns
+    /// the immediate integer-pixel first-frame step.
     pub fn add(
         &mut self,
         vp_rect: Rect,
@@ -448,54 +463,116 @@ impl SmoothWheelAnimator {
         dy: f32,
         now: std::time::Instant,
     ) -> (f32, f32) {
-        if self.rem_x * dx < 0.0 {
-            self.rem_x = 0.0;
+        self.add_for_target(vp_rect, screen_x, screen_y, None, dx, dy, now)
+    }
+
+    /// Adds a new wheel impulse bound to a specific scroll target (`Some(node_id)`
+    /// for an inner overflow container or `None` for the document root) so residual
+    /// travel on one container never bleeds onto another when the pointer moves.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_for_target(
+        &mut self,
+        vp_rect: Rect,
+        screen_x: f32,
+        screen_y: f32,
+        target: Option<NodeId>,
+        dx: f32,
+        dy: f32,
+        now: std::time::Instant,
+    ) -> (f32, f32) {
+        let idx = if let Some(pos) = self.entries.iter().position(|e| e.target == target) {
+            pos
+        } else {
+            if self.entries.len() >= Self::MAX_TARGETS {
+                self.entries.remove(0);
+            }
+            self.entries.push(SmoothScrollEntry {
+                target,
+                vp_rect,
+                screen_x,
+                screen_y,
+                rem_x: 0.0,
+                rem_y: 0.0,
+                last_step_at: None,
+            });
+            self.entries.len() - 1
+        };
+        let entry = &mut self.entries[idx];
+        if entry.rem_x * dx < 0.0 {
+            entry.rem_x = 0.0;
         }
-        if self.rem_y * dy < 0.0 {
-            self.rem_y = 0.0;
+        if entry.rem_y * dy < 0.0 {
+            entry.rem_y = 0.0;
         }
-        self.rem_x += dx;
-        self.rem_y += dy;
-        self.vp_rect = vp_rect;
-        self.screen_x = screen_x;
-        self.screen_y = screen_y;
-        let dt_ms = self
+        entry.rem_x += dx;
+        entry.rem_y += dy;
+        entry.vp_rect = vp_rect;
+        entry.screen_x = screen_x;
+        entry.screen_y = screen_y;
+        let dt_ms = entry
             .last_step_at
             .map_or(Self::FIRST_FRAME_DT_MS, |t| {
                 let elapsed = now.saturating_duration_since(t).as_secs_f32() * 1000.0;
                 elapsed.clamp(Self::FIRST_FRAME_DT_MS * 0.5, 50.0)
             });
         let alpha = 1.0 - (-dt_ms / Self::TAU_MS).exp();
-        let sx = Self::take_step_axis(&mut self.rem_x, alpha);
-        let sy = Self::take_step_axis(&mut self.rem_y, alpha);
-        self.last_step_at = if self.is_active() { Some(now) } else { None };
+        let sx = Self::take_step_axis(&mut entry.rem_x, alpha);
+        let sy = Self::take_step_axis(&mut entry.rem_y, alpha);
+        let active = entry.is_active();
+        entry.last_step_at = if active { Some(now) } else { None };
+        if !active {
+            self.entries.remove(idx);
+        }
         (sx, sy)
     }
 
-    /// Advances the animator for the current vsync timestamp `now`, returning
-    /// `Some((vp_rect, screen_x, screen_y, step_x, step_y))` with integer pixel steps.
+    /// Advances all active scroll targets for the current vsync timestamp `now`,
+    /// returning `(target, vp_rect, screen_x, screen_y, step_x, step_y)` for each
+    /// target that moved by at least 1 integer pixel.
+    pub fn advance_all(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Vec<(Option<NodeId>, Rect, f32, f32, f32, f32)> {
+        let mut steps = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            let entry = &mut self.entries[i];
+            if !entry.is_active() {
+                self.entries.remove(i);
+                continue;
+            }
+            let dt_ms = entry
+                .last_step_at
+                .map_or(Self::FIRST_FRAME_DT_MS, |t| {
+                    now.saturating_duration_since(t).as_secs_f32() * 1000.0
+                });
+            if dt_ms < 4.0 {
+                i += 1;
+                continue;
+            }
+            let alpha = 1.0 - (-dt_ms.min(50.0) / Self::TAU_MS).exp();
+            let sx = Self::take_step_axis(&mut entry.rem_x, alpha);
+            let sy = Self::take_step_axis(&mut entry.rem_y, alpha);
+            let active = entry.is_active();
+            entry.last_step_at = if active { Some(now) } else { None };
+            if sx != 0.0 || sy != 0.0 {
+                steps.push((entry.target, entry.vp_rect, entry.screen_x, entry.screen_y, sx, sy));
+            }
+            if !active {
+                self.entries.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        steps
+    }
+
+    /// Advances the primary active target for the current vsync timestamp `now`.
     pub fn advance(&mut self, now: std::time::Instant) -> Option<(Rect, f32, f32, f32, f32)> {
-        if !self.is_active() {
-            self.last_step_at = None;
-            return None;
-        }
-        let dt_ms = self
-            .last_step_at
-            .map_or(Self::FIRST_FRAME_DT_MS, |t| {
-                now.saturating_duration_since(t).as_secs_f32() * 1000.0
-            });
-        if dt_ms < 4.0 {
-            return None;
-        }
-        let alpha = 1.0 - (-dt_ms.min(50.0) / Self::TAU_MS).exp();
-        let sx = Self::take_step_axis(&mut self.rem_x, alpha);
-        let sy = Self::take_step_axis(&mut self.rem_y, alpha);
-        self.last_step_at = if self.is_active() { Some(now) } else { None };
-        if sx == 0.0 && sy == 0.0 {
-            None
-        } else {
-            Some((self.vp_rect, self.screen_x, self.screen_y, sx, sy))
-        }
+        self.advance_all(now)
+            .into_iter()
+            .next()
+            .map(|(_, vp, x, y, sx, sy)| (vp, x, y, sx, sy))
     }
 }
 
@@ -5498,21 +5575,89 @@ impl Tab {
     }
 
     /// Advances the 60 Hz smooth wheel animator by one integer-pixel vsync step
-    /// without firing duplicate `WheelEvent`s. Returns `true` if scroll moved.
+    /// per active scroll target without firing duplicate `WheelEvent`s or letting
+    /// residual travel bleed across targets. Returns `true` if any target moved.
     pub fn advance_smooth_scroll(&mut self, now: std::time::Instant) -> bool {
         if self.reduced_motion || !self.smooth_wheel_enabled {
             self.smooth_scroll.cancel();
             return false;
         }
-        let Some((vp_rect, x, y, step_x, step_y)) = self.smooth_scroll.advance(now) else {
-            return false;
-        };
-        let outcome = self.scroll_at_inner(vp_rect, x, y, step_x, step_y, Modifiers::default(), false);
-        if outcome == ScrollOutcome::Unhandled {
-            self.smooth_scroll.cancel();
+        let steps = self.smooth_scroll.advance_all(now);
+        if steps.is_empty() {
             return false;
         }
-        outcome == ScrollOutcome::Moved
+        let mut any_moved = false;
+        let z = self.zoom.max(0.1);
+        for (target, _vp_rect, _x, _y, step_x, step_y) in steps {
+            match target {
+                Some(id) => {
+                    let Some((max_x, max_y)) = self
+                        .layout
+                        .as_ref()
+                        .and_then(|l| l.node_wheel_scroll_limits(id))
+                    else {
+                        self.smooth_scroll.cancel_target(Some(id));
+                        continue;
+                    };
+                    let mut moved_id = false;
+                    if step_x != 0.0 && max_x != 0.0 {
+                        let cur = self.elem_scroll_x.get(&id).copied().unwrap_or(0.0);
+                        let next = (cur + step_x / z).clamp(max_x.min(0.0), max_x.max(0.0));
+                        if (next - cur).abs() > 0.01 {
+                            if next != 0.0 {
+                                self.elem_scroll_x.insert(id, next);
+                            } else {
+                                self.elem_scroll_x.remove(&id);
+                            }
+                            if let Some(js) = &mut self.js {
+                                view::copy_scroll(&mut js.view.offsets_x, &self.elem_scroll_x, id);
+                            }
+                            moved_id = true;
+                        }
+                    }
+                    if step_y != 0.0 && max_y != 0.0 {
+                        let cur = self.elem_scroll_y.get(&id).copied().unwrap_or(0.0);
+                        let next = (cur + step_y / z).clamp(max_y.min(0.0), max_y.max(0.0));
+                        if (next - cur).abs() > 0.01 {
+                            if next != 0.0 {
+                                self.elem_scroll_y.insert(id, next);
+                            } else {
+                                self.elem_scroll_y.remove(&id);
+                            }
+                            if let Some(js) = &mut self.js {
+                                view::copy_scroll(&mut js.view.offsets, &self.elem_scroll_y, id);
+                            }
+                            moved_id = true;
+                        }
+                    }
+                    if moved_id {
+                        any_moved = true;
+                        self.pointer.defer_retest(std::time::Duration::from_millis(200));
+                        self.wheel_retest_after =
+                            Some(now + std::time::Duration::from_millis(120));
+                        if let Some(js) = &mut self.js {
+                            view::notify(js, Some(id));
+                        }
+                        self.video_only_nodes.clear();
+                        self.needs_repaint = true;
+                    } else {
+                        self.smooth_scroll.cancel_target(Some(id));
+                    }
+                }
+                None => {
+                    let prev_scroll = (self.scroll_x, self.scroll_y);
+                    self.scroll_by(step_x, step_y);
+                    if (self.scroll_x, self.scroll_y) != prev_scroll {
+                        any_moved = true;
+                        self.wheel_retest_after =
+                            Some(now + std::time::Duration::from_millis(120));
+                    } else {
+                        self.smooth_scroll.cancel_target(None);
+                    }
+                }
+            }
+        }
+        any_moved
     }
 
     pub(super) fn scroll_at_without_wheel(
@@ -5706,15 +5851,38 @@ impl Tab {
         } else {
             None
         };
+        let mut smooth_target: Option<NodeId> = None;
         let precomputed_targets = if dispatch_wheel
             && self.smooth_wheel_enabled
             && !self.reduced_motion
             && dx == 0.0
             && dy != 0.0
         {
-            let (sx, sy) =
-                self.smooth_scroll
-                    .add(vp_rect, screen_x, screen_y, dx, dy, std::time::Instant::now());
+            let resolved = precomputed_targets.or_else(|| {
+                self.layout.as_ref().map(|layout| {
+                    layout.wheel_targets(
+                        vp_rect,
+                        (screen_x, screen_y),
+                        (self.scroll_x, self.scroll_y),
+                        self.zoom,
+                        &ScrollAxes {
+                            x: &self.elem_scroll_x,
+                            y: &self.elem_scroll_y,
+                        },
+                        (dx, dy),
+                    )
+                })
+            });
+            smooth_target = resolved.and_then(|t| t[1].map(|(id, _)| id));
+            let (sx, sy) = self.smooth_scroll.add_for_target(
+                vp_rect,
+                screen_x,
+                screen_y,
+                smooth_target,
+                dx,
+                dy,
+                std::time::Instant::now(),
+            );
             dx = sx;
             dy = sy;
             None
@@ -5781,7 +5949,7 @@ impl Tab {
             ScrollOutcome::Moved
         } else {
             if dispatch_wheel && self.smooth_wheel_enabled {
-                self.smooth_scroll.cancel();
+                self.smooth_scroll.cancel_target(smooth_target);
             }
             ScrollOutcome::Unhandled
         }
@@ -6088,7 +6256,7 @@ impl Tab {
                     || self.frames.surfaces.keys().all(|&fid| {
                         layout
                             .node_viewport_rect(fid, self.scroll_x / scale, sy_css, Some(&offsets))
-                            .is_none_or(|r| {
+                            .is_some_and(|r| {
                                 r.width <= 0.0
                                     || r.height <= 0.0
                                     || r.right() <= 0.0
@@ -8847,11 +9015,28 @@ impl Tab {
     }
 }
 
+/// Extracts a document-local `#id` fragment from an SVG attribute/CSS value
+/// (`#id`, `url(#id)`, `url('#id')`, or `url("#id")`).
+fn extract_svg_fragment(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    if let Some(frag) = s.strip_prefix('#') {
+        let frag = frag.trim();
+        return (!frag.is_empty()).then_some(frag);
+    }
+    let idx = s.to_ascii_lowercase().find("url(")?;
+    let rest = s[idx + 4..].trim_start();
+    let end = rest.find(')')?;
+    let inner = rest[..end].trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    let frag = inner.strip_prefix('#')?.trim();
+    (!frag.is_empty()).then_some(frag)
+}
+
 /// Computes a fast deterministic fingerprint over an inline `<svg>` element's
-/// DOM subtree, attributes, inline `<use href="#...">` targets, and computed
-/// vector/typography styles so `svg_cache` only evicts SVGs that actually mutated.
-/// Returns `None` when the SVG exceeds traversal/text budgets or contains a
-/// `<foreignObject>`, signaling callers to conservatively evict the cached raster.
+/// DOM subtree, attributes, inline `<use>`/`fill`/`stroke`/`clip-path`/`filter`/`mask`
+/// resource dependencies, and computed vector/typography styles so `svg_cache`
+/// only evicts SVGs that actually mutated. Returns `None` when the SVG exceeds
+/// traversal/text budgets, contains a `<foreignObject>`, or references a resource
+/// that cannot be resolved in the light DOM.
 fn svg_subtree_fingerprint(
     doc: &Document,
     styles: &HashMap<NodeId, ComputedStyle>,
@@ -8863,7 +9048,37 @@ fn svg_subtree_fingerprint(
         *h = h.wrapping_mul(0x1000_0000_01b3);
     };
     let mut stack = vec![root];
+    let mut seen: HashSet<NodeId> = HashSet::new();
+    seen.insert(root);
     let mut visited = 0usize;
+    let in_light_dom = doc.tree_root(root) == doc.root();
+    let push_ref = |frag: &str,
+                    doc: &Document,
+                    seen: &mut HashSet<NodeId>,
+                    stack: &mut Vec<NodeId>|
+     -> bool {
+        if !in_light_dom {
+            // Inside a shadow tree `doc.get_element_by_id` cannot resolve
+            // tree-scoped SVG IDs; conservatively signal eviction.
+            return false;
+        }
+        if let Some(target) = doc.get_element_by_id(frag) {
+            if !doc
+                .as_element(target)
+                .is_some_and(|e| e.namespace == ferrum_html::Namespace::Svg)
+            {
+                // `InlineSvg` resolves only SVG-namespace elements; if an HTML
+                // element shares the ID earlier in tree order, bail conservatively.
+                return false;
+            }
+            if seen.insert(target) {
+                stack.push(target);
+            }
+            true
+        } else {
+            true
+        }
+    };
     while let Some(nid) = stack.pop() {
         visited += 1;
         if visited > 512 {
@@ -8885,13 +9100,36 @@ fn svg_subtree_fingerprint(
                 for b in el.tag_name.bytes() {
                     mix(&mut h, u64::from(b));
                 }
-                if el.tag_name == "use" {
-                    let href = el.get_attr("href").or_else(|| el.get_attr("xlink:href"));
-                    if let Some(frag) = href.and_then(|s| s.strip_prefix('#'))
-                        && let Some(target) = doc.get_element_by_id(frag)
-                        && target != root
+                for (k, v) in &el.attributes {
+                    if k.eq_ignore_ascii_case("href")
+                        || k.eq_ignore_ascii_case("xlink:href")
+                        || k.eq_ignore_ascii_case("fill")
+                        || k.eq_ignore_ascii_case("stroke")
+                        || k.eq_ignore_ascii_case("clip-path")
+                        || k.eq_ignore_ascii_case("filter")
+                        || k.eq_ignore_ascii_case("mask")
                     {
-                        stack.push(target);
+                        if let Some(frag) = extract_svg_fragment(v)
+                            && !push_ref(frag, doc, &mut seen, &mut stack)
+                        {
+                            return None;
+                        }
+                    } else if k.eq_ignore_ascii_case("style") {
+                        for decl in v.split(';') {
+                            if let Some((prop, val)) = decl.split_once(':') {
+                                let p = prop.trim();
+                                if (p.eq_ignore_ascii_case("fill")
+                                    || p.eq_ignore_ascii_case("stroke")
+                                    || p.eq_ignore_ascii_case("clip-path")
+                                    || p.eq_ignore_ascii_case("filter")
+                                    || p.eq_ignore_ascii_case("mask"))
+                                    && let Some(frag) = extract_svg_fragment(val)
+                                    && !push_ref(frag, doc, &mut seen, &mut stack)
+                                {
+                                    return None;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -8907,6 +9145,24 @@ fn svg_subtree_fingerprint(
             _ => {}
         }
         if let Some(st) = styles.get(&nid) {
+            if let Some(vec_st) = &st.vector {
+                for url in [vec_st.fill_url.as_deref(), vec_st.stroke_url.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(frag) = extract_svg_fragment(url)
+                        && !push_ref(frag, doc, &mut seen, &mut stack)
+                    {
+                        return None;
+                    }
+                }
+            }
+            if let Some(mask_u) = st.mask_image_url.as_deref()
+                && let Some(frag) = extract_svg_fragment(mask_u)
+                && !push_ref(frag, doc, &mut seen, &mut stack)
+            {
+                return None;
+            }
             mix(&mut h, st.display as u64);
             mix(&mut h, u64::from(st.visibility_hidden));
             mix(&mut h, u64::from(st.opacity.to_bits()));
@@ -8988,7 +9244,9 @@ fn svg_subtree_fingerprint(
         }
         let mut child = node.first_child;
         while let Some(c) = child {
-            stack.push(c);
+            if seen.insert(c) {
+                stack.push(c);
+            }
             child = doc.nodes.get(c.0).and_then(|n| n.next_sibling);
         }
     }
@@ -10373,5 +10631,138 @@ mod scroll_blit_tests {
         assert_ne!(fp1, fp2, "inherited font-size change must change SVG subtree fingerprint");
         tab2.paint(&mut tp2, &mut fonts, vp, false);
         assert_ne!(tp1.pixels, tp2.pixels, "inherited font-size change must re-rasterize SVG <text>");
+    }
+
+    #[test]
+    fn propagated_body_background_image_decode_invalidates_retained_buffers() {
+        let html = r#"<!doctype html><html><head><style>
+            html{margin:0;padding:0;background:transparent;}
+            body{margin:0;padding:0;height:30px;background-image:url(https://example.test/canvas-bg.png);background-repeat:repeat;}
+        </style></head><body></body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/body-bg").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 200.0, height: 120.0 };
+        let mut tab = Tab::empty(76, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(200, 120);
+        let mut ref_p = Painter::new(200, 120);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let epoch0 = tab.paint_epoch;
+
+        let mut red = RgbaImage::new(16, 16);
+        for px in red.data.chunks_exact_mut(4) {
+            px.copy_from_slice(&[255, 0, 0, 255]);
+        }
+        tab.decoded_image(
+            "https://example.test/canvas-bg.png".into(),
+            Some(ImageResource::from(red)),
+        );
+        assert_ne!(
+            tab.paint_epoch, epoch0,
+            "propagated <body> canvas background decode must invalidate retained buffers"
+        );
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let saved = std::mem::take(&mut tab.retained_scroll_bufs);
+        tab.paint(&mut ref_p, &mut fonts, vp, false);
+        tab.retained_scroll_bufs = saved;
+        assert_eq!(fast_p.pixels, ref_p.pixels);
+        assert_eq!(
+            fast_p.pixels[90 * 200 + 100],
+            0xFF_FF_00_00,
+            "propagated <body> canvas background below body's 30px border box must paint red"
+        );
+    }
+
+    #[test]
+    fn svg_fingerprint_tracks_cross_svg_gradient_and_clip_resources() {
+        let html = r##"<!doctype html><html><body style="margin:0;background:#fff">
+            <svg id="defs_svg" width="0" height="0">
+                <defs>
+                    <linearGradient id="g1">
+                        <stop id="s1" offset="0%" stop-color="rgb(0,0,255)"/>
+                        <stop id="s2" offset="100%" stop-color="rgb(0,0,255)"/>
+                    </linearGradient>
+                </defs>
+            </svg>
+            <svg id="icon" width="80" height="80" viewBox="0 0 80 80">
+                <rect x="0" y="0" width="80" height="80" fill="url(#g1)"/>
+            </svg>
+        </body></html>"##;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/svg-cross-ref").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 120.0, height: 120.0 };
+        let mut tab = Tab::empty(77, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut p1 = Painter::new(120, 120);
+        let mut p2 = Painter::new(120, 120);
+        tab.paint(&mut p1, &mut fonts, vp, false);
+        let icon_id = tab.doc().unwrap().get_element_by_id("icon").unwrap();
+        let fp1 = svg_subtree_fingerprint(tab.doc().unwrap(), &tab.styles, icon_id).unwrap();
+
+        let _ = tab.js.as_mut().unwrap().eval_script(
+            "document.getElementById('s1').setAttribute('stop-color','rgb(255,0,0)'); \
+             document.getElementById('s2').setAttribute('stop-color','rgb(255,0,0)');",
+        );
+        tab.needs_style_and_layout = true;
+        tab.ensure_layout(&mut fonts);
+        let fp2 = svg_subtree_fingerprint(tab.doc().unwrap(), &tab.styles, icon_id).unwrap();
+        assert_ne!(
+            fp1, fp2,
+            "mutating cross-SVG <linearGradient> stop must change referencing SVG's fingerprint"
+        );
+        tab.paint(&mut p2, &mut fonts, vp, false);
+        assert_ne!(
+            p1.pixels, p2.pixels,
+            "mutating cross-SVG <linearGradient> must evict svg_cache and re-rasterize #icon"
+        );
+    }
+
+    #[test]
+    fn filtered_visible_iframe_disables_retained_scroll_blit() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff;}
+            #f{display:block;width:120px;height:80px;border:0;filter:blur(1px);}
+            #tall{height:1200px;background:linear-gradient(#eee,#ccc);}
+        </style></head><body>
+            <iframe id="f"></iframe>
+            <div id="tall"></div>
+        </body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/filtered-iframe").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 200.0, height: 200.0 };
+        let mut tab = Tab::empty(78, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        tab.ensure_layout(&mut fonts);
+        let fid = tab.doc().unwrap().get_element_by_id("f").unwrap();
+        let mut surface = RgbaImage::new(120, 80);
+        for px in surface.data.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 128, 255, 255]);
+        }
+        tab.frames.surfaces.insert(fid, surface);
+        assert_eq!(
+            tab.layout.as_ref().unwrap().node_viewport_rect(fid, 0.0, 0.0, None),
+            None,
+            "filtered iframe must return None from node_viewport_rect"
+        );
+        let mut painter = Painter::new(200, 200);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        assert!(
+            tab.retained_scroll_bufs.is_empty(),
+            "filtered visible iframe must conservatively disable retained scroll buffer population"
+        );
+        let hits0 = tab.scroll_blit_hits();
+        tab.scroll_by(0.0, 20.0);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        assert_eq!(
+            tab.scroll_blit_hits(),
+            hits0,
+            "scrolling while filtered iframe is active must not use retained scroll_blit"
+        );
     }
 }

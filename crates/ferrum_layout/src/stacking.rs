@@ -52,6 +52,9 @@ pub(crate) struct StaticNode {
     pub border_box: Rect,
     pub padding_box: Rect,
     pub content_box: Rect,
+    /// Whether horizontal / vertical wheel scrolling is allowed on this box.
+    pub wheel_scroll_x: bool,
+    pub wheel_scroll_y: bool,
     /// Signed horizontal range and nonnegative vertical range in CSS pixels.
     pub scroll_limits: (f32, f32),
 }
@@ -246,6 +249,9 @@ impl Planner<'_> {
             border_box,
             padding_box,
             content_box,
+            wheel_scroll_x: has_overflow_hidden
+                && matches!(style.overflow_x, Overflow::Auto | Overflow::Scroll),
+            wheel_scroll_y: style.overflow_y_scrollable,
             scroll_limits: (0., 0.),
         });
 
