@@ -1747,7 +1747,24 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
         }
         _ => {}
     }
-    if rt.heap[target.0].props.contains_key(key.as_str()) {
+    if let Some(slot) = rt.heap[target.0].props.get(key.as_str()).cloned() {
+        if slot.accessor || slot.configurable {
+            return rt.get_prop(&JsVal::Object(target), &key);
+        }
+        // Non-configurable data slot mirrored on `target`: prefer the live child
+        // value when the property exists on the linked child so writes on either
+        // side stay visible, while keeping target slots aligned for Proxy.[[Get]].
+        if live::window_slot_flags(rt, frame, &key).flatten().is_some()
+            && let Some(res) = live::window_get(rt, frame, &key)
+        {
+            if let Ok(ref val) = res
+                && let Some(t_slot) = rt.heap[target.0].props.get_mut(key.as_str())
+                && !t_slot.accessor
+            {
+                t_slot.value = val.clone();
+            }
+            return res;
+        }
         return rt.get_prop(&JsVal::Object(target), &key);
     }
     if let Some(result) = live::window_get(rt, frame, &key) {
@@ -1817,8 +1834,42 @@ fn frame_window_set(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
     ) {
         return Ok(JsVal::Bool(true));
     }
+    if let Some(slot) = rt.own_slot(*target, &key) {
+        if slot.accessor {
+            if let Some(setter) = slot.setter() {
+                let receiver = rt
+                    .frames
+                    .proxies
+                    .get(&Endpoint::Child(frame))
+                    .map(|&id| JsVal::Object(id))
+                    .unwrap_or_else(|| args.get(3).cloned().unwrap_or(JsVal::Undefined));
+                rt.call_function(setter, receiver, &[val])?;
+                return Ok(JsVal::Bool(true));
+            }
+            return Ok(JsVal::Bool(false));
+        }
+        if !slot.writable {
+            return Ok(JsVal::Bool(false));
+        }
+    }
     if let Some(result) = live::window_set(rt, frame, &key, &val) {
-        return result;
+        let accepted = result?;
+        if accepted.to_bool() {
+            let remove_configurable = rt
+                .heap[target.0]
+                .props
+                .get(key.as_str())
+                .is_some_and(|s| s.configurable && !s.accessor);
+            if remove_configurable {
+                rt.heap[target.0].props.remove(key.as_str());
+            } else if let Some(t_slot) = rt.heap[target.0].props.get_mut(key.as_str())
+                && !t_slot.accessor
+                && t_slot.writable
+            {
+                t_slot.value = val;
+            }
+        }
+        return Ok(accepted);
     }
     rt.set_prop_raw(*target, &key, val);
     Ok(JsVal::Bool(true))
@@ -2041,34 +2092,52 @@ fn child_window_gopd(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
             | "document"
             | "location"
     );
-    let on_target = matches!(args.first(), Some(JsVal::Object(target)) if rt.heap[target.0].props.contains_key(key.as_str()));
-    if on_target
-        && let Some(JsVal::Object(target)) = args.first()
+    let target_id = match args.first() {
+        Some(JsVal::Object(t)) => Some(*t),
+        _ => None,
+    };
+    if let Some(target) = target_id
+        && let Some(slot) = rt.own_slot(target, &key)
+        && (slot.accessor || slot.configurable)
     {
         return Ok(rt
-            .own_property_descriptor_obj(*target, &key)
+            .own_property_descriptor_obj(target, &key)
             .unwrap_or(JsVal::Undefined));
     }
-    let on_child = if !is_std {
-        rt.iframe_docs
-            .get(&frame)
-            .copied()
-            .and_then(|sub| {
-                live::invoke(rt, sub, |child, _| {
-                    child.heap[child.global_obj.0]
-                        .props
-                        .contains_key(key.as_str())
-                })
-            })
-            .unwrap_or(false)
+    let child_flags = if !is_std {
+        live::window_slot_flags(rt, frame, &key).flatten()
     } else {
-        false
+        None
     };
-    if !is_std && !on_child {
+    if let Some((writable, enumerable, configurable)) = child_flags {
+        let val = frame_window_get(rt, this, &get_args)?;
+        if !configurable
+            && let Some(target) = target_id
+        {
+            rt.heap[target.0].put(
+                &key,
+                PropSlot {
+                    writable,
+                    enumerable,
+                    configurable: false,
+                    ..PropSlot::data(val.clone())
+                },
+            );
+        }
+        return Ok(make_descriptor(rt, val, writable, enumerable, configurable));
+    }
+    if let Some(target) = target_id
+        && rt.heap[target.0].props.contains_key(key.as_str())
+    {
+        return Ok(rt
+            .own_property_descriptor_obj(target, &key)
+            .unwrap_or(JsVal::Undefined));
+    }
+    if !is_std {
         return Ok(JsVal::Undefined);
     }
     let val = frame_window_get(rt, this, &get_args)?;
-    Ok(make_descriptor(rt, val, true, on_child, true))
+    Ok(make_descriptor(rt, val, true, false, true))
 }
 
 fn child_window_get_proto(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
@@ -2110,14 +2179,93 @@ fn child_window_define_property(
     let Some(JsVal::Object(desc_obj)) = args.get(2) else {
         return Err(rt.throw_str("TypeError: Property description must be an object"));
     };
-    let ok = rt.ordinary_define_from_desc(*target, &key, *desc_obj)?;
-    if ok
-        && let Some(slot) = rt.own_slot(*target, &key)
-        && slot.getter().is_none()
-        && slot.setter().is_none()
-    {
-        let _ = live::window_set(rt, frame, &key, &slot.value);
+    let read_field = |rt: &mut JsRuntime, field: &str| -> Result<Option<JsVal>, JsVal> {
+        if !rt.has_property(*desc_obj, field)? {
+            return Ok(None);
+        }
+        rt.get_prop(&JsVal::Object(*desc_obj), field).map(Some)
+    };
+    let read_accessor =
+        |rt: &mut JsRuntime, field: &str| -> Result<Option<Option<ObjId>>, JsVal> {
+            match read_field(rt, field)? {
+                None => Ok(None),
+                Some(JsVal::Undefined) => Ok(Some(None)),
+                Some(JsVal::Object(f)) if rt.is_callable(f) => Ok(Some(Some(f))),
+                _ => Err(rt.throw_str("TypeError: invalid getter or setter")),
+            }
+        };
+    let enumerable = read_field(rt, "enumerable")?.map(|v| v.to_bool());
+    let configurable = read_field(rt, "configurable")?.map(|v| v.to_bool());
+    let local_value = read_field(rt, "value")?;
+    let writable = read_field(rt, "writable")?.map(|v| v.to_bool());
+    let local_get = read_accessor(rt, "get")?;
+    let local_set = read_accessor(rt, "set")?;
+    let is_accessor = local_get.is_some() || local_set.is_some();
+    let is_data = local_value.is_some() || writable.is_some();
+    if is_accessor && is_data {
+        return Err(rt.throw_str("TypeError: cannot mix accessors and data properties"));
     }
+    // For data descriptors on a live same-origin child, define directly on the
+    // child's global so configurable properties never shadow live reads/writes
+    // on `target`, while non-configurable ones stay mirrored on `target` for
+    // Proxy invariant checks.
+    if !is_accessor
+        && let Some(result) = live::window_define_data(
+            rt,
+            frame,
+            &key,
+            enumerable,
+            configurable,
+            writable,
+            local_value.as_ref(),
+        )
+    {
+        let (ok, flags) = result?;
+        if ok {
+            if let Some((slot_w, slot_e, slot_c)) = flags {
+                if slot_c {
+                    rt.heap[target.0].props.remove(key.as_str());
+                } else {
+                    let mirror_val = match local_value {
+                        Some(v) => v,
+                        None => live::window_get(rt, frame, &key)
+                            .transpose()?
+                            .unwrap_or(JsVal::Undefined),
+                    };
+                    rt.heap[target.0].put(
+                        &key,
+                        PropSlot {
+                            writable: slot_w,
+                            enumerable: slot_e,
+                            configurable: false,
+                            ..PropSlot::data(mirror_val)
+                        },
+                    );
+                }
+            }
+        }
+        return Ok(JsVal::Bool(ok));
+    }
+    let local_desc = rt.alloc_plain_obj();
+    if let Some(b) = enumerable {
+        rt.set_prop_raw(local_desc, "enumerable", JsVal::Bool(b));
+    }
+    if let Some(b) = configurable {
+        rt.set_prop_raw(local_desc, "configurable", JsVal::Bool(b));
+    }
+    if let Some(b) = writable {
+        rt.set_prop_raw(local_desc, "writable", JsVal::Bool(b));
+    }
+    if let Some(v) = local_value {
+        rt.set_prop_raw(local_desc, "value", v);
+    }
+    if let Some(g) = local_get {
+        rt.set_prop_raw(local_desc, "get", g.map_or(JsVal::Undefined, JsVal::Object));
+    }
+    if let Some(s) = local_set {
+        rt.set_prop_raw(local_desc, "set", s.map_or(JsVal::Undefined, JsVal::Object));
+    }
+    let ok = rt.ordinary_define_from_desc(*target, &key, local_desc)?;
     Ok(JsVal::Bool(ok))
 }
 

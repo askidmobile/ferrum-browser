@@ -458,7 +458,7 @@ impl JsRuntime {
 pub(crate) fn is_transferable_port(rt: &JsRuntime, id: ObjId) -> bool {
     matches!(
         &rt.heap[id.0].kind,
-        ObjectKind::MessagePort(PortState::Entangled(_) | PortState::Closed)
+        ObjectKind::MessagePort(PortState::Entangled(_))
     )
 }
 

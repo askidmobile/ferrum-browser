@@ -2321,3 +2321,138 @@ fn codex_round10_same_origin_parent_mutations_src_origin_and_local_focus() {
     srv.join().unwrap();
     other_srv.join().unwrap();
 }
+
+#[test]
+fn codex_round11_child_define_property_sync_and_closed_port_transfer_rejection() {
+    // 1. Defining configurable/non-configurable data properties on a same-origin
+    //    remote iframe's `contentWindow` stays synchronized with live reads/writes
+    //    from both parent and child without shadowing on the proxy target.
+    // 2. Closed `MessagePort`s are rejected with `DataCloneError` in `structuredClone`,
+    //    `window.postMessage`, and `MessagePort.postMessage` (both upfront AND when
+    //    closed by a getter during serialization), without detaching sibling buffers.
+    let (base, srv) = server(3, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>
+                <iframe id="child" src="/child"></iframe>
+                <script>
+                window.__r11 = '';
+                window.__childSaw = '';
+                window.addEventListener('message', e => {
+                    if (!e.data) return;
+                    if (e.data === 'child-ready') {
+                        const w = document.getElementById('child').contentWindow;
+                        // Configurable writable property
+                        Object.defineProperty(w, 'counter', {
+                            value: 1,
+                            writable: true,
+                            enumerable: true,
+                            configurable: true,
+                        });
+                        const c1 = w.counter;
+                        w.counter = 2;
+                        const c2 = w.counter;
+
+                        // Non-configurable writable property
+                        Object.defineProperty(w, 'nc', {
+                            value: 10,
+                            writable: true,
+                            enumerable: true,
+                            configurable: false,
+                        });
+                        w.nc = 20;
+                        const nc20 = w.nc;
+
+                        // Configurable read-only property
+                        Object.defineProperty(w, 'ro', {
+                            value: 77,
+                            writable: false,
+                            enumerable: true,
+                            configurable: true,
+                        });
+                        const roSetRejected = (Reflect.set(w, 'ro', 88) === false);
+                        const roDescWritable = Object.getOwnPropertyDescriptor(w, 'ro').writable;
+                        const roAfter = w.ro;
+
+                        // Non-copyable non-configurable parent function stays readable on target
+                        Object.defineProperty(w, 'pfn', {
+                            value: () => 42,
+                            writable: false,
+                            configurable: false,
+                        });
+                        const pfnVal = w.pfn();
+
+                        // Closed MessagePort transfer rejection checks
+                        function cloneErr(fn) {
+                            try { fn(); return 'no-throw'; } catch (err) { return err.name; }
+                        }
+                        const ch1 = new MessageChannel();
+                        ch1.port1.close();
+                        const scErr = cloneErr(() => structuredClone(ch1.port1, { transfer: [ch1.port1] }));
+
+                        const buf1 = new ArrayBuffer(8);
+                        const pmErr = cloneErr(() => window.postMessage({ buf1 }, '*', [ch1.port1, buf1]));
+                        const buf1Intact = (buf1.byteLength === 8);
+
+                        const ch2 = new MessageChannel();
+                        const mpErr = cloneErr(() => ch2.port1.postMessage('hi', [ch1.port1]));
+
+                        const ch3 = new MessageChannel();
+                        const buf2 = new ArrayBuffer(16);
+                        const getterMsg = {
+                            get x() {
+                                ch3.port1.close();
+                                return 1;
+                            },
+                        };
+                        const getterErr = cloneErr(() => window.postMessage(getterMsg, '*', [ch3.port1, buf2]));
+                        const buf2Intact = (buf2.byteLength === 16);
+
+                        window.__r11Part1 = [
+                            c1, c2, nc20, roSetRejected, roDescWritable, roAfter, pfnVal,
+                            scErr, pmErr, buf1Intact, mpErr, getterErr, buf2Intact,
+                        ].join('|');
+                        w.postMessage('mutate-in-child', '*');
+                    } else if (e.data && e.data.childSaw) {
+                        const w = document.getElementById('child').contentWindow;
+                        window.__childSaw = e.data.childSaw;
+                        const c3 = w.counter;
+                        const nc30 = w.nc;
+                        const ncDel = Reflect.deleteProperty(w, 'nc');
+                        const roDel = (delete w.ro);
+                        window.__r11 = window.__r11Part1 + '||' + [c3, nc30, ncDel, roDel, w.ro === undefined].join('|');
+                    }
+                });
+                </script></body>"#,
+            ),
+            "/child" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                window.addEventListener('message', e => {
+                    if (e.data !== 'mutate-in-child') return;
+                    const saw = [window.counter, window.nc, window.ro].join(',');
+                    window.counter = 3;
+                    window.nc = 30;
+                    parent.postMessage({ childSaw: saw }, '*');
+                });
+                parent.postMessage('child-ready', '*');
+                </script>"#,
+            ),
+            "/favicon.ico" => response("204 No Content", "", ""),
+            other => panic!("unexpected path: {other}"),
+        }
+    });
+
+    let mut page = Page::open_nowait(&format!("{base}/"));
+    page.wait_until("Boolean(window.__r11)", "true", Duration::from_secs(6));
+    assert_eq!(page.eval("window.__childSaw"), "2,20,77");
+    assert_eq!(
+        page.eval("window.__r11"),
+        "1|2|20|true|false|77|42|DataCloneError|DataCloneError|true|DataCloneError|DataCloneError|true||3|30|false|true|true"
+    );
+    srv.join().unwrap();
+}

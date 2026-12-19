@@ -862,6 +862,11 @@ pub(super) fn window_set(
     let sub = *rt.iframe_docs.get(&frame)?;
     let data = copy_data(rt, value, 0, &mut 1_048_576, &mut HashSet::new())?;
     invoke(rt, sub, |child, _| {
+        if let Some(slot) = child.own_slot(child.global_obj, key)
+            && ((slot.accessor && slot.setter().is_none()) || (!slot.accessor && !slot.writable))
+        {
+            return Ok(JsVal::Bool(false));
+        }
         let v = restore(child, data);
         child
             .set_prop(&JsVal::Object(child.global_obj), key, v)
@@ -869,6 +874,61 @@ pub(super) fn window_set(
             .map_err(|e| child.format_console_val(&e, 0))
     })
     .map(|result| result.map_err(|e| rt.throw_str(e)))
+}
+
+pub(super) fn window_define_data(
+    rt: &mut JsRuntime,
+    frame: NodeId,
+    key: &str,
+    enumerable: Option<bool>,
+    configurable: Option<bool>,
+    writable: Option<bool>,
+    value: Option<&JsVal>,
+) -> Option<Result<(bool, Option<(bool, bool, bool)>), JsVal>> {
+    let sub = *rt.iframe_docs.get(&frame)?;
+    let data = match value {
+        Some(v) => Some(copy_data(rt, v, 0, &mut 1_048_576, &mut HashSet::new())?),
+        None => None,
+    };
+    invoke(rt, sub, |child, _| {
+        let desc = child.alloc_plain_obj();
+        if let Some(b) = enumerable {
+            child.set_prop_raw(desc, "enumerable", JsVal::Bool(b));
+        }
+        if let Some(b) = configurable {
+            child.set_prop_raw(desc, "configurable", JsVal::Bool(b));
+        }
+        if let Some(b) = writable {
+            child.set_prop_raw(desc, "writable", JsVal::Bool(b));
+        }
+        if let Some(d) = data {
+            let v = restore(child, d);
+            child.set_prop_raw(desc, "value", v);
+        }
+        let global = child.global_obj;
+        let ok = child
+            .ordinary_define_from_desc(global, key, desc)
+            .map_err(|e| child.format_console_val(&e, 0))?;
+        let flags = ok
+            .then(|| child.own_slot(global, key))
+            .flatten()
+            .map(|s| (s.writable, s.enumerable, s.configurable));
+        Ok::<_, String>((ok, flags))
+    })
+    .map(|result| result.map_err(|e| rt.throw_str(e)))
+}
+
+pub(super) fn window_slot_flags(
+    rt: &mut JsRuntime,
+    frame: NodeId,
+    key: &str,
+) -> Option<Option<(bool, bool, bool)>> {
+    let sub = *rt.iframe_docs.get(&frame)?;
+    invoke(rt, sub, |child, _| {
+        child
+            .own_slot(child.global_obj, key)
+            .map(|s| (s.writable, s.enumerable, s.configurable))
+    })
 }
 
 pub(super) fn location_get(rt: &mut JsRuntime, frame: NodeId, key: &str) -> Option<JsVal> {
