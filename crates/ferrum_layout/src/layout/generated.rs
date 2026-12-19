@@ -37,6 +37,7 @@ pub(super) fn block(style: &ComputedStyle) -> bool {
             && (style.mask_image_url.is_some() || style.content_url.is_some()))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn append(
     ctx: &mut LayoutSession<'_, '_>,
     owner: NodeId,
@@ -45,6 +46,7 @@ pub(super) fn append(
     bg: Option<[u8; 4]>,
     width: f32,
     pos_cb: Rect,
+    blocked_text_props: u16,
     atoms: &mut Vec<InlineAtom>,
 ) {
     let Some((pseudo, text)) = part(style, before) else {
@@ -97,7 +99,7 @@ pub(super) fn append(
         } else {
             let mut inner_atoms = Vec::new();
             let text_style = ComputedStyle::inherit_from(pseudo);
-            text_atoms(ctx, owner, &text_style, text, None, content_w, &mut inner_atoms);
+            text_atoms(ctx, owner, &text_style, text, None, content_w, 0, &mut inner_atoms);
             layout_inline_atoms(ctx, &mut pbox, owner, inner_atoms, cx, cy, content_w, None)
         };
         let aspect_h = if pseudo.height.is_auto()
@@ -138,9 +140,19 @@ pub(super) fn append(
     } else {
         bg
     };
-    text_atoms(ctx, owner, pseudo, text, bg, width, atoms);
+    text_atoms(
+        ctx,
+        owner,
+        pseudo,
+        text,
+        bg,
+        width,
+        blocked_text_props | pseudo.own_text_props,
+        atoms,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn text_atoms(
     ctx: &mut LayoutContext<'_>,
     owner: NodeId,
@@ -148,6 +160,7 @@ fn text_atoms(
     text: &str,
     bg: Option<[u8; 4]>,
     width: f32,
+    first_line_blocked: u16,
     atoms: &mut Vec<InlineAtom>,
 ) {
     let ascent = Strut::new(ctx.fonts, pseudo).baseline;
@@ -172,11 +185,23 @@ fn text_atoms(
                 leading_space: 0.,
                 inline_bg: bg,
                 no_inline_box: false,
+                first_line_blocked,
             });
         }
     } else {
         push_wrappable_words(
-            ctx, &text, owner, owner, pseudo, ascent, space, bg, width, false, atoms,
+            ctx,
+            &text,
+            owner,
+            owner,
+            pseudo,
+            ascent,
+            space,
+            bg,
+            width,
+            false,
+            first_line_blocked,
+            atoms,
         );
     }
 }
@@ -200,7 +225,7 @@ pub(super) fn layout_block_pseudo(
         let x = pbox.dims.content.x;
         let y = pbox.dims.content.y;
         let w = pbox.dims.content.width;
-        text_atoms(ctx, owner, &text_style, text, None, w, &mut atoms);
+        text_atoms(ctx, owner, &text_style, text, None, w, 0, &mut atoms);
         let h = layout_inline_atoms(ctx, &mut pbox, owner, atoms, x, y, w, None);
         let eff_h = if pseudo.height.is_auto() && pseudo.aspect_ratio.is_some() {
             h.max(pbox.dims.content.height)
@@ -257,7 +282,7 @@ pub(super) fn flex_box(
     } else {
         let mut atoms = Vec::new();
         let text_style = ComputedStyle::inherit_from(&node.style);
-        text_atoms(ctx, owner, &text_style, &text, None, width, &mut atoms);
+        text_atoms(ctx, owner, &text_style, &text, None, width, 0, &mut atoms);
         layout_inline_atoms(ctx, &mut node, owner, atoms, x, y, width, None)
     };
     node.natural_height = Some(height);

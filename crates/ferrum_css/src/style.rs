@@ -537,12 +537,39 @@ impl std::ops::DerefMut for ComputedStyle {
     fn deref_mut(&mut self) -> &mut Self::Target { std::rc::Rc::make_mut(&mut self.0) }
 }
 
+/// Bitmask of `::first-line`-relevant text properties explicitly specified
+/// (non-`inherit`/non-`unset`) on an element or pseudo-element.
+pub mod text_prop_bits {
+    pub const COLOR: u16 = 1 << 0;
+    pub const FONT_WEIGHT: u16 = 1 << 1;
+    pub const FONT_STYLE: u16 = 1 << 2;
+    pub const FONT_SIZE: u16 = 1 << 3;
+    pub const LINE_HEIGHT: u16 = 1 << 4;
+    pub const FONT_FAMILY: u16 = 1 << 5;
+    pub const LETTER_SPACING: u16 = 1 << 6;
+    pub const TEXT_TRANSFORM: u16 = 1 << 7;
+    pub const VISIBILITY: u16 = 1 << 8;
+    pub const TEXT_DECORATION: u16 = 1 << 9;
+    pub const ALL_FIRST_LINE: u16 = COLOR
+        | FONT_WEIGHT
+        | FONT_STYLE
+        | FONT_SIZE
+        | LINE_HEIGHT
+        | FONT_FAMILY
+        | LETTER_SPACING
+        | TEXT_TRANSFORM
+        | VISIBILITY
+        | TEXT_DECORATION;
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StyleData {
     pub display: Display,
     /// True if the element's outer display was inline-level before blockification
     /// (used by layout for hypothetical static position of abspos elements).
     pub original_display_inline: bool,
+    /// Bitmask (`text_prop_bits::*`) of text properties explicitly declared on this element.
+    pub own_text_props: u16,
     pub reading_flow: ReadingFlow,
     pub reading_order: i32,
     pub box_sizing: BoxSizing,
@@ -725,6 +752,7 @@ impl Default for StyleData {
         Self {
             display: Display::Inline,
             original_display_inline: false,
+            own_text_props: 0,
             reading_flow: ReadingFlow::Normal,
             reading_order: 0,
             box_sizing: BoxSizing::ContentBox,
@@ -1292,6 +1320,70 @@ pub fn compute_element_style_from_root<'a>(
         &HashMap::new(),
         &HashMap::new(),
     )
+}
+
+/// Reapplies CSS Display 3 §2.7 box adjustments (root/flex/grid/float/abspos
+/// blockification, ruby inlinification, math normalization, `original_display_inline`)
+/// to `style` using `node`'s ancestors' current styles in `styles`.
+pub fn adjust_box_style(
+    doc: &Document,
+    doc_root: NodeId,
+    node: NodeId,
+    viewport: MediaViewport,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    style: &mut ComputedStyle,
+) {
+    let html_id = doc
+        .element_children(doc_root)
+        .into_iter()
+        .find(|&c| doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("html"))
+        .or_else(|| doc.element_children(doc_root).into_iter().next());
+    let is_root_html = html_id == Some(node);
+    let mut chain = Vec::with_capacity(16);
+    let mut cur = flat_parent(doc, node);
+    let mut steps = 0usize;
+    while let Some(id) = cur {
+        if doc.as_element(id).is_some() {
+            chain.push(id);
+        }
+        if html_id == Some(id) {
+            break;
+        }
+        steps += 1;
+        if steps > 512 {
+            break;
+        }
+        cur = flat_parent(doc, id);
+    }
+    chain.reverse();
+    let mut item = false;
+    let mut inlinify = false;
+    for anc in chain {
+        if let Some(st) = styles.get(&anc) {
+            item = matches!(
+                st.display,
+                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+            ) || (item && st.display == Display::Contents);
+            inlinify = st.display.is_ruby_container()
+                || (inlinify && matches!(st.display, Display::Contents | Display::Inline));
+        }
+    }
+    adjust_box(doc, node, is_root_html, item, inlinify, viewport, style);
+}
+
+/// Reapplies CSS Display 3 §2.7 box adjustments in-place on `styles[&node]`.
+pub fn adjust_box_for_node(
+    doc: &Document,
+    doc_root: NodeId,
+    node: NodeId,
+    viewport: MediaViewport,
+    styles: &mut HashMap<NodeId, ComputedStyle>,
+) {
+    let Some(mut style) = styles.get(&node).cloned() else {
+        return;
+    };
+    adjust_box_style(doc, doc_root, node, viewport, styles, &mut style);
+    styles.insert(node, style);
 }
 
 /// Materializes computed styles for flat-tree descendants of `subtree_root` whose
@@ -2288,6 +2380,13 @@ fn compute_node<'a, 'b>(
         hint.custom_props.cascade(placeholder_decls.iter()
             .filter(|d| d.property.starts_with("--"))
             .map(|d| (d.property.as_str(), d.value.as_str())));
+        let hint_ctx = resolve_pseudo_unit_ctx(
+            &mut hint,
+            &style,
+            &placeholder_decls,
+            unit_ctx,
+            viewport.dark_mode,
+        );
         for decl in placeholder_decls {
             if decl.property.starts_with("--") {
                 continue;
@@ -2296,7 +2395,7 @@ fn compute_node<'a, 'b>(
             if decl.property == "color" && value.trim().eq_ignore_ascii_case("currentcolor") {
                 hint.color = style.color;
             } else {
-                apply_declaration(&mut hint, &style, &decl.property, value.trim(), unit_ctx, unit_ctx);
+                apply_declaration(&mut hint, &style, &decl.property, value.trim(), hint_ctx, unit_ctx);
             }
         }
         hint.finish_line_height();
@@ -2312,6 +2411,13 @@ fn compute_node<'a, 'b>(
                 .iter()
                 .filter(|d| d.property.starts_with("--"))
                 .map(|d| (d.property.as_str(), d.value.as_str())),
+        );
+        let b_ctx = resolve_pseudo_unit_ctx(
+            &mut bst,
+            &style,
+            &before_decls,
+            unit_ctx,
+            viewport.dark_mode,
         );
         for decl in &before_decls {
             if decl.property.starts_with("--") {
@@ -2332,7 +2438,7 @@ fn compute_node<'a, 'b>(
                     style.before_content = parse_pseudo_content(&val, el);
                 }
             }
-            apply_declaration(&mut bst, &style, &decl.property, val.trim(), unit_ctx, unit_ctx);
+            apply_declaration(&mut bst, &style, &decl.property, val.trim(), b_ctx, unit_ctx);
         }
         if style.before_content.is_some() {
             // CSS Display 3: `math`/`block math` on pseudo-elements computes to `inline`/`block`.
@@ -2370,6 +2476,13 @@ fn compute_node<'a, 'b>(
                 .filter(|d| d.property.starts_with("--"))
                 .map(|d| (d.property.as_str(), d.value.as_str())),
         );
+        let a_ctx = resolve_pseudo_unit_ctx(
+            &mut ast,
+            &style,
+            &after_decls,
+            unit_ctx,
+            viewport.dark_mode,
+        );
         for decl in &after_decls {
             if decl.property.starts_with("--") {
                 continue;
@@ -2389,7 +2502,7 @@ fn compute_node<'a, 'b>(
                     style.after_content = parse_pseudo_content(&val, el);
                 }
             }
-            apply_declaration(&mut ast, &style, &decl.property, val.trim(), unit_ctx, unit_ctx);
+            apply_declaration(&mut ast, &style, &decl.property, val.trim(), a_ctx, unit_ctx);
         }
         if style.after_content.is_some() {
             if matches!(ast.display, Display::Math | Display::BlockMath) {
@@ -2448,12 +2561,19 @@ fn compute_node<'a, 'b>(
                 .filter(|d| d.property.starts_with("--"))
                 .map(|d| (d.property.as_str(), d.value.as_str())),
         );
+        let fl_ctx = resolve_pseudo_unit_ctx(
+            &mut fl,
+            &style,
+            &first_letter_decls,
+            unit_ctx,
+            viewport.dark_mode,
+        );
         for decl in &first_letter_decls {
             if decl.property.starts_with("--") || decl.property == "display" {
                 continue;
             }
             let val = fl.custom_props.substitute(&decl.value);
-            apply_declaration(&mut fl, &style, &decl.property, val.trim(), unit_ctx, unit_ctx);
+            apply_declaration(&mut fl, &style, &decl.property, val.trim(), fl_ctx, unit_ctx);
         }
         // CSS Display 3 §2.7: ::first-letter is always `inline`, blockified to `block` when floated.
         fl.display = if fl.float != FloatMode::None {
@@ -2474,6 +2594,13 @@ fn compute_node<'a, 'b>(
                 .filter(|d| d.property.starts_with("--"))
                 .map(|d| (d.property.as_str(), d.value.as_str())),
         );
+        let fl_ctx = resolve_pseudo_unit_ctx(
+            &mut fl,
+            &style,
+            &first_line_decls,
+            unit_ctx,
+            viewport.dark_mode,
+        );
         for decl in &first_line_decls {
             if decl.property.starts_with("--")
                 || decl.property == "display"
@@ -2482,7 +2609,7 @@ fn compute_node<'a, 'b>(
                 continue;
             }
             let val = fl.custom_props.substitute(&decl.value);
-            apply_declaration(&mut fl, &style, &decl.property, val.trim(), unit_ctx, unit_ctx);
+            apply_declaration(&mut fl, &style, &decl.property, val.trim(), fl_ctx, unit_ctx);
         }
         // CSS Display 3 / CSS Pseudo 4: ::first-line is always `inline` and never floated.
         fl.display = Display::Inline;
@@ -2612,6 +2739,90 @@ fn extract_presentational_attrs(el: &ferrum_html::ElementData) -> Vec<Declaratio
         });
     }
     out
+}
+
+fn resolve_pseudo_unit_ctx(
+    pseudo: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    decls: &[&Declaration],
+    parent_unit_ctx: UnitContext,
+    viewport_dark_mode: bool,
+) -> UnitContext {
+    for decl in decls {
+        if decl.property.starts_with("--") {
+            continue;
+        }
+        match decl.property.as_str() {
+            "direction" => {
+                let value = pseudo.custom_props.substitute(&decl.value);
+                pseudo.direction_rtl = match value.trim().to_ascii_lowercase().as_str() {
+                    "rtl" => true,
+                    "ltr" | "initial" => false,
+                    "inherit" | "unset" | "revert" | "revert-layer" => parent.direction_rtl,
+                    _ => pseudo.direction_rtl,
+                };
+            }
+            "all" => {
+                let value = pseudo.custom_props.substitute(&decl.value);
+                let trimmed = value.trim();
+                if trimmed.eq_ignore_ascii_case("initial") {
+                    pseudo.font_size = 16.0;
+                    pseudo.dark_color_scheme = false;
+                } else if trimmed.eq_ignore_ascii_case("inherit")
+                    || trimmed.eq_ignore_ascii_case("unset")
+                    || trimmed.eq_ignore_ascii_case("revert")
+                    || trimmed.eq_ignore_ascii_case("revert-layer")
+                {
+                    pseudo.font_size = parent.font_size;
+                    pseudo.dark_color_scheme = parent.dark_color_scheme;
+                }
+            }
+            "color-scheme" => {
+                let val = pseudo.custom_props.substitute(&decl.value);
+                let low = val.trim().to_ascii_lowercase();
+                if low == "dark" || (low.contains("dark") && viewport_dark_mode) {
+                    pseudo.dark_color_scheme = true;
+                } else if matches!(low.as_str(), "inherit" | "unset" | "revert" | "revert-layer") {
+                    pseudo.dark_color_scheme = parent.dark_color_scheme;
+                } else if matches!(low.as_str(), "light" | "normal" | "initial") {
+                    pseudo.dark_color_scheme = false;
+                }
+            }
+            "font-size" => {
+                let val = pseudo.custom_props.substitute(&decl.value);
+                let trimmed = val.trim();
+                if trimmed.eq_ignore_ascii_case("revert")
+                    || trimmed.eq_ignore_ascii_case("revert-layer")
+                {
+                    pseudo.font_size = parent.font_size;
+                } else if let Some(fs) = resolve_font_size(trimmed, parent_unit_ctx) {
+                    pseudo.font_size = fs.clamp(0.0, 400.0);
+                }
+            }
+            "font" => {
+                let val = pseudo.custom_props.substitute(&decl.value);
+                let trimmed = val.trim();
+                if trimmed.eq_ignore_ascii_case("inherit")
+                    || trimmed.eq_ignore_ascii_case("unset")
+                    || trimmed.eq_ignore_ascii_case("revert")
+                    || trimmed.eq_ignore_ascii_case("revert-layer")
+                {
+                    pseudo.font_size = parent.font_size;
+                } else if trimmed.eq_ignore_ascii_case("initial") {
+                    pseudo.font_size = 16.0;
+                } else if let Some(parsed) =
+                    parse_font_shorthand(trimmed, parent.font_weight, parent_unit_ctx)
+                {
+                    pseudo.font_size = parsed.font_size.clamp(0.0, 400.0);
+                }
+            }
+            _ => {}
+        }
+    }
+    UnitContext {
+        font_size: pseudo.font_size,
+        ..parent_unit_ctx
+    }
 }
 
 fn resolve_font_size(val: &str, parent_ctx: UnitContext) -> Option<f32> {
@@ -3482,8 +3693,10 @@ fn apply_declaration(
         "color" => {
             if val.eq_ignore_ascii_case("currentcolor") {
                 st.color = parent.color;
+                st.own_text_props &= !text_prop_bits::COLOR;
             } else if let Some(c) = parse_color_themed(val, cc, dark) {
                 st.color = c;
+                st.own_text_props |= text_prop_bits::COLOR;
             }
         }
         "background-color" => {
@@ -3834,7 +4047,13 @@ fn apply_declaration(
             }
         }
         "visibility" => {
-            st.visibility_hidden = val.eq_ignore_ascii_case("hidden") || val.eq_ignore_ascii_case("collapse");
+            if val.eq_ignore_ascii_case("hidden") || val.eq_ignore_ascii_case("collapse") {
+                st.visibility_hidden = true;
+                st.own_text_props |= text_prop_bits::VISIBILITY;
+            } else if val.eq_ignore_ascii_case("visible") {
+                st.visibility_hidden = false;
+                st.own_text_props |= text_prop_bits::VISIBILITY;
+            }
         }
         "pointer-events" => {
             let low = val.trim().to_ascii_lowercase();
@@ -3961,6 +4180,11 @@ fn apply_declaration(
                 st.font_features = parent.font_features;
                 st.italic = parent.italic;
                 st.font_family = parent.font_family.clone();
+                st.own_text_props &= !(text_prop_bits::FONT_WEIGHT
+                    | text_prop_bits::FONT_STYLE
+                    | text_prop_bits::FONT_SIZE
+                    | text_prop_bits::LINE_HEIGHT
+                    | text_prop_bits::FONT_FAMILY);
             } else if let Some(p) = parse_font_shorthand(val, parent.font_weight, parent_ctx) {
                 st.italic = p.italic;
                 st.font_weight = p.font_weight;
@@ -3970,11 +4194,21 @@ fn apply_declaration(
                 if let Some(fam) = p.font_family {
                     st.font_family = fam;
                 }
+                st.own_text_props |= text_prop_bits::FONT_WEIGHT
+                    | text_prop_bits::FONT_STYLE
+                    | text_prop_bits::FONT_SIZE
+                    | text_prop_bits::LINE_HEIGHT
+                    | text_prop_bits::FONT_FAMILY;
             }
         }
         "font-size" => {
             if let Some(fs) = resolve_font_size(val, parent_ctx) {
                 st.font_size = fs.clamp(0.0, 400.0);
+                if val.eq_ignore_ascii_case("inherit") || val.eq_ignore_ascii_case("unset") {
+                    st.own_text_props &= !text_prop_bits::FONT_SIZE;
+                } else {
+                    st.own_text_props |= text_prop_bits::FONT_SIZE;
+                }
             }
         }
         "font-family" => {
@@ -3985,33 +4219,45 @@ fn apply_declaration(
                 .collect();
             if !cleaned.is_empty() {
                 st.font_family = cleaned.join(", ");
+                st.own_text_props |= text_prop_bits::FONT_FAMILY;
             }
         }
         name @ ("font-kerning" | "font-variant-ligatures" | "font-feature-settings") => {
             st.font_features.parse(name, val);
         }
         "font-weight" => {
-            st.font_weight = match val.to_ascii_lowercase().as_str() {
-                "normal" => 400,
-                "bold" => 700,
-                "bolder" => (parent.font_weight + 300).min(900),
-                "lighter" => parent.font_weight.saturating_sub(300).max(100),
-                num => num.parse::<u16>().unwrap_or(st.font_weight).clamp(100, 900),
+            let parsed = match val.to_ascii_lowercase().as_str() {
+                "normal" => Some(400),
+                "bold" => Some(700),
+                "bolder" => Some((parent.font_weight + 300).min(900)),
+                "lighter" => Some(parent.font_weight.saturating_sub(300).max(100)),
+                num => num.parse::<u16>().ok().map(|w| w.clamp(100, 900)),
             };
+            if let Some(w) = parsed {
+                st.font_weight = w;
+                st.own_text_props |= text_prop_bits::FONT_WEIGHT;
+            }
         }
         "font-style" => {
-            st.italic = matches!(val.to_ascii_lowercase().as_str(), "italic" | "oblique");
+            let low = val.to_ascii_lowercase();
+            if matches!(low.as_str(), "normal" | "italic" | "oblique") {
+                st.italic = low != "normal";
+                st.own_text_props |= text_prop_bits::FONT_STYLE;
+            }
         }
         "line-height" => {
             if let Some(leading) = parse_line_height(val, ctx) {
                 st.leading = leading;
+                st.own_text_props |= text_prop_bits::LINE_HEIGHT;
             }
         }
         "letter-spacing" => {
             if val.eq_ignore_ascii_case("normal") {
                 st.letter_spacing = 0.0;
+                st.own_text_props |= text_prop_bits::LETTER_SPACING;
             } else if let Some(px) = parse_px(val, ctx) {
                 st.letter_spacing = px;
+                st.own_text_props |= text_prop_bits::LETTER_SPACING;
             }
         }
         "text-align" => {
@@ -4030,23 +4276,34 @@ fn apply_declaration(
             if low.contains("none") {
                 st.underline = false;
                 st.line_through = false;
+                st.own_text_props |= text_prop_bits::TEXT_DECORATION;
             } else {
+                let mut hit = false;
                 if low.contains("underline") {
                     st.underline = true;
+                    hit = true;
                 }
                 if low.contains("line-through") {
                     st.line_through = true;
+                    hit = true;
+                }
+                if hit {
+                    st.own_text_props |= text_prop_bits::TEXT_DECORATION;
                 }
             }
         }
         "text-transform" => {
-            st.text_transform = match val.to_ascii_lowercase().as_str() {
-                "uppercase" => TextTransform::Uppercase,
-                "lowercase" => TextTransform::Lowercase,
-                "capitalize" => TextTransform::Capitalize,
-                "none" => TextTransform::None,
-                _ => st.text_transform,
+            let parsed = match val.to_ascii_lowercase().as_str() {
+                "uppercase" => Some(TextTransform::Uppercase),
+                "lowercase" => Some(TextTransform::Lowercase),
+                "capitalize" => Some(TextTransform::Capitalize),
+                "none" => Some(TextTransform::None),
+                _ => None,
             };
+            if let Some(tt) = parsed {
+                st.text_transform = tt;
+                st.own_text_props |= text_prop_bits::TEXT_TRANSFORM;
+            }
         }
         "text-wrap" | "text-wrap-mode" => {
             // Changing wrap mode leaves the space-collapsing mode intact.

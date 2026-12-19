@@ -49,6 +49,24 @@ fn inherited(name: &str) -> bool {
     )
 }
 
+fn text_prop_mask(name: &str) -> u16 {
+    use super::text_prop_bits::*;
+    match name {
+        "color" => COLOR,
+        "font-weight" => FONT_WEIGHT,
+        "font-style" => FONT_STYLE,
+        "font-size" => FONT_SIZE,
+        "line-height" => LINE_HEIGHT,
+        "font-family" => FONT_FAMILY,
+        "font" => FONT_WEIGHT | FONT_STYLE | FONT_SIZE | LINE_HEIGHT | FONT_FAMILY,
+        "letter-spacing" => LETTER_SPACING,
+        "text-transform" => TEXT_TRANSFORM,
+        "visibility" => VISIBILITY,
+        "text-decoration" | "text-decoration-line" => TEXT_DECORATION,
+        _ => 0,
+    }
+}
+
 pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &str) {
     let unset = value.eq_ignore_ascii_case("unset")
         || value.eq_ignore_ascii_case("revert")
@@ -61,6 +79,11 @@ pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, 
             ComputedStyle::inherit_from(parent)
         } else {
             ComputedStyle::default()
+        };
+        reset.own_text_props = if inherit || unset {
+            0
+        } else {
+            super::text_prop_bits::ALL_FIRST_LINE
         };
         // Custom properties are excluded. Generated content belongs to
         // the pseudo-elements and is cascaded separately.
@@ -78,10 +101,13 @@ pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, 
         *st = reset;
         return;
     }
+    let mask = text_prop_mask(name);
     if inherit {
         copy(st, parent, name);
+        st.own_text_props &= !mask;
     } else {
         INITIAL.with(|initial| copy(st, initial, name));
+        st.own_text_props |= mask;
     }
 }
 
@@ -104,6 +130,10 @@ pub(super) fn copy_all(st: &mut ComputedStyle, from: &ComputedStyle) {
 pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
     macro_rules! fields {
         ($($field:ident),+) => {{ $(st.$field=from.$field.clone();)+ }};
+    }
+    let text_mask = text_prop_mask(name);
+    if text_mask != 0 {
+        st.own_text_props = (st.own_text_props & !text_mask) | (from.own_text_props & text_mask);
     }
     match name {
         "display" => fields!(display),

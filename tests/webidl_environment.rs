@@ -1306,4 +1306,40 @@ fn css_supports_compat_mode_svg_dompoint_and_discrete_display_transitions() {
         eval(&mut tr_rt, "document.getElementById('a').getAnimations().length"),
         "0"
     );
+
+    // 5. Animating a flex container to `display: block` must recompute child box adjustments
+    //    (un-blockifying `<span>` children back to `inline` in both styles and layout).
+    let mut anim_rt = JsRuntime::new(
+        parse_html("<!doctype html><div id='flex' style='display:flex'><span id='s1'>A</span><span id='s2'>B</span></div>"),
+        Url::parse("https://event.test/").unwrap(),
+        HttpClient::new(),
+    );
+    let flex_id = anim_rt.doc.get_element_by_id("flex").unwrap();
+    let s1_id = anim_rt.doc.get_element_by_id("s1").unwrap();
+    let s2_id = anim_rt.doc.get_element_by_id("s2").unwrap();
+    let flex_init = ferrum_css::compute_styles(&anim_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    assert_eq!(flex_init[&s1_id].display, ferrum_css::Display::Block);
+    assert_eq!(flex_init[&s2_id].display, ferrum_css::Display::Block);
+    anim_rt.view.styles = flex_init.into();
+    // Seed initial clean layout generation so the post-animate read exercises stale display animation detection.
+    assert_eq!(
+        eval(&mut anim_rt, "getComputedStyle(document.getElementById('s1')).display"),
+        "block"
+    );
+    eval(&mut anim_rt, "document.getElementById('flex').animate([{display:'block'},{display:'block'}], {duration:1000, fill:'forwards'});");
+    assert_eq!(
+        eval(&mut anim_rt, "getComputedStyle(document.getElementById('flex')).display + ',' + getComputedStyle(document.getElementById('s1')).display + ',' + getComputedStyle(document.getElementById('s2')).display"),
+        "block,inline,inline"
+    );
+    let mut anim_styles = ferrum_css::compute_styles(&anim_rt.doc, &[], vp, &ferrum_css::InteractionState::default());
+    anim_rt.sample_animations(&mut anim_styles, &[]);
+    assert_eq!(anim_styles[&flex_id].display, ferrum_css::Display::Block);
+    assert_eq!(
+        anim_styles[&s1_id].display,
+        ferrum_css::Display::Inline,
+        "child span must un-blockify to inline when parent flex animates to block"
+    );
+    assert_eq!(anim_styles[&s2_id].display, ferrum_css::Display::Inline);
+    // `animation_sample()` must yield `None` when `display` is animated so `Tab` runs full subtree adjustment.
+    assert!(anim_rt.animation_sample().is_none());
 }

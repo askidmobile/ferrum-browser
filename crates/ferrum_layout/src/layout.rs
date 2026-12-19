@@ -150,6 +150,7 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
     }
     old.display == new.display
         && old.original_display_inline == new.original_display_inline
+        && old.own_text_props == new.own_text_props
         && old.box_sizing == new.box_sizing
         && old.position == new.position
         && old.top == new.top
@@ -4243,6 +4244,7 @@ enum InlineAtom {
         leading_space: f32,
         inline_bg: Option<[u8; 4]>,
         no_inline_box: bool,
+        first_line_blocked: u16,
     },
     LineBreak,
     Anchor(InlineAnchor),
@@ -4262,6 +4264,7 @@ fn needs_inline_position(style: &ComputedStyle) -> bool {
             || (style.left.is_auto() && style.right.is_auto()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_inline_atoms(
     ctx: &mut LayoutSession<'_, '_>,
     items: &[FlowItem],
@@ -4270,6 +4273,7 @@ fn collect_inline_atoms(
     inline_bg: Option<[u8; 4]>,
     containing_w: f32,
     pos_cb: Rect,
+    blocked_text_props: u16,
     out: &mut Vec<InlineAtom>,
 ) {
     if ctx.depth >= 256 || ferrum_platform::stack_is_low() {
@@ -4280,7 +4284,30 @@ fn collect_inline_atoms(
         let nid = match item {
             FlowItem::Pseudo { owner, before } => {
                 if let Some(ost) = ctx.styles.get(&owner).cloned() {
-                    generated::append(ctx, owner, &ost, before, inline_bg, containing_w, pos_cb, out);
+                    let mut owner_blocked = blocked_text_props;
+                    let mut cur = Some(owner);
+                    let mut steps = 0usize;
+                    while let Some(anc) = cur {
+                        if anc == inherited_style_node || steps > 64 {
+                            break;
+                        }
+                        if let Some(st) = ctx.styles.get(&anc) {
+                            owner_blocked |= st.own_text_props;
+                        }
+                        cur = ctx.doc.nodes.get(anc.0).and_then(|n| n.parent);
+                        steps += 1;
+                    }
+                    generated::append(
+                        ctx,
+                        owner,
+                        &ost,
+                        before,
+                        inline_bg,
+                        containing_w,
+                        pos_cb,
+                        owner_blocked,
+                        out,
+                    );
                 }
                 continue;
             }
@@ -4298,6 +4325,21 @@ fn collect_inline_atoms(
                 } else {
                     (inherited_style_node, inherited_style.clone(), false)
                 };
+                // Accumulate explicit text property declarations from any flattened
+                // `display: contents` ancestors between this text node and `inherited_style_node`.
+                let mut text_blocked = blocked_text_props;
+                let mut cur = ctx.doc.nodes.get(nid.0).and_then(|n| n.parent);
+                let mut steps = 0usize;
+                while let Some(anc) = cur {
+                    if anc == inherited_style_node || steps > 64 {
+                        break;
+                    }
+                    if let Some(ost) = ctx.styles.get(&anc) {
+                        text_blocked |= ost.own_text_props;
+                    }
+                    cur = ctx.doc.nodes.get(anc.0).and_then(|n| n.parent);
+                    steps += 1;
+                }
                 let transformed = apply_text_transform(raw_text, eff_style.text_transform);
                 let asc = Strut::new(ctx.fonts, &eff_style).baseline;
                 let sp_w = ctx.fonts.measure_style(" ", &eff_style);
@@ -4322,6 +4364,7 @@ fn collect_inline_atoms(
                                     leading_space: 0.0,
                                     inline_bg,
                                     no_inline_box,
+                                    first_line_blocked: text_blocked,
                                 });
                             } else {
                                 push_wrappable_words(
@@ -4335,6 +4378,7 @@ fn collect_inline_atoms(
                                     inline_bg,
                                     containing_w,
                                     no_inline_box,
+                                    text_blocked,
                                     out,
                                 );
                             }
@@ -4352,6 +4396,7 @@ fn collect_inline_atoms(
                         inline_bg,
                         containing_w,
                         no_inline_box,
+                        text_blocked,
                         out,
                     );
                 }
@@ -4373,7 +4418,18 @@ fn collect_inline_atoms(
                     continue;
                 }
                 if cst.display == Display::Contents {
-                    generated::append(ctx, nid, &cst, true, inline_bg, containing_w, pos_cb, out);
+                    let next_blocked = blocked_text_props | cst.own_text_props;
+                    generated::append(
+                        ctx,
+                        nid,
+                        &cst,
+                        true,
+                        inline_bg,
+                        containing_w,
+                        pos_cb,
+                        next_blocked,
+                        out,
+                    );
                     let kids: Vec<FlowItem> = ctx
                         .doc
                         .flat_children(nid)
@@ -4388,9 +4444,20 @@ fn collect_inline_atoms(
                         inline_bg,
                         containing_w,
                         pos_cb,
+                        next_blocked,
                         out,
                     );
-                    generated::append(ctx, nid, &cst, false, inline_bg, containing_w, pos_cb, out);
+                    generated::append(
+                        ctx,
+                        nid,
+                        &cst,
+                        false,
+                        inline_bg,
+                        containing_w,
+                        pos_cb,
+                        next_blocked,
+                        out,
+                    );
                     continue;
                 }
                 if is_out_of_flow(&cst) {
@@ -4488,12 +4555,44 @@ fn collect_inline_atoms(
                         leading_space: 0.0,
                         inline_bg: None,
                         no_inline_box: false,
+                        first_line_blocked: 0,
                     });
                 }
 
-                generated::append(ctx, nid, &cst, true, child_bg, containing_w, pos_cb, out);
-                collect_inline_atoms(ctx, &kids, nid, &cst, child_bg, containing_w, pos_cb, out);
-                generated::append(ctx, nid, &cst, false, child_bg, containing_w, pos_cb, out);
+                let next_blocked = blocked_text_props | cst.own_text_props;
+                generated::append(
+                    ctx,
+                    nid,
+                    &cst,
+                    true,
+                    child_bg,
+                    containing_w,
+                    pos_cb,
+                    next_blocked,
+                    out,
+                );
+                collect_inline_atoms(
+                    ctx,
+                    &kids,
+                    nid,
+                    &cst,
+                    child_bg,
+                    containing_w,
+                    pos_cb,
+                    next_blocked,
+                    out,
+                );
+                generated::append(
+                    ctx,
+                    nid,
+                    &cst,
+                    false,
+                    child_bg,
+                    containing_w,
+                    pos_cb,
+                    next_blocked,
+                    out,
+                );
                 if container {
                     out.push(InlineAtom::Anchor(InlineAnchor::End(nid)));
                 }
@@ -4509,6 +4608,7 @@ fn collect_inline_atoms(
                         leading_space: 0.0,
                         inline_bg: None,
                         no_inline_box: false,
+                        first_line_blocked: 0,
                     });
                 }
             }
@@ -4652,6 +4752,7 @@ fn push_wrappable_words(
     inline_bg: Option<[u8; 4]>,
     max_line_w: f32,
     no_inline_box: bool,
+    first_line_blocked: u16,
     out: &mut Vec<InlineAtom>,
 ) {
     let starts_with_ws = raw.starts_with(is_css_collapsible_ws);
@@ -4675,6 +4776,7 @@ fn push_wrappable_words(
                 leading_space: sp_w,
                 inline_bg: None,
                 no_inline_box,
+                first_line_blocked,
             });
         }
         return;
@@ -4720,6 +4822,7 @@ fn push_wrappable_words(
                             leading_space: if first_chunk { lead } else { 0.0 },
                             inline_bg,
                             no_inline_box,
+                            first_line_blocked,
                         });
                         first_chunk = false;
                         start = prev;
@@ -4740,6 +4843,7 @@ fn push_wrappable_words(
                         leading_space: if first_chunk { lead } else { 0.0 },
                         inline_bg,
                         no_inline_box,
+                        first_line_blocked,
                     });
                 }
             } else {
@@ -4754,6 +4858,7 @@ fn push_wrappable_words(
                     leading_space: lead,
                     inline_bg,
                     no_inline_box,
+                    first_line_blocked,
                 });
             }
         }
@@ -4772,6 +4877,7 @@ fn push_wrappable_words(
             leading_space: sp_w,
             inline_bg: None,
             no_inline_box,
+            first_line_blocked,
         });
     }
 }
@@ -4866,7 +4972,17 @@ fn layout_inline_flow_items_ex(
     let avail_w = columns.map_or(avail_w, |columns| columns.width);
     let mut atoms = Vec::new();
     if before {
-        generated::append(ctx, parent_dom, &parent.style, true, None, avail_w, pos_cb, &mut atoms);
+        generated::append(
+            ctx,
+            parent_dom,
+            &parent.style,
+            true,
+            None,
+            avail_w,
+            pos_cb,
+            0,
+            &mut atoms,
+        );
     }
     collect_inline_atoms(
         ctx,
@@ -4876,10 +4992,21 @@ fn layout_inline_flow_items_ex(
         None,
         avail_w,
         pos_cb,
+        0,
         &mut atoms,
     );
     if after {
-        generated::append(ctx, parent_dom, &parent.style, false, None, avail_w, pos_cb, &mut atoms);
+        generated::append(
+            ctx,
+            parent_dom,
+            &parent.style,
+            false,
+            None,
+            avail_w,
+            pos_cb,
+            0,
+            &mut atoms,
+        );
     }
     layout_inline_atoms_ex(
         ctx,
@@ -4977,49 +5104,55 @@ fn layout_inline_atoms_ex(
         hard_break_after: bool,
     }
     // Apply `::first-line` and `::first-letter` typographic overrides during line
-    // construction so enlarged font sizes, letter spacing, and text transforms wrap
-    // words accurately and update line 0's ascent, height, and subsequent line offsets.
+    // construction using explicit declaration provenance (`own_text_props` / `blocked`)
+    // rather than computed-value equality so explicit descendant declarations matching
+    // the originating block's value still take precedence over `::first-line`.
     let apply_typographic_pseudo =
         |dst: &mut ComputedStyle,
          dst_bg: &mut Option<[u8; 4]>,
          base: &ComputedStyle,
          pseudo: &ComputedStyle,
-         only_if_inherited: bool| {
-            if pseudo.color != base.color && (!only_if_inherited || dst.color == base.color) {
+         blocked: u16,
+         is_first_line: bool| {
+            use ferrum_css::style::text_prop_bits as tp;
+            let p_own = pseudo.own_text_props;
+            if (p_own & tp::COLOR) != 0 && (blocked & tp::COLOR) == 0 {
                 dst.color = pseudo.color;
             }
-            if pseudo.background_color != base.background_color && pseudo.background_color.a > 0 {
+            if pseudo.background_color != base.background_color
+                && pseudo.background_color.a > 0
+                && (!is_first_line || dst_bg.is_none())
+            {
                 *dst_bg = Some(pseudo.background_color.to_rgba_array());
             }
-            if pseudo.font_weight != base.font_weight
-                && (!only_if_inherited || dst.font_weight == base.font_weight)
-            {
+            if (p_own & tp::FONT_WEIGHT) != 0 && (blocked & tp::FONT_WEIGHT) == 0 {
                 dst.font_weight = pseudo.font_weight;
             }
-            if pseudo.italic != base.italic && (!only_if_inherited || dst.italic == base.italic) {
+            if (p_own & tp::FONT_STYLE) != 0 && (blocked & tp::FONT_STYLE) == 0 {
                 dst.italic = pseudo.italic;
             }
-            if (pseudo.font_size - base.font_size).abs() > 0.01
-                && (!only_if_inherited || (dst.font_size - base.font_size).abs() <= 0.01)
-            {
+            if (p_own & tp::FONT_SIZE) != 0 && (blocked & tp::FONT_SIZE) == 0 {
                 dst.font_size = pseudo.font_size;
+                if (blocked & tp::LINE_HEIGHT) == 0
+                    && ((p_own & tp::LINE_HEIGHT) != 0 || dst.has_normal_line_height())
+                {
+                    dst.line_height = pseudo.line_height;
+                }
+            }
+            if (p_own & tp::LINE_HEIGHT) != 0 && (blocked & tp::LINE_HEIGHT) == 0 {
                 dst.line_height = pseudo.line_height;
             }
-            if pseudo.font_family != base.font_family
-                && (!only_if_inherited || dst.font_family == base.font_family)
-            {
+            if (p_own & tp::FONT_FAMILY) != 0 && (blocked & tp::FONT_FAMILY) == 0 {
                 dst.font_family = pseudo.font_family.clone();
             }
-            if pseudo.underline != base.underline {
+            if (p_own & tp::TEXT_DECORATION) != 0 && (blocked & tp::TEXT_DECORATION) == 0 {
                 dst.underline = pseudo.underline;
-            }
-            if pseudo.line_through != base.line_through {
                 dst.line_through = pseudo.line_through;
             }
-            if pseudo.letter_spacing != base.letter_spacing {
+            if (p_own & tp::LETTER_SPACING) != 0 && (blocked & tp::LETTER_SPACING) == 0 {
                 dst.letter_spacing = pseudo.letter_spacing;
             }
-            if pseudo.visibility_hidden != base.visibility_hidden {
+            if (p_own & tp::VISIBILITY) != 0 && (blocked & tp::VISIBILITY) == 0 {
                 dst.visibility_hidden = pseudo.visibility_hidden;
             }
         };
@@ -5106,6 +5239,7 @@ fn layout_inline_atoms_ex(
                 leading_space,
                 mut inline_bg,
                 no_inline_box,
+                first_line_blocked,
             } => {
                 if text.is_empty() {
                     if !cur_line.is_empty() {
@@ -5126,10 +5260,20 @@ fn layout_inline_atoms_ex(
                 let fl_cand = if lines.is_empty()
                     && let Some(fl) = first_line_pseudo
                 {
+                    use ferrum_css::style::text_prop_bits as tp;
                     let mut cs = style.clone();
                     let mut cbg = inline_bg;
-                    apply_typographic_pseudo(&mut cs, &mut cbg, &parent.style, fl, true);
-                    let ctext = if fl.text_transform != parent.style.text_transform {
+                    apply_typographic_pseudo(
+                        &mut cs,
+                        &mut cbg,
+                        &parent.style,
+                        fl,
+                        first_line_blocked,
+                        true,
+                    );
+                    let ctext = if (fl.own_text_props & tp::TEXT_TRANSFORM) != 0
+                        && (first_line_blocked & tp::TEXT_TRANSFORM) == 0
+                    {
                         apply_text_transform(&text, fl.text_transform).into_owned()
                     } else {
                         text.clone()
@@ -5184,6 +5328,7 @@ fn layout_inline_atoms_ex(
                     && !applied_first_letter
                     && let Some(fl) = first_letter_pseudo
                 {
+                    use ferrum_css::style::text_prop_bits as tp;
                     applied_first_letter = true;
                     let split_at = ferrum_render::text::grapheme_boundaries(&text)
                         .nth(1)
@@ -5194,37 +5339,39 @@ fn layout_inline_atoms_ex(
                         // forms an out-of-flow float box outside line 0's metrics, adding an
                         // exclusion band so line 0 and subsequent lines wrap alongside it.
                         let mut float_style = fl.clone();
-                        if float_style.color == parent.style.color {
+                        let fl_own = fl.own_text_props;
+                        if (fl_own & tp::COLOR) == 0 {
                             float_style.color = style.color;
                         }
-                        if float_style.font_weight == parent.style.font_weight {
+                        if (fl_own & tp::FONT_WEIGHT) == 0 {
                             float_style.font_weight = style.font_weight;
                         }
-                        if float_style.italic == parent.style.italic {
+                        if (fl_own & tp::FONT_STYLE) == 0 {
                             float_style.italic = style.italic;
                         }
-                        if (float_style.font_size - parent.style.font_size).abs() <= 0.01 {
+                        if (fl_own & tp::FONT_SIZE) == 0 {
                             float_style.font_size = style.font_size;
-                            if (float_style.line_height - parent.style.line_height).abs() <= 0.01 {
+                            if (fl_own & tp::LINE_HEIGHT) == 0 {
                                 float_style.line_height = style.line_height;
                             }
+                        } else if (fl_own & tp::LINE_HEIGHT) == 0 && !style.has_normal_line_height()
+                        {
+                            float_style.line_height = fl.line_height;
                         }
-                        if float_style.font_family == parent.style.font_family {
+                        if (fl_own & tp::FONT_FAMILY) == 0 {
                             float_style.font_family = style.font_family.clone();
                         }
-                        if float_style.letter_spacing == parent.style.letter_spacing {
+                        if (fl_own & tp::LETTER_SPACING) == 0 {
                             float_style.letter_spacing = style.letter_spacing;
                         }
-                        if float_style.visibility_hidden == parent.style.visibility_hidden {
+                        if (fl_own & tp::VISIBILITY) == 0 {
                             float_style.visibility_hidden = style.visibility_hidden;
                         }
-                        if !float_style.underline && style.underline {
-                            float_style.underline = true;
+                        if (fl_own & tp::TEXT_DECORATION) == 0 {
+                            float_style.underline |= style.underline;
+                            float_style.line_through |= style.line_through;
                         }
-                        if !float_style.line_through && style.line_through {
-                            float_style.line_through = true;
-                        }
-                        if float_style.text_transform == parent.style.text_transform {
+                        if (fl_own & tp::TEXT_TRANSFORM) == 0 {
                             float_style.text_transform = TextTransform::None;
                         }
                         let (fpad, fbdr, fmar) = resolve_edges(&float_style, avail_w);
@@ -5274,9 +5421,10 @@ fn layout_inline_atoms_ex(
                             &mut first_bg,
                             &parent.style,
                             fl,
+                            0,
                             false,
                         );
-                        let first_text = if fl.text_transform != parent.style.text_transform {
+                        let first_text = if (fl.own_text_props & tp::TEXT_TRANSFORM) != 0 {
                             apply_text_transform(first_raw, fl.text_transform).into_owned()
                         } else {
                             first_raw.to_owned()
@@ -5319,6 +5467,7 @@ fn layout_inline_atoms_ex(
                                 leading_space,
                                 inline_bg: first_bg,
                                 no_inline_box,
+                                first_line_blocked: 0,
                             },
                             space_before: had_space,
                             rtl_level: false,
@@ -5353,6 +5502,7 @@ fn layout_inline_atoms_ex(
                                     leading_space: 0.0,
                                     inline_bg,
                                     no_inline_box,
+                                    first_line_blocked,
                                 },
                                 space_before: false,
                                 rtl_level: false,
@@ -5392,6 +5542,7 @@ fn layout_inline_atoms_ex(
                         leading_space,
                         inline_bg,
                         no_inline_box,
+                        first_line_blocked,
                     },
                     space_before: had_space,
                     rtl_level: false,
@@ -5740,6 +5891,7 @@ fn layout_inline_atoms_ex(
                                     leading_space: if pi == 0 { leading_space } else { 0.0 },
                                     inline_bg,
                                     no_inline_box,
+                                    first_line_blocked: 0,
                                 },
                                 space_before: if pi == 0 { placed.space_before } else { false },
                                 rtl_level: false,
@@ -7608,5 +7760,41 @@ mod overlay_and_scroll_tests {
         assert!(runs.iter().any(|r| r.text == "post"), "expected ::after of display:contents");
         let hello = runs.iter().find(|r| r.text == "hello").expect("hello run");
         assert_eq!(hello.style.color, ferrum_css::CssColor::rgb(0, 128, 0));
+    }
+
+    #[test]
+    fn first_line_preserves_explicit_descendant_styles_even_when_equal_to_parent() {
+        let (_doc, tree) = layout_for(
+            r#"<p id="p"><span style="color:rgb(0,0,0);font-size:16px;font-weight:400"><em>explicit</em></span> <span style="display:contents;color:rgb(0,0,0)">contents_explicit</span> <span style="color:inherit">inherited</span></p>"#,
+            "body{margin:0}
+             #p{color:rgb(0,0,0);font-size:16px;font-weight:400}
+             #p::first-line{color:rgb(255,0,0);font-size:32px;font-weight:700}",
+            600.0,
+            200.0,
+        );
+        fn collect_runs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a TextRun>) {
+            out.extend(node.text_runs.iter());
+            for ch in &node.children {
+                collect_runs(ch, out);
+            }
+        }
+        let mut runs = Vec::new();
+        collect_runs(&tree.root, &mut runs);
+        let explicit = runs.iter().find(|r| r.text == "explicit").expect("explicit run");
+        assert_eq!(explicit.style.color, ferrum_css::CssColor::rgb(0, 0, 0));
+        assert_eq!(explicit.style.font_size, 16.0);
+        assert_eq!(explicit.style.font_weight, 400);
+
+        let contents_exp = runs
+            .iter()
+            .find(|r| r.text == "contents_explicit")
+            .expect("contents_explicit run");
+        assert_eq!(contents_exp.style.color, ferrum_css::CssColor::rgb(0, 0, 0));
+        assert_eq!(contents_exp.style.font_size, 32.0);
+
+        let inherited = runs.iter().find(|r| r.text == "inherited").expect("inherited run");
+        assert_eq!(inherited.style.color, ferrum_css::CssColor::rgb(255, 0, 0));
+        assert_eq!(inherited.style.font_size, 32.0);
+        assert_eq!(inherited.style.font_weight, 700);
     }
 }

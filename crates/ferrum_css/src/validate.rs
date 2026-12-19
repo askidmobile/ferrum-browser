@@ -1884,28 +1884,61 @@ fn eval_supports_expr(s: &str) -> Option<bool> {
     eval_supports_in_parens(s)
 }
 
+fn is_css_ident_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let first = bytes[0];
+    if first.is_ascii_digit() {
+        return false;
+    }
+    if first == b'-' && (bytes.len() == 1 || bytes[1].is_ascii_digit()) {
+        return false;
+    }
+    tok.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '\\') || !c.is_ascii())
+}
+
 fn eval_supports_in_parens(s: &str) -> Option<bool> {
     let s = s.trim();
     if s.is_empty() {
         return None;
     }
-    let lower = s.to_ascii_lowercase();
-    if lower.starts_with("selector(")
-        && let Some(raw_inner) = strip_one_wrapping_parens(&s[8..])
+    // CSS Conditional Rules 3/4 `<supports-feature>` / `<general-enclosed>` function form:
+    // `<function-token> <any-value>? )` — `selector(...)` checks selector support, while
+    // any other syntactically valid function (e.g. `font-tech(...)`, `font-format(...)`)
+    // evaluates to `false` rather than invalidating the whole `@supports` condition.
+    if let Some(paren_idx) = s.find('(')
+        && paren_idx > 0
+        && is_css_ident_token(&s[..paren_idx])
     {
-        return Some(crate::selector::is_supported_selector(raw_inner));
+        let raw_inner = strip_one_wrapping_parens(&s[paren_idx..])?;
+        if !has_balanced_delimiters(raw_inner) {
+            return None;
+        }
+        if s[..paren_idx].eq_ignore_ascii_case("selector") {
+            return Some(crate::selector::is_supported_selector(raw_inner));
+        }
+        return Some(false);
     }
     let inner = strip_one_wrapping_parens(s)?.trim();
-    if inner.is_empty() {
+    if !has_balanced_delimiters(inner) {
         return None;
+    }
+    if inner.is_empty() {
+        return Some(false);
     }
     if let Some(res) = eval_supports_expr(inner) {
         return Some(res);
     }
-    if let Some((prop, val)) = inner.split_once(':') {
-        return eval_supports_decl_parts(prop, val);
+    if let Some((prop, val)) = inner.split_once(':')
+        && let Some(res) = eval_supports_decl_parts(prop, val)
+    {
+        return Some(res);
     }
-    None
+    // Syntactically valid parenthesized `<general-enclosed>` evaluates to `false`.
+    Some(false)
 }
 
 fn strip_one_wrapping_parens(s: &str) -> Option<&str> {
@@ -2286,6 +2319,19 @@ mod tests {
         assert!(!eval_supports_condition("selector()"));
         assert!(eval_supports_condition("not selector(:totally-unknown)"));
         assert!(eval_supports_condition("not selector(::totally-unknown)"));
+
+        // Unsupported support functions and valid `<general-enclosed>` evaluate to `false`
+        // without invalidating enclosing `or`/`not` expressions; malformed syntax still fails.
+        assert!(!eval_supports_condition("font-tech(color-COLRv1)"));
+        assert!(eval_supports_condition("(display: flex) or font-tech(color-COLRv1)"));
+        assert!(eval_supports_condition("font-tech(color-COLRv1) or (display: flex)"));
+        assert!(eval_supports_condition("not font-tech(color-COLRv1)"));
+        assert!(eval_supports_condition("(display: flex) or (future-syntax)"));
+        assert!(eval_supports_condition("not (future-syntax)"));
+        assert!(!eval_supports_condition("not font-tech(color-COLRv1"));
+        assert!(!eval_supports_condition("not font-tech(a) junk"));
+        assert!(!eval_supports_condition("not 123(foo)"));
+        assert!(!eval_supports_condition("(display: flex) or font-tech([unbalanced)"));
     }
 
     #[test]
@@ -2315,5 +2361,46 @@ mod tests {
         assert_eq!(styles[&a].display, Display::Block);
         assert_eq!(styles[&a].flex_direction, crate::FlexDirection::Row);
         assert_eq!(styles[&b].content_url, None);
+    }
+
+    #[test]
+    fn pseudo_elements_resolve_em_lengths_against_own_font_size() {
+        let doc = ferrum_html::parse_html(
+            "<!doctype html><p id='p1'>Hello</p><p id='p2'>World</p>",
+        );
+        let sheet = crate::parse_stylesheet(
+            r#"
+            #p1, #p2 { font-size: 16px; }
+            #p1::first-line { font-size: 2em; letter-spacing: 1em; }
+            #p1::first-letter { font-size: 2em; padding-right: 1em; }
+            #p2::first-line { letter-spacing: 1em; font-size: 2em; }
+            #p2::first-letter { margin-right: 1em; font-size: 2em; }
+            "#,
+        );
+        let styles = crate::compute_styles(
+            &doc,
+            &[sheet],
+            crate::MediaViewport {
+                width: 800.,
+                height: 600.,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &crate::InteractionState::default(),
+        );
+        let p1 = doc.get_element_by_id("p1").unwrap();
+        let p2 = doc.get_element_by_id("p2").unwrap();
+        let fl1 = styles[&p1].first_line.as_deref().unwrap();
+        let fl2 = styles[&p2].first_line.as_deref().unwrap();
+        assert_eq!(fl1.font_size, 32.0);
+        assert_eq!(fl1.letter_spacing, 32.0);
+        assert_eq!(fl2.font_size, 32.0);
+        assert_eq!(fl2.letter_spacing, 32.0);
+        let l1 = styles[&p1].first_letter.as_deref().unwrap();
+        let l2 = styles[&p2].first_letter.as_deref().unwrap();
+        assert_eq!(l1.font_size, 32.0);
+        assert_eq!(l1.padding_right, crate::LengthVal::Px(32.0));
+        assert_eq!(l2.font_size, 32.0);
+        assert_eq!(l2.margin_right, crate::LengthVal::Px(32.0));
     }
 }

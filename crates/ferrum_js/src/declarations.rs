@@ -335,7 +335,30 @@ fn keyword<T: std::fmt::Debug>(name: T) -> String {
     }
 }
 pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> String {
-    rt.flush_element_layout(n);
+    let needs_layout_box = matches!(
+        k,
+        "width"
+            | "height"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "grid-template-columns"
+            | "grid-template-rows"
+    );
+    if needs_layout_box {
+        rt.flush_element_layout(n);
+    } else {
+        rt.flush_element_style(n);
+    }
     let animated_style = if rt.animation_changed() && pseudo == 0 {
         rt.sample_node_animation(n)
     } else {
