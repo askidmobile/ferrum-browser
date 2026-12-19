@@ -2028,3 +2028,71 @@ fn codex_round6_executing_child_write_sync_and_inline_async_defer_order() {
     );
     srv.join().unwrap();
 }
+
+#[test]
+fn codex_round9_same_origin_parent_function_bridge_and_cyclic_rejection() {
+    // Same-origin remote child assigning `parent.onReady = fn` must genuinely bridge
+    // the callback into the parent (callable from BOTH parent and child, preserving
+    // identity `parent.onReady === fn`), while non-copyable cyclic objects must throw
+    // `DataCloneError` instead of silently acknowledging a dropped write.
+    let (base, srv) = server(3, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>
+                <iframe id="child" src="/child"></iframe>
+                <script>
+                window.__parentCallRes = '';
+                window.__childRes = '';
+                window.addEventListener('message', e => {
+                    if (e.data && e.data.childRes) {
+                        window.__childRes = e.data.childRes;
+                        window.__parentCallRes = String(window.onReady(41));
+                    }
+                });
+                </script></body>"#,
+            ),
+            "/child" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                let calls = 0;
+                const fn = x => { calls += 1; return x + calls; };
+                parent.onReady = fn;
+                const sameIdentity = (parent.onReady === fn);
+                const childCall = parent.onReady(10);
+                let cycErr = 'no-throw';
+                try {
+                    const cyc = {};
+                    cyc.self = cyc;
+                    parent.cyclicProp = cyc;
+                } catch (err) {
+                    cycErr = err.name;
+                }
+                const cycUnset = (parent.cyclicProp === undefined);
+                parent.postMessage({
+                    childRes: [sameIdentity, childCall, cycErr, cycUnset].join('|')
+                }, '*');
+                </script>"#,
+            ),
+            "/favicon.ico" => response("204 No Content", "", ""),
+            other => panic!("unexpected path: {other}"),
+        }
+    });
+
+    let mut page = Page::open_nowait(&format!("{base}/"));
+    page.wait_until(
+        "Boolean(window.__childRes && window.__parentCallRes)",
+        "true",
+        Duration::from_secs(6),
+    );
+    assert_eq!(
+        page.eval("window.__childRes"),
+        "true|11|DataCloneError|true"
+    );
+    // Parent invoked child's callback as the 2nd call (`calls` became 2 -> 41 + 2 = 43)!
+    assert_eq!(page.eval("window.__parentCallRes"), "43");
+    srv.join().unwrap();
+}

@@ -20,11 +20,11 @@ pub(super) struct Mirror {
 pub(super) struct Functions {
     next: u32,
     keys: HashMap<ObjId, u32>,
-    targets: HashMap<u32, (ObjId, Weak<u32>)>,
+    pub(super) targets: HashMap<u32, (ObjId, Weak<u32>)>,
 }
 
 impl Functions {
-    fn capture(&mut self, target: ObjId) -> Option<Rc<u32>> {
+    pub(super) fn capture(&mut self, target: ObjId) -> Option<Rc<u32>> {
         let key = match self.keys.get(&target) {
             Some(&key) => key,
             None => {
@@ -686,6 +686,53 @@ pub(super) fn window_get(
     rt.heap[bound.0].constructible = false;
     rt.frames.mirrors.get_mut(&sub)?.methods.insert(*ticket, (bound, ticket));
     Some(Ok(JsVal::Object(bound)))
+}
+
+pub(super) fn wrap_child_function_in_parent(
+    parent: &mut JsRuntime,
+    frame: NodeId,
+    ticket: Rc<u32>,
+) -> Option<ObjId> {
+    let sub = *parent.iframe_docs.get(&frame)?;
+    if !parent.frames.mirrors.contains_key(&sub) {
+        return None;
+    }
+    if let Some((id, saved)) = parent.frames.mirrors.get(&sub)?.methods.get(&*ticket)
+        && Rc::ptr_eq(saved, &ticket)
+    {
+        return Some(*id);
+    }
+    let target = parent.alloc_native_fn("Window", call_child);
+    parent.heap[target.0].constructible = false;
+    let bound = parent.alloc_obj(
+        Some(parent.function_proto),
+        ObjectKind::Function(JsFunction::bound(
+            target,
+            JsVal::Number(sub.0 as f64),
+            vec![JsVal::Number(f64::from(*ticket))],
+        )),
+    );
+    parent.heap[bound.0].constructible = false;
+    parent
+        .frames
+        .mirrors
+        .get_mut(&sub)?
+        .methods
+        .insert(*ticket, (bound, ticket));
+    Some(bound)
+}
+
+pub(super) fn unwrap_child_function_ticket(
+    parent: &JsRuntime,
+    frame: NodeId,
+    parent_func: ObjId,
+) -> Option<u32> {
+    let sub = *parent.iframe_docs.get(&frame)?;
+    let mirror = parent.frames.mirrors.get(&sub)?;
+    mirror
+        .methods
+        .iter()
+        .find_map(|(&ticket, (id, _))| (*id == parent_func).then_some(ticket))
 }
 
 pub(super) fn window_set(

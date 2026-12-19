@@ -1126,17 +1126,29 @@ fn remote_window_set(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
     if ep == Endpoint::Parent
         && let Some(p) = same_origin_parent(rt)
     {
-        let mut limit = 1_048_576;
-        if let Some(data) = copy_data(rt, &val, 0, &mut limit, &mut HashSet::new())
-            && let Ok(mut outer) = p.try_borrow_mut()
+        let mut outer = p
+            .try_borrow_mut()
+            .map_err(|_| rt.throw_str("InvalidStateError: Parent is busy"))?;
+        if let JsVal::Object(func) = val
+            && callable(rt, func)
+            && let Some(frame_id) = rt.frames.parent_frame_node
+            && let Some(ticket) = rt.frames.functions.capture(func)
+            && let Some(bound) = live::wrap_child_function_in_parent(&mut outer, frame_id, ticket)
         {
-            let restored = restore(&mut outer, data);
             let global = JsVal::Object(outer.global_obj);
             outer
-                .set_prop(&global, &key, restored)
+                .set_prop(&global, &key, JsVal::Object(bound))
                 .map_err(|e| rt.throw_str(outer.format_console_val(&e, 0)))?;
             return Ok(JsVal::Bool(true));
         }
+        let mut limit = 1_048_576;
+        let data = copy_data(rt, &val, 0, &mut limit, &mut HashSet::new())
+            .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))?;
+        let restored = restore(&mut outer, data);
+        let global = JsVal::Object(outer.global_obj);
+        outer
+            .set_prop(&global, &key, restored)
+            .map_err(|e| rt.throw_str(outer.format_console_val(&e, 0)))?;
         return Ok(JsVal::Bool(true));
     }
     Err(security_error(rt))
@@ -2321,6 +2333,13 @@ fn same_origin_parent_get(rt: &mut JsRuntime, handler: ObjId, key: &str) -> Opti
     if let JsVal::Object(func) = val
         && callable(&outer, *func)
     {
+        if let Some(frame_id) = rt.frames.parent_frame_node
+            && let Some(ticket) = live::unwrap_child_function_ticket(&outer, frame_id, *func)
+            && let Some(&(orig_func, _)) = rt.frames.functions.targets.get(&ticket)
+        {
+            drop(outer);
+            return Some(JsVal::Object(orig_func));
+        }
         drop(outer);
         if let Ok(JsVal::Object(funcs)) = rt.get_prop(&JsVal::Object(handler), "__funcs")
             && let Some(slot) = rt.heap[funcs.0].props.get(key)
