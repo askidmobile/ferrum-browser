@@ -1219,7 +1219,15 @@ impl Tab {
         self.scripts_ready.clear();
         self.next_script_seq = 1;
         // A previous document must not run timers or queue another navigation
-        // while the next response is in flight.
+        // while the next response is in flight. Preserve the browsing-context
+        // `window.name` before dropping the outgoing runtime so same-origin
+        // navigations keep the current name (WHATWG HTML §7.3.1).
+        if !self.frames.is_visual_mirror
+            && let Some(rt) = self.js.as_ref()
+            && let Some(ctx) = self.frames.context.as_mut()
+        {
+            ctx.frame_name = ferrum_js::frames::window_name(rt);
+        }
         self.js = None;
         self.frames.reset();
         self.raw_html.clear();
@@ -2373,9 +2381,13 @@ impl Tab {
         }
         rt.images.clone_from(&self.images);
         let opaque_frame = self.frames.context.as_ref().is_some_and(|ctx| ctx.opaque);
-        let top = self.frames.context.as_ref()
+        let top = self
+            .frames
+            .context
+            .as_ref()
             .and_then(|ctx| ctx.policy.ancestors.first())
-            .unwrap_or(&final_url);
+            .unwrap_or(&final_url)
+            .clone();
         if !opaque_frame {
             rt.connect_channels(&storage.channels, &top.origin());
         }
@@ -2406,8 +2418,25 @@ impl Tab {
         rt.document_base_url = self.resolve_base_url.clone();
         self.initialize_history(&mut rt);
         if !self.frames.is_visual_mirror
-            && let Some(context) = &self.frames.context
+            && let Some(old_rt) = self.js.as_ref()
+            && let Some(ctx) = self.frames.context.as_mut()
         {
+            ctx.frame_name = ferrum_js::frames::window_name(old_rt);
+        }
+        if !self.frames.is_visual_mirror
+            && let Some(context) = &mut self.frames.context
+        {
+            let new_origin = if context.opaque {
+                String::from("null")
+            } else {
+                final_url.web_origin()
+            };
+            if let Some(prev) = context.prev_origin.as_deref()
+                && (prev == "null" || prev != new_origin)
+            {
+                context.frame_name = context.attr_name.clone();
+            }
+            context.prev_origin = Some(new_origin);
             ferrum_js::frames::embedded(
                 &mut rt,
                 context.policy.ancestors.len().saturating_add(context.extra_depth),
@@ -2424,6 +2453,13 @@ impl Tab {
                     .ancestors
                     .last()
                     .is_some_and(|p| p.same_origin(&final_url));
+            if same_origin_parent {
+                for entry in &mut context.initial_parent_frames {
+                    if entry.target == ferrum_js::frames::ChildTarget::SelfWindow {
+                        entry.name = context.frame_name.clone();
+                    }
+                }
+            }
             ferrum_js::frames::sync_remote_state(
                 &mut rt,
                 context.initial_parent_frames.clone(),
@@ -2438,11 +2474,20 @@ impl Tab {
                     context.frame_id,
                     if same_origin_parent { Some(&rt.doc) } else { None },
                 );
+                ferrum_js::frames::set_child_frame_name(
+                    &mut outer,
+                    context.frame_id,
+                    if same_origin_parent {
+                        Some(context.frame_name.clone())
+                    } else {
+                        None
+                    },
+                );
                 self.synced_parent_doc_gen = Some(self.nav_generation);
             }
         }
         if !opaque_frame {
-            rt.connect_storage(&storage.origin_storage, &self.session_storage, top);
+            rt.connect_storage(&storage.origin_storage, &self.session_storage, &top);
         }
         rt.connect_initial_blank_iframes();
 

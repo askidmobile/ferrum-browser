@@ -110,6 +110,13 @@ pub struct RemoteNav {
     pub replace: bool,
 }
 
+/// Remote browsing-context focus/blur request queued by `WindowProxy.focus()` / `blur()`.
+#[derive(Clone, Copy, Debug)]
+pub struct RemoteFocus {
+    pub to: Endpoint,
+    pub focus: bool,
+}
+
 /// Host-facing navigation override for an `<iframe>` initiated by a child
 /// realm's `Location` API or `<form>` submission without mutating the `src` attribute.
 #[derive(Clone)]
@@ -134,6 +141,7 @@ pub struct FrameState {
     pub(crate) location_proxies: HashMap<Endpoint, ObjId>,
     pub outbox: VecDeque<Message>,
     pub nav_outbox: VecDeque<RemoteNav>,
+    pub focus_outbox: VecDeque<RemoteFocus>,
     pub opaque: bool,
     pub forms_disabled: bool,
     pub host_managed: bool,
@@ -145,6 +153,7 @@ pub struct FrameState {
     pub top_frames: Vec<FrameEntry>,
     pub parent_frames_synced: bool,
     pub child_frame_counts: HashMap<NodeId, usize>,
+    pub child_frame_names: HashMap<NodeId, String>,
     pub(crate) parent_frame_node: Option<NodeId>,
     pub(crate) frame_element_proxy: Option<ObjId>,
     pub written_docs: HashMap<NodeId, (u64, String)>,
@@ -428,8 +437,102 @@ fn post(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal>
     Ok(JsVal::Undefined)
 }
 
-fn noop_window_method(_: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+/// WHATWG HTML §7.2.2: `window.close()` only closes script-closable top-level
+/// auxiliary browsing contexts; nested iframe/ancestor WindowProxies are never
+/// script-closable and therefore ignore `close()`.
+fn window_close_embedded(_: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
     Ok(JsVal::Undefined)
+}
+
+fn window_endpoint_for_this(rt: &JsRuntime, this: &JsVal) -> Option<Endpoint> {
+    let JsVal::Object(obj) = this else {
+        return None;
+    };
+    if *obj == rt.realms.main_global_obj() {
+        return Some(Endpoint::Local);
+    }
+    rt.frames
+        .proxies
+        .iter()
+        .find_map(|(&ep, &id)| (id == *obj).then_some(ep))
+}
+
+fn schedule_window_focus(rt: &mut JsRuntime, this: JsVal, focus: bool) -> Result<JsVal, JsVal> {
+    if let JsVal::Object(obj) = this
+        && let Some(realm) = rt.realms.realm_for_global(obj)
+        && realm != 0
+        && let Some(frame) = rt
+            .realms
+            .meta(realm)
+            .filter(|m| m.active)
+            .and_then(|m| m.frame_node)
+    {
+        if focus {
+            if crate::realms::connected_active_realm(rt, frame).is_some() {
+                crate::web_apis::focus_dom_node(rt, frame);
+            }
+        } else {
+            crate::web_apis::blur_dom_node(rt, frame);
+        }
+        return Ok(JsVal::Undefined);
+    }
+    let Some(ep) = window_endpoint_for_this(rt, &this) else {
+        return Ok(JsVal::Undefined);
+    };
+    match ep {
+        Endpoint::Local => {
+            if !focus && let Some(cur) = rt.focused_node {
+                crate::web_apis::blur_dom_node(rt, cur);
+            }
+            if rt.frames.depth > 0 && rt.frames.focus_outbox.len() < 64 {
+                rt.frames
+                    .focus_outbox
+                    .push_back(RemoteFocus { to: ep, focus });
+            }
+        }
+        Endpoint::Child(frame) => {
+            if focus {
+                if crate::realms::connected_active_realm(rt, frame).is_none() {
+                    return Ok(JsVal::Undefined);
+                }
+                crate::web_apis::focus_dom_node(rt, frame);
+                if rt.focused_node == Some(frame) && rt.frames.focus_outbox.len() < 64 {
+                    rt.frames
+                        .focus_outbox
+                        .push_back(RemoteFocus { to: ep, focus: true });
+                }
+            } else {
+                if rt.focused_node == Some(frame) {
+                    crate::web_apis::blur_dom_node(rt, frame);
+                }
+                if rt.frames.focus_outbox.len() < 64 {
+                    rt.frames
+                        .focus_outbox
+                        .push_back(RemoteFocus { to: ep, focus: false });
+                }
+            }
+        }
+        Endpoint::Parent
+        | Endpoint::Top
+        | Endpoint::Sibling(_)
+        | Endpoint::TopChild(_)
+        | Endpoint::RemotePath(_) => {
+            if rt.frames.focus_outbox.len() < 64 {
+                rt.frames
+                    .focus_outbox
+                    .push_back(RemoteFocus { to: ep, focus });
+            }
+        }
+    }
+    Ok(JsVal::Undefined)
+}
+
+fn window_focus_proxy(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    schedule_window_focus(rt, this, true)
+}
+
+fn window_blur_proxy(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    schedule_window_focus(rt, this, false)
 }
 
 fn cached_method(
@@ -863,9 +966,9 @@ fn remote_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
             return Ok(JsVal::Bool(is_closed));
         }
         "postMessage" => return cached_method(rt, handler, "__post", "postMessage", post),
-        "close" => return cached_method(rt, handler, "__close", "close", noop_window_method),
-        "focus" => return cached_method(rt, handler, "__focus", "focus", noop_window_method),
-        "blur" => return cached_method(rt, handler, "__blur", "blur", noop_window_method),
+        "close" => return cached_method(rt, handler, "__close", "close", window_close_embedded),
+        "focus" => return cached_method(rt, handler, "__focus", "focus", window_focus_proxy),
+        "blur" => return cached_method(rt, handler, "__blur", "blur", window_blur_proxy),
         "opener" => return Ok(JsVal::Null),
         "location" => return Ok(location_proxy(rt, ep)),
         "top" => {
@@ -1184,6 +1287,8 @@ fn remote_window_proxy(rt: &mut JsRuntime, ep: Endpoint) -> JsVal {
 
 pub(crate) fn install(rt: &mut JsRuntime) {
     rt.set_global_fn("postMessage", post);
+    rt.set_global_fn("focus", window_focus_proxy);
+    rt.set_global_fn("blur", window_blur_proxy);
     rt.set_global("frameElement", JsVal::Null);
     rt.set_global("origin", JsVal::str(origin(rt)));
 }
@@ -1260,9 +1365,9 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
         "closed" => return Ok(JsVal::Bool(false)),
         "opener" => return Ok(JsVal::Null),
         "postMessage" => return cached_method(rt, handler, "__post", "postMessage", post),
-        "close" => return cached_method(rt, handler, "__close", "close", noop_window_method),
-        "focus" => return cached_method(rt, handler, "__focus", "focus", noop_window_method),
-        "blur" => return cached_method(rt, handler, "__blur", "blur", noop_window_method),
+        "close" => return cached_method(rt, handler, "__close", "close", window_close_embedded),
+        "focus" => return cached_method(rt, handler, "__focus", "focus", window_focus_proxy),
+        "blur" => return cached_method(rt, handler, "__blur", "blur", window_blur_proxy),
         "length" => {
             let len = rt.frames.child_frame_counts.get(&frame).copied().unwrap_or(0);
             return Ok(JsVal::Number(len as f64));
@@ -1981,6 +2086,17 @@ pub fn set_child_frame_count(rt: &mut JsRuntime, frame: NodeId, count: usize) {
     rt.frames.child_frame_counts.insert(frame, count);
 }
 
+pub fn set_child_frame_name(rt: &mut JsRuntime, frame: NodeId, name: Option<String>) {
+    match name {
+        Some(n) => {
+            rt.frames.child_frame_names.insert(frame, n);
+        }
+        None => {
+            rt.frames.child_frame_names.remove(&frame);
+        }
+    }
+}
+
 pub fn connected_iframes_in_realm(rt: &JsRuntime, realm: u16) -> Vec<NodeId> {
     let doc_root = if realm == 0 {
         rt.doc.root()
@@ -2061,6 +2177,7 @@ pub fn detach(rt: &mut JsRuntime, id: NodeId) {
     }
     rt.frames.location_proxies.remove(&Endpoint::Child(id));
     rt.frames.child_frame_counts.remove(&id);
+    rt.frames.child_frame_names.remove(&id);
     if let Some(sub) = rt.iframe_docs.remove(&id) {
         rt.frames.mirrors.remove(&sub);
         if let Some(&doc_obj) = rt.dom_wrappers.get(&sub) {

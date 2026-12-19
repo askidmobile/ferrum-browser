@@ -98,6 +98,134 @@ fn report_error(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, J
     Ok(JsVal::Undefined)
 }
 
+pub(crate) fn focus_dom_node(rt: &mut JsRuntime, nid: NodeId) {
+    if rt.focused_node == Some(nid) {
+        return;
+    }
+    let prev = rt.focused_node;
+    let old_chain = prev
+        .map(|p| crate::realms::focused_child_realm_chain(rt, p))
+        .unwrap_or_default();
+    let new_chain = crate::realms::focused_child_realm_chain(rt, nid);
+    let common = old_chain
+        .iter()
+        .zip(new_chain.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    rt.focused_node = Some(nid);
+    rt.focus_changed = true;
+    rt.dom_mutated = true;
+    if let Some(p) = prev {
+        rt.doc.mark_tree_mutated(p);
+    }
+    rt.doc.mark_tree_mutated(nid);
+    rt.doc.mark_dirty();
+    if let Some(p) = prev {
+        let p_realm = crate::realms::active_realm_for_node(rt, p).unwrap_or(rt.realms.current);
+        rt.with_realm(p_realm, |rt| {
+            let _ = dispatch_dom_event(
+                rt,
+                Some(p),
+                DomEventInit {
+                    event_type: String::from("blur"),
+                    bubbles: false,
+                    ..Default::default()
+                },
+            );
+            let _ = dispatch_dom_event(
+                rt,
+                Some(p),
+                DomEventInit {
+                    event_type: String::from("focusout"),
+                    bubbles: true,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+    for &r in old_chain[common..].iter().rev() {
+        if rt.focused_node != Some(nid) {
+            break;
+        }
+        crate::realms::dispatch_window_focus_blur(rt, r, "blur");
+    }
+    for &r in &new_chain[common..] {
+        if rt.focused_node != Some(nid) {
+            break;
+        }
+        crate::realms::dispatch_window_focus_blur(rt, r, "focus");
+    }
+    if rt.focused_node == Some(nid) {
+        let n_realm = crate::realms::active_realm_for_node(rt, nid).unwrap_or(rt.realms.current);
+        rt.with_realm(n_realm, |rt| {
+            let _ = dispatch_dom_event(
+                rt,
+                Some(nid),
+                DomEventInit {
+                    event_type: String::from("focus"),
+                    bubbles: false,
+                    ..Default::default()
+                },
+            );
+            if rt.focused_node == Some(nid) {
+                let _ = dispatch_dom_event(
+                    rt,
+                    Some(nid),
+                    DomEventInit {
+                        event_type: String::from("focusin"),
+                        bubbles: true,
+                        ..Default::default()
+                    },
+                );
+            }
+        });
+    }
+}
+
+pub(crate) fn blur_dom_node(rt: &mut JsRuntime, nid: NodeId) {
+    let owner_doc = rt.doc.nodes[nid.0].owner_doc;
+    let matching_focused = rt.focused_node.filter(|&cur| {
+        cur == nid || crate::realms::focused_node_for_root(rt, owner_doc) == Some(nid)
+    });
+    if let Some(cur) = matching_focused {
+        let old_chain = crate::realms::focused_child_realm_chain(rt, cur);
+        rt.focused_node = None;
+        rt.focus_changed = true;
+        rt.dom_mutated = true;
+        rt.doc.mark_tree_mutated(cur);
+        rt.doc.mark_dirty();
+        let cur_realm = crate::realms::active_realm_for_node(rt, cur).unwrap_or(rt.realms.current);
+        rt.with_realm(cur_realm, |rt| {
+            let _ = dispatch_dom_event(
+                rt,
+                Some(cur),
+                DomEventInit {
+                    event_type: String::from("blur"),
+                    bubbles: false,
+                    ..Default::default()
+                },
+            );
+            let _ = dispatch_dom_event(
+                rt,
+                Some(cur),
+                DomEventInit {
+                    event_type: String::from("focusout"),
+                    bubbles: true,
+                    ..Default::default()
+                },
+            );
+        });
+        if rt.focused_node.is_none() {
+            for &r in old_chain.iter().rev() {
+                if rt.focused_node.is_some() {
+                    break;
+                }
+                crate::realms::dispatch_window_focus_blur(rt, r, "blur");
+            }
+        }
+    }
+}
+
 // ============================================================================
 // 1. Console, Performance, Timers & `requestAnimationFrame`
 // ============================================================================
@@ -1979,86 +2107,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         if let Some(result) = crate::frames::live::method(rt, nid, "focus", &[]) {
             return result;
         }
-        if rt.focused_node != Some(nid) {
-            let prev = rt.focused_node;
-            let old_chain = prev
-                .map(|p| crate::realms::focused_child_realm_chain(rt, p))
-                .unwrap_or_default();
-            let new_chain = crate::realms::focused_child_realm_chain(rt, nid);
-            let common = old_chain
-                .iter()
-                .zip(new_chain.iter())
-                .take_while(|(a, b)| a == b)
-                .count();
-            rt.focused_node = Some(nid);
-            rt.focus_changed = true;
-            rt.dom_mutated = true;
-            if let Some(p) = prev {
-                rt.doc.mark_tree_mutated(p);
-            }
-            rt.doc.mark_tree_mutated(nid);
-            rt.doc.mark_dirty();
-            if let Some(p) = prev {
-                let p_realm = crate::realms::active_realm_for_node(rt, p).unwrap_or(rt.realms.current);
-                rt.with_realm(p_realm, |rt| {
-                    let _ = dispatch_dom_event(
-                        rt,
-                        Some(p),
-                        DomEventInit {
-                            event_type: String::from("blur"),
-                            bubbles: false,
-                            ..Default::default()
-                        },
-                    );
-                    let _ = dispatch_dom_event(
-                        rt,
-                        Some(p),
-                        DomEventInit {
-                            event_type: String::from("focusout"),
-                            bubbles: true,
-                            ..Default::default()
-                        },
-                    );
-                });
-            }
-            for &r in old_chain[common..].iter().rev() {
-                if rt.focused_node != Some(nid) {
-                    break;
-                }
-                crate::realms::dispatch_window_focus_blur(rt, r, "blur");
-            }
-            for &r in &new_chain[common..] {
-                if rt.focused_node != Some(nid) {
-                    break;
-                }
-                crate::realms::dispatch_window_focus_blur(rt, r, "focus");
-            }
-            if rt.focused_node == Some(nid) {
-                let n_realm = crate::realms::active_realm_for_node(rt, nid).unwrap_or(rt.realms.current);
-                rt.with_realm(n_realm, |rt| {
-                    let _ = dispatch_dom_event(
-                        rt,
-                        Some(nid),
-                        DomEventInit {
-                            event_type: String::from("focus"),
-                            bubbles: false,
-                            ..Default::default()
-                        },
-                    );
-                    if rt.focused_node == Some(nid) {
-                        let _ = dispatch_dom_event(
-                            rt,
-                            Some(nid),
-                            DomEventInit {
-                                event_type: String::from("focusin"),
-                                bubbles: true,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                });
-            }
-        }
+        focus_dom_node(rt, nid);
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(dp, "blur", |rt, this, _| {
@@ -2068,48 +2117,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         if let Some(result) = crate::frames::live::method(rt, nid, "blur", &[]) {
             return result;
         }
-        let owner_doc = rt.doc.nodes[nid.0].owner_doc;
-        let matching_focused = rt.focused_node.filter(|&cur| {
-            cur == nid || crate::realms::focused_node_for_root(rt, owner_doc) == Some(nid)
-        });
-        if let Some(cur) = matching_focused {
-            let old_chain = crate::realms::focused_child_realm_chain(rt, cur);
-            rt.focused_node = None;
-            rt.focus_changed = true;
-            rt.dom_mutated = true;
-            rt.doc.mark_tree_mutated(cur);
-            rt.doc.mark_dirty();
-            let cur_realm =
-                crate::realms::active_realm_for_node(rt, cur).unwrap_or(rt.realms.current);
-            rt.with_realm(cur_realm, |rt| {
-                let _ = dispatch_dom_event(
-                    rt,
-                    Some(cur),
-                    DomEventInit {
-                        event_type: String::from("blur"),
-                        bubbles: false,
-                        ..Default::default()
-                    },
-                );
-                let _ = dispatch_dom_event(
-                    rt,
-                    Some(cur),
-                    DomEventInit {
-                        event_type: String::from("focusout"),
-                        bubbles: true,
-                        ..Default::default()
-                    },
-                );
-            });
-            if rt.focused_node.is_none() {
-                for &r in old_chain.iter().rev() {
-                    if rt.focused_node.is_some() {
-                        break;
-                    }
-                    crate::realms::dispatch_window_focus_blur(rt, r, "blur");
-                }
-            }
-        }
+        blur_dom_node(rt, nid);
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(dp, "hasChildNodes", |rt, this, _| {
@@ -2789,24 +2797,13 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let mut blocking_seen = realm_opt
             .is_some_and(|r| crate::realms::child_has_blocking_parser_script(rt, r));
         for imp in inserted {
-            let mut deferred_scripts = Vec::new();
+            let mut blocking_scripts = Vec::new();
             for nid in std::iter::once(imp).chain(rt.doc.descendant_ids(imp)) {
                 if !is_html_script(rt, nid) {
                     continue;
                 }
                 if is_blocking_written_classic_script(rt, nid) {
-                    let has_src = rt
-                        .doc
-                        .get_attribute(nid, "src")
-                        .is_some_and(|s| !s.trim().is_empty());
-                    if has_src {
-                        blocking_seen = true;
-                        child_queued.push((nid, true));
-                    } else if blocking_seen {
-                        child_queued.push((nid, false));
-                    } else {
-                        deferred_scripts.push(nid);
-                    }
+                    blocking_scripts.push(nid);
                 } else {
                     rt.created_scripts.insert(nid);
                 }
@@ -2818,8 +2815,17 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             if let Some(realm) = realm_opt
                 && rt.realms.scripts_allowed(realm)
             {
-                for nid in deferred_scripts {
-                    if blocking_seen || crate::realms::child_has_blocking_parser_script(rt, realm) {
+                for nid in blocking_scripts {
+                    let has_src = rt
+                        .doc
+                        .get_attribute(nid, "src")
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if has_src {
+                        blocking_seen = true;
+                        child_queued.push((nid, true));
+                    } else if blocking_seen
+                        || crate::realms::child_has_blocking_parser_script(rt, realm)
+                    {
                         blocking_seen = true;
                         child_queued.push((nid, false));
                     } else {

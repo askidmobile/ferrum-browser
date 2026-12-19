@@ -201,7 +201,9 @@ pub(super) struct Context {
     pub opaque: bool,
     pub no_forms: bool,
     pub extra_depth: usize,
+    pub attr_name: String,
     pub frame_name: String,
+    pub prev_origin: Option<String>,
     pub parent_permissions: ferrum_js::fullscreen::PermissionsPolicy,
     pub parent_origin: String,
     pub container_allow: Option<String>,
@@ -414,6 +416,7 @@ impl Tab {
         spec: Spec,
         inherit: InheritPolicy,
         inherit_csp: Option<CspPolicy>,
+        preserved_name: Option<(String, Option<String>)>,
         storage: &mut BrowserStorage,
     ) {
         let mut ancestors = self
@@ -459,7 +462,7 @@ impl Tab {
         } else {
             client.cookies = client.cookies.for_top_level(&self.url);
         }
-        let (frame_name, container_allow, container_allow_fullscreen) = self
+        let (attr_name, container_allow, container_allow_fullscreen) = self
             .js
             .as_ref()
             .and_then(|js| js.doc.as_element(id))
@@ -470,6 +473,10 @@ impl Tab {
                 (name, allow, allow_fs)
             })
             .unwrap_or_else(|| (String::new(), None, false));
+        let (frame_name, prev_origin) = match preserved_name {
+            Some((name, origin)) => (name, origin),
+            None => (attr_name.clone(), None),
+        };
         let src_origin = match &spec.source {
             Source::Remote(_, u) | Source::RemoteForm(_, u) => Some(u.web_origin()),
             _ => None,
@@ -515,7 +522,9 @@ impl Tab {
             opaque,
             no_forms,
             extra_depth,
+            attr_name,
             frame_name,
+            prev_origin,
             parent_permissions: parent_permissions.clone(),
             parent_origin: parent_origin.clone(),
             container_allow: container_allow.clone(),
@@ -786,8 +795,22 @@ impl Tab {
             }
             stale.push((id, child.is_visual_mirror()));
         }
+        let mut preserved_names: HashMap<NodeId, (String, Option<String>)> = HashMap::new();
         for (id, was_mirror) in stale {
-            self.frames.children.remove(&id);
+            let removed = self.frames.children.remove(&id);
+            if !was_mirror
+                && specs.iter().any(|(n, _, _, _)| *n == id)
+                && let Some(prev_child) = removed
+                && let Some(prev_ctx) = prev_child.tab.frames.context.as_ref()
+            {
+                let name = prev_child
+                    .tab
+                    .js
+                    .as_ref()
+                    .map(bridge::window_name)
+                    .unwrap_or_else(|| prev_ctx.frame_name.clone());
+                preserved_names.insert(id, (name, prev_ctx.prev_origin.clone()));
+            }
             self.frames.surfaces.remove(&id);
             if self.frames.focus == Some(id) {
                 self.frames.focus = None;
@@ -838,7 +861,8 @@ impl Tab {
         }
         for (id, spec, inherit, inherit_csp) in specs {
             if !self.frames.children.contains_key(&id) {
-                self.embed(id, spec, inherit, inherit_csp, storage);
+                let preserved = preserved_names.remove(&id);
+                self.embed(id, spec, inherit, inherit_csp, preserved, storage);
             }
         }
         let active_pending: HashSet<NodeId> = self
@@ -873,10 +897,21 @@ impl Tab {
                     && parent_http
                     && child.tab.frames.context.as_ref().is_none_or(|c| !c.opaque)
                     && self.url.same_origin(&child.tab.url);
-                if same_origin_child
-                    && let Some(rt) = child.tab.js.as_ref()
-                {
-                    bridge::window_name(rt)
+                if same_origin_child {
+                    child
+                        .tab
+                        .js
+                        .as_ref()
+                        .map(bridge::window_name)
+                        .or_else(|| {
+                            child
+                                .tab
+                                .frames
+                                .context
+                                .as_ref()
+                                .map(|c| c.frame_name.clone())
+                        })
+                        .unwrap_or_else(|| js.doc.get_attribute(nid, "name").unwrap_or_default())
                 } else {
                     js.doc.get_attribute(nid, "name").unwrap_or_default()
                 }
@@ -1027,6 +1062,23 @@ impl Tab {
                 .get(&id)
                 .and_then(|c| c.tab.js.as_ref())
                 .map_or(0, |rt| bridge::connected_iframes_in_realm(rt, 0).len());
+            let child_name_for_parent = self.frames.children.get(&id).and_then(|c| {
+                let child_opaque = c.tab.frames.context.as_ref().is_some_and(|ctx| ctx.opaque);
+                let same_origin_child = !c.tab.frames.denied
+                    && !parent_opaque
+                    && !child_opaque
+                    && parent_http
+                    && self.url.same_origin(&c.tab.url);
+                if same_origin_child {
+                    c.tab
+                        .js
+                        .as_ref()
+                        .map(bridge::window_name)
+                        .or_else(|| c.tab.frames.context.as_ref().map(|ctx| ctx.frame_name.clone()))
+                } else {
+                    None
+                }
+            });
             updates.push((
                 id,
                 parent_entries,
@@ -1034,6 +1086,7 @@ impl Tab {
                 container_allow,
                 container_allow_fs,
                 child_count,
+                child_name_for_parent,
             ));
         }
         for (
@@ -1043,10 +1096,12 @@ impl Tab {
             container_allow,
             container_allow_fs,
             child_count,
+            child_name_for_parent,
         ) in updates
         {
             if let Some(js) = self.js.as_mut() {
                 bridge::set_child_frame_count(js, id, child_count);
+                bridge::set_child_frame_name(js, id, child_name_for_parent);
             }
             if let Some(child) = self.frames.children.get_mut(&id) {
                 let child_opaque = child
@@ -1146,6 +1201,90 @@ impl Tab {
         }
     }
 
+    pub(super) fn focus_remote_child(&mut self, id: NodeId, focus: bool) {
+        if focus {
+            if !self.frames.has_child(id) || self.frames.is_visual_mirror(id) {
+                return;
+            }
+            if let Some(prev) = self.frames.focus
+                && prev != id
+                && !self.frames.is_visual_mirror(prev)
+                && let Some(prev_child) = self.frames.children.get_mut(&prev)
+            {
+                let page_visible = self.page_visible;
+                let parent_realm = prev_child.parent_realm;
+                prev_child
+                    .tab
+                    .with_parent_in_realm(parent_realm, &mut self.js, |tab| {
+                        tab.set_page_activity(page_visible, false);
+                        if let Some(cjs) = tab.js.as_mut() {
+                            input::move_focus(cjs, None, &mut tab.edited_field);
+                        }
+                    });
+            }
+            self.mirror_blur();
+            self.frames.focus = Some(id);
+            if let Some(js) = self.js.as_mut() {
+                input::move_focus(js, Some(id), &mut self.edited_field);
+                self.interaction.focused = js.focused_node;
+            }
+            if let Some(child) = self.frames.children.get_mut(&id) {
+                let page_visible = self.page_visible;
+                let page_focused = self.page_focused;
+                let parent_realm = child.parent_realm;
+                child.tab.with_parent_in_realm(parent_realm, &mut self.js, |tab| {
+                    tab.set_page_activity(page_visible, page_focused);
+                });
+            }
+            self.needs_repaint = true;
+        } else {
+            let was_focused = self.frames.focus == Some(id);
+            if was_focused {
+                self.frames.focus = None;
+            }
+            if let Some(child) = self.frames.children.get_mut(&id)
+                && !child.is_visual_mirror()
+                && (was_focused || child.tab.page_focused)
+            {
+                let page_visible = self.page_visible;
+                let parent_realm = child.parent_realm;
+                child.tab.with_parent_in_realm(parent_realm, &mut self.js, |tab| {
+                    tab.set_page_activity(page_visible, false);
+                    if let Some(cjs) = tab.js.as_mut() {
+                        input::move_focus(cjs, None, &mut tab.edited_field);
+                    }
+                });
+            }
+            if let Some(js) = self.js.as_mut()
+                && js.focused_node == Some(id)
+            {
+                input::move_focus(js, None, &mut self.edited_field);
+                self.interaction.focused = js.focused_node;
+            }
+            if was_focused {
+                self.needs_repaint = true;
+            }
+        }
+    }
+
+    fn focus_along_path(&mut self, mut target_path: bridge::FramePath, focus: bool) {
+        let Some(next_id) = target_path.pop_front() else {
+            return;
+        };
+        if target_path.is_empty() {
+            self.focus_remote_child(next_id, focus);
+            return;
+        }
+        if focus {
+            self.focus_remote_child(next_id, true);
+        }
+        if let Some(child) = self.frames.children.get_mut(&next_id)
+            && !child.is_visual_mirror()
+        {
+            child.tab.focus_along_path(target_path, focus);
+        }
+    }
+
     pub(super) fn tick_frames(&mut self, storage: &mut BrowserStorage) {
         self.discover_frames(storage);
         self.sync_children_frame_hierarchy();
@@ -1158,6 +1297,24 @@ impl Tab {
         let mut sibling_msgs: Vec<(Endpoint, NodeId, Message)> = Vec::new();
         let mut path_msgs: Vec<(bridge::FramePath, bridge::FramePath, Message)> = Vec::new();
         let mut path_navs: Vec<(bridge::FramePath, Url)> = Vec::new();
+        let mut focus_ops: Vec<(NodeId, bool)> = Vec::new();
+        let mut path_focus_ops: Vec<(bridge::FramePath, bool)> = Vec::new();
+        for req in std::mem::take(&mut js.frames.focus_outbox) {
+            match req.to {
+                Endpoint::Child(id) => focus_ops.push((id, req.focus)),
+                Endpoint::RemotePath(path) if self.frames.context.is_none() => {
+                    path_focus_ops.push((path, req.focus));
+                }
+                Endpoint::Parent
+                | Endpoint::Top
+                | Endpoint::Sibling(_)
+                | Endpoint::TopChild(_)
+                | Endpoint::RemotePath(_) => {
+                    js.frames.focus_outbox.push_back(req);
+                }
+                Endpoint::Local => {}
+            }
+        }
         for message in std::mem::take(&mut js.frames.outbox) {
             match message.to {
                 Endpoint::Local => inbox.push((0, Endpoint::Local, message)),
@@ -1377,6 +1534,62 @@ impl Tab {
                         _ => rt.frames.nav_outbox.push_back(nav),
                     }
                 }
+                let focus_batch = std::mem::take(&mut rt.frames.focus_outbox);
+                for req in focus_batch {
+                    match req.to {
+                        Endpoint::Local => {
+                            focus_ops.push((id, req.focus));
+                        }
+                        Endpoint::Parent => {
+                            if let Some(prev) = self.frames.focus {
+                                focus_ops.push((prev, false));
+                            }
+                            if self.frames.focus != Some(id) {
+                                focus_ops.push((id, false));
+                            }
+                            if !req.focus && js.focused_node.is_some() {
+                                input::move_focus(js, None, &mut self.edited_field);
+                                self.interaction.focused = js.focused_node;
+                            }
+                            if self.frames.context.is_some() && js.frames.focus_outbox.len() < 64 {
+                                js.frames.focus_outbox.push_back(bridge::RemoteFocus {
+                                    to: Endpoint::Local,
+                                    focus: req.focus,
+                                });
+                            }
+                        }
+                        Endpoint::Top => {
+                            if self.frames.context.is_none() {
+                                if let Some(prev) = self.frames.focus {
+                                    focus_ops.push((prev, false));
+                                }
+                                if !req.focus && js.focused_node.is_some() {
+                                    input::move_focus(js, None, &mut self.edited_field);
+                                    self.interaction.focused = js.focused_node;
+                                }
+                            } else {
+                                if req.focus
+                                    && let Some(prev) = self.frames.focus
+                                {
+                                    focus_ops.push((prev, false));
+                                }
+                                js.frames.focus_outbox.push_back(req);
+                            }
+                        }
+                        Endpoint::Sibling(target_id) => {
+                            focus_ops.push((target_id, req.focus));
+                        }
+                        Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
+                            focus_ops.push((target_id, req.focus));
+                        }
+                        Endpoint::TopChild(_) => js.frames.focus_outbox.push_back(req),
+                        Endpoint::RemotePath(path) if self.frames.context.is_none() => {
+                            path_focus_ops.push((path, req.focus));
+                        }
+                        Endpoint::RemotePath(_) => js.frames.focus_outbox.push_back(req),
+                        _ => rt.frames.focus_outbox.push_back(req),
+                    }
+                }
             }
             // Clear stale document exposure if a new navigation started during `tab.tick()`,
             // without wiping a replacement document already synchronized by `install_document()`.
@@ -1471,6 +1684,12 @@ impl Tab {
         }
         for (target_path, url) in path_navs {
             self.navigate_along_path(target_path, url);
+        }
+        for (target_id, focus) in focus_ops {
+            self.focus_remote_child(target_id, focus);
+        }
+        for (target_path, focus) in path_focus_ops {
+            self.focus_along_path(target_path, focus);
         }
         for host_id in dirty_mirrors {
             if let Some(host) = self.frames.children.get_mut(&host_id) {

@@ -3009,7 +3009,9 @@ impl JsRuntime {
             || self.channels.busy()
             || !self.written_scripts.is_empty()
             || (self.frames.host_managed
-                && (!self.frames.outbox.is_empty() || !self.frames.nav_outbox.is_empty()))
+                && (!self.frames.outbox.is_empty()
+                    || !self.frames.nav_outbox.is_empty()
+                    || !self.frames.focus_outbox.is_empty()))
             || self.indexed.busy()
             || self.web_storage.busy()
             || self.realtime.busy()

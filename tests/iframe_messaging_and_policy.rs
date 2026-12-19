@@ -16,7 +16,7 @@ use ferrum_browser::app::BrowserApp;
 use ferrum_html::parse_html;
 use ferrum_js::{JsRuntime, LogLevel};
 use ferrum_net::{HttpClient, Url};
-use ferrum_platform::{PlatformWindow, WindowConfig};
+use ferrum_platform::{Key, Modifiers, PlatformWindow, WindowConfig, WindowEvent};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -1398,6 +1398,245 @@ fn codex_round2_remote_location_nav_bridged_frame_element_and_topchild_reply_pat
         "document.getElementById('xo').contentWindow.location.replace('{other_origin}/xo3');"
     ));
     page.wait_until("String(window.__xoLog.includes('xo:3'))", "true", Duration::from_secs(5));
+
+    other_srv.join().unwrap();
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn codex_round3_child_write_order_windowproxy_focus_and_window_name_navigation() {
+    // 1. In-heap child `document.write()` with nested subtree
+    //    `<div><script>init</script><script src="/child-dep.js"></script><script>after</script></div>`
+    //    must preserve strict script encounter order (inline initializer runs BEFORE external script).
+    // 2. `WindowProxy.focus()` / `blur()` across parent -> child, sibling -> sibling, and
+    //    child -> parent must update host `frames.focus`, fire window focus/blur + `document.hasFocus()`,
+    //    and route keyboard input to the focused remote iframe.
+    // 3. `window.name` changes inside a child iframe must survive same-origin navigations
+    //    (both in-place `location.assign` and parent `iframe.src = ...`), update parent/sibling
+    //    named frame lookups, and reset on cross-origin navigation without leaking across origins.
+    let (other_origin, other_srv) = server(3, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/focus-a" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                window.addEventListener('focus', () => {
+                    parent.postMessage('a:focus:' + document.hasFocus(), '*');
+                });
+                window.addEventListener('blur', () => {
+                    parent.postMessage('a:blur:' + document.hasFocus(), '*');
+                });
+                window.addEventListener('keydown', e => {
+                    parent.postMessage('a:key:' + e.key, '*');
+                });
+                window.addEventListener('message', e => {
+                    if (e.data === 'focus-sib-b') {
+                        window.parent.frames['xoB'].focus();
+                    }
+                });
+                parent.postMessage('a:ready', '*');
+                </script>"#,
+            ),
+            "/focus-b" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                window.addEventListener('focus', () => {
+                    parent.postMessage('b:focus:' + document.hasFocus(), '*');
+                });
+                window.addEventListener('blur', () => {
+                    parent.postMessage('b:blur:' + document.hasFocus(), '*');
+                });
+                window.addEventListener('message', e => {
+                    if (e.data === 'focus-parent') {
+                        window.parent.focus();
+                    }
+                });
+                parent.postMessage('b:ready', '*');
+                </script>"#,
+            ),
+            "/n4-xo" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                parent.postMessage({ n4Name: window.name }, '*');
+                </script>"#,
+            ),
+            other => panic!("unexpected other path: {other}"),
+        }
+    });
+
+    let other_clone = other_origin.clone();
+    let (base, root_srv) = server(6, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!(
+                    r#"<!doctype html><body>
+                    <input id="pin" value="parent">
+                    <iframe id="cw" name="cw"></iframe>
+                    <iframe id="xoA" name="xoA" src="{other_clone}/focus-a"></iframe>
+                    <iframe id="xoB" name="xoB" src="{other_clone}/focus-b"></iframe>
+                    <iframe id="slot" name="slot" src="/n1"></iframe>
+                    <script>
+                    window.__focusLog = [];
+                    window.__pinBlurred = false;
+                    window.__n2 = null;
+                    window.__n3Name = '';
+                    window.__n4Name = '';
+                    document.getElementById('pin').addEventListener('blur', () => {{
+                        window.__pinBlurred = true;
+                    }});
+                    window.addEventListener('message', e => {{
+                        if (typeof e.data === 'string') {{
+                            window.__focusLog.push(e.data);
+                        }} else if (e.data && e.data.n2) {{
+                            window.__n2 = e.data.n2;
+                        }} else if (e.data && typeof e.data.n3Name === 'string') {{
+                            window.__n3Name = e.data.n3Name;
+                        }} else if (e.data && typeof e.data.n4Name === 'string') {{
+                            window.__n4Name = e.data.n4Name;
+                        }}
+                    }});
+                    const cwDoc = document.getElementById('cw').contentDocument;
+                    cwDoc.open();
+                    cwDoc.write('<div><script>window.__seq = ["inline-init"]; window.__dep = 41;<\/script><script src="/child-dep.js"><\/script><script>window.__seq.push("inline-after:" + window.__depRes);<\/script></div>');
+                    cwDoc.close();
+                    </script></body>"#
+                ),
+            ),
+            "/child-dep.js" => response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                "window.__depRes = window.__dep + 1; window.__seq.push('ext-dep:' + window.__depRes);",
+            ),
+            "/n1" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                window.name = 'checkout';
+                location.assign('/n2');
+                </script>"#,
+            ),
+            "/n2" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                parent.postMessage({
+                    n2: [
+                        window.name,
+                        window.parent.frames['checkout'] === window,
+                        window.parent.frames['slot'] === undefined
+                    ].join('|')
+                }, '*');
+                </script>"#,
+            ),
+            "/n3" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                parent.postMessage({ n3Name: window.name }, '*');
+                </script>"#,
+            ),
+            "/favicon.ico" => response("204 No Content", "", ""),
+            other => panic!("unexpected root path: {other}"),
+        }
+    });
+
+    let mut page = Page::open_nowait(&format!("{base}/"));
+    // Wait for child written scripts, focus frames ready, and n1 -> n2 same-origin navigation.
+    page.wait_until(
+        "Boolean(document.getElementById('cw').contentWindow.__seq && document.getElementById('cw').contentWindow.__seq.length === 3 && window.__focusLog.includes('a:ready') && window.__focusLog.includes('b:ready') && window.__n2)",
+        "true",
+        Duration::from_secs(6),
+    );
+
+    // 1. Verify child `document.write()` subtree script encounter order.
+    assert_eq!(
+        page.eval("document.getElementById('cw').contentWindow.__seq.join(',')"),
+        "inline-init,ext-dep:42,inline-after:42"
+    );
+
+    // 2. Verify `window.name` survived same-origin `location.assign('/n2')` and updated lookups.
+    assert_eq!(page.eval("window.__n2"), "checkout|true|true");
+    assert_eq!(
+        page.eval("[window.frames['checkout'] === document.getElementById('slot').contentWindow, window.frames['slot'] === undefined].join('|')"),
+        "true|true"
+    );
+
+    // Parent-driven same-origin navigation (`iframe.src = '/n3'`) must also preserve `window.name`.
+    page.eval("document.getElementById('slot').src = '/n3';");
+    page.wait_until("window.__n3Name", "checkout", Duration::from_secs(5));
+
+    // Cross-origin navigation (`iframe.src = other/n4-xo`) must NOT leak `'checkout'` across origins.
+    page.eval(&format!(
+        "document.getElementById('slot').src = '{other_origin}/n4-xo';"
+    ));
+    page.wait_until("window.__n4Name", "slot", Duration::from_secs(5));
+
+    // 3. Verify `WindowProxy.focus()` / `blur()` and keyboard routing across remote iframes.
+    page.eval("document.getElementById('pin').focus();");
+    page.app.tick(&mut page.win);
+    page.eval("document.getElementById('xoA').contentWindow.focus();");
+    assert_eq!(
+        page.eval("[window.__pinBlurred, document.activeElement.id].join('|')"),
+        "true|xoA"
+    );
+    page.wait_until(
+        "String(window.__focusLog.includes('a:focus:true'))",
+        "true",
+        Duration::from_secs(5),
+    );
+
+    // Dispatch a real KeyDown event through BrowserApp and confirm it routes to focused xoA!
+    page.app.handle_event(
+        WindowEvent::KeyDown {
+            key: Key::Char('k'),
+            code: String::from("KeyK"),
+            key_code: 75,
+            modifiers: Modifiers::default(),
+            repeat: false,
+        },
+        &mut page.win,
+    );
+    page.wait_until(
+        "String(window.__focusLog.includes('a:key:k'))",
+        "true",
+        Duration::from_secs(5),
+    );
+
+    // Sibling WindowProxy focus: xoA focuses xoB via `window.parent.frames['xoB'].focus()`.
+    page.eval("document.getElementById('xoA').contentWindow.postMessage('focus-sib-b', '*');");
+    page.wait_until(
+        "String(window.__focusLog.includes('a:blur:false') && window.__focusLog.includes('b:focus:true'))",
+        "true",
+        Duration::from_secs(5),
+    );
+
+    // Ancestor WindowProxy focus: xoB calls `window.parent.focus()`, blurring xoB.
+    page.eval("document.getElementById('xoB').contentWindow.postMessage('focus-parent', '*');");
+    page.wait_until(
+        "String(window.__focusLog.includes('b:blur:false'))",
+        "true",
+        Duration::from_secs(5),
+    );
+
+    // Parent WindowProxy focus -> blur cycle on xoB.
+    page.eval("window.__focusLog = []; document.getElementById('xoB').contentWindow.focus();");
+    page.wait_until(
+        "String(window.__focusLog.includes('b:focus:true'))",
+        "true",
+        Duration::from_secs(5),
+    );
+    page.eval("document.getElementById('xoB').contentWindow.blur();");
+    page.wait_until(
+        "String(window.__focusLog.includes('b:blur:false'))",
+        "true",
+        Duration::from_secs(5),
+    );
 
     other_srv.join().unwrap();
     root_srv.join().unwrap();

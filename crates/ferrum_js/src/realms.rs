@@ -1550,6 +1550,10 @@ pub(crate) fn named_iframe_for_realm(rt: &JsRuntime, realm: RealmId, name: &str)
             && let Some(wname) = crate::frames::window_name_for_realm(rt, child_realm)
         {
             wname == name
+        } else if !rt.frames.restricted.contains(&nid)
+            && let Some(wname) = rt.frames.child_frame_names.get(&nid)
+        {
+            wname == name
         } else {
             rt.doc.as_element(nid).and_then(|e| e.get_attr("name")) == Some(name)
         };
@@ -1778,10 +1782,23 @@ pub(crate) fn on_iframe_attr_changed(rt: &mut JsRuntime, frame: NodeId, attr_nam
         rt.frames.nav_overrides.remove(&frame);
         if is_blank_iframe_spec(&rt.doc, frame) {
             if rt.realms.owns_frame(frame) || !rt.frames.host_managed || parent_realm != 0 {
+                let prev_name = rt
+                    .realms
+                    .realm_for_frame(frame)
+                    .and_then(|r| crate::frames::window_name_for_realm(rt, r));
                 detach_frame_realm(rt, frame);
                 let scripts_allowed = sandbox_allows(&rt.doc, frame, "allow-scripts");
-                if create_child_realm(rt, frame, parent_realm, "about:blank", scripts_allowed, None, None)
-                    .is_some()
+                if create_child_realm_named(
+                    rt,
+                    frame,
+                    parent_realm,
+                    "about:blank",
+                    scripts_allowed,
+                    None,
+                    None,
+                    prev_name.as_deref(),
+                )
+                .is_some()
                 {
                     rt.realms.queue_nav(frame, PendingNav::BlankLoad);
                 }
@@ -2261,6 +2278,29 @@ fn create_child_realm(
     initial_html: Option<&str>,
     defer_finish_frame: Option<(NodeId, RealmId)>,
 ) -> Option<RealmId> {
+    create_child_realm_named(
+        rt,
+        frame,
+        parent_realm,
+        doc_url,
+        scripts_allowed,
+        initial_html,
+        defer_finish_frame,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_child_realm_named(
+    rt: &mut JsRuntime,
+    frame: NodeId,
+    parent_realm: RealmId,
+    doc_url: &str,
+    scripts_allowed: bool,
+    initial_html: Option<&str>,
+    defer_finish_frame: Option<(NodeId, RealmId)>,
+    preserved_name: Option<&str>,
+) -> Option<RealmId> {
     // Reclaim any realms disconnected via unhooked paths before enforcing cap.
     if rt.realms.active_child_count >= MAX_ACTIVE_REALMS {
         prune_disconnected_frames(rt);
@@ -2379,7 +2419,9 @@ fn create_child_realm(
     rt.init_realm_intrinsics();
 
     // Wire same-origin browsing context links.
-    let frame_name = rt.doc.get_attribute(frame, "name").unwrap_or_default();
+    let frame_name = preserved_name
+        .map(str::to_owned)
+        .unwrap_or_else(|| rt.doc.get_attribute(frame, "name").unwrap_or_default());
     rt.set_global("name", JsVal::str(frame_name));
     rt.set_global("parent", JsVal::Object(parent_global));
     rt.set_global("top", top_val);
@@ -3066,9 +3108,13 @@ fn process_pending_nav(rt: &mut JsRuntime, frame: NodeId, seq: u64, nav: Pending
             true
         }
         PendingNav::ResetToBlank(doc_url) => {
+            let prev_name = rt
+                .realms
+                .realm_for_frame(frame)
+                .and_then(|r| crate::frames::window_name_for_realm(rt, r));
             detach_frame_realm(rt, frame);
             let scripts_allowed = sandbox_allows(&rt.doc, frame, "allow-scripts");
-            if let Some(child_realm) = create_child_realm(
+            if let Some(child_realm) = create_child_realm_named(
                 rt,
                 frame,
                 parent_realm,
@@ -3076,6 +3122,7 @@ fn process_pending_nav(rt: &mut JsRuntime, frame: NodeId, seq: u64, nav: Pending
                 scripts_allowed,
                 None,
                 Some((frame, parent_realm)),
+                prev_name.as_deref(),
             ) {
                 rt.doc.mark_dirty();
                 let _ = finish_child_document_lifecycle(rt, child_realm);
@@ -3084,9 +3131,13 @@ fn process_pending_nav(rt: &mut JsRuntime, frame: NodeId, seq: u64, nav: Pending
             false
         }
         PendingNav::Srcdoc(html) => {
+            let prev_name = rt
+                .realms
+                .realm_for_frame(frame)
+                .and_then(|r| crate::frames::window_name_for_realm(rt, r));
             detach_frame_realm(rt, frame);
             let scripts_allowed = sandbox_allows(&rt.doc, frame, "allow-scripts");
-            if let Some(child_realm) = create_child_realm(
+            if let Some(child_realm) = create_child_realm_named(
                 rt,
                 frame,
                 parent_realm,
@@ -3094,6 +3145,7 @@ fn process_pending_nav(rt: &mut JsRuntime, frame: NodeId, seq: u64, nav: Pending
                 scripts_allowed,
                 Some(&html),
                 Some((frame, parent_realm)),
+                prev_name.as_deref(),
             ) {
                 rt.doc.mark_dirty();
                 let waiting_parser = rt
