@@ -2924,10 +2924,7 @@ impl JsRuntime {
         }
     }
 
-    /// Returns `true` when the runtime has active work that needs interactive
-    /// ticking (pending `fetch()`/`XHR`/module requests, animations, rAF,
-    /// media, observers, microtasks, or timers due within `imminent_window`).
-    pub fn has_fast_active_work(&self, imminent_window: std::time::Duration) -> bool {
+    fn has_non_timer_active_work(&self) -> bool {
         !self.reads.is_empty()
             || !self.cleanups.is_empty()
             || self.scheduling.busy()
@@ -2941,16 +2938,26 @@ impl JsRuntime {
             || self.media.busy()
             || self.crypto_jobs.busy()
             || !self.raf_queue.is_empty()
-            || self.next_timer_delay().is_some_and(|d| d <= imminent_window)
             || self.pending_frame_count > 0
             || self.timeline.busy()
+            || self.realms.any_timeline_busy()
             || self.view.observers.pending()
             || self.queries.pending(self)
             || self.events.busy()
+            || self.realms.busy()
             || self.has_pending_requests()
             || !self.microtasks.is_empty()
             || self.doc.mutations.busy()
             || self.doc.pending_reactions()
+    }
+
+    /// Returns `true` when the runtime has active work that needs interactive
+    /// ticking (pending `fetch()`/`XHR`/module requests, animations, rAF,
+    /// media, observers, child realms, microtasks, or timers due within
+    /// `imminent_window`).
+    pub fn has_fast_active_work(&self, imminent_window: std::time::Duration) -> bool {
+        self.has_non_timer_active_work()
+            || self.next_timer_delay().is_some_and(|d| d <= imminent_window)
     }
 
     /// Sets the initial host-controlled `prefers-reduced-motion` preference
@@ -2975,8 +2982,7 @@ impl JsRuntime {
     }
 
     pub fn has_active_animations(&self) -> bool {
-        !self.reads.is_empty() || !self.cleanups.is_empty() || self.scheduling.busy() || self.animations.busy() || self.waiters_ready() || self.workers.busy() || self.channels.busy() || self.indexed.busy() || self.web_storage.busy() || self.realtime.busy() || self.media.busy() || self.crypto_jobs.busy() || !self.raf_queue.is_empty() || !self.timers.is_empty() || self.pending_frame_count > 0
-            || self.timeline.busy() || self.realms.any_timeline_busy() || self.view.observers.pending() || self.queries.pending(self) || self.events.busy() || self.realms.busy() || self.has_pending_requests() || !self.microtasks.is_empty() || self.doc.mutations.busy() || self.doc.pending_reactions()
+        self.has_non_timer_active_work() || !self.timers.is_empty()
     }
 
     fn flush_mutations(&mut self) {

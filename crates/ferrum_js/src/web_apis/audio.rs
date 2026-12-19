@@ -1949,7 +1949,13 @@ pub(super) fn install(rt: &mut JsRuntime) {
             *start_time = Some(when);
             node.ctx
         };
-        if let Some(ctx) = rt.web_audio.contexts.get_mut(&ctx_id) {
+        if let Some(ctx) = rt.web_audio.contexts.get_mut(&ctx_id)
+            && ctx
+                .offline
+                .as_ref()
+                .is_some_and(|off| !off.rendering_started)
+            && ctx.state != "closed"
+        {
             ctx.scheduled_sources.push(id);
         }
         Ok(JsVal::Undefined)
@@ -2082,7 +2088,13 @@ pub(super) fn install(rt: &mut JsRuntime) {
             *start_offset = offset;
             *start_duration = duration;
         }
-        if let Some(ctx) = rt.web_audio.contexts.get_mut(&ctx_id) {
+        if let Some(ctx) = rt.web_audio.contexts.get_mut(&ctx_id)
+            && ctx
+                .offline
+                .as_ref()
+                .is_some_and(|off| !off.rendering_started)
+            && ctx.state != "closed"
+        {
             ctx.scheduled_sources.push(id);
         }
         Ok(JsVal::Undefined)
@@ -2453,7 +2465,9 @@ pub(super) fn install(rt: &mut JsRuntime) {
             let err = rt.throw_str("TypeError: Illegal invocation");
             return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
         };
-        rt.web_audio.contexts.get_mut(&id).unwrap().state = "closed";
+        let ctx = rt.web_audio.contexts.get_mut(&id).unwrap();
+        ctx.state = "closed";
+        ctx.scheduled_sources.clear();
         Ok(JsVal::Object(
             rt.create_promise(PromiseState::Fulfilled(JsVal::Undefined)),
         ))

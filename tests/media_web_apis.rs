@@ -1881,3 +1881,89 @@ fn offline_audio_biquad_preserves_multichannel_tail_after_source_ends() {
         "true|true|true|true|true|true|true"
     );
 }
+
+#[test]
+fn fast_active_work_includes_child_realm_messages_and_performance_observers() {
+    let mut rt = page("https://fastwork.example/");
+    eval(
+        &mut rt,
+        r#"
+        window.__fw = { msgs: [], marks: [] };
+        var f = document.createElement('iframe');
+        document.body.appendChild(f);
+        window.__cw = f.contentWindow;
+        __cw.addEventListener('message', function(e) { window.__fw.msgs.push(e.data); });
+        new __cw.PerformanceObserver(function(list) {
+            list.getEntries().forEach(function(entry) { window.__fw.marks.push(entry.name); });
+        }).observe({ entryTypes: ['mark'] });
+        "#,
+    );
+    rt.tick_timers_and_raf();
+    assert!(!rt.has_fast_active_work(Duration::from_millis(50)));
+
+    // Queued cross-frame postMessage must trigger fast active work.
+    eval(&mut rt, "__cw.postMessage('ping', '*');");
+    assert!(
+        rt.has_fast_active_work(Duration::from_millis(50)),
+        "queued child-realm postMessage must mark has_fast_active_work"
+    );
+    rt.tick_timers_and_raf();
+    assert_eq!(eval(&mut rt, "window.__fw.msgs.join(',')"), "ping");
+    assert!(!rt.has_fast_active_work(Duration::from_millis(50)));
+
+    // Queued child-realm PerformanceObserver delivery must trigger fast active work.
+    eval(&mut rt, "__cw.performance.mark('child-step');");
+    assert!(
+        rt.has_fast_active_work(Duration::from_millis(50)),
+        "pending child-realm PerformanceObserver must mark has_fast_active_work"
+    );
+    rt.tick_timers_and_raf();
+    assert_eq!(eval(&mut rt, "window.__fw.marks.join(',')"), "child-step");
+    assert!(!rt.has_fast_active_work(Duration::from_millis(50)));
+}
+
+#[test]
+fn closed_audio_context_releases_disconnected_started_sources_for_gc() {
+    let mut rt = page("https://audio.example/gc-close");
+    eval(
+        &mut rt,
+        r#"
+        window.__ac = new AudioContext();
+        window.__weak = {};
+        (function() {
+            var buf = __ac.createBuffer(1, 32, 48000);
+            var src = __ac.createBufferSource();
+            src.buffer = buf;
+            src.start(0);
+            var osc = __ac.createOscillator();
+            osc.start(0);
+            window.__weak.buf = new WeakRef(buf);
+            window.__weak.src = new WeakRef(src);
+            window.__weak.osc = new WeakRef(osc);
+        })();
+        __ac.close();
+
+        // Also ensure OfflineAudioContext does not retain sources started after startRendering().
+        window.__off = new OfflineAudioContext(1, 16, 3000);
+        window.__offDone = false;
+        __off.startRendering().then(function() {
+            window.__offDone = true;
+            (function() {
+                var late = __off.createOscillator();
+                late.start(0);
+                window.__weak.late = new WeakRef(late);
+            })();
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+    rt.collect_garbage();
+    assert_eq!(eval(&mut rt, "window.__offDone"), "true");
+    assert_eq!(
+        eval(
+            &mut rt,
+            "[__ac.state, __weak.buf.deref() === undefined, __weak.src.deref() === undefined, __weak.osc.deref() === undefined, __weak.late.deref() === undefined].join('|')"
+        ),
+        "closed|true|true|true|true"
+    );
+}
