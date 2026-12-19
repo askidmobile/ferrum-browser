@@ -470,6 +470,94 @@ fn effect_animates_property(e: &Effect, prop: &str) -> bool {
         .any(|f| f.values.iter().any(|(k, _)| k == prop))
 }
 
+/// Returns `true` only when `target` (for `pseudo`) and every non-`display: none`
+/// descendant or pseudo-element in its affected subtree has `visibility: hidden`
+/// (CSS `visibility` is inherited and overridable by descendants/pseudo-elements,
+/// so hiding a parent alone does not guarantee its children are invisible).
+fn target_subtree_visibility_hidden(
+    rt: &JsRuntime,
+    target: NodeId,
+    pseudo: PseudoTarget,
+    style: &ComputedStyle,
+) -> bool {
+    match pseudo {
+        PseudoTarget::Before => {
+            return style
+                .before_block
+                .as_deref()
+                .map_or(style.visibility_hidden, |p| p.visibility_hidden);
+        }
+        PseudoTarget::After => {
+            return style.after_positioned.is_none()
+                && style
+                    .after_block
+                    .as_deref()
+                    .map_or(style.visibility_hidden, |p| p.visibility_hidden);
+        }
+        PseudoTarget::None => {}
+    }
+    if !style.visibility_hidden {
+        return false;
+    }
+    let has_visible_pseudo = |st: &ComputedStyle| -> bool {
+        st.after_positioned.is_some()
+            || st
+                .before_block
+                .as_deref()
+                .is_some_and(|p| p.display != ferrum_css::Display::None && !p.visibility_hidden)
+            || st
+                .after_block
+                .as_deref()
+                .is_some_and(|p| p.display != ferrum_css::Display::None && !p.visibility_hidden)
+    };
+    let is_slot_or_shadow_host = |nid: NodeId| -> bool {
+        rt.doc.shadow_root(nid).is_some()
+            || rt
+                .doc
+                .as_element(nid)
+                .is_some_and(|el| el.tag_name == "slot")
+    };
+    if has_visible_pseudo(style) || is_slot_or_shadow_host(target) {
+        return false;
+    }
+    let mut stack = Vec::new();
+    let mut child = rt.doc.nodes.get(target.0).and_then(|n| n.first_child);
+    while let Some(c) = child {
+        stack.push(c);
+        child = rt.doc.nodes.get(c.0).and_then(|n| n.next_sibling);
+    }
+    let mut visited = 0usize;
+    while let Some(nid) = stack.pop() {
+        visited += 1;
+        if visited > 256 {
+            return false;
+        }
+        let Some(node) = rt.doc.nodes.get(nid.0) else {
+            continue;
+        };
+        if matches!(node.kind, ferrum_html::NodeKind::Element(_)) {
+            let Some(st) = rt.view.styles.get(&nid) else {
+                return false;
+            };
+            if st.display == ferrum_css::Display::None {
+                continue;
+            }
+            if !st.visibility_hidden
+                || has_visible_pseudo(st)
+                || is_slot_or_shadow_host(nid)
+            {
+                return false;
+            }
+            let mut c = node.first_child;
+            while let Some(k) = c {
+                stack.push(k);
+                c = rt.doc.nodes.get(k.0).and_then(|n| n.next_sibling);
+            }
+        }
+    }
+    true
+}
+
 /// Returns `true` when an infinite CSS/WAAPI animation targets an element that is
 /// currently guaranteed invisible (`visibility: hidden`, `opacity: 0` on self or an
 /// ancestor) or outside `viewport ± 128px` so ticking it would waste layout/paint work.
@@ -509,18 +597,11 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
         }
     }
     // 1. Display / visibility / zero-opacity check (self and ancestors).
-    if style.display == ferrum_css::Display::None {
-        return true;
-    }
-    if style.visibility_hidden && !effect_animates_property(e, "visibility") {
-        return true;
-    }
-    if style.opacity <= 0.001 && !effect_animates_property(e, "opacity") {
-        return true;
-    }
     let mut anc = rt.doc.nodes[target.0].parent;
     let mut svg_root = None;
     let mut in_svg_defs = false;
+    let mut anc_display_none = false;
+    let mut anc_opacity_zero = false;
     let mut hops = 0usize;
     while let Some(p) = anc {
         if hops >= 256 {
@@ -536,13 +617,29 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
         }
         if let Some(ps) = rt.view.styles.get(&p) {
             if ps.display == ferrum_css::Display::None && !in_svg_defs {
-                return true;
+                anc_display_none = true;
             }
-            if ps.opacity <= 0.001 {
-                return true;
+            if ps.opacity <= 0.001 && !in_svg_defs {
+                anc_opacity_zero = true;
             }
         }
         anc = rt.doc.nodes.get(p.0).and_then(|n| n.parent);
+    }
+    // Elements inside `<svg><defs>` may be referenced from a visible `<svg>` via
+    // `<use href="#id">` or `url(#id)`: never cull them based on ancestor/host hiding.
+    if in_svg_defs {
+        return false;
+    }
+    if style.display == ferrum_css::Display::None || anc_display_none {
+        return true;
+    }
+    if (style.opacity <= 0.001 && !effect_animates_property(e, "opacity")) || anc_opacity_zero {
+        return true;
+    }
+    if !effect_animates_property(e, "visibility")
+        && target_subtree_visibility_hidden(rt, target, e.pseudo, style)
+    {
+        return true;
     }
     // 2. Offscreen viewport check (with generous ±128px margin).
     // Never offscreen-cull non-transform layout animations on the element itself
@@ -556,20 +653,7 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
     // For descendants inside an inline `<svg>` (e.g. `<circle>`, `<path>`, `<g>`),
     // `LayoutTree` only has a box for the outermost `<svg>` element — resolve to that
     // `<svg>` root so visible animated SVG spinners are never falsely culled!
-    let mut box_target = target;
-    if let Some(root) = svg_root {
-        // An element with an `id` inside `<defs>` may be referenced via
-        // `<use href="#id">` from another visible `<svg>`: never cull it.
-        if in_svg_defs
-            && rt
-                .doc
-                .as_element(target)
-                .is_some_and(|el| el.get_attr("id").is_some())
-        {
-            return false;
-        }
-        box_target = root;
-    }
+    let box_target = svg_root.unwrap_or(target);
     let axes = ferrum_layout::ScrollAxes {
         x: &rt.view.offsets_x,
         y: &rt.view.offsets,

@@ -1266,3 +1266,36 @@ fn queued_scroll_targets_wait_for_first_listener_microtask_checkpoint() {
     );
     app.shutdown();
 }
+
+#[test]
+fn visibility_hidden_parent_with_visible_child_is_not_culled() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;background:#ffffff;}
+        @keyframes fade { 0% { opacity: 1; } 50% { opacity: 0.1; } 100% { opacity: 1; } }
+        #parent{width:100px;height:100px;visibility:hidden;
+                animation:fade 160ms linear infinite;}
+        #child{width:80px;height:80px;visibility:visible;background:rgb(255,0,0);}
+    </style></head><body>
+        <div id="parent"><div id="child"></div></div>
+    </body></html>"#;
+    let (mut app, mut win, vp) = open_isolated(html, 200, 140);
+    app.set_reduced_motion(ReducedMotionPreference::Off);
+    let mut fonts = FontSystem::new();
+    let mut p1 = Painter::new(200, 140);
+    let mut p2 = Painter::new(200, 140);
+    app.tick(&mut win);
+    app.cur_tab_mut().ensure_layout(&mut fonts);
+    app.cur_tab_mut().paint(&mut p1, &mut fonts, vp, false);
+
+    std::thread::sleep(Duration::from_millis(65));
+    app.tick(&mut win);
+    app.cur_tab_mut().ensure_layout(&mut fonts);
+    app.cur_tab_mut().paint(&mut p2, &mut fonts, vp, false);
+
+    assert_ne!(
+        p1.pixels[40 * 200 + 40],
+        p2.pixels[40 * 200 + 40],
+        "visibility:hidden parent with a visibility:visible descendant must NOT be culled"
+    );
+    app.shutdown();
+}
