@@ -152,10 +152,15 @@ struct PendingRender {
     ended_sources: Vec<(f64, ObjId)>,
 }
 
-struct PendingCompleteEvent {
+enum AudioEventKind {
+    StateChange,
+    Complete { buffer: ObjId },
+}
+
+struct PendingAudioEvent {
     id: u64,
     ctx: ObjId,
-    buffer: ObjId,
+    kind: AudioEventKind,
 }
 
 #[derive(Default)]
@@ -166,14 +171,14 @@ pub(crate) struct State {
     params: HashMap<ObjId, AudioParamData>,
     pending_renders: VecDeque<PendingRender>,
     active_renders: Vec<PendingRender>,
-    pending_complete_events: VecDeque<PendingCompleteEvent>,
-    active_complete_events: Vec<PendingCompleteEvent>,
-    next_complete_id: u64,
+    pending_events: VecDeque<PendingAudioEvent>,
+    active_events: Vec<PendingAudioEvent>,
+    next_event_id: u64,
 }
 
 impl State {
     pub(crate) fn busy(&self) -> bool {
-        !self.pending_complete_events.is_empty()
+        !self.pending_events.is_empty()
     }
 
     pub(crate) fn trace(&self, mut mark: impl FnMut(ObjId)) {
@@ -185,13 +190,11 @@ impl State {
                 mark(src_id);
             }
         }
-        for ev in self
-            .pending_complete_events
-            .iter()
-            .chain(self.active_complete_events.iter())
-        {
+        for ev in self.pending_events.iter().chain(self.active_events.iter()) {
             mark(ev.ctx);
-            mark(ev.buffer);
+            if let AudioEventKind::Complete { buffer } = ev.kind {
+                mark(buffer);
+            }
         }
     }
 
@@ -1472,6 +1475,18 @@ fn disconnect_all_outputs(rt: &mut JsRuntime, src_id: ObjId) {
     }
 }
 
+fn queue_audio_event(rt: &mut JsRuntime, ctx: ObjId, kind: AudioEventKind) {
+    let ctx_realm = rt.heap.get(ctx.0).map_or(0, |o| o.realm);
+    if ctx_realm != 0 && !rt.realms.is_active(ctx_realm) {
+        return;
+    }
+    rt.web_audio.next_event_id = rt.web_audio.next_event_id.wrapping_add(1);
+    let id = rt.web_audio.next_event_id;
+    rt.web_audio
+        .pending_events
+        .push_back(PendingAudioEvent { id, ctx, kind });
+}
+
 fn finish_offline_render(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
     let Some(render) = rt.web_audio.pending_renders.pop_front() else {
         return Ok(JsVal::Undefined);
@@ -1489,10 +1504,17 @@ fn finish_offline_render(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<Js
         return Ok(JsVal::Undefined);
     }
     // Keep `ctx`, `buffer`, `promise`, and `ended_sources` GC-rooted across all
-    // JS `onended` / `oncomplete` callbacks triggered below.
+    // JS `onstatechange` / `onended` / `oncomplete` callbacks triggered below.
     rt.web_audio.active_renders.push(render);
 
     rt.with_realm(ctx_realm, |rt| {
+        // Dispatch `statechange` for the transition into `"running"` while
+        // `ctx.state` is still `"running"`, in the context's owning Realm.
+        if ctx_realm == 0 || rt.realms.is_active(ctx_realm) {
+            let ev = crate::events::create(rt, "statechange", true);
+            crate::events::dispatch(rt, ctx, ev);
+        }
+
         for (ended_time, src_id) in ended_sources {
             if ctx_realm != 0 && !rt.realms.is_active(ctx_realm) {
                 break;
@@ -1513,18 +1535,11 @@ fn finish_offline_render(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<Js
         }
         if ctx_realm == 0 || rt.realms.is_active(ctx_realm) {
             // Per W3C Web Audio `startRendering()`, settle the returned Promise
-            // first and queue a separate task to dispatch the `complete` event
-            // so promise continuations / `await` handlers run before `complete`.
+            // first and queue separate tasks for the `"closed"` `statechange`
+            // event and the `complete` (`OfflineAudioCompletionEvent`) event.
             rt.settle_promise(promise, JsVal::Object(buffer), false);
-            rt.web_audio.next_complete_id = rt.web_audio.next_complete_id.wrapping_add(1);
-            let complete_id = rt.web_audio.next_complete_id;
-            rt.web_audio
-                .pending_complete_events
-                .push_back(PendingCompleteEvent {
-                    id: complete_id,
-                    ctx,
-                    buffer,
-                });
+            queue_audio_event(rt, ctx, AudioEventKind::StateChange);
+            queue_audio_event(rt, ctx, AudioEventKind::Complete { buffer });
         }
     });
     rt.web_audio.active_renders.retain(|r| r.promise != promise);
@@ -1532,38 +1547,52 @@ fn finish_offline_render(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<Js
 }
 
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
-    if rt.web_audio.pending_complete_events.is_empty() {
+    if rt.web_audio.pending_events.is_empty() {
         return false;
     }
-    let count = rt.web_audio.pending_complete_events.len().min(256);
+    let count = rt.web_audio.pending_events.len().min(256);
     let mut ran = false;
     for _ in 0..count {
-        let Some(item) = rt.web_audio.pending_complete_events.pop_front() else {
+        let Some(item) = rt.web_audio.pending_events.pop_front() else {
             break;
         };
         let ev_id = item.id;
         let ctx = item.ctx;
-        let buffer = item.buffer;
+        let kind = match item.kind {
+            AudioEventKind::StateChange => AudioEventKind::StateChange,
+            AudioEventKind::Complete { buffer } => AudioEventKind::Complete { buffer },
+        };
         let ctx_realm = rt.heap.get(ctx.0).map_or(0, |o| o.realm);
         if ctx_realm != 0 && !rt.realms.is_active(ctx_realm) {
             continue;
         }
         ran = true;
-        rt.web_audio.active_complete_events.push(item);
+        rt.web_audio.active_events.push(item);
         rt.with_realm(ctx_realm, |rt| {
-            let ev = crate::events::create_as(rt, "OfflineAudioCompletionEvent", "complete", true);
-            if let Some(&proto) = rt.dom_interfaces.get("OfflineAudioCompletionEvent") {
-                rt.heap[ev.0].proto = Some(proto);
+            match kind {
+                AudioEventKind::StateChange => {
+                    let ev = crate::events::create(rt, "statechange", true);
+                    crate::events::dispatch(rt, ctx, ev);
+                }
+                AudioEventKind::Complete { buffer } => {
+                    let ev = crate::events::create_as(
+                        rt,
+                        "OfflineAudioCompletionEvent",
+                        "complete",
+                        true,
+                    );
+                    if let Some(&proto) = rt.dom_interfaces.get("OfflineAudioCompletionEvent") {
+                        rt.heap[ev.0].proto = Some(proto);
+                    }
+                    let mut slot = PropSlot::data(JsVal::Object(buffer));
+                    slot.writable = false;
+                    rt.heap[ev.0].put("renderedBuffer", slot);
+                    crate::events::dispatch(rt, ctx, ev);
+                }
             }
-            let mut slot = PropSlot::data(JsVal::Object(buffer));
-            slot.writable = false;
-            rt.heap[ev.0].put("renderedBuffer", slot);
-            crate::events::dispatch(rt, ctx, ev);
             rt.drain_microtasks();
         });
-        rt.web_audio
-            .active_complete_events
-            .retain(|e| e.id != ev_id);
+        rt.web_audio.active_events.retain(|e| e.id != ev_id);
     }
     ran
 }
@@ -2643,7 +2672,15 @@ pub(super) fn install(rt: &mut JsRuntime) {
             let err = rt.throw_str("TypeError: Illegal invocation");
             return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
         };
-        rt.web_audio.contexts.get_mut(&id).unwrap().state = "running";
+        let prev = rt.web_audio.contexts[&id].state;
+        if prev == "closed" {
+            let err = throw_dom_exception(rt, 11, "InvalidStateError");
+            return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
+        }
+        if prev != "running" {
+            rt.web_audio.contexts.get_mut(&id).unwrap().state = "running";
+            queue_audio_event(rt, id, AudioEventKind::StateChange);
+        }
         Ok(JsVal::Object(
             rt.create_promise(PromiseState::Fulfilled(JsVal::Undefined)),
         ))
@@ -2653,7 +2690,15 @@ pub(super) fn install(rt: &mut JsRuntime) {
             let err = rt.throw_str("TypeError: Illegal invocation");
             return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
         };
-        rt.web_audio.contexts.get_mut(&id).unwrap().state = "suspended";
+        let prev = rt.web_audio.contexts[&id].state;
+        if prev == "closed" {
+            let err = throw_dom_exception(rt, 11, "InvalidStateError");
+            return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
+        }
+        if prev != "suspended" {
+            rt.web_audio.contexts.get_mut(&id).unwrap().state = "suspended";
+            queue_audio_event(rt, id, AudioEventKind::StateChange);
+        }
         Ok(JsVal::Object(
             rt.create_promise(PromiseState::Fulfilled(JsVal::Undefined)),
         ))
@@ -2663,9 +2708,13 @@ pub(super) fn install(rt: &mut JsRuntime) {
             let err = rt.throw_str("TypeError: Illegal invocation");
             return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
         };
+        let prev = rt.web_audio.contexts[&id].state;
         let ctx = rt.web_audio.contexts.get_mut(&id).unwrap();
         ctx.state = "closed";
         ctx.scheduled_sources.clear();
+        if prev != "closed" {
+            queue_audio_event(rt, id, AudioEventKind::StateChange);
+        }
         Ok(JsVal::Object(
             rt.create_promise(PromiseState::Fulfilled(JsVal::Undefined)),
         ))
@@ -2765,6 +2814,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
                     ctx.state = "closed";
                     ctx.scheduled_sources.clear();
                 }
+                queue_audio_event(rt, id, AudioEventKind::StateChange);
                 return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
             }
         };

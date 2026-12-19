@@ -2558,3 +2558,150 @@ fn offline_audio_loop_bounds_reset_when_loop_end_unset_or_invalid() {
         "1,2,3,4,1,2|1,2,3,4,1,2|1,2,3,4,1,2|1,2,1,2,1,2|1,2,3,4,2,3"
     );
 }
+
+#[test]
+fn offline_audio_cancel_and_hold_equal_time_and_statechange_events() {
+    let mut rt = page("https://audio.example/r21");
+    eval(
+        &mut rt,
+        r#"
+        window.__r21 = {};
+        function renderGain(setup) {
+            var ctx = new OfflineAudioContext(1, 3000, 3000);
+            var buf = ctx.createBuffer(1, 3000, 3000);
+            buf.getChannelData(0).fill(1.0);
+            var src = ctx.createBufferSource();
+            src.buffer = buf;
+            var g = ctx.createGain();
+            setup(g.gain);
+            src.connect(g).connect(ctx.destination);
+            src.start(0);
+            return ctx.startRendering().then(function(out) {
+                var d = out.getChannelData(0);
+                // Probe t=0.25s (750), t=0.5s (1500), t=0.75s (2250), t=0.9s (2700)
+                return [d[750], d[1500], d[2250], d[2700]]
+                    .map(x => Math.round(x * 100) / 100)
+                    .join(',');
+            });
+        }
+
+        // 1. cancelAndHoldAtTime(0.5) preserves equal-time events and cancels only > 0.5:
+        //  a) setValueAtTime(2, 0.5) + cancelAndHoldAtTime(0.5) => [1, 2, 2, 2]
+        //  b) setValueAtTime(2, 0.5) + setValueAtTime(9, 0.8) + cancelAndHoldAtTime(0.5) => [1, 2, 2, 2]
+        //  c) setTargetAtTime(5, 0.5, 0.1) + cancelAndHoldAtTime(0.5) => holds 1 (does not decay)
+        //  d) setTargetAtTime(5, 0.5, 0) + cancelAndHoldAtTime(0.5) => instant jump to 5, held
+        //  e) setValueCurveAtTime([2, 6], 0.5, 0.5) + cancelAndHoldAtTime(0.5) => holds 2
+        //  f) setValueAtTime(2, 0.5) + linearRamp(6, 1.0) + cancelAndHoldAtTime(0.5) => holds 2
+        Promise.all([
+            renderGain(p => { p.value = 1; p.setValueAtTime(2, 0.5); p.cancelAndHoldAtTime(0.5); }),
+            renderGain(p => { p.value = 1; p.setValueAtTime(2, 0.5); p.setValueAtTime(9, 0.8); p.cancelAndHoldAtTime(0.5); }),
+            renderGain(p => { p.value = 1; p.setTargetAtTime(5, 0.5, 0.1); p.cancelAndHoldAtTime(0.5); }),
+            renderGain(p => { p.value = 1; p.setTargetAtTime(5, 0.5, 0); p.cancelAndHoldAtTime(0.5); }),
+            renderGain(p => { p.value = 1; p.setValueCurveAtTime([2, 6], 0.5, 0.5); p.cancelAndHoldAtTime(0.5); }),
+            renderGain(p => { p.value = 1; p.setValueAtTime(2, 0.5); p.linearRampToValueAtTime(6, 1.0); p.cancelAndHoldAtTime(0.5); })
+        ]).then(function(res) {
+            window.__r21.cancelHold = res.join('|');
+        });
+
+        // 2. OfflineAudioContext fires `statechange` (`onstatechange` + listener) for
+        //    `running` and `closed` transitions, in order, with `complete` afterwards.
+        var off = new OfflineAudioContext(1, 64, 3000);
+        var offLog = [];
+        off.onstatechange = function(e) {
+            offLog.push('on:' + off.state + ':' + (e instanceof Event) + ':' + e.type + ':' + e.isTrusted);
+        };
+        off.addEventListener('statechange', function(e) {
+            offLog.push('el:' + off.state);
+        });
+        off.oncomplete = function() {
+            offLog.push('complete:' + off.state);
+        };
+        var pOff = off.startRendering();
+        window.__r21.syncAfterStart = off.state + '|' + offLog.length;
+        pOff.then(function() {
+            offLog.push('resolved:' + off.state);
+        });
+
+        // 3. Cross-realm iframe OfflineAudioContext dispatches `statechange` with child realm Event.
+        var ifr = document.createElement('iframe');
+        document.body.appendChild(ifr);
+        var cw = ifr.contentWindow;
+        var childOff = new cw.OfflineAudioContext(1, 32, 3000);
+        var childStates = [];
+        childOff.onstatechange = function(e) {
+            childStates.push(childOff.state + ':' + (e instanceof cw.Event) + ':' + !(e instanceof Event));
+        };
+        childOff.startRendering();
+
+        // 4. Realtime AudioContext resume/suspend/close queue `statechange` and reject post-close.
+        var ac = new AudioContext();
+        var acStates = [];
+        ac.onstatechange = function() { acStates.push(ac.state); };
+        ac.resume();
+        window.__r21.acSync = ac.state + '|' + acStates.length;
+        window.__r21.ac = ac;
+        window.__r21.acStates = acStates;
+        window.__r21.offLog = offLog;
+        window.__r21.childStates = childStates;
+        "#,
+    );
+    rt.drain_microtasks();
+    rt.tick_timers_and_raf();
+
+    assert_eq!(
+        eval(&mut rt, "window.__r21.cancelHold"),
+        "1,2,2,2|1,2,2,2|1,1,1,1|1,5,5,5|1,2,2,2|1,2,2,2"
+    );
+    assert_eq!(eval(&mut rt, "window.__r21.syncAfterStart"), "running|0");
+    assert_eq!(
+        eval(&mut rt, "window.__r21.offLog.join('|')"),
+        "on:running:true:statechange:true|el:running|resolved:closed|on:closed:true:statechange:true|el:closed|complete:closed"
+    );
+    assert_eq!(
+        eval(&mut rt, "window.__r21.childStates.join('|')"),
+        "running:true:true|closed:true:true"
+    );
+    assert_eq!(eval(&mut rt, "window.__r21.acSync"), "running|0");
+    assert_eq!(eval(&mut rt, "window.__r21.acStates.join(',')"), "running");
+
+    // Step through suspend -> close -> redundant close + post-close resume/suspend rejections.
+    eval(
+        &mut rt,
+        r#"
+        window.__r21.ac.suspend();
+        "#,
+    );
+    rt.tick_timers_and_raf();
+    eval(
+        &mut rt,
+        r#"
+        window.__r21.ac.close();
+        "#,
+    );
+    rt.tick_timers_and_raf();
+    eval(
+        &mut rt,
+        r#"
+        window.__r21.postClose = [];
+        window.__r21.ac.close().then(() => window.__r21.postClose.push('close2:ok'));
+        window.__r21.ac.resume().then(
+            () => window.__r21.postClose.push('resume:ok'),
+            e => window.__r21.postClose.push('resume:' + e.name)
+        );
+        window.__r21.ac.suspend().then(
+            () => window.__r21.postClose.push('suspend:ok'),
+            e => window.__r21.postClose.push('suspend:' + e.name)
+        );
+        "#,
+    );
+    rt.drain_microtasks();
+    rt.tick_timers_and_raf();
+    assert_eq!(
+        eval(&mut rt, "window.__r21.acStates.join(',')"),
+        "running,suspended,closed"
+    );
+    assert_eq!(
+        eval(&mut rt, "window.__r21.postClose.join('|')"),
+        "close2:ok|resume:InvalidStateError|suspend:InvalidStateError"
+    );
+}

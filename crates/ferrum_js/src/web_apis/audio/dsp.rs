@@ -227,54 +227,63 @@ pub(super) fn eval_param_events(base_value: f64, events: &[ParamEvent], t: f64) 
 }
 
 /// Applies W3C Web Audio `AudioParam.cancelAndHoldAtTime(cancelTime)`,
-/// preserving any ramp or value curve segment active before `cancel_time`
-/// by truncating it at `cancel_time` and holding the computed value thereafter.
+/// preserving all events at or before `cancel_time` and truncating any
+/// in-progress ramp, target approach, or value curve at `cancel_time`.
 pub(super) fn cancel_and_hold(base_value: f64, events: &mut Vec<ParamEvent>, cancel_time: f64) {
-    let first_at_or_after = events
-        .iter()
-        .position(|ev| ev.time() >= cancel_time);
+    // Per W3C `#dom-audioparam-cancelandholdattime`, events at `t == cancel_time`
+    // are kept; only events strictly after `cancel_time` are cancelled.
+    let first_after = events.iter().position(|ev| ev.time() > cancel_time);
 
-    let interrupted_ramp = first_at_or_after.and_then(|idx| match &events[idx] {
-        ParamEvent::LinearRamp { end_time, .. } if *end_time > cancel_time => Some((idx, false)),
-        ParamEvent::ExponentialRamp { end_time, .. } if *end_time > cancel_time => {
-            Some((idx, true))
-        }
+    let interrupted_ramp = first_after.and_then(|idx| match &events[idx] {
+        ParamEvent::LinearRamp { .. } => Some((idx, false)),
+        ParamEvent::ExponentialRamp { .. } => Some((idx, true)),
         _ => None,
     });
 
-    // Compute held value from events strictly before `cancel_time` plus any
-    // ramp spanning across `cancel_time` (or ending exactly at `cancel_time`).
-    let eval_end = match first_at_or_after {
-        Some(idx) if events[idx].is_ramp() => idx + 1,
-        Some(idx) => idx,
-        None => events.len(),
+    // Compute the held value at `cancel_time` from all events at or before
+    // `cancel_time` plus any ramp spanning across `cancel_time`.
+    let eval_end = match (first_after, interrupted_ramp) {
+        (Some(idx), Some(_)) => idx + 1,
+        (Some(idx), None) => idx,
+        (None, _) => events.len(),
     };
     let held = eval_param_events(base_value, &events[..eval_end], cancel_time);
 
-    // Keep events strictly before `cancel_time` (plus any ramp ending exactly at `cancel_time`).
-    let keep_len = match first_at_or_after {
-        Some(idx) if events[idx].is_ramp() && events[idx].time() == cancel_time => idx + 1,
-        Some(idx) => idx,
-        None => events.len(),
-    };
+    // Retain all events with `time <= cancel_time` and discard strictly later ones.
+    let keep_len = first_after.unwrap_or(events.len());
     events.truncate(keep_len);
 
-    // If a SetValueCurve started before `cancel_time` and spans past `cancel_time`,
-    // record `cancel_time` on the curve so original breakpoints and timing before
-    // `cancel_time` remain exact without resampling.
+    // If a SetValueCurve started at or before `cancel_time` and spans past it,
+    // record `cancel_time` on the curve so earlier breakpoints remain exact
+    // while samples at/after `cancel_time` hold the cancelled value.
     if let Some(ParamEvent::SetValueCurve {
         start_time,
         duration,
         cancel_time: curve_cancel,
         ..
     }) = events.last_mut()
-        && *start_time < cancel_time
+        && *start_time <= cancel_time
         && *start_time + *duration > cancel_time
     {
         *curve_cancel = Some(curve_cancel.map_or(cancel_time, |prev| prev.min(cancel_time)));
     }
 
-    if let Some((_, is_exp)) = interrupted_ramp {
+    let prev_end_time = events.last().map_or(0.0, |ev| match ev {
+        ParamEvent::SetValueCurve {
+            start_time,
+            duration,
+            cancel_time: cc,
+            ..
+        } => {
+            let full_end = *start_time + *duration;
+            cc.map_or(full_end, |c| c.min(full_end))
+        }
+        other => other.time(),
+    });
+    let ramp_in_progress = interrupted_ramp.is_some()
+        && (events.is_empty() || prev_end_time < cancel_time);
+
+    if ramp_in_progress && let Some((_, is_exp)) = interrupted_ramp {
         if is_exp && held != 0.0 {
             events.push(ParamEvent::ExponentialRamp {
                 end_time: cancel_time,
@@ -286,10 +295,12 @@ pub(super) fn cancel_and_hold(base_value: f64, events: &mut Vec<ParamEvent>, can
                 value: held,
             });
         }
-    } else if !events
-        .last()
-        .is_some_and(|ev| ev.is_ramp() && ev.time() == cancel_time)
-    {
+    } else if !events.last().is_some_and(|ev| {
+        matches!(
+            ev,
+            ParamEvent::SetValue { time, .. } if *time == cancel_time
+        ) || (ev.is_ramp() && ev.time() == cancel_time)
+    }) {
         events.push(ParamEvent::SetValue {
             time: cancel_time,
             value: held,
