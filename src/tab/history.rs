@@ -163,14 +163,7 @@ impl Tab {
         let pending_frag_scroll = js.take_pending_fragment_scroll();
         if changes.is_empty() {
             if let Some(frag) = pending_frag_scroll {
-                self.scroll_to_fragment(&frag);
-                if let Some(js) = &mut self.js {
-                    let pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
-                    if js.scroll_pos != pos {
-                        js.scroll_pos = pos;
-                        view::notify(js, None);
-                    }
-                }
+                self.apply_fragment_scroll(frag);
             }
             return false;
         }
@@ -196,20 +189,37 @@ impl Tab {
             }
         }
         if let Some(frag) = last_fragment_scroll.or(pending_frag_scroll) {
-            self.scroll_to_fragment(&frag);
-            if let Some(js) = &mut self.js {
-                let pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
-                if js.scroll_pos != pos {
-                    js.scroll_pos = pos;
-                    view::notify(js, None);
-                }
-            }
+            self.apply_fragment_scroll(frag);
         }
         if had_fragment {
             self.needs_style_and_layout = true;
         }
         self.needs_repaint = true;
         true
+    }
+
+    fn apply_fragment_scroll(&mut self, frag: String) {
+        if frag.is_empty() {
+            self.pending_fragment = None;
+            self.scroll_to_fragment("");
+        } else {
+            let scrolled = self.scroll_to_fragment(&frag);
+            if !scrolled || self.needs_style_and_layout {
+                self.pending_fragment = Some(frag);
+            } else {
+                self.pending_fragment = None;
+            }
+            if !scrolled {
+                return;
+            }
+        }
+        if let Some(js) = &mut self.js {
+            let pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
+            if js.scroll_pos != pos {
+                js.scroll_pos = pos;
+                view::notify(js, None);
+            }
+        }
     }
     pub(super) fn back_is_same_document(&self) -> bool {
         self.js.is_some()

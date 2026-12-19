@@ -775,16 +775,28 @@ fn same_origin_content_window_location_proxies_child_and_enforces_sop() {
             "<!doctype html><p>cross-origin</p>",
         )
     });
-    let (base, srv) = server(4, move |req| {
+    let (base, srv) = server(7, move |req| {
         let html = match req.split_whitespace().nth(1).unwrap() {
             "/" => format!(
                 r#"<!doctype html>
                 <iframe id="frame" src="/child-page?x=1#init"></iframe>
                 <iframe id="other" src="{other}/secret#topsecret"></iframe>
+                <iframe id="scriptless" sandbox="allow-same-origin" src="/scriptless-1"></iframe>
                 <script>
                   var f = document.getElementById('frame');
                   var o = document.getElementById('other');
-                  var audit = [], savedLoc = null, childNavDone = false;
+                  var s = document.getElementById('scriptless');
+                  var audit = [], savedLoc = null, childNavDone = false, otherNavDone = false, scriptlessNavDone = false;
+                  o.onload = () => {{
+                    if (o.contentDocument && o.contentDocument.body && o.contentDocument.body.textContent === 'cross-dest') {{
+                      otherNavDone = true;
+                    }}
+                  }};
+                  s.onload = () => {{
+                    if (s.contentDocument && s.contentDocument.body && s.contentDocument.body.textContent === 'scriptless-2') {{
+                      scriptlessNavDone = true;
+                    }}
+                  }};
                   f.onload = () => {{
                     if (!savedLoc) {{
                       const loc = f.contentWindow.location;
@@ -796,8 +808,28 @@ fn same_origin_content_window_location_proxies_child_and_enforces_sop() {
                         loc.pathname,
                         loc.search,
                         loc.hash,
-                        String(loc).endsWith('/child-page?x=1#init')
+                        String(loc).endsWith('/child-page?x=1#init'),
+                        Object.keys(loc).includes('href'),
+                        Reflect.ownKeys(loc).includes('replace'),
+                        Object.getOwnPropertyDescriptor(loc, 'href').value.endsWith('/child-page?x=1#init'),
+                        Reflect.defineProperty(loc, 'href', {{ value: 'x', configurable: false, writable: false }}),
+                        Reflect.deleteProperty(loc, 'href'),
+                        Object.getPrototypeOf(loc) === Object.prototype,
+                        Reflect.setPrototypeOf(loc, {{}}),
+                        Reflect.preventExtensions(loc)
                       );
+                      // Checked ToString must propagate Symbol TypeError and custom throwing toString().
+                      const bad = {{ toString() {{ throw new RangeError('boom'); }} }};
+                      const convErrs = [];
+                      for (const fn of [
+                        () => {{ loc.hash = Symbol('s'); }},
+                        () => loc.assign(bad),
+                        () => loc.replace(Symbol('s')),
+                        () => {{ f.contentWindow.location = bad; }},
+                      ]) {{
+                        try {{ fn(); convErrs.push('ok'); }} catch (e) {{ convErrs.push(e.name); }}
+                      }}
+                      audit.push(convErrs.join(','));
                       loc.hash = '#updated';
                       audit.push(loc.hash, window.location.hash);
                       loc.assign('#assigned');
@@ -818,6 +850,9 @@ fn same_origin_content_window_location_proxies_child_and_enforces_sop() {
                 </script>"#
                 .to_owned(),
             "/child-next" => "<!doctype html><p>child-2</p>".to_owned(),
+            "/scriptless-1" => "<!doctype html><p>scriptless-1</p>".to_owned(),
+            "/scriptless-2" => "<!doctype html><p>scriptless-2</p>".to_owned(),
+            "/cross-dest" => "<!doctype html><body>cross-dest</body>".to_owned(),
             _ => return response("204 No Content", "", ""),
         };
         response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", &html)
@@ -827,18 +862,52 @@ fn same_origin_content_window_location_proxies_child_and_enforces_sop() {
     other_srv.join().unwrap();
     assert_eq!(
         p.eval("audit.join('|')"),
-        "true|true|true|/child-page|?x=1|#init|true|#updated||#assigned|#replaced|true"
+        "true|true|true|/child-page|?x=1|#init|true|true|true|true|false|false|true|false|false|TypeError,RangeError,TypeError,RangeError|#updated||#assigned|#replaced|true"
     );
     assert_eq!(p.eval("location.hash"), "");
-    assert_eq!(p.eval("typeof o.contentWindow.location"), "undefined");
     p.eval("var childHashSummary = ''; requestAnimationFrame(() => { childHashSummary = f.contentWindow.childHashes.join(','); });");
     p.tick();
     assert_eq!(p.eval("childHashSummary"), "updated,assigned,replaced");
 
+    // HTML §7.7.4 cross-origin Location checks on `other.contentWindow.location`:
+    // reads/component writes/reflection/javascript: throw SecurityError, proto is null,
+    // while `replace('/cross-dest')` is permitted cross-origin and navigates the iframe!
+    assert_eq!(
+        p.eval(
+            r#"(() => {
+            const oloc = o.contentWindow.location;
+            const errs = [];
+            for (const fn of [
+              () => oloc.href,
+              () => oloc.hash,
+              () => oloc.toString(),
+              () => oloc.assign,
+              () => oloc.reload,
+              () => { oloc.hash = '#nope'; },
+              () => Object.keys(oloc),
+              () => Reflect.ownKeys(oloc),
+              () => Object.getOwnPropertyDescriptor(oloc, 'href'),
+              () => Object.defineProperty(oloc, 'x', { value: 1 }),
+              () => { delete oloc.href; },
+              () => Object.setPrototypeOf(oloc, {}),
+              () => Object.preventExtensions(oloc),
+              () => { oloc.href = 'javascript:1'; },
+              () => oloc.replace('javascript:1'),
+            ]) {
+              try { fn(); errs.push('ok'); } catch (e) { errs.push(e.name); }
+            }
+            return errs.every(n => n === 'SecurityError') + '|' + (Object.getPrototypeOf(oloc) === null) + '|' + typeof oloc.replace;
+            })()"#
+        ),
+        "true|true|function"
+    );
+    p.eval("o.contentWindow.location.replace('/cross-dest')");
+    p.eval("s.contentWindow.location.href = '/scriptless-2'");
+
     // Navigate the child iframe via `contentWindow.location = '/child-next'` (parent stays at '/').
     p.eval("requestAnimationFrame(() => { f.contentWindow.location = '/child-next'; })");
     let start = Instant::now();
-    while p.eval("childNavDone") != "true" {
+    while p.eval("childNavDone && otherNavDone && scriptlessNavDone") != "true" {
         p.app.tick(&mut p.win);
         p.app.render_and_present(&mut p.win);
         assert!(start.elapsed() < Duration::from_secs(6), "child location navigation stalled");
@@ -848,26 +917,128 @@ fn same_origin_content_window_location_proxies_child_and_enforces_sop() {
     assert_eq!(p.eval("location.pathname"), "/");
     assert_eq!(p.eval("f.contentWindow.location.pathname"), "/child-next");
     assert_eq!(p.eval("audit[audit.length - 1]"), "nav:/child-next");
+    assert_eq!(p.eval("o.contentWindow.location.pathname"), "/cross-dest");
+    assert_eq!(p.eval("s.contentWindow.location.pathname"), "/scriptless-2");
 
-    // Restricting the iframe to an opaque sandbox must immediately revoke retained `Location` access.
+    // Restricting the iframe to an opaque sandbox must immediately revoke retained `Location` reads/reflection.
     p.eval("f.setAttribute('sandbox', 'allow-scripts')");
     p.tick();
     assert_eq!(
         p.eval(
-            r#"
+            r#"(() => {
             const errs = [];
             for (const fn of [
               () => savedLoc.href,
               () => { savedLoc.hash = '#nope'; },
-              () => savedLoc.assign('#nope'),
-              () => savedLoc.replace('#nope'),
-              () => savedLoc.reload(),
+              () => savedLoc.assign,
+              () => savedLoc.reload,
+              () => Object.keys(savedLoc),
+              () => Object.getOwnPropertyDescriptor(savedLoc, 'href'),
+              () => { savedLoc.href = 'javascript:1'; },
             ]) {
               try { fn(); errs.push('ok'); } catch (e) { errs.push(e.name); }
             }
-            errs.join(',') + '|' + typeof f.contentWindow.location
+            return errs.every(n => n === 'SecurityError') + '|' + (Object.getPrototypeOf(savedLoc) === null) + '|' + typeof savedLoc.replace;
+            })()"#
+        ),
+        "true|true|function"
+    );
+
+    // Detaching an iframe synchronously (`remove()`) before `discover_frames()` must immediately
+    // transition its retained `Location` to `Detached` (returning "" instead of stale `mirror.url`).
+    assert_eq!(
+        p.eval(
+            r#"
+            const oSaved = o.contentWindow.location;
+            const before = oSaved.pathname;
+            o.remove();
+            before + '|' + oSaved.href
             "#
         ),
-        "SecurityError,SecurityError,SecurityError,SecurityError,SecurityError|undefined"
+        "/cross-dest|"
     );
+}
+
+#[test]
+fn sibling_same_origin_iframes_and_interactive_parent_click_respect_microtasks() {
+    let (base, srv) = server(4, |req| {
+        let html = match req.split_whitespace().nth(1).unwrap() {
+            "/" => r#"<!doctype html><body style="margin:0">
+            <button id="start" style="display:block;width:160px;height:48px">Start</button>
+            <iframe id="frameA" src="/child-a" style="width:120px;height:60px"></iframe>
+            <iframe id="frameB" src="/child-b" style="width:120px;height:60px"></iframe>
+            <script>
+              var aReady = false, aSteps = 0, bSaw = '', clickOk = false;
+              function markA(steps) { aSteps = steps; aReady = true; }
+              function reportB(val) { bSaw = val; }
+              document.getElementById('start').addEventListener('click', () => {
+                const a = document.getElementById('frameA').contentWindow;
+                const b = document.getElementById('frameB').contentWindow;
+                clickOk = typeof a.startChain === 'function' && typeof b.scheduleCheck === 'function';
+                a.startChain();
+                b.scheduleCheck();
+              });
+            </script></body>"#,
+            "/child-a" => r#"<!doctype html><script>
+              function busyWait(ms) {
+                const end = performance.now() + ms;
+                while (performance.now() < end) {}
+              }
+              function startChain() {
+                let p = Promise.resolve();
+                for (let i = 0; i < 10; i++) {
+                  p = p.then(() => busyWait(2.5));
+                }
+                p.then(() => parent.markA(10));
+              }
+            </script>"#,
+            "/child-b" => r#"<!doctype html><script>
+              function scheduleCheck() {
+                setTimeout(() => {
+                  parent.reportB(parent.aReady + ':' + parent.aSteps);
+                }, 0);
+              }
+            </script>"#,
+            _ => return response("204 No Content", "", ""),
+        };
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+    let mut p = Page::open(&base);
+    srv.join().unwrap();
+    p.tick();
+
+    // Perform a real interactive user click on the parent's #start button.
+    let (x, y) = {
+        let tab = p.app.cur_tab();
+        let id = tab.doc().unwrap().get_element_by_id("start").unwrap();
+        let rect = tab.layout.as_ref().unwrap().node_bounds[&id];
+        let vp = p.app.chrome_layout.webpage_viewport;
+        (vp.x + rect.x + 40., vp.y + rect.y + 20.)
+    };
+    let modifiers = Modifiers::default();
+    for ev in [
+        WindowEvent::MouseDown {
+            button: MouseButton::Left,
+            x,
+            y,
+            modifiers,
+        },
+        WindowEvent::MouseUp {
+            button: MouseButton::Left,
+            x,
+            y,
+            modifiers,
+        },
+    ] {
+        p.app.handle_event(ev, &mut p.win);
+    }
+
+    let start = Instant::now();
+    while p.eval("bSaw").is_empty() {
+        p.app.tick(&mut p.win);
+        p.app.render_and_present(&mut p.win);
+        assert!(start.elapsed() < Duration::from_secs(6), "sibling microtask test stalled");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(p.eval("clickOk + '|' + bSaw"), "true|true:10");
 }

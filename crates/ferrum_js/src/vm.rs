@@ -822,6 +822,11 @@ impl JsRuntime {
         self.realms.owns_frame(frame)
     }
 
+    /// Returns `true` if the `<iframe>` node is currently restricted from same-origin access.
+    pub fn is_restricted_iframe_node(&self, frame: NodeId) -> bool {
+        crate::realms::is_restricted_iframe(self, frame)
+    }
+
     /// Returns `(sub_doc, live_generation)` when an active in-heap iframe has
     /// renderable or mutated DOM content that needs live visual mirroring in `Tab`.
     pub fn in_heap_frame_live_version(&self, frame: NodeId) -> Option<(NodeId, u64)> {
@@ -3088,6 +3093,7 @@ impl JsRuntime {
             || crate::frames::parent_microtasks_pending(self);
         let mut time_budget_ms = if has_work {
             self.frame_budget_ms()
+                .min(crate::frames::parent_frame_budget_ms(self))
         } else {
             f64::INFINITY
         };
@@ -4754,7 +4760,7 @@ impl JsRuntime {
         if key == "location"
             && let Some(win_realm) = self.realms.realm_for_global(obj_id)
         {
-            let raw = self.val_to_string(&val);
+            let raw = self.checked_text(&val)?.to_string();
             crate::realms::navigate_location(self, win_realm, raw, false)?;
             return Ok(());
         }

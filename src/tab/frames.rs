@@ -139,30 +139,62 @@ impl Host {
         self.denied = false;
     }
 
+    fn is_committed_same_origin_child(
+        parent_ctx: Option<&Context>,
+        parent: &JsRuntime,
+        id: NodeId,
+        child: &Child,
+    ) -> bool {
+        if child.is_visual_mirror() {
+            return false;
+        }
+        let tab = child.tab.as_ref();
+        let Some(inner) = tab.js.as_ref() else {
+            return false;
+        };
+        child.loaded == Some(tab.nav_generation)
+            && !tab.frames.denied
+            && tab.js_enabled
+            && !parent.frames.opaque
+            && !inner.frames.opaque
+            && parent_ctx.is_none_or(|ctx| !ctx.opaque)
+            && tab.frames.context.as_ref().is_some_and(|ctx| !ctx.opaque)
+            && !parent.frames.restricted.contains(&id)
+            && !parent.is_restricted_iframe_node(id)
+            && parent.iframe_docs.contains_key(&id)
+            && parent.is_connected_frame_node(id)
+            && matches!(parent.base_url.scheme.as_str(), "http" | "https")
+            && parent.base_url.same_origin(&inner.base_url)
+    }
+
     fn has_same_origin_subtree_microtasks(&self, parent: &JsRuntime) -> bool {
         if self.children.is_empty() || parent.frames.opaque {
             return false;
         }
         self.children.iter().any(|(&id, child)| {
-            if child.is_visual_mirror() {
-                return false;
-            }
-            let tab = child.tab.as_ref();
-            let Some(inner) = tab.js.as_ref() else {
-                return false;
-            };
-            let same_origin = child.loaded == Some(tab.nav_generation)
-                && !tab.frames.denied
-                && tab.js_enabled
-                && !inner.frames.opaque
-                && tab.frames.context.as_ref().is_some_and(|ctx| !ctx.opaque)
-                && !parent.frames.restricted.contains(&id)
-                && parent.iframe_docs.contains_key(&id)
-                && matches!(parent.base_url.scheme.as_str(), "http" | "https")
-                && parent.base_url.same_origin(&inner.base_url);
-            same_origin
-                && (inner.has_pending_microtasks()
-                    || tab.frames.has_same_origin_subtree_microtasks(inner))
+            Self::is_committed_same_origin_child(self.context.as_ref(), parent, id, child)
+                && child.tab.js.as_ref().is_some_and(|inner| {
+                    inner.has_pending_microtasks()
+                        || child.tab.frames.has_same_origin_subtree_microtasks(inner)
+                })
+        })
+    }
+
+    fn has_other_same_origin_subtree_microtasks(
+        &self,
+        parent: &JsRuntime,
+        exclude: NodeId,
+    ) -> bool {
+        if self.children.len() <= 1 || parent.frames.opaque {
+            return false;
+        }
+        self.children.iter().any(|(&id, child)| {
+            id != exclude
+                && Self::is_committed_same_origin_child(self.context.as_ref(), parent, id, child)
+                && child.tab.js.as_ref().is_some_and(|inner| {
+                    inner.has_pending_microtasks()
+                        || child.tab.frames.has_same_origin_subtree_microtasks(inner)
+                })
         })
     }
 
@@ -171,23 +203,12 @@ impl Host {
             return false;
         }
         self.children.iter().any(|(&id, child)| {
-            if child.is_visual_mirror() {
-                return false;
-            }
-            let tab = child.tab.as_ref();
-            let Some(inner) = tab.js.as_ref() else {
-                return false;
-            };
-            let same_origin = child.loaded == Some(tab.nav_generation)
-                && !tab.frames.denied
-                && tab.js_enabled
-                && !inner.frames.opaque
-                && tab.frames.context.as_ref().is_some_and(|ctx| !ctx.opaque)
-                && !parent.frames.restricted.contains(&id)
-                && parent.iframe_docs.contains_key(&id)
-                && matches!(parent.base_url.scheme.as_str(), "http" | "https")
-                && parent.base_url.same_origin(&inner.base_url);
-            same_origin && tab.frames.has_same_origin_subtree_microtasks(inner)
+            Self::is_committed_same_origin_child(self.context.as_ref(), parent, id, child)
+                && child
+                    .tab
+                    .js
+                    .as_ref()
+                    .is_some_and(|inner| child.tab.frames.has_same_origin_subtree_microtasks(inner))
         })
     }
     pub(super) fn has_child(&self, id: NodeId) -> bool {
@@ -864,7 +885,14 @@ impl Tab {
         let mut installed_mirror_gens: HashMap<u16, u64> = HashMap::new();
         let mut mirror_link_events: Vec<(u16, NodeId, &'static str)> = Vec::new();
         let mut mirror_anim_notices: Vec<(u16, NodeId, ferrum_js::CssAnimationNotice)> = Vec::new();
-        for (&id, child) in &mut self.frames.children {
+        let child_ids: Vec<NodeId> = self.frames.children.keys().copied().collect();
+        for id in child_ids {
+            let sibling_pending = self.js.as_ref().is_some_and(|p| {
+                self.frames.has_other_same_origin_subtree_microtasks(p, id)
+            });
+            let Some(child) = self.frames.children.get_mut(&id) else {
+                continue;
+            };
             let visual_mirror = child.is_visual_mirror();
             let parent_realm = child.parent_realm;
             let mirror_host = child.mirror_host;
@@ -910,26 +938,18 @@ impl Tab {
                 }
                 continue;
             }
-            let tab = &mut child.tab;
-            let same_origin_for_gate = !tab.frames.denied
-                && tab.js_enabled
-                && tab.frames.context.as_ref().is_some_and(|ctx| !ctx.opaque)
-                && self.frames.context.as_ref().is_none_or(|ctx| !ctx.opaque)
-                && self.js.as_ref().is_some_and(|p| {
-                    !p.frames.opaque
-                        && matches!(p.base_url.scheme.as_str(), "http" | "https")
-                        && tab
-                            .js
-                            .as_ref()
-                            .is_some_and(|c| !c.frames.opaque && p.base_url.same_origin(&c.base_url))
-                });
-            let parent_pending = same_origin_for_gate
+            let same_origin_for_gate = self.js.as_ref().is_some_and(|p| {
+                Host::is_committed_same_origin_child(self.frames.context.as_ref(), p, id, child)
+            });
+            let peer_pending = same_origin_for_gate
                 && (self.frames.ancestor_microtasks_pending
+                    || sibling_pending
                     || self
                         .js
                         .as_ref()
                         .is_some_and(JsRuntime::has_pending_microtasks));
-            tab.frames.ancestor_microtasks_pending = parent_pending;
+            let tab = &mut child.tab;
+            tab.frames.ancestor_microtasks_pending = peer_pending;
             tab.with_parent_in_realm(parent_realm, &mut self.js, |child| {
                 child.set_page_activity(self.page_visible,focused);
                 child.tick(storage)

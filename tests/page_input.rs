@@ -4589,3 +4589,81 @@ fn synchronous_location_fragment_updates_sync_tab_history_scroll_and_single_hash
     p.eval("history.back()");
     assert_eq!(p.eval("location.hash"), "");
 }
+
+#[test]
+fn child_realm_parent_location_hash_updates_realm_zero_and_prelayout_fragment_scrolls() {
+    let (base, task) = common::server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return common::response("204 No Content", "", "");
+        }
+        assert!(req.starts_with("GET /start "));
+        common::response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body style="margin:0">
+              <div style="height:1200px"></div>
+              <div id="late-target" style="height:800px">Late</div>
+              <iframe id="blank"></iframe>
+              <script>
+                var topEvents = [];
+                window.addEventListener('hashchange', e => {
+                  topEvents.push((e.oldURL.split('#')[1] || '') + '->' + (e.newURL.split('#')[1] || ''));
+                });
+                // Pre-layout fragment jump during initial script parse must scroll once layout builds.
+                location.hash = '#late-target';
+              </script>
+            </body>"#,
+        )
+    });
+    let mut p = Page::open(&format!("{base}/start"));
+    task.join().unwrap();
+    p.app.tick(&mut p.window);
+    p.app.render_and_present(&mut p.window);
+    let nav_gen = p.app.cur_tab().nav_generation;
+    assert_eq!(p.app.omnibox.text, format!("{base}/start#late-target"));
+    assert!(p.app.cur_tab().scroll_y > 1100., "pre-layout scroll_y={}", p.app.cur_tab().scroll_y);
+    assert!(
+        p.eval("window.scrollY > 1100") == "true",
+        "window.scrollY must sync after deferred pending_fragment scroll"
+    );
+
+    // Dynamically inserting a target and setting location.hash in the same JS turn must also scroll after reflow.
+    p.eval(
+        r#"
+        const dyn = document.createElement('div');
+        dyn.id = 'dyn-target';
+        dyn.style.height = '600px';
+        dyn.textContent = 'Dynamic';
+        document.body.appendChild(dyn);
+        location.hash = '#dyn-target';
+        "#,
+    );
+    p.app.render_and_present(&mut p.window);
+    assert!(p.app.cur_tab().scroll_y > 1900., "dynamic scroll_y={}", p.app.cur_tab().scroll_y);
+
+    // Push a new top-level path AFTER the blank iframe exists, then navigate `parent.location` / `top.location`
+    // fragments from inside the in-heap child realm. Realm 0's history/Tab must update without corrupting child history.
+    p.eval("history.pushState({ v: 1 }, '', '/pushed')");
+    assert_eq!(p.app.omnibox.text, format!("{base}/pushed"));
+    let child_eval_res = p.eval(
+        r#"
+        const cw = document.getElementById('blank').contentWindow;
+        cw.eval(`
+          parent.location.hash = '#from-child';
+          const h1 = parent.location.hash + ':' + parent.history.length + ':' + history.length + ':' + location.hash;
+          top.location.assign('#from-top');
+          const h2 = top.location.hash + ':' + top.history.length + ':' + history.length;
+          parent.location.replace('#replaced-top');
+          const h3 = parent.location.hash + ':' + parent.history.length + ':' + history.length;
+          [h1, h2, h3].join('|')
+        `)
+        "#,
+    );
+    assert_eq!(child_eval_res, "#from-child:5:1:|#from-top:6:1|#replaced-top:6:1");
+    assert_eq!(p.app.cur_tab().nav_generation, nav_gen, "child realm fragment nav must not reload top-level");
+    assert_eq!(p.app.omnibox.text, format!("{base}/pushed#replaced-top"));
+    assert_eq!(
+        p.eval("topEvents.slice(-3).join('|')"),
+        "->from-child|from-child->from-top|from-top->replaced-top"
+    );
+}

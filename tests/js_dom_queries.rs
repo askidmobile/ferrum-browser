@@ -632,4 +632,14 @@ fn location_hash_updates_synchronously_and_performance_measure_names_missing_mar
     // Navigating to the same document without a fragment must still schedule a full reload/navigation.
     run(&mut rt, "location.href = 'https://test.example/'");
     assert_eq!(rt.pending_navigation.as_deref(), Some("https://test.example/"));
+    // Setting `location.hash` to the ALREADY active fragment (no-op per HTML §7.7.4 step 7)
+    // must NOT cancel a pending navigation or emit extra history/hashchange entries.
+    run(&mut rt, "location.hash = '#gamma'");
+    assert_eq!(rt.pending_navigation.as_deref(), Some("https://test.example/"));
+    assert_eq!(run(&mut rt, "history.length"), "3");
+    // Assigning a Symbol to `location.hash` must propagate TypeError via checked ToString.
+    assert_eq!(
+        run(&mut rt, "(() => { try { location.hash = Symbol('x'); return 'ok'; } catch (e) { return e.name; } })()"),
+        "TypeError"
+    );
 }

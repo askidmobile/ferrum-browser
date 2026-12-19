@@ -421,6 +421,7 @@ pub(crate) fn any_child_microtasks_pending(rt: &JsRuntime) -> bool {
             && link.child.upgrade().is_some_and(|cell| {
                 cell.try_borrow().is_ok_and(|child| {
                     child.scripting_enabled
+                        && child.is_checkpoint_idle()
                         && permitted(rt, link.frame, &child)
                         && child.has_pending_microtasks()
                 })
@@ -838,6 +839,51 @@ pub(super) fn location_get(rt: &mut JsRuntime, frame: NodeId, key: &str) -> Opti
     Some(crate::url_api::field(&mirror.url, key))
 }
 
+fn queue_frame_nav_override(
+    rt: &mut JsRuntime,
+    frame: NodeId,
+    raw: &str,
+    restricted: bool,
+) -> Result<(), JsVal> {
+    let trimmed = raw.trim();
+    if trimmed
+        .as_bytes()
+        .get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"javascript:"))
+    {
+        return if restricted {
+            Err(throw_dom_exception(rt, 18, "SecurityError"))
+        } else {
+            Ok(())
+        };
+    }
+    let resolved = Url::parse_web(trimmed, Some(&rt.document_base_url))
+        .map_err(|_| throw_dom_exception(rt, 12, "SyntaxError"))?;
+    if resolved.scheme == "javascript" {
+        return if restricted {
+            Err(throw_dom_exception(rt, 18, "SecurityError"))
+        } else {
+            Ok(())
+        };
+    }
+    rt.frames.nav_seq = rt.frames.nav_seq.wrapping_add(1).max(1);
+    let seq = rt.frames.nav_seq;
+    let next_restricted = rt.frames.opaque
+        || !crate::realms::sandbox_allows(&rt.doc, frame, "allow-same-origin")
+        || !matches!(resolved.scheme.as_str(), "http" | "https")
+        || !rt.base_url.same_origin(&resolved);
+    rt.frames
+        .nav_overrides
+        .insert(frame, (seq, FrameNav::Url(resolved, None)));
+    // Never lift `restricted` early before the new document commits.
+    if restricted || next_restricted {
+        rt.frames.restricted.insert(frame);
+    }
+    rt.doc.mark_dirty();
+    rt.dom_mutated = true;
+    Ok(())
+}
+
 pub(super) fn location_set(
     rt: &mut JsRuntime,
     frame: NodeId,
@@ -847,19 +893,37 @@ pub(super) fn location_set(
     if !crate::url_api::supported(key) || key == "origin" {
         return Ok(false);
     }
-    let raw = rt.val_to_string(value);
-    let Some(&sub) = rt.iframe_docs.get(&frame) else {
-        return Ok(true);
-    };
-    if let Some((result, url)) = invoke(rt, sub, |child, _| {
-        let res = crate::url_api::location_target(child, key, &JsVal::str(raw))
-            .map_err(|e| child.format_console_val(&e, 0));
-        (res, child.base_url.clone())
-    }) {
+    let raw = rt.checked_text(value)?.to_string();
+    if let Some(&sub) = rt.iframe_docs.get(&frame)
+        && let Some((result, url)) = invoke(rt, sub, |child, _| {
+            let res = crate::url_api::location_target(child, key, &JsVal::str(raw.clone()))
+                .map_err(|e| child.format_console_val(&e, 0));
+            (res, child.base_url.clone())
+        })
+    {
         if let Some(link) = rt.frames.mirrors.get_mut(&sub) {
             link.url = url;
         }
         result.map_err(|e| rt.throw_str(e))?;
+        return Ok(true);
+    }
+    // Fallback for scriptless same-origin iframes (e.g. `sandbox="allow-same-origin"`
+    // without `allow-scripts`) or calls outside `with_children`.
+    if key == "href" {
+        queue_frame_nav_override(rt, frame, &raw, false)?;
+    } else if let Some(&sub) = rt.iframe_docs.get(&frame)
+        && let Some(mirror) = rt.frames.mirrors.get(&sub)
+    {
+        let mut u = mirror.url.clone();
+        u.set_component(key, &raw);
+        let changed = if key == "hash" {
+            u.fragment != mirror.url.fragment
+        } else {
+            u != mirror.url
+        };
+        if changed {
+            queue_frame_nav_override(rt, frame, &u.to_string(), false)?;
+        }
     }
     Ok(true)
 }
@@ -869,21 +933,23 @@ pub(super) fn location_navigate(
     frame: NodeId,
     raw: String,
     replace: bool,
+    restricted: bool,
 ) -> Result<(), JsVal> {
-    let Some(&sub) = rt.iframe_docs.get(&frame) else {
-        return Ok(());
-    };
-    if let Some((result, url)) = invoke(rt, sub, |child, _| {
-        let res = crate::realms::navigate_location(child, 0, raw, replace)
-            .map_err(|e| child.format_console_val(&e, 0));
-        (res, child.base_url.clone())
-    }) {
+    if !restricted
+        && let Some(&sub) = rt.iframe_docs.get(&frame)
+        && let Some((result, url)) = invoke(rt, sub, |child, _| {
+            let res = crate::realms::navigate_location(child, 0, raw.clone(), replace)
+                .map_err(|e| child.format_console_val(&e, 0));
+            (res, child.base_url.clone())
+        })
+    {
         if let Some(link) = rt.frames.mirrors.get_mut(&sub) {
             link.url = url;
         }
         result.map_err(|e| rt.throw_str(e))?;
+        return Ok(());
     }
-    Ok(())
+    queue_frame_nav_override(rt, frame, &raw, restricted)
 }
 
 pub(super) fn location_reload(rt: &mut JsRuntime, frame: NodeId) -> Result<(), JsVal> {

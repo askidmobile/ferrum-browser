@@ -3298,8 +3298,12 @@ pub(crate) fn navigate_location_with_referrer(
             ));
         }
         let trimmed = raw_url.trim();
+        let base_url = rt
+            .realms
+            .document_base_url_for(0, &rt.document_base_url)
+            .clone();
         if !trimmed.is_empty()
-            && let Ok(target) = rt.document_base_url.join(trimmed)
+            && let Ok(target) = base_url.join(trimmed)
             && is_same_document_fragment(&rt.base_url, &target)
         {
             rt.apply_same_document_fragment(target, replace);

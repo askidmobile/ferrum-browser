@@ -89,14 +89,16 @@ pub(crate) fn location_target(rt: &mut JsRuntime, k: &str, v: &JsVal) -> Result<
     if !supported(k) || k == "origin" {
         return Ok(false);
     }
-    let s = rt.val_to_string(v);
+    let s = rt.checked_text(v)?.to_string();
     let mut u = rt.base_url.clone();
     if k == "href" {
         crate::realms::navigate_location(rt, 0, s, false)?;
     } else {
         update(&mut u, k, &s);
         if k == "hash" {
-            crate::realms::navigate_location_hash(rt, u)?;
+            if u.fragment != rt.base_url.fragment {
+                crate::realms::navigate_location_hash(rt, u)?;
+            }
         } else if u != rt.base_url {
             crate::realms::navigate_location(rt, 0, u.to_string(), false)?;
         }

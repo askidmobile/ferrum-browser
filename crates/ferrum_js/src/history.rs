@@ -45,44 +45,46 @@ impl JsRuntime {
         self.history.pending_fragment_scroll.take()
     }
     pub(crate) fn apply_same_document_fragment(&mut self, target: Url, replace: bool) {
-        self.pending_navigation = None;
-        self.replace_navigation = false;
-        let frag_scroll = target.fragment.clone().unwrap_or_default();
-        if target == self.base_url {
-            if target.fragment.is_some() {
-                self.pending_scroll = None;
-                self.history.pending_fragment_scroll = Some(frag_scroll);
+        self.with_realm(0, |rt| {
+            rt.pending_navigation = None;
+            rt.replace_navigation = false;
+            let frag_scroll = target.fragment.clone().unwrap_or_default();
+            if target == rt.base_url {
+                if target.fragment.is_some() {
+                    rt.pending_scroll = None;
+                    rt.history.pending_fragment_scroll = Some(frag_scroll);
+                }
+                return;
             }
-            return;
-        }
-        let old_url = self.base_url.to_string();
-        let new_url = target.to_string();
-        let hash_changed = self.base_url.fragment != target.fragment;
-        let cursor = if replace {
-            self.history.cursor
-        } else {
-            (self.history.cursor + 1).min(MAX_ENTRIES - 1)
-        };
-        let len = if replace {
-            self.history.length
-        } else {
-            cursor + 1
-        };
-        self.update_document_url(target.clone());
-        self.init_history(len, cursor, None);
-        self.pending_scroll = None;
-        if self.history.pending.len() >= MAX_ENTRIES {
-            self.history.pending.remove(0);
-        }
-        self.history.pending.push(Change {
-            url: target,
-            state: None,
-            replace,
-            fragment_scroll: Some(frag_scroll),
+            let old_url = rt.base_url.to_string();
+            let new_url = target.to_string();
+            let hash_changed = rt.base_url.fragment != target.fragment;
+            let cursor = if replace {
+                rt.history.cursor
+            } else {
+                (rt.history.cursor + 1).min(MAX_ENTRIES - 1)
+            };
+            let len = if replace {
+                rt.history.length
+            } else {
+                cursor + 1
+            };
+            rt.update_document_url(target.clone());
+            rt.init_history(len, cursor, None);
+            rt.pending_scroll = None;
+            if rt.history.pending.len() >= MAX_ENTRIES {
+                rt.history.pending.remove(0);
+            }
+            rt.history.pending.push(Change {
+                url: target,
+                state: None,
+                replace,
+                fragment_scroll: Some(frag_scroll),
+            });
+            if hash_changed {
+                rt.realms.queue_hashchange(0, old_url, new_url);
+            }
         });
-        if hash_changed {
-            self.realms.queue_hashchange(0, old_url, new_url);
-        }
     }
     pub fn manual_scroll_restoration(&self) -> bool {
         self.history

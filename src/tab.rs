@@ -4521,6 +4521,13 @@ impl Tab {
             self.clamp_scroll();
         } else if let Some(frag) = self.pending_fragment.take() {
             self.scroll_to_fragment(&frag);
+            if let Some(js) = &mut self.js {
+                let pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
+                if js.scroll_pos != pos {
+                    js.scroll_pos = pos;
+                    view::notify(js, None);
+                }
+            }
         }
         let referrer = self.url.clone();
         for req in pending_sprites {
@@ -5172,14 +5179,14 @@ impl Tab {
         }
     }
 
-    fn scroll_to_fragment(&mut self, frag: &str) {
+    pub(super) fn scroll_to_fragment(&mut self, frag: &str) -> bool {
         let decoded = ferrum_net::url::percent_decode(frag);
         let frag = std::str::from_utf8(&decoded).unwrap_or(frag);
         if frag.is_empty() {
             self.scroll_y = 0.0;
             self.scroll_x = 0.0;
             self.needs_repaint = true;
-            return;
+            return true;
         }
         let target_node = self.js.as_ref().and_then(|js| {
             js.doc.get_element_by_id(frag).or_else(|| {
@@ -5194,7 +5201,9 @@ impl Tab {
             self.scroll_y = (r.y * self.zoom).max(0.0);
             self.clamp_scroll();
             self.needs_repaint = true;
+            return true;
         }
+        false
     }
 
     pub fn update_find_query(&mut self, query: &str) {
@@ -6849,63 +6858,66 @@ impl Tab {
             } else {
                 (base_init.offset_x, base_init.offset_y)
             };
-            let pointer_cancelled = dispatch_dom_event(
-                js,
-                target,
-                DomEventInit {
-                    event_type: if start {"pointerdown"} else {"pointermove"}.into(),
-                    offset_x: ox,
-                    offset_y: oy,
-                    bubbles: true,
-                    cancelable: true,
-                    ..base_init.clone()
-                },
-            );
-            if start { self.pointer.suppress_mouse = pointer_cancelled; }
-            let mouse_cancelled = self.pointer.suppress_mouse || dispatch_dom_event(
-                js,
-                target,
-                DomEventInit {
-                    event_type: String::from("mousedown"),
-                    offset_x: ox,
-                    offset_y: oy,
-                    bubbles: true,
-                    cancelable: true,
-                    ..base_init
-                },
-            );
-            if !pointer_cancelled && !mouse_cancelled && button == MouseButton::Left && !js.focus_changed {
-                let next = if let Some(cap) = captured {
-                    std::iter::once(cap)
-                        .chain(js.doc.ancestors(cap))
-                        .find(|&n| {
-                            js.doc.as_element(n).is_some_and(|e| {
-                                matches!(e.tag_name.as_str(), "input" | "button" | "select" | "textarea")
-                                    || e.get_attr("tabindex").is_some()
-                                    || (e.tag_name == "a" && e.get_attr("href").is_some())
+            let (pointer_cancelled, mouse_cancelled) = self.frames.with_children(js, |js| {
+                let pointer_cancelled = dispatch_dom_event(
+                    js,
+                    target,
+                    DomEventInit {
+                        event_type: if start {"pointerdown"} else {"pointermove"}.into(),
+                        offset_x: ox,
+                        offset_y: oy,
+                        bubbles: true,
+                        cancelable: true,
+                        ..base_init.clone()
+                    },
+                );
+                if start { self.pointer.suppress_mouse = pointer_cancelled; }
+                let mouse_cancelled = self.pointer.suppress_mouse || dispatch_dom_event(
+                    js,
+                    target,
+                    DomEventInit {
+                        event_type: String::from("mousedown"),
+                        offset_x: ox,
+                        offset_y: oy,
+                        bubbles: true,
+                        cancelable: true,
+                        ..base_init
+                    },
+                );
+                if !pointer_cancelled && !mouse_cancelled && button == MouseButton::Left && !js.focus_changed {
+                    let next = if let Some(cap) = captured {
+                        std::iter::once(cap)
+                            .chain(js.doc.ancestors(cap))
+                            .find(|&n| {
+                                js.doc.as_element(n).is_some_and(|e| {
+                                    matches!(e.tag_name.as_str(), "input" | "button" | "select" | "textarea")
+                                        || e.get_attr("tabindex").is_some()
+                                        || (e.tag_name == "a" && e.get_attr("href").is_some())
+                                })
                             })
-                        })
-                } else {
-                    hit.as_ref().and_then(|h| h.form_input.or_else(|| {
-                        std::iter::once(h.node).chain(js.doc.ancestors(h.node)).find(|&n| {
-                            js.doc.as_element(n).is_some_and(|e| e.get_attr("tabindex").is_some()
-                                || (e.tag_name == "a" && e.get_attr("href").is_some()))
-                        })
-                    }))
+                    } else {
+                        hit.as_ref().and_then(|h| h.form_input.or_else(|| {
+                            std::iter::once(h.node).chain(js.doc.ancestors(h.node)).find(|&n| {
+                                js.doc.as_element(n).is_some_and(|e| e.get_attr("tabindex").is_some()
+                                    || (e.tag_name == "a" && e.get_attr("href").is_some()))
+                            })
+                        }))
+                    }
+                    .filter(|&n| js.doc.as_element(n).is_some_and(|e| !e.disabled));
+                    if captured.is_none()
+                        && let (Some(id), Some(layout), Some(h)) = (next, &self.layout, &hit)
+                        && id == h.node
+                        && let Some(el) = js.doc.as_element_mut(id).filter(|e| e.is_text_control())
+                        && let Some(pos) = ferrum_layout::text_control_offset(layout, &mut js.fonts, id, el,
+                            (h.offset_x, h.offset_y), self.zoom, self.interaction.focused == Some(id))
+                    {
+                        let start = if mods.shift { el.selection_ends().0 } else { pos };
+                        el.selection = Some((start, pos));
+                    }
+                    input::move_focus(js, next, &mut self.edited_field);
                 }
-                .filter(|&n| js.doc.as_element(n).is_some_and(|e| !e.disabled));
-                if captured.is_none()
-                    && let (Some(id), Some(layout), Some(h)) = (next, &self.layout, &hit)
-                    && id == h.node
-                    && let Some(el) = js.doc.as_element_mut(id).filter(|e| e.is_text_control())
-                    && let Some(pos) = ferrum_layout::text_control_offset(layout, &mut js.fonts, id, el,
-                        (h.offset_x, h.offset_y), self.zoom, self.interaction.focused == Some(id))
-                {
-                    let start = if mods.shift { el.selection_ends().0 } else { pos };
-                    el.selection = Some((start, pos));
-                }
-                input::move_focus(js, next, &mut self.edited_field);
-            }
+                (pointer_cancelled, mouse_cancelled)
+            });
             if !pointer_cancelled
                 && !mouse_cancelled
                 && button == MouseButton::Left
@@ -7359,143 +7371,145 @@ impl Tab {
                 // so handlers cannot re-establish pointer capture after release.
                 js.set_pointer_active(1, true, false);
             }
-            let _ = dispatch_dom_event(
-                js,
-                target,
-                DomEventInit {
-                    event_type: if release {"pointerup"} else {"pointermove"}.into(),
-                    cancelable: true,
-                    offset_x: ox,
-                    offset_y: oy,
-                    bubbles: true,
-                    ..base_init.clone()
-                },
-            );
-            let _ = !suppress_mouse && dispatch_dom_event(
-                js,
-                target,
-                DomEventInit {
-                    event_type: String::from("mouseup"),
-                    cancelable: true,
-                    offset_x: ox,
-                    offset_y: oy,
-                    bubbles: true,
-                    ..base_init.clone()
-                },
-            );
-            if release {
-                let release_init = DomEventInit {
-                    offset_x: ox,
-                    offset_y: oy,
-                    ..base_init
-                };
-                js.implicit_release_pointer_capture(1, &release_init);
-                js.set_pointer_active(1, vp_rect.contains(sx, sy), false);
-            }
-
-            if let Some(drag) = finished_range {
-                let final_changed = drag.changed
-                    || js
-                        .doc
-                        .as_element(drag.node)
-                        .is_some_and(|e| e.range_value_string() != drag.initial_value);
-                if final_changed {
-                    dispatch_dom_event(
-                        js,
-                        Some(drag.node),
-                        DomEventInit {
-                            event_type: String::from("change"),
-                            bubbles: true,
-                            cancelable: false,
-                            ..Default::default()
-                        },
-                    );
+            self.frames.with_children(js, |js| {
+                let _ = dispatch_dom_event(
+                    js,
+                    target,
+                    DomEventInit {
+                        event_type: if release {"pointerup"} else {"pointermove"}.into(),
+                        cancelable: true,
+                        offset_x: ox,
+                        offset_y: oy,
+                        bubbles: true,
+                        ..base_init.clone()
+                    },
+                );
+                let _ = !suppress_mouse && dispatch_dom_event(
+                    js,
+                    target,
+                    DomEventInit {
+                        event_type: String::from("mouseup"),
+                        cancelable: true,
+                        offset_x: ox,
+                        offset_y: oy,
+                        bubbles: true,
+                        ..base_init.clone()
+                    },
+                );
+                if release {
+                    let release_init = DomEventInit {
+                        offset_x: ox,
+                        offset_y: oy,
+                        ..base_init
+                    };
+                    js.implicit_release_pointer_capture(1, &release_init);
+                    js.set_pointer_active(1, vp_rect.contains(sx, sy), false);
                 }
-            }
 
-            // On Windows the context menu follows mouseup. It is cancelled
-            // independently of the mouse compatibility events. A right
-            // click grants no media, clipboard or fullscreen activation.
-            if right_click {
-                allow_menu = !dispatch_dom_event(js, target, DomEventInit {
-                    event_type: "contextmenu".into(),
-                    client_x,
-                    client_y,
-                    offset_x: ox,
-                    offset_y: oy,
-                    button: 2,
-                    buttons: self.mouse_buttons_mask,
-                    ctrl_key: mods.ctrl,
-                    shift_key: mods.shift,
-                    alt_key: mods.alt,
-                    bubbles: true,
-                    cancelable: true,
-                    ..Default::default()
-                }) && js.pending_navigation.is_none() && js.pending_form.is_none();
-            }
-
-            if !default_prevented && button == MouseButton::Left && self.selected_text.is_empty() {
-                resolved_click_target = if let Some(cap) = captured {
-                    js.doc.as_element(cap).map(|_| cap)
-                } else {
-                    let up_node = hit.as_ref().map(|h| h.node);
-                    match (press_target, up_node) {
-                        (Some(down), Some(up)) => {
-                            Self::lowest_common_inclusive_ancestor(&js.doc, down, up)
-                        }
-                        _ => None,
+                if let Some(drag) = finished_range {
+                    let final_changed = drag.changed
+                        || js
+                            .doc
+                            .as_element(drag.node)
+                            .is_some_and(|e| e.range_value_string() != drag.initial_value);
+                    if final_changed {
+                        dispatch_dom_event(
+                            js,
+                            Some(drag.node),
+                            DomEventInit {
+                                event_type: String::from("change"),
+                                bubbles: true,
+                                cancelable: false,
+                                ..Default::default()
+                            },
+                        );
                     }
-                };
-                if let Some(id) = resolved_click_target {
-                    let (cx, cy) = if Some(id) != hit.as_ref().map(|h| h.node)
-                        && let Some(off) = Self::local_offset_for_node(
-                            self.layout.as_deref(),
-                            self.scroll_x,
-                            self.scroll_y,
-                            self.zoom,
-                            &self.elem_scroll_x,
-                            &self.elem_scroll_y,
+                }
+
+                // On Windows the context menu follows mouseup. It is cancelled
+                // independently of the mouse compatibility events. A right
+                // click grants no media, clipboard or fullscreen activation.
+                if right_click {
+                    allow_menu = !dispatch_dom_event(js, target, DomEventInit {
+                        event_type: "contextmenu".into(),
+                        client_x,
+                        client_y,
+                        offset_x: ox,
+                        offset_y: oy,
+                        button: 2,
+                        buttons: self.mouse_buttons_mask,
+                        ctrl_key: mods.ctrl,
+                        shift_key: mods.shift,
+                        alt_key: mods.alt,
+                        bubbles: true,
+                        cancelable: true,
+                        ..Default::default()
+                    }) && js.pending_navigation.is_none() && js.pending_form.is_none();
+                }
+
+                if !default_prevented && button == MouseButton::Left && self.selected_text.is_empty() {
+                    resolved_click_target = if let Some(cap) = captured {
+                        js.doc.as_element(cap).map(|_| cap)
+                    } else {
+                        let up_node = hit.as_ref().map(|h| h.node);
+                        match (press_target, up_node) {
+                            (Some(down), Some(up)) => {
+                                Self::lowest_common_inclusive_ancestor(&js.doc, down, up)
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(id) = resolved_click_target {
+                        let (cx, cy) = if Some(id) != hit.as_ref().map(|h| h.node)
+                            && let Some(off) = Self::local_offset_for_node(
+                                self.layout.as_deref(),
+                                self.scroll_x,
+                                self.scroll_y,
+                                self.zoom,
+                                &self.elem_scroll_x,
+                                &self.elem_scroll_y,
+                                js,
+                                id,
+                                client_x,
+                                client_y,
+                            )
+                        {
+                            off
+                        } else {
+                            (ox, oy)
+                        };
+                        default_prevented = ferrum_js::forms::click(
                             js,
                             id,
-                            client_x,
-                            client_y,
-                        )
-                    {
-                        off
+                            DomEventInit {
+                                client_x,
+                                client_y,
+                                offset_x: cx,
+                                offset_y: cy,
+                                button: 0,
+                                buttons: self.mouse_buttons_mask,
+                                ctrl_key: mods.ctrl,
+                                shift_key: mods.shift,
+                                alt_key: mods.alt,
+                                bubbles: true,
+                                ..Default::default()
+                            },
+                        );
                     } else {
-                        (ox, oy)
-                    };
-                    default_prevented = ferrum_js::forms::click(
-                        js,
-                        id,
-                        DomEventInit {
-                            client_x,
-                            client_y,
-                            offset_x: cx,
-                            offset_y: cy,
-                            button: 0,
-                            buttons: self.mouse_buttons_mask,
-                            ctrl_key: mods.ctrl,
-                            shift_key: mods.shift,
-                            alt_key: mods.alt,
-                            bubbles: true,
-                            ..Default::default()
-                        },
-                    );
-                } else {
+                        default_prevented = true;
+                    }
+                }
+
+                if !default_prevented && button == MouseButton::Left
+                    && let Some(ref h) = hit
+                    && resolved_click_target == Some(h.node)
+                    && let Some(media) = h.media_action
+                {
+                    input::move_focus(js, Some(h.node), &mut self.edited_field);
+                    js.media_action(h.node,media);
                     default_prevented = true;
                 }
-            }
-
-            if !default_prevented && button == MouseButton::Left
-                && let Some(ref h) = hit
-                && resolved_click_target == Some(h.node)
-                && let Some(media) = h.media_action
-            {
-                input::move_focus(js, Some(h.node), &mut self.edited_field);
-                js.media_action(h.node,media);
-                default_prevented = true;
-            }
+            });
             if js.dom_mutated {
                 self.layout_deferrable = false;
                 self.needs_style_and_layout = true;

@@ -130,7 +130,7 @@ impl JsRuntime {
         }
     }
 
-    pub(super) fn frame_budget_ms(&self) -> f64 {
+    pub(crate) fn frame_budget_ms(&self) -> f64 {
         if self.page_visible
             && (!self.raf_queue.is_empty()
                 || self.animations.busy()
