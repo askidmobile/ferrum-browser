@@ -954,6 +954,23 @@ fn wrap_into_loop(offset: f64, loop_lo: f64, loop_hi: f64, loop_span: f64) -> f6
     if wrapped >= loop_hi { loop_lo } else { wrapped }
 }
 
+/// Linearly interpolates raw buffer samples at fractional index `p` in `[0, len)`.
+#[inline]
+fn sample_linear_raw(ch: &[f32], p: f64) -> f32 {
+    let len = ch.len();
+    if len == 0 || p < 0.0 || p >= len as f64 {
+        return 0.0;
+    }
+    let i0 = p.floor() as usize;
+    let frac = (p - i0 as f64) as f32;
+    let s0 = ch[i0];
+    if frac == 0.0 {
+        return s0;
+    }
+    let s1 = if i0 + 1 < len { ch[i0 + 1] } else { 0.0 };
+    s0 + (s1 - s0) * frac
+}
+
 /// Tracks entry into `[loop_lo, loop_hi)` and wraps forward and reverse playheads
 /// per W3C Web Audio 1.0 `#playback-AudioBufferSourceNode` without prematurely
 /// wrapping pre-entry reverse positions in `[loop_hi, src_len)`.
@@ -2032,22 +2049,34 @@ pub(super) fn render_graph(
                                         if pos >= 0.0 && pos < src_len as f64 {
                                             let idx0 = (pos.floor() as usize).min(src_len - 1);
                                             let frac = (pos - idx0 as f64) as f32;
-                                            let idx1 = if loop_active
-                                                && entered_loop
-                                                && (idx0 as f64) + 1.0 >= loop_hi
+                                            let next_pos = (idx0 as f64) + 1.0;
+                                            let wrapped_next = if loop_active
+                                                && ((entered_loop && next_pos >= loop_hi)
+                                                    || idx0 + 1 >= src_len)
                                             {
-                                                (loop_lo.floor() as usize).min(src_len - 1)
-                                            } else if idx0 + 1 < src_len {
-                                                idx0 + 1
-                                            } else if loop_active {
-                                                (loop_lo.floor() as usize).min(src_len - 1)
+                                                Some(wrap_into_loop(
+                                                    next_pos - loop_lo,
+                                                    loop_lo,
+                                                    loop_hi,
+                                                    loop_span,
+                                                ))
                                             } else {
-                                                idx0
+                                                None
                                             };
                                             for c in 0..src_ch {
                                                 let s0 = buf.channels[c][idx0];
-                                                let s1 = buf.channels[c][idx1];
-                                                dst[c][sample_i] = s0 + (s1 - s0) * frac;
+                                                dst[c][sample_i] = if frac == 0.0 {
+                                                    s0
+                                                } else {
+                                                    let s1 = if let Some(wp) = wrapped_next {
+                                                        sample_linear_raw(&buf.channels[c], wp)
+                                                    } else if idx0 + 1 < src_len {
+                                                        buf.channels[c][idx0 + 1]
+                                                    } else {
+                                                        s0
+                                                    };
+                                                    s0 + (s1 - s0) * frac
+                                                };
                                             }
                                         }
                                         if step.is_finite() {

@@ -2397,3 +2397,35 @@ fn offline_audio_non_loop_reverse_playback_from_buffer_end() {
         "0,4,3,2,1,0,0,0@5|0,4,3,2,1,0,0,0@5|0,0,0,0,0,0,0,0@5|0,0,0,0,0,0,0,0@0"
     );
 }
+
+#[test]
+fn offline_audio_fractional_loop_start_interpolation() {
+    let mut rt = page("https://audio.example/r17");
+    eval(
+        &mut rt,
+        r#"
+        window.__r17 = {};
+        var ctx = new OfflineAudioContext(1, 6, 3000);
+        var buf = ctx.createBuffer(1, 4, 3000);
+        buf.getChannelData(0).set([0, 0, 1, 0]);
+        var src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.loop = true;
+        src.loopStart = 1.5 / 3000;
+        src.loopEnd = 3 / 3000;
+        src.playbackRate.value = 0.5;
+        src.connect(ctx.destination);
+        src.start(0, 1.5 / 3000);
+        ctx.startRendering().then(function(out) {
+            window.__r17.samples = Array.from(out.getChannelData(0))
+                .map(x => Math.round(x * 100) / 100)
+                .join(',');
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+    assert_eq!(
+        eval(&mut rt, "window.__r17.samples"),
+        "0.5,1,0.75,0.5,1,0.75"
+    );
+}
