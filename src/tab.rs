@@ -665,7 +665,7 @@ pub struct Tab {
     dom_load_events_fired: bool,
     next_dynamic_style_order: usize,
     font_set: fonts::FontSet,
-    pub svg_cache: HashMap<(NodeId, u32, u32, [u8; 4]), RgbaImage>,
+    pub svg_cache: HashMap<ferrum_layout::SvgCacheKey, RgbaImage>,
     svg_cache_dark_mode: bool,
     svg_cache_fingerprints: HashMap<NodeId, u64>,
     svg_sprites: Rc<ferrum_image::svg::SvgSprites>,
@@ -4543,12 +4543,12 @@ impl Tab {
         }
         if !animated_svg_roots.is_empty() {
             self.svg_cache
-                .retain(|&(svg_id, _, _, _), _| !animated_svg_roots.contains(&svg_id));
+                .retain(|k, _| !animated_svg_roots.contains(&k.0));
             self.svg_cache_fingerprints
                 .retain(|svg_id, _| !animated_svg_roots.contains(svg_id));
             if has_svg_id_target && !self.svg_cache.is_empty() {
                 let cached_ids: Vec<NodeId> =
-                    self.svg_cache.keys().map(|&(id, _, _, _)| id).collect();
+                    self.svg_cache.keys().map(|k| k.0).collect();
                 let mut stale: HashSet<NodeId> = HashSet::new();
                 for svg_id in cached_ids {
                     match svg_subtree_fingerprint(&js.doc, &self.styles, svg_id) {
@@ -4565,7 +4565,7 @@ impl Tab {
                 }
                 if !stale.is_empty() {
                     self.svg_cache
-                        .retain(|&(svg_id, _, _, _), _| !stale.contains(&svg_id));
+                        .retain(|k, _| !stale.contains(&k.0));
                 }
             }
         }
@@ -4815,8 +4815,8 @@ impl Tab {
 
         let svg_changed = svg_affected
             && !self.svg_cache.is_empty()
-            && (self.svg_cache.keys().any(|&(svg_id, _, _, _)| {
-                let mut cur = Some(svg_id);
+            && (self.svg_cache.keys().any(|k| {
+                let mut cur = Some(k.0);
                 while let Some(c) = cur {
                     if changed.contains_key(&c) {
                         return true;
@@ -5019,8 +5019,8 @@ impl Tab {
         };
         if !self.svg_cache.is_empty() {
             let mut live_svgs: HashSet<NodeId> = HashSet::with_capacity(self.svg_cache.len());
-            for &(svg_id, _, _, _) in self.svg_cache.keys() {
-                live_svgs.insert(svg_id);
+            for k in self.svg_cache.keys() {
+                live_svgs.insert(k.0);
             }
             self.svg_cache_fingerprints
                 .retain(|id, _| live_svgs.contains(id));
@@ -5041,7 +5041,7 @@ impl Tab {
             }
             if !stale.is_empty() {
                 self.svg_cache
-                    .retain(|&(svg_id, _, _, _), _| !stale.contains(&svg_id));
+                    .retain(|k, _| !stale.contains(&k.0));
                 self.svg_cache_fingerprints
                     .retain(|id, _| !stale.contains(id));
             }
@@ -9705,13 +9705,14 @@ fn svg_subtree_fingerprint(
 fn record_svg_fingerprints(
     doc: &Document,
     styles: &HashMap<NodeId, ComputedStyle>,
-    svg_cache: &HashMap<(NodeId, u32, u32, [u8; 4]), RgbaImage>,
+    svg_cache: &HashMap<ferrum_layout::SvgCacheKey, RgbaImage>,
     fingerprints: &mut HashMap<NodeId, u64>,
 ) {
     if svg_cache.is_empty() {
         return;
     }
-    for &(svg_id, _, _, _) in svg_cache.keys() {
+    for k in svg_cache.keys() {
+        let svg_id = k.0;
         if !fingerprints.contains_key(&svg_id)
             && let Some(fp) = svg_subtree_fingerprint(doc, styles, svg_id)
         {
@@ -11787,6 +11788,53 @@ mod scroll_blit_tests {
             read_usize(&mut tab, "String(window.__waFinish)"),
             1,
             "WAAPI finish event must deliver during sustained scrolling even when scroll listener exceeds 2ms"
+        );
+    }
+
+    #[test]
+    fn responsive_svg_above_1024px_rerasterizes_on_viewport_resize() {
+        let html = r##"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff;}
+            svg{display:block;width:100%;height:100px;}
+        </style></head><body>
+            <svg id="hero"><rect x="0" y="0" width="100" height="100" fill="#ef4444"/></svg>
+        </body></html>"##;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/svg-clamped-resize").unwrap();
+        let vp1 = Rect { x: 0.0, y: 0.0, width: 1200.0, height: 120.0 };
+        let mut tab = Tab::empty(90, url.clone(), http, &storage, vp1.width, vp1.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut p1 = Painter::new(1200, 120);
+        tab.paint(&mut p1, &mut fonts, vp1, false);
+        assert_eq!(p1.pixels[50 * 1200 + 50], 0xFF_EF_44_44);
+        assert_eq!(p1.pixels[50 * 1200 + 115], 0xFF_FF_FF_FF);
+
+        // Resize viewport from 1200px -> 1600px: clamped raster width stays 1024px,
+        // while SVG CSS viewport width changes so the 100px rect must stay 100px wide.
+        let vp2 = Rect { x: 0.0, y: 0.0, width: 1600.0, height: 120.0 };
+        tab.set_viewport(1600.0, 120.0, false);
+        let mut fast_p = Painter::new(1600, 120);
+        let mut ref_p = Painter::new(1600, 120);
+        tab.paint(&mut fast_p, &mut fonts, vp2, false);
+        tab.svg_cache.clear();
+        tab.svg_cache_fingerprints.clear();
+        tab.retained_scroll_bufs.clear();
+        tab.paint(&mut ref_p, &mut fonts, vp2, false);
+        assert_eq!(
+            fast_p.pixels, ref_p.pixels,
+            "clamped responsive SVG (>1024px) must key by CSS viewport dimensions and match fresh rasterization"
+        );
+        assert_eq!(
+            fast_p.pixels[50 * 1600 + 50],
+            0xFF_EF_44_44,
+            "100px rect must still cover x=50 after resize to 1600px"
+        );
+        assert_eq!(
+            fast_p.pixels[50 * 1600 + 115],
+            0xFF_FF_FF_FF,
+            "100px rect must NOT stretch to ~133px by reusing 1200px SVG raster"
         );
     }
 }

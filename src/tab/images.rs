@@ -899,7 +899,7 @@ impl Tab {
                     self.svg_cache_fingerprints.clear();
                 } else if !svg_roots.is_empty() {
                     self.svg_cache
-                        .retain(|&(svg_id, _, _, _), _| !svg_roots.contains(&svg_id));
+                        .retain(|k, _| !svg_roots.contains(&k.0));
                     self.svg_cache_fingerprints
                         .retain(|svg_id, _| !svg_roots.contains(svg_id));
                 }

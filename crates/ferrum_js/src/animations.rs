@@ -713,19 +713,50 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
         return false;
     }
     // For infinite transform animations on the element itself (e.g. a repeating
-    // horizontal marquee that translates past `vw + 256px` and wraps back into view),
-    // evaluate the full-cycle animated bounds across keyframe phases before culling
-    // so an outward pass can never permanently freeze the element offscreen.
-    if animates_transform
-        && e.pseudo == PseudoTarget::None
-        && box_target == target
-        && let Some((border, parent_world)) = tree.node_border_box_and_parent_world(
+    // horizontal marquee or a brief keyframe pass entering the viewport), prove
+    // conservatively that EVERY keyframe interval stays offscreen before culling.
+    if animates_transform && e.pseudo == PseudoTarget::None && box_target == target {
+        let easing_unit_bounded = |raw: &str| match ferrum_css::motion::Easing::parse(raw) {
+            Some(ferrum_css::motion::Easing::Bezier(_, y1, _, y2)) => {
+                (0.0..=1.0).contains(&y1) && (0.0..=1.0).contains(&y2)
+            }
+            _ => true,
+        };
+        if !easing_unit_bounded(&e.timing.easing)
+            || e.interval_easing
+                .as_deref()
+                .is_some_and(|raw| !easing_unit_bounded(raw))
+            || e.frames.iter().any(|f| !easing_unit_bounded(&f.easing))
+        {
+            return false;
+        }
+        // Multiple concurrent transform animations on the same node compose
+        // together; decline to cull independently when another is active.
+        let concurrent_transform_anims = rt
+            .animations
+            .active
+            .iter()
+            .filter(|&&other_id| {
+                animation(rt, other_id)
+                    .and_then(|a| effect(rt, a.effect))
+                    .is_some_and(|oe| {
+                        oe.target == Some(target)
+                            && oe.pseudo == PseudoTarget::None
+                            && effect_animates_transform(oe)
+                    })
+            })
+            .count();
+        if concurrent_transform_anims > 1 {
+            return false;
+        }
+        let Some((border, parent_world)) = tree.node_border_box_and_parent_world(
             box_target,
             rt.scroll_pos.0,
             rt.scroll_pos.1,
             Some(&axes),
-        )
-    {
+        ) else {
+            return false;
+        };
         let map_affine = |r: ferrum_layout::Rect, m: ferrum_css::matrix::Affine| -> ferrum_layout::Rect {
             if m == ferrum_css::matrix::Affine::IDENTITY {
                 return r;
@@ -756,6 +787,25 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
         if !rect_offscreen(map_affine(untranslated, parent_world)) {
             return false;
         }
+        let mut offsets: Vec<f64> = Vec::with_capacity(e.frames.len() + 2);
+        offsets.push(0.0);
+        if e.transition.is_none() {
+            let mut prev_frame_off: Option<f64> = None;
+            for f in e.frames.iter() {
+                if !f.offset.is_finite() || !(0.0..=1.0).contains(&f.offset) {
+                    return false;
+                }
+                if prev_frame_off.is_some_and(|p| f.offset <= p) {
+                    // Duplicate/unsorted keyframe offsets introduce step discontinuities.
+                    return false;
+                }
+                prev_frame_off = Some(f.offset);
+                if f.offset > 0.0 && f.offset < 1.0 {
+                    offsets.push(f.offset);
+                }
+            }
+        }
+        offsets.push(1.0);
         let base_style = rt.animations.underlying.get(&target).unwrap_or(style);
         let ctx = UnitContext {
             font_size: base_style.font_size,
@@ -764,7 +814,8 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
             ..Default::default()
         };
         let mut sample_st = base_style.clone();
-        for p in [0.0_f64, 0.25, 0.5, 0.75, 1.0] {
+        let mut states = Vec::with_capacity(offsets.len());
+        for &p in &offsets {
             sample_st.transforms = base_style.transforms.clone();
             if let Some((key, from, to)) = &e.transition {
                 from.clone()
@@ -783,21 +834,26 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
                     }
                 }
             }
-            let m = sample_st.transforms.resolve(untranslated.width, untranslated.height);
-            let (ox, oy) = sample_st.transforms.pivot(untranslated.width, untranslated.height);
-            let r = ferrum_layout::Rect {
-                x: untranslated.x + m.e,
-                y: untranslated.y + m.f,
-                width: untranslated.width,
-                height: untranslated.height,
+            states.push(sample_st.transforms.clone());
+        }
+        for pair in states.windows(2) {
+            let Some((min_x, min_y, max_x, max_y)) =
+                ferrum_css::transform::Transforms::interval_bounds(
+                    &pair[0],
+                    &pair[1],
+                    untranslated.width,
+                    untranslated.height,
+                )
+            else {
+                return false;
             };
-            let local = ferrum_css::matrix::Affine { e: 0.0, f: 0.0, ..m }.in_space(
-                r.x + ox,
-                r.y + oy,
-                1.0,
-            );
-            let world = parent_world * local;
-            if !rect_offscreen(map_affine(r, world)) {
+            let interval_rect = ferrum_layout::Rect {
+                x: untranslated.x + min_x,
+                y: untranslated.y + min_y,
+                width: (max_x - min_x).max(0.0),
+                height: (max_y - min_y).max(0.0),
+            };
+            if !rect_offscreen(map_affine(interval_rect, parent_world)) {
                 return false;
             }
         }

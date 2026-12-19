@@ -13,8 +13,9 @@ use ferrum_render::{FontSystem, Painter};
 use std::collections::HashMap;
 mod background;
 
-/// Cache key for rasterized inline `<svg>` elements: `(node, pixel_w, pixel_h, current_color)`.
-pub type SvgCacheKey = (NodeId, u32, u32, [u8; 4]);
+/// Cache key for rasterized inline `<svg>` elements:
+/// `(node, pixel_w, pixel_h, current_color, css_viewport_w_bits, css_viewport_h_bits)`.
+pub type SvgCacheKey = (NodeId, u32, u32, [u8; 4], u32, u32);
 
 pub struct PaintWebpageParams<'a> {
     pub doc: &'a Document,
@@ -987,7 +988,15 @@ fn paint_replaced_element(
             let tw = (cw.round() as u32).clamp(1, 1024);
             let th = (ch.round() as u32).clamp(1, 1024);
             let current_color = ln.style.color.to_rgba_array();
-            let key = (dom_id, tw, th, current_color);
+            let norm_bits = |v: f32| if v == 0.0 { 0.0_f32.to_bits() } else { v.to_bits() };
+            let key = (
+                dom_id,
+                tw,
+                th,
+                current_color,
+                norm_bits(cb.width),
+                norm_bits(cb.height),
+            );
             if !params.svg_cache.contains_key(&key)
                 && let Some(img) = svg.image_for_viewport(
                     dom_id, tw, th, current_color, (cb.width, cb.height),

@@ -1691,3 +1691,83 @@ fn culled_animation_resamples_on_get_computed_style_and_bounding_rect() {
     );
     app.shutdown();
 }
+
+#[test]
+fn offscreen_brief_keyframe_transform_pass_is_not_culled() {
+    // Leaf positioned at left: 2000px with translateX(0px) at 0%, 20%, 100%
+    // and translateX(-2000px) at 10% enters the 400px viewport around 10%
+    // even though [0, 0.25, 0.5, 0.75, 1.0] are all offscreen.
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;background:#ffffff;}
+        @keyframes briefpass {
+            0%   { transform: translateX(0px); }
+            10%  { transform: translateX(-2000px); }
+            20%  { transform: translateX(0px); }
+            100% { transform: translateX(0px); }
+        }
+        @keyframes overshoot {
+            0%   { transform: translateX(0px); }
+            100% { transform: translateX(40px); }
+        }
+        @keyframes offspin {
+            0%   { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        #brief{position:absolute;left:2000px;top:20px;width:40px;height:40px;background:#ef4444;
+               animation:briefpass 2s linear infinite;}
+        #over{position:absolute;left:800px;top:20px;width:40px;height:40px;background:#3b82f6;}
+        #over.run{animation:overshoot 2s cubic-bezier(0.5, -25, 0.5, 1) infinite;}
+        #spin{position:absolute;left:20px;top:2200px;width:40px;height:40px;background:#10b981;}
+        #spin.run{animation:offspin 1s linear infinite;}
+    </style></head><body>
+        <div id="brief"></div>
+        <div id="over"></div>
+        <div id="spin"></div>
+    </body></html>"#;
+    let (mut app, mut win, vp) = open_isolated(html, 400, 300);
+    app.set_reduced_motion(ReducedMotionPreference::Off);
+    let mut fonts = FontSystem::new();
+    let mut painter = Painter::new(400, 300);
+    app.tick(&mut win);
+    app.cur_tab_mut().paint(&mut painter, &mut fonts, vp, false);
+
+    // 1. Brief 10% keyframe pass must NOT be culled even when phase starts at 0% (offscreen).
+    let mut storage = BrowserStorage::in_memory();
+    app.cur_tab_mut().js.as_mut().unwrap().acknowledge_animation();
+    let _ = app.cur_tab_mut().tick_input(&mut storage);
+    assert!(
+        app.cur_tab().js.as_ref().unwrap().animation_changed(),
+        "infinite transform animation entering viewport at 10% keyframe must NOT be culled"
+    );
+
+    // 2. Overshoot cubic-bezier offscreen transform must NOT be culled.
+    let _ = eval(
+        &mut app,
+        "document.getElementById('brief').style.animation = 'none'; \
+         document.getElementById('over').className = 'run';",
+    );
+    app.cur_tab_mut().needs_style_and_layout = true;
+    app.cur_tab_mut().paint(&mut painter, &mut fonts, vp, false);
+    app.cur_tab_mut().js.as_mut().unwrap().acknowledge_animation();
+    let _ = app.cur_tab_mut().tick_input(&mut storage);
+    assert!(
+        app.cur_tab().js.as_ref().unwrap().animation_changed(),
+        "offscreen transform animation with overshoot cubic-bezier easing must NOT be culled"
+    );
+
+    // 3. Truly offscreen rotate(0..360deg) spinner far below viewport MUST still be culled.
+    let _ = eval(
+        &mut app,
+        "document.getElementById('over').className = ''; \
+         document.getElementById('spin').className = 'run';",
+    );
+    app.cur_tab_mut().needs_style_and_layout = true;
+    app.cur_tab_mut().paint(&mut painter, &mut fonts, vp, false);
+    app.cur_tab_mut().js.as_mut().unwrap().acknowledge_animation();
+    let _ = app.cur_tab_mut().tick_input(&mut storage);
+    assert!(
+        !app.cur_tab().js.as_ref().unwrap().animation_changed(),
+        "offscreen 2D spinner at y=2200px must stay culled"
+    );
+    app.shutdown();
+}

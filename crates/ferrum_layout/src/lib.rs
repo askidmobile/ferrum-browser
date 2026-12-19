@@ -33,6 +33,7 @@ pub use layout::{
 pub use paint_and_hit::{
     find_scrollable_container_at, hit_test_webpage, hit_test_webpage_scrolled,
     hit_test_webpage_styled, paint_webpage, paint_webpage_clipped, HitResult, PaintWebpageParams,
+    SvgCacheKey,
 };
 
 /// Extracts the first candidate URL from an HTML `srcset` attribute (handling `data:` URIs safely).
