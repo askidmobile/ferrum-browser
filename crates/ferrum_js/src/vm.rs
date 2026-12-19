@@ -1142,6 +1142,12 @@ impl JsRuntime {
         crate::realms::in_heap_remote_frames(self)
     }
 
+    /// Returns the effective document base URL for `realm` (`0` for the main document).
+    pub fn document_base_url_for_realm(&self, realm: u16) -> &Url {
+        self.realms
+            .document_base_url_for(realm, &self.document_base_url)
+    }
+
     /// Notifies the owning in-heap child realm that a nested host-backed `<iframe>`
     /// finished loading (or failed/denied), allowing its `window.load` to proceed.
     pub fn on_nested_remote_frame_done(&mut self, frame: NodeId) {

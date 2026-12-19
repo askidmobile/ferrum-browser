@@ -2096,3 +2096,228 @@ fn codex_round9_same_origin_parent_function_bridge_and_cyclic_rejection() {
     assert_eq!(page.eval("window.__parentCallRes"), "43");
     srv.join().unwrap();
 }
+
+#[test]
+fn codex_round10_same_origin_parent_mutations_src_origin_and_local_focus() {
+    // 1. Same-origin remote `parent` proxy supports `delete parent.prop` and
+    //    `Object.defineProperty(parent, ...)` (data, accessor, non-configurable)
+    //    while cross-origin `parent` still throws `SecurityError`.
+    // 2. Container `'src'` origin for `iframe.allow` is derived from `<iframe src>`
+    //    (and document base URL) independently of `nav_overrides`, so bare
+    //    `allow="fullscreen"` does NOT grant fullscreen after cross-origin navigation.
+    // 3. Embedded remote iframe calling its own `window.focus()` / `window.blur()`
+    //    (from initial inline script OR message handler) propagates to the host tab
+    //    instead of being discarded in the child's own `tick_frames()`.
+    let (other_base, other_srv) = server(2, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/xorigin-parent-check" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                function sec(fn) {
+                    try { fn(); return 'no-throw'; } catch (e) { return e.name; }
+                }
+                const delErr = sec(() => delete parent.someProp);
+                const defErr = sec(() => Object.defineProperty(parent, 'someProp', { value: 1 }));
+                parent.postMessage({ xoriginMut: delErr + '|' + defErr }, '*');
+                </script>"#,
+            ),
+            "/other-fs" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                parent.postMessage({ fsStep: 'other', enabled: document.fullscreenEnabled }, '*');
+                </script>"#,
+            ),
+            "/favicon.ico" => response("204 No Content", "", ""),
+            other => panic!("unexpected other path: {other}"),
+        }
+    });
+
+    let other_xorigin = format!("{other_base}/xorigin-parent-check");
+    let other_fs = format!("{other_base}/other-fs");
+    let (base, srv) = server(6, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!(
+                    r#"<!doctype html><body>
+                    <iframe id="so" src="/so-child"></iframe>
+                    <iframe id="xo" src="{other_xorigin}"></iframe>
+                    <iframe id="fs" src="/fs-a1" allow="fullscreen"></iframe>
+                    <iframe id="foc" src="/focus-child"></iframe>
+                    <script>
+                    window.__soChild = '';
+                    window.__soParentAfter = '';
+                    window.__xoMut = '';
+                    window.__fsLog = [];
+                    window.__focusLog = [];
+                    window.addEventListener('message', e => {{
+                        if (!e.data) return;
+                        if (e.data.soStep === 'installed') {{
+                            const callVal = window.onReady(5);
+                            const dynVal = window.dynVal;
+                            const accBefore = window.accVal;
+                            window.accVal = 20;
+                            const accAfter = window.accVal;
+                            const lockedA = window.lockedObj.a;
+                            window.__soParentBefore = [callVal, dynVal, accBefore, accAfter, lockedA].join('|');
+                            document.getElementById('so').contentWindow.postMessage('cleanup', '*');
+                        }} else if (e.data.soStep === 'cleaned') {{
+                            window.__soChild = e.data.report;
+                            window.__soParentAfter = [
+                                typeof window.onReady,
+                                'onReady' in window,
+                                'dynVal' in window,
+                                'accVal' in window,
+                                window.lockedObj.a
+                            ].join('|');
+                        }} else if (e.data.xoriginMut) {{
+                            window.__xoMut = e.data.xoriginMut;
+                        }} else if (e.data.fsStep) {{
+                            window.__fsLog.push(e.data.fsStep + ':' + e.data.enabled);
+                            if (e.data.fsStep === 'a1') {{
+                                document.getElementById('fs').contentWindow.location.href = {other_fs:?};
+                            }} else if (e.data.fsStep === 'other') {{
+                                document.getElementById('fs').contentWindow.location.href = '/fs-a2';
+                            }}
+                        }} else if (e.data.focusStep) {{
+                            window.__focusLog.push(
+                                e.data.focusStep
+                                + ':' + ((document.activeElement && document.activeElement.id) || 'none')
+                                + ':' + e.data.hasFocus
+                            );
+                            if (e.data.focusStep === 'inline-focused') {{
+                                document.getElementById('foc').contentWindow.postMessage('do-blur', '*');
+                            }} else if (e.data.focusStep === 'msg-blurred') {{
+                                document.getElementById('foc').contentWindow.postMessage('do-focus', '*');
+                            }}
+                        }}
+                    }});
+                    </script></body>"#
+                ),
+            ),
+            "/so-child" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                parent.onReady = x => x * 3;
+                Object.defineProperty(parent, 'dynVal', {
+                    value: 77,
+                    writable: false,
+                    enumerable: true,
+                    configurable: true,
+                });
+                let accStore = 10;
+                Object.defineProperty(parent, 'accVal', {
+                    get() { return accStore; },
+                    set(v) { accStore = v + 1; },
+                    enumerable: true,
+                    configurable: true,
+                });
+                const locked = { a: 9 };
+                Object.defineProperty(parent, 'lockedObj', {
+                    value: locked,
+                    configurable: false,
+                });
+                const descDyn = Object.getOwnPropertyDescriptor(parent, 'dynVal');
+                const descLocked = Object.getOwnPropertyDescriptor(parent, 'lockedObj');
+                const roRejected = (Reflect.set(parent, 'dynVal', 99) === false);
+                const keysOk = Object.keys(parent).includes('dynVal') && Object.keys(parent).includes('accVal');
+                const childAccBefore = parent.accVal;
+                parent.accVal = 11;
+                const childAccAfter = parent.accVal;
+                window.addEventListener('message', e => {
+                    if (e.data !== 'cleanup') return;
+                    const delOnReady = (delete parent.onReady);
+                    const delDyn = (delete parent.dynVal);
+                    const delAcc = (delete parent.accVal);
+                    const delLocked = Reflect.deleteProperty(parent, 'lockedObj');
+                    const report = [
+                        descDyn.value === 77 && descDyn.writable === false && descDyn.enumerable === true,
+                        descLocked.configurable === false,
+                        roRejected,
+                        keysOk,
+                        childAccBefore === 10 && childAccAfter === 12,
+                        delOnReady && !('onReady' in parent),
+                        delDyn && !('dynVal' in parent),
+                        delAcc && !('accVal' in parent),
+                        delLocked === false && parent.lockedObj.a === 9,
+                    ].join('|');
+                    parent.postMessage({ soStep: 'cleaned', report }, '*');
+                });
+                parent.postMessage({ soStep: 'installed' }, '*');
+                </script>"#,
+            ),
+            "/fs-a1" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                parent.postMessage({ fsStep: 'a1', enabled: document.fullscreenEnabled }, '*');
+                </script>"#,
+            ),
+            "/fs-a2" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                parent.postMessage({ fsStep: 'a2', enabled: document.fullscreenEnabled }, '*');
+                </script>"#,
+            ),
+            "/focus-child" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                window.focus();
+                setTimeout(() => {
+                    parent.postMessage({ focusStep: 'inline-focused', hasFocus: document.hasFocus() }, '*');
+                }, 40);
+                window.addEventListener('message', e => {
+                    if (e.data === 'do-blur') {
+                        window.blur();
+                        setTimeout(() => {
+                            parent.postMessage({ focusStep: 'msg-blurred', hasFocus: document.hasFocus() }, '*');
+                        }, 40);
+                    } else if (e.data === 'do-focus') {
+                        window.focus();
+                        setTimeout(() => {
+                            parent.postMessage({ focusStep: 'msg-focused', hasFocus: document.hasFocus() }, '*');
+                        }, 40);
+                    }
+                });
+                </script>"#,
+            ),
+            "/favicon.ico" => response("204 No Content", "", ""),
+            other => panic!("unexpected path: {other}"),
+        }
+    });
+
+    let mut page = Page::open_nowait(&format!("{base}/"));
+    page.wait_until(
+        "Boolean(window.__soChild && window.__soParentAfter && window.__xoMut && window.__fsLog.length === 3 && window.__focusLog.length === 3) ? 'done' : JSON.stringify({soBefore: window.__soParentBefore, soChild: window.__soChild, soAfter: window.__soParentAfter, xo: window.__xoMut, fs: window.__fsLog, foc: window.__focusLog})",
+        "done",
+        Duration::from_secs(6),
+    );
+    assert_eq!(page.eval("window.__soParentBefore"), "15|77|12|21|9");
+    assert_eq!(
+        page.eval("window.__soChild"),
+        "true|true|true|true|true|true|true|true|true"
+    );
+    assert_eq!(
+        page.eval("window.__soParentAfter"),
+        "undefined|false|false|false|9"
+    );
+    assert_eq!(page.eval("window.__xoMut"), "SecurityError|SecurityError");
+    assert_eq!(
+        page.eval("window.__fsLog.join(',')"),
+        "a1:true,other:false,a2:true"
+    );
+    assert_eq!(
+        page.eval("window.__focusLog.join(',')"),
+        "inline-focused:foc:true,msg-blurred:none:false,msg-focused:foc:true"
+    );
+    srv.join().unwrap();
+    other_srv.join().unwrap();
+}

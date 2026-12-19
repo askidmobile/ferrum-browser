@@ -2,7 +2,7 @@
 //! runtime handles, callbacks, or a DOM tree across origins.
 use crate::{
     JsRuntime, JsVal, ObjId,
-    value::{JsFunction, ObjectKind},
+    value::{JsFunction, ObjectKind, PropSlot},
     web_apis::{create_blank_html_subdoc, throw_dom_exception, wrap_dom_node, wrap_sub_document},
 };
 use ferrum_html::{Document, NodeId, NodeKind};
@@ -1082,10 +1082,20 @@ fn remote_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
         }
     }
 
-    // Same-origin Parent access: own properties/functions on parent's global,
+    // Same-origin Parent access: own properties/functions/accessors on parent's global,
     // then named child browsing context fallback, then undefined.
     if ep == Endpoint::Parent && same_origin_parent(rt).is_some() {
-        if let Some(val) = same_origin_parent_get(rt, handler, &key) {
+        if let Some(val) = same_origin_parent_get(rt, handler, &proxy_val, &key)? {
+            if let Some(JsVal::Object(target)) = args.first()
+                && let Some(slot) = rt.heap[target.0].props.get_mut(key.as_str())
+                && !slot.configurable
+                && !slot.accessor
+                && !slot.writable
+            {
+                // Keep mirrored non-configurable, non-writable target slot aligned
+                // with fresh cross-runtime clones so Proxy.[[Get]] invariants hold.
+                slot.value = val.clone();
+            }
             return Ok(val);
         }
         if !key.is_empty()
@@ -1136,29 +1146,69 @@ fn remote_window_set(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
     if ep == Endpoint::Parent
         && let Some(p) = same_origin_parent(rt)
     {
+        if crate::vm::array::index(&key).is_some()
+            || matches!(
+                key.as_str(),
+                "window" | "self" | "frames" | "top" | "parent" | "closed" | "document"
+            )
+        {
+            return Ok(JsVal::Bool(false));
+        }
+        let proxy_val = rt
+            .frames
+            .proxies
+            .get(&ep)
+            .map(|&id| JsVal::Object(id))
+            .unwrap_or_else(|| args.get(3).cloned().unwrap_or(JsVal::Undefined));
+        enum ExistingProp {
+            ChildSetter(ObjId),
+            ReadOnly,
+            ParentAccessor,
+            WritableOrMissing,
+        }
+        let existing = {
+            let outer = p
+                .try_borrow()
+                .map_err(|_| rt.throw_str("InvalidStateError: Parent is busy"))?;
+            match outer.own_slot(outer.global_obj, &key) {
+                Some(slot) if slot.accessor => match slot.setter() {
+                    None => ExistingProp::ReadOnly,
+                    Some(setter) => {
+                        if let Some(orig_fn) = unwrap_child_func_from_parent(rt, &outer, setter) {
+                            ExistingProp::ChildSetter(orig_fn)
+                        } else {
+                            ExistingProp::ParentAccessor
+                        }
+                    }
+                },
+                Some(slot) if !slot.writable => ExistingProp::ReadOnly,
+                _ => ExistingProp::WritableOrMissing,
+            }
+        };
+        match existing {
+            ExistingProp::ChildSetter(orig_fn) => {
+                rt.call_function(orig_fn, proxy_val, &[val])?;
+                return Ok(JsVal::Bool(true));
+            }
+            ExistingProp::ReadOnly => return Ok(JsVal::Bool(false)),
+            ExistingProp::ParentAccessor | ExistingProp::WritableOrMissing => {}
+        }
+        let mut limit = 1_048_576;
+        let captured = capture_for_parent(rt, &val, &mut limit)?;
         let mut outer = p
             .try_borrow_mut()
             .map_err(|_| rt.throw_str("InvalidStateError: Parent is busy"))?;
-        if let JsVal::Object(func) = val
-            && callable(rt, func)
-            && let Some(frame_id) = rt.frames.parent_frame_node
-            && let Some(ticket) = rt.frames.functions.capture(func)
-            && let Some(bound) = live::wrap_child_function_in_parent(&mut outer, frame_id, ticket)
-        {
-            let global = JsVal::Object(outer.global_obj);
-            outer
-                .set_prop(&global, &key, JsVal::Object(bound))
-                .map_err(|e| rt.throw_str(outer.format_console_val(&e, 0)))?;
-            return Ok(JsVal::Bool(true));
-        }
-        let mut limit = 1_048_576;
-        let data = copy_data(rt, &val, 0, &mut limit, &mut HashSet::new())
-            .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))?;
-        let restored = restore(&mut outer, data);
+        let restored = materialize_in_parent(rt, &mut outer, captured)?;
         let global = JsVal::Object(outer.global_obj);
+        if matches!(existing, ExistingProp::ParentAccessor) {
+            outer.begin_task();
+        }
         outer
             .set_prop(&global, &key, restored)
             .map_err(|e| rt.throw_str(outer.format_console_val(&e, 0)))?;
+        if matches!(existing, ExistingProp::ParentAccessor) {
+            outer.mark_pending_microtasks();
+        }
         return Ok(JsVal::Bool(true));
     }
     Err(security_error(rt))
@@ -1231,15 +1281,19 @@ fn remote_window_own_keys(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Resul
     let ep = decode_endpoint(rt, handler).ok_or_else(|| security_error(rt))?;
     let mut seen = HashSet::new();
     let mut keys = Vec::new();
-    let mut push_str = |s: &str, keys: &mut Vec<JsVal>| {
+    let mut push_key = |s: &str, keys: &mut Vec<JsVal>| {
         if seen.insert(s.to_owned()) {
-            keys.push(JsVal::str(s));
+            if s.starts_with("@@") {
+                keys.push(JsVal::Symbol(Rc::from(s)));
+            } else {
+                keys.push(JsVal::str(s));
+            }
         }
     };
     if let Some(list) = ancestor_frame_list(rt, ep) {
         for i in 0..list.len() {
             let idx = i.to_string();
-            push_str(&idx, &mut keys);
+            push_key(&idx, &mut keys);
         }
     }
     for k in [
@@ -1257,7 +1311,22 @@ fn remote_window_own_keys(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Resul
         "parent",
         "postMessage",
     ] {
-        push_str(k, &mut keys);
+        push_key(k, &mut keys);
+    }
+    let is_same_origin_parent = ep == Endpoint::Parent && same_origin_parent(rt).is_some();
+    if is_same_origin_parent
+        && let Some(p) = same_origin_parent(rt)
+        && let Ok(outer) = p.try_borrow()
+    {
+        let parent_keys: Vec<String> = outer.heap[outer.global_obj.0]
+            .props
+            .keys()
+            .map(|k| k.as_ref().to_owned())
+            .collect();
+        drop(outer);
+        for k in parent_keys {
+            push_key(&k, &mut keys);
+        }
     }
     if let Some(list) = ancestor_frame_list(rt, ep) {
         let names: Vec<String> = list
@@ -1266,31 +1335,283 @@ fn remote_window_own_keys(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Resul
             .map(|e| e.name.clone())
             .collect();
         for name in names {
-            push_str(&name, &mut keys);
+            push_key(&name, &mut keys);
         }
     }
-    push_str("then", &mut keys);
-    keys.push(JsVal::Symbol(Rc::from("@@toStringTag")));
-    keys.push(JsVal::Symbol(Rc::from("@@hasInstance")));
-    keys.push(JsVal::Symbol(Rc::from("@@isConcatSpreadable")));
+    if !is_same_origin_parent {
+        push_key("then", &mut keys);
+        keys.push(JsVal::Symbol(Rc::from("@@toStringTag")));
+        keys.push(JsVal::Symbol(Rc::from("@@hasInstance")));
+        keys.push(JsVal::Symbol(Rc::from("@@isConcatSpreadable")));
+    }
     Ok(JsVal::Object(rt.alloc_array(keys)))
+}
+
+fn is_remote_window_builtin_key(key: &str) -> bool {
+    matches!(
+        key,
+        "window"
+            | "self"
+            | "frames"
+            | "parent"
+            | "top"
+            | "closed"
+            | "length"
+            | "location"
+            | "opener"
+            | "postMessage"
+            | "close"
+            | "focus"
+            | "blur"
+    )
 }
 
 fn remote_window_gopd(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     let key = trap_key(rt, args.get(1));
-    if is_cross_origin_fallback_key(&key) {
-        return Ok(JsVal::Undefined);
-    }
     if let JsVal::Object(handler) = this
         && decode_endpoint(rt, handler) == Some(Endpoint::Parent)
-        && same_origin_parent(rt).is_some()
-        && !remote_window_has(rt, this.clone(), args)?.to_bool()
+        && let Some(p) = same_origin_parent(rt)
     {
+        if !is_remote_window_builtin_key(&key) && crate::vm::array::index(&key).is_none() {
+            let slot = {
+                let outer = p
+                    .try_borrow()
+                    .map_err(|_| rt.throw_str("InvalidStateError: Parent is busy"))?;
+                outer.own_slot(outer.global_obj, &key)
+            };
+            if let Some(slot) = slot {
+                let target = match args.first() {
+                    Some(JsVal::Object(t)) => Some(*t),
+                    _ => None,
+                };
+                return same_origin_parent_slot_descriptor(rt, handler, target, &p, &key, slot);
+            }
+            if !key.is_empty()
+                && !key.starts_with("@@")
+                && let Some(child_target) = rt
+                    .frames
+                    .parent_frames
+                    .iter()
+                    .find(|e| e.name == key)
+                    .map(|e| e.target.clone())
+            {
+                let val = resolve_child_target(rt, &child_target);
+                return Ok(make_descriptor(rt, val, false, false, true));
+            }
+            return Ok(JsVal::Undefined);
+        }
+    } else if is_cross_origin_fallback_key(&key) {
         return Ok(JsVal::Undefined);
     }
     let val = remote_window_get(rt, this, args)?;
     let enumerable = crate::vm::array::index(&key).is_some();
     Ok(make_descriptor(rt, val, false, enumerable, true))
+}
+
+fn remote_window_get_proto(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    if let JsVal::Object(handler) = this
+        && decode_endpoint(rt, handler) == Some(Endpoint::Parent)
+        && same_origin_parent(rt).is_some()
+    {
+        return Ok(JsVal::Object(rt.object_proto));
+    }
+    Ok(JsVal::Null)
+}
+
+fn remote_window_set_proto(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    args: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let cur = remote_window_get_proto(rt, this, args)?;
+    Ok(JsVal::Bool(jsval_same_proto(&cur, args.get(1))))
+}
+
+fn remote_window_define_property(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    args: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Err(security_error(rt));
+    };
+    let ep = decode_endpoint(rt, handler).ok_or_else(|| security_error(rt))?;
+    let Some(p) = (ep == Endpoint::Parent)
+        .then(|| same_origin_parent(rt))
+        .flatten()
+    else {
+        return Err(security_error(rt));
+    };
+    let key = trap_key(rt, args.get(1));
+    let Some(JsVal::Object(desc_obj)) = args.get(2) else {
+        return Err(rt.throw_str("TypeError: Property description must be an object"));
+    };
+    if crate::vm::array::index(&key).is_some()
+        || matches!(
+            key.as_str(),
+            "window" | "self" | "frames" | "top" | "parent" | "closed" | "location" | "document"
+        )
+    {
+        return Ok(JsVal::Bool(false));
+    }
+    let read_field = |rt: &mut JsRuntime, field: &str| -> Result<Option<JsVal>, JsVal> {
+        if !rt.has_property(*desc_obj, field)? {
+            return Ok(None);
+        }
+        rt.get_prop(&JsVal::Object(*desc_obj), field).map(Some)
+    };
+    let read_accessor =
+        |rt: &mut JsRuntime, field: &str| -> Result<Option<Option<ObjId>>, JsVal> {
+            match read_field(rt, field)? {
+                None => Ok(None),
+                Some(JsVal::Undefined) => Ok(Some(None)),
+                Some(JsVal::Object(f)) if rt.is_callable(f) => Ok(Some(Some(f))),
+                _ => Err(rt.throw_str("TypeError: invalid getter or setter")),
+            }
+        };
+    let enumerable = read_field(rt, "enumerable")?.map(|v| v.to_bool());
+    let configurable = read_field(rt, "configurable")?.map(|v| v.to_bool());
+    let local_value = read_field(rt, "value")?;
+    let writable = read_field(rt, "writable")?.map(|v| v.to_bool());
+    let local_get = read_accessor(rt, "get")?;
+    let local_set = read_accessor(rt, "set")?;
+    let is_accessor = local_get.is_some() || local_set.is_some();
+    let is_data = local_value.is_some() || writable.is_some();
+    if is_accessor && is_data {
+        return Err(rt.throw_str("TypeError: cannot mix accessors and data properties"));
+    }
+    let mut limit = 1_048_576;
+    let captured_value = match &local_value {
+        Some(v) => Some(capture_for_parent(rt, v, &mut limit)?),
+        None => None,
+    };
+    let captured_get = match local_get {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(f)) => Some(Some(capture_func_for_parent(rt, f)?)),
+    };
+    let captured_set = match local_set {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(f)) => Some(Some(capture_func_for_parent(rt, f)?)),
+    };
+    let mut outer = p
+        .try_borrow_mut()
+        .map_err(|_| rt.throw_str("InvalidStateError: Parent is busy"))?;
+    let parent_desc = outer.alloc_plain_obj();
+    if let Some(b) = enumerable {
+        outer.set_prop_raw(parent_desc, "enumerable", JsVal::Bool(b));
+    }
+    if let Some(b) = configurable {
+        outer.set_prop_raw(parent_desc, "configurable", JsVal::Bool(b));
+    }
+    if let Some(b) = writable {
+        outer.set_prop_raw(parent_desc, "writable", JsVal::Bool(b));
+    }
+    if let Some(v) = captured_value {
+        let materialized = materialize_in_parent(rt, &mut outer, v)?;
+        outer.set_prop_raw(parent_desc, "value", materialized);
+    }
+    if let Some(g) = captured_get {
+        let materialized = match g {
+            None => JsVal::Undefined,
+            Some(ticket) => materialize_func_in_parent(rt, &mut outer, ticket)?,
+        };
+        outer.set_prop_raw(parent_desc, "get", materialized);
+    }
+    if let Some(s) = captured_set {
+        let materialized = match s {
+            None => JsVal::Undefined,
+            Some(ticket) => materialize_func_in_parent(rt, &mut outer, ticket)?,
+        };
+        outer.set_prop_raw(parent_desc, "set", materialized);
+    }
+    let parent_global = outer.global_obj;
+    let ok = outer
+        .ordinary_define_from_desc(parent_global, &key, parent_desc)
+        .map_err(|e| rt.throw_str(outer.format_console_val(&e, 0)))?;
+    let resulting_slot = ok
+        .then(|| outer.own_slot(parent_global, &key))
+        .flatten();
+    drop(outer);
+    if ok
+        && let Some(slot) = resulting_slot
+        && !slot.configurable
+        && let Some(JsVal::Object(target)) = args.first()
+    {
+        // Keep the proxy target synchronized for non-configurable properties so
+        // Proxy.[[DefineOwnProperty]] and subsequent getOwnPropertyDescriptor
+        // invariant checks stay consistent with the live parent global.
+        let mut mirror = rt.own_slot(*target, &key).unwrap_or_else(|| PropSlot {
+            enumerable: false,
+            writable: false,
+            configurable: false,
+            ..PropSlot::data(JsVal::Undefined)
+        });
+        mirror.enumerable = slot.enumerable;
+        mirror.configurable = false;
+        mirror.accessor = slot.accessor;
+        if slot.accessor {
+            mirror.value = JsVal::Undefined;
+            mirror.writable = false;
+            if let Some(g) = local_get {
+                mirror.set_getter(g);
+            }
+            if let Some(s) = local_set {
+                mirror.set_setter(s);
+            }
+        } else {
+            mirror.functions = None;
+            mirror.writable = slot.writable;
+            if let Some(v) = local_value {
+                mirror.value = v;
+            } else if let Ok(outer) = p.try_borrow()
+                && let Some(v) = value_from_parent(rt, handler, &outer, &key, &slot.value)
+            {
+                mirror.value = v;
+            }
+        }
+        rt.heap[target.0].put(&key, mirror);
+    }
+    Ok(JsVal::Bool(ok))
+}
+
+fn remote_window_delete_property(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    args: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else {
+        return Err(security_error(rt));
+    };
+    let ep = decode_endpoint(rt, handler).ok_or_else(|| security_error(rt))?;
+    let Some(p) = (ep == Endpoint::Parent)
+        .then(|| same_origin_parent(rt))
+        .flatten()
+    else {
+        return Err(security_error(rt));
+    };
+    let key = trap_key(rt, args.get(1));
+    if crate::vm::array::index(&key).is_some()
+        || matches!(
+            key.as_str(),
+            "window" | "self" | "frames" | "top" | "parent" | "closed" | "location" | "document"
+        )
+    {
+        return Ok(JsVal::Bool(false));
+    }
+    let mut outer = p
+        .try_borrow_mut()
+        .map_err(|_| rt.throw_str("InvalidStateError: Parent is busy"))?;
+    let parent_global = outer.global_obj;
+    let deleted = outer.delete_property(parent_global, &key);
+    drop(outer);
+    if deleted
+        && let Ok(JsVal::Object(funcs)) = rt.get_prop(&JsVal::Object(handler), "__funcs")
+    {
+        rt.heap[funcs.0].props.remove(key.as_str());
+    }
+    Ok(JsVal::Bool(deleted))
 }
 
 fn remote_window_proxy(rt: &mut JsRuntime, ep: Endpoint) -> JsVal {
@@ -1305,13 +1626,11 @@ fn remote_window_proxy(rt: &mut JsRuntime, ep: Endpoint) -> JsVal {
         rt.set_native_method(handler, "has", remote_window_has);
         rt.set_native_method(handler, "ownKeys", remote_window_own_keys);
         rt.set_native_method(handler, "getOwnPropertyDescriptor", remote_window_gopd);
-        rt.set_native_method(handler, "getPrototypeOf", |_, _, _| Ok(JsVal::Null));
-        rt.set_native_method(handler, "setPrototypeOf", |_, _, args| {
-            Ok(JsVal::Bool(matches!(args.get(1), Some(JsVal::Null))))
-        });
+        rt.set_native_method(handler, "getPrototypeOf", remote_window_get_proto);
+        rt.set_native_method(handler, "setPrototypeOf", remote_window_set_proto);
         rt.set_native_method(handler, "preventExtensions", |_, _, _| Ok(JsVal::Bool(false)));
-        rt.set_native_method(handler, "defineProperty", |rt, _, _| Err(security_error(rt)));
-        rt.set_native_method(handler, "deleteProperty", |rt, _, _| Err(security_error(rt)));
+        rt.set_native_method(handler, "defineProperty", remote_window_define_property);
+        rt.set_native_method(handler, "deleteProperty", remote_window_delete_property);
         rt.alloc_obj(
             Some(rt.object_proto),
             ObjectKind::Proxy { target, handler },
@@ -2772,22 +3091,85 @@ fn call_parent(rt: &mut JsRuntime, name: JsVal, args: &[JsVal]) -> Result<JsVal,
     Ok(restore(rt, data))
 }
 
-fn same_origin_parent_get(rt: &mut JsRuntime, handler: ObjId, key: &str) -> Option<JsVal> {
-    let p = same_origin_parent(rt)?;
-    let outer = p.try_borrow().ok()?;
-    let val = &outer.heap[outer.global_obj.0].props.get(key)?.value;
+enum ParentValue {
+    Data(Data),
+    ChildFunc(Rc<u32>),
+}
+
+fn capture_func_for_parent(rt: &mut JsRuntime, func: ObjId) -> Result<Rc<u32>, JsVal> {
+    if !callable(rt, func) || rt.frames.parent_frame_node.is_none() {
+        return Err(throw_dom_exception(rt, 25, "DataCloneError"));
+    }
+    rt.frames
+        .functions
+        .capture(func)
+        .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))
+}
+
+fn capture_for_parent(
+    rt: &mut JsRuntime,
+    val: &JsVal,
+    limit: &mut usize,
+) -> Result<ParentValue, JsVal> {
     if let JsVal::Object(func) = val
-        && callable(&outer, *func)
+        && callable(rt, *func)
+        && rt.frames.parent_frame_node.is_some()
+        && let Some(ticket) = rt.frames.functions.capture(*func)
     {
-        if let Some(frame_id) = rt.frames.parent_frame_node
-            && let Some(ticket) = live::unwrap_child_function_ticket(&outer, frame_id, *func)
-            && let Some(&(orig_func, ref weak)) = rt.frames.functions.targets.get(&*ticket)
-            && weak.ptr_eq(&Rc::downgrade(&ticket))
-        {
-            drop(outer);
+        return Ok(ParentValue::ChildFunc(ticket));
+    }
+    copy_data(rt, val, 0, limit, &mut HashSet::new())
+        .map(ParentValue::Data)
+        .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))
+}
+
+fn materialize_func_in_parent(
+    rt: &mut JsRuntime,
+    outer: &mut JsRuntime,
+    ticket: Rc<u32>,
+) -> Result<JsVal, JsVal> {
+    rt.frames
+        .parent_frame_node
+        .and_then(|frame_id| live::wrap_child_function_in_parent(outer, frame_id, ticket))
+        .map(JsVal::Object)
+        .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))
+}
+
+fn materialize_in_parent(
+    rt: &mut JsRuntime,
+    outer: &mut JsRuntime,
+    val: ParentValue,
+) -> Result<JsVal, JsVal> {
+    match val {
+        ParentValue::Data(data) => Ok(restore(outer, data)),
+        ParentValue::ChildFunc(ticket) => materialize_func_in_parent(rt, outer, ticket),
+    }
+}
+
+fn unwrap_child_func_from_parent(
+    rt: &JsRuntime,
+    outer: &JsRuntime,
+    parent_func: ObjId,
+) -> Option<ObjId> {
+    let frame_id = rt.frames.parent_frame_node?;
+    let ticket = live::unwrap_child_function_ticket(outer, frame_id, parent_func)?;
+    let &(orig_func, ref weak) = rt.frames.functions.targets.get(&*ticket)?;
+    weak.ptr_eq(&Rc::downgrade(&ticket)).then_some(orig_func)
+}
+
+fn value_from_parent(
+    rt: &mut JsRuntime,
+    handler: ObjId,
+    outer: &JsRuntime,
+    key: &str,
+    val: &JsVal,
+) -> Option<JsVal> {
+    if let JsVal::Object(func) = val
+        && callable(outer, *func)
+    {
+        if let Some(orig_func) = unwrap_child_func_from_parent(rt, outer, *func) {
             return Some(JsVal::Object(orig_func));
         }
-        drop(outer);
         if let Ok(JsVal::Object(funcs)) = rt.get_prop(&JsVal::Object(handler), "__funcs")
             && let Some(slot) = rt.heap[funcs.0].props.get(key)
         {
@@ -2803,7 +3185,184 @@ fn same_origin_parent_get(rt: &mut JsRuntime, handler: ObjId, key: &str) -> Opti
         }
         return Some(JsVal::Object(bound));
     }
-    let data = copy_data(&outer, val, 0, &mut 1_048_576, &mut HashSet::new())?;
-    drop(outer);
+    let data = copy_data(outer, val, 0, &mut 1_048_576, &mut HashSet::new())?;
     Some(restore(rt, data))
+}
+
+fn call_parent_accessor(
+    rt: &mut JsRuntime,
+    spec: JsVal,
+    args: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let Some(p) = same_origin_parent(rt) else {
+        return Err(throw_dom_exception(rt, 18, "SecurityError"));
+    };
+    let JsVal::Str(spec) = spec else {
+        return Err(rt.throw_str("TypeError: Invalid parent accessor"));
+    };
+    let Some((kind, name)) = spec.split_once(':') else {
+        return Err(rt.throw_str("TypeError: Invalid parent accessor"));
+    };
+    let mut limit = 1_048_576;
+    let mut arg_data = Vec::new();
+    if kind == "set" {
+        let arg = args.first().cloned().unwrap_or(JsVal::Undefined);
+        arg_data.push(capture_for_parent(rt, &arg, &mut limit)?);
+    }
+    let mut outer = p
+        .try_borrow_mut()
+        .map_err(|_| rt.throw_str("InvalidStateError: Parent is busy"))?;
+    let global = outer.global_obj;
+    let slot = outer.own_slot(global, name);
+    let target = match (kind, slot) {
+        ("get", Some(s)) if s.accessor => s.getter(),
+        ("set", Some(s)) if s.accessor => s.setter(),
+        _ => None,
+    };
+    let Some(target) = target else {
+        return Ok(JsVal::Undefined);
+    };
+    let mut params = Vec::with_capacity(arg_data.len());
+    for v in arg_data {
+        params.push(materialize_in_parent(rt, &mut outer, v)?);
+    }
+    outer.begin_task();
+    let result = outer
+        .call_function(target, JsVal::Object(global), &params)
+        .map_err(|err| rt.throw_str(outer.format_console_val(&err, 0)))?;
+    outer.mark_pending_microtasks();
+    if let JsVal::Object(func) = result
+        && let Some(orig) = unwrap_child_func_from_parent(rt, &outer, func)
+    {
+        return Ok(JsVal::Object(orig));
+    }
+    let data = copy_data(&outer, &result, 0, &mut limit, &mut HashSet::new())
+        .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))?;
+    Ok(restore(rt, data))
+}
+
+fn wrap_parent_accessor_fn(
+    rt: &mut JsRuntime,
+    outer: &JsRuntime,
+    key: &str,
+    kind: &str,
+    func: Option<ObjId>,
+) -> Option<ObjId> {
+    let f = func?;
+    if let Some(orig) = unwrap_child_func_from_parent(rt, outer, f) {
+        return Some(orig);
+    }
+    let target = rt.alloc_native_fn("Window", call_parent_accessor);
+    let bound = rt.alloc_obj(
+        Some(rt.function_proto),
+        ObjectKind::Function(JsFunction::bound(
+            target,
+            JsVal::str(format!("{kind}:{key}")),
+            Vec::new(),
+        )),
+    );
+    Some(bound)
+}
+
+fn same_origin_parent_slot_descriptor(
+    rt: &mut JsRuntime,
+    handler: ObjId,
+    target: Option<ObjId>,
+    p: &Rc<RefCell<JsRuntime>>,
+    key: &str,
+    slot: PropSlot,
+) -> Result<JsVal, JsVal> {
+    let outer = p
+        .try_borrow()
+        .map_err(|_| rt.throw_str("InvalidStateError: Parent is busy"))?;
+    let desc = rt.alloc_plain_obj();
+    let mut mirror = PropSlot {
+        enumerable: slot.enumerable,
+        configurable: slot.configurable,
+        writable: slot.writable,
+        accessor: slot.accessor,
+        ..PropSlot::data(JsVal::Undefined)
+    };
+    if slot.accessor {
+        let g = wrap_parent_accessor_fn(rt, &outer, key, "get", slot.getter());
+        let s = wrap_parent_accessor_fn(rt, &outer, key, "set", slot.setter());
+        drop(outer);
+        mirror.set_getter(g);
+        mirror.set_setter(s);
+        rt.set_prop_raw(desc, "get", g.map_or(JsVal::Undefined, JsVal::Object));
+        rt.set_prop_raw(desc, "set", s.map_or(JsVal::Undefined, JsVal::Object));
+    } else {
+        let val = value_from_parent(rt, handler, &outer, key, &slot.value)
+            .unwrap_or(JsVal::Undefined);
+        drop(outer);
+        mirror.value = val.clone();
+        rt.set_prop_raw(desc, "value", val);
+        rt.set_prop_raw(desc, "writable", JsVal::Bool(slot.writable));
+    }
+    rt.set_prop_raw(desc, "enumerable", JsVal::Bool(slot.enumerable));
+    rt.set_prop_raw(desc, "configurable", JsVal::Bool(slot.configurable));
+    if !slot.configurable
+        && let Some(target_id) = target
+    {
+        rt.heap[target_id.0].put(key, mirror);
+    }
+    Ok(JsVal::Object(desc))
+}
+
+fn same_origin_parent_get(
+    rt: &mut JsRuntime,
+    handler: ObjId,
+    proxy_val: &JsVal,
+    key: &str,
+) -> Result<Option<JsVal>, JsVal> {
+    let Some(p) = same_origin_parent(rt) else {
+        return Ok(None);
+    };
+    enum Lookup {
+        Missing,
+        Value(JsVal),
+        ChildGetter(ObjId),
+        ParentGetter(ObjId),
+    }
+    let lookup = {
+        let Ok(outer) = p.try_borrow() else {
+            return Ok(None);
+        };
+        match outer.own_slot(outer.global_obj, key) {
+            None => Lookup::Missing,
+            Some(slot) if slot.accessor => match slot.getter() {
+                None => Lookup::Value(JsVal::Undefined),
+                Some(getter) => {
+                    if let Some(orig) = unwrap_child_func_from_parent(rt, &outer, getter) {
+                        Lookup::ChildGetter(orig)
+                    } else {
+                        Lookup::ParentGetter(getter)
+                    }
+                }
+            },
+            Some(slot) => match value_from_parent(rt, handler, &outer, key, &slot.value) {
+                Some(v) => Lookup::Value(v),
+                None => Lookup::Missing,
+            },
+        }
+    };
+    match lookup {
+        Lookup::Missing => Ok(None),
+        Lookup::Value(v) => Ok(Some(v)),
+        Lookup::ChildGetter(orig) => rt.call_function(orig, proxy_val.clone(), &[]).map(Some),
+        Lookup::ParentGetter(getter) => {
+            let mut outer = p
+                .try_borrow_mut()
+                .map_err(|_| rt.throw_str("InvalidStateError: Parent is busy"))?;
+            let global = JsVal::Object(outer.global_obj);
+            outer.begin_task();
+            let result = outer
+                .call_function(getter, global, &[])
+                .map_err(|err| rt.throw_str(outer.format_console_val(&err, 0)))?;
+            outer.mark_pending_microtasks();
+            let v = value_from_parent(rt, handler, &outer, key, &result)
+                .unwrap_or(JsVal::Undefined);
+            Ok(Some(v))
+        }
+    }
 }

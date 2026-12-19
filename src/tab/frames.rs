@@ -518,6 +518,26 @@ impl Tab {
         result
     }
 
+    fn container_src_origin(&self, id: NodeId, parent_realm: u16) -> Option<String> {
+        let js = self.js.as_ref()?;
+        let el = js.doc.as_element(id)?;
+        // Per W3C Permissions Policy §7.2, `srcdoc` and absent/empty/`about:blank` `src`
+        // attributes inherit the embedding document's origin as the `'src'` origin.
+        if el.get_attr("srcdoc").is_some() {
+            return None;
+        }
+        let src = el.get_attr("src").unwrap_or("").trim();
+        if src.is_empty() || src.eq_ignore_ascii_case("about:blank") {
+            return None;
+        }
+        let base_url = js.document_base_url_for_realm(parent_realm);
+        let resolved = base_url
+            .join_subresource(src)
+            .ok()
+            .or_else(|| Url::parse_web(src, Some(base_url)).ok());
+        Some(resolved.map_or_else(|| String::from("null"), |u| u.web_origin()))
+    }
+
     fn embed(
         &mut self,
         id: NodeId,
@@ -585,10 +605,7 @@ impl Tab {
             Some((name, origin)) => (name, origin),
             None => (attr_name.clone(), None),
         };
-        let src_origin = match &spec.source {
-            Source::Remote(_, u) | Source::RemoteForm(_, u) => Some(u.web_origin()),
-            _ => None,
-        };
+        let src_origin = self.container_src_origin(id, inherit.parent_realm);
         let parent_origin = self.url.web_origin();
         let mut parent_permissions = self.permissions_policy.clone();
         if inherit.parent_realm != 0
@@ -1196,6 +1213,7 @@ impl Tab {
                     )
                 })
                 .unwrap_or((None, false));
+            let container_src_origin = self.container_src_origin(id, parent_realm);
             let child_count = self
                 .frames
                 .children
@@ -1225,6 +1243,7 @@ impl Tab {
                 top_entries,
                 container_allow,
                 container_allow_fs,
+                container_src_origin,
                 child_count,
                 child_name_for_parent,
             ));
@@ -1235,6 +1254,7 @@ impl Tab {
             top_entries,
             container_allow,
             container_allow_fs,
+            container_src_origin,
             child_count,
             child_name_for_parent,
         ) in updates
@@ -1260,6 +1280,7 @@ impl Tab {
                     ctx.initial_top_frames = top_entries.clone();
                     ctx.container_allow = container_allow;
                     ctx.container_allow_fullscreen = container_allow_fs;
+                    ctx.src_origin = container_src_origin;
                 }
                 if let Some(rt) = child.tab.js.as_mut() {
                     bridge::sync_remote_state(
@@ -1563,7 +1584,19 @@ impl Tab {
                         js.frames.focus_outbox.push_back(req);
                     }
                 }
-                Endpoint::Local => {}
+                Endpoint::Local => {
+                    if self.frames.context.is_some() {
+                        js.frames.focus_outbox.push_back(req);
+                    } else {
+                        if let Some(prev) = self.frames.focus {
+                            focus_ops.push((prev, false));
+                        }
+                        if !req.focus && js.focused_node.is_some() {
+                            input::move_focus(js, None, &mut self.edited_field);
+                            self.interaction.focused = js.focused_node;
+                        }
+                    }
+                }
             }
         }
         for message in std::mem::take(&mut js.frames.outbox) {
@@ -1817,6 +1850,15 @@ impl Tab {
                         match req.to {
                             Endpoint::Local => {
                                 focus_ops.push((id, req.focus));
+                                if req.focus
+                                    && self.frames.context.is_some()
+                                    && js.frames.focus_outbox.len() < 64
+                                {
+                                    js.frames.focus_outbox.push_back(bridge::RemoteFocus {
+                                        to: Endpoint::Local,
+                                        focus: true,
+                                    });
+                                }
                             }
                             Endpoint::Parent => {
                                 if let Some(prev) = self.frames.focus {
