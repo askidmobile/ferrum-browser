@@ -133,8 +133,11 @@ impl PortPair {
     }
 
     pub(crate) fn set_waker(&self, side: PortSide, waker: Option<Waker>) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.sides[side.idx()].waker = waker;
+        let old = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut guard.sides[side.idx()].waker, waker)
+        };
+        drop(old);
     }
 
     pub(crate) fn can_enqueue_peer(&self, from: PortSide, size: usize) -> bool {
@@ -153,28 +156,35 @@ impl PortPair {
         if self.is_disentangled() {
             return true;
         }
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.disentangled {
-            return true;
-        }
-        let peer_idx = from.peer().idx();
-        let dst = &mut guard.sides[peer_idx];
-        if dst.closed {
-            return true;
-        }
-        if dst.queue.len() >= MAX_TASKS || dst.bytes.saturating_add(data.size) > MAX_QUEUE {
-            return false;
-        }
-        let seq = NEXT_MSG_SEQ.fetch_add(1, Ordering::Relaxed);
-        dst.bytes += data.size;
-        dst.queue.push_back(PortMessage { seq, data, ports });
-        self.pending[peer_idx].store(dst.queue.len(), Ordering::Release);
-        let waker = dst.waker.clone();
-        drop(guard);
+        let (ok, waker, rejected_ports) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.disentangled {
+                (true, None, Some(ports))
+            } else {
+                let peer_idx = from.peer().idx();
+                let dst = &mut guard.sides[peer_idx];
+                if dst.closed {
+                    (true, None, Some(ports))
+                } else if dst.queue.len() >= MAX_TASKS
+                    || dst.bytes.saturating_add(data.size) > MAX_QUEUE
+                {
+                    (false, None, Some(ports))
+                } else {
+                    let seq = NEXT_MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+                    dst.bytes += data.size;
+                    dst.queue.push_back(PortMessage { seq, data, ports });
+                    self.pending[peer_idx].store(dst.queue.len(), Ordering::Release);
+                    (true, dst.waker.clone(), None)
+                }
+            }
+        };
+        // Drop any rejected `TransferredPort`s strictly outside `self.inner` so
+        // mutual port-transfer cycles can never re-enter a locked pair mutex.
+        drop(rejected_ports);
         if let Some(wake) = waker {
             wake();
         }
-        true
+        ok
     }
 
     fn peek_seq(&self, side: PortSide) -> Option<u64> {
@@ -199,24 +209,34 @@ impl PortPair {
 
     fn close_and_disentangle(&self, side: PortSide) {
         self.disentangled.store(true, Ordering::Release);
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.disentangled = true;
-        let q = &mut guard.sides[side.idx()];
-        q.closed = true;
-        q.queue.clear();
-        q.bytes = 0;
-        q.waker = None;
-        self.pending[side.idx()].store(0, Ordering::Release);
+        let (dropped_queue, dropped_waker) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.disentangled = true;
+            let q = &mut guard.sides[side.idx()];
+            q.closed = true;
+            let dropped_queue = std::mem::take(&mut q.queue);
+            q.bytes = 0;
+            let dropped_waker = q.waker.take();
+            self.pending[side.idx()].store(0, Ordering::Release);
+            (dropped_queue, dropped_waker)
+        };
+        drop(dropped_waker);
+        drop(dropped_queue);
     }
 
     pub(crate) fn mark_side_dropped(&self, side: PortSide) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let q = &mut guard.sides[side.idx()];
-        q.closed = true;
-        q.queue.clear();
-        q.bytes = 0;
-        q.waker = None;
-        self.pending[side.idx()].store(0, Ordering::Release);
+        let (dropped_queue, dropped_waker) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let q = &mut guard.sides[side.idx()];
+            q.closed = true;
+            let dropped_queue = std::mem::take(&mut q.queue);
+            q.bytes = 0;
+            let dropped_waker = q.waker.take();
+            self.pending[side.idx()].store(0, Ordering::Release);
+            (dropped_queue, dropped_waker)
+        };
+        drop(dropped_waker);
+        drop(dropped_queue);
     }
 }
 

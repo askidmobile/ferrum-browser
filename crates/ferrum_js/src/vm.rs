@@ -1182,6 +1182,7 @@ impl JsRuntime {
             if !self.realms.scripts_allowed(r) {
                 return None;
             }
+            crate::realms::reset_child_write_insert_pos_for_script(self, r, script_nid);
             r
         };
         let prev = self.realms.current;

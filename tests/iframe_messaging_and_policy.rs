@@ -1641,3 +1641,99 @@ fn codex_round3_child_write_order_windowproxy_focus_and_window_name_navigation()
     other_srv.join().unwrap();
     root_srv.join().unwrap();
 }
+
+#[test]
+fn codex_round4_port_cycle_close_no_deadlock_and_consecutive_child_writes() {
+    // 1. Mutual queued MessagePort transfer cycles must NEVER deadlock when closing
+    //    or dropping ports (drop queued `TransferredPort`s outside the pair mutex).
+    let mut rt = JsRuntime::new(
+        parse_html("<!doctype html><body></body>"),
+        Url::parse("https://ports.example/index.html").unwrap(),
+        HttpClient::new(),
+    );
+    assert_eq!(
+        eval_rt(
+            &mut rt,
+            r#"(() => {
+                // Direct 2-channel cycle: ch1's port1 queue holds ch2.port2,
+                // and ch2's port2 queue holds ch1.port2; closing ch1.port1 cascades
+                // back into ch1 via mark_side_dropped().
+                const ch1 = new MessageChannel();
+                const ch2 = new MessageChannel();
+                ch1.port2.postMessage('to-ch1-port1', [ch2.port2]);
+                ch2.port1.postMessage('to-ch2-port2', [ch1.port2]);
+                ch1.port1.close();
+                ch2.port1.close();
+
+                // Same-side cycle (port1 queue <-> port1 queue) closed via GC drop.
+                (() => {
+                    const a = new MessageChannel();
+                    const b = new MessageChannel();
+                    a.port2.postMessage('ab', [b.port1]);
+                    b.port2.postMessage('ba', [a.port1]);
+                    a.port2.close();
+                    b.port2.close();
+                })();
+                return 'no-deadlock';
+            })()"#
+        ),
+        "no-deadlock"
+    );
+    rt.collect_garbage();
+
+    // 2. Consecutive `document.write()` calls from one in-heap child script
+    //    inserting external A, external B, and inline C ahead of original parser
+    //    script `orig-after` must execute strictly in order:
+    //    start -> ext-a -> from-a-write -> ext-b:42 -> inline-c:42 -> orig-after.
+    let (base, srv) = server(4, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>
+                <iframe id="cw"></iframe>
+                <script>
+                const cw = document.getElementById('cw');
+                // Materialize an in-heap child realm first so `srcdoc` runs via
+                // in-heap `run_parsed_subdoc_scripts` + `insert_child_write`.
+                void cw.contentWindow;
+                cw.srcdoc = [
+                    '<script>',
+                    'window.__seq = ["start"];',
+                    'document.write("<script src=\\"/cw-a.js\\"><\\/script>");',
+                    'document.write("<script src=\\"/cw-b.js\\"><\\/script>");',
+                    'document.write("<script>window.__seq.push(\\"inline-c:\\" + window.__fromB);<\\/script>");',
+                    '<\/script>',
+                    '<script>window.__seq.push("orig-after");<\/script>'
+                ].join('');
+                </script>
+                </body>"#,
+            ),
+            "/cw-a.js" => response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                r#"window.__fromA = 10; window.__seq.push('ext-a'); document.write('<script>window.__seq.push("from-a-write");<\/script>');"#,
+            ),
+            "/cw-b.js" => response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                "window.__fromB = window.__fromA + 32; window.__seq.push('ext-b:' + window.__fromB);",
+            ),
+            "/favicon.ico" => response("204 No Content", "", ""),
+            other => panic!("unexpected path: {other}"),
+        }
+    });
+
+    let mut page = Page::open_nowait(&format!("{base}/"));
+    page.wait_until(
+        "Boolean(document.getElementById('cw').contentWindow.__seq && document.getElementById('cw').contentWindow.__seq.length === 6)",
+        "true",
+        Duration::from_secs(6),
+    );
+    assert_eq!(
+        page.eval("document.getElementById('cw').contentWindow.__seq.join(',')"),
+        "start,ext-a,from-a-write,ext-b:42,inline-c:42,orig-after"
+    );
+    srv.join().unwrap();
+}
