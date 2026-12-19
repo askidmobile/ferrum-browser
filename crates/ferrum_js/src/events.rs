@@ -46,8 +46,14 @@ pub(crate) struct State {
     signals: HashMap<ObjId, Signal>,
     pub(crate) pointer_capture: PointerCapture,
     wheel_registered: bool,
+    wheel_defined_prop: bool,
     wheel_attr_gen: Option<u64>,
     has_wheel_attr: bool,
+    anim_registered: bool,
+    anim_defined_prop: bool,
+    anim_attr_gen: Option<u64>,
+    has_anim_attr: bool,
+    pub(crate) pending_scroll: Vec<(u16, Option<NodeId>)>,
 }
 #[derive(Default)]
 struct Signal {
@@ -131,7 +137,8 @@ impl State {
         })
     }
     pub(crate) fn busy(&self) -> bool {
-        self.signals.values().any(|s| s.deadline.is_some())
+        !self.pending_scroll.is_empty()
+            || self.signals.values().any(|s| s.deadline.is_some())
     }
 }
 
@@ -220,6 +227,9 @@ pub(crate) fn assignment(rt: &mut JsRuntime, id: ObjId, key: &str, val: &JsVal) 
             if matches!(name, "wheel" | "mousewheel") {
                 rt.events.wheel_registered = true;
             }
+            if is_animation_event_name(name) {
+                rt.events.anim_registered = true;
+            }
             let order = rt.events.next();
             rt.events
                 .handlers
@@ -291,6 +301,9 @@ pub(crate) fn add(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResul
     let order = rt.events.next();
     if matches!(name.as_str(), "wheel" | "mousewheel") {
         rt.events.wheel_registered = true;
+    }
+    if is_animation_event_name(name.as_str()) {
+        rt.events.anim_registered = true;
     }
     let existing = list(rt, target, &name);
     if !existing
@@ -408,6 +421,9 @@ impl JsRuntime {
         if !self.scripting_enabled {
             return false;
         }
+        if self.events.wheel_defined_prop {
+            return true;
+        }
         if self.events.wheel_registered {
             let active = ["wheel", "mousewheel"].iter().any(|&ty| {
                 self.win_listeners.get(ty).is_some_and(|v| !v.is_empty())
@@ -428,7 +444,7 @@ impl JsRuntime {
             }
             self.events.wheel_registered = false;
         }
-        let generation = self.doc.dirty_generation;
+        let generation = self.doc.visual_generation;
         if self.events.wheel_attr_gen != Some(generation) {
             self.events.has_wheel_attr = self.doc.nodes.iter().any(|node| {
                 matches!(&node.kind, ferrum_html::NodeKind::Element(el)
@@ -438,6 +454,252 @@ impl JsRuntime {
         }
         self.events.has_wheel_attr
     }
+
+    /// Returns `true` when any non-passive `wheel` or `mousewheel` listener (or
+    /// `onwheel`/`onmousewheel` property/attribute handler, which is non-passive per
+    /// DOM/UI Events spec) exists along the hit event propagation path of `target`.
+    /// When `false`, `preventDefault()` is guaranteed to be a no-op so native
+    /// scrolling can execute immediately without blocking on JavaScript.
+    pub fn has_non_passive_wheel_listener(&mut self, target: Option<NodeId>) -> bool {
+        if !self.scripting_enabled || !self.has_wheel_listener() {
+            return false;
+        }
+        if self.events.wheel_defined_prop {
+            return true;
+        }
+        let check_list = |listeners: Option<&Vec<Listener>>| {
+            listeners.is_some_and(|v| v.iter().any(|l| !l.passive))
+        };
+        let check_obj = |rt: &JsRuntime, obj: ObjId| -> bool {
+            if rt
+                .events
+                .handlers
+                .get(&obj)
+                .is_some_and(|m| m.contains_key("wheel") || m.contains_key("mousewheel"))
+            {
+                return true;
+            }
+            if rt.events.other.get(&obj).is_some_and(|m| {
+                check_list(m.get("wheel")) || check_list(m.get("mousewheel"))
+            }) {
+                return true;
+            }
+            if let Some(ho) = rt.heap.get(obj.0) {
+                for key in ["onwheel", "onmousewheel"] {
+                    if let Some(slot) = ho.props.get(key)
+                        && let JsVal::Object(f) = slot.value
+                        && rt.is_callable(f)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let mut win_obj = self.global_obj;
+        if let Some(start) = target {
+            // Child-realm nodes can relay wheel events to their parent frame;
+            // treat child-realm hits conservatively so parent preventDefault works.
+            if self
+                .doc
+                .nodes
+                .get(start.0)
+                .is_some_and(|n| n.owner_doc != self.doc.root())
+            {
+                return true;
+            }
+            let mut last_doc = None;
+            let mut check_node = |node: NodeId| -> bool {
+                last_doc = Some(node);
+                if let Some(el) = self.doc.as_element(node)
+                    && (el.get_attr("onwheel").is_some()
+                        || el.get_attr("onmousewheel").is_some())
+                {
+                    return true;
+                }
+                if node == self.doc.root() {
+                    if check_list(self.doc_listeners.get("wheel"))
+                        || check_list(self.doc_listeners.get("mousewheel"))
+                    {
+                        return true;
+                    }
+                } else if check_list(self.node_listeners.get(&(node, "wheel".to_owned())))
+                    || check_list(self.node_listeners.get(&(node, "mousewheel".to_owned())))
+                {
+                    return true;
+                }
+                if let Some(&obj) = self.dom_wrappers.get(&node)
+                    && check_obj(self, obj)
+                {
+                    return true;
+                }
+                false
+            };
+            if check_node(start) {
+                return true;
+            }
+            for anc in self.doc.event_path(start, true) {
+                if check_node(anc) {
+                    return true;
+                }
+            }
+            if let Some(doc_node) = last_doc
+                && let Some(w) = self.realms.window_for_doc(doc_node)
+            {
+                win_obj = w;
+            }
+        }
+
+        if win_obj == self.realms.main_global_obj()
+            && (check_list(self.win_listeners.get("wheel"))
+                || check_list(self.win_listeners.get("mousewheel")))
+        {
+            return true;
+        }
+        check_obj(self, win_obj)
+    }
+
+    /// Queues a deduplicated `scroll` event for `target` (`None` = document/window)
+    /// to be coalesced and fired once per frame tick per HTML/CSSOM View spec,
+    /// while immediately marking observers scroll-dirty.
+    pub fn queue_scroll_event(&mut self, target: Option<NodeId>) {
+        self.view_changed();
+        if !self.scripting_enabled {
+            return;
+        }
+        let entry = (self.realms.current, target);
+        if !self.events.pending_scroll.contains(&entry) {
+            self.events.pending_scroll.push(entry);
+        }
+    }
+
+    pub fn has_pending_scroll_events(&self) -> bool {
+        !self.events.pending_scroll.is_empty()
+    }
+
+    /// Dispatches all queued coalesced `scroll` events once per frame tick.
+    pub fn flush_scroll_events(&mut self) -> bool {
+        if self.events.pending_scroll.is_empty() || !self.scripting_enabled {
+            self.events.pending_scroll.clear();
+            return false;
+        }
+        let queued = std::mem::take(&mut self.events.pending_scroll);
+        let mut ran = false;
+        for (i, (realm, target)) in queued.iter().copied().enumerate() {
+            if crate::interrupt::requested() {
+                break;
+            }
+            if ran && crate::interrupt::yield_requested() {
+                self.events.pending_scroll.extend_from_slice(&queued[i..]);
+                break;
+            }
+            if realm != 0 && !self.realms.is_active(realm) {
+                continue;
+            }
+            self.with_realm(realm, |rt| {
+                let _ = crate::web_apis::dispatch_dom_event(
+                    rt,
+                    target,
+                    crate::web_apis::DomEventInit {
+                        event_type: String::from("scroll"),
+                        bubbles: false,
+                        ..Default::default()
+                    },
+                );
+            });
+            ran = true;
+        }
+        ran
+    }
+
+    /// Fast O(1) check whether any listener for the specific CSS animation/transition
+    /// lifecycle event `kind` (e.g. `"animationiteration"` vs `"transitionend"`) is
+    /// currently registered anywhere in the runtime so `css::tick` avoids allocating
+    /// & dispatching unobserved `animationiteration` storms across 100+ shimmer nodes.
+    pub(crate) fn has_animation_event_listener_kind(&mut self, kind: &str) -> bool {
+        if !self.scripting_enabled {
+            return false;
+        }
+        if self.events.anim_defined_prop {
+            return true;
+        }
+        if self.events.anim_registered {
+            let active_any = ANIM_EVENT_NAMES.iter().any(|&ty| {
+                self.win_listeners.get(ty).is_some_and(|v| !v.is_empty())
+                    || self.doc_listeners.get(ty).is_some_and(|v| !v.is_empty())
+            }) || self.node_listeners.iter().any(|((_, ty), v)| {
+                is_animation_event_name(ty.as_str()) && !v.is_empty()
+            }) || self.events.other.values().any(|m| {
+                ANIM_EVENT_NAMES
+                    .iter()
+                    .any(|&ty| m.get(ty).is_some_and(|v| !v.is_empty()))
+            }) || self
+                .events
+                .handlers
+                .values()
+                .any(|m| ANIM_EVENT_NAMES.iter().any(|&ty| m.contains_key(ty)));
+            if !active_any {
+                self.events.anim_registered = false;
+            } else {
+                let active_kind = self.win_listeners.get(kind).is_some_and(|v| !v.is_empty())
+                    || self.doc_listeners.get(kind).is_some_and(|v| !v.is_empty())
+                    || self
+                        .node_listeners
+                        .iter()
+                        .any(|((_, ty), v)| ty == kind && !v.is_empty())
+                    || self
+                        .events
+                        .other
+                        .values()
+                        .any(|m| m.get(kind).is_some_and(|v| !v.is_empty()))
+                    || self
+                        .events
+                        .handlers
+                        .values()
+                        .any(|m| m.contains_key(kind));
+                if active_kind {
+                    return true;
+                }
+            }
+        }
+        let generation = self.doc.visual_generation;
+        if self.events.anim_attr_gen != Some(generation) {
+            self.events.has_anim_attr = self.doc.nodes.iter().any(|node| {
+                matches!(&node.kind, ferrum_html::NodeKind::Element(el)
+                    if ANIM_EVENT_ATTRS.iter().any(|a| el.get_attr(a).is_some()))
+            });
+            self.events.anim_attr_gen = Some(generation);
+        }
+        self.events.has_anim_attr
+    }
+}
+
+const ANIM_EVENT_NAMES: &[&str] = &[
+    "animationstart",
+    "animationiteration",
+    "animationend",
+    "animationcancel",
+    "transitionrun",
+    "transitionstart",
+    "transitionend",
+    "transitioncancel",
+];
+
+const ANIM_EVENT_ATTRS: &[&str] = &[
+    "onanimationstart",
+    "onanimationiteration",
+    "onanimationend",
+    "onanimationcancel",
+    "ontransitionrun",
+    "ontransitionstart",
+    "ontransitionend",
+    "ontransitioncancel",
+];
+
+#[inline]
+fn is_animation_event_name(name: &str) -> bool {
+    ANIM_EVENT_NAMES.contains(&name)
 }
 pub(crate) fn install_window(rt: &mut JsRuntime) {
     rt.set_global_fn("addEventListener", add);
@@ -998,6 +1260,17 @@ pub(crate) fn is_internal_event_field(rt: &JsRuntime, ev: ObjId, key: &str) -> b
 }
 /// An explicit script definition owns this property now; keep it reflectable
 /// even when internal event updates later touch the same field name.
+pub(crate) fn note_defined_property(rt: &mut JsRuntime, key: &str) {
+    if let Some(ev) = key.strip_prefix("on") {
+        if matches!(ev, "wheel" | "mousewheel") {
+            rt.events.wheel_defined_prop = true;
+        }
+        if is_animation_event_name(ev) {
+            rt.events.anim_defined_prop = true;
+        }
+    }
+}
+
 pub(crate) fn expose_event_field(rt: &mut JsRuntime, ev: ObjId, key: &str) {
     if let Some(fields) = rt.events.fields.get_mut(&ev) {
         fields.remove(key);

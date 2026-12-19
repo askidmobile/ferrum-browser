@@ -23,9 +23,13 @@ pub mod layout;
 pub mod paint_and_hit;
 
 pub use box_model::{
-    Dimensions, EdgeSizes, ElementScroll, LayoutNode, LayoutTree, Rect, ScrollAxes, ScrollExtent, SearchMatch, TextRun,
+    Dimensions, EdgeSizes, ElementScroll, LayoutNode, LayoutTree, PseudoOrigin, Rect, ScrollAxes,
+    ScrollExtent, SearchMatch, TextRun,
 };
-pub use layout::{build_layout_tree, is_paint_only_change, LayoutContext};
+pub use layout::{
+    build_layout_tree, is_paint_only_change, InnerScrollBlitSpec, LayoutContext,
+    ScrollBlitFixedPlan,
+};
 pub use paint_and_hit::{
     find_scrollable_container_at, hit_test_webpage, hit_test_webpage_scrolled,
     hit_test_webpage_styled, paint_webpage, paint_webpage_clipped, HitResult, PaintWebpageParams,

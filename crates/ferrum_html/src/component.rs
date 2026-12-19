@@ -368,7 +368,7 @@ impl Document {
         self.components.hosts.insert(root, host);
         self.components.shadows.insert(root, config);
         self.components.attached.insert(host, root);
-        self.mark_dirty();
+        self.mark_tree_mutated(host);
         Some(root)
     }
     pub fn is_slot(&self, node: NodeId) -> bool {
@@ -394,7 +394,7 @@ impl Document {
             list.retain(|n| !unique.contains(n));
         }
         self.components.manual.insert(slot, nodes);
-        self.mark_dirty();
+        self.mark_tree_mutated(slot);
     }
     pub fn slottable(&self, node: NodeId) -> bool {
         matches!(

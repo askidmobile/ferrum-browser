@@ -214,32 +214,14 @@ impl Frame {
                 None => (0, h),
             };
             if row1 > row0 {
-                let rows = row1 - row0;
                 let dst_slice = &mut dst.pixels[(y + row0) * stride..(y + row1) * stride];
-                if rows.saturating_mul(w) >= 400_000 {
-                    crate::tab::pool::TabPool::global().parallel_bands_mut(
-                        dst_slice,
-                        stride,
-                        400_000,
-                        |band_row, band_dst| {
-                            let src_band = &src_pixels[(row0 + band_row) * w..];
-                            for (src, row) in src_band
-                                .chunks_exact(w)
-                                .zip(band_dst.chunks_exact_mut(stride))
-                            {
-                                row[x..x + w].copy_from_slice(src);
-                            }
-                        },
-                    );
-                } else {
-                    let src_start = row0 * w;
-                    let src_end = row1 * w;
-                    for (src, row) in src_pixels[src_start..src_end]
-                        .chunks_exact(w)
-                        .zip(dst_slice.chunks_exact_mut(stride))
-                    {
-                        row[x..x + w].copy_from_slice(src);
-                    }
+                let src_start = row0 * w;
+                let src_end = row1 * w;
+                for (src, row) in src_pixels[src_start..src_end]
+                    .chunks_exact(w)
+                    .zip(dst_slice.chunks_exact_mut(stride))
+                {
+                    row[x..x + w].copy_from_slice(src);
                 }
             }
             return Some(((y + row0) as u32, (y + row1) as u32));
@@ -650,9 +632,11 @@ impl Pipe {
             return None;
         }
         state.tick = false;
+        let input = std::mem::take(&mut state.input);
+        self.interrupt.clear_yield();
         Some(Work {
             view: state.view,
-            input: std::mem::take(&mut state.input),
+            input,
             video_gaps: std::mem::take(&mut state.video_gaps),
             version: self.interrupt.version(),
             serial: state.serial,
@@ -771,8 +755,12 @@ impl Client {
         if state.closed {
             return;
         }
+        let urgent_scroll = matches!(input, Input::Wheel(..) | Input::Scroll(..));
         state.enqueue(input);
         state.serial = state.serial.wrapping_add(1);
+        if urgent_scroll {
+            self.pipe.interrupt.request_yield();
+        }
         self.pipe.wake.notify_one();
     }
     pub(super) fn post(&self, command: Command) {
@@ -1388,6 +1376,7 @@ impl Renderer {
     ) -> Self {
         let mut tab = Tab::empty(id, url, http, &store, initial.w as f32, initial.h as f32);
         tab.set_reduced_motion(initial.reduced_motion);
+        tab.set_smooth_wheel_enabled(true);
         tab.set_gpu_video_overlay_enabled(initial.gpu_video);
         let weak = Arc::downgrade(&pipe);
         tab.set_net_waker(Arc::new(move || {
@@ -1459,7 +1448,7 @@ impl Renderer {
             version,
             serial,
         } = work;
-        let has_scroll_input = input
+        let mut has_scroll_input = input
             .iter()
             .any(|ev| matches!(ev, Input::Wheel(..) | Input::Scroll(..)));
         let has_task_input = input.iter().any(|ev| matches!(ev, Input::Task(..)));
@@ -1553,6 +1542,12 @@ impl Renderer {
         if version != self.pipe.interrupt.version() {
             return;
         }
+        if !has_task_input
+            && !has_scroll_input
+            && tab.advance_smooth_scroll(std::time::Instant::now())
+        {
+            has_scroll_input = true;
+        }
         if has_scroll_input {
             self.last_scroll_input = Some(std::time::Instant::now());
         }
@@ -1587,6 +1582,8 @@ impl Renderer {
         if version != self.pipe.interrupt.version() {
             return;
         }
+        let skip_paint_for_urgent_scroll =
+            !has_scroll_input && self.pipe.interrupt.is_yield_requested();
         if self.sticky_media_activated
             && self.activated_gen != Some(tab.nav_generation)
             && let Some(js) = &mut tab.js
@@ -1601,7 +1598,12 @@ impl Renderer {
         }
         let mut frame = None;
         let mut video_update: Option<Option<VideoLayer>> = None;
-        if view.visible
+        // If a wheel/scroll event arrived while this background tick was running,
+        // skip painting the stale pre-scroll frame (so the queued wheel input is
+        // processed on the very next loop iteration) while still committing any
+        // side effects (`opened`, `pointer`, `report`, `out.ack`, `self.last`).
+        if !skip_paint_for_urgent_scroll
+            && view.visible
             && tab.needs_repaint
             && (view.w as usize).saturating_mul(view.h as usize) <= MAX_PIXELS
         {
@@ -2056,7 +2058,10 @@ impl Tab {
         if self.page_visible == visible && self.page_focused == focused {
             return;
         }
-        if !visible { self.leave_pointer(); }
+        if !visible {
+            self.leave_pointer();
+            self.smooth_scroll.cancel();
+        }
         if self.page_visible != visible {
             self.set_image_animations_visible(visible, Instant::now());
         }
@@ -2182,6 +2187,7 @@ impl Tab {
         self.needs_repaint = true;
     }
     pub(crate) fn set_scroll_position(&mut self, y: f32) {
+        self.smooth_scroll.cancel();
         if let Some(c) = &self.worker {
             c.send(Input::Scroll(y));
         }

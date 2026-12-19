@@ -551,6 +551,34 @@ pub(super) fn sync(
 }
 
 pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
+    let culled_has_listeners = if !rt.animations.culled.is_empty() && rt.scripting_enabled {
+        (
+            rt.has_animation_event_listener_kind("animationstart"),
+            rt.has_animation_event_listener_kind("animationiteration"),
+            rt.has_animation_event_listener_kind("animationend"),
+            rt.has_animation_event_listener_kind("animationcancel"),
+            rt.has_animation_event_listener_kind("transitionstart"),
+            rt.has_animation_event_listener_kind("transitionend"),
+            rt.has_animation_event_listener_kind("transitioncancel"),
+        )
+    } else {
+        (false, false, false, false, false, false, false)
+    };
+    let should_notify = |culled: bool, scripting: bool, kind: &str| -> bool {
+        if !culled || !scripting {
+            return true;
+        }
+        match kind {
+            "animationstart" => culled_has_listeners.0,
+            "animationiteration" => culled_has_listeners.1,
+            "animationend" => culled_has_listeners.2,
+            "animationcancel" => culled_has_listeners.3,
+            "transitionstart" => culled_has_listeners.4,
+            "transitionend" => culled_has_listeners.5,
+            "transitioncancel" => culled_has_listeners.6,
+            _ => false,
+        }
+    };
     let mut tracks = std::mem::take(&mut rt.animations.css);
     let mut keys: Vec<_> = tracks.tracked.keys().cloned().collect();
     keys.sort_by_key(|k| (k.node.0, k.pseudo, k.transition, k.index, tracks.tracked[k].id.0));
@@ -561,6 +589,7 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
         if entry.ended {
             continue;
         }
+        let culled = rt.animations.culled.contains(&entry.id);
         let Some(a) = animation(rt, entry.id) else {
             continue;
         };
@@ -569,15 +598,14 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
         let elapsed = (time - t.delay).clamp(0., t.active());
         if a.status == Status::Idle {
             entry.ended = true;
-            tracks.notify(
-                &key,
-                if key.transition {
-                    "transitioncancel"
-                } else {
-                    "animationcancel"
-                },
-                elapsed,
-            );
+            let kind = if key.transition {
+                "transitioncancel"
+            } else {
+                "animationcancel"
+            };
+            if should_notify(culled, rt.scripting_enabled, kind) {
+                tracks.notify(&key, kind, elapsed);
+            }
             continue;
         }
         if time < t.delay && a.status != Status::Finished {
@@ -594,28 +622,30 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
         let initial = (-t.delay).min(t.active());
         entry.ended = end;
         if previous.is_none() {
-            tracks.notify(
-                &key,
-                if key.transition {
-                    "transitionstart"
-                } else {
-                    "animationstart"
-                },
-                initial,
-            );
-        } else if previous != Some(iteration) && !key.transition && !end {
+            let kind = if key.transition {
+                "transitionstart"
+            } else {
+                "animationstart"
+            };
+            if should_notify(culled, rt.scripting_enabled, kind) {
+                tracks.notify(&key, kind, initial);
+            }
+        } else if previous != Some(iteration)
+            && !key.transition
+            && !end
+            && should_notify(culled, rt.scripting_enabled, "animationiteration")
+        {
             tracks.notify(&key, "animationiteration", iteration as f64 * duration);
         }
         if end {
-            tracks.notify(
-                &key,
-                if key.transition {
-                    "transitionend"
-                } else {
-                    "animationend"
-                },
-                elapsed,
-            );
+            let kind = if key.transition {
+                "transitionend"
+            } else {
+                "animationend"
+            };
+            if should_notify(culled, rt.scripting_enabled, kind) {
+                tracks.notify(&key, kind, elapsed);
+            }
         }
     }
     let notices = std::mem::take(&mut tracks.notices);
@@ -635,7 +665,31 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
         return;
     }
     rt.animations.css = tracks;
-    for n in notices {
+    if notices.is_empty() {
+        return;
+    }
+    let scroll_cap = rt.scroll_deadline.map(|d| (d - 2.0).min(rt.now_ms() + 1.0));
+    let mut dispatched_any = false;
+    let mut iter = notices.into_iter();
+    while let Some(n) = iter.next() {
+        if !rt.has_animation_event_listener_kind(n.kind) {
+            continue;
+        }
+        if crate::interrupt::requested()
+            || (dispatched_any && crate::interrupt::yield_requested())
+            || scroll_cap.is_some_and(|d| rt.now_ms() >= d)
+        {
+            if rt.animations.css.notices.len() < 1024 {
+                rt.animations.css.notices.push_back(n);
+                for rem in iter {
+                    if rt.animations.css.notices.len() >= 1024 {
+                        break;
+                    }
+                    rt.animations.css.notices.push_back(rem);
+                }
+            }
+            break;
+        }
         let ev = events::create(rt, n.kind, true);
         let attr = if n.kind.starts_with("animation") {
             "animationName"
@@ -648,6 +702,7 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
         rt.set_prop_raw(ev, "bubbles", JsVal::Bool(true));
         events::dispatch_dom(rt, Some(n.node), ev);
         rt.drain_microtasks();
+        dispatched_any = true;
     }
 }
 pub(super) fn install(rt: &mut JsRuntime, base: ObjId) {

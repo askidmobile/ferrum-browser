@@ -1455,6 +1455,9 @@ impl Tab {
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         let changed = self.reduced_motion != reduced;
         self.reduced_motion = reduced;
+        if reduced {
+            self.smooth_scroll.cancel();
+        }
         let js_changed = self
             .js
             .as_mut()

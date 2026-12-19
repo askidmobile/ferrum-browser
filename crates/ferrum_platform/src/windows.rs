@@ -2318,6 +2318,39 @@ mod tests {
             assert_eq!(reduced_motion(), Some(false));
         }
     }
+
+    #[test]
+    fn wheel_scroll_setting_resolves_lines_page_and_failure() {
+        assert_eq!(
+            resolve_wheel_scroll_setting(true, 3),
+            crate::WheelScrollSetting::Lines(3)
+        );
+        assert_eq!(
+            resolve_wheel_scroll_setting(true, 6),
+            crate::WheelScrollSetting::Lines(6)
+        );
+        assert_eq!(
+            resolve_wheel_scroll_setting(true, 0),
+            crate::WheelScrollSetting::Lines(0)
+        );
+        assert_eq!(
+            resolve_wheel_scroll_setting(true, 500),
+            crate::WheelScrollSetting::Lines(100)
+        );
+        assert_eq!(
+            resolve_wheel_scroll_setting(true, u32::MAX),
+            crate::WheelScrollSetting::Page
+        );
+        assert_eq!(
+            resolve_wheel_scroll_setting(false, 99),
+            crate::WheelScrollSetting::Lines(3)
+        );
+        let live = wheel_scroll_setting();
+        assert!(matches!(
+            live,
+            crate::WheelScrollSetting::Lines(_) | crate::WheelScrollSetting::Page
+        ));
+    }
 }
 
 fn is_remote_session() -> bool {
@@ -2353,6 +2386,30 @@ pub(super) fn reduced_motion() -> Option<bool> {
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0)
     };
     resolve_reduced_motion(false, ok != 0, enabled != 0)
+}
+
+fn resolve_wheel_scroll_setting(spi_ok: bool, raw_lines: u32) -> crate::WheelScrollSetting {
+    const WHEEL_PAGESCROLL: u32 = u32::MAX;
+    if !spi_ok {
+        return crate::WheelScrollSetting::Lines(3);
+    }
+    if raw_lines == WHEEL_PAGESCROLL {
+        crate::WheelScrollSetting::Page
+    } else {
+        crate::WheelScrollSetting::Lines(raw_lines.min(100))
+    }
+}
+
+/// Queries Windows `SPI_GETWHEELSCROLLLINES` (default `3` lines/notch, or `WHEEL_PAGESCROLL`).
+pub(super) fn wheel_scroll_setting() -> crate::WheelScrollSetting {
+    const SPI_GETWHEELSCROLLLINES: UINT = 0x0068;
+    let mut lines: u32 = 3;
+    // SAFETY: SPI_GETWHEELSCROLLLINES expects a writable UINT (`u32`) for the
+    // duration of the synchronous query and retains no pointer.
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0)
+    };
+    resolve_wheel_scroll_setting(ok != 0, lines)
 }
 
 /// Physical screen size and work area in CSS pixels.

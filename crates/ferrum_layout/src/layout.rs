@@ -256,6 +256,43 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         && old.filters == new.filters
 }
 
+/// Area slack (in squared CSS or device pixels) permitted when coalescing
+/// touching dirty rects so L-shaped app shells (top navbar + left sidebar)
+/// never merge into a 100%-viewport bounding box.
+const DIRTY_RECT_MERGE_AREA_SLACK: f64 = 16_384.0;
+
+/// Analysis of `position: fixed` and `position: sticky` layers for vertical
+/// scroll-blit:
+/// - `scroll_subrect`: viewport CSS-pixel sub-rect to shift with `scroll_rect_y`,
+///   trimmed inward to exclude stationary opaque edge-pinned `position: fixed` bars
+///   that have no non-fixed/sticky layers painting above them.
+/// - `overlay_rects`: remaining fixed/sticky viewport CSS-pixel dirty rects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScrollBlitFixedPlan {
+    pub scroll_subrect: Rect,
+    pub overlay_rects: Vec<Rect>,
+}
+
+/// Result of inspecting a single vertical inner `overflow: auto/scroll` container
+/// for in-place `Painter::scroll_rect_y` eligibility.
+#[derive(Clone, Copy, Debug)]
+pub struct InnerScrollBlitSpec {
+    /// Clipped padding-box rect in viewport CSS pixels.
+    pub port_rect: Rect,
+    /// Unclipped padding-box right edge in viewport CSS pixels (for overlay scrollbar exclusion).
+    pub unclipped_right: f32,
+    /// Unclipped padding-box bottom edge in viewport CSS pixels (for overlay scrollbar exclusion).
+    pub unclipped_bottom: f32,
+    /// Top rounded-corner inset (CSS px) to exclude from `scroll_rect_y` and repaint.
+    pub top_radius: f32,
+    /// Bottom rounded-corner inset (CSS px) to exclude from `scroll_rect_y` and repaint.
+    pub bottom_radius: f32,
+    /// Whether `Phase::Scrollbar` can draw a vertical overlay scrollbar inside the right edge.
+    pub has_vertical_scrollbar: bool,
+    /// Whether `Phase::Scrollbar` can draw a horizontal overlay scrollbar inside the bottom edge.
+    pub has_horizontal_scrollbar: bool,
+}
+
 impl LayoutTree {
     /// Apply paint-only style updates (e.g. `:hover` color/background/underline/opacity)
     /// directly onto the existing `LayoutTree` without running layout.
@@ -476,8 +513,10 @@ impl LayoutTree {
                 height: y1 - y0,
             };
             // Merge overlapping/adjacent rects inside the same fixed/sticky container
-            // so a navbar with 50 links collapses into one tight dirty rect.
+            // so a navbar with 50 links collapses into one tight dirty rect, WITHOUT
+            // collapsing L-shaped bars (top navbar + left sidebar) into a full-screen bbox.
             let mut merged = false;
+            let cand_area = (cand.width.max(0.0) as f64) * (cand.height.max(0.0) as f64);
             for existing in &mut rects {
                 let overlaps = cand.x <= existing.right() + 2.0
                     && cand.right() >= existing.x - 2.0
@@ -488,14 +527,19 @@ impl LayoutTree {
                     let ny0 = existing.y.min(cand.y);
                     let nx1 = existing.right().max(cand.right());
                     let ny1 = existing.bottom().max(cand.bottom());
-                    *existing = Rect {
-                        x: nx0,
-                        y: ny0,
-                        width: nx1 - nx0,
-                        height: ny1 - ny0,
-                    };
-                    merged = true;
-                    break;
+                    let existing_area =
+                        (existing.width.max(0.0) as f64) * (existing.height.max(0.0) as f64);
+                    let union_area = ((nx1 - nx0).max(0.0) as f64) * ((ny1 - ny0).max(0.0) as f64);
+                    if union_area <= existing_area + cand_area + DIRTY_RECT_MERGE_AREA_SLACK {
+                        *existing = Rect {
+                            x: nx0,
+                            y: ny0,
+                            width: nx1 - nx0,
+                            height: ny1 - ny0,
+                        };
+                        merged = true;
+                        break;
+                    }
                 }
             }
             if !merged {
@@ -503,6 +547,438 @@ impl LayoutTree {
             }
         }
         Some(rects)
+    }
+
+    /// Computes both the fixed/sticky overlay dirty rects AND a trimmed inner
+    /// `scroll_subrect` that excludes stationary opaque edge-pinned `position: fixed`
+    /// bars (top navbar, bottom bar, left/right sidebars) whenever no scrolling or
+    /// sticky layer paints above them in stacking order.
+    pub fn scroll_blit_fixed_plan(
+        &self,
+        scroll_x: f32,
+        scroll_y: f32,
+        elem_scroll_y: Option<&dyn ElementScroll>,
+    ) -> Option<ScrollBlitFixedPlan> {
+        let overlay_rects = self.fixed_and_sticky_viewport_rects(scroll_x, scroll_y, elem_scroll_y)?;
+        let full = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: self.viewport_width,
+            height: self.viewport_height,
+        };
+        if overlay_rects.is_empty() || self.viewport_width < 64.0 || self.viewport_height < 64.0 {
+            return Some(ScrollBlitFixedPlan {
+                scroll_subrect: full,
+                overlay_rects,
+            });
+        }
+        let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
+        let n = self.static_nodes.len();
+        let mut in_sticky = vec![false; n];
+        for (idx, sn) in self.static_nodes.iter().enumerate() {
+            let parent_sticky = sn.parent.is_some_and(|p| in_sticky[p]);
+            let ln = placed.node(idx);
+            let is_active_sticky = sn.position == Position::Sticky
+                && (ln.style.top != LengthVal::Auto || ln.style.bottom != LengthVal::Auto);
+            in_sticky[idx] = parent_sticky || is_active_sticky;
+        }
+        // Record each node's earliest paint step and the latest paint step of any
+        // non-fixed or sticky layer that paints visible pixels. Any opaque fixed bar
+        // whose first paint step strictly follows `last_non_fixed_step` is guaranteed
+        // to have zero scrolling/sticky content painted over it.
+        let mut first_step = vec![usize::MAX; n];
+        let mut last_non_fixed_step: Option<usize> = None;
+        for (pos, step) in self.plan.iter().enumerate() {
+            let idx = step.index;
+            if first_step[idx] == usize::MAX {
+                first_step[idx] = pos;
+            }
+            let item = placed.item(idx);
+            if (!item.fixed || in_sticky[idx]) && Self::node_paints_itself(placed.node(idx)) {
+                last_non_fixed_step = Some(pos);
+            }
+        }
+        let mut bars: Vec<Rect> = Vec::new();
+        for (idx, sn) in self.static_nodes.iter().enumerate() {
+            if sn.position != Position::Fixed || sn.fixed_cb.is_some() || in_sticky[idx] {
+                continue;
+            }
+            let fstep = first_step[idx];
+            if fstep == usize::MAX || last_non_fixed_step.is_some_and(|last| fstep <= last) {
+                continue;
+            }
+            let item = placed.item(idx);
+            if !item.fixed
+                || item.opacity < 0.999
+                || sn.has_filter
+                || sn.has_transform
+                || sn.has_self_clip
+                || sn.has_shape_clip
+                || item.clip.width <= 0.0
+                || item.clip.height <= 0.0
+            {
+                continue;
+            }
+            let ln = placed.node(idx);
+            let bg_clip = ln
+                .style
+                .background_layers
+                .last()
+                .map_or(ln.style.background_pattern.clip, |l| l.pattern.clip);
+            let bg_covers_border = !ln.style.background_clip_text
+                && match bg_clip {
+                    ferrum_css::BgBox::Border => true,
+                    ferrum_css::BgBox::Padding => {
+                        let b = ln.dims.border;
+                        b.top == 0.0 && b.right == 0.0 && b.bottom == 0.0 && b.left == 0.0
+                    }
+                    ferrum_css::BgBox::Content => {
+                        let b = ln.dims.border;
+                        let p = ln.dims.padding;
+                        b.top == 0.0
+                            && b.right == 0.0
+                            && b.bottom == 0.0
+                            && b.left == 0.0
+                            && p.top == 0.0
+                            && p.right == 0.0
+                            && p.bottom == 0.0
+                            && p.left == 0.0
+                    }
+                };
+            if ln.style.visibility_hidden
+                || ln.style.background_color.a < 255
+                || !bg_covers_border
+                || ln.style.has_border_radius()
+                || ln.style.mask_image_url.is_some()
+                || ln.style.mask_gradients.is_some()
+            {
+                continue;
+            }
+            let mut box_r = sn.border_box;
+            box_r.x -= item.x_scroll;
+            box_r.y -= item.y_scroll;
+            let r = crate::stacking::mapped(box_r, item.world);
+            let x0 = r.x.max(item.clip.x).max(0.0);
+            let y0 = r.y.max(item.clip.y).max(0.0);
+            let x1 = r.right().min(item.clip.right()).min(self.viewport_width);
+            let y1 = r.bottom().min(item.clip.bottom()).min(self.viewport_height);
+            if x1 - x0 >= 8.0 && y1 - y0 >= 8.0 {
+                bars.push(Rect {
+                    x: x0,
+                    y: y0,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                });
+            }
+        }
+        let (mut sx0, mut sy0, mut sx1, mut sy1) =
+            (0.0f32, 0.0f32, self.viewport_width, self.viewport_height);
+        for _ in 0..4 {
+            let prev = (sx0, sy0, sx1, sy1);
+            for &bar in &bars {
+                // Full-width top bar
+                if bar.x <= sx0 + 0.5
+                    && bar.right() >= sx1 - 0.5
+                    && bar.y <= sy0 + 0.5
+                    && bar.bottom() > sy0 + 1.0
+                    && bar.bottom() < sy1 - 1.0
+                {
+                    sy0 = bar.bottom();
+                }
+                // Full-width bottom bar
+                if bar.x <= sx0 + 0.5
+                    && bar.right() >= sx1 - 0.5
+                    && bar.bottom() >= sy1 - 0.5
+                    && bar.y < sy1 - 1.0
+                    && bar.y > sy0 + 1.0
+                {
+                    sy1 = bar.y;
+                }
+                // Full-height left sidebar (within remaining vertical band)
+                if bar.y <= sy0 + 0.5
+                    && bar.bottom() >= sy1 - 0.5
+                    && bar.x <= sx0 + 0.5
+                    && bar.right() > sx0 + 1.0
+                    && bar.right() < sx1 - 1.0
+                {
+                    sx0 = bar.right();
+                }
+                // Full-height right sidebar (within remaining vertical band)
+                if bar.y <= sy0 + 0.5
+                    && bar.bottom() >= sy1 - 0.5
+                    && bar.right() >= sx1 - 0.5
+                    && bar.x < sx1 - 1.0
+                    && bar.x > sx0 + 1.0
+                {
+                    sx1 = bar.x;
+                }
+            }
+            if (sx0, sy0, sx1, sy1) == prev {
+                break;
+            }
+        }
+        let scroll_subrect = if sx1 - sx0 >= 32.0 && sy1 - sy0 >= 32.0 {
+            Rect {
+                x: sx0,
+                y: sy0,
+                width: sx1 - sx0,
+                height: sy1 - sy0,
+            }
+        } else {
+            full
+        };
+        Some(ScrollBlitFixedPlan {
+            scroll_subrect,
+            overlay_rects,
+        })
+    }
+
+    /// Returns `true` when `node_id` either clips ALL of its descendants on both
+    /// axes (no unclipped `position: absolute`/`fixed`/top-layer escapee) or is a
+    /// leaf box whose own text stays inside `border_box`, guaranteeing that any
+    /// paint-only transform/opacity/clip/background change on `node_id` cannot
+    /// paint outside `node_viewport_rect(node_id)`.
+    pub fn node_is_leaf_or_clipped(&self, node_id: NodeId) -> bool {
+        let Some(&index) = self.dom_to_index.get(&node_id) else {
+            return false;
+        };
+        let Some(sn) = self.static_nodes.get(index) else {
+            return false;
+        };
+        if sn.clips_both_axes {
+            let mut cur = index + 1;
+            while let Some(child) = self.static_nodes.get(cur) {
+                if child.parent.is_none_or(|p| p < index) {
+                    break;
+                }
+                if child.is_top_layer
+                    || child.node_is_fixed
+                    || child.clip_parent.is_none_or(|cp| cp < index)
+                {
+                    return false;
+                }
+                cur += 1;
+            }
+            return true;
+        }
+        if !sn.text_within_border || sn.has_outset_paint {
+            return false;
+        }
+        if !sn.has_children {
+            return true;
+        }
+        // An unclipped non-leaf node can still use localized damage if every
+        // descendant in its subtree paints strictly within `sn.border_box`.
+        let bb = sn.border_box;
+        let mut cur = index + 1;
+        while let Some(child) = self.static_nodes.get(cur) {
+            if child.parent.is_none_or(|p| p < index) {
+                break;
+            }
+            if child.is_top_layer
+                || child.node_is_fixed
+                || child.position == ferrum_css::Position::Sticky
+                || child.has_transform
+                || child.has_filter
+                || child.has_outset_paint
+                || !child.text_within_border
+                || child.scroll_limits != (0.0, 0.0)
+            {
+                return false;
+            }
+            let cb = child.border_box;
+            if cb.x < bb.x - 1.0
+                || cb.y < bb.y - 1.0
+                || cb.right() > bb.right() + 1.0
+                || cb.bottom() > bb.bottom() + 1.0
+            {
+                return false;
+            }
+            cur += 1;
+        }
+        true
+    }
+
+    /// Returns `true` when `node_id` clips its overflow on both axes and every
+    /// descendant box stays clipped inside `node_id`'s subtree, so any animated
+    /// `::before`/`::after` pseudo-element cannot paint outside `node_viewport_rect(node_id)`.
+    pub fn node_clips_pseudo_children(&self, node_id: NodeId) -> bool {
+        let Some(&index) = self.dom_to_index.get(&node_id) else {
+            return false;
+        };
+        let Some(sn) = self.static_nodes.get(index) else {
+            return false;
+        };
+        if !sn.clips_both_axes {
+            return false;
+        }
+        let mut cur = index + 1;
+        while let Some(child) = self.static_nodes.get(cur) {
+            if child.parent.is_none_or(|p| p < index) {
+                break;
+            }
+            if child.is_top_layer
+                || child.node_is_fixed
+                || child.clip_parent.is_none_or(|cp| cp < index)
+            {
+                return false;
+            }
+            cur += 1;
+        }
+        true
+    }
+
+    /// Checks whether inner `overflow: auto/scroll` container `node_id` can safely
+    /// shift its interior pixels with `Painter::scroll_rect_y` during a pure
+    /// vertical inner scroll. Returns `None` when the container has a gradient/image
+    /// background (fixed to the padding box), transforms, filters, or non-trivial clips.
+    pub fn inner_scroll_blit_spec(
+        &self,
+        node_id: NodeId,
+        scroll_x: f32,
+        scroll_y: f32,
+        elem_scroll_y: Option<&dyn ElementScroll>,
+    ) -> Option<InnerScrollBlitSpec> {
+        let &index = self.dom_to_index.get(&node_id)?;
+        let sn = self.static_nodes.get(index)?;
+        if !sn.has_overflow_hidden
+            || sn.has_transform
+            || sn.has_filter
+            || sn.has_self_clip
+            || sn.has_shape_clip
+        {
+            return None;
+        }
+        let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
+        let item = placed.item(index);
+        if item.opacity < 0.999
+            || item.curved_parent.is_some()
+            || item.clip.width <= 0.0
+            || item.clip.height <= 0.0
+        {
+            return None;
+        }
+        // Require pure axis-aligned translation (no rotation/scale/skew).
+        let w = item.world;
+        if (w.a - 1.0).abs() > 1e-4
+            || w.b.abs() > 1e-4
+            || w.c.abs() > 1e-4
+            || (w.d - 1.0).abs() > 1e-4
+        {
+            return None;
+        }
+        let ln = placed.node(index);
+        let st = &ln.style;
+        // Require a solid opaque background on the scroll container itself (and no
+        // stationary inset box-shadow) so shifting its interior never smears a
+        // transparent page background, gradient, or inset shadow.
+        let bg_clip = st
+            .background_layers
+            .last()
+            .map_or(st.background_pattern.clip, |l| l.pattern.clip);
+        let bg_covers_padding = !st.background_clip_text
+            && match bg_clip {
+                ferrum_css::BgBox::Border | ferrum_css::BgBox::Padding => true,
+                ferrum_css::BgBox::Content => {
+                    let p = ln.dims.padding;
+                    p.top == 0.0 && p.right == 0.0 && p.bottom == 0.0 && p.left == 0.0
+                }
+            };
+        if st.background_color.a < 255
+            || !bg_covers_padding
+            || st.background_gradient.is_some()
+            || st.background_image_url.is_some()
+            || st
+                .background_layers
+                .iter()
+                .any(|l| !matches!(l.image, ferrum_css::BackgroundLayerImage::None))
+            || st.mask_image_url.is_some()
+            || st.mask_gradients.is_some()
+            || st.box_shadows.iter().any(|sh| sh.inset)
+        {
+            return None;
+        }
+        let mut r = sn.padding_box;
+        r.x -= item.x_scroll;
+        r.y -= item.y_scroll;
+        let r = crate::stacking::mapped(r, w);
+        let x0 = r.x.max(item.clip.x).max(0.0);
+        let y0 = r.y.max(item.clip.y).max(0.0);
+        let x1 = r.right().min(item.clip.right()).min(self.viewport_width);
+        let y1 = r.bottom().min(item.clip.bottom()).min(self.viewport_height);
+        if x1 - x0 < 16.0 || y1 - y0 < 16.0 {
+            return None;
+        }
+        let port_rect = Rect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        };
+        // Verify no non-fixed, non-sticky, non-descendant layer paints above this
+        // scrollport and overlaps its interior (fixed/sticky overlays are handled
+        // separately via `fixed_sticky_rects`).
+        let mut seen_self = false;
+        let is_descendant = |mut cand: usize| -> bool {
+            while let Some(p) = self.static_nodes[cand].parent {
+                if p == index {
+                    return true;
+                }
+                cand = p;
+            }
+            false
+        };
+        for step in &self.plan {
+            let si = step.index;
+            if si == index {
+                seen_self = true;
+                continue;
+            }
+            if !seen_self {
+                continue;
+            }
+            let sit = placed.item(si);
+            let ssn = &self.static_nodes[si];
+            if sit.fixed || ssn.position == Position::Sticky || is_descendant(si) {
+                continue;
+            }
+            let sln = placed.node(si);
+            if !Self::node_paints_itself(sln) {
+                continue;
+            }
+            let mut sb = ssn.border_box;
+            sb.x -= sit.x_scroll;
+            sb.y -= sit.y_scroll;
+            let sr = crate::stacking::mapped(sb, sit.world);
+            if sr.x < port_rect.right() + 2.0
+                && sr.right() > port_rect.x - 2.0
+                && sr.y < port_rect.bottom() + 2.0
+                && sr.bottom() > port_rect.y - 2.0
+            {
+                return None;
+            }
+        }
+        let radii = if st.has_border_radius() {
+            st.resolved_border_radius(sn.border_box.width, sn.border_box.height)
+        } else {
+            [0.0; 4]
+        };
+        let (limit_x, limit_y) = sn.scroll_limits;
+        let has_vertical_scrollbar = limit_y > 4.0 && st.overflow_y_scrollable;
+        let has_horizontal_scrollbar = limit_x.abs() > 4.0
+            && matches!(
+                st.overflow_x,
+                ferrum_css::style::Overflow::Auto | ferrum_css::style::Overflow::Scroll
+            );
+        Some(InnerScrollBlitSpec {
+            port_rect,
+            unclipped_right: r.right(),
+            unclipped_bottom: r.bottom(),
+            top_radius: radii[0].max(radii[1]),
+            bottom_radius: radii[2].max(radii[3]),
+            has_vertical_scrollbar,
+            has_horizontal_scrollbar,
+        })
     }
 
     /// Computes exact `(dst_rect, clip_rect)` in `vp_rect`-local device pixels for a
@@ -608,85 +1084,230 @@ impl LayoutTree {
         if layers.is_empty() {
             return false;
         }
+        fn apply_paint_style(
+            node: &mut LayoutNode,
+            style: &ComputedStyle,
+            is_pseudo: bool,
+            in_scroller: bool,
+            dom_bounds_changed: &mut bool,
+            pseudo_bounds_changed: &mut bool,
+            y_changed: &mut bool,
+            stacking_changed: &mut bool,
+        ) {
+            let bb = node.dims.border_box();
+            let old = node.style.transforms.resolve(bb.width, bb.height);
+            let new = style.transforms.resolve(bb.width, bb.height);
+            let dx = new.e - old.e;
+            let dy = new.f - old.f;
+            if dx != 0.0 || dy != 0.0 {
+                node.translate_subtree(dx, dy);
+                if dy != 0.0 || in_scroller {
+                    *y_changed = true;
+                }
+                if is_pseudo {
+                    *pseudo_bounds_changed = true;
+                } else {
+                    *dom_bounds_changed = true;
+                }
+            }
+            if node.style.transforms != style.transforms {
+                if node.style.transforms.active() != style.transforms.active() {
+                    *stacking_changed = true;
+                }
+                if is_pseudo {
+                    *pseudo_bounds_changed = true;
+                } else {
+                    *dom_bounds_changed = true;
+                }
+            }
+            if node.style.opacity != style.opacity
+                || node.style.filters != style.filters
+                || node.style.box_shadows != style.box_shadows
+                || node.style.has_clip_path != style.has_clip_path
+                || node.style.clip_inset != style.clip_inset
+                || node.style.clip_path != style.clip_path
+                || node.style.border_radius != style.border_radius
+                || node.style.border_radius_len != style.border_radius_len
+            {
+                *stacking_changed = true;
+            }
+            node.style.transforms = style.transforms.clone();
+            node.style.opacity = style.opacity;
+            node.style.color = style.color;
+            node.style.background_color = style.background_color;
+            node.style.background_pos_x = style.background_pos_x;
+            node.style.background_pos_y = style.background_pos_y;
+            node.style.background_layers = style.background_layers.clone();
+            node.style.border_top_color = style.border_top_color;
+            node.style.border_right_color = style.border_right_color;
+            node.style.border_bottom_color = style.border_bottom_color;
+            node.style.border_left_color = style.border_left_color;
+            node.style.border_current_color = style.border_current_color;
+            node.style.border_radius = style.border_radius;
+            node.style.border_radius_len = style.border_radius_len.clone();
+            node.style.box_shadows = style.box_shadows.clone();
+            node.style.filters = style.filters.clone();
+            node.style.has_clip_path = style.has_clip_path;
+            node.style.clip_inset = style.clip_inset.clone();
+            node.style.clip_path = style.clip_path.clone();
+            if is_pseudo {
+                for run in &mut node.text_runs {
+                    run.style.color = style.color;
+                    run.style.opacity = style.opacity;
+                    run.style.background_color = style.background_color;
+                }
+            }
+        }
         fn visit(
             node: &mut LayoutNode,
             layers: &HashMap<NodeId, ComputedStyle>,
-            bounds_changed: &mut bool,
+            in_scroller: bool,
+            dom_bounds_changed: &mut bool,
+            pseudo_bounds_changed: &mut bool,
+            y_changed: &mut bool,
             stacking_changed: &mut bool,
         ) {
             if let Some(style) = node.dom_node.and_then(|id| layers.get(&id)) {
-                let bb = node.dims.border_box();
-                let old = node.style.transforms.resolve(bb.width, bb.height);
-                let new = style.transforms.resolve(bb.width, bb.height);
-                let dx = new.e - old.e;
-                let dy = new.f - old.f;
-                if dx != 0.0 || dy != 0.0 {
-                    node.translate_subtree(dx, dy);
-                    *bounds_changed = true;
+                apply_paint_style(
+                    node,
+                    style,
+                    false,
+                    in_scroller,
+                    dom_bounds_changed,
+                    pseudo_bounds_changed,
+                    y_changed,
+                    stacking_changed,
+                );
+                if style.before_block.is_some() {
+                    node.style.before_block = style.before_block.clone();
                 }
-                if node.style.transforms != style.transforms {
-                    *bounds_changed = true;
-                    *stacking_changed = true;
+                if style.after_block.is_some() {
+                    node.style.after_block = style.after_block.clone();
                 }
-                if node.style.opacity != style.opacity
-                    || node.style.filters != style.filters
-                    || node.style.box_shadows != style.box_shadows
-                    || node.style.has_clip_path != style.has_clip_path
-                    || node.style.clip_inset != style.clip_inset
-                    || node.style.clip_path != style.clip_path
-                    || node.style.border_radius != style.border_radius
-                    || node.style.border_radius_len != style.border_radius_len
-                {
-                    *stacking_changed = true;
+            } else if let Some(pseudo) = node.pseudo_origin {
+                let target = match pseudo {
+                    PseudoOrigin::Before(owner) => {
+                        layers.get(&owner).and_then(|s| s.before_block.as_deref())
+                    }
+                    PseudoOrigin::After(owner) => {
+                        layers.get(&owner).and_then(|s| s.after_block.as_deref())
+                    }
+                };
+                if let Some(style) = target {
+                    apply_paint_style(
+                        node,
+                        style,
+                        true,
+                        in_scroller,
+                        dom_bounds_changed,
+                        pseudo_bounds_changed,
+                        y_changed,
+                        stacking_changed,
+                    );
                 }
-                node.style.transforms = style.transforms.clone();
-                node.style.opacity = style.opacity;
-                node.style.background_color = style.background_color;
-                node.style.background_pos_x = style.background_pos_x;
-                node.style.background_pos_y = style.background_pos_y;
-                node.style.background_layers = style.background_layers.clone();
-                node.style.border_top_color = style.border_top_color;
-                node.style.border_right_color = style.border_right_color;
-                node.style.border_bottom_color = style.border_bottom_color;
-                node.style.border_left_color = style.border_left_color;
-                node.style.border_current_color = style.border_current_color;
-                node.style.border_radius = style.border_radius;
-                node.style.border_radius_len = style.border_radius_len.clone();
-                node.style.box_shadows = style.box_shadows.clone();
-                node.style.filters = style.filters.clone();
-                node.style.has_clip_path = style.has_clip_path;
-                node.style.clip_inset = style.clip_inset.clone();
-                node.style.clip_path = style.clip_path.clone();
             }
-            for run in &mut node.text_runs {
-                if let Some(style) = layers.get(&run.style_node) {
-                    run.style.opacity = style.opacity;
-                    run.style.background_color = style.background_color;
-                    if run.inline_bg.is_some() {
-                        run.inline_bg = Some(style.background_color.to_rgba_array());
+            if node.pseudo_origin.is_none() {
+                for run in &mut node.text_runs {
+                    if let Some(style) = layers.get(&run.style_node) {
+                        run.style.opacity = style.opacity;
+                        run.style.background_color = style.background_color;
+                        if run.inline_bg.is_some() {
+                            run.inline_bg = Some(style.background_color.to_rgba_array());
+                        }
                     }
                 }
             }
+            let is_scroller = node.style.overflow_y_scrollable
+                || matches!(
+                    node.style.overflow_x,
+                    ferrum_css::style::Overflow::Auto | ferrum_css::style::Overflow::Scroll
+                );
+            let is_non_scrolling_clip = node.style.overflow_hidden
+                && !is_scroller
+                && node.style.overflow_x != ferrum_css::style::Overflow::Visible
+                && node.style.overflow_y != ferrum_css::style::Overflow::Visible;
+            let child_scroller = if is_scroller {
+                true
+            } else if is_non_scrolling_clip {
+                false
+            } else {
+                in_scroller
+            };
             for c in &mut node.children {
-                visit(c, layers, bounds_changed, stacking_changed);
+                visit(
+                    c,
+                    layers,
+                    child_scroller,
+                    dom_bounds_changed,
+                    pseudo_bounds_changed,
+                    y_changed,
+                    stacking_changed,
+                );
             }
         }
-        let mut bounds_changed = false;
+        fn sync_static_boxes(
+            node: &LayoutNode,
+            static_nodes: &mut [crate::stacking::StaticNode],
+            cursor: &mut usize,
+        ) {
+            if let Some(sn) = static_nodes.get_mut(*cursor) {
+                sn.border_box = node.dims.border_box();
+                sn.padding_box = node.dims.padding_box();
+                sn.content_box = node.dims.content;
+            }
+            *cursor += 1;
+            for c in &node.children {
+                sync_static_boxes(c, static_nodes, cursor);
+            }
+        }
+        let mut dom_bounds_changed = false;
+        let mut pseudo_bounds_changed = false;
+        let mut y_changed = false;
         let mut stacking_changed = false;
-        visit(&mut self.root, layers, &mut bounds_changed, &mut stacking_changed);
-        if bounds_changed || stacking_changed {
-            // Transforms or opacity/filter/clip-path changes can move boxes
-            // or create/remove a stacking context.
-            self.node_bounds.clear();
-            self.content_height = self.viewport_height;
-            record_bounds(&mut self.root, &mut self.node_bounds, &mut self.content_height, false, None);
-            let prepared = crate::stacking::prepare(&self.root, &self.modal_dialogs);
-            self.plan = prepared.steps;
-            self.static_nodes = prepared.static_nodes;
-            self.dom_to_index = prepared.dom_to_index;
+        visit(
+            &mut self.root,
+            layers,
+            false,
+            &mut dom_bounds_changed,
+            &mut pseudo_bounds_changed,
+            &mut y_changed,
+            &mut stacking_changed,
+        );
+        if dom_bounds_changed || pseudo_bounds_changed || stacking_changed {
+            if dom_bounds_changed || y_changed || stacking_changed {
+                // Transforms or opacity/filter/clip-path changes can move DOM boxes
+                // or change content height / stacking contexts.
+                self.node_bounds.clear();
+                self.content_height = self.viewport_height;
+                record_bounds(
+                    &mut self.root,
+                    &mut self.node_bounds,
+                    &mut self.content_height,
+                    false,
+                    None,
+                );
+            }
+            if !stacking_changed && !y_changed {
+                // Pure horizontal transform update outside scroll containers:
+                // stacking order, cull Y-ranges, scroll limits, and `dom_to_index`
+                // are invariant — refresh `static_nodes` boxes in place (~0.02 ms).
+                let mut cursor = 0usize;
+                sync_static_boxes(&self.root, &mut self.static_nodes, &mut cursor);
+                if cursor != self.static_nodes.len() {
+                    let prepared = crate::stacking::prepare(&self.root, &self.modal_dialogs);
+                    self.plan = prepared.steps;
+                    self.static_nodes = prepared.static_nodes;
+                    self.dom_to_index = prepared.dom_to_index;
+                }
+            } else {
+                let prepared = crate::stacking::prepare(&self.root, &self.modal_dialogs);
+                self.plan = prepared.steps;
+                self.static_nodes = prepared.static_nodes;
+                self.dom_to_index = prepared.dom_to_index;
+            }
             self.invalidate_placements();
         }
-        bounds_changed
+        dom_bounds_changed
     }
 }
 
@@ -2434,6 +3055,13 @@ fn layout_positioned(
                 style
             };
             let mut generated = place_absolute(ctx, ln, None, box_style, pos_cb, fixed_cb, StaticPosition::default());
+            generated.pseudo_origin = ln.dom_node.map(|id| {
+                if before {
+                    PseudoOrigin::Before(id)
+                } else {
+                    PseudoOrigin::After(id)
+                }
+            });
             if let (Some(owner), Some(text)) = (ln.dom_node, text) {
                 let baseline = Strut::new(ctx.fonts, style).baseline;
                 let rect = generated.dims.content;
@@ -2753,6 +3381,8 @@ fn place_flow_children(ctx:&LayoutSession<'_,'_>,parent:&mut LayoutNode) {
         if let Some(id)=child.dom_node && !is_out_of_flow(&child.style) {
             let inherited=inline_delta(ctx.doc.nodes[id.0].parent);
             place_visual_box(child,container,inherited);
+        } else if child.pseudo_origin.is_some() && !is_out_of_flow(&child.style) {
+            place_visual_box(child, container, (0., 0.));
         }
     }
 }
@@ -2900,6 +3530,7 @@ fn layout_block_and_inline_children(
     // BFC float placement and must not advance the normal-flow cursor.
     if let Some(ref b_st) = ln.style.before_block && !is_out_of_flow(b_st) && generated::block(b_st) {
         let mut pbox = LayoutNode::new(None, (**b_st).clone());
+        pbox.pseudo_origin = ln.dom_node.map(PseudoOrigin::Before);
         if b_st.float != FloatMode::None {
             let content = ln.style.before_content.as_deref().unwrap_or("");
             let fit_w = if content.is_empty() {
@@ -3281,6 +3912,7 @@ fn layout_block_and_inline_children(
     // Emit block-level `::after` pseudo-element (e.g. Acid2 `.nose div :after`)
     if let Some(ref a_st) = ln.style.after_block && !is_out_of_flow(a_st) && generated::block(a_st) {
         let mut pbox = LayoutNode::new(None, (**a_st).clone());
+        pbox.pseudo_origin = ln.dom_node.map(PseudoOrigin::After);
         let child_mt = a_st.margin_top.resolve_or(cw, 0.0);
         let start_y = if has_prev_block {
             cursor_y - child_mt + if child_mt >= 0.0 && prev_margin_bottom >= 0.0 {

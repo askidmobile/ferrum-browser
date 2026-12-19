@@ -13,13 +13,16 @@ use ferrum_render::{FontSystem, Painter};
 use std::collections::HashMap;
 mod background;
 
+/// Cache key for rasterized inline `<svg>` elements: `(node, pixel_w, pixel_h, current_color)`.
+pub type SvgCacheKey = (NodeId, u32, u32, [u8; 4]);
+
 pub struct PaintWebpageParams<'a> {
     pub doc: &'a Document,
     pub layout: &'a LayoutTree,
     pub styles: &'a HashMap<NodeId, ComputedStyle>,
     pub images: &'a HashMap<String, ferrum_image::ImageResource>,
     pub frame_surfaces: Option<&'a HashMap<NodeId, RgbaImage>>,
-    pub svg_cache: &'a mut HashMap<(NodeId, u32, u32), RgbaImage>,
+    pub svg_cache: &'a mut HashMap<SvgCacheKey, RgbaImage>,
     pub viewport_rect: Rect,
     pub scroll_x: f32,
     pub scroll_y: f32,
@@ -983,10 +986,11 @@ fn paint_replaced_element(
         "svg" => {
             let tw = (cw.round() as u32).clamp(1, 1024);
             let th = (ch.round() as u32).clamp(1, 1024);
-            let key = (dom_id, tw, th);
+            let current_color = ln.style.color.to_rgba_array();
+            let key = (dom_id, tw, th, current_color);
             if !params.svg_cache.contains_key(&key)
                 && let Some(img) = svg.image_for_viewport(
-                    dom_id, tw, th, ln.style.color.to_rgba_array(), (cb.width, cb.height),
+                    dom_id, tw, th, current_color, (cb.width, cb.height),
                 )
             {
                 // Bound retained RGBA across an arbitrarily long scroll.
