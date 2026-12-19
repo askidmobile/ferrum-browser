@@ -75,7 +75,7 @@ enum PendingScript {
 enum ReadyScript {
     PreParsed(Result<ferrum_js::PreParsedScript, String>),
     Source(String),
-    Failed,
+    Failed(Option<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -403,8 +403,11 @@ pub struct Tab {
     active_downloads: usize,
     queue: VecDeque<(HttpRequest, NetResourceKind)>,
     pub nav_generation: u64,
+    pub(super) doc_committed_gen: Option<u64>,
+    pub(super) synced_parent_doc_gen: Option<u64>,
     fetch_generation: u64,
     allow_fullscreen: bool,
+    pub(super) permissions_policy: ferrum_js::fullscreen::PermissionsPolicy,
     navigation_started: std::time::Instant,
     navigation_network: Option<(ferrum_net::NetworkTiming, u16)>,
     pub pending_requests: usize,
@@ -562,8 +565,11 @@ impl Tab {
             active_downloads: 0,
             queue: VecDeque::new(),
             nav_generation: 0,
+            doc_committed_gen: None,
+            synced_parent_doc_gen: None,
             fetch_generation: 0,
             allow_fullscreen: true,
+            permissions_policy: Default::default(),
             navigation_started: std::time::Instant::now(),
             navigation_network: None,
             pending_requests: 0,
@@ -1190,6 +1196,15 @@ impl Tab {
         storage.flush_local_storage();
 
         self.nav_generation = self.nav_generation.wrapping_add(1);
+        self.doc_committed_gen = None;
+        self.synced_parent_doc_gen = None;
+        if !self.frames.is_visual_mirror
+            && let Some(ctx) = &self.frames.context
+            && let Some(parent_cell) = self.frames.parent.upgrade()
+            && let Ok(mut outer) = parent_cell.try_borrow_mut()
+        {
+            ferrum_js::frames::set_document(&mut outer, ctx.frame_id, None);
+        }
         self.fetch_generation = self.fetch_generation.wrapping_add(1);
         self.pending_requests = 0;
         self.pending_css_requests = 0;
@@ -1204,7 +1219,15 @@ impl Tab {
         self.scripts_ready.clear();
         self.next_script_seq = 1;
         // A previous document must not run timers or queue another navigation
-        // while the next response is in flight.
+        // while the next response is in flight. Preserve the browsing-context
+        // `window.name` before dropping the outgoing runtime so same-origin
+        // navigations keep the current name (WHATWG HTML §7.3.1).
+        if !self.frames.is_visual_mirror
+            && let Some(rt) = self.js.as_ref()
+            && let Some(ctx) = self.frames.context.as_mut()
+        {
+            ctx.frame_name = ferrum_js::frames::window_name(rt);
+        }
         self.js = None;
         self.frames.reset();
         self.raw_html.clear();
@@ -1252,6 +1275,7 @@ impl Tab {
         self.csp = None;
         self.cross_origin_isolated = false;
         self.allow_fullscreen = true;
+        self.permissions_policy = Default::default();
         req.referrer_policy.get_or_insert(self.http.referrer_policy);
         self.http.referrer_policy = ferrum_net::ReferrerPolicy::default();
         if self.frames.context.is_none() {
@@ -2098,6 +2122,7 @@ impl Tab {
         let mut external_css = Vec::new();
         let mut preloads: Vec<(NodeId, Url, PreloadAs)> = Vec::new();
         let mut scripts = Vec::new();
+        let mut blocked_script_warnings: Vec<String> = Vec::new();
         let mut image_urls: Vec<(String, Url)> = Vec::new();
         let mut sprite_requests = Vec::new();
         let mut image_nodes = Vec::new();
@@ -2179,6 +2204,10 @@ impl Tab {
                                     .unwrap_or(true);
                                 if allowed {
                                     scripts.push((nid, Some(u), String::new(), is_async, is_defer, style_order));
+                                } else {
+                                    blocked_script_warnings.push(format!(
+                                        "Blocked script by Content-Security-Policy: {u}"
+                                    ));
                                 }
                             }
                         } else {
@@ -2189,6 +2218,10 @@ impl Tab {
                                 .unwrap_or(true);
                             if allowed && !code.trim().is_empty() {
                                 scripts.push((nid, None, code, is_async && stype == "module", false, style_order));
+                            } else if !allowed && !code.trim().is_empty() {
+                                blocked_script_warnings.push(String::from(
+                                    "Blocked inline script by Content-Security-Policy",
+                                ));
                             }
                         }
                     }
@@ -2348,9 +2381,13 @@ impl Tab {
         }
         rt.images.clone_from(&self.images);
         let opaque_frame = self.frames.context.as_ref().is_some_and(|ctx| ctx.opaque);
-        let top = self.frames.context.as_ref()
+        let top = self
+            .frames
+            .context
+            .as_ref()
             .and_then(|ctx| ctx.policy.ancestors.first())
-            .unwrap_or(&final_url);
+            .unwrap_or(&final_url)
+            .clone();
         if !opaque_frame {
             rt.connect_channels(&storage.channels, &top.origin());
         }
@@ -2369,17 +2406,97 @@ impl Tab {
         rt.initialize_reduced_motion(self.reduced_motion);
         rt.set_languages(self.language.navigator_languages());
         rt.csp = csp;
+        for warning in blocked_script_warnings {
+            if rt.console.len() < 512 {
+                rt.console.push(ConsoleEntry {
+                    level: LogLevel::Warn,
+                    text: warning,
+                });
+            }
+        }
         rt.scripting_enabled = self.js_enabled;
         rt.document_base_url = self.resolve_base_url.clone();
         self.initialize_history(&mut rt);
         if !self.frames.is_visual_mirror
-            && let Some(context) = &self.frames.context
+            && let Some(old_rt) = self.js.as_ref()
+            && let Some(ctx) = self.frames.context.as_mut()
         {
-            ferrum_js::frames::embedded(&mut rt, context.policy.ancestors.len(), context.opaque, context.no_forms);
+            ctx.frame_name = ferrum_js::frames::window_name(old_rt);
+        }
+        if !self.frames.is_visual_mirror
+            && let Some(context) = &mut self.frames.context
+        {
+            let new_origin = if context.opaque {
+                String::from("null")
+            } else {
+                final_url.web_origin()
+            };
+            if let Some(prev) = context.prev_origin.as_deref()
+                && (prev == "null" || prev != new_origin)
+            {
+                context.frame_name = context.attr_name.clone();
+            }
+            context.prev_origin = Some(new_origin);
+            ferrum_js::frames::embedded(
+                &mut rt,
+                context.policy.ancestors.len().saturating_add(context.extra_depth),
+                context.opaque,
+                context.no_forms,
+                &context.frame_name,
+                context.frame_id,
+            );
+            ferrum_js::frames::set_ancestor_paths(
+                &mut rt,
+                context.parent_path,
+                context.grandparent_path,
+            );
             ferrum_js::frames::link_parent(&mut rt, &self.frames.parent);
+            let same_origin_parent = !context.opaque
+                && matches!(final_url.scheme.as_str(), "http" | "https")
+                && context
+                    .policy
+                    .ancestors
+                    .last()
+                    .is_some_and(|p| p.same_origin(&final_url));
+            if same_origin_parent {
+                for entry in &mut context.initial_parent_frames {
+                    if entry.target == ferrum_js::frames::ChildTarget::SelfWindow {
+                        entry.name = context.frame_name.clone();
+                    }
+                }
+            }
+            ferrum_js::frames::sync_remote_state(
+                &mut rt,
+                context.initial_parent_frames.clone(),
+                context.initial_top_frames.clone(),
+                same_origin_parent,
+            );
+            if let Some(parent_cell) = self.frames.parent.upgrade()
+                && let Ok(mut outer) = parent_cell.try_borrow_mut()
+            {
+                ferrum_js::frames::set_document(
+                    &mut outer,
+                    context.frame_id,
+                    if same_origin_parent {
+                        Some((&rt.doc, &rt.base_url))
+                    } else {
+                        None
+                    },
+                );
+                ferrum_js::frames::set_child_frame_name(
+                    &mut outer,
+                    context.frame_id,
+                    if same_origin_parent {
+                        Some(context.frame_name.clone())
+                    } else {
+                        None
+                    },
+                );
+                self.synced_parent_doc_gen = Some(self.nav_generation);
+            }
         }
         if !opaque_frame {
-            rt.connect_storage(&storage.origin_storage, &self.session_storage, top);
+            rt.connect_storage(&storage.origin_storage, &self.session_storage, &top);
         }
         rt.connect_initial_blank_iframes();
 
@@ -2486,6 +2603,36 @@ impl Tab {
                     rt.current_script = Some(script_nid);
                     let _ = rt.eval_script(&inline_code);
                     rt.current_script = None;
+                    rt.clear_write_cursor(script_nid);
+                    if !rt.written_scripts.is_empty() {
+                        has_blocking_ext = true;
+                        for ws in std::mem::take(&mut rt.written_scripts) {
+                            match ws {
+                                ferrum_js::vm::PendingWrittenScript::External { node, request } => {
+                                    let seq = self.next_script_seq;
+                                    self.next_script_seq += 1;
+                                    self.ordered_scripts.push_back(PendingScript::External {
+                                        seq,
+                                        nid: node,
+                                    });
+                                    self.spawn_net_task(
+                                        request,
+                                        NetResourceKind::ExternalScript {
+                                            order_id: Some(seq),
+                                            script_nid: node,
+                                        },
+                                    );
+                                }
+                                ferrum_js::vm::PendingWrittenScript::Inline { node, code } => {
+                                    self.ordered_scripts.push_back(PendingScript::Inline {
+                                        nid: node,
+                                        code,
+                                        pre_parsed: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 } else {
                     let pre_parsed = if inline_code.len() >= 4096 {
                         let (tx, rx) = mpsc::channel();
@@ -2527,6 +2674,15 @@ impl Tab {
 
         rt.view.svg_sprites = Rc::clone(&self.svg_sprites);
         self.js = Some(rt);
+        self.doc_committed_gen = Some(self.nav_generation);
+        if !self.frames.is_visual_mirror
+            && let Some(context) = &self.frames.context
+            && let Some(rt) = &self.js
+            && let Some(parent_cell) = self.frames.parent.upgrade()
+            && let Ok(mut outer) = parent_cell.try_borrow_mut()
+        {
+            ferrum_js::frames::refresh_child(&mut outer, context.frame_id, rt);
+        }
 
         // Concurrent subresource fetches (respecting SameSite cookie policy via `subresource_get`)
         for req in sprite_requests {
@@ -2744,8 +2900,17 @@ impl Tab {
                         && (!context.policy.check_response(&resp)
                             || resp.header("content-disposition").is_some_and(|v| v.to_ascii_lowercase().contains("attachment")))
                     {
+                        let frame_id = context.frame_id;
                         self.frames.denied = true;
                         self.js = None;
+                        self.doc_committed_gen = None;
+                        self.synced_parent_doc_gen = None;
+                        if !self.frames.is_visual_mirror
+                            && let Some(parent_cell) = self.frames.parent.upgrade()
+                            && let Ok(mut outer) = parent_cell.try_borrow_mut()
+                        {
+                            ferrum_js::frames::set_document(&mut outer, frame_id, None);
+                        }
                         self.needs_repaint = true;
                         continue;
                     }
@@ -2755,14 +2920,33 @@ impl Tab {
                     self.navigation_network = Some((resp.timing, resp.status));
                     self.loaded_from_cache = resp.from_cache;
                     let final_url = resp.final_url.clone();
-                    self.allow_fullscreen = resp.headers.iter()
-                        .filter(|(k,_)|k.eq_ignore_ascii_case("Permissions-Policy"))
-                        .all(|(_,v)|ferrum_js::fullscreen::allowed_by_header(v,&final_url));
+                    let doc_origin = final_url.web_origin();
+                    let mut policy = if let Some(ctx) = &self.frames.context {
+                        ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
+                            &ctx.parent_permissions,
+                            &ctx.parent_origin,
+                            ctx.container_allow.as_deref(),
+                            ctx.container_allow_fullscreen,
+                            ctx.src_origin.as_deref(),
+                            &doc_origin,
+                            ctx.opaque,
+                        )
+                    } else {
+                        ferrum_js::fullscreen::PermissionsPolicy::default()
+                    };
+                    for (_, v) in resp
+                        .headers
+                        .iter()
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("Permissions-Policy"))
+                    {
+                        policy.apply_header(v);
+                    }
+                    self.allow_fullscreen = policy.allows_self("fullscreen", &doc_origin);
                     self.http.embedder_policy = ferrum_net::EmbedderPolicy::from_response(&resp);
                     self.cross_origin_isolated = self.frames.context.is_none()
                         && resp.requests_isolated_group()
-                        && resp.headers.iter().filter(|(k,_)|k.eq_ignore_ascii_case("Permissions-Policy"))
-                            .all(|(_,v)|ferrum_js::fullscreen::feature_allowed(v,&final_url,"cross-origin-isolated"));
+                        && policy.allows_self("cross-origin-isolated", &doc_origin);
+                    self.permissions_policy = policy;
                     self.http.referrer_policy = resp.header("referrer-policy")
                         .and_then(ferrum_net::ReferrerPolicy::parse)
                         .unwrap_or_default();
@@ -2837,9 +3021,18 @@ impl Tab {
                     *action = TabAction::TitleOrUrlChanged;
                 }
                 (NetResourceKind::MainDocument, Err(err)) => {
-                    if self.frames.context.is_some() {
+                    if let Some(context) = &self.frames.context {
+                        let frame_id = context.frame_id;
                         self.frames.denied = true;
                         self.js = None;
+                        self.doc_committed_gen = None;
+                        self.synced_parent_doc_gen = None;
+                        if !self.frames.is_visual_mirror
+                            && let Some(parent_cell) = self.frames.parent.upgrade()
+                            && let Ok(mut outer) = parent_cell.try_borrow_mut()
+                        {
+                            ferrum_js::frames::set_document(&mut outer, frame_id, None);
+                        }
                         self.needs_repaint = true;
                         continue;
                     }
@@ -2962,12 +3155,28 @@ impl Tab {
                                     None => ReadyScript::Source(resp.text()),
                                 }
                             } else {
-                                ReadyScript::Failed
+                                let detail = if (400..600).contains(&resp.status) {
+                                    format!(
+                                        "Failed to load script (HTTP {}): {}",
+                                        resp.status, resp.final_url
+                                    )
+                                } else {
+                                    format!(
+                                        "Blocked script response (HTTP {}, MIME '{}'): {}",
+                                        resp.status,
+                                        resp.content_type().unwrap_or(""),
+                                        resp.final_url
+                                    )
+                                };
+                                ReadyScript::Failed(Some(detail))
                             }
                         }
                         Err(err) => {
                             self.record_failed_net_log(&msg.req_method, &msg.req_url, &err);
-                            ReadyScript::Failed
+                            ReadyScript::Failed(Some(format!(
+                                "Failed to load script ({err}): {}",
+                                msg.req_url
+                            )))
                         }
                     };
                     if self.js_enabled {
@@ -4586,6 +4795,35 @@ impl Tab {
         if !self.js_enabled {
             return;
         }
+        let written = self
+            .js
+            .as_mut()
+            .map(|js| std::mem::take(&mut js.written_scripts))
+            .unwrap_or_default();
+        for ws in written {
+            match ws {
+                ferrum_js::vm::PendingWrittenScript::External { node, request } => {
+                    let seq = self.next_script_seq;
+                    self.next_script_seq += 1;
+                    self.ordered_scripts
+                        .push_back(PendingScript::External { seq, nid: node });
+                    self.spawn_net_task(
+                        request,
+                        NetResourceKind::ExternalScript {
+                            order_id: Some(seq),
+                            script_nid: node,
+                        },
+                    );
+                }
+                ferrum_js::vm::PendingWrittenScript::Inline { node, code } => {
+                    self.ordered_scripts.push_back(PendingScript::Inline {
+                        nid: node,
+                        code,
+                        pre_parsed: None,
+                    });
+                }
+            }
+        }
         let dynamic = self
             .js
             .as_mut()
@@ -4630,6 +4868,7 @@ impl Tab {
                 let previous = js.current_script.replace(nid);
                 let _ = js.eval_pre_parsed_result(parsed);
                 js.current_script = previous;
+                js.clear_write_cursor(nid);
                 if !ferrum_js::Interrupt::requested() {
                     let _ = dispatch_dom_event(
                         js,
@@ -4646,6 +4885,7 @@ impl Tab {
                 let previous = js.current_script.replace(nid);
                 let _ = js.eval_script(&code);
                 js.current_script = previous;
+                js.clear_write_cursor(nid);
                 if !ferrum_js::Interrupt::requested() {
                     let _ = dispatch_dom_event(
                         js,
@@ -4658,7 +4898,15 @@ impl Tab {
                     );
                 }
             }
-            ReadyScript::Failed => {
+            ReadyScript::Failed(reason) => {
+                if let Some(text) = reason
+                    && js.console.len() < 512
+                {
+                    js.console.push(ConsoleEntry {
+                        level: LogLevel::Warn,
+                        text,
+                    });
+                }
                 let _ = dispatch_dom_event(
                     js,
                     Some(nid),
@@ -4684,52 +4932,98 @@ impl Tab {
     }
 
     fn flush_ordered_scripts_budgeted(&mut self, deadline: Option<std::time::Instant>) {
-        let Some(js) = &mut self.js else {
+        if self.js.is_none() {
             return;
-        };
+        }
         let mut ran_any = false;
-        while let Some(front) = self.ordered_scripts.front() {
-            if ferrum_js::Interrupt::requested() {
+        let mut written_net: Vec<(HttpRequest, NetResourceKind)> = Vec::new();
+        {
+            let Some(js) = &mut self.js else {
                 return;
-            }
-            let ready = match front {
-                PendingScript::WaitForStyles(through) => !self.blocking_styles.iter()
-                    .any(|&(order, id)| order <= *through && Self::blocks_scripts(js, id)),
-                PendingScript::Inline { .. } => true,
-                PendingScript::External { seq, .. } => self.scripts_ready.contains_key(seq),
             };
-            if !ready {
-                break;
-            }
-            if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                self.deferred_tick_work = true;
-                break;
-            }
-            match self.ordered_scripts.pop_front().unwrap() {
-                PendingScript::WaitForStyles(_) => continue,
-                PendingScript::Inline {
-                    nid,
-                    code,
-                    pre_parsed,
-                } => {
-                    js.current_script = Some(nid);
-                    if let Some(rx) = pre_parsed
-                        && let Ok(parsed) = rx.recv()
-                    {
-                        let _ = js.eval_pre_parsed_result(parsed);
-                    } else {
-                        let _ = js.eval_script(&code);
-                    }
-                    js.current_script = None;
-                    ran_any = true;
+            while let Some(front) = self.ordered_scripts.front() {
+                if ferrum_js::Interrupt::requested() {
+                    break;
                 }
-                PendingScript::External { seq, nid } => {
-                    let ready = self.scripts_ready.remove(&seq).unwrap_or(ReadyScript::Failed);
-                    Self::run_external_script(js, nid, ready);
-                    ran_any = true;
+                let ready = match front {
+                    PendingScript::WaitForStyles(through) => !self.blocking_styles.iter()
+                        .any(|&(order, id)| order <= *through && Self::blocks_scripts(js, id)),
+                    PendingScript::Inline { .. } => true,
+                    PendingScript::External { seq, .. } => self.scripts_ready.contains_key(seq),
+                };
+                if !ready {
+                    break;
+                }
+                if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    self.deferred_tick_work = true;
+                    break;
+                }
+                match self.ordered_scripts.pop_front().unwrap() {
+                    PendingScript::WaitForStyles(_) => continue,
+                    PendingScript::Inline {
+                        nid,
+                        code,
+                        pre_parsed,
+                    } => {
+                        js.current_script = Some(nid);
+                        if let Some(rx) = pre_parsed
+                            && let Ok(parsed) = rx.recv()
+                        {
+                            let _ = js.eval_pre_parsed_result(parsed);
+                        } else {
+                            let _ = js.eval_script(&code);
+                        }
+                        js.current_script = None;
+                        js.clear_write_cursor(nid);
+                        ran_any = true;
+                    }
+                    PendingScript::External { seq, nid } => {
+                        let ready = self
+                            .scripts_ready
+                            .remove(&seq)
+                            .unwrap_or(ReadyScript::Failed(None));
+                        Self::run_external_script(js, nid, ready);
+                        ran_any = true;
+                    }
+                }
+                if !js.written_scripts.is_empty() {
+                    let newly_written = std::mem::take(&mut js.written_scripts);
+                    let mut prepended = Vec::with_capacity(newly_written.len());
+                    for ws in newly_written {
+                        match ws {
+                            ferrum_js::vm::PendingWrittenScript::External { node, request } => {
+                                let seq = self.next_script_seq;
+                                self.next_script_seq += 1;
+                                prepended.push(PendingScript::External { seq, nid: node });
+                                written_net.push((
+                                    request,
+                                    NetResourceKind::ExternalScript {
+                                        order_id: Some(seq),
+                                        script_nid: node,
+                                    },
+                                ));
+                            }
+                            ferrum_js::vm::PendingWrittenScript::Inline { node, code } => {
+                                prepended.push(PendingScript::Inline {
+                                    nid: node,
+                                    code,
+                                    pre_parsed: None,
+                                });
+                            }
+                        }
+                    }
+                    for item in prepended.into_iter().rev() {
+                        self.ordered_scripts.push_front(item);
+                    }
                 }
             }
         }
+        for (req, kind) in written_net {
+            self.spawn_net_task(req, kind);
+        }
+        let Some(js) = &mut self.js else {
+            return;
+        };
 
         if ferrum_js::Interrupt::requested() {
             return;
@@ -4768,7 +5062,10 @@ impl Tab {
                     break;
                 }
                 let (seq, nid) = self.defer_scripts.pop_front().unwrap();
-                let ready = self.scripts_ready.remove(&seq).unwrap_or(ReadyScript::Failed);
+                let ready = self
+                    .scripts_ready
+                    .remove(&seq)
+                    .unwrap_or(ReadyScript::Failed(None));
                 Self::run_external_script(js, nid, ready);
                 ran_any = true;
             }
@@ -4805,7 +5102,7 @@ impl Tab {
                     let ready = self
                         .scripts_ready
                         .remove(&seq)
-                        .unwrap_or(ReadyScript::Failed);
+                        .unwrap_or(ReadyScript::Failed(None));
                     Self::run_external_script(js, nid, ready);
                     ran_any = true;
                     progressed = true;
@@ -4832,6 +5129,7 @@ impl Tab {
 
         if self.ordered_scripts.is_empty()
             && self.defer_scripts.is_empty()
+            && js.written_scripts.is_empty()
             && !self.dom_load_events_fired
         {
             self.dom_load_events_fired = true;
@@ -4854,6 +5152,7 @@ impl Tab {
             && self.pending_requests == 0
             && !self.pending_link_events.iter().any(|(_, _, k)| k.is_none())
             && js.pending_scripts.is_empty()
+            && js.written_scripts.is_empty()
             && self.dynamic_ordered_scripts.is_empty() && !js.modules_pending()
             && js.frames.waiting == 0 && js.pending_frame_count == 0
             && !js.has_pending_iframe_nav()

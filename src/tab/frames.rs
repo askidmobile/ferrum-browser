@@ -92,7 +92,7 @@ impl Host {
                 continue;
             }
             let tab = &mut *child.tab;
-            if child.loaded != Some(tab.nav_generation)
+            if child.doc_exposed != Some(tab.nav_generation)
                 || tab.frames.denied
                 || !tab.js_enabled
                 || tab.frames.context.as_ref().is_none_or(|ctx| ctx.opaque)
@@ -152,7 +152,8 @@ impl Host {
         let Some(inner) = tab.js.as_ref() else {
             return false;
         };
-        child.loaded == Some(tab.nav_generation)
+        (child.doc_exposed == Some(tab.nav_generation)
+            || child.loaded == Some(tab.nav_generation))
             && !tab.frames.denied
             && tab.js_enabled
             && !parent.frames.opaque
@@ -249,25 +250,46 @@ impl Host {
     pub(super) fn stop_loading(&mut self, mut parent_js: Option<&mut JsRuntime>) {
         for (&id, child) in &mut self.children {
             let mirror = child.is_visual_mirror();
-            let uncommitted = child.loaded != Some(child.tab.nav_generation);
+            let uncommitted = child.doc_exposed != Some(child.tab.nav_generation);
             child.tab.stop_loading();
-            if uncommitted && !mirror {
-                if let Some(js) = parent_js.as_deref_mut() {
-                    bridge::set_document(js, id, None);
-                    if child.parent_realm != 0 {
-                        js.on_nested_remote_frame_done(id);
+            if !mirror {
+                if uncommitted {
+                    if let Some(js) = parent_js.as_deref_mut() {
+                        bridge::set_document(js, id, None);
+                        if child.parent_realm != 0 {
+                            js.on_nested_remote_frame_done(id);
+                        }
                     }
+                    child.doc_exposed = None;
+                    child.tab.doc_committed_gen = None;
+                    child.tab.synced_parent_doc_gen = None;
                 }
-                child.loaded = Some(child.tab.nav_generation);
+                if child.loaded != Some(child.tab.nav_generation) {
+                    child.loaded = Some(child.tab.nav_generation);
+                }
             }
         }
     }
 }
 pub(super) struct Context {
+    pub frame_id: NodeId,
     pub policy: EmbedPolicy,
     pub opaque: bool,
     pub no_forms: bool,
     pub extra_depth: usize,
+    pub self_path: bridge::FramePath,
+    pub parent_path: bridge::FramePath,
+    pub grandparent_path: bridge::FramePath,
+    pub attr_name: String,
+    pub frame_name: String,
+    pub prev_origin: Option<String>,
+    pub parent_permissions: ferrum_js::fullscreen::PermissionsPolicy,
+    pub parent_origin: String,
+    pub container_allow: Option<String>,
+    pub container_allow_fullscreen: bool,
+    pub src_origin: Option<String>,
+    pub initial_parent_frames: Vec<bridge::FrameEntry>,
+    pub initial_top_frames: Vec<bridge::FrameEntry>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct InheritPolicy {
@@ -295,6 +317,7 @@ struct Child {
     inherit: InheritPolicy,
     tab: Box<Tab>,
     loaded: Option<u64>,
+    doc_exposed: Option<u64>,
     caret: bool,
     parent_realm: u16,
     mirror_host: Option<NodeId>,
@@ -413,7 +436,7 @@ impl Tab {
             let parent = self.js.as_ref()?;
             let tab = child.tab.as_ref();
             let inner = tab.js.as_ref()?;
-            (child.loaded == Some(tab.nav_generation)
+            (child.doc_exposed == Some(tab.nav_generation)
                 && !tab.frames.denied
                 && !parent.frames.opaque
                 && !inner.frames.opaque
@@ -501,6 +524,7 @@ impl Tab {
         spec: Spec,
         inherit: InheritPolicy,
         inherit_csp: Option<CspPolicy>,
+        preserved_name: Option<(String, Option<String>)>,
         storage: &mut BrowserStorage,
     ) {
         let mut ancestors = self
@@ -546,6 +570,42 @@ impl Tab {
         } else {
             client.cookies = client.cookies.for_top_level(&self.url);
         }
+        let (attr_name, container_allow, container_allow_fullscreen) = self
+            .js
+            .as_ref()
+            .and_then(|js| js.doc.as_element(id))
+            .map(|el| {
+                let name = el.get_attr("name").unwrap_or("").to_owned();
+                let allow = el.get_attr("allow").map(str::to_owned);
+                let allow_fs = el.get_attr("allowfullscreen").is_some();
+                (name, allow, allow_fs)
+            })
+            .unwrap_or_else(|| (String::new(), None, false));
+        let (frame_name, prev_origin) = match preserved_name {
+            Some((name, origin)) => (name, origin),
+            None => (attr_name.clone(), None),
+        };
+        let src_origin = match &spec.source {
+            Source::Remote(_, u) | Source::RemoteForm(_, u) => Some(u.web_origin()),
+            _ => None,
+        };
+        let parent_origin = self.url.web_origin();
+        let mut parent_permissions = self.permissions_policy.clone();
+        if inherit.parent_realm != 0
+            && self
+                .js
+                .as_ref()
+                .is_some_and(|js| !js.realm_allows_fullscreen(inherit.parent_realm))
+        {
+            parent_permissions.deny_feature("fullscreen");
+        }
+        let initial_parent_frames = self.build_parent_frame_entries(inherit.parent_realm, id);
+        let initial_top_frames = self.build_top_frame_entries(
+            inherit.parent_realm,
+            inherit.mirror_host,
+            inherit.extra_depth,
+            &initial_parent_frames,
+        );
         let mut tab = Box::new(Tab::empty(
             self.id,
             self.url.clone(),
@@ -564,11 +624,36 @@ impl Tab {
         };
         tab.page_visible = self.page_visible;
         tab.page_focused = self.page_focused && self.frames.focus == Some(id);
+        let (parent_path, grandparent_path, mut self_path) =
+            if let Some(ctx) = self.frames.context.as_ref() {
+                (ctx.self_path, ctx.parent_path, ctx.self_path)
+            } else {
+                let mut pp = bridge::FramePath::default();
+                if let Some(host_id) = inherit.mirror_host {
+                    pp.push_back(host_id);
+                }
+                (pp, bridge::FramePath::default(), bridge::FramePath::default())
+            };
+        self_path.push_back(id);
         tab.frames.context = Some(Context {
+            frame_id: id,
             policy,
             opaque,
             no_forms,
             extra_depth,
+            self_path,
+            parent_path,
+            grandparent_path,
+            attr_name,
+            frame_name,
+            prev_origin,
+            parent_permissions: parent_permissions.clone(),
+            parent_origin: parent_origin.clone(),
+            container_allow: container_allow.clone(),
+            container_allow_fullscreen,
+            src_origin: src_origin.clone(),
+            initial_parent_frames,
+            initial_top_frames,
         });
         tab.frames.is_visual_mirror = is_visual_mirror;
         tab.frames.tree = self.frames.tree.clone();
@@ -624,6 +709,17 @@ impl Tab {
                 }
             }
             Source::Inline(contents) | Source::Written(_, contents) => {
+                let child_policy = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
+                    &parent_permissions,
+                    &parent_origin,
+                    container_allow.as_deref(),
+                    container_allow_fullscreen,
+                    src_origin.as_deref(),
+                    &parent_origin,
+                    opaque,
+                );
+                tab.allow_fullscreen = child_policy.allows_self("fullscreen", &parent_origin);
+                tab.permissions_policy = child_policy;
                 tab.with_parent_in_realm(inherit.parent_realm, &mut self.js, |frame| {
                     frame.install_html_document(
                         self.url.clone(),
@@ -698,6 +794,11 @@ impl Tab {
             }
         }
         let loaded = is_visual_mirror.then_some(tab.nav_generation);
+        let doc_exposed = if is_visual_mirror {
+            Some(tab.nav_generation)
+        } else {
+            tab.synced_parent_doc_gen
+        };
         self.frames.children.insert(
             id,
             Child {
@@ -705,6 +806,7 @@ impl Tab {
                 inherit,
                 tab,
                 loaded,
+                doc_exposed,
                 caret: false,
                 parent_realm: inherit.parent_realm,
                 mirror_host: inherit.mirror_host,
@@ -815,8 +917,22 @@ impl Tab {
             }
             stale.push((id, child.is_visual_mirror()));
         }
+        let mut preserved_names: HashMap<NodeId, (String, Option<String>)> = HashMap::new();
         for (id, was_mirror) in stale {
-            self.frames.children.remove(&id);
+            let removed = self.frames.children.remove(&id);
+            if !was_mirror
+                && specs.iter().any(|(n, _, _, _)| *n == id)
+                && let Some(prev_child) = removed
+                && let Some(prev_ctx) = prev_child.tab.frames.context.as_ref()
+            {
+                let name = prev_child
+                    .tab
+                    .js
+                    .as_ref()
+                    .map(bridge::window_name)
+                    .unwrap_or_else(|| prev_ctx.frame_name.clone());
+                preserved_names.insert(id, (name, prev_ctx.prev_origin.clone()));
+            }
             self.frames.surfaces.remove(&id);
             if self.frames.focus == Some(id) {
                 self.frames.focus = None;
@@ -858,6 +974,7 @@ impl Tab {
                 child.mirror_to_live = to_live;
                 child.mirror_remote_slots = remote_slots;
                 child.loaded = Some(child.tab.nav_generation);
+                child.doc_exposed = Some(child.tab.nav_generation);
             }
         }
         if mirror_updated {
@@ -866,7 +983,8 @@ impl Tab {
         }
         for (id, spec, inherit, inherit_csp) in specs {
             if !self.frames.children.contains_key(&id) {
-                self.embed(id, spec, inherit, inherit_csp, storage);
+                let preserved = preserved_names.remove(&id);
+                self.embed(id, spec, inherit, inherit_csp, preserved, storage);
             }
         }
         let active_pending: HashSet<NodeId> = self
@@ -880,8 +998,436 @@ impl Tab {
         }
     }
 
+    fn build_parent_frame_entries(
+        &self,
+        parent_realm: u16,
+        self_frame: NodeId,
+    ) -> Vec<bridge::FrameEntry> {
+        let Some(js) = self.js.as_ref() else {
+            return Vec::new();
+        };
+        let connected = bridge::connected_iframes_in_realm(js, parent_realm);
+        let parent_non_opaque = self.frames.context.as_ref().is_none_or(|c| !c.opaque);
+        let parent_http = matches!(self.url.scheme.as_str(), "http" | "https");
+        let mut out = Vec::with_capacity(connected.len());
+        for nid in connected {
+            let name = if let Some(child) = self.frames.children.get(&nid)
+                && !child.is_visual_mirror()
+            {
+                let same_origin_child = !child.tab.frames.denied
+                    && parent_non_opaque
+                    && parent_http
+                    && child.tab.frames.context.as_ref().is_none_or(|c| !c.opaque)
+                    && self.url.same_origin(&child.tab.url);
+                if same_origin_child {
+                    child
+                        .tab
+                        .js
+                        .as_ref()
+                        .map(bridge::window_name)
+                        .or_else(|| {
+                            child
+                                .tab
+                                .frames
+                                .context
+                                .as_ref()
+                                .map(|c| c.frame_name.clone())
+                        })
+                        .unwrap_or_else(|| js.doc.get_attribute(nid, "name").unwrap_or_default())
+                } else {
+                    js.doc.get_attribute(nid, "name").unwrap_or_default()
+                }
+            } else if !js.frames.restricted.contains(&nid)
+                && let Some(realm) = bridge::active_realm_for_frame(js, nid)
+            {
+                bridge::window_name_for_realm(js, realm).unwrap_or_else(|| {
+                    js.doc.get_attribute(nid, "name").unwrap_or_default()
+                })
+            } else {
+                js.doc.get_attribute(nid, "name").unwrap_or_default()
+            };
+            let child_count = if let Some(child) = self.frames.children.get(&nid)
+                && !child.is_visual_mirror()
+                && let Some(rt) = child.tab.js.as_ref()
+            {
+                bridge::connected_iframes_in_realm(rt, 0).len()
+            } else if let Some(realm) = bridge::active_realm_for_frame(js, nid) {
+                bridge::connected_iframes_in_realm(js, realm).len()
+            } else {
+                0
+            };
+            let target = if nid == self_frame {
+                bridge::ChildTarget::SelfWindow
+            } else {
+                bridge::ChildTarget::Sibling(nid)
+            };
+            out.push(bridge::FrameEntry {
+                node_id: nid,
+                name,
+                target,
+                child_count,
+            });
+        }
+        out
+    }
+
+    fn build_top_frame_entries(
+        &self,
+        parent_realm: u16,
+        mirror_host: Option<NodeId>,
+        extra_depth: usize,
+        parent_entries: &[bridge::FrameEntry],
+    ) -> Vec<bridge::FrameEntry> {
+        let Some(ctx) = &self.frames.context else {
+            if parent_realm == 0 {
+                return parent_entries.to_vec();
+            }
+            let root_frame = mirror_host.unwrap_or(NodeId(0));
+            return self
+                .build_parent_frame_entries(0, root_frame)
+                .into_iter()
+                .map(|e| bridge::FrameEntry {
+                    node_id: e.node_id,
+                    name: e.name,
+                    target: match e.target {
+                        bridge::ChildTarget::SelfWindow => {
+                            if extra_depth <= 1 {
+                                bridge::ChildTarget::ParentWindow
+                            } else {
+                                bridge::ChildTarget::TopChild(e.node_id)
+                            }
+                        }
+                        bridge::ChildTarget::ParentWindow => {
+                            bridge::ChildTarget::TopChild(e.node_id)
+                        }
+                        bridge::ChildTarget::Sibling(n) | bridge::ChildTarget::TopChild(n) => {
+                            bridge::ChildTarget::TopChild(n)
+                        }
+                    },
+                    child_count: e.child_count,
+                })
+                .collect();
+        };
+        let self_depth = ctx.policy.ancestors.len().saturating_add(ctx.extra_depth);
+        let source = if self_depth <= 1 {
+            &ctx.initial_parent_frames
+        } else {
+            &ctx.initial_top_frames
+        };
+        // Only a direct child of a depth-1 frame (with parent_realm == 0) has
+        // `self` as its immediate `ParentWindow` in `top.frames`; deeper frames
+        // (e.g. top -> A -> B -> C) must rebase A to `TopChild(e.node_id)` so
+        // `C`'s `top.frames["A"]` resolves to A rather than C's parent B.
+        let direct_child_of_top_child = self_depth <= 1 && parent_realm == 0;
+        source
+            .iter()
+            .map(|e| bridge::FrameEntry {
+                node_id: e.node_id,
+                name: e.name.clone(),
+                target: match e.target {
+                    bridge::ChildTarget::SelfWindow if direct_child_of_top_child => {
+                        bridge::ChildTarget::ParentWindow
+                    }
+                    bridge::ChildTarget::SelfWindow | bridge::ChildTarget::ParentWindow => {
+                        bridge::ChildTarget::TopChild(e.node_id)
+                    }
+                    bridge::ChildTarget::Sibling(n) | bridge::ChildTarget::TopChild(n) => {
+                        bridge::ChildTarget::TopChild(n)
+                    }
+                },
+                child_count: e.child_count,
+            })
+            .collect()
+    }
+
+    fn sync_children_frame_hierarchy(&mut self) {
+        let name_updates = self
+            .js
+            .as_mut()
+            .map(|js| std::mem::take(&mut js.frames.name_updates))
+            .unwrap_or_default();
+        for (id, new_name) in name_updates {
+            if let Some(child) = self.frames.children.get_mut(&id)
+                && !child.is_visual_mirror()
+            {
+                if let Some(ctx) = child.tab.frames.context.as_mut() {
+                    ctx.attr_name = new_name.clone();
+                    ctx.frame_name = new_name.clone();
+                }
+                if let Some(rt) = child.tab.js.as_mut() {
+                    bridge::set_window_name(rt, &new_name);
+                }
+            }
+        }
+        if self.frames.children.is_empty() {
+            return;
+        }
+        let child_ids: Vec<(NodeId, u16, Option<NodeId>, usize)> = self
+            .frames
+            .children
+            .iter()
+            .filter_map(|(&id, c)| {
+                (!c.is_visual_mirror()).then_some((
+                    id,
+                    c.parent_realm,
+                    c.mirror_host,
+                    c.inherit.extra_depth,
+                ))
+            })
+            .collect();
+        if child_ids.is_empty() {
+            return;
+        }
+        let parent_opaque = self.frames.context.as_ref().is_some_and(|c| c.opaque);
+        let parent_http = matches!(self.url.scheme.as_str(), "http" | "https");
+        let mut updates = Vec::with_capacity(child_ids.len());
+        for (id, parent_realm, mirror_host, extra_depth) in child_ids {
+            let parent_entries = self.build_parent_frame_entries(parent_realm, id);
+            let top_entries =
+                self.build_top_frame_entries(parent_realm, mirror_host, extra_depth, &parent_entries);
+            let (container_allow, container_allow_fs) = self
+                .js
+                .as_ref()
+                .and_then(|js| js.doc.as_element(id))
+                .map(|el| {
+                    (
+                        el.get_attr("allow").map(str::to_owned),
+                        el.get_attr("allowfullscreen").is_some(),
+                    )
+                })
+                .unwrap_or((None, false));
+            let child_count = self
+                .frames
+                .children
+                .get(&id)
+                .and_then(|c| c.tab.js.as_ref())
+                .map_or(0, |rt| bridge::connected_iframes_in_realm(rt, 0).len());
+            let child_name_for_parent = self.frames.children.get(&id).and_then(|c| {
+                let child_opaque = c.tab.frames.context.as_ref().is_some_and(|ctx| ctx.opaque);
+                let same_origin_child = !c.tab.frames.denied
+                    && !parent_opaque
+                    && !child_opaque
+                    && parent_http
+                    && self.url.same_origin(&c.tab.url);
+                if same_origin_child {
+                    c.tab
+                        .js
+                        .as_ref()
+                        .map(bridge::window_name)
+                        .or_else(|| c.tab.frames.context.as_ref().map(|ctx| ctx.frame_name.clone()))
+                } else {
+                    None
+                }
+            });
+            updates.push((
+                id,
+                parent_entries,
+                top_entries,
+                container_allow,
+                container_allow_fs,
+                child_count,
+                child_name_for_parent,
+            ));
+        }
+        for (
+            id,
+            parent_entries,
+            top_entries,
+            container_allow,
+            container_allow_fs,
+            child_count,
+            child_name_for_parent,
+        ) in updates
+        {
+            if let Some(js) = self.js.as_mut() {
+                bridge::set_child_frame_count(js, id, child_count);
+                bridge::set_child_frame_name(js, id, child_name_for_parent);
+            }
+            if let Some(child) = self.frames.children.get_mut(&id) {
+                let child_opaque = child
+                    .tab
+                    .frames
+                    .context
+                    .as_ref()
+                    .is_some_and(|c| c.opaque);
+                let same_origin_parent = !child.tab.frames.denied
+                    && !parent_opaque
+                    && !child_opaque
+                    && parent_http
+                    && self.url.same_origin(&child.tab.url);
+                if let Some(ctx) = child.tab.frames.context.as_mut() {
+                    ctx.initial_parent_frames = parent_entries.clone();
+                    ctx.initial_top_frames = top_entries.clone();
+                    ctx.container_allow = container_allow;
+                    ctx.container_allow_fullscreen = container_allow_fs;
+                }
+                if let Some(rt) = child.tab.js.as_mut() {
+                    bridge::sync_remote_state(
+                        rt,
+                        parent_entries,
+                        top_entries,
+                        same_origin_parent,
+                    );
+                }
+            }
+        }
+    }
+
+    fn deliver_along_path(
+        &mut self,
+        mut target_path: bridge::FramePath,
+        source_path: bridge::FramePath,
+        msg: Message,
+    ) {
+        let Some(next_id) = target_path.pop_front() else {
+            return;
+        };
+        if let Some(child) = self.frames.children.get_mut(&next_id)
+            && !child.is_visual_mirror()
+        {
+            if target_path.is_empty() {
+                let parent_realm = child.parent_realm;
+                let source_ep = if source_path.is_empty() {
+                    Endpoint::Top
+                } else if source_path.len == 1 {
+                    Endpoint::TopChild(source_path.nodes[0])
+                } else {
+                    Endpoint::RemotePath(source_path)
+                };
+                child.tab.with_parent_in_realm(parent_realm, &mut self.js, |tab| {
+                    if let Some(rt) = &mut tab.js {
+                        bridge::deliver(rt, source_ep, msg);
+                    }
+                });
+            } else {
+                child.tab.deliver_along_path(target_path, source_path, msg);
+            }
+        } else if target_path.is_empty()
+            && let Some(target_realm) = self
+                .js
+                .as_ref()
+                .and_then(|js| bridge::active_realm_for_frame(js, next_id))
+        {
+            let source_ep = if source_path.is_empty() {
+                Endpoint::Local
+            } else if source_path.len == 1 {
+                Endpoint::Child(source_path.nodes[0])
+            } else {
+                Endpoint::RemotePath(source_path)
+            };
+            if let Some(js) = self.js.as_mut()
+                && let Some(prev) = js.enter_active_realm(target_realm)
+            {
+                bridge::deliver(js, source_ep, msg);
+                js.leave_realm(prev);
+            }
+        }
+    }
+
+    fn navigate_along_path(&mut self, mut target_path: bridge::FramePath, url: Url) {
+        let Some(next_id) = target_path.pop_front() else {
+            return;
+        };
+        if target_path.is_empty() {
+            if let Some(js) = self.js.as_mut() {
+                bridge::schedule_child_nav(js, next_id, url);
+            }
+            return;
+        }
+        if let Some(child) = self.frames.children.get_mut(&next_id)
+            && !child.is_visual_mirror()
+        {
+            child.tab.navigate_along_path(target_path, url);
+        }
+    }
+
+    pub(super) fn focus_remote_child(&mut self, id: NodeId, focus: bool) {
+        if focus {
+            if !self.frames.has_child(id) || self.frames.is_visual_mirror(id) {
+                return;
+            }
+            if let Some(prev) = self.frames.focus
+                && prev != id
+                && !self.frames.is_visual_mirror(prev)
+                && let Some(prev_child) = self.frames.children.get_mut(&prev)
+            {
+                let page_visible = self.page_visible;
+                let parent_realm = prev_child.parent_realm;
+                prev_child
+                    .tab
+                    .with_parent_in_realm(parent_realm, &mut self.js, |tab| {
+                        tab.set_page_activity(page_visible, false);
+                        if let Some(cjs) = tab.js.as_mut() {
+                            input::move_focus(cjs, None, &mut tab.edited_field);
+                        }
+                    });
+            }
+            self.mirror_blur();
+            self.frames.focus = Some(id);
+            if let Some(js) = self.js.as_mut() {
+                input::move_focus(js, Some(id), &mut self.edited_field);
+                self.interaction.focused = js.focused_node;
+            }
+            if let Some(child) = self.frames.children.get_mut(&id) {
+                let page_visible = self.page_visible;
+                let page_focused = self.page_focused;
+                let parent_realm = child.parent_realm;
+                child.tab.with_parent_in_realm(parent_realm, &mut self.js, |tab| {
+                    tab.set_page_activity(page_visible, page_focused);
+                });
+            }
+            self.needs_repaint = true;
+        } else {
+            let was_focused = self.frames.focus == Some(id);
+            if was_focused {
+                self.frames.focus = None;
+            }
+            if let Some(child) = self.frames.children.get_mut(&id)
+                && !child.is_visual_mirror()
+                && (was_focused || child.tab.page_focused)
+            {
+                let page_visible = self.page_visible;
+                let parent_realm = child.parent_realm;
+                child.tab.with_parent_in_realm(parent_realm, &mut self.js, |tab| {
+                    tab.set_page_activity(page_visible, false);
+                    if let Some(cjs) = tab.js.as_mut() {
+                        input::move_focus(cjs, None, &mut tab.edited_field);
+                    }
+                });
+            }
+            if let Some(js) = self.js.as_mut()
+                && js.focused_node == Some(id)
+            {
+                input::move_focus(js, None, &mut self.edited_field);
+                self.interaction.focused = js.focused_node;
+            }
+            if was_focused {
+                self.needs_repaint = true;
+            }
+        }
+    }
+
+    fn focus_along_path(&mut self, mut target_path: bridge::FramePath, focus: bool) {
+        let Some(next_id) = target_path.pop_front() else {
+            return;
+        };
+        if target_path.is_empty() {
+            self.focus_remote_child(next_id, focus);
+            return;
+        }
+        if focus {
+            self.focus_remote_child(next_id, true);
+        }
+        if let Some(child) = self.frames.children.get_mut(&next_id)
+            && !child.is_visual_mirror()
+        {
+            child.tab.focus_along_path(target_path, focus);
+        }
+    }
+
     pub(super) fn tick_frames(&mut self, storage: &mut BrowserStorage) {
         self.discover_frames(storage);
+        self.sync_children_frame_hierarchy();
         let child_ops = match self.js.as_mut() {
             Some(js) => std::mem::take(&mut js.frames.pending_child_ops),
             None => return,
@@ -909,7 +1455,8 @@ impl Tab {
             }
             match op {
                 bridge::ChildLocationOp::Fragment { url, replace } => {
-                    if child.loaded != Some(child.tab.nav_generation)
+                    if (child.doc_exposed != Some(child.tab.nav_generation)
+                        && child.loaded != Some(child.tab.nav_generation))
                         || !same_document_url(&child.tab.url, &url)
                     {
                         continue;
@@ -970,18 +1517,94 @@ impl Tab {
         // Drain only the current batch. Messages sent from listeners are tasks
         // for a later turn and must not recursively invoke the receiver.
         let mut inbox: Vec<(u16, Endpoint, Message)> = Vec::new();
+        let mut sibling_msgs: Vec<(Endpoint, NodeId, Message)> = Vec::new();
+        let mut path_msgs: Vec<(bridge::FramePath, bridge::FramePath, Message)> = Vec::new();
+        let mut path_navs: Vec<(bridge::FramePath, Url)> = Vec::new();
+        let mut focus_ops: Vec<(NodeId, bool)> = Vec::new();
+        let mut path_focus_ops: Vec<(bridge::FramePath, bool)> = Vec::new();
+        for nav in std::mem::take(&mut js.frames.nav_outbox) {
+            match nav.to {
+                Endpoint::Child(id) => {
+                    bridge::schedule_child_nav(js, id, nav.url);
+                }
+                Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
+                    bridge::schedule_child_nav(js, target_id, nav.url);
+                }
+                Endpoint::RemotePath(path) if self.frames.context.is_none() => {
+                    path_navs.push((path, nav.url));
+                }
+                Endpoint::Parent
+                | Endpoint::Top
+                | Endpoint::Sibling(_)
+                | Endpoint::TopChild(_)
+                | Endpoint::RemotePath(_) => {
+                    if self.frames.context.is_some() {
+                        js.frames.nav_outbox.push_back(nav);
+                    }
+                }
+                Endpoint::Local => {}
+            }
+        }
+        for req in std::mem::take(&mut js.frames.focus_outbox) {
+            match req.to {
+                Endpoint::Child(id) => focus_ops.push((id, req.focus)),
+                Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
+                    focus_ops.push((target_id, req.focus));
+                }
+                Endpoint::RemotePath(path) if self.frames.context.is_none() => {
+                    path_focus_ops.push((path, req.focus));
+                }
+                Endpoint::Parent
+                | Endpoint::Top
+                | Endpoint::Sibling(_)
+                | Endpoint::TopChild(_)
+                | Endpoint::RemotePath(_) => {
+                    if self.frames.context.is_some() {
+                        js.frames.focus_outbox.push_back(req);
+                    }
+                }
+                Endpoint::Local => {}
+            }
+        }
         for message in std::mem::take(&mut js.frames.outbox) {
             match message.to {
                 Endpoint::Local => inbox.push((0, Endpoint::Local, message)),
-                Endpoint::Parent | Endpoint::Top => {
-                    self.js.as_mut().unwrap().frames.outbox.push_back(message)
+                Endpoint::RemotePath(path) if self.frames.context.is_none() => {
+                    path_msgs.push((path, bridge::FramePath::default(), message));
+                }
+                Endpoint::Parent
+                | Endpoint::Top
+                | Endpoint::Sibling(_)
+                | Endpoint::TopChild(_)
+                | Endpoint::RemotePath(_) => {
+                    if self.frames.context.is_some() {
+                        self.js.as_mut().unwrap().frames.outbox.push_back(message);
+                    }
                 }
                 Endpoint::Child(id) => {
                     if let Some(child) = self.frames.children.get_mut(&id) {
                         let parent_realm = child.parent_realm;
+                        let source_ep = if message.from_realm != 0 && message.from_realm != parent_realm
+                        {
+                            self.js
+                                .as_ref()
+                                .and_then(|js| bridge::frame_for_realm(js, message.from_realm))
+                                .map(|(sender_frame, sender_parent)| {
+                                    if sender_parent == parent_realm {
+                                        Endpoint::Sibling(sender_frame)
+                                    } else if sender_parent == 0 {
+                                        Endpoint::TopChild(sender_frame)
+                                    } else {
+                                        Endpoint::Parent
+                                    }
+                                })
+                                .unwrap_or(Endpoint::Parent)
+                        } else {
+                            Endpoint::Parent
+                        };
                         child.tab.with_parent_in_realm(parent_realm, &mut self.js, |tab| {
                             if let Some(rt) = &mut tab.js {
-                                bridge::deliver(rt, Endpoint::Parent, message);
+                                bridge::deliver(rt, source_ep, message);
                             }
                         });
                     }
@@ -1062,6 +1685,19 @@ impl Tab {
                             .as_ref()
                             .is_some_and(JsRuntime::has_pending_microtasks));
                 let tab = &mut child.tab;
+                // Clear stale document exposure from an earlier navigation before ticking the child.
+                if (child
+                    .doc_exposed
+                    .is_some_and(|g| g != tab.nav_generation)
+                    || child.loaded.is_some_and(|g| g != tab.nav_generation))
+                    && tab.synced_parent_doc_gen != Some(tab.nav_generation)
+                {
+                    child.doc_exposed = None;
+                    child.loaded = None;
+                    if let Some(js) = self.js.as_mut() {
+                        bridge::set_document(js, id, None);
+                    }
+                }
                 tab.frames.ancestor_microtasks_pending = peer_pending;
                 tab.with_parent_in_realm(parent_realm, &mut self.js, |child| {
                     child.set_page_activity(self.page_visible, focused);
@@ -1092,44 +1728,218 @@ impl Tab {
                 }
                 if let Some(rt) = &mut tab.js {
                     let batch = std::mem::take(&mut rt.frames.outbox);
-                    for m in batch {
+                    for mut m in batch {
                         match m.to {
                             Endpoint::Parent => inbox.push((parent_realm, Endpoint::Child(id), m)),
-                            Endpoint::Top if self.frames.context.is_none() => {
-                                inbox.push((0, Endpoint::Child(id), m))
+                            Endpoint::Top => {
+                                m.source_path.push_front(id);
+                                if self.frames.context.is_none() {
+                                    let src = if m.source_path.len <= 1 {
+                                        Endpoint::Child(id)
+                                    } else {
+                                        Endpoint::RemotePath(m.source_path)
+                                    };
+                                    inbox.push((0, src, m));
+                                } else {
+                                    js.frames.outbox.push_back(m);
+                                }
                             }
-                            Endpoint::Top => js.frames.outbox.push_back(m),
+                            Endpoint::Sibling(target_id) => {
+                                sibling_msgs.push((Endpoint::Sibling(id), target_id, m));
+                            }
+                            Endpoint::TopChild(target_id) => {
+                                m.source_path.push_front(id);
+                                if self.frames.context.is_none() {
+                                    let src = if m.source_path.len <= 1 {
+                                        Endpoint::Sibling(id)
+                                    } else {
+                                        Endpoint::RemotePath(m.source_path)
+                                    };
+                                    sibling_msgs.push((src, target_id, m));
+                                } else {
+                                    js.frames.outbox.push_back(m);
+                                }
+                            }
+                            Endpoint::RemotePath(target_path) => {
+                                m.source_path.push_front(id);
+                                if self.frames.context.is_none() {
+                                    let src_path = m.source_path;
+                                    path_msgs.push((target_path, src_path, m));
+                                } else {
+                                    js.frames.outbox.push_back(m);
+                                }
+                            }
                             _ => rt.frames.outbox.push_back(m),
                         }
                     }
+                    let nav_batch = std::mem::take(&mut rt.frames.nav_outbox);
+                    let allows_top_nav = child.spec.allows("allow-top-navigation");
+                    for nav in nav_batch {
+                        match nav.to {
+                            Endpoint::Parent => {
+                                if parent_realm != 0 {
+                                    if let Some((parent_frame, _)) =
+                                        bridge::frame_for_realm(js, parent_realm)
+                                    {
+                                        bridge::schedule_child_nav(js, parent_frame, nav.url);
+                                    }
+                                } else if self.frames.context.is_some() || allows_top_nav {
+                                    js.pending_navigation = Some(nav.url.to_string());
+                                    js.replace_navigation = nav.replace;
+                                }
+                            }
+                            Endpoint::Top => {
+                                if allows_top_nav {
+                                    if self.frames.context.is_none() {
+                                        js.pending_navigation = Some(nav.url.to_string());
+                                        js.replace_navigation = nav.replace;
+                                    } else {
+                                        js.frames.nav_outbox.push_back(nav);
+                                    }
+                                }
+                            }
+                            Endpoint::Sibling(target_id) => {
+                                bridge::schedule_child_nav(js, target_id, nav.url);
+                            }
+                            Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
+                                bridge::schedule_child_nav(js, target_id, nav.url);
+                            }
+                            Endpoint::TopChild(_) => js.frames.nav_outbox.push_back(nav),
+                            Endpoint::RemotePath(path) if self.frames.context.is_none() => {
+                                path_navs.push((path, nav.url));
+                            }
+                            Endpoint::RemotePath(_) => js.frames.nav_outbox.push_back(nav),
+                            _ => rt.frames.nav_outbox.push_back(nav),
+                        }
+                    }
+                    let focus_batch = std::mem::take(&mut rt.frames.focus_outbox);
+                    for req in focus_batch {
+                        match req.to {
+                            Endpoint::Local => {
+                                focus_ops.push((id, req.focus));
+                            }
+                            Endpoint::Parent => {
+                                if let Some(prev) = self.frames.focus {
+                                    focus_ops.push((prev, false));
+                                }
+                                if self.frames.focus != Some(id) {
+                                    focus_ops.push((id, false));
+                                }
+                                if !req.focus && js.focused_node.is_some() {
+                                    input::move_focus(js, None, &mut self.edited_field);
+                                    self.interaction.focused = js.focused_node;
+                                }
+                                if self.frames.context.is_some()
+                                    && js.frames.focus_outbox.len() < 64
+                                {
+                                    js.frames.focus_outbox.push_back(bridge::RemoteFocus {
+                                        to: Endpoint::Local,
+                                        focus: req.focus,
+                                    });
+                                }
+                            }
+                            Endpoint::Top => {
+                                if self.frames.context.is_none() {
+                                    if let Some(prev) = self.frames.focus {
+                                        focus_ops.push((prev, false));
+                                    }
+                                    if !req.focus && js.focused_node.is_some() {
+                                        input::move_focus(js, None, &mut self.edited_field);
+                                        self.interaction.focused = js.focused_node;
+                                    }
+                                } else {
+                                    if req.focus
+                                        && let Some(prev) = self.frames.focus
+                                    {
+                                        focus_ops.push((prev, false));
+                                    }
+                                    js.frames.focus_outbox.push_back(req);
+                                }
+                            }
+                            Endpoint::Sibling(target_id) => {
+                                focus_ops.push((target_id, req.focus));
+                            }
+                            Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
+                                focus_ops.push((target_id, req.focus));
+                            }
+                            Endpoint::TopChild(_) => js.frames.focus_outbox.push_back(req),
+                            Endpoint::RemotePath(path) if self.frames.context.is_none() => {
+                                path_focus_ops.push((path, req.focus));
+                            }
+                            Endpoint::RemotePath(_) => js.frames.focus_outbox.push_back(req),
+                            _ => rt.frames.focus_outbox.push_back(req),
+                        }
+                    }
                 }
-                if child.loaded == Some(tab.nav_generation) {
-                    if let Some(rt) = &tab.js {
+                // Clear stale document exposure if a new navigation started during `tab.tick()`,
+                // without wiping a replacement document already synchronized by `install_document()`.
+                if child
+                    .doc_exposed
+                    .is_some_and(|g| g != tab.nav_generation)
+                    || child.loaded.is_some_and(|g| g != tab.nav_generation)
+                {
+                    child.loaded = None;
+                    if tab.synced_parent_doc_gen == Some(tab.nav_generation) {
+                        child.doc_exposed = Some(tab.nav_generation);
+                    } else {
+                        child.doc_exposed = None;
+                        bridge::set_document(js, id, None);
+                    }
+                }
+                // Expose same-origin `iframe.contentDocument` immediately on document commit
+                // (`install_document`) instead of waiting for `window.onload`!
+                if tab.frames.denied {
+                    if child.doc_exposed != Some(tab.nav_generation) {
+                        bridge::set_document(js, id, None);
+                        child.doc_exposed = Some(tab.nav_generation);
+                    }
+                } else if tab.doc_committed_gen == Some(tab.nav_generation) && tab.js.is_some() {
+                    if child.doc_exposed != Some(tab.nav_generation) {
+                        if tab.synced_parent_doc_gen != Some(tab.nav_generation) {
+                            let same_origin = !tab.frames.context.as_ref().unwrap().opaque
+                                && self.url.same_origin(&tab.url);
+                            let child_url = tab.js.as_ref().map_or(&tab.url, |rt| &rt.base_url);
+                            bridge::set_document(
+                                js,
+                                id,
+                                if same_origin {
+                                    tab.doc().map(|doc| (doc, child_url))
+                                } else {
+                                    None
+                                },
+                            );
+                            tab.synced_parent_doc_gen = Some(tab.nav_generation);
+                        } else if let Some(rt) = &tab.js {
+                            bridge::refresh_child(js, id, rt);
+                        }
+                        child.doc_exposed = Some(tab.nav_generation);
+                    } else if let Some(rt) = &tab.js {
                         bridge::refresh_child(js, id, rt);
                     }
-                } else {
+                }
+                if child.loaded != Some(tab.nav_generation) {
                     let ready = tab.frames.denied
                         || (!tab.is_loading() && (tab.window_load_fired || !tab.js_enabled));
                     if !ready {
-                        if child.loaded.take().is_some() {
-                            bridge::set_document(js, id, None);
-                        }
                         waiting += 1;
                     } else {
                         child.loaded = Some(tab.nav_generation);
-                        let same_origin = !tab.frames.denied
-                            && !tab.frames.context.as_ref().unwrap().opaque
-                            && self.url.same_origin(&tab.url);
-                        let child_url = tab.js.as_ref().map_or(&tab.url, |rt| &rt.base_url);
-                        bridge::set_document(
-                            js,
-                            id,
-                            if same_origin {
-                                tab.doc().map(|doc| (doc, child_url))
-                            } else {
-                                None
-                            },
-                        );
+                        if child.doc_exposed != Some(tab.nav_generation) {
+                            let same_origin = !tab.frames.denied
+                                && !tab.frames.context.as_ref().unwrap().opaque
+                                && self.url.same_origin(&tab.url);
+                            let child_url = tab.js.as_ref().map_or(&tab.url, |rt| &rt.base_url);
+                            bridge::set_document(
+                                js,
+                                id,
+                                if same_origin {
+                                    tab.doc().map(|doc| (doc, child_url))
+                                } else {
+                                    None
+                                },
+                            );
+                            child.doc_exposed = Some(tab.nav_generation);
+                        }
                         loaded.push((id, parent_realm));
                         if let Some(host_id) = mirror_host {
                             dirty_mirrors.push(host_id);
@@ -1139,6 +1949,46 @@ impl Tab {
                 }
             }
             self.drain_parent_microtasks_linked();
+        }
+        // Route sibling-to-sibling and relayed TopChild messages.
+        for (source_ep, target_id, msg) in sibling_msgs {
+            if let Some(target_child) = self.frames.children.get_mut(&target_id)
+                && !target_child.is_visual_mirror()
+            {
+                let target_parent_realm = target_child.parent_realm;
+                target_child.tab.with_parent_in_realm(
+                    target_parent_realm,
+                    &mut self.js,
+                    |tab| {
+                        if let Some(rt) = &mut tab.js {
+                            bridge::deliver(rt, source_ep, msg);
+                        }
+                    },
+                );
+            } else if let Some(target_realm) = self
+                .js
+                .as_ref()
+                .and_then(|js| bridge::active_realm_for_frame(js, target_id))
+            {
+                let in_heap_src = match source_ep {
+                    Endpoint::Sibling(fid) => Endpoint::Child(fid),
+                    other => other,
+                };
+                inbox.push((target_realm, in_heap_src, msg));
+            }
+        }
+        // Deliver path-addressed replies and navigations down nested remote trees.
+        for (target_path, source_path, msg) in path_msgs {
+            self.deliver_along_path(target_path, source_path, msg);
+        }
+        for (target_path, url) in path_navs {
+            self.navigate_along_path(target_path, url);
+        }
+        for (target_id, focus) in focus_ops {
+            self.focus_remote_child(target_id, focus);
+        }
+        for (target_path, focus) in path_focus_ops {
+            self.focus_along_path(target_path, focus);
         }
         for host_id in dirty_mirrors {
             if let Some(host) = self.frames.children.get_mut(&host_id) {
@@ -3331,6 +4181,7 @@ fn install_mirror_doc(
             nested_preserved,
         );
         let loaded = Some(nested_tab.nav_generation);
+        let doc_exposed = Some(nested_tab.nav_generation);
         tab.frames.children.insert(
             dst_f,
             Child {
@@ -3342,6 +4193,7 @@ fn install_mirror_doc(
                 inherit: InheritPolicy::default(),
                 tab: nested_tab,
                 loaded,
+                doc_exposed,
                 caret: false,
                 parent_realm: 0,
                 mirror_host: None,

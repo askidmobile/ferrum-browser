@@ -521,7 +521,9 @@ fn nested_iframe_depth_cap_and_sandbox_sop_isolation_are_enforced() {
         const sb = document.createElement('iframe');
         sb.setAttribute('sandbox', 'allow-scripts');
         document.body.appendChild(sb);
-        const sbIsolated = sb.contentDocument === null && !sb.contentWindow.document;
+        const sbIsolated = sb.contentDocument === null && (() => {
+            try { void sb.contentWindow.document; return false; } catch (e) { return e.name === 'SecurityError'; }
+        })();
 
         // 3. sandbox="allow-same-origin" (without allow-scripts) blocks script execution.
         const noJs = document.createElement('iframe');
@@ -539,7 +541,9 @@ fn nested_iframe_depth_cap_and_sandbox_sop_isolation_are_enforced() {
         const xo = document.createElement('iframe');
         xo.src = 'https://other.example/secret';
         document.body.appendChild(xo);
-        const xoIsolated = xo.contentDocument === null && !xo.contentWindow.document;
+        const xoIsolated = xo.contentDocument === null && (() => {
+            try { void xo.contentWindow.document; return false; } catch (e) { return e.name === 'SecurityError'; }
+        })();
 
         // 5. Downgrading a blank iframe to opaque sandbox tears down its in-heap realm.
         const downgrade = document.createElement('iframe');
@@ -599,7 +603,7 @@ fn tab_blank_iframe_realms_and_document_write_visual_rendering_work_end_to_end()
     assert_eq!(page.eval("window.__initOk + '|' + window.__writeOk"), "true|true");
     // Cross-origin sibling remains strictly isolated.
     assert_eq!(
-        page.eval("const x = document.getElementById('xo'); x.contentDocument === null && !x.contentWindow.document"),
+        page.eval("const x = document.getElementById('xo'); x.contentDocument === null && (()=>{try{void x.contentWindow.document;return false}catch(e){return e.name==='SecurityError'}})()"),
         "true"
     );
 
@@ -841,7 +845,10 @@ fn child_location_navigation_handoff_reload_hash_and_errors() {
             r#"
             (() => {
                 const f2 = document.getElementById('f2');
-                return (f2.contentDocument === null) + '|' + (!f2.contentWindow.document);
+                const docBlocked = (() => {
+                    try { void f2.contentWindow.document; return false; } catch (e) { return e.name === 'SecurityError'; }
+                })();
+                return (f2.contentDocument === null) + '|' + docBlocked;
             })()
             "#
         ),

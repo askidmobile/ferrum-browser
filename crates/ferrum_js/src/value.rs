@@ -572,7 +572,7 @@ pub enum ObjectKind {
     DocumentTimeline,
     MessageChannel,
     FileReader { serial: u64, state: u8 },
-    MessagePort(Option<ObjId>),
+    MessagePort(crate::channels::PortState),
     Broadcast(std::sync::Arc<crate::channels::Subscription>),
     ArrayBuffer(Storage),
     TypedArray {kind: TypedKind, view: BufferView},

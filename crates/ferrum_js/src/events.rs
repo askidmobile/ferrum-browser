@@ -587,16 +587,48 @@ fn property(rt: &mut JsRuntime, id: ObjId, name: &str, event: ObjId) {
     if crate::trusted::handler(&key)
         && let Some(code) = node.and_then(|n| rt.doc.get_attribute(n, &key))
     {
+        let is_window_handler = rt.realms.realm_for_global(id).is_some();
         let compiled = rt.with_realm(target_realm, |rt| {
             if rt
                 .csp
                 .as_ref()
                 .is_some_and(|p| !p.allows_handler_source(&code))
             {
+                if rt.console.len() < 512 {
+                    rt.console.push(ConsoleEntry {
+                        level: LogLevel::Warn,
+                        text: format!(
+                            "Blocked inline event handler '{key}' by Content-Security-Policy"
+                        ),
+                    });
+                }
                 return None;
             }
-            rt.eval_script(&format!("(function(event) {{ {code}\n}})"))
-                .ok()
+            // WHATWG HTML §8.1.7.1: lexical scope chain for inline event handlers:
+            // window -> document -> form (if form-associated) -> element (if element handler).
+            let mut scopes = Vec::with_capacity(3);
+            let doc_obj = node
+                .map(|n| rt.doc.nodes[n.0].owner_doc)
+                .and_then(|od| {
+                    if od == rt.doc.root() {
+                        Some(rt.realms.main_doc_obj())
+                    } else {
+                        rt.realms.doc_obj_for_root(od)
+                    }
+                })
+                .unwrap_or_else(|| rt.realms.main_doc_obj());
+            scopes.push(JsVal::Object(doc_obj));
+            if !is_window_handler
+                && let Some(elem_nid) = node
+            {
+                if crate::forms::is_form_associated(&rt.doc, elem_nid)
+                    && let Some(form_nid) = crate::forms::owner(&rt.doc, elem_nid)
+                {
+                    scopes.push(wrap_dom_node(rt, form_nid));
+                }
+                scopes.push(wrap_dom_node(rt, elem_nid));
+            }
+            rt.compile_event_handler(&code, &scopes)
         });
         if let Some(JsVal::Object(f)) = compiled {
             call(rt, f, id, event, true);
@@ -1292,7 +1324,7 @@ pub(crate) fn create(rt: &mut JsRuntime, ty: &str, trusted: bool) -> ObjId {
         "submit" => "SubmitEvent",
         "focus" | "focusin" | "blur" | "focusout" => "FocusEvent",
         "wheel" => "WheelEvent",
-        "message" => "MessageEvent",
+        "message" | "messageerror" => "MessageEvent",
         "storage" => "StorageEvent",
         "animationstart" | "animationiteration" | "animationcancel" | "animationend" => {
             "AnimationEvent"
