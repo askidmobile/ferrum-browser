@@ -999,14 +999,75 @@ impl LayoutTree {
             if !Self::node_paints_itself(sln) {
                 continue;
             }
+            // A CSS filter on a higher-stacking sibling (or its ancestor) can blur or
+            // cast a drop-shadow arbitrarily far into the scrollport.
+            let mut fcur = Some(si);
+            while let Some(fi) = fcur {
+                let fsn = &self.static_nodes[fi];
+                if fsn.has_filter {
+                    return None;
+                }
+                fcur = fsn.parent;
+            }
             let mut sb = ssn.border_box;
+            if let Some(tb) = sln.text_bounds {
+                let x0 = sb.x.min(tb.x);
+                let y0 = sb.y.min(tb.y);
+                let x1 = sb.right().max(tb.right());
+                let y1 = sb.bottom().max(tb.bottom());
+                sb = Rect {
+                    x: x0,
+                    y: y0,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                };
+            }
+            let (mut ml, mut mr, mut mt, mut mb) = (4.0f32, 4.0f32, 4.0f32, 4.0f32);
+            if sln.list_marker.is_some() {
+                ml = ml.max(128.0);
+                mt = mt.max(32.0);
+                mb = mb.max(32.0);
+            }
+            for sh_spec in &sln.style.box_shadows {
+                if !sh_spec.inset {
+                    let p = sh_spec.blur.max(0.5) * 1.6 + sh_spec.spread.max(0.0) + 2.0;
+                    ml = ml.max(p - sh_spec.offset_x);
+                    mr = mr.max(p + sh_spec.offset_x);
+                    mt = mt.max(p - sh_spec.offset_y);
+                    mb = mb.max(p + sh_spec.offset_y);
+                }
+            }
+            if sln.style.outline_visible && sln.style.outline_width > 0.0 {
+                let o = sln.style.outline_width + sln.style.outline_offset.max(0.0) + 2.0;
+                ml = ml.max(o);
+                mr = mr.max(o);
+                mt = mt.max(o);
+                mb = mb.max(o);
+            }
+            if let Some((ox, oy, _)) = sln.style.text_shadow {
+                let p = 4.0f32;
+                ml = ml.max(p - ox);
+                mr = mr.max(p + ox);
+                mt = mt.max(p - oy);
+                mb = mb.max(p + oy);
+            }
+            sb.x -= ml;
+            sb.y -= mt;
+            sb.width += ml + mr;
+            sb.height += mt + mb;
             sb.x -= sit.x_scroll;
             sb.y -= sit.y_scroll;
             let sr = crate::stacking::mapped(sb, sit.world);
-            if sr.x < port_rect.right() + 2.0
-                && sr.right() > port_rect.x - 2.0
-                && sr.y < port_rect.bottom() + 2.0
-                && sr.bottom() > port_rect.y - 2.0
+            let sx0 = sr.x.max(sit.clip.x);
+            let sy0 = sr.y.max(sit.clip.y);
+            let sx1 = sr.right().min(sit.clip.right());
+            let sy1 = sr.bottom().min(sit.clip.bottom());
+            if sx1 > sx0
+                && sy1 > sy0
+                && sx0 < port_rect.right() + 2.0
+                && sx1 > port_rect.x - 2.0
+                && sy0 < port_rect.bottom() + 2.0
+                && sy1 > port_rect.y - 2.0
             {
                 return None;
             }

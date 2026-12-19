@@ -162,7 +162,7 @@ pub struct BrowserApp {
     gpu_video_overlay: bool,
     top_chrome_dirty: bool,
     last_present_sig: Option<(u32, u32, u32, u64, u32)>,
-    last_present_scroll: (u32, u32),
+    last_present_scrollbar: (u32, Option<u32>, bool),
     last_present_hovered_link: Option<String>,
     os_wheel_enabled: bool,
     wheel_speed: WheelSpeedModel,
@@ -295,7 +295,7 @@ impl BrowserApp {
             gpu_video_overlay: false,
             top_chrome_dirty: true,
             last_present_sig: None,
-            last_present_scroll: (0, 0),
+            last_present_scrollbar: (0, None, false),
             last_present_hovered_link: None,
             os_wheel_enabled: threaded,
             wheel_speed: WheelSpeedModel::default(),
@@ -2442,13 +2442,18 @@ impl BrowserApp {
             self.tabs[self.active_tab].nav_generation,
             self.tabs[self.active_tab].zoom.to_bits(),
         );
-        let cur_scroll = (
+        let scrollbar_hovered = self
+            .chrome_layout
+            .scrollbar_thumb
+            .contains(self.mouse_pos.0, self.mouse_pos.1);
+        let cur_scrollbar = (
             self.tabs[self.active_tab].scroll_y.to_bits(),
-            self.tabs[self.active_tab]
-                .page_height()
-                .unwrap_or(0.0)
-                .to_bits(),
+            self.tabs[self.active_tab].page_height().map(f32::to_bits),
+            scrollbar_hovered,
         );
+        let scrollbar_dirty = cur_scrollbar != self.last_present_scrollbar;
+        let sb_track = self.chrome_layout.scrollbar_track;
+        let overlay_scrollbar = sb_track.width > 0.0 && sb_track.x < vp.right();
         let floating_or_panel = self.show_find
             || self.show_devtools
             || self.show_site_info
@@ -2474,7 +2479,8 @@ impl BrowserApp {
         let pill_top = win_h.saturating_sub(32);
 
         let (dirty_y0, dirty_y1) = if can_reuse_chrome
-            && cur_scroll == self.last_present_scroll
+            && !scrollbar_dirty
+            && !overlay_scrollbar
             && !hovered_changed
             && let Some(rows) = frame_dirty_rows
             && rows.1 > rows.0
@@ -2516,9 +2522,9 @@ impl BrowserApp {
         } else if can_reuse_chrome {
             // Top chrome (0..vp.y) is clean: skip redrawing the tab bar, toolbar,
             // omnibox, and bookmarks; copy viewport rows and repaint ONLY the 12 px
-            // scrollbar track and bottom-left hovered-link pill if present!
-            let scroll_changed = cur_scroll != self.last_present_scroll;
-            let copy_rows = if scroll_changed {
+            // scrollbar track (when scroll offset, page height, or hover changed) and
+            // bottom-left hovered-link pill if present!
+            let copy_rows = if scrollbar_dirty || overlay_scrollbar {
                 None
             } else {
                 match (frame_dirty_rows, hovered_changed) {
@@ -2542,7 +2548,7 @@ impl BrowserApp {
                 copy_rows,
             );
             self.tabs[self.active_tab].needs_repaint = false;
-            if scroll_changed {
+            if scrollbar_dirty || overlay_scrollbar {
                 paint_scrollbar(
                     &mut self.painter,
                     &mut self.chrome_layout,
@@ -2552,7 +2558,7 @@ impl BrowserApp {
                 );
             }
             if self.tabs[self.active_tab].hovered_link.is_some()
-                && (scroll_changed || hovered_changed || wy1 > pill_top)
+                && (scrollbar_dirty || overlay_scrollbar || hovered_changed || wy1 > pill_top)
             {
                 paint_hovered_link_pill(
                     &mut self.painter,
@@ -2563,7 +2569,7 @@ impl BrowserApp {
                     lang,
                 );
             }
-            if scroll_changed {
+            if scrollbar_dirty || overlay_scrollbar {
                 ((vp.y.floor().max(0.0) as u32).min(win_h), win_h)
             } else {
                 (wy0.min(win_h), wy1.min(win_h))
@@ -2624,7 +2630,7 @@ impl BrowserApp {
             panel.painted = true;
         }
         self.last_present_sig = Some(cur_sig);
-        self.last_present_scroll = cur_scroll;
+        self.last_present_scrollbar = cur_scrollbar;
         self.last_present_hovered_link = self.tabs[self.active_tab].hovered_link.clone();
         self.top_chrome_dirty = false;
         self.last_loading_redraw = Instant::now();

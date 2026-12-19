@@ -5684,6 +5684,7 @@ impl Tab {
         dx: f32,
         dy: f32,
     ) {
+        self.smooth_scroll.cancel();
         let _ = self.scroll_at_inner(vp_rect, screen_x, screen_y, dx, dy, Modifiers::default(), false);
     }
 
@@ -6058,6 +6059,7 @@ impl Tab {
     }
 
     pub(super) fn scroll_to_fragment(&mut self, frag: &str) -> bool {
+        self.smooth_scroll.cancel();
         let decoded = ferrum_net::url::percent_decode(frag);
         let frag = std::str::from_utf8(&decoded).unwrap_or(frag);
         if frag.is_empty() {
@@ -6123,6 +6125,7 @@ impl Tab {
 
     fn scroll_to_active_match(&mut self) {
         let Some(m) = self.active_match.and_then(|i| self.search_matches.get(i)) else { return };
+        self.smooth_scroll.cancel();
         let mut top = m.rect.y;
         for id in m.containers.iter().rev() {
             if let Some(js) = &mut self.js
@@ -10953,6 +10956,56 @@ mod scroll_blit_tests {
             read_msgs(&mut tab),
             "from-worker-1,from-worker-2",
             "dedicated worker messages must keep progressing during sustained tick_input scrolling"
+        );
+    }
+
+    #[test]
+    fn inner_scrollport_with_higher_z_sibling_box_shadow_overlap_skips_scroll_blit() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff;position:relative;}
+            #sc{width:160px;height:140px;overflow-y:auto;background:#ffffff;}
+            .band{height:50px;}
+            .a{background:#fde68a;}
+            .b{background:#bfdbfe;}
+            .c{background:#bbf7d0;}
+            #sib{position:absolute;left:180px;top:30px;width:40px;height:40px;z-index:10;
+                 background:#111827;box-shadow:-60px 0 8px 4px rgba(0,0,0,0.85);}
+        </style></head><body>
+            <div id="sc">
+                <div class="band a"></div><div class="band b"></div>
+                <div class="band c"></div><div class="band a"></div>
+                <div class="band b"></div><div class="band c"></div>
+            </div>
+            <div id="sib"></div>
+        </body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/sibling-shadow-inner").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 240.0, height: 180.0 };
+        let mut tab = Tab::empty(82, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(240, 180);
+        let mut ref_p = Painter::new(240, 180);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+
+        let sc_id = tab.doc().unwrap().get_element_by_id("sc").unwrap();
+        assert!(
+            tab.layout
+                .as_ref()
+                .unwrap()
+                .inner_scroll_blit_spec(sc_id, 0.0, 0.0, None)
+                .is_none(),
+            "higher-z sibling casting outset box-shadow into scrollport must reject inner_scroll_blit_spec"
+        );
+        tab.scroll_at(vp, 60.0, 60.0, 0.0, 40.0);
+        tab.paint(&mut fast_p, &mut fonts, vp, false);
+        let saved = std::mem::take(&mut tab.retained_scroll_bufs);
+        tab.paint(&mut ref_p, &mut fonts, vp, false);
+        tab.retained_scroll_bufs = saved;
+        assert_eq!(
+            fast_p.pixels, ref_p.pixels,
+            "inner scroll under sibling box-shadow must match fresh full paint bit-for-bit"
         );
     }
 }

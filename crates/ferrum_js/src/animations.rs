@@ -633,6 +633,16 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
     if style.display == ferrum_css::Display::None || anc_display_none {
         return true;
     }
+    // `<html>` and `<body>` backgrounds propagate across the entire visible
+    // viewport canvas regardless of their own border-box location or visibility.
+    if e.pseudo == PseudoTarget::None
+        && rt
+            .doc
+            .as_element(target)
+            .is_some_and(|el| matches!(el.tag_name.as_str(), "html" | "body"))
+    {
+        return false;
+    }
     if (style.opacity <= 0.001 && !effect_animates_property(e, "opacity")) || anc_opacity_zero {
         return true;
     }

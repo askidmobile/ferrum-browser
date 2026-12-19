@@ -1362,3 +1362,190 @@ fn deferred_passive_wheel_batches_preserved_across_microtask_checkpoint() {
     );
     app.shutdown();
 }
+
+#[test]
+fn offscreen_body_canvas_background_animation_is_not_culled() {
+    let html = r#"<!doctype html><html><head><style>
+        html{margin:0;padding:0;background:transparent;}
+        @keyframes bg { 0% { background-color: rgb(0,0,255); } 50% { background-color: rgb(255,0,0); } 100% { background-color: rgb(0,0,255); } }
+        body{margin:2000px 0 0 0;padding:0;height:50px;animation:bg 160ms linear infinite;}
+    </style></head><body></body></html>"#;
+    let (mut app, mut win, vp) = open_isolated(html, 200, 140);
+    app.set_reduced_motion(ReducedMotionPreference::Off);
+    let mut fonts = FontSystem::new();
+    let mut p1 = Painter::new(200, 140);
+    let mut p2 = Painter::new(200, 140);
+    app.tick(&mut win);
+    app.cur_tab_mut().ensure_layout(&mut fonts);
+    app.cur_tab_mut().paint(&mut p1, &mut fonts, vp, false);
+
+    std::thread::sleep(Duration::from_millis(65));
+    app.tick(&mut win);
+    app.cur_tab_mut().ensure_layout(&mut fonts);
+    app.cur_tab_mut().paint(&mut p2, &mut fonts, vp, false);
+
+    assert_ne!(
+        p1.pixels[50 * 200 + 50],
+        p2.pixels[50 * 200 + 50],
+        "offscreen <body> propagating animated canvas background must NOT be culled"
+    );
+    app.shutdown();
+}
+
+#[test]
+fn keyboard_home_cancels_pending_smooth_wheel_scroll() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;height:4000px;background:#ffffff;}
+    </style></head><body></body></html>"#;
+    let (mut app, mut win, vp) = open_isolated(html, 400, 300);
+    app.set_reduced_motion(ReducedMotionPreference::Off);
+    app.cur_tab_mut().set_smooth_wheel_enabled(true);
+    app.render_and_present(&mut win);
+
+    app.cur_tab_mut()
+        .scroll_at(vp, vp.x + 100.0, vp.y + 100.0, 0.0, 400.0);
+    assert!(app.cur_tab().scroll_y > 0.0);
+    assert!(app.cur_tab().has_active_smooth_scroll());
+
+    let mut storage = BrowserStorage::in_memory();
+    let handled = app.cur_tab_mut().handle_key_down(
+        ferrum_platform::Key::Home,
+        "Home",
+        0,
+        ferrum_platform::Modifiers::default(),
+        false,
+        &mut storage,
+    );
+    assert!(handled);
+    assert_eq!(app.cur_tab().scroll_y, 0.0, "Home must jump to top");
+    assert!(
+        !app.cur_tab().has_active_smooth_scroll(),
+        "Home must cancel pending smooth wheel travel"
+    );
+
+    let mut now = Instant::now();
+    for _ in 0..20 {
+        now += Duration::from_millis(16);
+        assert!(!app.cur_tab_mut().advance_smooth_scroll(now));
+    }
+    assert_eq!(
+        app.cur_tab().scroll_y,
+        0.0,
+        "residual smooth wheel travel must not pull document away from top after Home"
+    );
+    app.shutdown();
+}
+
+#[test]
+fn scrollbar_thumb_refreshes_on_document_height_change_and_persists_across_chrome_reuse() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;background:#fff;}
+        #grow{display:block;width:120px;height:40px;background:#3b82f6;border:0;}
+        #recolor{display:block;width:120px;height:40px;background:#10b981;border:0;}
+        #spacer{height:1200px;}
+    </style></head><body>
+        <button id="grow" onclick="document.getElementById('spacer').style.height='6000px'"></button>
+        <button id="recolor" onclick="this.style.backgroundColor='#ef4444'"></button>
+        <div id="spacer"></div>
+    </body></html>"#;
+    let mut win = PlatformWindow::new_headless(WindowConfig {
+        width: 800,
+        height: 600,
+        ..Default::default()
+    });
+    let mut app = BrowserApp::new(800, 600, Some(&data_url(html)));
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        app.tick(&mut win);
+        if app.needs_redraw {
+            app.render_and_present(&mut win);
+        }
+        if !app.cur_tab().is_loading() && app.cur_tab().max_scroll_y() > 500.0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.render_and_present(&mut win);
+    let thumb_before = app.chrome_layout.scrollbar_thumb;
+    let max_before = app.cur_tab().max_scroll_y();
+    assert!(
+        thumb_before.height > 28.0,
+        "initial scrollbar thumb must be populated, got {thumb_before:?}"
+    );
+    let vp = app.chrome_layout.webpage_viewport;
+    let sb = app.chrome_layout.scrollbar_track;
+    let stride = app.painter.width as usize;
+    let sb_sample_x = (sb.x + sb.width * 0.5).floor() as usize;
+    let sb_pixels_before: Vec<u32> = (sb.y.floor() as usize..(sb.bottom().ceil() as usize).min(app.painter.height as usize))
+        .map(|y| app.painter.pixels[y * stride + sb_sample_x])
+        .collect();
+
+    // Click #grow to expand document height from 1200px to 6000px without scrolling.
+    let click = |app: &mut BrowserApp, win: &mut PlatformWindow, x: f32, y: f32| {
+        let modifiers = ferrum_platform::Modifiers::default();
+        app.handle_event(WindowEvent::MouseMove { x, y, modifiers }, win);
+        app.handle_event(
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: ferrum_platform::MouseButton::Left,
+                modifiers,
+            },
+            win,
+        );
+        app.handle_event(
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: ferrum_platform::MouseButton::Left,
+                modifiers,
+            },
+            win,
+        );
+    };
+    click(&mut app, &mut win, vp.x + 50.0, vp.y + 20.0);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(4) {
+        app.tick(&mut win);
+        if app.needs_redraw {
+            app.render_and_present(&mut win);
+        }
+        if app.cur_tab().max_scroll_y() > max_before + 3000.0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.render_and_present(&mut win);
+    let thumb_after = app.chrome_layout.scrollbar_thumb;
+    assert!(
+        thumb_after.height < thumb_before.height - 20.0,
+        "expanding document height must shrink scrollbar_thumb ({} -> {})",
+        thumb_before.height,
+        thumb_after.height
+    );
+    let sb_pixels_after: Vec<u32> = (sb.y.floor() as usize..(sb.bottom().ceil() as usize).min(app.painter.height as usize))
+        .map(|y| app.painter.pixels[y * stride + sb_sample_x])
+        .collect();
+    assert_ne!(
+        sb_pixels_before, sb_pixels_after,
+        "expanding document height must repaint scrollbar track pixels"
+    );
+
+    // Click #recolor for a localized paint update (no scroll or height change):
+    // `chrome_layout.scrollbar_thumb` must stay preserved instead of zeroing out.
+    click(&mut app, &mut win, vp.x + 50.0, vp.y + 60.0);
+    let t1 = Instant::now();
+    while t1.elapsed() < Duration::from_secs(2) {
+        app.tick(&mut win);
+        if app.needs_redraw {
+            app.render_and_present(&mut win);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        (app.chrome_layout.scrollbar_thumb.height - thumb_after.height).abs() < 0.5,
+        "localized viewport update with chrome reuse must preserve chrome_layout.scrollbar_thumb"
+    );
+    app.shutdown();
+}
