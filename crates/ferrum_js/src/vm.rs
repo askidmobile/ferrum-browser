@@ -2941,10 +2941,31 @@ impl JsRuntime {
                 dispatch!(crate::observers::tick_with_budget(self, Some(obs_budget)));
             }
             dispatch!(crate::media_query::tick(self));
-            // 3. Strictly bounded dedicated-worker, fetch, channel, and timer slice
-            //    (`<= 1.5ms`) so worker-driven media, completed fetch/XHR responses,
-            //    and channels never starve behind busy rAF callbacks during sustained
-            //    scrolling while hydration bursts never hitch active scroll.
+            if self.doc.pending_reactions() && !crate::interrupt::yield_requested() {
+                if crate::interrupt::requested() {
+                    self.scroll_deadline = prev_deadline;
+                    return ran_any;
+                }
+                crate::components::flush(self);
+                ran_any = true;
+                if self.agent_checkpoint_pending() || crate::interrupt::requested() {
+                    self.scroll_deadline = prev_deadline;
+                    return true;
+                }
+            }
+            if (!self.fullscreen.active_stack.is_empty() || !self.doc.fullscreen.is_empty())
+                && !crate::interrupt::yield_requested()
+            {
+                dispatch!(crate::fullscreen::tick(self));
+            }
+            if self.events.has_signals() && !crate::interrupt::yield_requested() {
+                dispatch!(crate::events::tick(self, now));
+            }
+            // 3. Strictly bounded async I/O & host queues (workers, realtime,
+            //    IndexedDB, fetch/XHR, modules, FileReader, Storage, WebCrypto,
+            //    Atomics.waitAsync, channels, timers) so scroll-driven content
+            //    never starves during sustained scrolling while keeping frame
+            //    work tightly capped.
             if self.workers.busy() && !crate::interrupt::yield_requested() {
                 let worker_deadline = (self.now_ms() + 1.5).min(frame_cap.max(self.now_ms() + 0.5));
                 dispatch!(crate::workers::tick_budgeted(self, worker_deadline, 8));
@@ -2952,6 +2973,37 @@ impl JsRuntime {
             if self.realtime.busy() && !crate::interrupt::yield_requested() {
                 let rt_deadline = (self.now_ms() + 1.5).min(frame_cap.max(self.now_ms() + 0.5));
                 dispatch!(crate::realtime::tick_budgeted(self, rt_deadline, 8));
+            }
+            if self.indexed.busy() && !crate::interrupt::yield_requested() {
+                let idb_deadline = (self.now_ms() + 1.5).min(frame_cap.max(self.now_ms() + 0.5));
+                dispatch!(crate::indexed::tick_budgeted(self, idb_deadline, 8));
+            }
+            if !self.reads.is_empty() && !crate::interrupt::yield_requested() {
+                let fr_deadline = (self.now_ms() + 1.0).min(frame_cap.max(self.now_ms() + 0.5));
+                dispatch!(crate::file_reader::tick_budgeted(self, fr_deadline, 4));
+            }
+            if self.waiters_ready() && !crate::interrupt::yield_requested() {
+                dispatch!(self.tick_waiters());
+            }
+            if self.crypto_jobs.busy() && !crate::interrupt::yield_requested() {
+                let crypto_deadline = (self.now_ms() + 1.0).min(frame_cap.max(self.now_ms() + 0.5));
+                dispatch!(crate::webcrypto::tick_budgeted(self, crypto_deadline, 4));
+            }
+            if self.web_storage.has_pending_or_remote() && !crate::interrupt::yield_requested() {
+                let st_deadline = (self.now_ms() + 1.0).min(frame_cap.max(self.now_ms() + 0.5));
+                dispatch!(crate::storage::tick_budgeted(self, st_deadline, 4));
+            }
+            if self.modules.busy() && !crate::interrupt::yield_requested() {
+                let mod_deadline = (self.now_ms() + 1.5).min(frame_cap.max(self.now_ms() + 0.5));
+                let prev_inner = self.scroll_deadline;
+                self.scroll_deadline = Some(mod_deadline);
+                let mod_ran = self.tick_modules();
+                self.scroll_deadline = prev_inner;
+                ran_any |= mod_ran;
+                if self.agent_checkpoint_pending() || crate::interrupt::requested() {
+                    self.scroll_deadline = prev_deadline;
+                    return true;
+                }
             }
             if self.requests.busy() && !crate::interrupt::yield_requested() {
                 let bg_deadline = (self.now_ms() + 1.5).min(frame_cap.max(self.now_ms() + 0.5));
@@ -3118,6 +3170,16 @@ impl JsRuntime {
 
     pub fn has_live_realtime(&self) -> bool {
         self.realtime.busy()
+    }
+
+    pub fn has_pending_async_work(&self) -> bool {
+        self.has_pending_requests()
+            || self.workers.busy()
+            || self.realtime.busy()
+            || self.indexed.busy()
+            || !self.reads.is_empty()
+            || self.crypto_jobs.busy()
+            || self.waiters_ready()
     }
 
     /// Returns the remaining duration until the earliest pending JS timer fires,

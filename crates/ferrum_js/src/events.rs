@@ -63,6 +63,9 @@ struct Signal {
 }
 
 impl State {
+    pub(crate) fn has_signals(&self) -> bool {
+        !self.signals.is_empty()
+    }
     pub(crate) fn is_event_or_signal(&self, id: ObjId) -> bool {
         self.events.contains(&id) || self.signals.contains_key(&id)
     }

@@ -251,25 +251,36 @@ impl CryptoJobs {
 }
 
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
+    tick_inner(rt, f64::INFINITY, 64, false)
+}
+
+pub(crate) fn tick_budgeted(rt: &mut JsRuntime, deadline: f64, max_jobs: usize) -> bool {
+    tick_inner(rt, deadline, max_jobs.max(1), true)
+}
+
+fn tick_inner(rt: &mut JsRuntime, deadline: f64, max_jobs: usize, respect_yield: bool) -> bool {
     if !rt.crypto_jobs.busy() {
         return false;
     }
     rt.crypto_jobs.pump_queue();
-    let mut ready = Vec::new();
-    if let Some(rx) = rt.crypto_jobs.done_rx.as_ref() {
-        for _ in 0..64 {
-            match rx.try_recv() {
-                Ok(res) => ready.push(res),
-                Err(_) => break,
-            }
-        }
-    }
-    if ready.is_empty() {
-        return false;
-    }
-    rt.crypto_jobs.pump_queue();
     let mut settled = false;
-    for res in ready {
+    for _ in 0..max_jobs {
+        if rt.agent_checkpoint_pending()
+            || crate::interrupt::requested()
+            || (settled
+                && ((respect_yield && crate::interrupt::yield_requested())
+                    || rt.now_ms() >= deadline))
+        {
+            break;
+        }
+        let Some(res) = rt
+            .crypto_jobs
+            .done_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        else {
+            break;
+        };
         let Some(job) = rt.crypto_jobs.pending.remove(&res.id) else {
             if let Ok(Some(mut bytes)) = res.output {
                 wipe(&mut bytes);
@@ -301,6 +312,9 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
                 rt.settle_promise(job.promise, err, true);
             }
         }
+    }
+    if settled {
+        rt.crypto_jobs.pump_queue();
     }
     settled
 }

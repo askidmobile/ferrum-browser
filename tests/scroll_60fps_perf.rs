@@ -1771,3 +1771,55 @@ fn offscreen_brief_keyframe_transform_pass_is_not_culled() {
     );
     app.shutdown();
 }
+
+#[test]
+fn infinite_waapi_display_animation_is_not_culled_during_display_none_phase() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;background:#ffffff;}
+        #blink{width:80px;height:80px;background:#ef4444;}
+    </style></head><body>
+        <div id="blink"></div>
+        <script>
+            document.getElementById('blink').animate(
+                [
+                    { display: 'none', offset: 0 },
+                    { display: 'block', offset: 0.45 },
+                    { display: 'block', offset: 1 }
+                ],
+                { duration: 240, iterations: Infinity }
+            );
+        </script>
+    </body></html>"#;
+    let (mut app, mut win, vp) = open_isolated(html, 200, 160);
+    app.set_reduced_motion(ReducedMotionPreference::Off);
+    let mut fonts = FontSystem::new();
+    let mut painter = Painter::new(200, 160);
+    app.tick(&mut win);
+    app.cur_tab_mut().paint(&mut painter, &mut fonts, vp, false);
+
+    // During the initial `display: none` phase, the infinite WAAPI display animation
+    // must NOT be culled, so advancing frames transitions it back to visible `display: block`.
+    let mut saw_red = false;
+    let mut storage = BrowserStorage::in_memory();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(600) {
+        app.cur_tab_mut().js.as_mut().unwrap().acknowledge_animation();
+        let _ = app.cur_tab_mut().tick_input(&mut storage);
+        assert!(
+            app.cur_tab().js.as_ref().unwrap().animation_changed()
+                || app.cur_tab().needs_style_and_layout,
+            "infinite display animation must remain active and never be culled during display:none phase"
+        );
+        app.cur_tab_mut().paint(&mut painter, &mut fonts, vp, false);
+        if painter.pixels[40 * 200 + 40] == 0xFF_EF_44_44 {
+            saw_red = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    assert!(
+        saw_red,
+        "infinite WAAPI animation alternating display:none -> display:block must repaint visible box when reaching visible phase"
+    );
+    app.shutdown();
+}

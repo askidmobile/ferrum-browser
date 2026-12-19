@@ -722,6 +722,11 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
     if in_svg_defs || svg_ref_candidate {
         return false;
     }
+    // Never cull effects that animate `display` (e.g. an infinite WAAPI/CSS
+    // animation alternating `display: none` with a visible display value).
+    if effect_animates_display(e) {
+        return false;
+    }
     if style.display == ferrum_css::Display::None || anc_display_none {
         return true;
     }

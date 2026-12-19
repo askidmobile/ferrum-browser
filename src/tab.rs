@@ -3989,9 +3989,7 @@ impl Tab {
         if self.is_loading()
             || playing_media
             || self.js.as_ref().is_some_and(|js| {
-                js.has_pending_requests()
-                    || js.has_busy_workers()
-                    || js.has_live_realtime()
+                js.has_pending_async_work()
                     || js
                         .next_timer_delay()
                         .is_some_and(|d| d <= std::time::Duration::from_millis(60))
@@ -12103,5 +12101,58 @@ mod scroll_blit_tests {
             "EventSource must deliver live SSE messages during sustained scroll ticks"
         );
         let _ = server.join();
+    }
+
+    #[test]
+    fn indexeddb_open_and_transaction_progress_during_sustained_scroll_ticks() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;height:6000px;background:#fff;}
+        </style></head><body><script>
+            window.__idbResult = '';
+            window.__idbErr = '';
+            const req = indexedDB.open('scroll_progress_db', 1);
+            req.onupgradeneeded = e => {
+                e.target.result.createObjectStore('items');
+            };
+            req.onerror = () => { window.__idbErr = String(req.error); };
+            req.onsuccess = e => {
+                const db = e.target.result;
+                const tx = db.transaction('items', 'readwrite');
+                const store = tx.objectStore('items');
+                store.put('scroll-ok', 'k1');
+                const g = store.get('k1');
+                g.onsuccess = () => { window.__idbResult = String(g.result); };
+                tx.oncomplete = () => { db.close(); };
+            };
+        </script></body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/idb-scroll").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 400.0, height: 300.0 };
+        let mut tab = Tab::empty(94, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        tab.ensure_layout(&mut fonts);
+
+        let read_str = |tab: &mut Tab, expr: &str| -> String {
+            let js = tab.js.as_mut().unwrap();
+            let v = js.eval_script(expr).unwrap();
+            js.val_to_string(&v)
+        };
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(3) {
+            tab.scroll_at(vp, 100.0, 100.0, 0.0, 20.0);
+            let _ = tab.tick_input(&mut storage);
+            if read_str(&mut tab, "window.__idbResult") == "scroll-ok" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        let err = read_str(&mut tab, "window.__idbErr");
+        assert_eq!(
+            read_str(&mut tab, "window.__idbResult"),
+            "scroll-ok",
+            "IndexedDB open/upgrade/put/get must progress during sustained scroll ticks (err={err:?})"
+        );
     }
 }
