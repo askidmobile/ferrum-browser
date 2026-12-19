@@ -125,6 +125,7 @@ impl JsRuntime {
     /// (`fetch()`, `XMLHttpRequest`, ES module imports) as soon as response
     /// progress or completion is queued for delivery on the document thread.
     pub fn set_net_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        self.channels.update_waker(&waker);
         self.requests.net_waker = Some(waker);
     }
 }
