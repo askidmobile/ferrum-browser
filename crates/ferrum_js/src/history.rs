@@ -11,8 +11,9 @@ pub const MAX_ENTRIES: usize = 100;
 const MAX_STATE: usize = 1024 * 1024;
 pub struct Change {
     pub url: Url,
-    pub state: Rc<Snapshot>,
+    pub state: Option<Rc<Snapshot>>,
     pub replace: bool,
+    pub fragment_scroll: Option<String>,
 }
 #[derive(Default)]
 pub(crate) struct Session {
@@ -21,9 +22,41 @@ pub(crate) struct Session {
     cursor: usize,
     pending: Vec<Change>,
     delta: Option<i32>,
+    pending_fragment_scroll: Option<String>,
     /// In-heap session entries for child realms (`realm != 0`).
     /// Never merged into the top-level tab history stack.
     child_entries: Vec<(String, Option<Rc<Snapshot>>)>,
+}
+impl Session {
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+            || self.delta.is_some()
+            || self.pending_fragment_scroll.is_some()
+    }
+
+    fn pending_state_bytes(&self) -> usize {
+        self.pending
+            .iter()
+            .filter_map(|c| c.state.as_ref().map(|s| s.size))
+            .sum()
+    }
+
+    /// Coalesces unapplied `replace` operations onto the previous pending change
+    /// so queue bounding can never drop a `push` that later replacements depend on.
+    fn push_change(&mut self, change: Change) {
+        if change.replace
+            && let Some(last) = self.pending.last_mut()
+        {
+            last.url = change.url;
+            last.state = change.state;
+            last.fragment_scroll = change.fragment_scroll.or(last.fragment_scroll.take());
+            return;
+        }
+        self.pending.push(change);
+        while self.pending.len() > MAX_ENTRIES {
+            self.pending.remove(0);
+        }
+    }
 }
 impl JsRuntime {
     pub fn take_history_changes(&mut self) -> Vec<Change> {
@@ -31,6 +64,48 @@ impl JsRuntime {
     }
     pub fn take_history_delta(&mut self) -> Option<i32> {
         self.history.delta.take()
+    }
+    pub fn take_pending_fragment_scroll(&mut self) -> Option<String> {
+        self.history.pending_fragment_scroll.take()
+    }
+    pub fn apply_same_document_fragment(&mut self, target: Url, replace: bool) {
+        self.with_realm(0, |rt| {
+            rt.pending_navigation = None;
+            rt.replace_navigation = false;
+            let frag_scroll = target.fragment.clone().unwrap_or_default();
+            if target == rt.base_url {
+                if target.fragment.is_some() {
+                    rt.pending_scroll = None;
+                    rt.history.pending_fragment_scroll = Some(frag_scroll);
+                }
+                return;
+            }
+            let old_url = rt.base_url.to_string();
+            let new_url = target.to_string();
+            let hash_changed = rt.base_url.fragment != target.fragment;
+            let cursor = if replace {
+                rt.history.cursor
+            } else {
+                (rt.history.cursor + 1).min(MAX_ENTRIES - 1)
+            };
+            let len = if replace {
+                rt.history.length
+            } else {
+                cursor + 1
+            };
+            rt.update_document_url(target.clone());
+            rt.init_history(len, cursor, None);
+            rt.pending_scroll = None;
+            rt.history.push_change(Change {
+                url: target,
+                state: None,
+                replace,
+                fragment_scroll: Some(frag_scroll),
+            });
+            if hash_changed {
+                rt.realms.queue_hashchange(0, old_url, new_url);
+            }
+        });
     }
     pub fn manual_scroll_restoration(&self) -> bool {
         self.history
@@ -244,16 +319,26 @@ fn change(rt: &mut JsRuntime, args: &[JsVal], replace: bool) -> Result<JsVal, Js
         }
     }
     let snapshot = Rc::new(Snapshot::capture(rt, &args[0], MAX_STATE)?);
-    if rt.history.pending.len() >= MAX_ENTRIES
-        || rt
-            .history
+    let replaced_bytes = if replace {
+        rt.history
             .pending
-            .iter()
-            .map(|c| c.state.size)
-            .sum::<usize>()
-            + snapshot.size
-            > 16 * MAX_STATE
-    {
+            .last()
+            .and_then(|c| c.state.as_ref().map(|s| s.size))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let next_bytes = rt
+        .history
+        .pending_state_bytes()
+        .saturating_sub(replaced_bytes)
+        .saturating_add(snapshot.size);
+    let next_len = if replace && !rt.history.pending.is_empty() {
+        rt.history.pending.len()
+    } else {
+        rt.history.pending.len() + 1
+    };
+    if next_len > MAX_ENTRIES || next_bytes > 16 * MAX_STATE {
         return Err(throw_dom_exception(rt, 22, "QuotaExceededError"));
     }
     let cursor = if replace {
@@ -268,10 +353,11 @@ fn change(rt: &mut JsRuntime, args: &[JsVal], replace: bool) -> Result<JsVal, Js
     };
     rt.update_document_url(url.clone());
     rt.init_history(len, cursor, Some(&snapshot));
-    rt.history.pending.push(Change {
+    rt.history.push_change(Change {
         url,
-        state: snapshot,
+        state: Some(snapshot),
         replace,
+        fragment_scroll: None,
     });
     Ok(JsVal::Undefined)
 }
