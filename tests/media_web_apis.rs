@@ -1385,3 +1385,151 @@ fn offline_audio_param_value_setter_and_cancel_scheduled_values_curve() {
     assert_eq!(eval(&mut rt, "r5.cancelCurve"), "true|true|true");
     assert_eq!(eval(&mut rt, "r5.keepEndedCurve"), "true|true|true");
 }
+
+#[test]
+fn offline_audio_same_time_ramps_krate_quanta_and_buffer_acquisition() {
+    let mut rt = page("https://audio-dsp-r6.test/");
+    eval(
+        &mut rt,
+        r#"
+        var r6 = {};
+        function errName(fn) {
+            try { fn(); return 'none'; } catch (e) { return e.name; }
+        }
+
+        // 1. Rescheduling a linearRamp or exponentialRamp at the exact same endTime
+        //    replaces the previous ramp instead of leaving the stale ramp ahead of it.
+        var ctxLin = new OfflineAudioContext(1, 3000, 3000);
+        var bLin = ctxLin.createBuffer(1, 3000, 3000);
+        bLin.getChannelData(0).fill(1.0);
+        var sLin = ctxLin.createBufferSource();
+        sLin.buffer = bLin;
+        var gLin = ctxLin.createGain();
+        gLin.gain.setValueAtTime(0, 0);
+        gLin.gain.linearRampToValueAtTime(1, 1);
+        gLin.gain.linearRampToValueAtTime(2, 1);
+        sLin.connect(gLin).connect(ctxLin.destination);
+        sLin.start(0);
+        ctxLin.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            r6.sameTimeLin = [
+                Math.abs(d[0] - 0.0) < 1e-5,
+                Math.abs(d[1500] - 1.0) < 1e-3,
+                Math.abs(d[2999] - (2 * 2999 / 3000)) < 1e-3
+            ].join('|');
+        });
+
+        var ctxExp = new OfflineAudioContext(1, 3000, 3000);
+        var bExp = ctxExp.createBuffer(1, 3000, 3000);
+        bExp.getChannelData(0).fill(1.0);
+        var sExp = ctxExp.createBufferSource();
+        sExp.buffer = bExp;
+        var gExp = ctxExp.createGain();
+        gExp.gain.setValueAtTime(1, 0);
+        gExp.gain.exponentialRampToValueAtTime(2, 1);
+        gExp.gain.exponentialRampToValueAtTime(4, 1);
+        sExp.connect(gExp).connect(ctxExp.destination);
+        sExp.start(0);
+        ctxExp.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            r6.sameTimeExp = [
+                Math.abs(d[0] - 1.0) < 1e-5,
+                Math.abs(d[1500] - 2.0) < 1e-3
+            ].join('|');
+        });
+
+        // 2. BufferSource playbackRate and detune are k-rate (128-frame quantum boundaries).
+        var ctxK = new OfflineAudioContext(1, 200, 3000);
+        var rampBuf = ctxK.createBuffer(1, 256, 3000);
+        var rampData = rampBuf.getChannelData(0);
+        for (var i = 0; i < 256; i++) rampData[i] = i;
+        var sK = ctxK.createBufferSource();
+        sK.buffer = rampBuf;
+        sK.playbackRate.setValueAtTime(1, 0);
+        sK.playbackRate.setValueAtTime(0, 1 / 3000);
+        sK.connect(ctxK.destination);
+        sK.start(0);
+        ctxK.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            r6.kRatePlayback = [
+                d[0] === 0,
+                d[64] === 64,
+                d[127] === 127,
+                d[128] === 128,
+                d[199] === 128
+            ].join('|');
+        });
+
+        // Also verify AudioParam.automationRate defaults and fixed k-rate enforcement.
+        var compK = ctxK.createDynamicsCompressor();
+        var gainK = ctxK.createGain();
+        gainK.automationRateTest = gainK.gain.automationRate;
+        gainK.gain.automationRate = 'k-rate';
+        r6.autoRates = [
+            sK.playbackRate.automationRate,
+            sK.detune.automationRate,
+            compK.threshold.automationRate,
+            gainK.automationRateTest,
+            gainK.gain.automationRate,
+            errName(() => { sK.playbackRate.automationRate = 'a-rate'; }),
+            errName(() => { compK.ratio.automationRate = 'a-rate'; })
+        ].join('|');
+
+        // 3. Buffer content acquisition at start():
+        //    - copyToChannel(zeros) after start() must NOT alter already-started source.
+        //    - Direct Float32Array mutation via getChannelData() after start() must NOT alter it either.
+        //    - Second source started after mutation sees the mutated values.
+        var ctxAcq = new OfflineAudioContext(1, 8, 3000);
+        var acqBuf1 = ctxAcq.createBuffer(1, 8, 3000);
+        acqBuf1.copyToChannel(new Float32Array(8).fill(1.0), 0);
+        var sAcq1 = ctxAcq.createBufferSource();
+        sAcq1.buffer = acqBuf1;
+        sAcq1.connect(ctxAcq.destination);
+        sAcq1.start(0);
+        acqBuf1.copyToChannel(new Float32Array(8).fill(0.0), 0);
+
+        var acqBuf2 = ctxAcq.createBuffer(1, 8, 3000);
+        var ch2 = acqBuf2.getChannelData(0);
+        ch2.fill(0.5);
+        var sAcq2 = ctxAcq.createBufferSource();
+        sAcq2.buffer = acqBuf2;
+        sAcq2.connect(ctxAcq.destination);
+        sAcq2.start(0);
+        ch2.fill(0.25);
+        var sAcq3 = ctxAcq.createBufferSource();
+        sAcq3.buffer = acqBuf2;
+        sAcq3.connect(ctxAcq.destination);
+        sAcq3.start(0);
+        ch2.fill(0.0);
+
+        // Also check AudioBufferSourceNode.buffer setter validation.
+        r6.bufSetterErr = [
+            errName(() => { sAcq1.buffer = acqBuf2; }),
+            errName(() => { sAcq1.buffer = {}; })
+        ].join('|');
+
+        ctxAcq.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            // sAcq1 (1.0) + sAcq2 (0.5) + sAcq3 (0.25) = 1.75
+            r6.acquired = [
+                Math.abs(d[0] - 1.75) < 1e-5,
+                Math.abs(d[7] - 1.75) < 1e-5
+            ].join('|');
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+
+    assert_eq!(eval(&mut rt, "r6.sameTimeLin"), "true|true|true");
+    assert_eq!(eval(&mut rt, "r6.sameTimeExp"), "true|true");
+    assert_eq!(
+        eval(&mut rt, "r6.kRatePlayback"),
+        "true|true|true|true|true"
+    );
+    assert_eq!(
+        eval(&mut rt, "r6.autoRates"),
+        "k-rate|k-rate|k-rate|a-rate|k-rate|InvalidStateError|InvalidStateError"
+    );
+    assert_eq!(eval(&mut rt, "r6.bufSetterErr"), "InvalidStateError|TypeError");
+    assert_eq!(eval(&mut rt, "r6.acquired"), "true|true");
+}

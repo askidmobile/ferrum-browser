@@ -11,6 +11,7 @@ use std::sync::Arc;
 pub(super) const MAX_RENDER_NODES: usize = 256;
 pub(super) const MAX_RENDER_WORK_BYTES: u64 = 256 * 1024 * 1024;
 pub(super) const SAMPLE_TIME_EPS: f64 = 1e-9;
+pub(super) const RENDER_QUANTUM_FRAMES: usize = 128;
 
 const WAVETABLE_SIZE: usize = 4096;
 const MAX_WAVETABLE_HARMONIC: usize = WAVETABLE_SIZE / 2 - 1;
@@ -58,6 +59,10 @@ impl ParamEvent {
 
     pub(super) fn is_ramp(&self) -> bool {
         matches!(self, Self::LinearRamp { .. } | Self::ExponentialRamp { .. })
+    }
+
+    pub(super) fn same_kind(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
     }
 
     /// Returns `true` if `cancelScheduledValues(cancel_time)` removes this event,
@@ -276,15 +281,32 @@ fn eval_target(t0: f64, v0: f64, target: f64, tau: f64, t: f64) -> f64 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AutomationRate {
+    ARate,
+    KRate,
+}
+
+impl AutomationRate {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::ARate => "a-rate",
+            Self::KRate => "k-rate",
+        }
+    }
+}
+
 pub(super) struct ParamSnapshot {
     pub(super) base_value: f64,
+    pub(super) automation_rate: AutomationRate,
     pub(super) events: Vec<ParamEvent>,
     pub(super) mod_inputs: Vec<ObjId>,
 }
 
 enum ParamValues {
     Constant(f64),
-    Samples(Vec<f64>),
+    KRate(Vec<f64>),
+    ARate(Vec<f64>),
 }
 
 impl ParamValues {
@@ -292,13 +314,19 @@ impl ParamValues {
     fn at(&self, i: usize) -> f64 {
         match self {
             Self::Constant(v) => *v,
-            Self::Samples(v) => v[i],
+            Self::KRate(blocks) => blocks[i / RENDER_QUANTUM_FRAMES],
+            Self::ARate(v) => v[i],
         }
     }
 
     #[inline]
     fn is_constant(&self) -> bool {
         matches!(self, Self::Constant(_))
+    }
+
+    #[inline]
+    fn is_k_rate_or_constant(&self) -> bool {
+        matches!(self, Self::Constant(_) | Self::KRate(_))
     }
 }
 
@@ -314,8 +342,15 @@ impl ParamSnapshot {
         }
     }
 
-    fn needs_sample_buffer(&self, valid_nodes: &HashSet<ObjId>) -> bool {
-        self.constant_value(valid_nodes).is_none()
+    fn buffer_bytes(&self, valid_nodes: &HashSet<ObjId>, length: usize) -> u64 {
+        if self.constant_value(valid_nodes).is_some() {
+            return 0;
+        }
+        let elems = match self.automation_rate {
+            AutomationRate::KRate => length.div_ceil(RENDER_QUANTUM_FRAMES),
+            AutomationRate::ARate => length,
+        };
+        (elems as u64).saturating_mul(8)
     }
 
     fn sample(
@@ -337,8 +372,25 @@ impl ParamSnapshot {
                 _ => {}
             }
         }
-        let mut out = Vec::with_capacity(length);
         let inv_sr = 1.0 / sample_rate;
+        if self.automation_rate == AutomationRate::KRate {
+            let num_blocks = length.div_ceil(RENDER_QUANTUM_FRAMES);
+            let mut blocks = Vec::with_capacity(num_blocks);
+            for b in 0..num_blocks {
+                let i = b * RENDER_QUANTUM_FRAMES;
+                let mut v = eval_param_events(self.base_value, &self.events, i as f64 * inv_sr);
+                for mod_id in &self.mod_inputs {
+                    if let Some(buf) = rendered.get(mod_id)
+                        && !buf.is_empty()
+                    {
+                        v += sample_to_mono_speaker(buf, i);
+                    }
+                }
+                blocks.push(v);
+            }
+            return ParamValues::KRate(blocks);
+        }
+        let mut out = Vec::with_capacity(length);
         for i in 0..length {
             let mut v = eval_param_events(self.base_value, &self.events, i as f64 * inv_sr);
             for mod_id in &self.mod_inputs {
@@ -350,7 +402,7 @@ impl ParamSnapshot {
             }
             out.push(v);
         }
-        ParamValues::Samples(out)
+        ParamValues::ARate(out)
     }
 }
 
@@ -528,36 +580,36 @@ impl GraphNode {
         deps
     }
 
-    fn param_buffer_count(&self, valid_nodes: &HashSet<ObjId>) -> u64 {
-        let count = |ps: &[&ParamSnapshot]| -> u64 {
-            ps.iter()
-                .filter(|p| p.needs_sample_buffer(valid_nodes))
-                .count() as u64
+    fn param_buffer_bytes(&self, valid_nodes: &HashSet<ObjId>, length: usize) -> u64 {
+        let sum = |ps: &[&ParamSnapshot]| -> u64 {
+            ps.iter().fold(0u64, |acc, p| {
+                acc.saturating_add(p.buffer_bytes(valid_nodes, length))
+            })
         };
         match &self.kind {
             GraphNodeKind::Oscillator {
                 frequency, detune, ..
-            } => count(&[frequency, detune]),
+            } => sum(&[frequency, detune]),
             GraphNodeKind::BufferSource {
                 playback_rate,
                 detune,
                 ..
-            } => count(&[playback_rate, detune]),
-            GraphNodeKind::Gain { gain } => count(&[gain]),
+            } => sum(&[playback_rate, detune]),
+            GraphNodeKind::Gain { gain } => sum(&[gain]),
             GraphNodeKind::BiquadFilter {
                 frequency,
                 detune,
                 q,
                 gain,
                 ..
-            } => count(&[frequency, detune, q, gain]),
+            } => sum(&[frequency, detune, q, gain]),
             GraphNodeKind::DynamicsCompressor {
                 threshold,
                 knee,
                 ratio,
                 attack,
                 release,
-            } => count(&[threshold, knee, ratio, attack, release]),
+            } => sum(&[threshold, knee, ratio, attack, release]),
             GraphNodeKind::Destination | GraphNodeKind::Analyser => 0,
         }
     }
@@ -1254,10 +1306,7 @@ pub(super) fn render_graph(
         let node_bytes = (ch as u64)
             .saturating_mul(length as u64)
             .saturating_mul(4);
-        let param_bytes = node
-            .param_buffer_count(&acyclic_nodes)
-            .saturating_mul(length as u64)
-            .saturating_mul(8);
+        let param_bytes = node.param_buffer_bytes(&acyclic_nodes, length);
         let during_node = live_bytes
             .saturating_add(node_bytes)
             .saturating_add(param_bytes);
@@ -1465,20 +1514,13 @@ pub(super) fn render_graph(
 
                                 let frac_frames = (start_idx as f64 - start_frame).max(0.0);
                                 if !exhausted && frac_frames > 0.0 {
-                                    let step_init = if start_idx > 0 {
-                                        let alpha = (start_frame + 0.5 * frac_frames
-                                            - (start_idx - 1) as f64)
-                                            .clamp(0.0, 1.0);
-                                        let r = rate_vals.at(start_idx - 1) * (1.0 - alpha)
-                                            + rate_vals.at(start_idx) * alpha;
-                                        let d = detune_vals.at(start_idx - 1) * (1.0 - alpha)
-                                            + detune_vals.at(start_idx) * alpha;
-                                        r * 2.0_f64.powf(d / 1200.0) * rate_scale
-                                    } else {
-                                        rate_vals.at(0)
-                                            * 2.0_f64.powf(detune_vals.at(0) / 1200.0)
-                                            * rate_scale
-                                    };
+                                    // `playbackRate` and `detune` are k-rate per W3C Web Audio,
+                                    // held constant across each 128-frame render quantum.
+                                    let q_sample =
+                                        (start_frame.floor() as usize).min(length.saturating_sub(1));
+                                    let step_init = rate_vals.at(q_sample)
+                                        * 2.0_f64.powf(detune_vals.at(q_sample) / 1200.0)
+                                        * rate_scale;
                                     if step_init.is_finite() {
                                         if loop_active {
                                             wrap_loop_pos(
@@ -1624,6 +1666,10 @@ pub(super) fn render_graph(
                     && detune_vals.is_constant()
                     && q_vals.is_constant()
                     && gain_vals.is_constant();
+                let all_k_or_const = freq_vals.is_k_rate_or_constant()
+                    && detune_vals.is_k_rate_or_constant()
+                    && q_vals.is_k_rate_or_constant()
+                    && gain_vals.is_k_rate_or_constant();
                 let mut coeffs = if length > 0 {
                     let f0 = freq_vals.at(0) * 2.0_f64.powf(detune_vals.at(0) / 1200.0);
                     biquad_coeffs(*filter_type, f0, q_vals.at(0), gain_vals.at(0), sample_rate)
@@ -1633,7 +1679,7 @@ pub(super) fn render_graph(
                 let mut z1 = vec![0.0_f64; buf.len()];
                 let mut z2 = vec![0.0_f64; buf.len()];
                 for i in 0..length {
-                    if !all_const && i > 0 {
+                    if !all_const && i > 0 && (!all_k_or_const || i % RENDER_QUANTUM_FRAMES == 0) {
                         let f0 = freq_vals.at(i) * 2.0_f64.powf(detune_vals.at(i) / 1200.0);
                         coeffs = biquad_coeffs(
                             *filter_type,
