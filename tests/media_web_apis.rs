@@ -2429,3 +2429,65 @@ fn offline_audio_fractional_loop_start_interpolation() {
         "0.5,1,0.75,0.5,1,0.75"
     );
 }
+
+#[test]
+fn offline_audio_compressor_knee_starts_at_threshold_and_joins_continuously() {
+    let mut rt = page("https://audio.example/r18");
+    eval(
+        &mut rt,
+        r#"
+        window.__r18 = {};
+        function probeCompressor(levelDb, threshold, knee, ratio) {
+            var ctx = new OfflineAudioContext(1, 256, 3000);
+            var amp = Math.pow(10, levelDb / 20);
+            var buf = ctx.createBuffer(1, 256, 3000);
+            buf.getChannelData(0).fill(amp);
+            var src = ctx.createBufferSource();
+            src.buffer = buf;
+            var comp = ctx.createDynamicsCompressor();
+            comp.threshold.value = threshold;
+            comp.knee.value = knee;
+            comp.ratio.value = ratio;
+            comp.attack.value = 0;
+            comp.release.value = 0;
+            src.connect(comp).connect(ctx.destination);
+            src.start(0);
+            return ctx.startRendering().then(function(out) {
+                return {
+                    reduction: comp.reduction,
+                    settled: out.getChannelData(0)[200]
+                };
+            });
+        }
+        // threshold=-20 dB, knee=20 dB, ratio=2 => knee spans [-20, 0] dB:
+        // - at -25 dB (below threshold): reduction must be exact 0 dB (identity mapping).
+        // - at -10 dB (knee midpoint):   reduction = -0.5 * 10^2 / 40 = -1.25 dB.
+        // - at   0 dB (knee end = th+k): reduction = -0.5 * 20^2 / 40 = -5.0 dB,
+        //   so fullRangeGain = -5 dB => automatic makeup = +3.0 dB.
+        // - with threshold=-30, knee=20, ratio=2 at 0 dB (above knee end -10 dB):
+        //   reduction = -0.5 * (0 - (-30) - 10) = -10.0 dB (continuous with -5 dB at -10 dB).
+        Promise.all([
+            probeCompressor(-25, -20, 20, 2),
+            probeCompressor(-10, -20, 20, 2),
+            probeCompressor(0, -20, 20, 2),
+            probeCompressor(-10, -30, 20, 2),
+            probeCompressor(0, -30, 20, 2)
+        ]).then(function(r) {
+            var expectedBelowOut = Math.pow(10, (-25 + 3.0) / 20);
+            window.__r18.res = [
+                Math.abs(r[0].reduction) < 1e-6,
+                Math.abs(r[0].settled - expectedBelowOut) < 1e-4,
+                Math.abs(r[1].reduction - (-1.25)) < 1e-4,
+                Math.abs(r[2].reduction - (-5.0)) < 1e-4,
+                Math.abs(r[3].reduction - (-5.0)) < 1e-4,
+                Math.abs(r[4].reduction - (-10.0)) < 1e-4
+            ].join('|');
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+    assert_eq!(
+        eval(&mut rt, "window.__r18.res"),
+        "true|true|true|true|true|true"
+    );
+}

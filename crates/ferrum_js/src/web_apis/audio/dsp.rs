@@ -1383,15 +1383,22 @@ fn mix_quantum_into(
 }
 
 /// Static W3C Web Audio compression curve gain in dB (`output_db - level_db <= 0`).
+///
+/// Per W3C Web Audio 1.0 `#compression-curve`:
+/// - `level_db <= th`: identity mapping (`0 dB` gain change).
+/// - `th < level_db < th + knee_w`: smooth quadratic soft-knee transition from
+///   slope `1` at `th` to slope `1 / ratio_v` at `th + knee_w`.
+/// - `level_db >= th + knee_w`: linear compression with slope `1 / ratio_v`
+///   joining the knee continuously in value and derivative.
 #[inline]
 fn compressor_curve_gain_db(level_db: f64, th: f64, knee_w: f64, ratio_v: f64) -> f64 {
-    if knee_w > 0.0 && (level_db - th).abs() < knee_w * 0.5 {
-        let d = level_db - th + knee_w * 0.5;
-        (1.0 / ratio_v - 1.0) * d * d / (2.0 * knee_w)
-    } else if level_db > th {
-        (th + (level_db - th) / ratio_v) - level_db
-    } else {
+    if level_db <= th {
         0.0
+    } else if knee_w > 0.0 && level_db < th + knee_w {
+        let d = level_db - th;
+        (1.0 / ratio_v - 1.0) * d * d / (2.0 * knee_w)
+    } else {
+        (1.0 / ratio_v - 1.0) * (level_db - th - knee_w * 0.5)
     }
 }
 
