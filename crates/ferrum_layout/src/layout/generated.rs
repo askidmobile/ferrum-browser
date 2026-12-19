@@ -132,7 +132,10 @@ pub(super) fn append(
             &bdr,
             eff_auto_h,
         );
-        atoms.push(InlineAtom::AtomicBox(pbox));
+        atoms.push(InlineAtom::AtomicBox {
+            node: pbox,
+            outer_ws: style.white_space,
+        });
         return;
     }
     let bg = if pseudo.display != Display::Contents && pseudo.background_color.a > 0 {

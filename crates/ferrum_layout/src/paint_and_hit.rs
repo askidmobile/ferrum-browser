@@ -151,7 +151,8 @@ pub fn paint_with_sprites(
     // CSS Backgrounds & Borders 3 §2.11.2: if the canvas background (from
     // `<html>` or propagated from `<body>`) includes a gradient or image, paint
     // it onto the root canvas BEFORE the display list so `z-index: -1`
-    // descendants appear in front of it and root backgrounds cover the viewport.
+    // descendants appear in front of it, while sizing/positioning against the
+    // root element's box geometry rather than the canvas bounds.
     let skip_body_bg = body_propagated_to_canvas && !is_fullscreen_non_root;
     let skip_html_bg = !body_propagated_to_canvas && !is_fullscreen_non_root && canvas_source_st.is_some();
     if !is_fullscreen_non_root
@@ -163,17 +164,48 @@ pub fn paint_with_sprites(
                 .iter()
                 .any(|l| !matches!(l.image, ferrum_css::BackgroundLayerImage::None)))
     {
-        let cw = (layout_ref.viewport_width * scale).max(vp.width);
-        let ch = (layout_ref.content_height * scale).max(vp.height);
-        background::paint(
+        let (origin_bounds, origin_edges) = if let Some(&root_idx) =
+            html_id.and_then(|id| layout_ref.dom_to_index.get(&id))
+        {
+            let root_place = placed.get(root_idx);
+            let root_ln = root_place.node;
+            let bb = root_ln.dims.border_box();
+            let sx = vp.x + (bb.x - root_place.x_scroll) * scale;
+            let sy = if root_place.fixed {
+                vp.y + (bb.y - root_place.extra_y) * scale
+            } else {
+                vp.y + (bb.y - root_place.extra_y) * scale - params.scroll_y
+            };
+            (
+                Rect {
+                    x: sx,
+                    y: sy,
+                    width: bb.width * scale,
+                    height: bb.height * scale,
+                },
+                [root_ln.dims.border, root_ln.dims.padding],
+            )
+        } else {
+            let cw = (layout_ref.viewport_width * scale).max(vp.width);
+            let ch = (layout_ref.content_height * scale).max(vp.height);
+            (
+                Rect {
+                    x: vp.x - params.scroll_x,
+                    y: vp.y - params.scroll_y,
+                    width: cw,
+                    height: ch,
+                },
+                Default::default(),
+            )
+        };
+        background::paint_canvas(
             painter,
             &params,
-            Rect { x: vp.x - params.scroll_x, y: vp.y - params.scroll_y, width: cw, height: ch },
-            [0.0; 4],
-            Default::default(),
+            origin_bounds,
+            origin_edges,
+            clip_vp,
             1.0,
             cst,
-            false,
         );
     }
     let elem_scroll_empty = params.elem_scroll_y.is_none_or(|m| m.vertical().is_empty() && m.horizontal().is_none());

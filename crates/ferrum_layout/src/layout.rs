@@ -4274,7 +4274,10 @@ enum InlineAtom {
     },
     LineBreak,
     Anchor(InlineAnchor),
-    AtomicBox(LayoutNode),
+    AtomicBox {
+        node: LayoutNode,
+        outer_ws: WhiteSpace,
+    },
 }
 
 enum InlineAnchor {
@@ -4515,6 +4518,11 @@ fn collect_inline_atoms(
                 if is_replaced_or_atomic_inline(ctx, nid)
                     || !matches!(cst.display, Display::Inline | Display::Ruby | Display::RubyBase | Display::RubyText)
                 {
+                    let outer_owner = text_style_owner(ctx.doc, ctx.styles, nid, inherited_style_node);
+                    let outer_ws = ctx
+                        .styles
+                        .get(&outer_owner)
+                        .map_or(inherited_style.white_space, |s| s.white_space);
                     let fit = if cst.width.is_auto() && !cst.width_intrinsic.is_intrinsic() {
                         Some(measure_intrinsic_width(ctx, nid).min(containing_w))
                     } else {
@@ -4522,7 +4530,7 @@ fn collect_inline_atoms(
                     };
                     let mut abox = LayoutNode::new(Some(nid), cst);
                     layout_box_internal(ctx, &mut abox, 0.0, 0.0, containing_w, pos_cb, fit);
-                    out.push(InlineAtom::AtomicBox(abox));
+                    out.push(InlineAtom::AtomicBox { node: abox, outer_ws });
                     continue;
                 }
 
@@ -4551,8 +4559,16 @@ fn collect_inline_atoms(
                         inline.dims.content.y = padding.top + border.top;
                         inline.dims.content.height =
                             (cst.line_height - padding.vertical() - border.vertical()).max(0.);
+                        let outer_owner = text_style_owner(ctx.doc, ctx.styles, nid, inherited_style_node);
+                        let outer_ws = ctx
+                            .styles
+                            .get(&outer_owner)
+                            .map_or(inherited_style.white_space, |s| s.white_space);
                         inline.last_baseline = Some(Strut::new(ctx.fonts, &cst).baseline - inline.dims.content.y);
-                        out.push(InlineAtom::AtomicBox(inline));
+                        out.push(InlineAtom::AtomicBox {
+                            node: inline,
+                            outer_ws,
+                        });
                     } else {
                         // Retain geometry for DOM anchors and scrollIntoView
                         // without inserting a line, a space or a break.
@@ -5127,7 +5143,6 @@ fn layout_inline_atoms_ex(
         rtl_level: bool,
     }
 
-    let nowrap = parent.style.white_space == WhiteSpace::Nowrap;
     let align = parent.style.text_align.physical(parent.style.direction_rtl);
 
     // Floats shorten only the lines that overlap their margin box. Re-evaluate
@@ -5235,7 +5250,9 @@ fn layout_inline_atoms_ex(
     let mut anchors = Vec::new();
     let mut pen_x = 0.0f32;
     let mut pending_space = 0.0f32;
+    let mut pending_space_wrappable = false;
     let mut had_break = false;
+    let no_soft_wrap = |ws: WhiteSpace| matches!(ws, WhiteSpace::Nowrap | WhiteSpace::Pre);
     let strut = Strut::new(ctx.fonts, &parent.style);
     let first_line_strut = first_line_pseudo
         .map(|fl| Strut::new(ctx.fonts, fl))
@@ -5248,6 +5265,7 @@ fn layout_inline_atoms_ex(
                        cur: &mut Vec<PlacedItem>,
                        pen_x: &mut f32,
                        pending_sp: &mut f32,
+                       pending_sp_wrappable: &mut bool,
                        metrics: &mut line_box::Metrics,
                        hard_break_after: bool| {
         let (ascent, height) = metrics.finish();
@@ -5263,6 +5281,7 @@ fn layout_inline_atoms_ex(
         *area = float_band(floats, area.0 + height, 1.);
         *pen_x = 0.0;
         *pending_sp = 0.0;
+        *pending_sp_wrappable = false;
         *metrics = strut.metrics();
     };
 
@@ -5286,6 +5305,7 @@ fn layout_inline_atoms_ex(
                     &mut cur_line,
                     &mut pen_x,
                     &mut pending_space,
+                    &mut pending_space_wrappable,
                     &mut metrics,
                     true,
                 );
@@ -5308,16 +5328,21 @@ fn layout_inline_atoms_ex(
                 if text.is_empty() {
                     if !cur_line.is_empty() {
                         pending_space = pending_space.max(leading_space + width);
+                        if !no_soft_wrap(style.white_space) {
+                            pending_space_wrappable = true;
+                        }
                     }
                     continue;
                 }
                 let had_space = had_break || pending_space > 0.0 || leading_space > 0.0;
                 had_break = false;
                 let prev_is_nowrap = cur_line.last().is_some_and(|p| match &p.atom {
-                    InlineAtom::Word { style: ps, .. } => ps.white_space == WhiteSpace::Nowrap,
+                    InlineAtom::Word { style: ps, .. } => no_soft_wrap(ps.white_space),
+                    InlineAtom::AtomicBox { outer_ws, .. } => no_soft_wrap(*outer_ws),
                     _ => false,
                 });
-                let no_break_before = style.white_space == WhiteSpace::Nowrap && prev_is_nowrap;
+                let no_break_before =
+                    !pending_space_wrappable && no_soft_wrap(style.white_space) && prev_is_nowrap;
 
                 // Evaluate `::first-line` candidate metrics while still on line 0 so wrapping
                 // decides using the actual first-line width and wrapped words revert to base style.
@@ -5373,6 +5398,7 @@ fn layout_inline_atoms_ex(
                         &mut cur_line,
                         &mut pen_x,
                         &mut pending_space,
+                        &mut pending_space_wrappable,
                         &mut metrics,
                         false,
                     );
@@ -5391,6 +5417,7 @@ fn layout_inline_atoms_ex(
                     }
                 }
                 pending_space = 0.0;
+                pending_space_wrappable = false;
                 let active_strut = if lines.is_empty() { first_line_strut } else { strut };
 
                 if lines.is_empty()
@@ -5630,7 +5657,7 @@ fn layout_inline_atoms_ex(
                     rtl_level: false,
                 });
             }
-            InlineAtom::AtomicBox(b) => {
+            InlineAtom::AtomicBox { node: b, outer_ws } => {
                 if lines.is_empty() {
                     applied_first_letter = true;
                 }
@@ -5638,7 +5665,14 @@ fn layout_inline_atoms_ex(
                 had_break = false;
                 let mb = b.dims.margin_box();
                 let sp = if cur_line.is_empty() { 0.0 } else { pending_space };
-                if !nowrap && !cur_line.is_empty() && pen_x + sp + mb.width > area.2 + 0.5 {
+                let prev_is_nowrap = cur_line.last().is_some_and(|p| match &p.atom {
+                    InlineAtom::Word { style: ps, .. } => no_soft_wrap(ps.white_space),
+                    InlineAtom::AtomicBox { outer_ws: pws, .. } => no_soft_wrap(*pws),
+                    _ => false,
+                });
+                let no_break_before =
+                    !pending_space_wrappable && no_soft_wrap(outer_ws) && prev_is_nowrap;
+                if !no_break_before && !cur_line.is_empty() && pen_x + sp + mb.width > area.2 + 0.5 {
                     finish_line(
                         &floats,
                         &mut lines,
@@ -5646,6 +5680,7 @@ fn layout_inline_atoms_ex(
                         &mut cur_line,
                         &mut pen_x,
                         &mut pending_space,
+                        &mut pending_space_wrappable,
                         &mut metrics,
                         false,
                     );
@@ -5653,6 +5688,7 @@ fn layout_inline_atoms_ex(
                     pen_x += sp;
                 }
                 pending_space = 0.0;
+                pending_space_wrappable = false;
                 if cur_line.is_empty() && mb.width > area.2 && !floats.is_empty() {
                     area = float_band(&floats, area.0, mb.width);
                 }
@@ -5663,7 +5699,7 @@ fn layout_inline_atoms_ex(
                 cur_line.push(PlacedItem {
                     x_rel,
                     vertical,
-                    atom: InlineAtom::AtomicBox(b),
+                    atom: InlineAtom::AtomicBox { node: b, outer_ws },
                     space_before: had_space,
                     rtl_level: false,
                 });
@@ -5775,7 +5811,7 @@ fn layout_inline_atoms_ex(
     let classify_atom = |atom: &InlineAtom| -> LineDir {
         match atom {
             InlineAtom::Word { text, .. } => classify_text(text),
-            InlineAtom::AtomicBox(abox) => {
+            InlineAtom::AtomicBox { node: abox, .. } => {
                 if !abox.style.direction_rtl {
                     // Explicit `dir="ltr"` atomic inline (e.g. `<span dir="ltr">`).
                     if parent.style.direction_rtl {
@@ -5804,7 +5840,7 @@ fn layout_inline_atoms_ex(
     let atom_width = |atom: &InlineAtom| -> f32 {
         match atom {
             InlineAtom::Word { width, .. } => *width,
-            InlineAtom::AtomicBox(abox) => abox.dims.margin_box().width,
+            InlineAtom::AtomicBox { node: abox, .. } => abox.dims.margin_box().width,
             _ => 0.0,
         }
     };
@@ -5827,7 +5863,7 @@ fn layout_inline_atoms_ex(
                 InlineAtom::Word { text, .. } => text
                     .chars()
                     .any(|ch| ferrum_render::text::is_rtl_char(ch) || matches!(ch, '\u{0660}'..='\u{0669}')),
-                InlineAtom::AtomicBox(_) => classify_atom(&p.atom) == LineDir::R,
+                InlineAtom::AtomicBox { .. } => classify_atom(&p.atom) == LineDir::R,
                 _ => false,
             })
         });
@@ -6311,7 +6347,7 @@ fn layout_inline_atoms_ex(
                         space_before: placed.space_before,
                     });
                 }
-                InlineAtom::AtomicBox(mut abox) => {
+                InlineAtom::AtomicBox { node: mut abox, .. } => {
                     let mb = abox.dims.margin_box();
                     let target_y = line_y + placed.vertical.top(line_asc, line_h, mb.height);
                     abox.translate_subtree(abs_x - mb.x, target_y - mb.y);
@@ -6330,10 +6366,88 @@ fn layout_inline_atoms_ex(
 // Flexbox Formatting Context
 // ============================================================================
 
+fn table_first_row(table: &LayoutNode) -> Option<&LayoutNode> {
+    for child in &table.children {
+        if is_out_of_flow(&child.style) || child.style.display == Display::TableCaption {
+            continue;
+        }
+        if matches!(
+            child.style.display,
+            Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
+        ) {
+            if let Some(row) = child.children.iter().find(|n| !is_out_of_flow(&n.style)) {
+                return Some(row);
+            }
+            continue;
+        }
+        return Some(child);
+    }
+    None
+}
+
+fn first_inflow_baseline_y(node: &LayoutNode) -> Option<f32> {
+    if matches!(node.style.display, Display::Table | Display::InlineTable) {
+        return table_first_baseline_y(node);
+    }
+    if let Some(run) = node.text_runs.first() {
+        return Some(run.baseline_y);
+    }
+    for child in &node.children {
+        if is_out_of_flow(&child.style) {
+            continue;
+        }
+        if let Some(y) = first_inflow_baseline_y(child) {
+            return Some(y);
+        }
+    }
+    None
+}
+
+pub(super) fn table_first_baseline_y(table: &LayoutNode) -> Option<f32> {
+    let row = table_first_row(table)?;
+    // CSS 2.2 §17.5.3 / CSS Align 3 §9.1: a table's first baseline comes from
+    // its first row's baseline-aligned cells (ignoring captions); if no cell
+    // exports an in-flow text baseline, fall back to the row's content bottom.
+    let mut best_baseline: Option<f32> = None;
+    for cell in &row.children {
+        if is_out_of_flow(&cell.style) || cell.style.cell_align != ferrum_css::style::CellAlign::Baseline {
+            continue;
+        }
+        if let Some(y) = first_inflow_baseline_y(cell) {
+            best_baseline = Some(best_baseline.map_or(y, |cur| cur.max(y)));
+        }
+    }
+    if best_baseline.is_some() {
+        return best_baseline;
+    }
+    for cell in &row.children {
+        if is_out_of_flow(&cell.style) {
+            continue;
+        }
+        if let Some(y) = first_inflow_baseline_y(cell) {
+            return Some(y);
+        }
+    }
+    row.children
+        .iter()
+        .filter(|c| !is_out_of_flow(&c.style))
+        .map(|c| c.dims.content.bottom())
+        .reduce(f32::max)
+        .or_else(|| Some(row.dims.content.bottom()))
+}
+
 fn first_baseline_offset(item: &LayoutNode) -> f32 {
-    let mut child = item;
     let top = item.dims.margin_box().y;
+    if matches!(item.style.display, Display::Table | Display::InlineTable) {
+        return table_first_baseline_y(item)
+            .map_or(item.dims.margin_box().height, |y| y - top);
+    }
+    let mut child = item;
     loop {
+        if matches!(child.style.display, Display::Table | Display::InlineTable) {
+            return table_first_baseline_y(child)
+                .map_or(child.dims.border_box().bottom() - top, |y| y - top);
+        }
         if let Some(run) = child.text_runs.first() {
             return run.baseline_y - top;
         }
@@ -6397,19 +6511,39 @@ fn layout_flex_children(
     collect_flow_items(ctx.doc, ctx.styles, dom_id, 0, &mut raw_flex_kids);
     let mut item_ids: Vec<FlexChild> = Vec::with_capacity(raw_flex_kids.len() + 2);
     let mut text_run: Vec<FlowItem> = Vec::new();
-    let flush_text_run = |doc: &Document, run: &mut Vec<FlowItem>, out: &mut Vec<FlexChild>| {
-        if run.is_empty() {
-            return;
-        }
-        let items = std::mem::take(run);
-        let has_content = items.iter().any(|it| match *it {
-            FlowItem::Pseudo { .. } => true,
-            FlowItem::Node(id) => matches!(&doc.nodes[id.0].kind, NodeKind::Text(t) if !t.chars().all(is_css_collapsible_ws)),
-        });
-        if has_content {
-            out.push(FlexChild::TextRun(items));
-        }
-    };
+    let flush_text_run =
+        |doc: &Document,
+         styles: &HashMap<NodeId, ComputedStyle>,
+         host_style: &ComputedStyle,
+         run: &mut Vec<FlowItem>,
+         out: &mut Vec<FlexChild>| {
+            if run.is_empty() {
+                return;
+            }
+            let items = std::mem::take(run);
+            let has_content = items.iter().any(|it| match *it {
+                FlowItem::Pseudo { owner, before } => {
+                    let host = if owner == dom_id {
+                        Some(host_style)
+                    } else {
+                        styles.get(&owner)
+                    };
+                    host.and_then(|st| generated::part(st, before))
+                        .is_some_and(|(pseudo, text)| {
+                            pseudo.mask_image_url.is_some()
+                                || pseudo.content_url.is_some()
+                                || !text.chars().all(is_css_collapsible_ws)
+                        })
+                }
+                FlowItem::Node(id) => matches!(
+                    &doc.nodes[id.0].kind,
+                    NodeKind::Text(t) if !t.chars().all(is_css_collapsible_ws)
+                ),
+            });
+            if has_content {
+                out.push(FlexChild::TextRun(items));
+            }
+        };
 
     if let Some(p) = ln.style.before_block.as_deref()
         && p.display != Display::None
@@ -6437,7 +6571,7 @@ fn layout_flex_children(
                     if p.display == Display::Contents {
                         text_run.push(flow);
                     } else if p.display != Display::None && !is_out_of_flow(p) {
-                        flush_text_run(ctx.doc, &mut text_run, &mut item_ids);
+                        flush_text_run(ctx.doc, ctx.styles, &ln.style, &mut text_run, &mut item_ids);
                         item_ids.push(FlexChild::Pseudo { owner: Some(owner), before });
                     }
                 }
@@ -6447,7 +6581,7 @@ fn layout_flex_children(
                     if let Some(st) = ctx.styles.get(&cid) {
                         let used = used_display(ctx.doc, cid, st);
                         if used != Display::None && !is_out_of_flow(st) {
-                            flush_text_run(ctx.doc, &mut text_run, &mut item_ids);
+                            flush_text_run(ctx.doc, ctx.styles, &ln.style, &mut text_run, &mut item_ids);
                             item_ids.push(FlexChild::Node(cid));
                         }
                     }
@@ -6464,13 +6598,13 @@ fn layout_flex_children(
     {
         if p.display == Display::Contents {
             text_run.push(FlowItem::Pseudo { owner: dom_id, before: false });
-            flush_text_run(ctx.doc, &mut text_run, &mut item_ids);
+            flush_text_run(ctx.doc, ctx.styles, &ln.style, &mut text_run, &mut item_ids);
         } else {
-            flush_text_run(ctx.doc, &mut text_run, &mut item_ids);
+            flush_text_run(ctx.doc, ctx.styles, &ln.style, &mut text_run, &mut item_ids);
             item_ids.push(FlexChild::Pseudo { owner: None, before: false });
         }
     } else {
-        flush_text_run(ctx.doc, &mut text_run, &mut item_ids);
+        flush_text_run(ctx.doc, ctx.styles, &ln.style, &mut text_run, &mut item_ids);
     }
     if item_ids.is_empty() {
         return 0.0;
@@ -7930,6 +8064,110 @@ mod overlay_and_scroll_tests {
             texts.iter().filter(|&&t| t == "IXED").count(),
             2,
             "expected uppercase 'IXED' tails for #p2 and #p3, got {texts:?}"
+        );
+    }
+
+    #[test]
+    fn nowrap_preserved_across_atomic_inline_and_honors_descendant_override() {
+        let (doc, tree) = layout_for(
+            r#"<div id="a"><span id="ib" style="display:inline-block;width:90px;height:10px;white-space:normal"></span> hello world</div>
+               <div id="b">hello <span id="ib2" style="display:inline-block;width:90px;height:10px"></span></div>
+               <div id="c"><span style="white-space:normal">hello world</span></div>
+               <div id="d"><span style="white-space:nowrap">alpha</span> <span style="white-space:nowrap">beta</span></div>"#,
+            "body{margin:0;font:16px/20px monospace}
+             #a,#b{width:100px;white-space:nowrap}
+             #c{width:70px;white-space:nowrap}
+             #d{width:50px;white-space:normal}",
+            400.0,
+            400.0,
+        );
+        fn find<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a LayoutNode> {
+            if node.dom_node == Some(id) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|c| find(c, id))
+        }
+        // #a: 90px inline-block + "hello world" in 100px nowrap box stays on a single line.
+        let a = find(&tree.root, doc.get_element_by_id("a").unwrap()).unwrap();
+        let ib = tree.node_bounds[&doc.get_element_by_id("ib").unwrap()];
+        let hello = a.text_runs.iter().find(|r| r.text == "hello").expect("hello");
+        let world = a.text_runs.iter().find(|r| r.text == "world").expect("world");
+        assert!(
+            (hello.rect.y - world.rect.y).abs() < 0.5,
+            "expected nowrap words on same line: hello={:?} world={:?}",
+            hello.rect,
+            world.rect
+        );
+        assert!(
+            hello.rect.x >= ib.right() - 0.5 && (hello.rect.y - ib.y).abs() < 20.0,
+            "expected 'hello' to stay on same line after 90px inline-block: ib={ib:?} hello={:?}",
+            hello.rect
+        );
+        assert!(a.dims.content.height <= 22.0, "expected single line height, got {}", a.dims.content.height);
+
+        // #b: text followed by 90px inline-block in 100px nowrap box stays on one line.
+        let b = find(&tree.root, doc.get_element_by_id("b").unwrap()).unwrap();
+        let ib2 = tree.node_bounds[&doc.get_element_by_id("ib2").unwrap()];
+        let b_hello = b.text_runs.iter().find(|r| r.text == "hello").expect("b hello");
+        assert!(
+            ib2.x >= b_hello.rect.right() - 0.5,
+            "expected inline-block to stay on same line after 'hello': hello={:?} ib2={ib2:?}",
+            b_hello.rect
+        );
+
+        // #c: descendant `white-space: normal` inside `nowrap` parent still wraps.
+        let c = find(&tree.root, doc.get_element_by_id("c").unwrap()).unwrap();
+        let c_hello = c.text_runs.iter().find(|r| r.text == "hello").expect("c hello");
+        let c_world = c.text_runs.iter().find(|r| r.text == "world").expect("c world");
+        assert!(
+            c_world.rect.y > c_hello.rect.y + 5.0,
+            "expected explicit white-space:normal descendant to wrap: hello={:?} world={:?}",
+            c_hello.rect,
+            c_world.rect
+        );
+
+        // #d: normal space between two nowrap spans in a narrow normal container still wraps.
+        let d = find(&tree.root, doc.get_element_by_id("d").unwrap()).unwrap();
+        let alpha = d.text_runs.iter().find(|r| r.text == "alpha").expect("alpha");
+        let beta = d.text_runs.iter().find(|r| r.text == "beta").expect("beta");
+        assert!(
+            beta.rect.y > alpha.rect.y + 5.0,
+            "expected normal space between nowrap spans to wrap: alpha={:?} beta={:?}",
+            alpha.rect,
+            beta.rect
+        );
+    }
+
+    #[test]
+    fn empty_and_whitespace_display_contents_pseudos_do_not_create_flex_items() {
+        let (doc, tree) = layout_for(
+            r#"<div id="f1" class="flex"><div class="empty"></div><div id="r1" class="real"></div></div>
+               <div id="f2" class="flex"><div class="ws"></div><div id="r2" class="real"></div></div>
+               <div id="f3" class="flex"><div class="nonempty"></div><div id="r3" class="real"></div></div>"#,
+            "body{margin:0;font:16px/20px monospace}
+             .flex{display:flex;gap:20px;width:300px}
+             .empty,.ws,.nonempty{display:contents}
+             .empty::before{content:'';display:contents}
+             .ws::before{content:'   \t\n';display:contents}
+             .nonempty::before{content:'Hi';display:contents}
+             .real{width:40px;height:20px}",
+            400.0,
+            200.0,
+        );
+        let r1 = tree.node_bounds[&doc.get_element_by_id("r1").unwrap()];
+        let r2 = tree.node_bounds[&doc.get_element_by_id("r2").unwrap()];
+        let r3 = tree.node_bounds[&doc.get_element_by_id("r3").unwrap()];
+        assert!(
+            r1.x.abs() < 0.5,
+            "empty display:contents ::before must not create phantom flex item/gap: r1={r1:?}"
+        );
+        assert!(
+            r2.x.abs() < 0.5,
+            "whitespace-only display:contents ::before must not create phantom flex item/gap: r2={r2:?}"
+        );
+        assert!(
+            r3.x >= 25.0,
+            "non-empty display:contents ::before must create anonymous flex item + 20px gap: r3={r3:?}"
         );
     }
 }

@@ -726,7 +726,11 @@ fn layout_table_model(
         let st = row
             .id
             .and_then(|id| ctx.styles.get(&id).cloned())
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                let mut anon = ComputedStyle::default();
+                anon.display = Display::TableRow;
+                anon
+            });
         heights[r] = st.height.resolve(pos_cb.height).unwrap_or(0.).max(0.);
         let mut tr = LayoutNode::new(row.id, row_style(st, ln.style.border_collapse));
         for cell in &row.cells {
@@ -1067,6 +1071,77 @@ mod tests {
                 assert!((b("b").width - 150.).abs() < 0.5);
                 assert!((b("cell").width - 40.).abs() < 0.5);
             },
+        );
+    }
+
+    #[test]
+    fn inline_table_with_top_caption_exports_first_row_baseline() {
+        let (doc, tree) = layout(
+            r#"<!doctype html><body style="margin:0;font-size:16px;line-height:20px">
+            <div id="line1" style="width:600px">
+                <span id="adj">A</span><div id="it" style="display:inline-table;border-spacing:0">
+                    <div id="cap" style="display:table-caption;height:30px">Caption</div>
+                    <div style="display:table-row">
+                        <div id="cell" style="display:table-cell">Cell</div>
+                    </div>
+                </div>
+            </div>
+            <div id="line2" style="width:600px">
+                <span id="adj2">B</span><div id="cap_only" style="display:inline-table;margin-bottom:10px">
+                    <div style="display:table-caption;height:40px">OnlyCap</div>
+                </div>
+            </div>
+            <div id="line3" style="width:600px">
+                <span id="adj3">C</span><table style="display:inline-table;border-spacing:0">
+                    <caption style="height:25px">TblCap</caption>
+                    <tfoot><tr><td>Foot</td></tr></tfoot>
+                    <tbody><tr><td id="body_cell">Body</td></tr></tbody>
+                </table>
+            </div>
+            </body>"#,
+        );
+        fn find_text<'a>(node: &'a LayoutNode, text: &str) -> Option<&'a TextRun> {
+            node.text_runs
+                .iter()
+                .find(|r| r.text == text)
+                .or_else(|| node.children.iter().find_map(|c| find_text(c, text)))
+        }
+        let a_run = find_text(&tree.root, "A").expect("A run");
+        let cap_run = find_text(&tree.root, "Caption").expect("Caption run");
+        let cell_run = find_text(&tree.root, "Cell").expect("Cell run");
+        assert!(
+            (a_run.baseline_y - cell_run.baseline_y).abs() < 1.0,
+            "inline-table must align adjacent text to first row cell baseline, not caption: A={} cell={} cap={}",
+            a_run.baseline_y,
+            cell_run.baseline_y,
+            cap_run.baseline_y
+        );
+        assert!(
+            (cell_run.baseline_y - cap_run.baseline_y) > 20.0,
+            "expected caption above cell: cap={} cell={}",
+            cap_run.baseline_y,
+            cell_run.baseline_y
+        );
+
+        // Caption-only inline-table with no rows uses bottom margin edge, not caption baseline.
+        let b_run = find_text(&tree.root, "B").expect("B run");
+        let cap_only_box = tree.node_bounds[&doc.get_element_by_id("cap_only").unwrap()];
+        let cap_only_margin_bottom = cap_only_box.bottom() + 10.0;
+        assert!(
+            (b_run.baseline_y - cap_only_margin_bottom).abs() < 1.5,
+            "rowless inline-table must export bottom margin edge: B={} margin_bottom={}",
+            b_run.baseline_y,
+            cap_only_margin_bottom
+        );
+
+        // Table with caption + tfoot + tbody exports tbody's first row baseline.
+        let c_run = find_text(&tree.root, "C").expect("C run");
+        let body_run = find_text(&tree.root, "Body").expect("Body run");
+        assert!(
+            (c_run.baseline_y - body_run.baseline_y).abs() < 1.0,
+            "inline-table with caption and tfoot must export tbody first-row baseline: C={} body={}",
+            c_run.baseline_y,
+            body_run.baseline_y
         );
     }
 }
