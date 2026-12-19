@@ -149,6 +149,16 @@ pub fn select_option(doc: &mut Document, id: NodeId, choice: Option<NodeId>) {
     }
     doc.mark_tree_mutated(id);
 }
+pub(crate) fn has_named_control(doc: &Document, id: NodeId, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    controls(doc, id).into_iter().any(|c| {
+        doc.as_element(c)
+            .is_some_and(|e| e.get_attr("name") == Some(name) || e.get_attr("id") == Some(name))
+    })
+}
+
 pub(crate) fn named_control(rt: &mut JsRuntime, id: NodeId, name: &str) -> Option<JsVal> {
     let nodes: Vec<_> = controls(&rt.doc, id)
         .into_iter()

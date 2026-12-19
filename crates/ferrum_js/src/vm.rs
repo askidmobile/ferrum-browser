@@ -1592,6 +1592,12 @@ impl JsRuntime {
         for &w in self.frames.proxies.values() {
             mark_obj(w, &mut obj_marked, &mut obj_work);
         }
+        for &loc in self.frames.location_proxies.values() {
+            mark_obj(loc, &mut obj_marked, &mut obj_work);
+        }
+        if let Some(fe) = self.frames.frame_element_proxy {
+            mark_obj(fe, &mut obj_marked, &mut obj_work);
+        }
         crate::frames::live::trace_functions(&mut self.frames, |id| {
             mark_obj(id, &mut obj_marked, &mut obj_work);
         });
@@ -1891,7 +1897,12 @@ impl JsRuntime {
                             }
                         }
                     }
-                    ObjectKind::MessagePort(Some(id)) | ObjectKind::KeyIter { source: Some(id), .. } | ObjectKind::Crypto(Some(id)) => mark_obj(*id, &mut obj_marked, &mut obj_work),
+                    ObjectKind::MessagePort(crate::channels::PortState::Entangled(guard)) => {
+                        if let Some(peer) = self.channels.local_peer(guard) {
+                            mark_obj(peer, &mut obj_marked, &mut obj_work);
+                        }
+                    }
+                    ObjectKind::KeyIter { source: Some(id), .. } | ObjectKind::Crypto(Some(id)) => mark_obj(*id, &mut obj_marked, &mut obj_work),
                     ObjectKind::CryptoKey { algorithm, usages, .. } => {
                         mark_obj(*algorithm, &mut obj_marked, &mut obj_work);
                         mark_obj(*usages, &mut obj_marked, &mut obj_work);
@@ -2650,6 +2661,52 @@ impl JsRuntime {
         self.eval_pre_parsed(PreParsedScript { stmts })
     }
 
+    /// Compile an inline HTML `on*` event handler with WHATWG HTML §8.1.7.1
+    /// lexical scope objects (`document`, optional `form`, optional `element`)
+    /// layered over `self.global_env` via `with` object environments.
+    pub(crate) fn compile_event_handler(
+        &mut self,
+        code: &str,
+        scopes: &[JsVal],
+    ) -> Option<JsVal> {
+        self.ident_cache.clear();
+        let src = format!("(function(event) {{ {code}\n}})");
+        let stmts = match parse_script(&src) {
+            Ok(s) => s,
+            Err(e) => {
+                self.log_script_compile_error(&e);
+                return None;
+            }
+        };
+        if self.call_depth == 0 {
+            self.step_budget = SCRIPT_STEP_BUDGET.min(self.task_budget());
+        }
+        let mut env = self.global_env;
+        for scope in scopes {
+            match self.with_env(env, scope.clone()) {
+                Ok(next) => env = next,
+                Err(_) => return None,
+            }
+        }
+        let res = self.exec_stmt_list(&stmts, env, JsVal::Object(self.global_obj));
+        match res {
+            Ok(StmtFlow::Normal(v) | StmtFlow::Return(v)) => Some(v),
+            Ok(_) => None,
+            Err(thrown) => {
+                let msg = self.format_console_val(&thrown, 0);
+                if !crate::interrupt::requested() {
+                    let text = format!("Uncaught {msg}");
+                    self.console.push(ConsoleEntry {
+                        level: LogLevel::Error,
+                        text: text.clone(),
+                    });
+                    self.report_window_error(&text, Some(thrown));
+                }
+                None
+            }
+        }
+    }
+
     /// Evaluates a background pre-parsed script with the default script step budget,
     /// logging uncaught runtime errors to `self.console` identically to `eval_script`.
     pub fn eval_pre_parsed(&mut self, script: PreParsedScript) -> Result<JsVal, String> {
@@ -2929,6 +2986,7 @@ impl JsRuntime {
             || self.waiters_ready()
             || self.workers.busy()
             || self.channels.busy()
+            || (self.frames.host_managed && !self.frames.outbox.is_empty())
             || self.indexed.busy()
             || self.web_storage.busy()
             || self.realtime.busy()
@@ -4265,7 +4323,18 @@ impl JsRuntime {
     fn ordinary_properties(&self, id: ObjId) -> bool {
         matches!(self.heap[id.0].kind, ObjectKind::Ordinary)
             && !self.realms.is_global_or_location(id, self.global_obj, self.location)
-            && self.frames.proxies.get(&crate::frames::Endpoint::Parent) != Some(&id)
+    }
+
+    fn proto_chain_has_own(&self, start: ObjId, key: &str) -> bool {
+        let mut cur = Some(start);
+        for _ in 0..256 {
+            let Some(oid) = cur else { break };
+            if self.heap[oid.0].props.contains_key(key) {
+                return true;
+            }
+            cur = self.heap[oid.0].proto;
+        }
+        false
     }
 
     fn get_with_receiver(&mut self,target:&JsVal,key:&str,receiver:&JsVal)->Result<JsVal,JsVal>{
@@ -4318,11 +4387,6 @@ impl JsRuntime {
                         Some(proto) => self.lookup_proto_prop(proto, receiver.clone(), key),
                         None => Ok(JsVal::Undefined),
                     };
-                }
-                if !self.frames.proxies.is_empty()
-                    && let Some(value) = crate::frames::parent_property(self, obj_id, key)
-                {
-                    return Ok(value);
                 }
                 if crate::url_api::supported(key)
                     && ((obj_id == self.location && self.realms.current_doc_url().is_none())
@@ -4480,7 +4544,8 @@ impl JsRuntime {
                     _ => {}
                 }
 
-                if let Some(realm) = self.realms.realm_for_global(obj_id) {
+                let realm_opt = self.realms.realm_for_global(obj_id);
+                if let Some(realm) = realm_opt {
                     if realm != 0
                         && matches!(
                             key,
@@ -4504,7 +4569,17 @@ impl JsRuntime {
                     }
                 }
 
-                self.lookup_proto_prop(obj_id, receiver.clone(), key)
+                let val = self.lookup_proto_prop(obj_id, receiver.clone(), key)?;
+                if matches!(val, JsVal::Undefined)
+                    && let Some(realm) = realm_opt
+                    && !key.is_empty()
+                    && !key.starts_with("@@")
+                    && !self.proto_chain_has_own(obj_id, key)
+                    && let Some(frame_nid) = crate::realms::named_iframe_for_realm(self, realm, key)
+                {
+                    return Ok(crate::web_apis::iframe_content_window(self, frame_nid));
+                }
+                Ok(val)
             }
         }
     }
@@ -4608,7 +4683,12 @@ impl JsRuntime {
         if matches!(key,"readyState"|"result"|"error") && matches!(self.heap[obj_id.0].kind,ObjectKind::FileReader{..}){
             return Ok(());
         }
-        if key == "onmessage" && matches!(self.heap[obj_id.0].kind, ObjectKind::MessagePort(_)) {
+        if key == "onmessage"
+            && matches!(
+                self.heap[obj_id.0].kind,
+                ObjectKind::MessagePort(crate::channels::PortState::Entangled(_))
+            )
+        {
             self.channels.start(obj_id);
         }
         if (key == "name" && matches!(self.heap[obj_id.0].kind, ObjectKind::Broadcast(_))) ||

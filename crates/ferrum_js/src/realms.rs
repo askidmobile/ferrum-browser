@@ -340,6 +340,7 @@ pub(crate) struct InHeapMessage {
     pub from_realm: RealmId,
     pub to_realm: RealmId,
     pub data: crate::structured::Snapshot,
+    pub ports: Vec<crate::channels::TransferredPort>,
     pub origin: String,
     pub destination: Option<String>,
 }
@@ -1068,6 +1069,10 @@ impl RealmTable {
         }
     }
 
+    pub(crate) fn can_enqueue_message(&self) -> bool {
+        self.pending_messages.len() < MAX_IN_HEAP_MESSAGES
+    }
+
     pub(crate) fn enqueue_message(&mut self, msg: InHeapMessage) -> bool {
         if self.pending_messages.len() >= MAX_IN_HEAP_MESSAGES {
             return false;
@@ -1380,29 +1385,16 @@ pub(crate) fn document_allows_fullscreen(rt: &JsRuntime, doc_nid: NodeId) -> boo
         let Some(meta) = rt.realms.meta(realm) else {
             return false;
         };
-        if let Some(frame) = meta.frame_node
-            && let Some(allow_attr) = rt.doc.get_attribute(frame, "allow")
-        {
-            let self_origin = rt.base_url.web_origin();
-            for directive in allow_attr.split(';') {
-                let mut parts = directive.split_ascii_whitespace();
-                if let Some(feat) = parts.next()
-                    && feat.eq_ignore_ascii_case("fullscreen")
-                {
-                    let tokens: Vec<&str> = parts.collect();
-                    if !tokens.is_empty() {
-                        let allowed = !tokens.iter().any(|t| t.eq_ignore_ascii_case("'none'"))
-                            && tokens.iter().any(|t| {
-                                *t == "*"
-                                    || t.eq_ignore_ascii_case("'self'")
-                                    || t.eq_ignore_ascii_case("'src'")
-                                    || t.trim_matches(|c| c == '"' || c == '\'') == self_origin
-                            });
-                        if !allowed {
-                            return false;
-                        }
-                    }
-                }
+        if let Some(frame) = meta.frame_node {
+            let allow_attr = rt.doc.get_attribute(frame, "allow");
+            let allow_fs = rt.doc.get_attribute(frame, "allowfullscreen").is_some();
+            if !crate::fullscreen::iframe_attr_allows_same_origin(
+                allow_attr.as_deref(),
+                allow_fs,
+                "fullscreen",
+                &rt.base_url.web_origin(),
+            ) {
+                return false;
             }
         }
         match meta.parent_realm {
@@ -1526,6 +1518,34 @@ pub(crate) fn window_frame_count(rt: &JsRuntime, win_obj: ObjId) -> usize {
         return 0;
     }
     connected_iframes_in(&rt.doc, meta.document_root).len()
+}
+
+pub(crate) fn named_iframe_for_realm(rt: &JsRuntime, realm: RealmId, name: &str) -> Option<NodeId> {
+    if name.is_empty() {
+        return None;
+    }
+    let meta = rt.realms.meta(realm)?;
+    if !meta.active {
+        return None;
+    }
+    for nid in connected_iframes_in(&rt.doc, meta.document_root) {
+        if rt
+            .doc
+            .as_element(nid)
+            .and_then(|e| e.get_attr("name"))
+            == Some(name)
+        {
+            return Some(nid);
+        }
+    }
+    None
+}
+
+pub(crate) fn window_has_named_frame(rt: &JsRuntime, win_obj: ObjId, name: &str) -> bool {
+    let Some(realm) = rt.realms.realm_for_global(win_obj) else {
+        return false;
+    };
+    named_iframe_for_realm(rt, realm, name).is_some()
 }
 
 /// Result of attempting to ensure an in-heap realm for a connected `<iframe>`.
@@ -2336,6 +2356,8 @@ fn create_child_realm(
     rt.init_realm_intrinsics();
 
     // Wire same-origin browsing context links.
+    let frame_name = rt.doc.get_attribute(frame, "name").unwrap_or_default();
+    rt.set_global("name", JsVal::str(frame_name));
     rt.set_global("parent", JsVal::Object(parent_global));
     rt.set_global("top", top_val);
     rt.set_global("frameElement", frame_el);
@@ -4209,15 +4231,23 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
             .unwrap_or(JsVal::Null);
         ran_any = true;
         rt.with_realm(msg.to_realm, |rt| {
-            let (kind, data) = if msg.data.allowed(rt) {
-                ("message", msg.data.restore(rt))
+            let (kind, data, adopted) = if msg.data.allowed(rt) {
+                let adopted: Vec<ObjId> = msg
+                    .ports
+                    .into_iter()
+                    .map(|tp| crate::channels::adopt_port(rt, tp))
+                    .collect();
+                let data = msg.data.restore_with_ports(rt, &adopted);
+                ("message", data, adopted)
             } else {
-                ("messageerror", JsVal::Null)
+                ("messageerror", JsVal::Null, Vec::new())
             };
             let ev = crate::events::create(rt, kind, true);
             rt.set_prop_raw(ev, "source", from_win);
             rt.set_prop_raw(ev, "origin", JsVal::str(msg.origin));
             rt.set_prop_raw(ev, "data", data);
+            let ports_arr = rt.alloc_array(adopted.into_iter().map(JsVal::Object).collect());
+            rt.set_prop_raw(ev, "ports", JsVal::Object(ports_arr));
             rt.set_prop_raw(ev, "isTrusted", JsVal::Bool(true));
             rt.step_budget = rt.task_budget();
             let target = rt.global_obj;

@@ -143,11 +143,11 @@ fn cross_origin_frame_has_its_own_pixels_input_messages_and_no_dom_access() {
             r#"<!doctype html>
     <body style="margin:0;background:#18ae72"><input id="inside" style="width:160px;height:30px">
     <script>
-      var privateValue = 7;
-      if(typeof parent.receiveValue==='function') parent.receiveValue(1);
+      var privateValue = 7, blocked = false;
+      try { if(typeof parent.receiveValue==='function') parent.receiveValue(1); } catch(e) { blocked = (e.name === 'SecurityError'); }
       document.getElementById('inside').oninput=function(){parent.postMessage({typed:this.value},'*');};
       window.onmessage=e=>{parent.postMessage({reply:e.data.q},e.origin);};
-      parent.postMessage({ready:true},'*');
+      parent.postMessage({ready:true, blocked:blocked},'*');
     </script>"#,
         )
     });
@@ -155,11 +155,11 @@ fn cross_origin_frame_has_its_own_pixels_input_messages_and_no_dom_access() {
         r#"<!doctype html><iframe style="width:320px;height:150px;border:0" id="frame" src="{other}/child"></iframe>
         <script>
            function receiveValue(data) {{ received += data; }}
-           let frame=document.getElementById('frame'), ready=false, typed='', reply='', received=0;
+           let frame=document.getElementById('frame'), ready=false, blocked=false, typed='', reply='', received=0;
            window.addEventListener('message',e=>{{
               if(e.origin!=='{other}'||e.source!==frame.contentWindow)return;
               received++;
-              if(e.data.ready) ready=true;
+              if(e.data.ready) {{ ready=true; blocked=!!e.data.blocked; }}
               if(e.data.typed) typed=e.data.typed;
               if(e.data.reply) reply=e.data.reply;
            }});
@@ -169,7 +169,7 @@ fn cross_origin_frame_has_its_own_pixels_input_messages_and_no_dom_access() {
     root.join().unwrap();
     child.join().unwrap();
     assert_eq!(p.app.cur_tab().embedded_tabs().count(), 0);
-    assert_eq!(p.eval("ready && typeof privateValue==='undefined' && frame.contentDocument===null && !frame.contentWindow.document"),"true");
+    assert_eq!(p.eval("ready && blocked && typeof privateValue==='undefined' && frame.contentDocument===null && (()=>{try{void frame.contentWindow.document;return false}catch(e){return e.name==='SecurityError'}})()"),"true");
     assert_eq!(p.app.storage.history.len(), 1);
     let (x, y) = p.point(80., 75.);
     let pixels = &p.app.painter.pixels;
@@ -439,7 +439,7 @@ fn replaced_and_opaque_frames_do_not_reuse_live_references() {
     p.tick();
     assert_eq!(p.app.cur_tab().embedded_tabs().count(), 0);
     assert_eq!(
-        p.eval("frame.contentDocument===null && !frame.contentWindow.document && !oldWindow.document && calls===6"),
+        p.eval("frame.contentDocument===null && (()=>{try{void frame.contentWindow.document;return false}catch(e){return e.name==='SecurityError'}})() && !oldWindow.document && calls===6"),
         "true"
     );
 }

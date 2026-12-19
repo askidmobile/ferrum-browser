@@ -75,7 +75,7 @@ enum PendingScript {
 enum ReadyScript {
     PreParsed(Result<ferrum_js::PreParsedScript, String>),
     Source(String),
-    Failed,
+    Failed(Option<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -403,8 +403,10 @@ pub struct Tab {
     active_downloads: usize,
     queue: VecDeque<(HttpRequest, NetResourceKind)>,
     pub nav_generation: u64,
+    pub(super) doc_committed_gen: Option<u64>,
     fetch_generation: u64,
     allow_fullscreen: bool,
+    pub(super) permissions_policy: ferrum_js::fullscreen::PermissionsPolicy,
     navigation_started: std::time::Instant,
     navigation_network: Option<(ferrum_net::NetworkTiming, u16)>,
     pub pending_requests: usize,
@@ -562,8 +564,10 @@ impl Tab {
             active_downloads: 0,
             queue: VecDeque::new(),
             nav_generation: 0,
+            doc_committed_gen: None,
             fetch_generation: 0,
             allow_fullscreen: true,
+            permissions_policy: Default::default(),
             navigation_started: std::time::Instant::now(),
             navigation_network: None,
             pending_requests: 0,
@@ -1190,6 +1194,7 @@ impl Tab {
         storage.flush_local_storage();
 
         self.nav_generation = self.nav_generation.wrapping_add(1);
+        self.doc_committed_gen = None;
         self.fetch_generation = self.fetch_generation.wrapping_add(1);
         self.pending_requests = 0;
         self.pending_css_requests = 0;
@@ -1252,6 +1257,7 @@ impl Tab {
         self.csp = None;
         self.cross_origin_isolated = false;
         self.allow_fullscreen = true;
+        self.permissions_policy = Default::default();
         req.referrer_policy.get_or_insert(self.http.referrer_policy);
         self.http.referrer_policy = ferrum_net::ReferrerPolicy::default();
         if self.frames.context.is_none() {
@@ -2098,6 +2104,7 @@ impl Tab {
         let mut external_css = Vec::new();
         let mut preloads: Vec<(NodeId, Url, PreloadAs)> = Vec::new();
         let mut scripts = Vec::new();
+        let mut blocked_script_warnings: Vec<String> = Vec::new();
         let mut image_urls: Vec<(String, Url)> = Vec::new();
         let mut sprite_requests = Vec::new();
         let mut image_nodes = Vec::new();
@@ -2179,6 +2186,10 @@ impl Tab {
                                     .unwrap_or(true);
                                 if allowed {
                                     scripts.push((nid, Some(u), String::new(), is_async, is_defer, style_order));
+                                } else {
+                                    blocked_script_warnings.push(format!(
+                                        "Blocked script by Content-Security-Policy: {u}"
+                                    ));
                                 }
                             }
                         } else {
@@ -2189,6 +2200,10 @@ impl Tab {
                                 .unwrap_or(true);
                             if allowed && !code.trim().is_empty() {
                                 scripts.push((nid, None, code, is_async && stype == "module", false, style_order));
+                            } else if !allowed && !code.trim().is_empty() {
+                                blocked_script_warnings.push(String::from(
+                                    "Blocked inline script by Content-Security-Policy",
+                                ));
                             }
                         }
                     }
@@ -2369,14 +2384,44 @@ impl Tab {
         rt.initialize_reduced_motion(self.reduced_motion);
         rt.set_languages(self.language.navigator_languages());
         rt.csp = csp;
+        for warning in blocked_script_warnings {
+            if rt.console.len() < 512 {
+                rt.console.push(ConsoleEntry {
+                    level: LogLevel::Warn,
+                    text: warning,
+                });
+            }
+        }
         rt.scripting_enabled = self.js_enabled;
         rt.document_base_url = self.resolve_base_url.clone();
         self.initialize_history(&mut rt);
         if !self.frames.is_visual_mirror
             && let Some(context) = &self.frames.context
         {
-            ferrum_js::frames::embedded(&mut rt, context.policy.ancestors.len(), context.opaque, context.no_forms);
+            ferrum_js::frames::embedded(
+                &mut rt,
+                context.policy.ancestors.len(),
+                context.opaque,
+                context.no_forms,
+                &context.frame_name,
+            );
             ferrum_js::frames::link_parent(&mut rt, &self.frames.parent);
+            let same_origin_parent = !context.opaque
+                && matches!(final_url.scheme.as_str(), "http" | "https")
+                && context
+                    .policy
+                    .ancestors
+                    .last()
+                    .is_some_and(|p| p.same_origin(&final_url));
+            ferrum_js::frames::sync_remote_state(
+                &mut rt,
+                context.initial_parent_frames.clone(),
+                context.initial_top_frames.clone(),
+                same_origin_parent,
+                same_origin_parent
+                    .then(|| context.initial_frame_element.clone())
+                    .flatten(),
+            );
         }
         if !opaque_frame {
             rt.connect_storage(&storage.origin_storage, &self.session_storage, top);
@@ -2527,6 +2572,7 @@ impl Tab {
 
         rt.view.svg_sprites = Rc::clone(&self.svg_sprites);
         self.js = Some(rt);
+        self.doc_committed_gen = Some(self.nav_generation);
 
         // Concurrent subresource fetches (respecting SameSite cookie policy via `subresource_get`)
         for req in sprite_requests {
@@ -2746,6 +2792,7 @@ impl Tab {
                     {
                         self.frames.denied = true;
                         self.js = None;
+                        self.doc_committed_gen = None;
                         self.needs_repaint = true;
                         continue;
                     }
@@ -2755,14 +2802,33 @@ impl Tab {
                     self.navigation_network = Some((resp.timing, resp.status));
                     self.loaded_from_cache = resp.from_cache;
                     let final_url = resp.final_url.clone();
-                    self.allow_fullscreen = resp.headers.iter()
-                        .filter(|(k,_)|k.eq_ignore_ascii_case("Permissions-Policy"))
-                        .all(|(_,v)|ferrum_js::fullscreen::allowed_by_header(v,&final_url));
+                    let doc_origin = final_url.web_origin();
+                    let mut policy = if let Some(ctx) = &self.frames.context {
+                        ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
+                            &ctx.parent_permissions,
+                            &ctx.parent_origin,
+                            ctx.container_allow.as_deref(),
+                            ctx.container_allow_fullscreen,
+                            ctx.src_origin.as_deref(),
+                            &doc_origin,
+                            ctx.opaque,
+                        )
+                    } else {
+                        ferrum_js::fullscreen::PermissionsPolicy::default()
+                    };
+                    for (_, v) in resp
+                        .headers
+                        .iter()
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("Permissions-Policy"))
+                    {
+                        policy.apply_header(v);
+                    }
+                    self.allow_fullscreen = policy.allows_self("fullscreen", &doc_origin);
                     self.http.embedder_policy = ferrum_net::EmbedderPolicy::from_response(&resp);
                     self.cross_origin_isolated = self.frames.context.is_none()
                         && resp.requests_isolated_group()
-                        && resp.headers.iter().filter(|(k,_)|k.eq_ignore_ascii_case("Permissions-Policy"))
-                            .all(|(_,v)|ferrum_js::fullscreen::feature_allowed(v,&final_url,"cross-origin-isolated"));
+                        && policy.allows_self("cross-origin-isolated", &doc_origin);
+                    self.permissions_policy = policy;
                     self.http.referrer_policy = resp.header("referrer-policy")
                         .and_then(ferrum_net::ReferrerPolicy::parse)
                         .unwrap_or_default();
@@ -2840,6 +2906,7 @@ impl Tab {
                     if self.frames.context.is_some() {
                         self.frames.denied = true;
                         self.js = None;
+                        self.doc_committed_gen = None;
                         self.needs_repaint = true;
                         continue;
                     }
@@ -2962,12 +3029,28 @@ impl Tab {
                                     None => ReadyScript::Source(resp.text()),
                                 }
                             } else {
-                                ReadyScript::Failed
+                                let detail = if (400..600).contains(&resp.status) {
+                                    format!(
+                                        "Failed to load script (HTTP {}): {}",
+                                        resp.status, resp.final_url
+                                    )
+                                } else {
+                                    format!(
+                                        "Blocked script response (HTTP {}, MIME '{}'): {}",
+                                        resp.status,
+                                        resp.content_type().unwrap_or(""),
+                                        resp.final_url
+                                    )
+                                };
+                                ReadyScript::Failed(Some(detail))
                             }
                         }
                         Err(err) => {
                             self.record_failed_net_log(&msg.req_method, &msg.req_url, &err);
-                            ReadyScript::Failed
+                            ReadyScript::Failed(Some(format!(
+                                "Failed to load script ({err}): {}",
+                                msg.req_url
+                            )))
                         }
                     };
                     if self.js_enabled {
@@ -4641,7 +4724,15 @@ impl Tab {
                     );
                 }
             }
-            ReadyScript::Failed => {
+            ReadyScript::Failed(reason) => {
+                if let Some(text) = reason
+                    && js.console.len() < 512
+                {
+                    js.console.push(ConsoleEntry {
+                        level: LogLevel::Warn,
+                        text,
+                    });
+                }
                 let _ = dispatch_dom_event(
                     js,
                     Some(nid),
@@ -4707,7 +4798,10 @@ impl Tab {
                     ran_any = true;
                 }
                 PendingScript::External { seq, nid } => {
-                    let ready = self.scripts_ready.remove(&seq).unwrap_or(ReadyScript::Failed);
+                    let ready = self
+                        .scripts_ready
+                        .remove(&seq)
+                        .unwrap_or(ReadyScript::Failed(None));
                     Self::run_external_script(js, nid, ready);
                     ran_any = true;
                 }
@@ -4751,7 +4845,10 @@ impl Tab {
                     break;
                 }
                 let (seq, nid) = self.defer_scripts.pop_front().unwrap();
-                let ready = self.scripts_ready.remove(&seq).unwrap_or(ReadyScript::Failed);
+                let ready = self
+                    .scripts_ready
+                    .remove(&seq)
+                    .unwrap_or(ReadyScript::Failed(None));
                 Self::run_external_script(js, nid, ready);
                 ran_any = true;
             }
@@ -4788,7 +4885,7 @@ impl Tab {
                     let ready = self
                         .scripts_ready
                         .remove(&seq)
-                        .unwrap_or(ReadyScript::Failed);
+                        .unwrap_or(ReadyScript::Failed(None));
                     Self::run_external_script(js, nid, ready);
                     ran_any = true;
                     progressed = true;

@@ -55,6 +55,7 @@ enum Node {
     WasmMemory(usize, u32),
     WasmModule(usize),
     CryptoKey(crate::webcrypto::SerializedCryptoKey),
+    TransferredPort(usize),
 }
 impl Value {
     fn decode(&self, ids: &[ObjId]) -> JsVal {
@@ -79,6 +80,7 @@ struct Encoder {
     buffers: Vec<BufferData>,
     shared: HashMap<usize, (Arc<SharedBlock>, Option<usize>)>,
     modules: Vec<Arc<ferrum_wasm::WasmModule>>,
+    port_indices: HashMap<ObjId, usize>,
     remaining: usize,
 }
 fn invalid(rt: &mut JsRuntime) -> JsVal {
@@ -304,6 +306,13 @@ impl Encoder {
                 self.account(rt, data.byte_size() + 64)?;
                 Node::CryptoKey(crate::webcrypto::SerializedCryptoKey::from_key(&data))
             }
+            ObjectKind::MessagePort(_) => {
+                if let Some(&idx) = self.port_indices.get(&id) {
+                    Node::TransferredPort(idx)
+                } else {
+                    return Err(invalid(rt));
+                }
+            }
             ObjectKind::Boxed(
                 v @ (JsVal::Str(_) | JsVal::Number(_) | JsVal::Bool(_) | JsVal::BigInt(_)),
             ) => Node::Boxed(self.value(rt, &v)?),
@@ -313,16 +322,18 @@ impl Encoder {
 }
 impl Snapshot {
     pub fn capture(rt: &mut JsRuntime, value: &JsVal, limit: usize) -> Result<Self, JsVal> {
-        Self::capture_for(rt, value, limit, false)
+        Self::capture_for(rt, value, limit, false, HashMap::new())
     }
     fn capture_for(
         rt: &mut JsRuntime,
         value: &JsVal,
         limit: usize,
         allow_shared: bool,
+        port_indices: HashMap<ObjId, usize>,
     ) -> Result<Self, JsVal> {
         let mut encoder = Encoder {
             allow_shared,
+            port_indices,
             remaining: limit,
             ..Default::default()
         };
@@ -349,6 +360,9 @@ impl Snapshot {
             })
     }
     pub fn restore(&self, rt: &mut JsRuntime) -> JsVal {
+        self.restore_with_ports(rt, &[])
+    }
+    pub(crate) fn restore_with_ports(&self, rt: &mut JsRuntime, ports: &[ObjId]) -> JsVal {
         if !self.allowed(rt) {
             return JsVal::Undefined;
         }
@@ -458,6 +472,12 @@ impl Snapshot {
                     };
                     crate::webcrypto::alloc_crypto_key(rt, key)
                 }
+                Node::TransferredPort(idx) => {
+                    let Some(&pid) = ports.get(*idx) else {
+                        return JsVal::Undefined;
+                    };
+                    pid
+                }
             };
             ids.push(id);
         }
@@ -531,8 +551,18 @@ pub(crate) fn clone_value(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Resul
         return Err(rt.throw_str("TypeError: Expected a value to clone"));
     };
     let (snapshot, transfers) = prepare(rt, value, args.get(1), false, 64 * 1024 * 1024)?;
-    detach(rt, transfers);
-    Ok(snapshot.restore(rt))
+    let transferred_ports = commit_transfer(rt, transfers);
+    let adopted: Vec<ObjId> = transferred_ports
+        .into_iter()
+        .map(|tp| crate::channels::adopt_port(rt, tp))
+        .collect();
+    Ok(snapshot.restore_with_ports(rt, &adopted))
+}
+
+#[derive(Default)]
+pub(crate) struct PreparedTransfer {
+    pub(crate) buffers: Vec<ObjId>,
+    pub(crate) ports: Vec<ObjId>,
 }
 
 // postMessage accepts both a sequence and an options dictionary. Keep
@@ -543,8 +573,11 @@ pub(crate) fn prepare(
     options: Option<&JsVal>,
     sequence: bool,
     limit: usize,
-) -> Result<(Snapshot, Vec<ObjId>), JsVal> {
-    let mut transfers = std::collections::HashSet::new();
+) -> Result<(Snapshot, PreparedTransfer), JsVal> {
+    let mut seen = std::collections::HashSet::new();
+    let mut buffers = Vec::new();
+    let mut ports = Vec::new();
+    let mut port_indices = HashMap::new();
     if let Some(opts @ JsVal::Object(_)) = options {
         let list = if sequence
             && !matches!(
@@ -563,22 +596,43 @@ pub(crate) fn prepare(
                 let JsVal::Object(id) = entry else {
                     return Err(rt.throw_str("TypeError: expected transferable object"));
                 };
-                if !rt.transferable(id) || !transfers.insert(id) {
+                if !seen.insert(id) {
+                    return Err(invalid(rt));
+                }
+                if rt.transferable(id) {
+                    buffers.push(id);
+                } else if crate::channels::is_transferable_port(rt, id) {
+                    let idx = ports.len();
+                    ports.push(id);
+                    port_indices.insert(id, idx);
+                } else {
                     return Err(invalid(rt));
                 }
             }
         }
     }
-    let snapshot = Snapshot::capture_for(rt, value, limit, true)?;
-    // A getter in the graph may itself transfer a buffer. Revalidate all
+    let snapshot = Snapshot::capture_for(rt, value, limit, true, port_indices)?;
+    // A getter in the graph may itself transfer a buffer or port. Revalidate all
     // entries before detaching any to avoid a partial transfer.
-    if transfers.iter().any(|id| !rt.transferable(*id)) {
+    if buffers.iter().any(|&id| !rt.transferable(id))
+        || ports
+            .iter()
+            .any(|&id| !crate::channels::is_transferable_port(rt, id))
+    {
         return Err(invalid(rt));
     }
-    Ok((snapshot, transfers.into_iter().collect()))
+    Ok((snapshot, PreparedTransfer { buffers, ports }))
 }
-pub(crate) fn detach(rt: &mut JsRuntime, transfers: Vec<ObjId>) {
-    for id in transfers {
+pub(crate) fn commit_transfer(
+    rt: &mut JsRuntime,
+    transfer: PreparedTransfer,
+) -> Vec<crate::channels::TransferredPort> {
+    for id in transfer.buffers {
         rt.take_buffer(id);
     }
+    transfer
+        .ports
+        .into_iter()
+        .map(|id| crate::channels::transfer_port(rt, id))
+        .collect()
 }

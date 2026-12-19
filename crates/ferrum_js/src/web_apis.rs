@@ -2725,6 +2725,39 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         }
         rt.dom_mutated = true;
     }
+    fn insert_main_write(rt: &mut JsRuntime, html: &str) {
+        if html.is_empty() {
+            return;
+        }
+        let frag = ferrum_html::parse_fragment(html, Namespace::Html);
+        let insert_target = rt.current_script.and_then(|sid| {
+            rt.doc
+                .nodes
+                .get(sid.0)
+                .and_then(|n| n.parent.map(|p| (p, n.next_sibling)))
+        });
+        let mut inserted = Vec::new();
+        for c in frag.children(frag.root()) {
+            let imp = rt.doc.import_subtree(&frag, c);
+            if let Some((parent, after_ref)) = insert_target {
+                rt.doc.insert_before(parent, imp, after_ref);
+            } else {
+                let target = rt.doc.body().unwrap_or_else(|| rt.doc.root());
+                rt.doc.append_child(target, imp);
+            }
+            inserted.push(imp);
+        }
+        for imp in inserted {
+            for nid in std::iter::once(imp).chain(rt.doc.descendant_ids(imp)) {
+                if is_html_script(rt, nid) {
+                    rt.created_scripts.insert(nid);
+                }
+            }
+            crate::components::upgrade_tree(rt, imp);
+            process_connected_nodes(rt, imp);
+        }
+        rt.dom_mutated = true;
+    }
     rt.set_native_method(doc_obj, "write", |rt, this, args| {
         let doc_nid = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.current_doc_root());
         let html = crate::trusted::document_write(rt,args,"Document write")?;
@@ -2743,25 +2776,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             rt.dom_mutated = true;
             return Ok(JsVal::Undefined);
         }
-        if !html.is_empty() {
-            let frag = ferrum_html::parse_fragment(&html, Namespace::Html);
-            let insert_target = rt.current_script.and_then(|sid| {
-                rt.doc
-                    .nodes
-                    .get(sid.0)
-                    .and_then(|n| n.parent.map(|p| (p, n.next_sibling)))
-            });
-            for c in frag.children(frag.root()) {
-                let imp = rt.doc.import_subtree(&frag, c);
-                if let Some((parent, after_ref)) = insert_target {
-                    rt.doc.insert_before(parent, imp, after_ref);
-                } else {
-                    let target = rt.doc.body().unwrap_or_else(|| rt.doc.root());
-                    rt.doc.append_child(target, imp);
-                }
-            }
-            rt.dom_mutated = true;
-        }
+        insert_main_write(rt, &html);
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(doc_obj, "writeln", |rt, this, args| {
@@ -2783,13 +2798,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             rt.dom_mutated = true;
             return Ok(JsVal::Undefined);
         }
-        let frag = ferrum_html::parse_fragment(&html, Namespace::Html);
-        let target = rt.doc.body().unwrap_or_else(|| rt.doc.root());
-        for c in frag.children(frag.root()) {
-            let imp = rt.doc.import_subtree(&frag, c);
-            rt.doc.append_child(target, imp);
-        }
-        rt.dom_mutated = true;
+        insert_main_write(rt, &html);
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(doc_obj, "open", |rt, this, _| {
@@ -2943,6 +2952,13 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     rt.set_global("NodeFilter", JsVal::Object(nf));
 
     // `document.implementation` (`createDocument`, `createDocumentType`, `createHTMLDocument`)
+    let impl_obj = create_dom_implementation(rt);
+    rt.set_prop_raw(doc_obj, "implementation", JsVal::Object(impl_obj));
+
+    rt.set_global("document", JsVal::Object(doc_obj));
+}
+
+fn create_dom_implementation(rt: &mut JsRuntime) -> ObjId {
     let impl_obj = rt.alloc_plain_obj();
     rt.set_native_method(impl_obj, "hasFeature", |_, _, _| Ok(JsVal::Bool(true)));
     rt.set_native_method(impl_obj, "createDocumentType", |rt, _, args| {
@@ -3002,9 +3018,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         }
         Ok(wrapped)
     });
-    rt.set_prop_raw(doc_obj, "implementation", JsVal::Object(impl_obj));
-
-    rt.set_global("document", JsVal::Object(doc_obj));
+    impl_obj
 }
 
 fn is_valid_dom_tag_name(name: &str) -> bool {
@@ -3615,7 +3629,15 @@ fn prepare_created_script(rt: &mut JsRuntime, nid: NodeId) {
         let nonce = rt.doc.get_attribute(nid, "nonce");
         rt.with_realm(target_realm, |rt| {
             let Ok(code) = crate::trusted::prepare(rt, nid, code) else { return };
-            if rt.csp.as_ref().is_some_and(|p| !p.allows_script_source(nonce.as_deref(), &code)) { return; }
+            if rt.csp.as_ref().is_some_and(|p| !p.allows_script_source(nonce.as_deref(), &code)) {
+                if rt.console.len() < 512 {
+                    rt.console.push(crate::ConsoleEntry {
+                        level: crate::LogLevel::Warn,
+                        text: String::from("Blocked inline script by Content-Security-Policy"),
+                    });
+                }
+                return;
+            }
             let previous = rt.current_script.replace(nid);
             let _ = rt.eval_script(&code);
             rt.current_script = previous;
@@ -3998,6 +4020,10 @@ pub(crate) fn wrap_sub_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
     if !rt.heap[obj.0].props.contains_key("contentType") {
         rt.set_prop_raw(obj, "contentType", JsVal::str("text/html"));
     }
+    if !rt.heap[obj.0].props.contains_key("implementation") {
+        let impl_obj = create_dom_implementation(rt);
+        rt.set_prop_raw(obj, "implementation", JsVal::Object(impl_obj));
+    }
     if rt.heap[obj.0].props.contains_key("defaultView"){return JsVal::Object(obj);}
     let view=if rt.doc.inert_owner(doc_id){JsVal::Null}else{JsVal::Object(rt.global_obj)};
     rt.set_prop_raw(obj, "defaultView",view);
@@ -4159,6 +4185,7 @@ fn reflected_attribute(rt:&JsRuntime,nid:NodeId,key:&str)->Option<&'static str>{
         "charset" if matches!(tag,"script"|"a"|"link") => Some("charset"),
         "referrerPolicy" if matches!(tag,"a"|"area"|"img"|"iframe"|"link"|"script") => Some("referrerpolicy"),
         "srcdoc" if tag=="iframe"=>Some("srcdoc"),
+        "allow" if tag=="iframe"=>Some("allow"),
         "srcset" if matches!(tag,"img"|"source") => Some("srcset"),
         "sizes" if matches!(tag,"img"|"source"|"link") => Some("sizes"),
         "loading" if matches!(tag,"img"|"iframe") => Some("loading"),
@@ -4181,6 +4208,114 @@ fn element_rect(rt: &mut JsRuntime, node: NodeId) -> Option<(f32, f32, f32, f32)
     }
     rt.flush_element_layout(node);
     crate::view::rect(rt, node)
+}
+
+/// Fast side-effect-free check for tag-appropriate synthetic DOM IDL properties
+/// not defined on JS prototype objects, used by `in` and WHATWG HTML §8.1.7.1
+/// `with` scopes on `Document`, `HTMLFormElement`, and `Element`.
+pub(crate) fn has_dom_node_prop(rt: &JsRuntime, nid: NodeId, key: &str) -> bool {
+    if key.is_empty() || key.starts_with("@@") {
+        return false;
+    }
+    match &rt.doc.nodes[nid.0].kind {
+        NodeKind::Document => matches!(
+            key,
+            "hidden"
+                | "visibilityState"
+                | "location"
+                | "currentScript"
+                | "documentElement"
+                | "scrollingElement"
+                | "body"
+                | "activeElement"
+                | "head"
+                | "title"
+                | "forms"
+                | "scripts"
+                | "images"
+                | "all"
+                | "links"
+                | "styleSheets"
+                | "cookie"
+                | "URL"
+                | "documentURI"
+        ),
+        NodeKind::Element(el) => {
+            if reflected_attribute(rt, nid, key).is_some() {
+                return true;
+            }
+            let tag = el.tag_name.as_str();
+            if tag == "form" {
+                if matches!(
+                    key,
+                    "elements" | "length" | "action" | "method" | "noValidate" | "name" | "target"
+                ) {
+                    return true;
+                }
+                if crate::forms::has_named_control(&rt.doc, nid, key) {
+                    return true;
+                }
+            }
+            match key {
+                "title" | "lang" | "dir" | "hidden" | "style" | "dataset" | "nonce" => {
+                    el.namespace == Namespace::Html
+                }
+                "value" => matches!(
+                    tag,
+                    "input" | "textarea" | "select" | "option" | "button" | "li" | "meter" | "progress" | "param" | "data"
+                ),
+                "checked" | "files" | "valueAsNumber" => tag == "input",
+                "disabled" => matches!(
+                    tag,
+                    "button" | "fieldset" | "input" | "optgroup" | "option" | "select" | "textarea" | "link" | "style"
+                ),
+                "readOnly" | "required" | "placeholder" | "maxLength" | "minLength"
+                | "selectionStart" | "selectionEnd" | "selectionDirection" | "textLength" => {
+                    matches!(tag, "input" | "textarea")
+                }
+                "multiple" => matches!(tag, "input" | "select"),
+                "options" => matches!(tag, "select" | "datalist"),
+                "selectedIndex" | "selectedOptions" => tag == "select",
+                "selected" | "defaultSelected" => tag == "option",
+                "form" => matches!(
+                    tag,
+                    "input" | "select" | "button" | "textarea" | "fieldset" | "object" | "output" | "label"
+                ),
+                "formNoValidate" => matches!(tag, "input" | "button"),
+                "type" => matches!(
+                    tag,
+                    "a" | "button" | "embed" | "input" | "link" | "object" | "ol" | "script" | "source" | "style" | "ul"
+                ),
+                "name" => matches!(
+                    tag,
+                    "a" | "button" | "fieldset" | "form" | "iframe" | "input" | "map" | "meta" | "object" | "output" | "param" | "select" | "slot" | "textarea"
+                ),
+                "href" => matches!(tag, "a" | "area" | "base" | "link"),
+                "src" => matches!(
+                    tag,
+                    "audio" | "embed" | "iframe" | "img" | "input" | "script" | "source" | "track" | "video"
+                ),
+                "contentWindow" | "contentDocument" | "allowFullscreen" => tag == "iframe",
+                "htmlFor" => matches!(tag, "label" | "output"),
+                "httpEquiv" => tag == "meta",
+                "alt" => matches!(tag, "area" | "img" | "input"),
+                "sheet" => matches!(tag, "style" | "link"),
+                "content" => tag == "template",
+                "caption" | "tHead" | "tFoot" | "tBodies" => tag == "table",
+                "rows" => matches!(tag, "table" | "thead" | "tbody" | "tfoot"),
+                "cells" | "rowIndex" | "sectionRowIndex" => tag == "tr",
+                "length" => matches!(tag, "form" | "select"),
+                "validity" | "willValidate" | "validationMessage" => matches!(
+                    tag,
+                    "input" | "select" | "textarea" | "button" | "fieldset" | "object" | "output"
+                ),
+                _ => false,
+            }
+        }
+        NodeKind::Text(_) | NodeKind::Comment(_) => matches!(key, "data" | "length"),
+        NodeKind::Doctype { .. } => matches!(key, "name" | "publicId" | "systemId" | "internalSubset"),
+        NodeKind::DocumentFragment => false,
+    }
 }
 
 pub fn get_dom_node_prop(
@@ -4680,6 +4815,9 @@ pub fn get_dom_node_prop(
         "contentDocument" => {
             Some(Ok(iframe_content_document(rt, nid)))
         }
+        "allowFullscreen" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "iframe") => {
+            Some(Ok(JsVal::Bool(rt.doc.get_attribute(nid, "allowfullscreen").is_some())))
+        }
         "type" => {
             let tag = rt.doc.as_element(nid).map(|e| e.tag_name.as_str()).unwrap_or("");
             let raw = rt.doc.get_attribute(nid, "type");
@@ -5109,6 +5247,15 @@ pub fn set_dom_node_prop(
                 rt.doc.set_attribute(nid, "disabled", "");
             } else {
                 rt.doc.remove_attribute(nid, "disabled");
+            }
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "allowFullscreen" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "iframe") => {
+            if val.to_bool() {
+                rt.doc.set_attribute(nid, "allowfullscreen", "");
+            } else {
+                rt.doc.remove_attribute(nid, "allowfullscreen");
             }
             rt.dom_mutated = true;
             Ok(true)
