@@ -271,6 +271,8 @@ pub struct JsRuntime {
     pub(crate) web_storage:crate::storage::State,
     pub(crate) indexed:crate::indexed::State,
     pub(crate) streams:crate::streams::State,
+    pub(crate) web_audio: crate::web_apis::audio::State,
+    pub(crate) media_session: crate::web_apis::media_session::State,
     pub(crate) history: crate::history::Session,
     pub pending_navigation: Option<String>,
     pub pending_form: Option<ferrum_net::HttpRequest>,
@@ -607,6 +609,8 @@ impl JsRuntime {
             web_storage:Default::default(),
             indexed:Default::default(),
             streams:Default::default(),
+            web_audio: Default::default(),
+            media_session: Default::default(),
             history: Default::default(),
             pending_navigation: None,
             pending_form: None,
@@ -1604,6 +1608,8 @@ impl JsRuntime {
         self.channels.trace(self, |id| mark_obj(id, &mut obj_marked, &mut obj_work));
         self.realtime.trace(self, |id| mark_obj(id, &mut obj_marked, &mut obj_work));
         self.crypto_jobs.trace(|id| mark_obj(id, &mut obj_marked, &mut obj_work));
+        self.web_audio.trace(|id| mark_obj(id, &mut obj_marked, &mut obj_work));
+        self.media_session.trace(|id| mark_obj(id, &mut obj_marked, &mut obj_work));
         for id in self.events.roots().chain(self.trusted.roots()) {
             mark_obj(id, &mut obj_marked, &mut obj_work);
         }
@@ -1678,7 +1684,7 @@ impl JsRuntime {
         let mut edges = std::mem::take(&mut self.gc_edges);
         edges.clear();
         edges.resize(self.heap.len(), 0u8);
-        for id in self.events.owners().chain(self.trusted.owners()).chain(self.classes.owners()).chain(self.media.owners()).chain(self.continuations.keys().copied()).chain(self.async_arrays.keys().copied()).chain(self.requests.targets.keys().copied()) {
+        for id in self.events.owners().chain(self.trusted.owners()).chain(self.classes.owners()).chain(self.media.owners()).chain(self.web_audio.owners()).chain(self.media_session.owners()).chain(self.continuations.keys().copied()).chain(self.async_arrays.keys().copied()).chain(self.requests.targets.keys().copied()) {
             edges[id.0] |= EXTERNAL;
         }
         // Cached DOM views are observable through their owner even without
@@ -1813,7 +1819,7 @@ impl JsRuntime {
                     if let Some(x)=self.requests.xhr.get(&oid){
                         for child in x.edges(){mark_obj(child,&mut obj_marked,&mut obj_work)}
                     }
-                    for child in self.events.edges(oid).chain(self.trusted.edges(oid)).chain(self.media.edges(oid)) {
+                    for child in self.events.edges(oid).chain(self.trusted.edges(oid)).chain(self.media.edges(oid)).chain(self.media_session.edges(oid)).chain(self.web_audio.edges(oid)) {
                         mark_obj(child, &mut obj_marked, &mut obj_work);
                     }
                 }
@@ -2037,6 +2043,8 @@ impl JsRuntime {
         self.channels.sweep(&obj_marked);
         self.realtime.sweep(&obj_marked);
         self.media.sweep(&obj_marked);
+        self.web_audio.sweep(&obj_marked);
+        self.media_session.sweep(&obj_marked);
         self.queries.sweep(&obj_marked);
         self.free_objs.clear();
         self.cleanups.clear();
@@ -2874,6 +2882,7 @@ impl JsRuntime {
         dispatch!(crate::indexed::tick(self));
         dispatch!(crate::realtime::tick(self));
         dispatch!(crate::media::tick(self));
+        dispatch!(crate::web_apis::audio::tick(self));
         dispatch!(crate::webcrypto::tick(self));
         dispatch!(self.run_timers(now, frame_deadline));
         if self.page_visible {
@@ -2899,6 +2908,60 @@ impl JsRuntime {
         self.requests.busy() || self.modules.busy() || self.streams.consuming()
     }
 
+    /// Returns the remaining duration until the earliest pending JS timer fires,
+    /// or `None` if no timers are scheduled.
+    pub fn next_timer_delay(&self) -> Option<std::time::Duration> {
+        let min_fire_at = self
+            .timers
+            .values()
+            .map(|t| t.fire_at_ms)
+            .min_by(f64::total_cmp)?;
+        let rem_ms = min_fire_at - self.now_ms();
+        if !rem_ms.is_finite() || rem_ms <= 0.0 {
+            Some(std::time::Duration::ZERO)
+        } else {
+            let secs = (rem_ms / 1000.0).min(86_400.0 * 365.0);
+            Some(std::time::Duration::from_secs_f64(secs))
+        }
+    }
+
+    fn has_non_timer_active_work(&self) -> bool {
+        !self.reads.is_empty()
+            || !self.cleanups.is_empty()
+            || self.scheduling.busy()
+            || self.animations.busy()
+            || self.waiters_ready()
+            || self.workers.busy()
+            || self.channels.busy()
+            || self.indexed.busy()
+            || self.web_storage.busy()
+            || self.realtime.busy()
+            || self.media.busy()
+            || self.web_audio.busy()
+            || self.crypto_jobs.busy()
+            || !self.raf_queue.is_empty()
+            || self.pending_frame_count > 0
+            || self.timeline.busy()
+            || self.realms.any_timeline_busy()
+            || self.view.observers.pending()
+            || self.queries.pending(self)
+            || self.events.busy()
+            || self.realms.busy()
+            || self.has_pending_requests()
+            || !self.microtasks.is_empty()
+            || self.doc.mutations.busy()
+            || self.doc.pending_reactions()
+    }
+
+    /// Returns `true` when the runtime has active work that needs interactive
+    /// ticking (pending `fetch()`/`XHR`/module requests, animations, rAF,
+    /// media, observers, child realms, microtasks, or timers due within
+    /// `imminent_window`).
+    pub fn has_fast_active_work(&self, imminent_window: std::time::Duration) -> bool {
+        self.has_non_timer_active_work()
+            || self.next_timer_delay().is_some_and(|d| d <= imminent_window)
+    }
+
     /// Sets the initial host-controlled `prefers-reduced-motion` preference
     /// before document scripts execute and disables direct OS polling.
     pub fn initialize_reduced_motion(&mut self, reduced: bool) {
@@ -2921,8 +2984,7 @@ impl JsRuntime {
     }
 
     pub fn has_active_animations(&self) -> bool {
-        !self.reads.is_empty() || !self.cleanups.is_empty() || self.scheduling.busy() || self.animations.busy() || self.waiters_ready() || self.workers.busy() || self.channels.busy() || self.indexed.busy() || self.web_storage.busy() || self.realtime.busy() || self.media.busy() || self.crypto_jobs.busy() || !self.raf_queue.is_empty() || !self.timers.is_empty() || self.pending_frame_count > 0
-            || self.timeline.busy() || self.realms.any_timeline_busy() || self.view.observers.pending() || self.queries.pending(self) || self.events.busy() || self.realms.busy() || self.has_pending_requests() || !self.microtasks.is_empty() || self.doc.mutations.busy() || self.doc.pending_reactions()
+        self.has_non_timer_active_work() || !self.timers.is_empty()
     }
 
     fn flush_mutations(&mut self) {
@@ -2932,6 +2994,11 @@ impl JsRuntime {
     fn enqueue_microtask(&mut self, task: Microtask) {
         self.flush_mutations();
         self.microtasks.push_back(Job::Promise(task));
+    }
+
+    pub(crate) fn enqueue_callback_microtask(&mut self, callback: ObjId) {
+        self.flush_mutations();
+        self.microtasks.push_back(Job::Callback(callback));
     }
 
     /// Top-level native tasks get independent limits. DOM events dispatched

@@ -1028,6 +1028,7 @@ impl JsRuntime {
             let policy = self.realms.csp_for(realm, &self.csp).cloned();
             let http = self.http_client.clone();
             let tx = self.modules.tx.clone();
+            let waker = self.requests.net_waker.clone();
             let alive = Arc::downgrade(&self.modules.owner);
             let transfer = Transfer::new(&HttpRequest::subresource_get(url.clone(), &origin));
             let started = Instant::now();
@@ -1051,6 +1052,9 @@ impl JsRuntime {
                 move |response| {
                     let info = transfer.finish(&response, started);
                     let _ = tx.send((id, info, response));
+                    if let Some(wake) = &waker {
+                        wake();
+                    }
                 },
             );
         }

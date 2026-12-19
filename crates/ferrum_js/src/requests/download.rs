@@ -12,7 +12,10 @@ pub(super) struct Batch {
 }
 pub(super) type Inbox = Arc<Mutex<Batch>>;
 
-pub(super) fn attach(p: &mut Pending) -> ResponseReceiver {
+pub(super) fn attach(
+    p: &mut Pending,
+    waker: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> ResponseReceiver {
     let inbox = Inbox::default();
     p.incoming = Some(inbox.clone());
     let alive = Arc::downgrade(&p.alive);
@@ -20,21 +23,37 @@ pub(super) fn attach(p: &mut Pending) -> ResponseReceiver {
         if alive.upgrade().is_none() {
             return false;
         }
-        let mut q = inbox.lock().unwrap_or_else(|e| e.into_inner());
-        match part {
-            ResponsePart::Uploaded(n) => q.uploaded = Some(n),
-            ResponsePart::Headers(r) => q.head = Some(r),
-            ResponsePart::Bytes(bytes) => {
-                // The transport bounds total decoded bytes. Coalesce adjacent
-                // small reads within one tick to bound queue overhead too.
-                if let Some(last) = q.chunks.back_mut()
-                    && last.len() + bytes.len() <= 64 * 1024
-                {
-                    last.extend_from_slice(&bytes)
-                } else if !bytes.is_empty() {
-                    q.chunks.push_back(bytes)
+        let notify = {
+            let mut q = inbox.lock().unwrap_or_else(|e| e.into_inner());
+            match part {
+                ResponsePart::Uploaded(n) => {
+                    q.uploaded = Some(n);
+                    true
+                }
+                ResponsePart::Headers(r) => {
+                    q.head = Some(r);
+                    true
+                }
+                ResponsePart::Bytes(bytes) => {
+                    // The transport bounds total decoded bytes. Coalesce adjacent
+                    // small reads within one tick to bound queue overhead too.
+                    if let Some(last) = q.chunks.back_mut()
+                        && last.len() + bytes.len() <= 64 * 1024
+                    {
+                        let had = !bytes.is_empty();
+                        last.extend_from_slice(&bytes);
+                        had
+                    } else if !bytes.is_empty() {
+                        q.chunks.push_back(bytes);
+                        true
+                    } else {
+                        false
+                    }
                 }
             }
+        };
+        if notify && let Some(wake) = &waker {
+            wake();
         }
         true
     })

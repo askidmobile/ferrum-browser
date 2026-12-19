@@ -661,6 +661,12 @@ impl Tab {
     }
 
     pub(super) fn set_net_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(js) = &mut self.js {
+            js.set_net_waker(Arc::clone(&waker));
+        }
+        for child in self.frames.child_tabs_mut() {
+            child.set_net_waker(Arc::clone(&waker));
+        }
         self.net_waker = Some(waker);
     }
 
@@ -840,7 +846,21 @@ impl Tab {
         self.js.as_ref().is_some_and(|js| js.has_playing_media())
     }
 
+    pub(super) fn has_pending_js_requests(&self) -> bool {
+        self.js.as_ref().is_some_and(JsRuntime::has_pending_requests)
+            || self.frames.child_tabs().any(Tab::has_pending_js_requests)
+    }
+
+    pub(super) fn next_js_timer_delay(&self) -> Option<std::time::Duration> {
+        let own = self.js.as_ref().and_then(JsRuntime::next_timer_delay);
+        self.frames
+            .child_tabs()
+            .filter_map(Tab::next_js_timer_delay)
+            .fold(own, |acc, d| Some(acc.map_or(d, |a| a.min(d))))
+    }
+
     pub(super) fn has_fast_active_work(&self) -> bool {
+        const IMMINENT_TIMER_WINDOW: std::time::Duration = std::time::Duration::from_millis(120);
         self.is_loading()
             || self.pending_preload_requests > 0
             || !self.pending_link_events.is_empty()
@@ -850,7 +870,9 @@ impl Tab {
             || !self.ordered_scripts.is_empty()
             || !self.defer_scripts.is_empty()
             || !self.dynamic_ordered_scripts.is_empty()
-            || self.js.as_ref().is_some_and(|js| js.has_active_animations())
+            || self.js.as_ref().is_some_and(|js| {
+                js.has_pending_requests() || js.has_fast_active_work(IMMINENT_TIMER_WINDOW)
+            })
             || self.frames.child_tabs().any(Tab::has_fast_active_work)
     }
 
@@ -2310,6 +2332,9 @@ impl Tab {
 
         let mut rt = JsRuntime::new_document(doc, final_url.clone(), self.http.clone(),
             self.cross_origin_isolated && self.frames.context.is_none());
+        if let Some(waker) = &self.net_waker {
+            rt.set_net_waker(Arc::clone(waker));
+        }
         rt.frames.host_managed = true;
         rt.set_gpu_video_overlay(self.gpu_video_overlay_enabled);
         rt.initialize_visibility(self.page_visible,self.page_focused);

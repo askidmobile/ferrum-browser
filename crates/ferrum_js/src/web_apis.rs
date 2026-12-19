@@ -6,8 +6,10 @@
 //! - WebGL 1.0 & WebGL 2.0 3D Programmable Shader Context (`WebGlContext`)
 //! - `WebAssembly` (`Module`, `Instance`, `Memory`, `Table`, `Global`, `instantiate`, `compile`)
 
+pub(crate) mod audio;
 pub(crate) mod bitmap;
 pub(crate) mod idl;
+pub(crate) mod media_session;
 pub(crate) mod selectors;
 
 use crate::value::*;
@@ -54,6 +56,7 @@ pub fn install_web_apis(rt: &mut JsRuntime) {
     install_dom_and_document(rt);
     crate::images::install(rt);
     crate::events::install(rt);
+    audio::install(rt);
     crate::media_query::install(rt);
     crate::media::install(rt);
     for (ctor_name, iface_name) in [
@@ -853,6 +856,66 @@ fn uadata_brand(rt: &JsRuntime, this: &JsVal) -> bool {
     matches!(this, JsVal::Object(id) if rt.dom_interfaces.get("@nav.userAgentData") == Some(id))
 }
 
+fn uadata_high_entropy(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    if !uadata_brand(rt, this) {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    }
+    let Some(hints_arg) = args.first() else {
+        return Err(rt.throw_str(
+            "TypeError: Failed to execute 'getHighEntropyValues' on 'NavigatorUAData': 1 argument required, but only 0 present.",
+        ));
+    };
+    if !matches!(hints_arg, JsVal::Object(_)) {
+        return Err(rt.throw_str(
+            "TypeError: Failed to execute 'getHighEntropyValues' on 'NavigatorUAData': parameter 1 is not an iterable object.",
+        ));
+    }
+    let hints = rt.collect_iterated_with(hints_arg, |rt, item| {
+        rt.checked_text(&item).map(|s| s.to_string())
+    })?;
+    let brands = ua_brands_array(rt);
+    let o = rt.alloc_plain_obj();
+    // Low-entropy values are always included per UA-CH §4.1.
+    rt.set_prop_raw(o, "brands", JsVal::Object(brands));
+    rt.set_prop_raw(o, "mobile", JsVal::Bool(false));
+    rt.set_prop_raw(o, "platform", JsVal::str("Windows"));
+    for hint in hints {
+        match hint.as_str() {
+            "architecture" if !rt.heap[o.0].props.contains_key("architecture") => {
+                rt.set_prop_raw(o, "architecture", JsVal::str("x86"));
+            }
+            "bitness" if !rt.heap[o.0].props.contains_key("bitness") => {
+                rt.set_prop_raw(o, "bitness", JsVal::str("64"));
+            }
+            "formFactors" if !rt.heap[o.0].props.contains_key("formFactors") => {
+                let forms = rt.alloc_array(vec![JsVal::str("Desktop")]);
+                rt.set_prop_raw(o, "formFactors", JsVal::Object(forms));
+            }
+            "fullVersionList" if !rt.heap[o.0].props.contains_key("fullVersionList") => {
+                let f1 = ua_brand(rt, "Chromium", "158.0.8127.108");
+                let f2 = ua_brand(rt, "Not.A/Brand", "24.0.0.0");
+                let f3 = ua_brand(rt, "Google Chrome", "158.0.8127.108");
+                let full = rt.alloc_array(vec![f1, f2, f3]);
+                rt.set_prop_raw(o, "fullVersionList", JsVal::Object(full));
+            }
+            "model" if !rt.heap[o.0].props.contains_key("model") => {
+                rt.set_prop_raw(o, "model", JsVal::str(""));
+            }
+            "platformVersion" if !rt.heap[o.0].props.contains_key("platformVersion") => {
+                rt.set_prop_raw(o, "platformVersion", JsVal::str("19.0.0"));
+            }
+            "uaFullVersion" if !rt.heap[o.0].props.contains_key("uaFullVersion") => {
+                rt.set_prop_raw(o, "uaFullVersion", JsVal::str("158.0.8127.108"));
+            }
+            "wow64" if !rt.heap[o.0].props.contains_key("wow64") => {
+                rt.set_prop_raw(o, "wow64", JsVal::Bool(false));
+            }
+            _ => {}
+        }
+    }
+    Ok(JsVal::Object(o))
+}
+
 fn navigator_brand(rt: &JsRuntime, this: &JsVal) -> bool {
     matches!(this, JsVal::Object(id) if rt.dom_interfaces.get("@nav.navigator") == Some(id))
 }
@@ -986,30 +1049,11 @@ fn install_navigator(rt: &mut JsRuntime) {
         }
         Ok(JsVal::str("Windows"))
     });
-    rt.set_native_method(uad_proto, "getHighEntropyValues", |rt, this, _| {
-        if !uadata_brand(rt, &this) {
-            let err = rt.throw_str("TypeError: Illegal invocation");
-            return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
+    rt.set_native_method(uad_proto, "getHighEntropyValues", |rt, this, args| {
+        match uadata_high_entropy(rt, &this, args) {
+            Ok(val) => Ok(resolved(rt, val)),
+            Err(err) => Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err)))),
         }
-        let f1 = ua_brand(rt, "Chromium", "158.0.8127.108");
-        let f2 = ua_brand(rt, "Not.A/Brand", "24.0.0.0");
-        let f3 = ua_brand(rt, "Google Chrome", "158.0.8127.108");
-        let full = rt.alloc_array(vec![f1, f2, f3]);
-        let brands = ua_brands_array(rt);
-        let forms = rt.alloc_array(vec![JsVal::str("Desktop")]);
-        let o = rt.alloc_plain_obj();
-        rt.set_prop_raw(o, "architecture", JsVal::str("x86"));
-        rt.set_prop_raw(o, "bitness", JsVal::str("64"));
-        rt.set_prop_raw(o, "brands", JsVal::Object(brands));
-        rt.set_prop_raw(o, "formFactors", JsVal::Object(forms));
-        rt.set_prop_raw(o, "fullVersionList", JsVal::Object(full));
-        rt.set_prop_raw(o, "mobile", JsVal::Bool(false));
-        rt.set_prop_raw(o, "model", JsVal::str(""));
-        rt.set_prop_raw(o, "platform", JsVal::str("Windows"));
-        rt.set_prop_raw(o, "platformVersion", JsVal::str("19.0.0"));
-        rt.set_prop_raw(o, "uaFullVersion", JsVal::str("158.0.8127.108"));
-        rt.set_prop_raw(o, "wow64", JsVal::Bool(false));
-        Ok(resolved(rt, JsVal::Object(o)))
     });
     rt.set_native_method(uad_proto, "toJSON", |rt, this, _| {
         if !uadata_brand(rt, &this) {
@@ -1104,22 +1148,10 @@ fn install_navigator(rt: &mut JsRuntime) {
     rt.set_prop_raw(conn, "type", JsVal::str("wifi"));
     event_target_stub(rt, conn);
     rt.set_prop_raw(nav, "connection", JsVal::Object(conn));
-    let mc = rt.alloc_plain_obj();
-    rt.set_native_method(mc, "decodingInfo", |rt, _, _| {
-        let o = rt.alloc_plain_obj();
-        rt.set_prop_raw(o, "supported", JsVal::Bool(true));
-        rt.set_prop_raw(o, "smooth", JsVal::Bool(true));
-        rt.set_prop_raw(o, "powerEfficient", JsVal::Bool(true));
-        Ok(resolved(rt, JsVal::Object(o)))
-    });
-    rt.set_native_method(mc, "encodingInfo", |rt, _, _| {
-        let o = rt.alloc_plain_obj();
-        rt.set_prop_raw(o, "supported", JsVal::Bool(true));
-        rt.set_prop_raw(o, "smooth", JsVal::Bool(true));
-        rt.set_prop_raw(o, "powerEfficient", JsVal::Bool(true));
-        Ok(resolved(rt, JsVal::Object(o)))
-    });
-    rt.set_prop_raw(nav, "mediaCapabilities", JsVal::Object(mc));
+    media_session::install_media_capabilities(rt, proto);
+    if !rt.workers.dedicated() {
+        media_session::install_media_session(rt, proto);
+    }
     let locks = rt.alloc_plain_obj();
     rt.set_native_method(locks, "request", |rt, _, args| {
         let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
@@ -1556,171 +1588,6 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
 
     crate::mutations::install(rt);
     crate::observers::install(rt);
-    // Web Audio API (`AudioContext` / `webkitAudioContext`)
-    let ac_proto = rt.alloc_plain_obj();
-    rt.set_native_method(ac_proto, "resume", |rt, this, _| {
-        if let JsVal::Object(oid) = this {
-            rt.set_prop_raw(oid, "state", JsVal::str("running"));
-        }
-        let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Undefined));
-        Ok(JsVal::Object(p))
-    });
-    rt.set_native_method(ac_proto, "suspend", |rt, this, _| {
-        if let JsVal::Object(oid) = this {
-            rt.set_prop_raw(oid, "state", JsVal::str("suspended"));
-        }
-        let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Undefined));
-        Ok(JsVal::Object(p))
-    });
-    rt.set_native_method(ac_proto, "close", |rt, this, _| {
-        if let JsVal::Object(oid) = this {
-            rt.set_prop_raw(oid, "state", JsVal::str("closed"));
-        }
-        let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Undefined));
-        Ok(JsVal::Object(p))
-    });
-    rt.set_native_method(ac_proto, "addEventListener", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(ac_proto, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
-    for m in [
-        "createGain",
-        "createAnalyser",
-        "createBufferSource",
-        "createMediaStreamSource",
-        "createMediaElementSource",
-        "createOscillator",
-        "createBiquadFilter",
-        "createDynamicsCompressor",
-        "createScriptProcessor",
-    ] {
-        rt.set_native_method(ac_proto, m, |rt, _, _| {
-            let node = rt.alloc_plain_obj();
-            rt.set_native_method(node, "connect", |_, _, args| {
-                Ok(args.first().cloned().unwrap_or(JsVal::Undefined))
-            });
-            rt.set_native_method(node, "disconnect", |_, _, _| Ok(JsVal::Undefined));
-            rt.set_native_method(node, "start", |_, _, _| Ok(JsVal::Undefined));
-            rt.set_native_method(node, "stop", |_, _, _| Ok(JsVal::Undefined));
-            rt.set_native_method(node, "addEventListener", |_, _, _| Ok(JsVal::Undefined));
-            rt.set_native_method(node, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
-            let mk_param = |rt: &mut JsRuntime, value: f64| {
-                let param = rt.alloc_plain_obj();
-                rt.set_prop_raw(param, "value", JsVal::Number(value));
-                rt.set_prop_raw(param, "defaultValue", JsVal::Number(value));
-                rt.set_prop_raw(param, "minValue", JsVal::Number(-3.4028235e38));
-                rt.set_prop_raw(param, "maxValue", JsVal::Number(3.4028235e38));
-                for name in [
-                    "setValueAtTime",
-                    "linearRampToValueAtTime",
-                    "exponentialRampToValueAtTime",
-                    "setTargetAtTime",
-                    "setValueCurveAtTime",
-                    "cancelScheduledValues",
-                    "cancelAndHoldAtTime",
-                ] {
-                    rt.set_native_method(param, name, |_, _, _| Ok(JsVal::Undefined));
-                }
-                param
-            };
-            let gain = mk_param(rt, 1.0);
-            let frequency = mk_param(rt, 440.0);
-            let detune = mk_param(rt, 0.0);
-            let playback_rate = mk_param(rt, 1.0);
-            let q = mk_param(rt, 1.0);
-            rt.set_prop_raw(node, "gain", JsVal::Object(gain));
-            rt.set_prop_raw(node, "frequency", JsVal::Object(frequency));
-            rt.set_prop_raw(node, "detune", JsVal::Object(detune));
-            rt.set_prop_raw(node, "playbackRate", JsVal::Object(playback_rate));
-            rt.set_prop_raw(node, "Q", JsVal::Object(q));
-            rt.set_prop_raw(node, "type", JsVal::str("sine"));
-            rt.set_prop_raw(node, "fftSize", JsVal::Number(2048.0));
-            rt.set_prop_raw(node, "frequencyBinCount", JsVal::Number(1024.0));
-            rt.set_prop_raw(node, "channelCount", JsVal::Number(2.0));
-            rt.set_prop_raw(node, "numberOfInputs", JsVal::Number(1.0));
-            rt.set_prop_raw(node, "numberOfOutputs", JsVal::Number(1.0));
-            rt.set_prop_raw(node, "buffer", JsVal::Null);
-            rt.set_prop_raw(node, "onended", JsVal::Null);
-            rt.set_native_method(node, "getByteTimeDomainData", |_, _, _| Ok(JsVal::Undefined));
-            rt.set_native_method(node, "getByteFrequencyData", |_, _, _| Ok(JsVal::Undefined));
-            rt.set_native_method(node, "getFloatTimeDomainData", |_, _, _| Ok(JsVal::Undefined));
-            rt.set_native_method(node, "getFloatFrequencyData", |_, _, _| Ok(JsVal::Undefined));
-            Ok(JsVal::Object(node))
-        });
-    }
-    rt.set_native_method(ac_proto, "createBuffer", |rt, _, args| {
-        let channels = args.first().map_or(1, JsVal::to_u32).max(1);
-        let length = args.get(1).map_or(1, JsVal::to_u32).max(0);
-        let rate = args.get(2).map_or(44100.0, |v| v.to_number() as f32) as f64;
-        let buf = rt.alloc_plain_obj();
-        rt.set_prop_raw(buf, "numberOfChannels", JsVal::Number(channels as f64));
-        rt.set_prop_raw(buf, "length", JsVal::Number(length as f64));
-        rt.set_prop_raw(buf, "sampleRate", JsVal::Number(rate));
-        rt.set_prop_raw(buf, "duration", JsVal::Number(length as f64 / rate.max(1.0)));
-        let mut data = Vec::with_capacity(channels as usize);
-        for _ in 0..channels {
-            data.push(JsVal::Object(rt.alloc_array(vec![JsVal::Number(0.0); length as usize])));
-        }
-        let chans = rt.alloc_array(data);
-        rt.set_native_method(buf, "getChannelData", |rt, t, args| {
-            let i = args.first().map(JsVal::to_u32).unwrap_or(0);
-            let arr = rt.get_prop(&t, "__channels")?;
-            rt.get_prop(&arr, &i.to_string())
-        });
-        rt.set_prop_raw(buf, "__channels", JsVal::Object(chans));
-        Ok(JsVal::Object(buf))
-    });
-    rt.set_native_method(ac_proto, "decodeAudioData", |rt, _, _| {
-        let buf = rt.alloc_plain_obj();
-        rt.set_prop_raw(buf, "duration", JsVal::Number(0.0));
-        rt.set_prop_raw(buf, "sampleRate", JsVal::Number(48000.0));
-        rt.set_prop_raw(buf, "numberOfChannels", JsVal::Number(1.0));
-        let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Object(buf)));
-        Ok(JsVal::Object(p))
-    });
-    let ac_ctor = rt.alloc_native_fn("AudioContext", |rt, this, args| {
-        let o = match this {
-            JsVal::Object(oid) => oid,
-            _ => rt.alloc_plain_obj(),
-        };
-        let rate = if args.len() >= 3 {
-            args[2].to_number() as f64
-        } else {
-            44100.0
-        };
-        rt.set_prop_raw(o, "state", JsVal::str("suspended"));
-        rt.set_prop_raw(o, "sampleRate", JsVal::Number(rate));
-        rt.set_prop_raw(o, "currentTime", JsVal::Number(0.0));
-        rt.set_prop_raw(o, "baseLatency", JsVal::Number(0.01));
-        let dest = rt.alloc_plain_obj();
-        rt.set_prop_raw(dest, "maxChannelCount", JsVal::Number(2.0));
-        rt.set_prop_raw(o, "destination", JsVal::Object(dest));
-        Ok(JsVal::Object(o))
-    });
-    rt.set_prop_raw(ac_ctor, "prototype", JsVal::Object(ac_proto));
-    rt.set_global("AudioContext", JsVal::Object(ac_ctor));
-    rt.set_global("webkitAudioContext", JsVal::Object(ac_ctor));
-    rt.set_global("OfflineAudioContext", JsVal::Object(ac_ctor));
-    for iface in [
-        "AudioNode",
-        "AnalyserNode",
-        "GainNode",
-        "AudioBuffer",
-        "AudioBufferSourceNode",
-        "AudioDestinationNode",
-        "MediaStream",
-        "MediaStreamTrack",
-    ] {
-        let p = rt.alloc_plain_obj();
-        let c = rt.alloc_native_fn(iface, |rt, this, _| {
-            let o = match this {
-                JsVal::Object(oid) => oid,
-                _ => rt.alloc_plain_obj(),
-            };
-            Ok(JsVal::Object(o))
-        });
-        rt.set_prop_raw(c, "prototype", JsVal::Object(p));
-        rt.set_global(iface, JsVal::Object(c));
-    }
-
 }
 
 // ============================================================================
@@ -3941,6 +3808,7 @@ fn queue_frame_load(rt: &mut JsRuntime, frame_nid: NodeId, raw_url: &str, force:
 
     let http = rt.http_client.clone();
     let tx = rt.frame_tx.clone();
+    let waker = rt.requests.net_waker.clone();
     let base = rt.base_url.clone();
     let policy = ferrum_net::EmbedPolicy {
         ancestors: vec![base.clone()], parent_policy: rt.csp.clone(), object:true,
@@ -3982,6 +3850,9 @@ fn queue_frame_load(rt: &mut JsRuntime, frame_nid: NodeId, raw_url: &str, force:
             },
         };
         let _ = tx.send(msg);
+        if let Some(wake) = &waker {
+            wake();
+        }
     });
 }
 
