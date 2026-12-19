@@ -561,7 +561,8 @@ fn is_valid_custom_ident(tok: &str) -> bool {
     if first.is_ascii_digit() {
         return false;
     }
-    if first == b'-' && bytes.get(1).is_some_and(|b| b.is_ascii_digit() || *b == b'-') {
+    // CSS Syntax 3 §4.3.10: `--foo` is a valid `<custom-ident>`; only lone `-` or `-` followed by a digit is invalid.
+    if first == b'-' && (bytes.len() == 1 || bytes[1].is_ascii_digit()) {
         return false;
     }
     tok.chars().all(|c| {
@@ -2228,6 +2229,15 @@ mod tests {
             "flex-basis: 2rem; flex: 1 1 2rem; grid-template-columns: 1rem 1fr",
         );
         assert_eq!(decls.len(), 3);
+
+        // Double-hyphen `<custom-ident>` prefixes are valid in Grid line names & placements.
+        assert!(validate_property_value("grid-template-columns", "[--start] 40px [--end]").is_some());
+        assert!(validate_property_value("grid-column", "--start / --end").is_some());
+        assert!(validate_property_value("grid-column", "-1bad / --end").is_none());
+        let grid_decls = crate::parse_declarations(
+            "grid-template-columns: [--start] 40px [--end]; grid-column: --start / --end",
+        );
+        assert_eq!(grid_decls.len(), 2);
     }
 
     #[test]

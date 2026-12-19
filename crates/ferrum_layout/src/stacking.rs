@@ -2366,4 +2366,57 @@ mod tests {
             wrap_node.dims.content.y
         );
     }
+
+    #[test]
+    fn first_line_not_repeated_after_block_child_and_atomic_pseudo_keeps_aspect_ratio() {
+        let html = r#"<!doctype html><html><body style="margin:0;background:#fff">
+            <div id="p" style="font-size:16px;color:#000">before<div>middle</div>after</div>
+            <div id="sq"></div>
+        </body></html>"#;
+        let css = r#"
+            #p::first-line { color: #ff0000; font-size: 30px; }
+            #p::first-letter { font-size: 40px; }
+            #sq::before { content: ""; display: inline-block; width: 40px; aspect-ratio: 1; background: #ff0000; }
+        "#;
+        let images = HashMap::new();
+        let (doc, tree, painter) = render_scene(html, css, &images, 200, 200);
+
+        fn find_node(
+            n: &crate::LayoutNode,
+            id: ferrum_html::NodeId,
+        ) -> Option<&crate::LayoutNode> {
+            if n.dom_node == Some(id) {
+                return Some(n);
+            }
+            n.children.iter().find_map(|c| find_node(c, id))
+        }
+
+        let p_node = find_node(&tree.root, doc.get_element_by_id("p").unwrap()).unwrap();
+        let before_first = p_node
+            .text_runs
+            .iter()
+            .find(|r| r.text == "b")
+            .expect("expected 'b' ::first-letter run");
+        let after_run = p_node
+            .text_runs
+            .iter()
+            .find(|r| r.text == "after")
+            .expect("expected intact 'after' run (not split by ::first-letter)");
+        assert!((before_first.style.font_size - 40.0).abs() < 0.1);
+        assert!(
+            (after_run.style.font_size - 16.0).abs() < 0.1,
+            "after-block batch must not inherit ::first-line font-size 30px, got {}",
+            after_run.style.font_size
+        );
+        assert_eq!(after_run.style.color, ferrum_css::CssColor::rgb(0, 0, 0));
+
+        // Atomic `inline-block` pseudo-element with `width: 40px; aspect-ratio: 1` must be 40x40 red.
+        let sq_node = find_node(&tree.root, doc.get_element_by_id("sq").unwrap()).unwrap();
+        let pb = sq_node.children.first().expect("expected ::before atomic box");
+        assert!((pb.dims.content.width - 40.0).abs() < 0.1);
+        assert!((pb.dims.content.height - 40.0).abs() < 0.1);
+        let px_x = (pb.dims.content.x + 20.0) as usize;
+        let px_y = (pb.dims.content.y + 20.0) as usize;
+        assert_eq!(rgb_at(&painter, px_x, px_y), (255, 0, 0));
+    }
 }

@@ -3546,7 +3546,19 @@ fn layout_block_and_inline_children(
         if only_ws && !before && !after {
             return;
         }
-        let used_h = layout_inline_flow_items(ctx, ln, &items, cx, cy + *cur_y, cw, pos_cb, before, after);
+        let allow_first_line = !*has_prev;
+        let used_h = layout_inline_flow_items_ex(
+            ctx,
+            ln,
+            &items,
+            cx,
+            cy + *cur_y,
+            cw,
+            pos_cb,
+            before,
+            after,
+            allow_first_line,
+        );
         if used_h == 0.0 {
             return;
         }
@@ -4694,6 +4706,24 @@ fn layout_inline_flow_items(
     before: bool,
     after: bool,
 ) -> f32 {
+    layout_inline_flow_items_ex(
+        ctx, parent, items, start_x, start_y, avail_w, pos_cb, before, after, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_inline_flow_items_ex(
+    ctx: &mut LayoutSession<'_, '_>,
+    parent: &mut LayoutNode,
+    items: &[FlowItem],
+    start_x: f32,
+    start_y: f32,
+    avail_w: f32,
+    pos_cb: Rect,
+    before: bool,
+    after: bool,
+    allow_first_line: bool,
+) -> f32 {
     let parent_dom = parent.dom_node.unwrap_or(NodeId(0));
     let columns = multicol::Columns::new(parent, avail_w, pos_cb.height);
     let avail_w = columns.map_or(avail_w, |columns| columns.width);
@@ -4714,7 +4744,17 @@ fn layout_inline_flow_items(
     if after {
         generated::append(ctx, parent_dom, &parent.style, false, None, avail_w, pos_cb, &mut atoms);
     }
-    layout_inline_atoms(ctx, parent, parent_dom, atoms, start_x, start_y, avail_w, columns)
+    layout_inline_atoms_ex(
+        ctx,
+        parent,
+        parent_dom,
+        atoms,
+        start_x,
+        start_y,
+        avail_w,
+        columns,
+        allow_first_line,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4727,6 +4767,23 @@ fn layout_inline_atoms(
     start_y: f32,
     avail_w: f32,
     columns: Option<multicol::Columns>,
+) -> f32 {
+    layout_inline_atoms_ex(
+        ctx, parent, parent_dom, atoms, start_x, start_y, avail_w, columns, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_inline_atoms_ex(
+    ctx: &mut LayoutSession<'_, '_>,
+    parent: &mut LayoutNode,
+    parent_dom: NodeId,
+    atoms: Vec<InlineAtom>,
+    start_x: f32,
+    start_y: f32,
+    avail_w: f32,
+    columns: Option<multicol::Columns>,
+    allow_first_line: bool,
 ) -> f32 {
     if atoms.is_empty() {
         return 0.0;
@@ -4825,10 +4882,10 @@ fn layout_inline_atoms(
                 dst.visibility_hidden = pseudo.visibility_hidden;
             }
         };
-    let first_line_pseudo = (parent.style.display != Display::Contents)
+    let first_line_pseudo = (allow_first_line && parent.style.display != Display::Contents)
         .then(|| parent.style.first_line.as_deref())
         .flatten();
-    let first_letter_pseudo = (parent.style.display != Display::Contents)
+    let first_letter_pseudo = (allow_first_line && parent.style.display != Display::Contents)
         .then(|| parent.style.first_letter.as_deref())
         .flatten();
     let mut applied_first_letter = false;

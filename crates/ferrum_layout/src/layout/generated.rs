@@ -100,13 +100,35 @@ pub(super) fn append(
             text_atoms(ctx, owner, &text_style, text, None, content_w, &mut inner_atoms);
             layout_inline_atoms(ctx, &mut pbox, owner, inner_atoms, cx, cy, content_w, None)
         };
-        pbox.natural_height = Some(auto_h);
+        let aspect_h = if pseudo.height.is_auto()
+            && let Some(ar) = pseudo.aspect_ratio
+            && ar > 0.0
+            && content_w > 0.0
+        {
+            let raw_h = if pseudo.box_sizing == BoxSizing::BorderBox {
+                let bb_w = content_w + pad.horizontal() + bdr.horizontal();
+                ((bb_w / ar) - pad.vertical() - bdr.vertical()).max(0.0)
+            } else {
+                (content_w / ar).max(0.0)
+            };
+            Some(apply_explicit_height_constraints(
+                pseudo,
+                pos_cb.height,
+                &pad,
+                &bdr,
+                raw_h,
+            ))
+        } else {
+            None
+        };
+        let eff_auto_h = aspect_h.map_or(auto_h, |ah| ah.max(auto_h));
+        pbox.natural_height = Some(eff_auto_h);
         pbox.dims.content.height = apply_explicit_height_constraints(
             pseudo,
             pos_cb.height,
             &pad,
             &bdr,
-            auto_h,
+            eff_auto_h,
         );
         atoms.push(InlineAtom::AtomicBox(pbox));
         return;
@@ -180,13 +202,18 @@ pub(super) fn layout_block_pseudo(
         let w = pbox.dims.content.width;
         text_atoms(ctx, owner, &text_style, text, None, w, &mut atoms);
         let h = layout_inline_atoms(ctx, &mut pbox, owner, atoms, x, y, w, None);
-        pbox.natural_height = Some(h);
+        let eff_h = if pseudo.height.is_auto() && pseudo.aspect_ratio.is_some() {
+            h.max(pbox.dims.content.height)
+        } else {
+            h
+        };
+        pbox.natural_height = Some(eff_h);
         pbox.dims.content.height = apply_explicit_height_constraints(
             pseudo,
             pos_cb.height,
             &pbox.dims.padding,
             &pbox.dims.border,
-            h,
+            eff_h,
         );
     }
     pbox
