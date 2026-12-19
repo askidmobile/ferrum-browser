@@ -4150,11 +4150,13 @@ fn advance_child_parser_scripts(rt: &mut JsRuntime, realm: RealmId) -> bool {
                 }
             }
             ChildParserScript::External(sid) => {
-                let Some(src) = rt.doc.get_attribute(sid, "src") else {
+                let Some(raw_src) = rt.doc.get_attribute(sid, "src") else {
                     continue;
                 };
+                let src = raw_src.trim();
                 let base = rt.with_realm(realm, |rt| rt.document_base_url.clone());
-                if let Ok(url) = base.join(src.trim())
+                if !src.is_empty()
+                    && let Ok(url) = base.join(src)
                     && rt.pending_scripts.len() < 128
                 {
                     let req = rt.with_realm(realm, |rt| {

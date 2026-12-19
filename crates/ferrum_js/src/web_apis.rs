@@ -2816,13 +2816,30 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 && rt.realms.scripts_allowed(realm)
             {
                 for nid in blocking_scripts {
-                    let has_src = rt
-                        .doc
-                        .get_attribute(nid, "src")
-                        .is_some_and(|s| !s.trim().is_empty());
-                    if has_src {
-                        blocking_seen = true;
-                        child_queued.push((nid, true));
+                    if let Some(raw_src) = rt.doc.get_attribute(nid, "src") {
+                        if raw_src.trim().is_empty() {
+                            if blocking_seen
+                                || crate::realms::child_has_blocking_parser_script(rt, realm)
+                            {
+                                blocking_seen = true;
+                                child_queued.push((nid, true));
+                            } else {
+                                rt.with_realm(realm, |rt| {
+                                    let _ = dispatch_dom_event(
+                                        rt,
+                                        Some(nid),
+                                        DomEventInit {
+                                            event_type: String::from("error"),
+                                            bubbles: false,
+                                            ..Default::default()
+                                        },
+                                    );
+                                });
+                            }
+                        } else {
+                            blocking_seen = true;
+                            child_queued.push((nid, true));
+                        }
                     } else if blocking_seen
                         || crate::realms::child_has_blocking_parser_script(rt, realm)
                     {
@@ -2878,13 +2895,21 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             crate::components::upgrade_tree(rt, imp);
             process_connected_nodes(rt, imp);
             for nid in blocking_scripts {
-                let src_opt = rt
-                    .doc
-                    .get_attribute(nid, "src")
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
-                if let Some(src) = src_opt {
-                    if let Ok(url) = rt.document_base_url.join(&src) {
+                if let Some(raw_src) = rt.doc.get_attribute(nid, "src") {
+                    let src = raw_src.trim();
+                    if src.is_empty() {
+                        let _ = dispatch_dom_event(
+                            rt,
+                            Some(nid),
+                            DomEventInit {
+                                event_type: String::from("error"),
+                                bubbles: false,
+                                ..Default::default()
+                            },
+                        );
+                        continue;
+                    }
+                    if let Ok(url) = rt.document_base_url.join(src) {
                         let nonce = rt.doc.get_attribute(nid, "nonce");
                         let integrity = rt.doc.get_attribute(nid, "integrity").unwrap_or_default();
                         if rt.csp.as_ref().is_some_and(|p| {
@@ -2922,6 +2947,16 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                                     request: req,
                                 });
                         }
+                    } else {
+                        let _ = dispatch_dom_event(
+                            rt,
+                            Some(nid),
+                            DomEventInit {
+                                event_type: String::from("error"),
+                                bubbles: false,
+                                ..Default::default()
+                            },
+                        );
                     }
                 } else if !rt.written_scripts.is_empty() {
                     let code = rt.doc.text_content(nid);

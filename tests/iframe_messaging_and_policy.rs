@@ -1737,3 +1737,142 @@ fn codex_round4_port_cycle_close_no_deadlock_and_consecutive_child_writes() {
     );
     srv.join().unwrap();
 }
+
+#[test]
+fn codex_round5_grandparent_proxy_top_remote_path_nav_and_empty_src_write() {
+    // 1. In a 3-level remote tree `top -> A -> B -> C`, `window.parent.parent` inside C
+    //    must resolve to A (`=== window.top.frames['A']`, `!== window.top`, and
+    //    `window.parent.parent.parent === window.top`), and `parent.parent.postMessage(...)`
+    //    must deliver to A (NOT top!).
+    // 2. When C sends a message to `top`, `top`'s `event.source` is an `Endpoint::RemotePath`,
+    //    `event.source.top === window`, and assigning `event.source.location.href = '/c2'`
+    //    in top must drain `nav_outbox` and navigate C to `/c2` (leaving `has_pending_tasks() == false`).
+    // 3. `document.write()` with `<script src="">...</script>` or `<script src="   ">...</script>`
+    //    in BOTH main-doc and in-heap child-doc must NOT execute the inline script body and must
+    //    fire an `error` event on the `<script>` element.
+    let (base, srv) = server(6, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>
+                <iframe id="fa" name="A" src="/a"></iframe>
+                <iframe id="cw"></iframe>
+                <script>
+                window.__topStray = 0;
+                window.__aGotFromC = '';
+                window.__cIdent = '';
+                window.__c2Loaded = false;
+                window.__topSrcChecks = '';
+                window.__mainEmptyRan = false;
+                window.__mainEmptyErrs = 0;
+                document.write('<script src="" onerror="window.__mainEmptyErrs++">window.__mainEmptyRan = true;<\/script>');
+                document.write('<script src="   " onerror="window.__mainEmptyErrs++">window.__mainEmptyRan = true;<\/script>');
+                const cw = document.getElementById('cw');
+                void cw.contentWindow;
+                cw.srcdoc = [
+                    '<script>',
+                    'window.__childEmptyRan = false;',
+                    'window.__childEmptyErrs = 0;',
+                    'document.write("<script src=\\"\\" onerror=\\"window.__childEmptyErrs++\\">window.__childEmptyRan = true;<\\/script>");',
+                    'document.write("<script src=\\"   \\" onerror=\\"window.__childEmptyErrs++\\">window.__childEmptyRan = true;<\\/script>");',
+                    '<\/script>'
+                ].join('');
+                window.addEventListener('message', e => {
+                    if (e.data === 'hi-grandparent-A') {
+                        window.__topStray += 1;
+                    } else if (e.data && e.data.aGot) {
+                        window.__aGotFromC = e.data.aGot;
+                    } else if (e.data && e.data.cIdent) {
+                        window.__cIdent = e.data.cIdent;
+                    } else if (e.data === 'navigate-me-from-top') {
+                        window.__topSrcChecks = [
+                            e.source.top === window,
+                            e.source.parent !== window,
+                            e.source.parent.parent === document.getElementById('fa').contentWindow
+                        ].join('|');
+                        e.source.location.href = '/c2';
+                    } else if (e.data === 'c2-loaded') {
+                        window.__c2Loaded = true;
+                    }
+                });
+                </script></body>"#,
+            ),
+            "/a" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>
+                <iframe id="fb" name="B" src="/b"></iframe>
+                <script>
+                window.addEventListener('message', e => {
+                    if (e.data === 'hi-grandparent-A') {
+                        window.top.postMessage({ aGot: e.data }, '*');
+                    }
+                });
+                </script></body>"#,
+            ),
+            "/b" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><iframe id="fc" name="C" src="/c"></iframe></body>"#,
+            ),
+            "/c" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                const gp = window.parent.parent;
+                const ident = [
+                    gp !== window.top,
+                    gp !== window.parent,
+                    gp === window.top.frames['A'],
+                    gp.parent === window.top
+                ].join('|');
+                window.top.postMessage({ cIdent: ident }, '*');
+                gp.postMessage('hi-grandparent-A', '*');
+                window.top.postMessage('navigate-me-from-top', '*');
+                </script>"#,
+            ),
+            "/c2" => response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><script>
+                window.top.postMessage('c2-loaded', '*');
+                </script>"#,
+            ),
+            "/favicon.ico" => response("204 No Content", "", ""),
+            other => panic!("unexpected path: {other}"),
+        }
+    });
+
+    let mut page = Page::open_nowait(&format!("{base}/"));
+    page.wait_until(
+        "Boolean(window.__cIdent && window.__aGotFromC && window.__c2Loaded && document.getElementById('cw').contentWindow.__childEmptyErrs === 2)",
+        "true",
+        Duration::from_secs(6),
+    );
+    assert_eq!(page.eval("window.__cIdent"), "true|true|true|true");
+    assert_eq!(page.eval("window.__aGotFromC"), "hi-grandparent-A");
+    assert_eq!(page.eval("String(window.__topStray)"), "0");
+    assert_eq!(page.eval("window.__topSrcChecks"), "true|true|true");
+    assert_eq!(page.eval("String(window.__mainEmptyRan)"), "false");
+    assert_eq!(page.eval("String(window.__mainEmptyErrs)"), "2");
+    assert_eq!(
+        page.eval("String(document.getElementById('cw').contentWindow.__childEmptyRan)"),
+        "false"
+    );
+    // Confirm top-level nav_outbox was drained cleanly (not keeping runtime busy).
+    page.app.tick(&mut page.win);
+    assert!(
+        page.app
+            .cur_tab()
+            .js
+            .as_ref()
+            .unwrap()
+            .frames
+            .nav_outbox
+            .is_empty(),
+        "top-level frames.nav_outbox must be empty after draining RemotePath navigation"
+    );
+    srv.join().unwrap();
+}

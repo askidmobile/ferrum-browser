@@ -2445,6 +2445,11 @@ impl Tab {
                 &context.frame_name,
                 context.frame_id,
             );
+            ferrum_js::frames::set_ancestor_paths(
+                &mut rt,
+                context.parent_path,
+                context.grandparent_path,
+            );
             ferrum_js::frames::link_parent(&mut rt, &self.frames.parent);
             let same_origin_parent = !context.opaque
                 && matches!(final_url.scheme.as_str(), "http" | "https")

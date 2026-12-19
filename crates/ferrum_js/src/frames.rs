@@ -42,6 +42,13 @@ impl FramePath {
         self.len = (n + 1) as u8;
     }
 
+    pub fn push_back(&mut self, id: NodeId) {
+        if (self.len as usize) < self.nodes.len() {
+            self.nodes[self.len as usize] = id;
+            self.len += 1;
+        }
+    }
+
     pub fn pop_front(&mut self) -> Option<NodeId> {
         if self.len == 0 {
             return None;
@@ -147,6 +154,8 @@ pub struct FrameState {
     pub host_managed: bool,
     pub waiting: usize,
     pub depth: usize,
+    pub parent_path: FramePath,
+    pub grandparent_path: FramePath,
     pub frame_name: String,
     pub same_origin_parent: bool,
     pub parent_frames: Vec<FrameEntry>,
@@ -972,7 +981,9 @@ fn remote_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
         "opener" => return Ok(JsVal::Null),
         "location" => return Ok(location_proxy(rt, ep)),
         "top" => {
-            let top_ep = if rt.frames.depth <= 1 {
+            let top_ep = if rt.frames.depth == 0 {
+                Endpoint::Local
+            } else if rt.frames.depth == 1 {
                 Endpoint::Parent
             } else {
                 Endpoint::Top
@@ -980,36 +991,42 @@ fn remote_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
             return Ok(proxy(rt, top_ep));
         }
         "parent" => {
+            let top_ep = if rt.frames.depth == 0 {
+                Endpoint::Local
+            } else if rt.frames.depth == 1 {
+                Endpoint::Parent
+            } else {
+                Endpoint::Top
+            };
             return Ok(match ep {
                 Endpoint::Top => proxy_val,
                 Endpoint::Parent => {
                     if rt.frames.depth <= 1 {
                         proxy_val
-                    } else {
+                    } else if rt.frames.grandparent_path.is_empty() {
                         proxy(rt, Endpoint::Top)
+                    } else if rt.frames.grandparent_path.len == 1 {
+                        proxy(rt, Endpoint::TopChild(rt.frames.grandparent_path.nodes[0]))
+                    } else {
+                        proxy(rt, Endpoint::RemotePath(rt.frames.grandparent_path))
                     }
                 }
                 Endpoint::Sibling(_) => proxy(rt, Endpoint::Parent),
-                Endpoint::TopChild(_) => {
-                    let top_ep = if rt.frames.depth <= 1 {
-                        Endpoint::Parent
-                    } else {
-                        Endpoint::Top
-                    };
-                    proxy(rt, top_ep)
-                }
+                Endpoint::TopChild(_) => proxy(rt, top_ep),
                 Endpoint::RemotePath(path) => {
                     if path.len <= 1 {
-                        let top_ep = if rt.frames.depth <= 1 {
-                            Endpoint::Parent
-                        } else {
-                            Endpoint::Top
-                        };
                         proxy(rt, top_ep)
-                    } else if path.len == 2 {
-                        proxy(rt, Endpoint::TopChild(path.nodes[0]))
                     } else {
-                        proxy(rt, Endpoint::RemotePath(path.parent_prefix().unwrap()))
+                        let parent_path = path.parent_prefix().unwrap();
+                        if rt.frames.depth == 0 && parent_path.len == 1 {
+                            proxy(rt, Endpoint::Child(parent_path.nodes[0]))
+                        } else if rt.frames.depth > 1 && parent_path == rt.frames.parent_path {
+                            proxy(rt, Endpoint::Parent)
+                        } else if parent_path.len == 1 {
+                            proxy(rt, Endpoint::TopChild(parent_path.nodes[0]))
+                        } else {
+                            proxy(rt, Endpoint::RemotePath(parent_path))
+                        }
                     }
                 }
                 _ => proxy_val,
@@ -2065,6 +2082,15 @@ pub fn embedded(
     rt.set_global("origin", JsVal::str(origin(rt)));
     let g = rt.global_obj;
     rt.native_getter(g, "frameElement", "get frameElement", get_frame_element);
+}
+
+pub fn set_ancestor_paths(
+    rt: &mut JsRuntime,
+    parent_path: FramePath,
+    grandparent_path: FramePath,
+) {
+    rt.frames.parent_path = parent_path;
+    rt.frames.grandparent_path = grandparent_path;
 }
 
 pub fn sync_remote_state(

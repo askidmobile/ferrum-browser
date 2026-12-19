@@ -201,6 +201,9 @@ pub(super) struct Context {
     pub opaque: bool,
     pub no_forms: bool,
     pub extra_depth: usize,
+    pub self_path: bridge::FramePath,
+    pub parent_path: bridge::FramePath,
+    pub grandparent_path: bridge::FramePath,
     pub attr_name: String,
     pub frame_name: String,
     pub prev_origin: Option<String>,
@@ -516,12 +519,26 @@ impl Tab {
         };
         tab.page_visible = self.page_visible;
         tab.page_focused = self.page_focused && self.frames.focus == Some(id);
+        let (parent_path, grandparent_path, mut self_path) =
+            if let Some(ctx) = self.frames.context.as_ref() {
+                (ctx.self_path, ctx.parent_path, ctx.self_path)
+            } else {
+                let mut pp = bridge::FramePath::default();
+                if let Some(host_id) = inherit.mirror_host {
+                    pp.push_back(host_id);
+                }
+                (pp, bridge::FramePath::default(), bridge::FramePath::default())
+            };
+        self_path.push_back(id);
         tab.frames.context = Some(Context {
             frame_id: id,
             policy,
             opaque,
             no_forms,
             extra_depth,
+            self_path,
+            parent_path,
+            grandparent_path,
             attr_name,
             frame_name,
             prev_origin,
@@ -1299,9 +1316,35 @@ impl Tab {
         let mut path_navs: Vec<(bridge::FramePath, Url)> = Vec::new();
         let mut focus_ops: Vec<(NodeId, bool)> = Vec::new();
         let mut path_focus_ops: Vec<(bridge::FramePath, bool)> = Vec::new();
+        for nav in std::mem::take(&mut js.frames.nav_outbox) {
+            match nav.to {
+                Endpoint::Child(id) => {
+                    bridge::schedule_child_nav(js, id, nav.url);
+                }
+                Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
+                    bridge::schedule_child_nav(js, target_id, nav.url);
+                }
+                Endpoint::RemotePath(path) if self.frames.context.is_none() => {
+                    path_navs.push((path, nav.url));
+                }
+                Endpoint::Parent
+                | Endpoint::Top
+                | Endpoint::Sibling(_)
+                | Endpoint::TopChild(_)
+                | Endpoint::RemotePath(_) => {
+                    if self.frames.context.is_some() {
+                        js.frames.nav_outbox.push_back(nav);
+                    }
+                }
+                Endpoint::Local => {}
+            }
+        }
         for req in std::mem::take(&mut js.frames.focus_outbox) {
             match req.to {
                 Endpoint::Child(id) => focus_ops.push((id, req.focus)),
+                Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
+                    focus_ops.push((target_id, req.focus));
+                }
                 Endpoint::RemotePath(path) if self.frames.context.is_none() => {
                     path_focus_ops.push((path, req.focus));
                 }
@@ -1310,7 +1353,9 @@ impl Tab {
                 | Endpoint::Sibling(_)
                 | Endpoint::TopChild(_)
                 | Endpoint::RemotePath(_) => {
-                    js.frames.focus_outbox.push_back(req);
+                    if self.frames.context.is_some() {
+                        js.frames.focus_outbox.push_back(req);
+                    }
                 }
                 Endpoint::Local => {}
             }
@@ -1326,7 +1371,9 @@ impl Tab {
                 | Endpoint::Sibling(_)
                 | Endpoint::TopChild(_)
                 | Endpoint::RemotePath(_) => {
-                    self.js.as_mut().unwrap().frames.outbox.push_back(message)
+                    if self.frames.context.is_some() {
+                        self.js.as_mut().unwrap().frames.outbox.push_back(message);
+                    }
                 }
                 Endpoint::Child(id) => {
                     if let Some(child) = self.frames.children.get_mut(&id) {
