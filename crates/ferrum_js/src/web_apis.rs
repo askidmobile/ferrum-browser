@@ -3439,7 +3439,7 @@ pub(crate) fn stylesheet_insert_rule(
     blocks.insert(idx, rule_txt);
     crate::realms::detach_children(rt, snid);
     rt.doc.set_text_content(snid, &blocks.join("\n"));
-    rt.doc.dirty_generation = rt.doc.dirty_generation.wrapping_add(1);
+    rt.doc.mark_dirty();
     rt.dom_mutated = true;
     Ok(JsVal::Number(idx as f64))
 }
@@ -3459,7 +3459,7 @@ pub(crate) fn stylesheet_delete_rule(
     blocks.remove(idx);
     crate::realms::detach_children(rt, snid);
     rt.doc.set_text_content(snid, &blocks.join("\n"));
-    rt.doc.dirty_generation = rt.doc.dirty_generation.wrapping_add(1);
+    rt.doc.mark_dirty();
     rt.dom_mutated = true;
     Ok(JsVal::Undefined)
 }
@@ -3473,7 +3473,7 @@ pub(crate) fn stylesheet_replace_sync(
     let css = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
     crate::realms::detach_children(rt, snid);
     rt.doc.set_text_content(snid, &css);
-    rt.doc.dirty_generation = rt.doc.dirty_generation.wrapping_add(1);
+    rt.doc.mark_dirty();
     rt.dom_mutated = true;
     Ok(JsVal::Undefined)
 }

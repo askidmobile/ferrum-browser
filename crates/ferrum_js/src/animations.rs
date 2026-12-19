@@ -424,6 +424,13 @@ pub(crate) fn is_paint_only_property(name: &str) -> bool {
             | "box-shadow"
             | "filter"
             | "clip-path"
+            | "fill"
+            | "stroke"
+            | "fill-opacity"
+            | "stroke-opacity"
+            | "stroke-width"
+            | "stroke-dashoffset"
+            | "stroke-dasharray"
     )
 }
 
@@ -501,7 +508,10 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
             }
         }
     }
-    // 1. Visibility / zero-opacity check (self and ancestors).
+    // 1. Display / visibility / zero-opacity check (self and ancestors).
+    if style.display == ferrum_css::Display::None {
+        return true;
+    }
     if style.visibility_hidden && !effect_animates_property(e, "visibility") {
         return true;
     }
@@ -509,28 +519,57 @@ fn is_infinite_animation_culled(rt: &JsRuntime, e: &Effect) -> bool {
         return true;
     }
     let mut anc = rt.doc.nodes[target.0].parent;
+    let mut svg_root = None;
+    let mut in_svg_defs = false;
     let mut hops = 0usize;
     while let Some(p) = anc {
         if hops >= 256 {
             break;
         }
         hops += 1;
-        if let Some(ps) = rt.view.styles.get(&p)
-            && ps.opacity <= 0.001
-        {
-            return true;
+        if let Some(el) = rt.doc.as_element(p) {
+            if el.tag_name == "svg" {
+                svg_root = Some(p);
+            } else if el.tag_name == "defs" {
+                in_svg_defs = true;
+            }
+        }
+        if let Some(ps) = rt.view.styles.get(&p) {
+            if ps.display == ferrum_css::Display::None && !in_svg_defs {
+                return true;
+            }
+            if ps.opacity <= 0.001 {
+                return true;
+            }
         }
         anc = rt.doc.nodes.get(p.0).and_then(|n| n.parent);
     }
     // 2. Offscreen viewport check (with generous ±128px margin, ±256px for transforms).
     // Use `node_border_box_in_viewport` (unclipped, works under CSS `filter`/transforms)
     // so offscreen elements aren't collapsed to `Rect::default()` at `(0, 0)`.
+    // For descendants inside an inline `<svg>` (e.g. `<circle>`, `<path>`, `<g>`),
+    // `LayoutTree` only has a box for the outermost `<svg>` element — resolve to that
+    // `<svg>` root so visible animated SVG spinners are never falsely culled!
+    let mut box_target = target;
+    if let Some(root) = svg_root {
+        // An element with an `id` inside `<defs>` may be referenced via
+        // `<use href="#id">` from another visible `<svg>`: never cull it.
+        if in_svg_defs
+            && rt
+                .doc
+                .as_element(target)
+                .is_some_and(|el| el.get_attr("id").is_some())
+        {
+            return false;
+        }
+        box_target = root;
+    }
     let axes = ferrum_layout::ScrollAxes {
         x: &rt.view.offsets_x,
         y: &rt.view.offsets,
     };
     let Some(vr) = tree.node_border_box_in_viewport(
-        target,
+        box_target,
         rt.scroll_pos.0,
         rt.scroll_pos.1,
         Some(&axes),

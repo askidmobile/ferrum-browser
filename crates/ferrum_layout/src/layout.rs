@@ -620,8 +620,34 @@ impl LayoutTree {
                 continue;
             }
             let ln = placed.node(idx);
+            let bg_clip = ln
+                .style
+                .background_layers
+                .last()
+                .map_or(ln.style.background_pattern.clip, |l| l.pattern.clip);
+            let bg_covers_border = !ln.style.background_clip_text
+                && match bg_clip {
+                    ferrum_css::BgBox::Border => true,
+                    ferrum_css::BgBox::Padding => {
+                        let b = ln.dims.border;
+                        b.top == 0.0 && b.right == 0.0 && b.bottom == 0.0 && b.left == 0.0
+                    }
+                    ferrum_css::BgBox::Content => {
+                        let b = ln.dims.border;
+                        let p = ln.dims.padding;
+                        b.top == 0.0
+                            && b.right == 0.0
+                            && b.bottom == 0.0
+                            && b.left == 0.0
+                            && p.top == 0.0
+                            && p.right == 0.0
+                            && p.bottom == 0.0
+                            && p.left == 0.0
+                    }
+                };
             if ln.style.visibility_hidden
                 || ln.style.background_color.a < 255
+                || !bg_covers_border
                 || ln.style.has_border_radius()
                 || ln.style.mask_image_url.is_some()
                 || ln.style.mask_gradients.is_some()
@@ -707,9 +733,11 @@ impl LayoutTree {
         })
     }
 
-    /// Returns `true` when `node_id` has no child layout boxes or clips its own
-    /// overflow, guaranteeing that any paint-only transform/opacity/background
-    /// change on `node_id` cannot paint outside `node_viewport_rect(node_id)`.
+    /// Returns `true` when `node_id` either clips ALL of its descendants on both
+    /// axes (no unclipped `position: absolute`/`fixed`/top-layer escapee) or is a
+    /// leaf box whose own text stays inside `border_box`, guaranteeing that any
+    /// paint-only transform/opacity/clip/background change on `node_id` cannot
+    /// paint outside `node_viewport_rect(node_id)`.
     pub fn node_is_leaf_or_clipped(&self, node_id: NodeId) -> bool {
         let Some(&index) = self.dom_to_index.get(&node_id) else {
             return false;
@@ -717,19 +745,63 @@ impl LayoutTree {
         let Some(sn) = self.static_nodes.get(index) else {
             return false;
         };
-        if sn.has_overflow_hidden {
+        if sn.clips_both_axes {
+            let mut cur = index + 1;
+            while let Some(child) = self.static_nodes.get(cur) {
+                if child.parent.is_none_or(|p| p < index) {
+                    break;
+                }
+                if child.is_top_layer
+                    || child.node_is_fixed
+                    || child.clip_parent.is_none_or(|cp| cp < index)
+                {
+                    return false;
+                }
+                cur += 1;
+            }
             return true;
         }
-        // Check if `index` has any child in `static_nodes` (children immediately follow
-        // their parent in pre-order traversal).
-        self.static_nodes
-            .get(index + 1)
-            .is_none_or(|next| next.parent != Some(index))
+        if !sn.text_within_border || sn.has_outset_paint {
+            return false;
+        }
+        if !sn.has_children {
+            return true;
+        }
+        // An unclipped non-leaf node can still use localized damage if every
+        // descendant in its subtree paints strictly within `sn.border_box`.
+        let bb = sn.border_box;
+        let mut cur = index + 1;
+        while let Some(child) = self.static_nodes.get(cur) {
+            if child.parent.is_none_or(|p| p < index) {
+                break;
+            }
+            if child.is_top_layer
+                || child.node_is_fixed
+                || child.position == ferrum_css::Position::Sticky
+                || child.has_transform
+                || child.has_filter
+                || child.has_outset_paint
+                || !child.text_within_border
+                || child.scroll_limits != (0.0, 0.0)
+            {
+                return false;
+            }
+            let cb = child.border_box;
+            if cb.x < bb.x - 1.0
+                || cb.y < bb.y - 1.0
+                || cb.right() > bb.right() + 1.0
+                || cb.bottom() > bb.bottom() + 1.0
+            {
+                return false;
+            }
+            cur += 1;
+        }
+        true
     }
 
-    /// Returns `true` when `node_id` clips its overflow and has no `position: fixed`
-    /// direct child box, so any animated `::before`/`::after` pseudo-element clipped
-    /// by `node_id` cannot paint outside `node_viewport_rect(node_id)`.
+    /// Returns `true` when `node_id` clips its overflow on both axes and every
+    /// descendant box stays clipped inside `node_id`'s subtree, so any animated
+    /// `::before`/`::after` pseudo-element cannot paint outside `node_viewport_rect(node_id)`.
     pub fn node_clips_pseudo_children(&self, node_id: NodeId) -> bool {
         let Some(&index) = self.dom_to_index.get(&node_id) else {
             return false;
@@ -737,7 +809,7 @@ impl LayoutTree {
         let Some(sn) = self.static_nodes.get(index) else {
             return false;
         };
-        if !sn.has_overflow_hidden {
+        if !sn.clips_both_axes {
             return false;
         }
         let mut cur = index + 1;
@@ -745,8 +817,9 @@ impl LayoutTree {
             if child.parent.is_none_or(|p| p < index) {
                 break;
             }
-            if child.parent == Some(index)
-                && (child.node_is_fixed || child.clip_parent != Some(index))
+            if child.is_top_layer
+                || child.node_is_fixed
+                || child.clip_parent.is_none_or(|cp| cp < index)
             {
                 return false;
             }
@@ -799,7 +872,20 @@ impl LayoutTree {
         // Require a solid opaque background on the scroll container itself (and no
         // stationary inset box-shadow) so shifting its interior never smears a
         // transparent page background, gradient, or inset shadow.
+        let bg_clip = st
+            .background_layers
+            .last()
+            .map_or(st.background_pattern.clip, |l| l.pattern.clip);
+        let bg_covers_padding = !st.background_clip_text
+            && match bg_clip {
+                ferrum_css::BgBox::Border | ferrum_css::BgBox::Padding => true,
+                ferrum_css::BgBox::Content => {
+                    let p = ln.dims.padding;
+                    p.top == 0.0 && p.right == 0.0 && p.bottom == 0.0 && p.left == 0.0
+                }
+            };
         if st.background_color.a < 255
+            || !bg_covers_padding
             || st.background_gradient.is_some()
             || st.background_image_url.is_some()
             || st

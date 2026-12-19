@@ -1166,6 +1166,14 @@ impl Elements {
                 invalid = update(k, child, invalid);
             }
         }
+        // Also recompute each resized container itself so `@container` rules or
+        // container-query units on `cid::before` / `cid::after` refresh without
+        // invalidating `cid`'s following siblings.
+        for &cid in dirty_containers {
+            if let Some(entry) = self.entries.get_mut(&cid) {
+                entry.invalid = true;
+            }
+        }
         true
     }
 }
@@ -1779,11 +1787,27 @@ mod tests {
         assert!(cache.update_sizes(sizes.clone()));
         // Cache must NOT have been globally wiped.
         assert!(!cache.nodes.entries.is_empty());
+        // Seed a sentinel color on cached `#c1` and `#c2` to verify `#c1` itself
+        // recomputes (for `cid::before`/`cid::after`) while `#c2` is reused!
+        let sentinel = crate::CssColor::rgb(77, 88, 99);
+        cache.nodes.entries.get_mut(&c1).unwrap().style.as_mut().unwrap().color = sentinel;
+        cache.nodes.entries.get_mut(&c2).unwrap().style.as_mut().unwrap().color = sentinel;
         let s1 = cache.compute(&doc, &sheets, vp, &interaction);
         assert_eq!(s1[&k1].color, crate::CssColor::rgb(220, 30, 40));
         assert_eq!(s1[&k2].color, crate::CssColor::rgb(10, 20, 30));
+        assert_ne!(
+            s1[&c1].color, sentinel,
+            "resized container #c1 itself (for ::before/::after) must recompute"
+        );
+        assert_eq!(
+            s1[&c2].color, sentinel,
+            "unrelated sibling container #c2 must be reused directly from cache"
+        );
         assert!(
-            !cache.nodes.entries[&k2].invalid && !cache.nodes.entries[&outside].invalid && !cache.nodes.entries[&p0].invalid,
+            !cache.nodes.entries[&c2].invalid
+                && !cache.nodes.entries[&k2].invalid
+                && !cache.nodes.entries[&outside].invalid
+                && !cache.nodes.entries[&p0].invalid,
             "unrelated container #c2 and #outside must stay cached without invalidation"
         );
         // Updating with identical sizes is a no-op.

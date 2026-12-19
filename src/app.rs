@@ -148,7 +148,7 @@ pub struct BrowserApp {
     pub needs_redraw: bool,
     gpu_video_overlay: bool,
     top_chrome_dirty: bool,
-    last_present_sig: Option<(u32, u32, u32, u64)>,
+    last_present_sig: Option<(u32, u32, u32, u64, u32)>,
     last_present_scroll: (u32, u32),
     last_present_hovered_link: Option<String>,
     os_wheel_enabled: bool,
@@ -345,6 +345,7 @@ impl BrowserApp {
             win_h,
             self.tabs[self.active_tab].id,
             self.tabs[self.active_tab].nav_generation,
+            self.tabs[self.active_tab].zoom.to_bits(),
         );
         if self.last_present_sig == Some(cur_sig) && (win_w, win_h) == (self.painter.width, self.painter.height) {
             let vp = self.chrome_layout.webpage_viewport;
@@ -1255,6 +1256,7 @@ impl BrowserApp {
                 if modifiers.ctrl {
                     let cur_z = self.cur_tab().zoom;
                     self.cur_tab_mut().set_zoom(cur_z + delta_y * 0.1);
+                    self.top_chrome_dirty = true;
                 } else {
                     let vp = self.chrome_layout.webpage_viewport;
                     // WM_MOUSEHWHEEL is positive towards the right. Shift
@@ -2387,6 +2389,7 @@ impl BrowserApp {
                 win_h,
                 self.tabs[self.active_tab].id,
                 self.tabs[self.active_tab].nav_generation,
+                self.tabs[self.active_tab].zoom.to_bits(),
             ));
             return;
         }
@@ -2424,6 +2427,7 @@ impl BrowserApp {
             win_h,
             self.tabs[self.active_tab].id,
             self.tabs[self.active_tab].nav_generation,
+            self.tabs[self.active_tab].zoom.to_bits(),
         );
         let cur_scroll = (
             self.tabs[self.active_tab].scroll_y.to_bits(),
@@ -2464,15 +2468,26 @@ impl BrowserApp {
         {
             // Pure viewport-localized update (e.g. partial paint, caret/hover in page):
             // copy and upload ONLY the dirty viewport rows, skipping chrome redraw!
+            // If the dirty rows overlap the bottom-left hovered-link pill, expand the
+            // copied range through the full pill band first so the prior translucent
+            // pill is restored cleanly before repainting it once.
+            let vp_y = vp.y.round().max(0.0) as u32;
+            let pill_vp_y0 = pill_top.saturating_sub(vp_y);
+            let hovered_active = self.tabs[self.active_tab].hovered_link.is_some();
+            let copy_rows = if hovered_active && vp_y.saturating_add(rows.1) > pill_top {
+                (rows.0.min(pill_vp_y0), rows.1.max(vp.height.ceil() as u32))
+            } else {
+                rows
+            };
             let (wy0, wy1) = self.tabs[self.active_tab].paint_viewport_dirty(
                 &mut self.painter,
                 &mut self.fonts,
                 vp,
                 page_caret,
-                Some(rows),
+                Some(copy_rows),
             );
             self.tabs[self.active_tab].needs_repaint = false;
-            if self.tabs[self.active_tab].hovered_link.is_some() && wy1 > pill_top {
+            if hovered_active && wy1 > pill_top {
                 paint_hovered_link_pill(
                     &mut self.painter,
                     &mut self.fonts,
@@ -2481,8 +2496,10 @@ impl BrowserApp {
                     dark,
                     lang,
                 );
+                (wy0.min(pill_top).min(win_h), win_h)
+            } else {
+                (wy0.min(win_h), wy1.min(win_h))
             }
-            (wy0.min(win_h), wy1.min(win_h))
         } else if can_reuse_chrome {
             // Top chrome (0..vp.y) is clean: skip redrawing the tab bar, toolbar,
             // omnibox, and bookmarks; copy viewport rows and repaint ONLY the 12 px

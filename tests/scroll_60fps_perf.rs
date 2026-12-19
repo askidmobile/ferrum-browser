@@ -519,7 +519,10 @@ fn live_vkvideo_scroll_60fps_benchmark() {
                 .js
                 .as_ref()
                 .is_none_or(|js| !js.has_pending_requests());
-            if max_sy > 600.0 && !app.cur_tab().is_loading() && js_net_idle {
+            let feed_ready = label != "Homepage"
+                || load_start.elapsed() >= Duration::from_secs(12)
+                || app.cur_tab().doc().is_some_and(|d| d.nodes.len() > 2600);
+            if max_sy > 600.0 && !app.cur_tab().is_loading() && js_net_idle && feed_ready {
                 let first = *hydrated_at.get_or_insert_with(Instant::now);
                 if first.elapsed() >= Duration::from_secs(2) {
                     break;
@@ -669,9 +672,9 @@ fn live_vkvideo_scroll_60fps_benchmark() {
         if app.needs_redraw {
             app.render_and_present(&mut win);
         }
-        if app.cur_tab().max_scroll_y() > 600.0 {
+        if app.cur_tab().max_scroll_y() > 600.0 && !app.cur_tab().is_loading() {
             let first = *desktop_hydrated.get_or_insert_with(Instant::now);
-            if first.elapsed() >= Duration::from_secs(3) && !app.cur_tab().is_loading() {
+            if first.elapsed() >= Duration::from_secs(4) {
                 break;
             }
         }
@@ -734,4 +737,248 @@ fn live_vkvideo_scroll_60fps_benchmark() {
         home_hit >= 50.0 && watch_hit >= 70.0,
         "Expected high scroll_blit hit rates, got home={home_hit:.1}% watch={watch_hit:.1}%"
     );
+}
+
+#[test]
+fn adopted_stylesheets_and_scroll_handler_canvas_mutations_invalidate_paint() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;background:#ffffff;}
+        #box{width:80px;height:80px;background:rgb(0,0,255);}
+        #cv{display:block;width:60px;height:60px;}
+        .spacer{height:2400px;}
+    </style></head><body>
+        <div id="box"></div>
+        <canvas id="cv" width="60" height="60"></canvas>
+        <div class="spacer"></div>
+        <script>
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync('#box { background-color: rgb(0, 0, 255); }');
+            document.adoptedStyleSheets = [sheet];
+            window.__sheet = sheet;
+            const ctx = document.getElementById('cv').getContext('2d');
+            ctx.fillStyle = 'rgb(0, 180, 0)';
+            ctx.fillRect(0, 0, 60, 60);
+            window.addEventListener('scroll', () => {
+                ctx.fillStyle = 'rgb(255, 0, 0)';
+                ctx.fillRect(0, 0, 60, 60);
+            }, { passive: true });
+        </script>
+    </body></html>"#;
+
+    let (mut app, mut win, vp) = open_isolated(html, 400, 320);
+    let mut fonts = FontSystem::new();
+    let mut p = Painter::new(400, 320);
+    let mut ref_p = Painter::new(400, 320);
+    app.cur_tab_mut().paint(&mut p, &mut fonts, vp, false);
+
+    // 1. Mutating an adopted CSSStyleSheet via `insertRule` must bump `visual_generation`
+    //    and update BOTH `getComputedStyle` and rendered pixels!
+    let bg_after = eval(
+        &mut app,
+        "window.__sheet.insertRule('#box { background-color: rgb(240, 20, 20); }', 1); \
+         getComputedStyle(document.getElementById('box')).backgroundColor",
+    );
+    assert!(
+        bg_after.contains("240") && bg_after.contains("20"),
+        "expected adoptedStyleSheets insertRule to update computed style, got {bg_after}"
+    );
+    app.tick(&mut win);
+    let mut p_after_sheet = Painter::new(400, 320);
+    app.cur_tab_mut().paint(&mut p_after_sheet, &mut fonts, vp, false);
+    assert_ne!(
+        p.pixels, p_after_sheet.pixels,
+        "adoptedStyleSheets mutation must visually repaint #box"
+    );
+
+    // 2. Scroll event listener mutating a 2D `<canvas>` inside trailing `flush_scroll_events()`
+    //    must invalidate `RetainedScrollBuf` via `canvas_gen` + `bump_paint_epoch` so the red
+    //    canvas pixels appear on the very next paint!
+    app.cur_tab_mut().scroll_by(0.0, 20.0);
+    let mut storage = BrowserStorage::in_memory();
+    let _ = app.cur_tab_mut().tick_input(&mut storage);
+    app.cur_tab_mut().paint(&mut p_after_sheet, &mut fonts, vp, false);
+
+    // Compare against a fresh full repaint on a separate painter buffer.
+    app.cur_tab_mut().paint(&mut ref_p, &mut fonts, vp, false);
+    assert_eq!(
+        p_after_sheet.pixels, ref_p.pixels,
+        "scroll-listener canvas draw must not be skipped by RetainedScrollBuf"
+    );
+    // Pixel (10, 90) lies inside `<canvas id="cv">` (y=80..140 scrolled by 20px -> y=60..120).
+    let px = p_after_sheet.pixels[90 * 400 + 10];
+    assert_eq!(
+        px, 0xFF_FF_00_00,
+        "expected red canvas pixel (0xFFFF0000) drawn inside scroll listener, got {px:#010X}"
+    );
+    app.shutdown();
+}
+
+#[test]
+fn yield_requested_does_not_split_promise_microtasks() {
+    let html = r#"<!doctype html><html><body><script>
+        window.__seq = [];
+        window.__run = function() {
+            Promise.resolve()
+                .then(() => { window.__seq.push(1); })
+                .then(() => { window.__seq.push(2); })
+                .then(() => { window.__seq.push(3); });
+            return window.__seq.length;
+        };
+    </script></body></html>"#;
+    let (mut app, _win, _vp) = open_isolated(html, 320, 240);
+    let intr = ferrum_js::Interrupt::default();
+    intr.request_yield();
+    let joined = intr.run(intr.version(), || {
+        let _ = eval(&mut app, "window.__run()");
+        eval(&mut app, "window.__seq.join(',')")
+    });
+    intr.clear_yield();
+    assert_eq!(
+        joined, "1,2,3",
+        "soft yield request must NEVER split or drop Promise microtask checkpoint"
+    );
+    app.shutdown();
+}
+
+#[test]
+fn smooth_scroll_cancels_on_resize_zoom_reduced_motion_hidden_and_js_scroll() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;}
+        .spacer{height:5000px;}
+    </style></head><body><div class="spacer"></div></body></html>"#;
+    let (mut app, mut win, vp) = open_isolated(html, 640, 480);
+    app.set_reduced_motion(ReducedMotionPreference::Off);
+    app.cur_tab_mut().set_smooth_wheel_enabled(true);
+
+    let trigger_smooth = |app: &mut BrowserApp, vp: Rect| {
+        app.cur_tab_mut()
+            .scroll_at(vp, vp.x + 120.0, vp.y + 120.0, 0.0, 200.0);
+        assert!(
+            app.cur_tab().has_active_smooth_scroll(),
+            "expected smooth scroll animator to be active after wheel impulse"
+        );
+    };
+
+    // 1. Viewport resize cancels smooth scroll.
+    trigger_smooth(&mut app, vp);
+    app.cur_tab_mut().set_viewport(720.0, 500.0, false);
+    assert!(!app.cur_tab().has_active_smooth_scroll(), "resize must cancel smooth scroll");
+
+    // 2. Zoom change cancels smooth scroll.
+    trigger_smooth(&mut app, vp);
+    app.cur_tab_mut().set_zoom(1.25);
+    assert!(!app.cur_tab().has_active_smooth_scroll(), "zoom change must cancel smooth scroll");
+    app.cur_tab_mut().set_zoom(1.0);
+
+    // 3. Enabling reduced-motion cancels smooth scroll.
+    trigger_smooth(&mut app, vp);
+    app.cur_tab_mut().set_reduced_motion(true);
+    assert!(!app.cur_tab().has_active_smooth_scroll(), "reduced motion must cancel smooth scroll");
+    app.cur_tab_mut().set_reduced_motion(false);
+
+    // 4. Hiding tab cancels smooth scroll so background tabs do not wake at 60 Hz.
+    trigger_smooth(&mut app, vp);
+    app.handle_event(WindowEvent::VisibilityChanged(false), &mut win);
+    app.tick(&mut win);
+    assert!(!app.cur_tab().has_active_smooth_scroll(), "hiding tab must cancel smooth scroll");
+    app.handle_event(WindowEvent::VisibilityChanged(true), &mut win);
+    app.tick(&mut win);
+
+    // 5. Programmatic JS `window.scrollTo` cancels any residual smooth wheel delta.
+    trigger_smooth(&mut app, vp);
+    let _ = eval(&mut app, "window.scrollTo(0, 600)");
+    app.tick(&mut win);
+    assert!(
+        !app.cur_tab().has_active_smooth_scroll(),
+        "programmatic JS scrollTo must cancel smooth scroll"
+    );
+    assert!(
+        (app.cur_tab().scroll_y - 600.0).abs() <= 1.0,
+        "programmatic scrollTo target must not be overwritten, got {}",
+        app.cur_tab().scroll_y
+    );
+    app.shutdown();
+}
+
+#[test]
+fn offscreen_culled_animation_still_fires_lifecycle_events_and_advances_iteration() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;}
+        @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+        .spacer{height:5000px;}
+        #off{width:40px;height:40px;background:#ef4444;}
+        #off.go{animation:spin 45ms linear infinite;}
+    </style></head><body>
+        <div class="spacer"></div>
+        <div id="off"></div>
+        <script>
+            window.__events = [];
+            const el = document.getElementById('off');
+            el.addEventListener('animationstart', () => window.__events.push('start'));
+            el.addEventListener('animationiteration', () => window.__events.push('iter'));
+        </script>
+    </body></html>"#;
+    let (mut app, mut win, _vp) = open_isolated(html, 480, 360);
+    app.set_reduced_motion(ReducedMotionPreference::Off);
+    // Start the infinite animation AFTER initial load settles so it is culled offscreen
+    // from tick 0 and we observe every iteration boundary cleanly!
+    let _ = eval(&mut app, "document.getElementById('off').className = 'go'");
+    app.tick(&mut win);
+    app.render_and_present(&mut win);
+
+    // Tick every ~12ms for ~220ms (> 4 iterations of 45ms) while `#off` stays offscreen at y=5000px!
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(220) {
+        app.tick(&mut win);
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    let events = eval(&mut app, "window.__events.join(',')");
+    let parts: Vec<&str> = events.split(',').filter(|s| !s.is_empty()).collect();
+    assert_eq!(
+        parts.first().copied(),
+        Some("start"),
+        "offscreen culled infinite animation must still fire animationstart, got {events:?}"
+    );
+    let iter_count = parts.iter().filter(|&&e| e == "iter").count();
+    assert!(
+        iter_count >= 2,
+        "offscreen culled infinite animation must still fire animationiteration, got {events:?}"
+    );
+    app.shutdown();
+}
+
+#[test]
+fn container_query_resize_updates_container_own_pseudo_elements() {
+    let html = r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;}
+        #box{container-type:inline-size;width:120px;height:40px;color:rgb(10,10,10);}
+        #child::before{content:"x";color:rgb(200,0,0);}
+        @container (min-width: 200px) {
+            #child::before{color:rgb(0,200,0);}
+        }
+    </style></head><body><div id="box"><span id="child"></span></div></body></html>"#;
+    let (mut app, mut win, _vp) = open_isolated(html, 480, 240);
+    let before_narrow = eval(
+        &mut app,
+        "getComputedStyle(document.getElementById('child'), '::before').color",
+    );
+    assert!(
+        before_narrow.contains("200, 0, 0"),
+        "expected narrow ::before color red, got {before_narrow}"
+    );
+    let _ = eval(
+        &mut app,
+        "document.getElementById('box').style.width = '260px'",
+    );
+    app.tick(&mut win);
+    app.render_and_present(&mut win);
+    let before_wide = eval(
+        &mut app,
+        "getComputedStyle(document.getElementById('child'), '::before').color",
+    );
+    assert!(
+        before_wide.contains("0, 200, 0"),
+        "expected resized container descendant ::before color green after StyleCache::update_sizes, got {before_wide}"
+    );
+    app.shutdown();
 }

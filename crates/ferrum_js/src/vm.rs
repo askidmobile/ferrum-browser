@@ -3116,17 +3116,20 @@ impl JsRuntime {
         self.draining = true;
         let outer = self.step_budget;
         let mut remaining = limit;
+        let start = self.now_ms();
         let end = if self.microtasks.is_empty() {
             f64::INFINITY
         } else {
-            self.frame_deadline(self.now_ms())
+            self.frame_deadline(start)
         };
         for index in 0..4096 {
             self.flush_mutations();
             if remaining == 0
                 || crate::interrupt::requested()
-                || (index != 0 && crate::interrupt::yield_requested())
                 || (index != 0 && end.is_finite() && self.now_ms() >= end)
+                || (index != 0
+                    && crate::interrupt::yield_requested()
+                    && self.now_ms() >= start + 4.0)
             {
                 break;
             }

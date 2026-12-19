@@ -1582,12 +1582,8 @@ impl Renderer {
         if version != self.pipe.interrupt.version() {
             return;
         }
-        if !has_scroll_input && self.pipe.interrupt.is_yield_requested() {
-            // A wheel/scroll event arrived while this background tick was running:
-            // yield immediately before painting the stale pre-scroll frame so the
-            // queued wheel input is processed on the very next loop iteration.
-            return;
-        }
+        let skip_paint_for_urgent_scroll =
+            !has_scroll_input && self.pipe.interrupt.is_yield_requested();
         if self.sticky_media_activated
             && self.activated_gen != Some(tab.nav_generation)
             && let Some(js) = &mut tab.js
@@ -1602,7 +1598,12 @@ impl Renderer {
         }
         let mut frame = None;
         let mut video_update: Option<Option<VideoLayer>> = None;
-        if view.visible
+        // If a wheel/scroll event arrived while this background tick was running,
+        // skip painting the stale pre-scroll frame (so the queued wheel input is
+        // processed on the very next loop iteration) while still committing any
+        // side effects (`opened`, `pointer`, `report`, `out.ack`, `self.last`).
+        if !skip_paint_for_urgent_scroll
+            && view.visible
             && tab.needs_repaint
             && (view.w as usize).saturating_mul(view.h as usize) <= MAX_PIXELS
         {
@@ -2057,7 +2058,10 @@ impl Tab {
         if self.page_visible == visible && self.page_focused == focused {
             return;
         }
-        if !visible { self.leave_pointer(); }
+        if !visible {
+            self.leave_pointer();
+            self.smooth_scroll.cancel();
+        }
         if self.page_visible != visible {
             self.set_image_animations_visible(visible, Instant::now());
         }
