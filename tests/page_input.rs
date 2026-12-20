@@ -5176,3 +5176,123 @@ fn target_blank_preserves_navigation_initiator_and_referrer_policy() {
     drop(task_a);
     drop(task_b);
 }
+
+#[test]
+fn popup_ids_survive_opener_reload_noopener_bypasses_named_iframe_and_anchor_preserves_script_open() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(10, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/opener" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="open-btn" style="display:block;width:200px;height:40px">Open</button>
+                  <button id="noop-btn" style="display:block;width:200px;height:40px">NoopenerNamed</button>
+                  <a id="both-link" href="/anchor-dest" target="_blank" style="display:block;width:200px;height:40px">Both</a>
+                  <iframe id="pv" name="preview" src="/preview-init" style="width:100px;height:40px"></iframe>
+                  <script>
+                    document.getElementById('open-btn').addEventListener('click', () => {
+                      window.__p = window.open('/pop', '_blank');
+                    });
+                    document.getElementById('noop-btn').addEventListener('click', () => {
+                      window.__noopRet = window.open('/fresh-tab', 'preview', 'noopener');
+                    });
+                    document.getElementById('both-link').addEventListener('click', () => {
+                      window.open('/script-dest', '_blank');
+                    });
+                  </script>
+                </body>"#,
+            ),
+            "/preview-init" | "/pop" | "/fresh-tab" | "/anchor-dest" | "/script-dest" => {
+                common::response(
+                    "200 OK",
+                    "Content-Type: text/html; charset=utf-8\r\n",
+                    &format!("<!doctype html><body>{path}</body>"),
+                )
+            }
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/opener"));
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..8 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Open popup #1, reload opener tab, then open popup #2.
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 0;
+    p.app.tabs[0].reload(&mut p.app.storage);
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    let old_tab_id = p.app.tabs[1].id;
+    let new_tab_id = p.app.tabs[2].id;
+
+    // Closing popup #1 from UI must NOT mark the post-reload popup #2 handle closed.
+    p.app.close_tab(1);
+    p.frame();
+    p.app.active_tab = 0;
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].id, new_tab_id);
+    assert_ne!(p.app.tabs[1].id, old_tab_id);
+    assert_eq!(p.eval("String(window.__p.closed)"), "false");
+
+    // Closing popup #2 via the new document's handle closes popup #2 cleanly.
+    p.eval("window.__p.close()");
+    p.frame();
+    assert_eq!(p.app.tabs.len(), 1);
+    assert_eq!(p.eval("String(window.__p.closed)"), "true");
+
+    // 2. window.open(url, 'preview', 'noopener') opens a new tab instead of overwriting `<iframe name="preview">`.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 60.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/fresh-tab");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(window.__noopRet)"), "null");
+    assert_eq!(
+        p.eval("document.getElementById('pv').contentWindow.location.pathname"),
+        "/preview-init"
+    );
+
+    // 3. Non-prevented <a target="_blank"> click whose handler also calls window.open() opens BOTH tabs.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 100.0);
+    assert_eq!(p.app.tabs.len(), 4);
+    let paths: Vec<&str> = p.app.tabs.iter().map(|t| t.url.path.as_str()).collect();
+    assert!(paths.contains(&"/anchor-dest"), "paths={paths:?}");
+    assert!(paths.contains(&"/script-dest"), "paths={paths:?}");
+
+    drop(task);
+}

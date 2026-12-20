@@ -985,9 +985,9 @@ pub struct Tab {
     smooth_wheel_enabled: bool,
     pub(super) smooth_scroll: SmoothWheelAnimator,
     net_waker: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// `(opener_tab_id, popup_id)` when this tab was opened by script via
-    /// `window.open()` without `noopener`.
-    pub(crate) opener: Option<(u32, u64)>,
+    /// `(opener_tab_id, opener_nav_gen, popup_id)` when this tab was opened by
+    /// script via `window.open()` without `noopener`.
+    pub(crate) opener: Option<(u32, u64, u64)>,
     pending_open_tabs: VecDeque<(ferrum_js::OpenTabRequest, bool)>,
     pending_popup_ops: VecDeque<ferrum_js::PopupOp>,
     pending_popup_messages: VecDeque<(Vec<u8>, String, String)>,
@@ -1223,13 +1223,10 @@ impl Tab {
         }
     }
 
-    pub(super) fn drain_js_popup_queues(
-        &mut self,
-        focus_new_tabs: bool,
-    ) -> Option<ferrum_js::OpenTabRequest> {
+    pub(super) fn drain_js_popup_queues(&mut self, focus_new_tabs: bool) {
         let (raw_opens, raw_ops) = {
             let Some(js) = &mut self.js else {
-                return None;
+                return;
             };
             (
                 std::mem::take(&mut js.pending_open_tabs),
@@ -1241,26 +1238,24 @@ impl Tab {
                 self.pending_popup_ops.push_back(op);
             }
         }
-        let mut first = None;
         for req in raw_opens {
             if !self.is_allowed_open_target(&req.url) {
                 continue;
             }
-            if first.is_none() {
-                first = Some(req);
-            } else if self.pending_open_tabs.len() < 8 {
+            if self.pending_open_tabs.len() < 8 {
                 self.pending_open_tabs.push_back((req, focus_new_tabs));
             }
         }
-        first
     }
 
-    pub(crate) fn notify_popup_closed(&mut self, popup_id: u64) {
+    pub(crate) fn notify_popup_closed(&mut self, expected_nav_gen: u64, popup_id: u64) {
         if let Some(worker) = &self.worker {
-            worker.post(worker::Command::PopupClosed(popup_id));
+            worker.post(worker::Command::PopupClosed(expected_nav_gen, popup_id));
             return;
         }
-        if let Some(js) = &mut self.js {
+        if self.nav_generation == expected_nav_gen
+            && let Some(js) = &mut self.js
+        {
             js.mark_popup_closed(popup_id);
         }
     }
@@ -4606,11 +4601,7 @@ impl Tab {
             }
         }
         self.flush_pending_popup_messages();
-        if let Some(open_req) = self.drain_js_popup_queues(false)
-            && self.pending_open_tabs.len() < 8
-        {
-            self.pending_open_tabs.push_front((open_req, false));
-        }
+        self.drain_js_popup_queues(false);
         self.drain_js_transfers();
         self.harvest_js_telemetry();
         let _ = self.sync_focus_from_js();
@@ -11083,9 +11074,10 @@ impl Tab {
             });
         }
         if default_prevented || !self.selected_text.is_empty() {
-            if let Some(open_req) = self.drain_js_popup_queues(true)
-                && default_prevented
+            self.drain_js_popup_queues(true);
+            if default_prevented
                 && self.selected_text.is_empty()
+                && let Some((open_req, _)) = self.pending_open_tabs.pop_front()
             {
                 return TabAction::OpenNewTab(open_req);
             }
@@ -11123,7 +11115,7 @@ impl Tab {
             && self.url.allows_navigation_to(&target_url)
             && target_url.scheme != "javascript"
         {
-            let _ = self.drain_js_popup_queues(true);
+            self.drain_js_popup_queues(true);
             return TabAction::OpenNewTab(self.build_anchor_open_request(link_node, target_url));
         }
 
@@ -11131,7 +11123,7 @@ impl Tab {
             if let Some(target_id) = resolved_click_target.or_else(|| hit.as_ref().map(|h| h.node))
                 && self.request_preferences(target_id)
             {
-                let _ = self.drain_js_popup_queues(true);
+                self.drain_js_popup_queues(true);
                 return TabAction::None;
             }
             if let Some(href) = &link_href
@@ -11160,33 +11152,34 @@ impl Tab {
                         )
                     })
                 {
-                    let _ = self.drain_js_popup_queues(true);
+                    self.drain_js_popup_queues(true);
                     self.needs_style_and_layout = true;
                     self.needs_repaint = true;
                     return TabAction::None;
                 }
                 let opens_new_tab = anchor_target.eq_ignore_ascii_case("_blank") || is_named_target;
                 if opens_new_tab && matches!(target_url.scheme.as_str(), "http" | "https") {
-                    let _ = self.drain_js_popup_queues(true);
+                    self.drain_js_popup_queues(true);
                     return TabAction::OpenNewTab(open_req);
                 }
                 let request = open_req.into_http_request();
-                let _ = self.drain_js_popup_queues(true);
+                self.drain_js_popup_queues(true);
                 self.send_request(request, true, storage);
                 return TabAction::TitleOrUrlChanged;
             }
 
             if let Some(request) = self.js.as_mut().and_then(|js| js.pending_form.take()) {
-                let _ = self.drain_js_popup_queues(true);
+                self.drain_js_popup_queues(true);
                 self.send_request(request, true, storage);
                 return TabAction::TitleOrUrlChanged;
             }
 
-            if let Some(open_req) = self.drain_js_popup_queues(true) {
+            self.drain_js_popup_queues(true);
+            if let Some((open_req, _)) = self.pending_open_tabs.pop_front() {
                 return TabAction::OpenNewTab(open_req);
             }
         } else {
-            let _ = self.drain_js_popup_queues(true);
+            self.drain_js_popup_queues(true);
         }
 
         TabAction::None

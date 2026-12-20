@@ -3352,9 +3352,7 @@ impl Tab {
         if let Some(c) = &mut self.worker {
             return std::mem::take(&mut c.opened);
         }
-        if let Some(req) = self.drain_js_popup_queues(false) {
-            self.pending_open_tabs.push_front((req, false));
-        }
+        self.drain_js_popup_queues(false);
         std::mem::take(&mut self.pending_open_tabs)
     }
     pub(crate) fn take_popup_ops(&mut self) -> VecDeque<ferrum_js::PopupOp> {

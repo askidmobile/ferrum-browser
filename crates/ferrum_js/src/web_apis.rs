@@ -445,6 +445,18 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
     let target = raw_target.trim();
     let target = if target.is_empty() { "_blank" } else { target };
     let (noopener, noreferrer) = window_open_features_flags(&features);
+    // Per HTML §7.2.2 (`window.open` + `noopener`/`noreferrer`), non-reserved
+    // target names must open a fresh auxiliary browsing context (`_blank`)
+    // rather than reusing/navigating an existing named frame or popup.
+    let target = if noopener
+        && !target.eq_ignore_ascii_case("_self")
+        && !target.eq_ignore_ascii_case("_top")
+        && !target.eq_ignore_ascii_case("_parent")
+    {
+        "_blank"
+    } else {
+        target
+    };
     let referrer_policy = noreferrer.then_some(ferrum_net::ReferrerPolicy::NoReferrer);
     let caller_realm = rt.realms.current;
     let caller_global = rt.global_obj;
@@ -707,9 +719,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
     let popup_id = if noopener {
         None
     } else {
-        let id = rt.next_popup_id;
-        rt.next_popup_id = rt.next_popup_id.wrapping_add(1).max(1);
-        Some(id)
+        Some(crate::popup::alloc_popup_id())
     };
     rt.pending_open_tabs.push_back(crate::OpenTabRequest {
         url: resolved.clone(),

@@ -830,6 +830,7 @@ impl HttpClient {
                     return Err("Connection cancelled".into());
                 }
                 let second_peer = retry_tcp.peer_addr().ok();
+                req.clock.stamp(|t, at| t.secure_start = Some(at));
                 match TlsStream::connect_alpn_tls12_partitioned(
                     host,
                     retry_tcp,
@@ -858,6 +859,7 @@ impl HttpClient {
                         if self.request_cancelled(req) {
                             return Err("Connection cancelled".into());
                         }
+                        req.clock.stamp(|t, at| t.secure_start = Some(at));
                         TlsStream::connect_alpn_tls12_partitioned(
                             host,
                             h1_tcp,
