@@ -23,6 +23,18 @@ pub use background::{BgBox, BgPattern, BgRepeat};
 pub(crate) mod vector;
 pub use vector::VectorStyle;
 
+#[inline]
+fn contains_ascii_ci_var(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 4
+        && b.windows(4).any(|w| {
+            (w[0] | 0x20) == b'v'
+                && (w[1] | 0x20) == b'a'
+                && (w[2] | 0x20) == b'r'
+                && w[3] == b'('
+        })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overflow { Visible, Hidden, Clip, Scroll, Auto }
 impl Overflow {
@@ -2221,7 +2233,7 @@ fn compute_node<'a, 'b>(
         m.pseudo_el.is_none()
             && (m.decl.value.eq_ignore_ascii_case("revert")
                 || m.decl.value.eq_ignore_ascii_case("revert-layer")
-                || m.decl.value.to_ascii_lowercase().contains("var("))
+                || contains_ascii_ci_var(&m.decl.value))
     });
     let mut ua_b: Option<(f32, bool, bool)> = None;
     let mut sheet_b: Option<(f32, bool, bool)> = None;

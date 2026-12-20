@@ -150,15 +150,21 @@ fn validate(rt: &mut JsRuntime, token: &str) -> Result<(), JsVal> {
 }
 pub(crate) fn set_value(rt: &mut JsRuntime, node: NodeId, v: &JsVal) {
     let text = rt.val_to_string(v);
+    let before = rt.doc.dirty_generation;
     rt.doc.set_attribute(node, "class", &text);
-    rt.dom_mutated = true;
+    if rt.doc.dirty_generation != before {
+        rt.dom_mutated = true;
+    }
 }
 fn update(rt: &mut JsRuntime, node: NodeId, parts: &[String]) {
-    if parts.is_empty() && rt.doc.get_attribute(node, "class").is_none() {
+    if parts.is_empty() && rt.doc.as_element(node).and_then(|e| e.get_attr("class")).is_none() {
         return;
     }
+    let before = rt.doc.dirty_generation;
     rt.doc.set_attribute(node, "class", &parts.join(" "));
-    rt.dom_mutated = true;
+    if rt.doc.dirty_generation != before {
+        rt.dom_mutated = true;
+    }
 }
 fn change(rt: &mut JsRuntime, t: JsVal, arguments: &[JsVal], add: bool) -> Result<JsVal, JsVal> {
     let node = receiver(rt, &t)?;
@@ -168,15 +174,25 @@ fn change(rt: &mut JsRuntime, t: JsVal, arguments: &[JsVal], add: bool) -> Resul
     }
     let mut parts = tokens(rt, node).to_vec();
     if add {
-        let mut seen = parts
-            .iter()
-            .cloned()
-            .collect::<std::collections::HashSet<_>>();
-        for v in names {
-            if seen.insert(v.clone()) {
-                parts.push(v)
+        if parts.len() <= 8 {
+            for v in names {
+                if !parts.iter().any(|existing| existing == &v) {
+                    parts.push(v);
+                }
+            }
+        } else {
+            let mut seen = parts
+                .iter()
+                .cloned()
+                .collect::<std::collections::HashSet<_>>();
+            for v in names {
+                if seen.insert(v.clone()) {
+                    parts.push(v);
+                }
             }
         }
+    } else if names.len() <= 8 {
+        parts.retain(|part| !names.iter().any(|n| n == part));
     } else {
         let names = names.into_iter().collect::<std::collections::HashSet<_>>();
         parts.retain(|part| !names.contains(part));

@@ -84,6 +84,8 @@ pub struct JsTickTelemetry {
     pub events_us: u32,
     pub microtasks_obs_us: u32,
     pub gc_us: u32,
+    pub forced_style_us: u32,
+    pub forced_layout_us: u32,
 }
 
 impl JsTickTelemetry {
@@ -106,7 +108,9 @@ impl JsTickTelemetry {
                 self.microtasks_obs_us = self.microtasks_obs_us.saturating_add(us);
             }
             PerfStage::JsGc => self.gc_us = self.gc_us.saturating_add(us),
-            PerfStage::Idle | PerfStage::Style | PerfStage::Layout | PerfStage::Paint => {}
+            PerfStage::Style => self.forced_style_us = self.forced_style_us.saturating_add(us),
+            PerfStage::Layout => self.forced_layout_us = self.forced_layout_us.saturating_add(us),
+            PerfStage::Idle | PerfStage::Paint => {}
         }
     }
 }
@@ -181,7 +185,9 @@ impl JsRuntime {
             .saturating_duration_since(now)
             .as_micros()
             .min(u32::MAX as u128) as u32;
-        if prev_stage == PerfStage::Idle && wall_us >= SLOW_FRAME_THRESHOLD_US {
+        let record_stage = prev_stage == PerfStage::Idle
+            || matches!(stage, PerfStage::Style | PerfStage::Layout);
+        if record_stage && wall_us >= SLOW_FRAME_THRESHOLD_US {
             let gc_delta = self.perf.tick.gc_us.saturating_sub(gc_before);
             let attributed_stage = if stage != PerfStage::JsGc && gc_delta > wall_us / 2 {
                 PerfStage::JsGc

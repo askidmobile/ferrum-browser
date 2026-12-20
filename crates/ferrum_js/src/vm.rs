@@ -2,7 +2,7 @@
 //! and Built-in Standard Library (`Object`, `Array`, `String`, `Math`, `JSON`, `Date`,
 //! `Promise`, `Map`, `Set`, `ArrayBuffer`, `DataView`, `TypedArray`s, `TextEncoder`/`Decoder`).
 
-mod coroutine;
+pub(crate) mod coroutine;
 pub use coroutine::generator::State as GeneratorState;
 mod json;
 mod objects;
@@ -475,57 +475,112 @@ impl IdentCache {
     }
 }
 
-fn collect_simple_hoists(stmts: &[JsStmt], top: bool, out: &mut Vec<JsString>) -> bool {
-    let mut stack: Vec<(&JsStmt, bool)> = stmts.iter().rev().map(|s| (s, top)).collect();
+fn collect_hoist_plan(ast: &FunctionAst) -> Option<CallHoistPlan> {
+    let mut lexicals: Vec<JsString> = Vec::new();
+    let mut vars: Vec<JsString> = Vec::new();
+    let mut funcs: Vec<(JsString, Arc<FunctionAst>)> = Vec::new();
+    let mut stack: Vec<(&JsStmt, bool)> = ast.body.iter().rev().map(|s| (s, true)).collect();
     while let Some((st, is_top)) = stack.pop() {
         match st {
-            JsStmt::VarDecl { kind: VarKind::Var, decls } => {
+            JsStmt::VarDecl {
+                kind: VarKind::Var,
+                decls,
+            } => {
                 for (pat, _) in decls {
-                    pat.visit_names(&mut |n: &str| {
-                        if !out.iter().any(|x| x.as_ref() == n) {
-                            out.push(JsString::from(n));
-                        }
-                    });
+                    pat_visit(pat, &mut vars);
                 }
             }
-            JsStmt::VarDecl { .. } => { if is_top { return false; } }
-            JsStmt::FuncDecl(_) => return false,
-            JsStmt::ClassDecl(_) => { if is_top { return false; } }
+            JsStmt::VarDecl {
+                kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
+                decls,
+            } if is_top => {
+                for (pat, _) in decls {
+                    pat_visit(pat, &mut lexicals);
+                }
+            }
+            JsStmt::ClassDecl(c) if is_top => {
+                if !lexicals.iter().any(|x| x.as_ref() == c.name.as_str()) {
+                    lexicals.push(JsString::from(c.name.as_str()));
+                }
+            }
+            JsStmt::FuncDecl(fn_ast) => {
+                if is_top {
+                    if let Some(name) = &fn_ast.name {
+                        if let Some((_, existing)) =
+                            funcs.iter_mut().find(|(n, _)| n.as_ref() == name.as_str())
+                        {
+                            *existing = Arc::clone(fn_ast);
+                        } else {
+                            funcs.push((JsString::from(name.as_str()), Arc::clone(fn_ast)));
+                        }
+                    }
+                } else if !ast.strict {
+                    // Sloppy-mode block-level function declarations follow Annex B.3.3.
+                    return None;
+                }
+            }
             JsStmt::Block(inner) => {
-                for s in inner.iter().rev() { stack.push((s, false)); }
+                for s in inner.iter().rev() {
+                    stack.push((s, false));
+                }
             }
             JsStmt::Labeled(_, inner) => stack.push((inner, false)),
             JsStmt::With(w) => stack.push((&w.1, false)),
             JsStmt::If(if_stmt) => {
-                if let Some(eb) = &if_stmt.else_branch { stack.push((eb, false)); }
+                if let Some(eb) = &if_stmt.else_branch {
+                    stack.push((eb, false));
+                }
                 stack.push((&if_stmt.then_branch, false));
             }
             JsStmt::While(w) => stack.push((&w.body, false)),
             JsStmt::DoWhile(d) => stack.push((&d.body, false)),
             JsStmt::For(f) => {
                 stack.push((&f.body, false));
-                if let Some(i) = &f.init { stack.push((i, false)); }
+                if let Some(i) = &f.init {
+                    stack.push((i, false));
+                }
             }
             JsStmt::ForInOf(f) => {
                 if f.var_kind == Some(VarKind::Var) {
-                    pat_visit(&f.pattern, out);
+                    pat_visit(&f.pattern, &mut vars);
                 }
                 stack.push((&f.body, false));
             }
             JsStmt::Switch(sw) => {
                 for (_, case) in &sw.cases {
-                    for s in case.iter().rev() { stack.push((s, false)); }
+                    for s in case.iter().rev() {
+                        stack.push((s, false));
+                    }
                 }
             }
             JsStmt::Try(tr) => {
-                if let Some(fb) = &tr.finally_block { for s in fb.iter().rev() { stack.push((s, false)); } }
-                if let Some(cb) = &tr.catch_block { for s in cb.iter().rev() { stack.push((s, false)); } }
-                for s in tr.try_block.iter().rev() { stack.push((s, false)); }
+                if let Some(fb) = &tr.finally_block {
+                    for s in fb.iter().rev() {
+                        stack.push((s, false));
+                    }
+                }
+                if let Some(cb) = &tr.catch_block {
+                    for s in cb.iter().rev() {
+                        stack.push((s, false));
+                    }
+                }
+                for s in tr.try_block.iter().rev() {
+                    stack.push((s, false));
+                }
             }
             _ => {}
         }
     }
-    true
+    if !lexicals.is_empty() || !funcs.is_empty() {
+        vars.retain(|v| {
+            !lexicals.contains(v) && !funcs.iter().any(|(fn_name, _)| fn_name == v)
+        });
+    }
+    Some(CallHoistPlan {
+        lexicals,
+        vars,
+        funcs,
+    })
 }
 fn pat_visit(pat: &BindingPattern, out: &mut Vec<JsString>) {
     pat.visit_names(&mut |n: &str| {
@@ -2707,6 +2762,7 @@ impl JsRuntime {
                 || self.realms.is_connected_node(&self.doc, *nid)
                 || self.dom_wrappers.get(nid).is_some_and(|id| obj_marked[id.0])
         });
+        self.events.rebuild_listened_nodes(&self.node_listeners);
         self.custom.sweep_realms(&realm_marked);
         self.modules.sweep_realms(&realm_marked);
         self.realms.sweep(&realm_marked, &mut self.doc, &mut self.open_doc_buffers);
@@ -3177,25 +3233,28 @@ impl JsRuntime {
             JsVal::Str(s) if depth > 0 => format!("\"{s}\""),
             JsVal::Str(s) => s.to_string(),
             JsVal::Symbol(s) => symbols::display(s).to_string(),
-            JsVal::Object(id) => match self.heap[id.0].kind.clone() {
+            JsVal::Object(id) => match &self.heap[id.0].kind {
                 ObjectKind::Array(items) => {
-                    let parts: Vec<String> = items
+                    let head: Vec<JsVal> = items.iter().take(16).cloned().collect();
+                    let parts: Vec<String> = head
                         .iter()
-                        .take(16)
                         .map(|v| self.format_console_val(v, depth + 1))
                         .collect();
                     format!("[{}]", parts.join(", "))
                 }
-                ObjectKind::TypedArray {kind,view} => {
-                    let length=self.view_bytes(&view).unwrap_or(0)/kind.bytes_per_element();
-                    let byte_offset=view.byte_offset;
-                    let b=view.buffer.borrow();
+                ObjectKind::TypedArray { kind, view } => {
+                    let kind = *kind;
+                    let view = view.clone();
+                    let length = self.view_bytes(&view).unwrap_or(0) / kind.bytes_per_element();
+                    let byte_offset = view.byte_offset;
+                    let b = view.buffer.borrow();
                     let sample: Vec<String> = (0..length.min(8))
-                        .map(|i| kind.element_text(&b,byte_offset,i))
+                        .map(|i| kind.element_text(&b, byte_offset, i))
                         .collect();
                     format!("{kind:?}({length}) [{}]", sample.join(", "))
                 }
                 ObjectKind::DomNode(nid) => {
+                    let nid = *nid;
                     if let Some(el) = self.doc.as_element(nid) {
                         if let Some(eid) = &el.id {
                             format!("<{}#{eid}>", el.tag_name)
@@ -3206,8 +3265,8 @@ impl JsRuntime {
                         String::from("[Node]")
                     }
                 }
+                ObjectKind::Error(err) if err.dom.is_some() => err.dom.as_ref().unwrap().text(),
                 ObjectKind::Ordinary => {
-                    if let ObjectKind::Error(err)=&self.heap[id.0].kind && let Some(details)=&err.dom{return details.text()}
                     if let Some(msg) = self.heap[id.0].props.get("message").map(|s| s.value.clone())
                         && let Some(nm) = self.heap[id.0].props.get("name").map(|s| s.value.clone())
                     {
@@ -4916,34 +4975,54 @@ impl JsRuntime {
         self.declare_list(stmts,env,true);
     }
     fn hoist_for_call(&mut self, ast: &FunctionAst, env: EnvId) {
-        if !ast.has_declarations { return; }
-        if let Some(vars) = ast.simple_hoists.get_or_init(|| {
-            let mut out = Vec::new();
-            if !collect_simple_hoists(&ast.body, true, &mut out) { return None; }
-            // The call environment starts with parameter bindings and the
-            // implicit `arguments` object; hoisting must not overwrite them.
-            if ast.simple_params {
-                out.retain(|v| !ast.params.iter().any(|p| {
-                    matches!(&p.pattern, BindingPattern::Ident(n) if n == v.as_ref())
-                }));
-            }
-            if !ast.is_arrow {
-                out.retain(|v| v.as_ref() != "arguments");
-            }
-            Some(out)
-        }) {
+        if !ast.has_declarations {
+            return;
+        }
+        if let Some(plan) = ast.hoist_plan.get_or_init(|| collect_hoist_plan(ast)) {
             let bindings = &mut self.envs[env.0].bindings;
-            bindings.reserve_small(bindings.len() + vars.len());
-            for name in vars {
-                // Fresh call environment, filtered list: append without lookups.
-                bindings.insert_unique_shaped(name.clone(), EnvEntry {
+            let was_empty = bindings.is_empty();
+            bindings.reserve_small(
+                bindings.len() + plan.lexicals.len() + plan.vars.len() + plan.funcs.len(),
+            );
+            for name in &plan.lexicals {
+                let entry = EnvEntry {
                     val: JsVal::Undefined,
                     is_const: false,
                     readonly_silent: false,
-                    uninitialized: false,
-                    lexical: false,
+                    uninitialized: true,
+                    lexical: true,
                     deletable: false,
-                }, 0);
+                };
+                if was_empty {
+                    bindings.insert_unique_shaped(name.clone(), entry, 0);
+                } else {
+                    bindings.insert(name.clone(), entry);
+                }
+            }
+            for name in &plan.vars {
+                if was_empty || !bindings.contains_key(name.as_ref()) {
+                    bindings.insert_unique_shaped(
+                        name.clone(),
+                        EnvEntry {
+                            val: JsVal::Undefined,
+                            is_const: false,
+                            readonly_silent: false,
+                            uninitialized: false,
+                            lexical: false,
+                            deletable: false,
+                        },
+                        0,
+                    );
+                }
+            }
+            for (name, fn_ast) in &plan.funcs {
+                let fn_val = self.instantiate_user_fn(Arc::clone(fn_ast), env, None, None);
+                if name.as_ref() == "*default*"
+                    && let JsVal::Object(id) = fn_val
+                {
+                    self.name_function(id, "default", MethodKind::Method);
+                }
+                self.define_var(env, name.as_ref(), fn_val, VarKind::Var);
             }
         } else {
             if !ast.strict {
@@ -5282,7 +5361,7 @@ impl JsRuntime {
                         return self.get_prop(target, key);
                     }
                     if matches!(o.kind, ObjectKind::DomNode(_))
-                        && o.props.is_empty()
+                        && !o.props.contains_key(key)
                         && let Some(proto_id) = o.proto
                         && let Ok(proto_u32) = u32::try_from(proto_id.0)
                     {
@@ -5836,8 +5915,10 @@ impl JsRuntime {
             }
             return Ok(());
         }
-        match self.heap[obj_id.0].kind.clone() {
-            ObjectKind::TypedArray {kind,view} => {
+        match &self.heap[obj_id.0].kind {
+            ObjectKind::TypedArray { kind, view } => {
+                let kind = *kind;
+                let view = view.clone();
                 if binary::numeric_key(key) && self.immutable(&view.buffer) {
                     return if strict{Err(self.throw_str("TypeError: immutable ArrayBuffer"))}else{Ok(())}
                 }
@@ -5854,10 +5935,11 @@ impl JsRuntime {
                 }
             }
             ObjectKind::NodeCollection(c) if key == "value" => {
+                let c = std::rc::Rc::clone(c);
                 if c.set_value(self, &val) { return Ok(()); }
             }
             ObjectKind::Attribute(attr) if matches!(key, "value" | "nodeValue" | "textContent") => {
-                let mut data = *attr;
+                let mut data = (**attr).clone();
                 let local = data.local_name().to_owned();
                 let value = if let Some(node) = data.owner_element {
                     crate::trusted::attribute(self, node, &local, &val)?
@@ -5883,6 +5965,7 @@ impl JsRuntime {
                 return Ok(());
             }
             ObjectKind::DomNode(nid) => {
+                let nid = *nid;
                 if let Some(slot) = self.dom_descriptor(obj_id,key) {
                     if let Some(setter) = slot.setter() {
                         self.call_function(setter,target.clone(),&[val])?;
@@ -5901,15 +5984,18 @@ impl JsRuntime {
             }
             ObjectKind::ResolvedStyle(..)=>return Err(crate::declarations::read_only(self)),
             ObjectKind::DomStyle(nid) => {
+                let nid = *nid;
                 crate::declarations::set(self, nid, key, &val);
                 return Ok(());
             }
             ObjectKind::TreeWalker(idx) => {
+                let idx = *idx;
                 if crate::dom_traversal_range::set_tree_walker_prop(self, idx, key, val.clone())? {
                     return Ok(());
                 }
             }
             ObjectKind::Canvas2D(nid) => {
+                let nid = *nid;
                 if crate::web_apis::set_canvas2d_prop(self, nid, key, &val) {
                     return Ok(());
                 }

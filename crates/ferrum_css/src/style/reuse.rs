@@ -184,12 +184,138 @@ impl HoverIndex {
     }
 }
 
+const SIBLING_NEXT: u8 = 1 << 0;
+const SIBLING_SUBSEQUENT: u8 = 1 << 1;
+
+#[derive(Default)]
+struct SiblingIndex {
+    all_next: bool,
+    all_subsequent: bool,
+    next_lhs: Vec<Filter>,
+    subsequent_lhs: Vec<Filter>,
+}
+
+impl SiblingIndex {
+    fn build(sheets: &[&Stylesheet], viewport: MediaViewport) -> Self {
+        let mut idx = Self::default();
+        let mut media = HashMap::new();
+        for sheet in sheets {
+            for rule in &sheet.rules {
+                if let Some(cond) = &rule.media_condition
+                    && !*media
+                        .entry(cond)
+                        .or_insert_with(|| crate::parser::matches_media_query(cond, viewport))
+                {
+                    continue;
+                }
+                for sel in &rule.selectors {
+                    idx.visit_complex(sel, false);
+                    if idx.all_subsequent {
+                        return idx;
+                    }
+                }
+            }
+        }
+        idx
+    }
+
+    fn record(&mut self, part: &CompoundSelector, subsequent: bool) {
+        let filter = HoverIndex::compound_filter(part);
+        let universal = Filter::default().permits(filter);
+        if subsequent {
+            if universal {
+                self.all_subsequent = true;
+                self.subsequent_lhs.clear();
+                self.next_lhs.clear();
+            } else if !self.all_subsequent {
+                HoverIndex::push_unique(&mut self.subsequent_lhs, filter);
+            }
+        } else if universal {
+            self.all_next = true;
+            self.next_lhs.clear();
+        } else if !self.all_next && !self.all_subsequent {
+            HoverIndex::push_unique(&mut self.next_lhs, filter);
+        }
+    }
+
+    fn visit_complex(&mut self, sel: &ComplexSelector, outer_sibling_after: bool) {
+        for (i, part) in sel.parts.iter().enumerate() {
+            let tail = if i < sel.combinators.len() {
+                &sel.combinators[i..]
+            } else {
+                &[]
+            };
+            let direct_sibling = matches!(
+                tail.first(),
+                Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+            );
+            let nested_outer_sibling = outer_sibling_after || direct_sibling;
+            for ps in &part.pseudos {
+                match ps {
+                    PseudoClass::Not(list)
+                    | PseudoClass::Is(list)
+                    | PseudoClass::Where(list)
+                    | PseudoClass::Host(list)
+                    | PseudoClass::HostContext(list)
+                    | PseudoClass::Slotted(list) => {
+                        for sub in list {
+                            self.visit_complex(sub, nested_outer_sibling);
+                            if self.all_subsequent {
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(&comb) = tail.first() {
+                match comb {
+                    Combinator::NextSibling => {
+                        let chained = outer_sibling_after
+                            || tail[1..].iter().any(|c| {
+                                matches!(
+                                    c,
+                                    Combinator::NextSibling | Combinator::SubsequentSibling
+                                )
+                            });
+                        self.record(part, chained);
+                    }
+                    Combinator::SubsequentSibling => {
+                        self.record(part, true);
+                    }
+                    Combinator::Child | Combinator::Descendant => {}
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn classify(&self, el: &ElementData) -> u8 {
+        if self.all_subsequent {
+            return SIBLING_SUBSEQUENT;
+        }
+        let mut mask = if self.all_next { SIBLING_NEXT } else { 0 };
+        if self.subsequent_lhs.is_empty() && (mask != 0 || self.next_lhs.is_empty()) {
+            return mask;
+        }
+        let f = Filter::element(Filter::default(), el);
+        if self.subsequent_lhs.iter().any(|&req| f.permits(req)) {
+            return SIBLING_SUBSEQUENT;
+        }
+        if mask == 0 && self.next_lhs.iter().any(|&req| f.permits(req)) {
+            mask |= SIBLING_NEXT;
+        }
+        mask
+    }
+}
+
 #[derive(Default)]
 pub struct StyleCache {
     sheets: Vec<Rc<Stylesheet>>,
     viewport: Option<(f32, f32, bool, bool)>,
     index: RuleIndex,
     hover: HoverIndex,
+    siblings: SiblingIndex,
     nodes: Elements,
     sizes: crate::container::Sizes,
     dirty_containers: HashSet<NodeId>,
@@ -254,6 +380,7 @@ impl StyleCache {
             );
             self.index = RuleIndex::build(&sheets, viewport);
             self.hover = HoverIndex::build(&sheets, viewport);
+            self.siblings = SiblingIndex::build(&sheets, viewport);
             self.sheets = author.to_vec();
             self.viewport = Some(key);
             self.nodes = Elements::default();
@@ -319,6 +446,7 @@ impl StyleCache {
         if !self.covers(author, viewport) {
             self.index = RuleIndex::build(&sheets, viewport);
             self.hover = HoverIndex::build(&sheets, viewport);
+            self.siblings = SiblingIndex::build(&sheets, viewport);
             self.sheets = author.to_vec();
             self.viewport = Some(key);
             self.nodes = Elements::default();
@@ -352,7 +480,13 @@ impl StyleCache {
                 None,
                 &self.sizes,
             );
-            if !self.nodes.populate(doc, interaction, &self.index.relational, &styles) {
+            if !self.nodes.populate(
+                doc,
+                interaction,
+                &self.index.relational,
+                &self.siblings,
+                &styles,
+            ) {
                 self.nodes = Elements::default();
             }
             return styles;
@@ -361,7 +495,13 @@ impl StyleCache {
         // always recompute fresh (never_reuse), while pure light-DOM subtrees
         // safely reuse cached styles even when the document has shadow roots.
         let dirty_containers = std::mem::take(&mut self.dirty_containers);
-        let cache = if self.nodes.prepare(doc, interaction, &self.index.relational, &dirty_containers) {
+        let cache = if self.nodes.prepare(
+            doc,
+            interaction,
+            &self.index.relational,
+            &self.siblings,
+            &dirty_containers,
+        ) {
             Some(&mut self.nodes)
         } else {
             self.nodes = Elements::default();
@@ -799,6 +939,9 @@ struct Entry {
     state: State,
     element: ElementData,
     children: Vec<NodeId>,
+    children_populated: bool,
+    sibling_mask: u8,
+    sibling_trigger: u8,
     own_changed: bool,
     subtree_changed: bool,
     later_changed: bool,
@@ -812,11 +955,14 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(el: &ElementData, state: State) -> Self {
+    fn new(el: &ElementData, state: State, sibling_mask: u8) -> Self {
         Self {
             state,
             element: el.clone(),
             children: Vec::new(),
+            children_populated: false,
+            sibling_mask,
+            sibling_trigger: sibling_mask,
             own_changed: true,
             subtree_changed: true,
             later_changed: false,
@@ -891,6 +1037,7 @@ impl Elements {
         doc: &Document,
         interaction: &InteractionState,
         relational: &[Relation],
+        siblings: &SiblingIndex,
         styles: &HashMap<NodeId, ComputedStyle>,
     ) -> bool {
         let Some(root) = doc.document_element() else {
@@ -965,7 +1112,8 @@ impl Elements {
             } else {
                 Relation::evaluate(relational, doc, node, interaction)
             };
-            let mut entry = Entry::new(el, state);
+            let sibling_mask = siblings.classify(el);
+            let mut entry = Entry::new(el, state, sibling_mask);
             entry.own_changed = false;
             entry.subtree_changed = false;
             entry.order_changed = false;
@@ -976,6 +1124,7 @@ impl Elements {
             entry.style = if shadow_affected { None } else { style };
             visit.extend(children.iter().rev().copied());
             entry.children = children;
+            entry.children_populated = !skip_children;
             self.entries.insert(node, entry);
         }
         self.dom_generation = doc.dirty_generation;
@@ -987,6 +1136,7 @@ impl Elements {
         doc: &Document,
         interaction: &InteractionState,
         relational: &[Relation],
+        siblings: &SiblingIndex,
         dirty_containers: &HashSet<NodeId>,
     ) -> bool {
         let Some(root) = doc.document_element() else {
@@ -1049,16 +1199,19 @@ impl Elements {
             let e = self
                 .entries
                 .entry(node)
-                .or_insert_with(|| Entry::new(el, state));
+                .or_insert_with(|| Entry::new(el, state, siblings.classify(el)));
             let element_same = e.element.ptr_eq(el)
                 || (e.element.tag_name == el.tag_name
                     && e.element.attributes == el.attributes
                     && e.element.attr_ns == el.attr_ns
                     && e.element.cssom_style == el.cssom_style);
             let changed = e.state != state || !element_same;
+            let prev_sibling_mask = e.sibling_mask;
             if !e.element.ptr_eq(el) {
                 e.element = el.clone();
+                e.sibling_mask = siblings.classify(el);
             }
+            e.sibling_trigger = prev_sibling_mask | e.sibling_mask;
             if changed {
                 e.state = state;
             }
@@ -1067,19 +1220,24 @@ impl Elements {
                 && !dirty_containers.contains(&node)
                 && e.svg_descendants == Some(false)
                 && e.style.as_ref().is_some_and(|s| s.display == Display::None);
-            let children = if skip_children {
-                Vec::new()
+            if skip_children {
+                e.children.clear();
+                e.children_populated = false;
+                e.order_changed = false;
+            } else if self.dom_unchanged && e.children_populated {
+                e.order_changed = false;
             } else {
-                doc.element_children(node)
-            };
+                let children = doc.element_children(node);
+                e.order_changed = !e.children_populated || e.children != children;
+                e.children = children;
+                e.children_populated = true;
+            }
             e.seen = true;
             e.own_changed = changed || (!shadow_affected && e.style.is_none());
-            e.order_changed = !skip_children && e.children != children;
             e.subtree_changed = e.own_changed || e.order_changed;
             e.later_changed = false;
             e.never_reuse = shadow_affected;
             e.invalid = false;
-            e.children = children;
             order.push(node);
             visit.extend(e.children.iter().rev().copied());
         }
@@ -1152,14 +1310,26 @@ impl Elements {
         update(self.entries.get_mut(&root).unwrap(), root, false);
         for id in order {
             let e = &self.entries[&id];
-            let mut invalid = e.invalid || e.order_changed;
+            let parent_invalid = e.invalid || e.order_changed;
             let n = e.children.len();
+            let mut next_invalid = false;
+            let mut subsequent_invalid = false;
             for i in 0..n {
                 let child = self.entries[&id].children[i];
                 let Some(k) = self.entries.get_mut(&child) else {
                     return false;
                 };
-                invalid = update(k, child, invalid);
+                let incoming = parent_invalid || next_invalid || subsequent_invalid;
+                let propagated = update(k, child, incoming);
+                next_invalid = false;
+                if propagated && !parent_invalid && !subsequent_invalid {
+                    let trigger = k.sibling_trigger;
+                    if trigger & SIBLING_SUBSEQUENT != 0 {
+                        subsequent_invalid = true;
+                    } else if trigger & SIBLING_NEXT != 0 {
+                        next_invalid = true;
+                    }
+                }
             }
         }
         // Also recompute each resized container itself so `@container` rules or
@@ -1876,5 +2046,70 @@ mod tests {
                 .ptr_eq(doc.as_element(a).unwrap()),
             "StyleCache entry must refresh to the latest ElementData Arc after mutation"
         );
+    }
+
+    #[test]
+    fn style_cache_does_not_invalidate_unrelated_siblings_and_honors_plus_tilde_removal() {
+        let mut doc = parse_html(
+            "<body>\
+             <div id='c0' class='card'>0</div>\
+             <div id='c1' class='card'>1</div>\
+             <div id='c2' class='card'>2</div>\
+             <div id='c3' class='card'>3</div>\
+             </body>",
+        );
+        let c0 = doc.get_element_by_id("c0").unwrap();
+        let c1 = doc.get_element_by_id("c1").unwrap();
+        let c2 = doc.get_element_by_id("c2").unwrap();
+        let c3 = doc.get_element_by_id("c3").unwrap();
+        let sheets = [Rc::new(parse_stylesheet(
+            ".card { color: rgb(10, 10, 10); } \
+             .active { color: rgb(20, 20, 20); } \
+             .plus-src + .card { color: rgb(200, 10, 10); } \
+             .tilde-src ~ .card { color: rgb(10, 180, 10); }",
+        ))];
+        let vp = MediaViewport::default();
+        let interaction = InteractionState::default();
+        let mut cache = StyleCache::default();
+
+        let _ = cache.compute(&doc, &sheets, vp, &interaction);
+
+        // 1. Mutating an unrelated class on `#c0` must NOT invalidate `#c1`, `#c2`, `#c3`.
+        let sentinel = crate::CssColor::rgb(77, 88, 99);
+        cache.nodes.entries.get_mut(&c1).unwrap().style.as_mut().unwrap().color = sentinel;
+        cache.nodes.entries.get_mut(&c2).unwrap().style.as_mut().unwrap().color = sentinel;
+        cache.nodes.entries.get_mut(&c3).unwrap().style.as_mut().unwrap().color = sentinel;
+        doc.set_attribute(c0, "class", "card active");
+        let s1 = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(s1[&c0].color, crate::CssColor::rgb(20, 20, 20));
+        assert_eq!(s1[&c1].color, sentinel, "unrelated sibling #c1 must stay cached");
+        assert_eq!(s1[&c2].color, sentinel, "unrelated sibling #c2 must stay cached");
+        assert_eq!(s1[&c3].color, sentinel, "unrelated sibling #c3 must stay cached");
+
+        // 2. Adding `.plus-src` on `#c0` invalidates ONLY `#c1`, leaving `#c2` & `#c3` cached.
+        doc.set_attribute(c0, "class", "card plus-src");
+        let s2 = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(s2[&c1].color, crate::CssColor::rgb(200, 10, 10));
+        assert_eq!(s2[&c2].color, sentinel, "+ combinator must not invalidate #c2");
+        assert_eq!(s2[&c3].color, sentinel, "+ combinator must not invalidate #c3");
+
+        // 3. Removing `.plus-src` from `#c0` MUST invalidate `#c1` back to base color!
+        doc.set_attribute(c0, "class", "card");
+        let s3 = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(s3[&c1].color, crate::CssColor::rgb(10, 10, 10));
+        assert_eq!(s3[&c2].color, sentinel);
+
+        // 4. Adding and then removing `.tilde-src` on `#c0` invalidates all later siblings.
+        doc.set_attribute(c0, "class", "card tilde-src");
+        let s4 = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(s4[&c1].color, crate::CssColor::rgb(10, 180, 10));
+        assert_eq!(s4[&c2].color, crate::CssColor::rgb(10, 180, 10));
+        assert_eq!(s4[&c3].color, crate::CssColor::rgb(10, 180, 10));
+
+        doc.set_attribute(c0, "class", "card");
+        let s5 = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(s5[&c1].color, crate::CssColor::rgb(10, 10, 10));
+        assert_eq!(s5[&c2].color, crate::CssColor::rgb(10, 10, 10));
+        assert_eq!(s5[&c3].color, crate::CssColor::rgb(10, 10, 10));
     }
 }

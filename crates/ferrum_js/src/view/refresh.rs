@@ -193,6 +193,7 @@ impl View {
     pub fn invalidate(&mut self) {
         self.generation = None;
         self.visual_generation = None;
+        self.style_generation = None;
         self.fallback_styles.clear();
         self.fallback_key = None;
         self.prepared = false;
@@ -240,6 +241,7 @@ impl View {
         );
         self.generation = Some(doc.dirty_generation);
         self.visual_generation = Some(doc.visual_generation);
+        self.style_generation = Some(doc.visual_generation);
         self.capture_epoch = self.capture_epoch.wrapping_add(1).max(1);
         self.prepared = false;
         self.observers.dirty = true;
@@ -674,6 +676,87 @@ impl JsRuntime {
         self.flush_element_inner(id, force_display);
     }
 
+    /// Recomputes styles without running layout for layout-independent `getComputedStyle`
+    /// queries when no `@container` queries are active. Leaves `visual_generation` stale
+    /// so any subsequent geometry read or paint still runs layout cleanly.
+    pub(crate) fn flush_element_style_only(&mut self, id: NodeId) {
+        if ferrum_platform::stack_is_low() {
+            return;
+        }
+        if !crate::web_apis::is_connected_to_main_doc(&self.doc, id) {
+            if let Some(realm) = self.realms.connected_realm_for_node(&self.doc, id) {
+                self.flush_child_realm_layout(realm);
+                return;
+            }
+            self.view.boxes.remove(&id);
+            self.node_bounds.remove(&id);
+            return;
+        }
+        if self.realms.current != 0 {
+            self.with_realm(0, |rt| rt.flush_element_style_only(id));
+            return;
+        }
+        let force_display = self.has_stale_display_animation_on_ancestor(id);
+        if (self.view.visual_generation == Some(self.doc.visual_generation)
+            || self.view.style_generation == Some(self.doc.visual_generation))
+            && !force_display
+        {
+            return;
+        }
+        if self.view.cascade.has_sizes() {
+            self.flush_element_inner(id, force_display);
+            return;
+        }
+        if self.view.layout_cost >= Duration::from_millis(60)
+            && self.view.styles.contains_key(&id)
+            && !self.restyled_since_layout(id)
+        {
+            return;
+        }
+        let started = Instant::now();
+        let vp = MediaViewport {
+            width: self.viewport_size.0.max(120.),
+            height: self.viewport_size.1.max(120.),
+            dark_mode: self.dark_mode,
+            reduced_motion: self.reduced_motion,
+        };
+        let sheets = self.view.sources.collect_at(
+            &self.doc,
+            self.scripting_enabled,
+            self.csp.as_ref(),
+            vp,
+        );
+        if sheets
+            .iter()
+            .any(|s| s.rules.iter().any(|r| !r.containers.is_empty()))
+        {
+            self.flush_element_inner(id, force_display);
+            return;
+        }
+        self.view.sources.interaction.focused = self.focused_node_in_main_doc();
+        let style_count_hint = self.doc.nodes.len();
+        let styles = self.with_perf_stage(
+            crate::PerfStage::Style,
+            |_| format!("Forced style ({style_count_hint} nodes)"),
+            |rt| {
+                let mut s = rt.view.cascade.compute(
+                    &rt.doc,
+                    &sheets,
+                    vp,
+                    &rt.view.sources.interaction,
+                );
+                rt.sample_animations(&mut s, &sheets);
+                ferrum_layout::resolve_line_heights(&mut s, &mut rt.fonts);
+                s
+            },
+        );
+        self.view.styles = Rc::new(styles);
+        self.view.fallback_styles.clear();
+        self.view.fallback_key = None;
+        self.view.style_generation = Some(self.doc.visual_generation);
+        self.view.layout_cost += started.elapsed();
+    }
+
     pub(crate) fn flush_element_layout(&mut self, id: NodeId) {
         let force_display = self.has_stale_display_animation();
         self.flush_element_inner(id, force_display);
@@ -864,14 +947,29 @@ impl JsRuntime {
             &self.doc, self.scripting_enabled, self.csp.as_ref(), vp,
         );
         self.view.sources.interaction.focused = self.focused_node_in_main_doc();
-        let mut styles =
-            self.view
-                .cascade
-                .compute(&self.doc, &sheets, vp, &self.view.sources.interaction);
-        self.sample_animations(&mut styles, &sheets);
-        ferrum_layout::resolve_line_heights(&mut styles,&mut self.fonts);
+        let node_count = self.doc.nodes.len();
+        let styles = self.with_perf_stage(
+            crate::PerfStage::Style,
+            |_| format!("Forced style ({node_count} nodes)"),
+            |rt| {
+                let mut s = rt.view.cascade.compute(
+                    &rt.doc,
+                    &sheets,
+                    vp,
+                    &rt.view.sources.interaction,
+                );
+                rt.sample_animations(&mut s, &sheets);
+                ferrum_layout::resolve_line_heights(&mut s, &mut rt.fonts);
+                s
+            },
+        );
         let mut styles = Rc::new(styles);
-        let tree = self.layout_with_containers(&mut styles, &sheets, vp, None);
+        let style_count = styles.len();
+        let tree = self.with_perf_stage(
+            crate::PerfStage::Layout,
+            |_| format!("Forced layout ({style_count} styled)"),
+            |rt| rt.layout_with_containers(&mut styles, &sheets, vp, None),
+        );
         self.view.capture(
             &self.doc,
             &mut self.node_bounds,

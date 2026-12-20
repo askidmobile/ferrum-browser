@@ -307,6 +307,11 @@ impl FontSystem {
         }
     }
 
+    #[inline]
+    pub fn has_font_slot(&self, slot: u16) -> bool {
+        (slot as usize) < self.store.fonts.len()
+    }
+
     pub fn set_web_faces(&mut self, faces: HashMap<String, Vec<WebFace>>) -> bool {
         if self.custom_fonts == faces {
             return false;
