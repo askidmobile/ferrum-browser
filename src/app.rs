@@ -1102,6 +1102,9 @@ impl BrowserApp {
                 self.shutdown();
             }
             WindowEvent::Resized { width, height, .. } => {
+                if (width, height) != (self.painter.width, self.painter.height) {
+                    self.preserve_presented_viewport_before_change(None);
+                }
                 self.painter.resize(width, height);
                 self.sync_active_viewport();
                 self.needs_redraw = true;

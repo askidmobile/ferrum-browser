@@ -1140,3 +1140,73 @@ fn large_data_and_blob_images_decode_off_thread_in_threaded_worker_tab() {
     let _ = std::net::TcpStream::connect(("127.0.0.1", port));
     let _ = srv.join();
 }
+
+#[test]
+fn desktop_worker_resize_preserves_clean_viewport_before_replacement_frame_arrives() {
+    let html = r#"<!doctype html><html><head><meta charset="utf-8"><title>BandsReady</title><style>
+        html, body { margin: 0; background: rgb(37, 99, 235); }
+        #top { height: 140px; background: rgb(239, 68, 68); }
+    </style></head><body><div id="top"></div></body></html>"#;
+    let mut win800 = PlatformWindow::new_headless(WindowConfig {
+        width: 800,
+        height: 600,
+        ..Default::default()
+    });
+    let mut app = BrowserApp::new_isolated_desktop(800, 600, Some(&data_url(html)));
+    let start = Instant::now();
+    let vp_y0 = app.chrome_layout.webpage_viewport.y.round() as u32;
+    while start.elapsed() < Duration::from_secs(10) {
+        app.tick(&mut win800);
+        if app.needs_redraw {
+            app.render_and_present(&mut win800);
+        }
+        let sample = headless_fb(&win800)[((vp_y0 + 20) * 800 + 40) as usize];
+        if app.cur_tab().title == "BandsReady" && sample == 0xFFEF4444 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        headless_fb(&win800)[((vp_y0 + 20) * 800 + 40) as usize],
+        0xFFEF4444,
+        "initial 800x600 frame must present top red band"
+    );
+
+    // Resize to 900x460 (width grow 800->900 changing row stride + height shrink 600->460)
+    // and present IMMEDIATELY WITHOUT calling `app.tick()`, before any replacement worker frame
+    // is polled: the preserved viewport snapshot must neither skew rows nor fall back to blank!
+    let mut win900 = PlatformWindow::new_headless(WindowConfig {
+        width: 900,
+        height: 460,
+        ..Default::default()
+    });
+    app.handle_event(
+        WindowEvent::Resized {
+            width: 900,
+            height: 460,
+            dpi_scale: 1.0,
+        },
+        &mut win900,
+    );
+    app.render_and_present(&mut win900);
+
+    let vp_y = app.chrome_layout.webpage_viewport.y.round() as u32;
+    let fb900 = headless_fb(&win900);
+    for row in [vp_y + 10, vp_y + 70, vp_y + 125] {
+        for col in [20u32, 400, 760] {
+            let px = fb900[(row * 900 + col) as usize];
+            assert_eq!(
+                px, 0xFFEF4444,
+                "pre-replacement resized viewport must preserve red band without stride skew or blank placeholder at ({col}, {row}), got 0x{px:08X}"
+            );
+        }
+    }
+    for row in [vp_y + 160, vp_y + 260] {
+        let px = fb900[(row * 900 + 200) as usize];
+        assert_eq!(
+            px, 0xFF2563EB,
+            "pre-replacement resized viewport must preserve blue body below red band at (200, {row}), got 0x{px:08X}"
+        );
+    }
+    app.shutdown();
+}
