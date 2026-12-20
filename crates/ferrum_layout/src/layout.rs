@@ -769,6 +769,14 @@ impl LayoutTree {
         elem_scroll_y: Option<&dyn ElementScroll>,
     ) -> Option<Vec<Rect>> {
         let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
+        self.collect_fixed_and_sticky_rects(&placed, None)
+    }
+
+    fn collect_fixed_and_sticky_rects(
+        &self,
+        placed: &crate::stacking::PlacedView<'_>,
+        trimmed_subrect: Option<Rect>,
+    ) -> Option<Vec<Rect>> {
         let n = self.static_nodes.len();
         let mut in_sticky = vec![false; n];
         let mut rects: Vec<Rect> = Vec::new();
@@ -828,15 +836,31 @@ impl LayoutTree {
             if r.width <= 0.0 || r.height <= 0.0 {
                 continue;
             }
-            let (mut ml, mut mr, mut mt, mut mb) = (4.0f32, 4.0f32, 4.0f32, 4.0f32);
+            let (mut ink_ml, mut ink_mr, mut ink_mt, mut ink_mb) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
             for sh in &ln.style.box_shadows {
                 if !sh.inset {
                     let p = sh.blur.max(0.5) * 1.6 + sh.spread.max(0.0) + 2.0;
-                    ml = ml.max(p - sh.offset_x);
-                    mr = mr.max(p + sh.offset_x);
-                    mt = mt.max(p - sh.offset_y);
-                    mb = mb.max(p + sh.offset_y);
+                    ink_ml = ink_ml.max(p - sh.offset_x);
+                    ink_mr = ink_mr.max(p + sh.offset_x);
+                    ink_mt = ink_mt.max(p - sh.offset_y);
+                    ink_mb = ink_mb.max(p + sh.offset_y);
                 }
+            }
+            if ln.style.outline_visible && ln.style.outline_width > 0.0 {
+                let ow = ln.style.outline_width + ln.style.outline_offset.max(0.0) + 2.0;
+                ink_ml = ink_ml.max(ow);
+                ink_mr = ink_mr.max(ow);
+                ink_mt = ink_mt.max(ow);
+                ink_mb = ink_mb.max(ow);
+            }
+            if !ln.text_runs.is_empty()
+                && let Some((dx, dy, _)) = ln.style.text_shadow
+            {
+                let p = 4.0;
+                ink_ml = ink_ml.max(p - dx);
+                ink_mr = ink_mr.max(p + dx);
+                ink_mt = ink_mt.max(p - dy);
+                ink_mb = ink_mb.max(p + dy);
             }
             // CSS filter blur/drop-shadow halos bleed outside the element's box; expand
             // the dirty rect by the filter kernel extent so a clipped scroll-blit repaint
@@ -854,12 +878,42 @@ impl LayoutTree {
                     })
                     .sum();
                 if halo > 0.0 {
-                    ml += halo;
-                    mr += halo;
-                    mt += halo;
-                    mb += halo;
+                    ink_ml += halo;
+                    ink_mr += halo;
+                    ink_mt += halo;
+                    ink_mb += halo;
                 }
             }
+            // Stationary `position: fixed` nodes whose true visual ink bounds lie
+            // completely outside the trimmed `scroll_subrect` are never shifted by
+            // `scroll_rect_y` and must not inflate `overlay_rects` across the sub-rect!
+            if let Some(sr) = trimmed_subrect
+                && item.fixed
+                && !sticky
+                && !sn.has_transform
+            {
+                let ix0 = (r.x - ink_ml).max(item.clip.x).max(0.0);
+                let iy0 = (r.y - ink_mt).max(item.clip.y).max(0.0);
+                let ix1 = (r.x + r.width + ink_mr)
+                    .min(item.clip.right())
+                    .min(self.viewport_width);
+                let iy1 = (r.y + r.height + ink_mb)
+                    .min(item.clip.bottom())
+                    .min(self.viewport_height);
+                if ix1 <= sr.x + 1e-3
+                    || ix0 >= sr.right() - 1e-3
+                    || iy1 <= sr.y + 1e-3
+                    || iy0 >= sr.bottom() - 1e-3
+                {
+                    continue;
+                }
+            }
+            let (ml, mr, mt, mb) = (
+                ink_ml.max(4.0),
+                ink_mr.max(4.0),
+                ink_mt.max(4.0),
+                ink_mb.max(4.0),
+            );
             let x0 = (r.x - ml).max(item.clip.x).max(0.0);
             let y0 = (r.y - mt).max(item.clip.y).max(0.0);
             let x1 = (r.x + r.width + mr)
@@ -924,20 +978,20 @@ impl LayoutTree {
         scroll_y: f32,
         elem_scroll_y: Option<&dyn ElementScroll>,
     ) -> Option<ScrollBlitFixedPlan> {
-        let overlay_rects = self.fixed_and_sticky_viewport_rects(scroll_x, scroll_y, elem_scroll_y)?;
+        let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
         let full = Rect {
             x: 0.0,
             y: 0.0,
             width: self.viewport_width,
             height: self.viewport_height,
         };
-        if overlay_rects.is_empty() || self.viewport_width < 64.0 || self.viewport_height < 64.0 {
+        if self.viewport_width < 64.0 || self.viewport_height < 64.0 {
+            let overlay_rects = self.collect_fixed_and_sticky_rects(&placed, None)?;
             return Some(ScrollBlitFixedPlan {
                 scroll_subrect: full,
                 overlay_rects,
             });
         }
-        let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
         let n = self.static_nodes.len();
         let mut in_sticky = vec![false; n];
         for (idx, sn) in self.static_nodes.iter().enumerate() {
@@ -1092,6 +1146,8 @@ impl LayoutTree {
         } else {
             full
         };
+        let trimmed = (scroll_subrect != full).then_some(scroll_subrect);
+        let overlay_rects = self.collect_fixed_and_sticky_rects(&placed, trimmed)?;
         Some(ScrollBlitFixedPlan {
             scroll_subrect,
             overlay_rects,

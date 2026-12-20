@@ -8,8 +8,9 @@ use crate::{
 };
 use ferrum_platform::TlsStream;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
-use std::time::Instant;
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpVersion {
@@ -268,6 +269,50 @@ impl Read for ResponseReader<'_> {
     }
 }
 
+/// Interleaves resolved addresses across IPv6/IPv4 address families per RFC 8305 §4
+/// while preserving relative DNS order within each family.
+pub(crate) fn interleave_happy_eyeballs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if addrs.len() <= 1 {
+        return addrs;
+    }
+    let first_v6 = addrs[0].is_ipv6();
+    let mut primary = Vec::with_capacity(addrs.len());
+    let mut alternate = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv6() == first_v6 {
+            primary.push(addr);
+        } else {
+            alternate.push(addr);
+        }
+    }
+    if alternate.is_empty() {
+        return primary;
+    }
+    let mut out = Vec::with_capacity(primary.len() + alternate.len());
+    let mut p_it = primary.into_iter();
+    let mut a_it = alternate.into_iter();
+    loop {
+        match (p_it.next(), a_it.next()) {
+            (Some(p), Some(a)) => {
+                out.push(p);
+                out.push(a);
+            }
+            (Some(p), None) => {
+                out.push(p);
+                out.extend(p_it);
+                break;
+            }
+            (None, Some(a)) => {
+                out.push(a);
+                out.extend(a_it);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
 impl HttpClient {
     /// No transport state is shared across origins or top-level sites,
     /// even when the two hostnames resolve to the same IP address.
@@ -296,29 +341,137 @@ impl HttpClient {
         }
         let host = url.host.trim_matches(['[', ']']);
         let start = Instant::now();
-        let addrs = self.resolver.resolve(key, host, url.effective_port(), self.connect_timeout, clock, &cancelled)?;
+        let addrs = interleave_happy_eyeballs(self.resolver.resolve(
+            key,
+            host,
+            url.effective_port(),
+            self.connect_timeout,
+            clock,
+            &cancelled,
+        )?);
+        let configure_tcp = |tcp: TcpStream| -> Result<TcpStream, String> {
+            tcp.set_read_timeout(Some(self.read_timeout))
+                .map_err(|e| e.to_string())?;
+            tcp.set_write_timeout(Some(self.read_timeout))
+                .map_err(|e| e.to_string())?;
+            let _ = tcp.set_nodelay(true);
+            Ok(tcp)
+        };
+        if addrs.len() <= 1 {
+            let mut error = "connection timed out".to_owned();
+            if let Some(&addr) = addrs.first() {
+                if cancelled() {
+                    return Err("Connection cancelled".into());
+                }
+                let remaining = self.connect_timeout.saturating_sub(start.elapsed());
+                if !remaining.is_zero() {
+                    clock.stamp(|t, at| t.connect_start = Some(at));
+                    match TcpStream::connect_timeout(&addr, remaining) {
+                        Ok(tcp) => return configure_tcp(tcp),
+                        Err(err) => error = err.to_string(),
+                    }
+                }
+            }
+            self.resolver.invalidate(key);
+            return Err(format!("TCP connect failed to '{host}': {error}"));
+        }
+
+        // RFC 8305 Happy Eyeballs v2: race staggered TCP connection attempts across
+        // interleaved IPv6/IPv4 addresses with a 250 ms fallback delay (or immediate
+        // failover when an in-flight attempt fails in <250 ms) so a single blackholed
+        // route never stalls page loading for the full 10,000 ms connect timeout.
+        const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+        const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+        const MAX_PARALLEL_ATTEMPTS: usize = 4;
+
+        clock.stamp(|t, at| t.connect_start = Some(at));
+        let (tx, rx) = std::sync::mpsc::channel::<Result<TcpStream, String>>();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut next_idx = 0usize;
+        let mut in_flight = 0usize;
+        let mut next_stagger_at = Instant::now();
         let mut error = "connection timed out".to_owned();
-        for addr in addrs {
+
+        let launch_attempt = |addr: SocketAddr,
+                              rem: Duration,
+                              tx: &std::sync::mpsc::Sender<Result<TcpStream, String>>,
+                              done: &Arc<std::sync::atomic::AtomicBool>|
+         -> bool {
+            let tx_c = tx.clone();
+            let done_c = Arc::clone(done);
+            std::thread::Builder::new()
+                .name("ferrum-he".into())
+                .spawn(move || {
+                    if done_c.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    let res = TcpStream::connect_timeout(&addr, rem)
+                        .map_err(|e| e.to_string());
+                    if !done_c.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = tx_c.send(res);
+                    }
+                })
+                .is_ok()
+        };
+
+        loop {
             if cancelled() {
+                done.store(true, std::sync::atomic::Ordering::Release);
                 return Err("Connection cancelled".into());
             }
+            let now = Instant::now();
             let remaining = self.connect_timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
+                done.store(true, std::sync::atomic::Ordering::Release);
                 break;
             }
-            clock.stamp(|t, at| t.connect_start = Some(at));
-            match TcpStream::connect_timeout(&addr, remaining) {
-                Ok(tcp) => {
-                    tcp.set_read_timeout(Some(self.read_timeout))
-                        .map_err(|e| e.to_string())?;
-                    tcp.set_write_timeout(Some(self.read_timeout))
-                        .map_err(|e| e.to_string())?;
-                    let _ = tcp.set_nodelay(true);
-                    return Ok(tcp);
+            while next_idx < addrs.len()
+                && in_flight < MAX_PARALLEL_ATTEMPTS
+                && (in_flight == 0 || now >= next_stagger_at)
+            {
+                let addr = addrs[next_idx];
+                next_idx += 1;
+                if launch_attempt(addr, remaining, &tx, &done) {
+                    in_flight += 1;
+                    next_stagger_at = Instant::now() + HAPPY_EYEBALLS_DELAY;
+                } else {
+                    // Thread spawn fallback: try synchronously so connect never silently drops.
+                    match TcpStream::connect_timeout(&addr, remaining) {
+                        Ok(tcp) => {
+                            done.store(true, std::sync::atomic::Ordering::Release);
+                            return configure_tcp(tcp);
+                        }
+                        Err(err) => error = err.to_string(),
+                    }
                 }
-                Err(err) => error = err.to_string(),
+            }
+            if in_flight == 0 && next_idx >= addrs.len() {
+                break;
+            }
+            let mut wait = remaining.min(CANCEL_POLL_INTERVAL);
+            if next_idx < addrs.len() && in_flight < MAX_PARALLEL_ATTEMPTS {
+                let until_stagger = next_stagger_at.saturating_duration_since(Instant::now());
+                wait = wait.min(until_stagger);
+            }
+            match rx.recv_timeout(wait) {
+                Ok(Ok(tcp)) => {
+                    done.store(true, std::sync::atomic::Ordering::Release);
+                    return configure_tcp(tcp);
+                }
+                Ok(Err(err)) => {
+                    in_flight = in_flight.saturating_sub(1);
+                    error = err;
+                    // RFC 8305 §5: if an attempt fails before the 250 ms timer expires,
+                    // start the next candidate immediately without waiting out the delay.
+                    if next_idx < addrs.len() {
+                        next_stagger_at = Instant::now();
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
+        done.store(true, std::sync::atomic::Ordering::Release);
         self.resolver.invalidate(key);
         Err(format!("TCP connect failed to '{host}': {error}"))
     }
@@ -1050,5 +1203,62 @@ mod identity_and_metadata_tests {
         let fetch_nc_f = client.request_fields(&fetch_no_cors).unwrap();
         assert_eq!(field(&fetch_nc_f, "sec-fetch-mode"), Some("no-cors"));
         assert_eq!(field(&fetch_nc_f, "sec-fetch-dest"), Some("empty"));
+    }
+
+    #[test]
+    fn happy_eyeballs_interleaves_address_families_and_fails_over_within_stagger_window() {
+        let v6_1: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v6_2: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let v6_3: SocketAddr = "[2001:db8::3]:443".parse().unwrap();
+        let v4_1: SocketAddr = "198.51.100.1:443".parse().unwrap();
+        let v4_2: SocketAddr = "198.51.100.2:443".parse().unwrap();
+
+        assert_eq!(
+            interleave_happy_eyeballs(vec![v6_1, v6_2, v6_3, v4_1, v4_2]),
+            vec![v6_1, v4_1, v6_2, v4_2, v6_3]
+        );
+        assert_eq!(
+            interleave_happy_eyeballs(vec![v4_1, v4_2, v6_1]),
+            vec![v4_1, v6_1, v4_2]
+        );
+        assert_eq!(
+            interleave_happy_eyeballs(vec![v4_1, v4_2]),
+            vec![v4_1, v4_2]
+        );
+
+        // Live listener on 127.0.0.1 placed AFTER a refused address AND a TEST-NET-2
+        // blackhole address (`198.51.100.1:6553`). With a 6s connect_timeout, sequential
+        // connect would burn all 6,000 ms on `198.51.100.1` and fail; RFC 8305 Happy
+        // Eyeballs staggers at 250 ms and connects to `127.0.0.1` in <1,200 ms.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = listener.local_addr().unwrap();
+        let accept_thread = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.write_all(b"HE-OK");
+        });
+
+        let dead_closed: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let blackhole: SocketAddr = SocketAddr::new("198.51.100.1".parse().unwrap(), live_addr.port());
+        let mut client = HttpClient::new();
+        client.connect_timeout = Duration::from_secs(6);
+        let url = Url::parse(&format!("http://dualstack.example.test:{}/", live_addr.port())).unwrap();
+        let partition = format!("{}\0{}", url.origin(), client.cookies.partition_key(&url));
+        client
+            .resolver
+            .seed_for_test(&partition, vec![dead_closed, blackhole, live_addr]);
+
+        let t0 = Instant::now();
+        let mut tcp = client
+            .connect_tcp(&url, || false)
+            .expect("Happy Eyeballs must fail over past blackholed IP to live fallback");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "Happy Eyeballs failover took {elapsed:?} (expected ~250ms, well below 6s connect_timeout)"
+        );
+        let mut buf = [0u8; 5];
+        tcp.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"HE-OK");
+        accept_thread.join().unwrap();
     }
 }

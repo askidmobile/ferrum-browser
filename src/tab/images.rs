@@ -418,9 +418,70 @@ impl Tab {
         };
         let raw_src = src.to_owned();
         self.fetched_img_urls.insert(raw_src.clone());
+        const ASYNC_INLINE_IMAGE_BYTES: usize = 16 * 1024;
         if url.scheme == "data" {
+            let data_len = url.opaque.as_ref().map_or(raw_src.len(), String::len);
+            if data_len >= ASYNC_INLINE_IMAGE_BYTES
+                && let Some(waker) = self.net_waker.clone()
+            {
+                self.pending_requests += 1;
+                let req_id = ferrum_js::next_net_request_id();
+                let started_at = std::time::Instant::now();
+                let generation = self.fetch_generation;
+                let tx = self.tx.clone();
+                let client = self.http.clone();
+                let current = Arc::downgrade(&self.loading);
+                let req_url = url.to_string();
+                self.register_net_log_entry(
+                    req_id,
+                    super::NetReqState::Pending,
+                    super::NetInitiatorKind::Image,
+                    "GET",
+                    &req_url,
+                    started_at,
+                );
+                super::pool::TabPool::global().spawn(move || {
+                    if current.upgrade().is_none() {
+                        return;
+                    }
+                    let result = client.send(HttpRequest::get(url));
+                    let decoded = result.as_ref().ok().and_then(|resp| {
+                        std::panic::catch_unwind(|| decode_image_resource(&resp.body))
+                            .ok()
+                            .and_then(Result::ok)
+                            .map(|img| {
+                                img.prewarm_mip_pyramid();
+                                img
+                            })
+                    });
+                    if current.upgrade().is_some() {
+                        let _ = tx.send(NetWorkerMsg {
+                            req_id,
+                            started_at,
+                            generation,
+                            kind: NetResourceKind::Image { raw_src },
+                            req_method: String::from("GET"),
+                            req_url,
+                            result,
+                            decoded,
+                            favicon: None,
+                            font: None,
+                            stylesheet: None,
+                            parsed_script: None,
+                            from_preload: true,
+                        });
+                        waker();
+                    }
+                });
+                return;
+            }
             let decoded = match self.http.send(HttpRequest::get(url.clone())) {
-                Ok(resp) => decode_image_resource(&resp.body).ok(),
+                Ok(resp) => decode_image_resource(&resp.body).ok().map(|img| {
+                    if img.width >= 256 || img.height >= 256 {
+                        img.prewarm_mip_pyramid();
+                    }
+                    img
+                }),
                 Err(err) => {
                     if connected && js.console.len() < 512 {
                         js.console.push(ConsoleEntry {
@@ -435,18 +496,91 @@ impl Tab {
             return;
         }
         if url.scheme == "blob" {
-            let decoded = match js.lookup_blob_bytes(&url) {
-                Some(bytes) => decode_image_resource(&bytes).ok(),
-                None => {
-                    if connected && js.console.len() < 512 {
-                        js.console.push(ConsoleEntry {
-                            level: LogLevel::Warn,
-                            text: format!("Blob image not found: {url}"),
-                        });
-                    }
-                    None
+            let Some(bytes) = js.lookup_blob_bytes(&url) else {
+                if connected && js.console.len() < 512 {
+                    js.console.push(ConsoleEntry {
+                        level: LogLevel::Warn,
+                        text: format!("Blob image not found: {url}"),
+                    });
                 }
+                self.decoded_image(raw_src, None);
+                return;
             };
+            if bytes.len() >= ASYNC_INLINE_IMAGE_BYTES
+                && let Some(waker) = self.net_waker.clone()
+            {
+                self.pending_requests += 1;
+                let req_id = ferrum_js::next_net_request_id();
+                let started_at = std::time::Instant::now();
+                let generation = self.fetch_generation;
+                let tx = self.tx.clone();
+                let current = Arc::downgrade(&self.loading);
+                let req_url = url.to_string();
+                let final_url = url.clone();
+                self.register_net_log_entry(
+                    req_id,
+                    super::NetReqState::Pending,
+                    super::NetInitiatorKind::Image,
+                    "BLOB",
+                    &req_url,
+                    started_at,
+                );
+                super::pool::TabPool::global().spawn(move || {
+                    if current.upgrade().is_none() {
+                        return;
+                    }
+                    let t0 = std::time::Instant::now();
+                    let blob_len = bytes.len();
+                    let decoded = std::panic::catch_unwind(|| decode_image_resource(&bytes))
+                        .ok()
+                        .and_then(Result::ok)
+                        .map(|img| {
+                            img.prewarm_mip_pyramid();
+                            img
+                        });
+                    let resp = HttpResponse {
+                        final_url,
+                        version: None,
+                        status: 200,
+                        reason: String::from("OK"),
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                        encoded_body_size: blob_len,
+                        duration_ms: t0.elapsed().as_millis() as u64,
+                        timing: Default::default(),
+                        from_cache: true,
+                        origin_tainted: false,
+                        tls_info: None,
+                        csp: None,
+                        nosniff: false,
+                    };
+                    if current.upgrade().is_some() {
+                        let _ = tx.send(NetWorkerMsg {
+                            req_id,
+                            started_at,
+                            generation,
+                            kind: NetResourceKind::Image { raw_src },
+                            req_method: String::from("BLOB"),
+                            req_url,
+                            result: Ok(resp),
+                            decoded,
+                            favicon: None,
+                            font: None,
+                            stylesheet: None,
+                            parsed_script: None,
+                            from_preload: true,
+                        });
+                        waker();
+                    }
+                });
+                return;
+            }
+            let decoded = decode_image_resource(&bytes).ok().map(|img| {
+                if img.width >= 256 || img.height >= 256 {
+                    img.prewarm_mip_pyramid();
+                }
+                img
+            });
             self.decoded_image(raw_src, decoded);
             return;
         }

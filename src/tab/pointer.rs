@@ -44,8 +44,19 @@ impl Pointer {
         }
     }
 
+    pub(super) fn schedule_retest_after(&mut self, deadline: std::time::Instant) {
+        self.last_scroll_at = Some(std::time::Instant::now());
+        self.retest = true;
+        self.retest_after = Some(deadline);
+    }
+
     pub(super) fn has_pending_retest(&self) -> bool {
         self.retest && self.last.is_some()
+    }
+
+    #[inline]
+    pub(super) fn top_node(&self) -> Option<NodeId> {
+        self.path.first().copied()
     }
 }
 

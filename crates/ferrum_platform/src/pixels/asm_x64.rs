@@ -1236,3 +1236,168 @@ pub(super) unsafe fn box_blur_vertical_8cols_avx2_asm(
         );
     }
 }
+
+/// Direct opaque RGBA `[r, g, b, 255]` -> premultiplied BGRA `u32` swizzled store
+/// (16 pixels/iter unrolled + 8-pixel tail) with zero destination memory reads.
+///
+/// # Safety
+/// - Caller must verify AVX2 CPU support.
+/// - `dst.len()` must be a non-zero multiple of 8 and `rgba.len() == dst.len() * 4`.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn copy_opaque_rgba_to_bgra_avx2_asm(dst: &mut [u32], rgba: &[u8]) {
+    debug_assert!(!dst.is_empty() && dst.len().is_multiple_of(8) && rgba.len() == dst.len() * 4);
+    let opaque = _mm256_set1_epi32(-0x0100_0000);
+    let swap = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11,
+        14, 13, 12, 15,
+    );
+    let dptr = dst.as_mut_ptr();
+    let end8 = dptr.wrapping_add(dst.len());
+    let end16 = dptr.wrapping_add(dst.len() & !15);
+    let sptr = rgba.as_ptr();
+    // SAFETY: AVX2 verified; non-aliasing `dst` and `rgba` contain complete 32/64-byte chunks.
+    unsafe {
+        asm!(
+            "cmp {dst}, {end16}",
+            "jae 3f",
+            "2:",
+            "vmovdqu {t0}, ymmword ptr [{src}]",
+            "vmovdqu {t1}, ymmword ptr [{src} + 32]",
+            "vpshufb {t0}, {t0}, {swap}",
+            "vpshufb {t1}, {t1}, {swap}",
+            "vpor {t0}, {t0}, {opaque}",
+            "vpor {t1}, {t1}, {opaque}",
+            "vmovdqu ymmword ptr [{dst}], {t0}",
+            "vmovdqu ymmword ptr [{dst} + 32], {t1}",
+            "add {src}, 64",
+            "add {dst}, 64",
+            "cmp {dst}, {end16}",
+            "jb 2b",
+            "3:",
+            "cmp {dst}, {end8}",
+            "jae 4f",
+            "vmovdqu {t0}, ymmword ptr [{src}]",
+            "vpshufb {t0}, {t0}, {swap}",
+            "vpor {t0}, {t0}, {opaque}",
+            "vmovdqu ymmword ptr [{dst}], {t0}",
+            "4:",
+            dst = inout(reg) dptr => _,
+            src = inout(reg) sptr => _,
+            end16 = in(reg) end16,
+            end8 = in(reg) end8,
+            swap = in(ymm_reg) swap,
+            opaque = in(ymm_reg) opaque,
+            t0 = out(ymm_reg) _,
+            t1 = out(ymm_reg) _,
+            options(nostack)
+        );
+    }
+}
+
+/// Fused bilinear resampling + opaque RGBA->BGRA swizzled store directly into
+/// `dst: &mut [u32]` (2 pixels/iter), skipping intermediate `row_buf` memory
+/// round-trips, destination reads, and alpha-channel blending.
+///
+/// # Safety
+/// - Caller must verify AVX2 CPU support.
+/// - `dst.len()` must be a non-zero multiple of 2 (`samples.len() == dst.len()`),
+///   and every `Sample.{left,right}` must be `< top.len().min(bottom.len()) / 4`.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn resample_row_opaque_bgra_avx2_asm(
+    dst: &mut [u32],
+    top: &[u8],
+    bottom: &[u8],
+    samples: &[super::Sample],
+    ty: f32,
+) {
+    debug_assert!(!dst.is_empty() && dst.len().is_multiple_of(2) && dst.len() == samples.len());
+    let one = _mm256_set1_ps(1.0);
+    let half = _mm256_set1_ps(0.5);
+    let vty = _mm256_set1_ps(ty);
+    let vinv_y = _mm256_set1_ps(1.0 - ty);
+    let swap = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11,
+        14, 13, 12, 15,
+    );
+    let opaque = _mm256_set1_epi32(-0x0100_0000);
+    let out_ptr = dst.as_mut_ptr();
+    let out_end = out_ptr.wrapping_add(dst.len());
+    let samp_ptr = samples.as_ptr().cast::<u8>();
+    let top_ptr = top.as_ptr();
+    let bot_ptr = bottom.as_ptr();
+    // SAFETY: AVX2 verified; caller validated all `Sample.{left,right}` bounds;
+    // `out_ptr..out_end` holds exact 8-byte (2 u32) pixel pairs.
+    unsafe {
+        asm!(
+            "2:",
+            "mov {i0}, qword ptr [{samp}]",
+            "mov {i1}, qword ptr [{samp} + 24]",
+            "vmovd {tl:x}, dword ptr [{top} + {i0}*4]",
+            "vpinsrd {tl:x}, {tl:x}, dword ptr [{top} + {i1}*4], 1",
+            "vpmovzxbd {tl}, {tl:x}",
+            "vcvtdq2ps {tl}, {tl}",
+            "vmovd {bl:x}, dword ptr [{bot} + {i0}*4]",
+            "vpinsrd {bl:x}, {bl:x}, dword ptr [{bot} + {i1}*4], 1",
+            "vpmovzxbd {bl}, {bl:x}",
+            "vcvtdq2ps {bl}, {bl}",
+            "mov {i0}, qword ptr [{samp} + 8]",
+            "mov {i1}, qword ptr [{samp} + 32]",
+            "vmovd {tr:x}, dword ptr [{top} + {i0}*4]",
+            "vpinsrd {tr:x}, {tr:x}, dword ptr [{top} + {i1}*4], 1",
+            "vpmovzxbd {tr}, {tr:x}",
+            "vcvtdq2ps {tr}, {tr}",
+            "vmovd {br:x}, dword ptr [{bot} + {i0}*4]",
+            "vpinsrd {br:x}, {br:x}, dword ptr [{bot} + {i1}*4], 1",
+            "vpmovzxbd {br}, {br:x}",
+            "vcvtdq2ps {br}, {br}",
+            "vbroadcastss {tx:x}, dword ptr [{samp} + 16]",
+            "vbroadcastss {inv_x:x}, dword ptr [{samp} + 40]",
+            "vinsertf128 {tx}, {tx}, {inv_x:x}, 1",
+            "vsubps {inv_x}, {one}, {tx}",
+            "vmulps {tl}, {tl}, {inv_x}",
+            "vmulps {tr}, {tr}, {tx}",
+            "vaddps {tl}, {tl}, {tr}",
+            "vmulps {bl}, {bl}, {inv_x}",
+            "vmulps {br}, {br}, {tx}",
+            "vaddps {bl}, {bl}, {br}",
+            "vmulps {tl}, {tl}, {inv_y}",
+            "vmulps {bl}, {bl}, {ty}",
+            "vaddps {tl}, {tl}, {bl}",
+            "vcvttps2dq {bl}, {tl}",
+            "vcvtdq2ps {tr}, {bl}",
+            "vsubps {tr}, {tl}, {tr}",
+            "vcmpps {tr}, {tr}, {half}, 13",
+            "vpsubd {bl}, {bl}, {tr}",
+            "vextracti128 {tr:x}, {bl}, 1",
+            "vpackusdw {bl:x}, {bl:x}, {tr:x}",
+            "vpackuswb {bl:x}, {bl:x}, {bl:x}",
+            "vpshufb {bl:x}, {bl:x}, {swap:x}",
+            "vpor {bl:x}, {bl:x}, {opaque:x}",
+            "vmovq qword ptr [{out}], {bl:x}",
+            "add {samp}, 48",
+            "add {out}, 8",
+            "cmp {out}, {end}",
+            "jb 2b",
+            out = inout(reg) out_ptr => _,
+            end = in(reg) out_end,
+            samp = inout(reg) samp_ptr => _,
+            top = in(reg) top_ptr,
+            bot = in(reg) bot_ptr,
+            i0 = out(reg) _,
+            i1 = out(reg) _,
+            one = in(ymm_reg) one,
+            half = in(ymm_reg) half,
+            ty = in(ymm_reg) vty,
+            inv_y = in(ymm_reg) vinv_y,
+            swap = in(ymm_reg) swap,
+            opaque = in(ymm_reg) opaque,
+            tl = out(ymm_reg) _,
+            tr = out(ymm_reg) _,
+            bl = out(ymm_reg) _,
+            br = out(ymm_reg) _,
+            tx = out(ymm_reg) _,
+            inv_x = out(ymm_reg) _,
+            options(nostack)
+        );
+    }
+}

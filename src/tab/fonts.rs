@@ -8,6 +8,9 @@ use std::collections::BTreeSet;
 
 const MAX_RESOURCES: usize = 64;
 const MAX_BYTES: usize = 48 * 1024 * 1024;
+/// Short coalescing window for sibling `@font-face` downloads so multi-weight font
+/// bursts trigger a single style/layout/repaint pass instead of N full relayouts.
+const FONT_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(32);
 
 enum State {
     Loading,
@@ -19,6 +22,7 @@ enum State {
 pub(super) struct FontSet {
     resources: HashMap<String, State>,
     bytes: usize,
+    coalesced_since: Option<std::time::Instant>,
 }
 
 pub(super) fn decode(resp: &HttpResponse) -> Option<TrueTypeFont> {
@@ -34,11 +38,53 @@ impl FontSet {
     pub(super) fn retain_ready(&mut self) {
         self.resources
             .retain(|_, state| matches!(state, State::Ready(_)));
+        self.coalesced_since = None;
     }
 
-    pub(super) fn finish(&mut self, key: &str, font: Option<TrueTypeFont>, js: &mut JsRuntime) {
+    #[inline]
+    pub(super) fn loading_count(&self) -> usize {
+        self.resources
+            .values()
+            .filter(|s| matches!(s, State::Loading))
+            .count()
+    }
+
+    #[inline]
+    pub(super) fn has_coalesced_ready(&self) -> bool {
+        self.coalesced_since.is_some()
+    }
+
+    #[inline]
+    pub(super) fn clear_coalesced(&mut self) {
+        self.coalesced_since = None;
+    }
+
+    #[inline]
+    pub(super) fn take_coalesced_flush(&mut self, now: std::time::Instant) -> bool {
+        let Some(since) = self.coalesced_since else {
+            return false;
+        };
+        if self.loading_count() == 0 || now.saturating_duration_since(since) >= FONT_COALESCE_WINDOW
+        {
+            self.coalesced_since = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Registers a completed `@font-face` download. Returns `true` when layout should
+    /// invalidate immediately (all in-flight web fonts done or batch window elapsed),
+    /// or `false` when another sibling `@font-face` is still arriving within the 32 ms window.
+    pub(super) fn finish(
+        &mut self,
+        key: &str,
+        font: Option<TrueTypeFont>,
+        js: &mut JsRuntime,
+        allow_coalesce: bool,
+    ) -> bool {
         let Some(state) = self.resources.get_mut(key) else {
-            return;
+            return false;
         };
         let slot = font.and_then(|font| {
             let used = self.bytes + font.storage_bytes();
@@ -48,8 +94,22 @@ impl FontSet {
             self.bytes = used;
             js.fonts.add_font(font)
         });
+        let loaded = slot.is_some();
         *state = slot.map_or(State::Failed, State::Ready);
         js.view.invalidate();
+        if !loaded {
+            // Immediately trigger `FontSet::resolve()` on failure so fallback
+            // `src: url(bad), url(valid)` candidates start downloading right away.
+            self.coalesced_since = None;
+            return true;
+        }
+        let now = std::time::Instant::now();
+        self.coalesced_since.get_or_insert(now);
+        if !allow_coalesce {
+            self.coalesced_since = None;
+            return true;
+        }
+        self.take_coalesced_flush(now)
     }
 
     pub(super) fn resolve(

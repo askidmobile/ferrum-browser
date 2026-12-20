@@ -862,6 +862,150 @@ pub(super) fn sync_subtree(
     rt.animations.dirty = dirty;
 }
 
+fn displayed_in_delta_or_base(
+    doc: &ferrum_html::Document,
+    base_styles: &HashMap<NodeId, ComputedStyle>,
+    delta: &HashMap<NodeId, ComputedStyle>,
+    mut node: NodeId,
+) -> bool {
+    for _ in 0..doc.nodes.len() {
+        let st = delta.get(&node).or_else(|| base_styles.get(&node));
+        if st.is_some_and(|style| style.display == Display::None) {
+            return false;
+        }
+        let Some(parent) = doc
+            .assigned_slot(node)
+            .or(doc.nodes[node.0].parent)
+            .or_else(|| doc.shadow(node).map(|root| root.host))
+        else {
+            return node == doc.root();
+        };
+        node = parent;
+    }
+    false
+}
+
+/// Reconciles CSS animations and transitions ONLY for the subset of nodes in `delta`
+/// in O(|delta|) time without touching tracks belonging to unchanged nodes.
+/// Returns `false` if any node in `delta` has `display: none` (so discrete `display`
+/// exit transitions fall back to full `sample_animations`).
+pub(super) fn sync_nodes(
+    rt: &mut JsRuntime,
+    base_styles: &HashMap<NodeId, ComputedStyle>,
+    delta: &HashMap<NodeId, ComputedStyle>,
+    sheets: &[Rc<Stylesheet>],
+) -> bool {
+    if delta.values().any(|s| s.display == Display::None) {
+        return false;
+    }
+    let mut tracks = std::mem::take(&mut rt.animations.css);
+    let all_prev = std::mem::take(&mut tracks.tracked);
+    let dirty = rt.animations.dirty;
+    let mut node_prev = HashMap::new();
+    for (key, entry) in all_prev {
+        if delta.contains_key(&key.node) {
+            node_prev.insert(key, entry);
+        } else {
+            tracks.tracked.insert(key, entry);
+        }
+    }
+    let mut nodes = Vec::new();
+    for (&node, s) in delta {
+        let self_m = s.motion.as_deref();
+        let before_m = s
+            .before_block
+            .as_deref()
+            .filter(|b| b.display != Display::None)
+            .and_then(|b| b.motion.as_deref().map(|m| (b, m)));
+        let after_m = s
+            .after_block
+            .as_deref()
+            .filter(|a| a.display != Display::None)
+            .and_then(|a| a.motion.as_deref().map(|m| (a, m)));
+        if self_m.is_none() && before_m.is_none() && after_m.is_none() {
+            continue;
+        }
+        if !displayed_in_delta_or_base(&rt.doc, base_styles, delta, node) {
+            continue;
+        }
+        if let Some(m) = self_m {
+            nodes.push((node, PseudoTarget::None, s, m));
+        }
+        if let Some((b, m)) = before_m {
+            nodes.push((node, PseudoTarget::Before, b, m));
+        }
+        if let Some((a, m)) = after_m {
+            nodes.push((node, PseudoTarget::After, a, m));
+        }
+    }
+    if !nodes.is_empty() {
+        let vp = MediaViewport {
+            width: rt.viewport_size.0,
+            height: rt.viewport_size.1,
+            dark_mode: rt.dark_mode,
+            reduced_motion: rt.reduced_motion,
+        };
+        let mut definitions = HashMap::new();
+        for sheet in sheets {
+            for rule in &sheet.keyframes {
+                if rule
+                    .media
+                    .as_ref()
+                    .is_none_or(|q| ferrum_css::parser::matches_media_query(q, vp))
+                {
+                    definitions.insert(rule.name.as_str(), rule.frames.clone());
+                }
+            }
+        }
+        nodes.sort_unstable_by_key(|e| (e.0.0, e.1));
+        for (n, pseudo, s, motion) in nodes {
+            for (index, spec) in motion.animations().into_iter().enumerate() {
+                if spec.name == "none" {
+                    continue;
+                }
+                let Some(frames) = definitions.get(spec.name.as_str()) else {
+                    continue;
+                };
+                let key = Key {
+                    node: n,
+                    pseudo,
+                    name: spec.name.clone(),
+                    index,
+                    transition: false,
+                };
+                if let Some(mut old) = node_prev.remove(&key) {
+                    if old
+                        .source
+                        .as_ref()
+                        .is_some_and(|f| Arc::ptr_eq(f, frames) || f == frames)
+                        && old.spec.timing == spec.timing
+                    {
+                        if old.spec.paused != spec.paused {
+                            old.spec.paused = spec.paused;
+                            let _ = control(
+                                rt,
+                                JsVal::Object(old.id),
+                                if spec.paused { "pause" } else { "play" },
+                            );
+                        }
+                        tracks.tracked.insert(key, old);
+                        continue;
+                    }
+                    tracks.stop(rt, &key, old);
+                }
+                tracks.add(rt, key, spec, Some(frames.clone()), None);
+            }
+            transitions(rt, &mut tracks, &mut node_prev, n, pseudo, s, motion.transitions());
+        }
+    }
+    for (key, entry) in node_prev {
+        tracks.stop(rt, &key, entry);
+    }
+    rt.animations.css = tracks;
+    rt.animations.dirty = dirty;
+    true
+}
+
 pub(super) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
     let culled_has_listeners = if !rt.animations.culled.is_empty() && rt.scripting_enabled {
         (

@@ -41,6 +41,7 @@ fn main() {
     run!(gui_controls_and_same_document_actions_do_not_interrupt_running_modules);
     run!(stop_loading_aborts_running_module_and_clears_loading_state_cleanly);
     run!(reduced_motion_ipc_and_scroll_animations_work_across_renderer);
+    run!(oop_scroll_pacing_idle_wake_shm_shift_exactness_and_burst_fetch);
 }
 
 #[cfg(windows)]
@@ -438,4 +439,238 @@ fn fetch_headers_and_body_cross_the_renderer_boundary_in_order() {
     desktop.until(|a| a.cur_tab().title == "done-abcdef");
     api.server.join().unwrap();
     server.join().unwrap();
+}
+
+#[cfg(windows)]
+fn oop_scroll_pacing_idle_wake_shm_shift_exactness_and_burst_fetch() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let mut items = String::new();
+    for i in 0..70 {
+        items.push_str(&format!(
+            "<div class='row'>Элемент #{i} — проверка OOP SHM сдвига и подавления 187 Гц</div>"
+        ));
+    }
+    let page_html = format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"><title>Loading</title><style>
+            * {{ box-sizing: border-box; }}
+            body {{ margin: 0; background: #0f172a; color: #e2e8f0; font-family: "Segoe UI", sans-serif; }}
+            .bar {{ position: fixed; top: 0; left: 0; right: 0; height: 48px; background: #1e293b;
+                    border-bottom: 1px solid #334155; padding: 12px 18px; font-weight: 700; z-index: 10; }}
+            .list {{ margin-top: 48px; padding: 14px; }}
+            .row {{ height: 46px; margin-bottom: 8px; padding: 12px 16px; border-radius: 8px;
+                    background: #1e293b; border: 1px solid #334155; }}
+        </style></head><body>
+            <div class="bar">Ferrum OOP Scroll &amp; Fetch Queue Test</div>
+            <div class="list">{items}</div>
+            <script>
+                Promise.all(Array.from({{ length: 84 }}, (_, i) =>
+                    fetch("http://127.0.0.1:{port}/item?i=" + i).then(r => {{
+                        if (!r.ok) throw new Error("HTTP " + r.status);
+                        return r.text();
+                    }})
+                )).then(list => {{
+                    setInterval(() => {{ window.__ticks = (window.__ticks || 0) + 1; }}, 25);
+                    document.title = "BurstReady:" + list.length;
+                }}).catch(err => {{
+                    document.title = "BurstFailed:" + err;
+                }});
+            </script>
+        </body></html>"#
+    );
+    let page_html_ref = page_html.clone();
+
+    let srv = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok((mut s, _)) = listener.accept() else {
+                break;
+            };
+            let html = page_html.clone();
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let Ok(n) = s.read(&mut buf) else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET / ") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        html.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(html.as_bytes());
+                } else if req.starts_with("GET /item?") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                }
+            });
+        }
+    });
+
+    let url = format!("http://127.0.0.1:{port}/");
+    let mut d = Desktop::open(&url);
+    d.until(|a| a.cur_tab().title.starts_with("BurstReady:") || a.cur_tab().title.starts_with("BurstFailed:"));
+    assert_eq!(
+        d.app.cur_tab().title,
+        "BurstReady:84",
+        "Host::fetch must queue >64 concurrent OOP requests without failing"
+    );
+
+    // Let initial commit settle and ensure the 25ms setInterval is active.
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(10));
+        d.pump();
+    }
+
+    // 1. Dispatch wheel on settled OOP tab: `next_event_wait()` must drop immediately to <= 2 ms (never 75-100 ms!).
+    let vp = d.app.chrome_layout.webpage_viewport;
+    d.event(WindowEvent::MouseWheel {
+        delta_x: 0.0,
+        delta_y: -3.0,
+        x: vp.x + 120.0,
+        y: vp.y + 120.0,
+        modifiers: Modifiers::default(),
+    });
+    let wait_after_wheel = d.app.next_event_wait();
+    assert!(
+        wait_after_wheel <= Duration::from_millis(2),
+        "Wheel on settled OOP tab must schedule immediate tick (got {wait_after_wheel:?})"
+    );
+
+    // 2. Drive 260 ms of OOP smooth-wheel scrolling while 25ms setInterval is active:
+    //    - Must NOT spin at 187 Hz!
+    //    - Must emit `GpuScrollShift` across 3-slot SHM!
+    let t0 = Instant::now();
+    let mut commits = 0usize;
+    let mut saw_gpu_shift = false;
+    let mut last_sy = d.app.cur_tab().scroll_y;
+    while t0.elapsed() < Duration::from_millis(260) {
+        d.app.tick(&mut d.window);
+        if d.app.needs_redraw {
+            d.app.render_and_present(&mut d.window);
+            if let PlatformWindow::Headless(hw) = &d.window
+                && hw.last_scroll_shift.is_some()
+            {
+                saw_gpu_shift = true;
+            }
+            let sy = d.app.cur_tab().scroll_y;
+            if (sy - last_sy).abs() > 0.01 {
+                commits += 1;
+                last_sy = sy;
+            }
+        }
+        std::thread::sleep(Duration::from_micros(500));
+    }
+    let max_expected_commits =
+        ((ferrum_platform::display_refresh_hz() as usize) * 260 / 1000) + 8;
+    assert!(
+        commits >= 5 && commits <= max_expected_commits,
+        "OOP smooth scroll with 25ms setInterval must follow display cadence without 187 Hz spin (got {commits} commits in 260ms, max={max_expected_commits})"
+    );
+    assert!(
+        saw_gpu_shift,
+        "OOP 3-slot SHM scroll must propagate GpuScrollShift to UI presenter"
+    );
+
+    // Settle smooth scroll completely and verify OOP incremental SHM framebuffer matches
+    // a clean local full-frame render of the exact same HTML at the exact same `scroll_y`!
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(12));
+        d.pump();
+    }
+    let settled_sy = d.app.cur_tab().scroll_y;
+    assert!(settled_sy > 40.0 && settled_sy.fract() == 0.0);
+
+    let mut local_win = PlatformWindow::new_headless(WindowConfig {
+        width: 820,
+        height: 620,
+        ..Default::default()
+    });
+    let static_html = page_html_ref
+        .split("<script>")
+        .next()
+        .unwrap()
+        .to_owned()
+        + "</body></html>";
+    let mut local_app = BrowserApp::new_isolated(820, 620, Some(&data(&static_html)));
+    for _ in 0..20 {
+        local_app.tick(&mut local_win);
+        if local_app.needs_redraw {
+            local_app.render_and_present(&mut local_win);
+        }
+    }
+    local_app.cur_tab_mut().scroll_by(0.0, settled_sy);
+    local_app.tick(&mut local_win);
+    local_app.render_and_present(&mut local_win);
+
+    let (PlatformWindow::Headless(oop_hw), PlatformWindow::Headless(loc_hw)) =
+        (&d.window, &local_win)
+    else {
+        unreachable!();
+    };
+    let vp_y0 = vp.y as usize;
+    let vp_y1 = (vp.y + vp.height) as usize;
+    let vp_w = vp.width as usize;
+    for y in vp_y0..vp_y1 {
+        let row_off = y * 820;
+        assert_eq!(
+            &oop_hw.framebuffer[row_off..row_off + vp_w],
+            &loc_hw.framebuffer[row_off..row_off + vp_w],
+            "OOP 3-slot SHM incremental scroll-shift viewport row {y} must match full-frame render 100%"
+        );
+    }
+
+    // 3. OOP scrollbar thumb drag snaps to integer device pixels without stale-status snap-back!
+    let track = d.app.chrome_layout.scrollbar_track;
+    let thumb = d.app.chrome_layout.scrollbar_thumb;
+    let dx = track.x + track.width * 0.5;
+    let dy0 = thumb.y + thumb.height * 0.5;
+    d.event(WindowEvent::MouseDown {
+        button: MouseButton::Left,
+        x: dx,
+        y: dy0,
+        modifiers: Modifiers::default(),
+    });
+    let mut prev_drag_sy = d.app.cur_tab().scroll_y;
+    for step in 1..=6 {
+        d.event(WindowEvent::MouseMove {
+            x: dx,
+            y: dy0 + step as f32 * 6.3,
+            modifiers: Modifiers::default(),
+        });
+        d.pump();
+        let cur_sy = d.app.cur_tab().scroll_y;
+        assert_eq!(cur_sy.fract(), 0.0, "OOP thumb drag scroll_y must stay integer-snapped");
+        assert!(
+            cur_sy >= prev_drag_sy,
+            "OOP thumb drag must never snap backwards on in-flight status ({cur_sy} < {prev_drag_sy})"
+        );
+        prev_drag_sy = cur_sy;
+    }
+    d.event(WindowEvent::MouseUp {
+        button: MouseButton::Left,
+        x: dx,
+        y: dy0 + 37.8,
+        modifiers: Modifiers::default(),
+    });
+
+    drop(d);
+    stop.store(true, Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    let _ = srv.join();
 }

@@ -141,7 +141,7 @@ pub fn paint(
                     height: dh,
                 } = crate::replaced::fit(style, rect, (iw, ih), z, 1.);
                 if let Some(img) = poster.filter(|_| use_poster) {
-                    p.draw_image(dx, dy, dw, dh, [0.; 4], img.for_display(dw, dh), opacity);
+                    p.draw_image_resource(dx, dy, dw, dh, [0.; 4], img, opacity);
                 } else if let Some(pixels) = &s.rgba {
                     p.draw_rgba_buffer(dx, dy, dw, dh, [0.; 4], pixels, s.width, s.height, opacity);
                 }

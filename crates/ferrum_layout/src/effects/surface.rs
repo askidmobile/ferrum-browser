@@ -45,7 +45,6 @@ pub(super) fn composite(
     alpha: u32,
     curves: &[ClipShape],
 ) {
-    let stride = dest.width as usize;
     let pure_translate = inverse.a == 1.
         && inverse.b == 0.
         && inverse.c == 0.
@@ -54,8 +53,12 @@ pub(super) fn composite(
         && inverse.f.fract() == 0.;
     let alpha_u8 = alpha.min(255) as u8;
     let axis_aligned = inverse.b == 0. && inverse.c == 0.;
+    let area = area.intersect(dest.current_clip());
+    if area.is_empty() {
+        return;
+    }
     for y in area.y0..area.y1 {
-        let pos = y as usize * stride + area.x0 as usize;
+        let pos = dest.row_offset(y) + area.x0 as usize;
         let row = &mut dest.pixels[pos..pos + (area.x1 - area.x0) as usize];
         let fy = y as f32 + 0.5;
         let row_full_curve = curves.is_empty()

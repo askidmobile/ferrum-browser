@@ -92,6 +92,26 @@ pub fn screen_metrics() -> Option<(f64, f64, f64, f64)> {
     { None }
 }
 
+/// Active monitor vertical refresh rate in Hz (clamped to `30..=360`, default `60`).
+#[inline]
+pub fn display_refresh_hz() -> u32 {
+    #[cfg(windows)]
+    {
+        windows::display_refresh_hz()
+    }
+    #[cfg(not(windows))]
+    {
+        60
+    }
+}
+
+/// Target active frame interval matching the monitor refresh rate (`1 / display_refresh_hz()`).
+#[inline]
+pub fn frame_interval() -> std::time::Duration {
+    let hz = display_refresh_hz().clamp(30, 360) as u64;
+    std::time::Duration::from_nanos(1_000_000_000 / hz)
+}
+
 /// Queries `(working_set_bytes, private_commit_bytes)` for the current OS process.
 pub fn current_process_memory_bytes() -> Option<(u64, u64)> {
     #[cfg(windows)]
@@ -280,6 +300,23 @@ pub struct VideoRect {
     pub height: f32,
 }
 
+/// Integer pixel box `(x, y, width, height)` for localized GPU / framebuffer updates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PixelBox {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Vertical scroll-shift inside `rect` (`dy > 0` moves content UP by `dy` rows;
+/// `dy < 0` moves content DOWN by `-dy` rows).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuScrollShift {
+    pub rect: PixelBox,
+    pub dy: i32,
+}
+
 /// Zero-copy shared NV12 planar video buffer (Y plane at offset `0`, interleaved UV
 /// plane at `uv_offset`, with byte pitches `stride_y` and `stride_uv`).
 #[derive(Clone, Debug)]
@@ -434,9 +471,27 @@ impl PlatformWindow {
         match self {
             #[cfg(target_os = "windows")]
             PlatformWindow::Win32(w) => w.present_rows(pixels_bgra, width, height, y0, y1),
+            PlatformWindow::Headless(w) => w.present_rows(pixels_bgra, width, height, y0, y1),
+        }
+    }
+
+    pub fn present_damage(
+        &mut self,
+        pixels_bgra: &[u32],
+        width: u32,
+        height: u32,
+        shift: Option<GpuScrollShift>,
+        dirty_boxes: &[PixelBox],
+        video: Option<GpuVideoOverlay<'_>>,
+    ) {
+        match self {
+            #[cfg(target_os = "windows")]
+            PlatformWindow::Win32(w) => {
+                w.present_damage(pixels_bgra, width, height, shift, dirty_boxes, video)
+            }
             PlatformWindow::Headless(w) => {
-                let _ = (y0, y1);
-                w.present(pixels_bgra, width, height);
+                let _ = video;
+                w.present_damage(pixels_bgra, width, height, shift, dirty_boxes);
             }
         }
     }

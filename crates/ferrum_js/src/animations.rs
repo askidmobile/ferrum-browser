@@ -1479,6 +1479,135 @@ fn all(rt: &mut JsRuntime, t: JsVal, a: &[JsVal]) -> V {
     Ok(JsVal::Object(rt.alloc_array(result)))
 }
 impl JsRuntime {
+    pub fn any_node_has_active_animation(&self, nodes: &HashMap<NodeId, ComputedStyle>) -> bool {
+        self.animations.active.iter().any(|&id| {
+            animation(self, id)
+                .and_then(|a| effect(self, a.effect))
+                .and_then(|e| e.target)
+                .is_some_and(|t| nodes.contains_key(&t))
+        }) || self
+            .animations
+            .mirrored
+            .iter()
+            .any(|m| nodes.contains_key(&m.target))
+    }
+
+    /// Reconciles and samples CSS animations/transitions ONLY for `delta` nodes in
+    /// O(|delta| + |active|) time without running a full-document `sample_animations`.
+    /// Returns `false` if any active or newly started effect touches `display`.
+    pub fn sample_animations_for_nodes(
+        &mut self,
+        base_styles: &HashMap<NodeId, ComputedStyle>,
+        delta: &mut HashMap<NodeId, ComputedStyle>,
+        sheets: &[std::rc::Rc<ferrum_css::Stylesheet>],
+    ) -> bool {
+        if !css::sync_nodes(self, base_styles, delta, sheets) {
+            return false;
+        }
+        let mut active_nodes: HashSet<NodeId> = HashSet::new();
+        for &id in &self.animations.active {
+            if let Some(e) = animation(self, id).and_then(|a| effect(self, a.effect)) {
+                if effect_animates_display(e) {
+                    return false;
+                }
+                if let Some(n) = e.target {
+                    active_nodes.insert(n);
+                }
+            }
+        }
+        // Prune inactive `underlying` entries ONLY for nodes in `delta` (whose fresh
+        // unanimated cascade style is already in `delta`); retain non-`delta` entries
+        // so recently stopped or cancelled animations on other nodes still emit their
+        // restoring unanimated sample on the next `animation_samples()` pass.
+        self.animations
+            .underlying
+            .retain(|n, _| !delta.contains_key(n) || active_nodes.contains(n));
+        for &n in &active_nodes {
+            if let Some(st) = delta.get(&n) {
+                self.animations.underlying.insert(n, st.clone());
+            } else if !self.animations.underlying.contains_key(&n)
+                && let Some(st) = base_styles.get(&n)
+            {
+                self.animations.underlying.insert(n, st.clone());
+            }
+        }
+        let delta_keys: Vec<NodeId> = delta.keys().copied().collect();
+        for n in delta_keys {
+            let Some(pre_disp) = delta.get(&n).map(|s| s.display) else {
+                continue;
+            };
+            self.apply_effects_for_node(n, delta);
+            if !self.animations.mirrored.is_empty() {
+                let sub: Vec<MirroredAnimation> = self
+                    .animations
+                    .mirrored
+                    .iter()
+                    .filter(|m| m.target == n)
+                    .cloned()
+                    .collect();
+                if !sub.is_empty() {
+                    apply_mirrored_list(&sub, self.viewport_size, delta);
+                }
+            }
+            if delta.get(&n).is_some_and(|s| s.display != pre_disp) {
+                return false;
+            }
+        }
+        // Recompute `self.animations.compositable` across active animations.
+        let mut compositable = true;
+        let time = self.now_ms();
+        for &id in &self.animations.active {
+            let Some(anim) = animation(self, id) else {
+                continue;
+            };
+            let Some(e) = effect(self, anim.effect) else {
+                continue;
+            };
+            let Some((progress, _)) = e.timing.sample(anim.time(time)) else {
+                continue;
+            };
+            let Some(host_style) = e.target.and_then(|n| {
+                delta
+                    .get(&n)
+                    .or_else(|| self.animations.underlying.get(&n))
+                    .or_else(|| base_styles.get(&n))
+            }) else {
+                continue;
+            };
+            if e.pseudo != PseudoTarget::None && !pseudo_has_layout_box(host_style, e.pseudo) {
+                compositable = false;
+                break;
+            }
+            let Some(style) = e.pseudo.style(host_style) else {
+                continue;
+            };
+            let ctx = UnitContext {
+                font_size: style.font_size,
+                viewport_w: self.viewport_size.0,
+                viewport_h: self.viewport_size.1,
+                ..Default::default()
+            };
+            if let Some((key, _, _)) = &e.transition {
+                compositable &= is_paint_only_property(key);
+            } else {
+                for (key, _) in ferrum_css::motion::sample(
+                    &e.frames,
+                    progress,
+                    style,
+                    ctx,
+                    e.interval_easing.as_deref(),
+                ) {
+                    compositable &= is_paint_only_property(&key);
+                }
+            }
+            if !compositable {
+                break;
+            }
+        }
+        self.animations.compositable = compositable;
+        true
+    }
+
     pub fn sample_animations(
         &mut self,
         styles: &mut HashMap<NodeId, ComputedStyle>,

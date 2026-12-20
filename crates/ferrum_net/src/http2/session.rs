@@ -47,6 +47,10 @@ const MAX_BUFFERED: usize = 128 * 1024 * 1024;
 // Reuse an established connection across short pauses in browsing.
 // An incomplete handshake or a peer refusing all streams gets no extension.
 const IDLE_LIMIT: Duration = Duration::from_secs(45);
+// Probe pooled connections that have been silent >=10s with an HTTP/2 PING so
+// NAT/firewall-dropped sockets fail fast and retry instead of hanging 15,000 ms.
+const IDLE_PING_THRESHOLD: Duration = Duration::from_secs(10);
+const PING_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
 
 fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, id: u32, payload: &[u8]) {
     debug_assert!(payload.len() <= FRAME);
@@ -221,13 +225,21 @@ impl Session {
         Some(r)
     }
 
-    fn reject(&mut self, id: u32, reason: &str, reset: Option<u32>) {
+    fn reject_with(&mut self, id: u32, reason: &str, reset: Option<u32>, retryable_if_unheaded: bool) {
         if let Some(r) = self.remove(id) {
             if let Some(code) = reset {
                 frame(&mut self.out, RST, 0, id, &code.to_be_bytes());
             }
-            r.job.fail(reason);
+            if retryable_if_unheaded && r.head.is_none() {
+                r.job.retryable(reason);
+            } else {
+                r.job.fail(reason);
+            }
         }
+    }
+
+    fn reject(&mut self, id: u32, reason: &str, reset: Option<u32>) {
+        self.reject_with(id, reason, reset, false);
     }
 
     fn finish(&mut self, id: u32) {
@@ -473,10 +485,13 @@ impl Session {
                 if data.len() != 4 {
                     return Err("Invalid RST_STREAM".into());
                 }
-                if uint(data) == 7 && self.streams.get(&id).is_some_and(|r| r.head.is_some()) {
+                let code = uint(data);
+                if code == 7 && self.streams.get(&id).is_some_and(|r| r.head.is_some()) {
                     self.reject(id, "HTTP/2 refusal after response headers", None);
+                } else if code == 7 {
+                    self.reject_with(id, "HTTP/2 stream reset (7)", None, true);
                 } else {
-                    self.reject(id, &format!("HTTP/2 stream reset ({})", uint(data)), None);
+                    self.reject(id, &format!("HTTP/2 stream reset ({code})"), None);
                 }
             }
             WINDOW => self.window(id, data)?,
@@ -501,12 +516,11 @@ impl Session {
                     .filter(|&id| id > last)
                     .collect::<Vec<_>>();
                 for id in refused {
-                    let reason = if self.streams.get(&id).is_some_and(|r| r.head.is_some()) {
-                        "HTTP/2 GOAWAY after response headers"
+                    if self.streams.get(&id).is_some_and(|r| r.head.is_some()) {
+                        self.reject(id, "HTTP/2 GOAWAY after response headers", None);
                     } else {
-                        "HTTP/2 connection draining"
-                    };
-                    self.reject(id, reason, None);
+                        self.reject_with(id, "HTTP/2 connection draining", None, true);
+                    }
                 }
             }
             _ => {}
@@ -553,11 +567,18 @@ impl Session {
         let mut data = [0; 32768];
         let mut input = Vec::new();
         let mut last_use = Instant::now();
+        let mut last_rx = last_use;
+        let mut ping_deadline: Option<Instant> = None;
+        let mut ping_seq: u64 = 1;
         let mut first = true;
         loop {
             let now = Instant::now();
             if self.draining {
                 open.store(false, Ordering::Release);
+            }
+            if ping_deadline.is_some_and(|dl| now >= dl) {
+                open.store(false, Ordering::Release);
+                return Err("HTTP/2 idle connection unresponsive".into());
             }
             let expired = self
                 .streams
@@ -609,6 +630,15 @@ impl Session {
                     return Ok(());
                 }
             } else {
+                if self.settings
+                    && ping_deadline.is_none()
+                    && now.saturating_duration_since(last_rx) >= IDLE_PING_THRESHOLD
+                {
+                    let token = ping_seq.to_be_bytes();
+                    ping_seq = ping_seq.wrapping_add(1);
+                    frame(&mut self.out, PING, 0, 0, &token);
+                    ping_deadline = Some(now + self.timeout.min(PING_ACK_TIMEOUT));
+                }
                 last_use = now;
             }
             self.write_bodies();
@@ -630,12 +660,15 @@ impl Session {
                 && self.streams.len() < stream_limit
                 && self.out.len() < MAX_HEADER_BYTES;
             let wait_timeout = if !self.streams.is_empty() {
-                let nearest = self
+                let mut nearest = self
                     .streams
                     .values()
                     .map(|r| r.job.deadline.saturating_duration_since(now))
                     .min()
                     .unwrap_or(Duration::from_millis(50));
+                if let Some(pdl) = ping_deadline {
+                    nearest = nearest.min(pdl.saturating_duration_since(now));
+                }
                 nearest
                     .min(Duration::from_millis(50))
                     .max(Duration::from_millis(1))
@@ -675,6 +708,8 @@ impl Session {
                             break;
                         }
                         Ok(n) => {
+                            last_rx = Instant::now();
+                            ping_deadline = None;
                             input.extend_from_slice(&data[..n]);
                             if let Err(e) = self.parse(&mut input, Some(peer_max_streams)) {
                                 read_err = Some(e);
@@ -797,8 +832,16 @@ pub(super) fn drive(
         .err()
         .map(String::as_str)
         .unwrap_or("HTTP/2 connection closed");
+    let transport_death = reason == "HTTP/2 connection closed"
+        || reason == "HTTP/2 idle connection unresponsive"
+        || reason.starts_with("HTTP/2 read:")
+        || reason.starts_with("HTTP/2 write:");
     for r in state.streams.into_values() {
-        r.job.fail(reason);
+        if transport_death && r.head.is_none() {
+            r.job.retryable(reason);
+        } else {
+            r.job.fail(reason);
+        }
     }
     if let Some(job) = state.waiting {
         job.not_sent(reason);

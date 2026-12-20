@@ -26,17 +26,24 @@ pub(crate) struct TabPool {
 }
 
 impl TabPool {
-    /// Process-wide lazily initialized worker pool (`2..=4` threads).
+    /// Process-wide lazily initialized worker pool (`4..=8` threads) for I/O & asset decode.
     pub(crate) fn global() -> &'static Self {
         static POOL: OnceLock<TabPool> = OnceLock::new();
-        POOL.get_or_init(Self::new)
+        POOL.get_or_init(|| Self::new_named("ferrum-worker", 4, 8))
     }
 
-    fn new() -> Self {
+    /// Dedicated CPU-only band rasterization pool (`2..=8` threads), isolated from
+    /// blocking network/resource tasks so paint threads never wait behind socket I/O.
+    pub(crate) fn raster() -> &'static Self {
+        static RASTER_POOL: OnceLock<TabPool> = OnceLock::new();
+        RASTER_POOL.get_or_init(|| Self::new_named("ferrum-raster", 2, 8))
+    }
+
+    fn new_named(prefix: &str, min_workers: usize, max_workers: usize) -> Self {
         let target = thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(2)
-            .clamp(2, 4);
+            .unwrap_or(min_workers)
+            .clamp(min_workers, max_workers);
         let queue = Arc::new((
             Mutex::new(Queue {
                 jobs: VecDeque::with_capacity(64),
@@ -47,7 +54,7 @@ impl TabPool {
         for idx in 0..target {
             let shared = Arc::clone(&queue);
             let res = thread::Builder::new()
-                .name(format!("ferrum-worker-{idx}"))
+                .name(format!("{prefix}-{idx}"))
                 .stack_size(WORKER_STACK_BYTES)
                 .spawn(move || worker_loop(shared));
             if res.is_ok() {
@@ -146,7 +153,8 @@ impl TabPool {
 
     /// Splits a 2D pixel/row buffer (`data.len() == rows * row_len`) into `2..=workers`
     /// disjoint horizontal row bands when `data.len() >= min_elems` and invokes
-    /// `f(start_row, band_slice)` in parallel via `std::thread::scope`.
+    /// `f(start_row, band_slice)` in parallel across the persistent `TabPool`
+    /// worker threads (with work-stealing by the caller and zero OS thread spawns).
     pub(crate) fn parallel_bands_mut<T, F>(
         &self,
         data: &mut [T],
@@ -154,44 +162,145 @@ impl TabPool {
         min_elems: usize,
         f: F,
     ) where
-        T: Send,
+        T: Send + 'static,
         F: Fn(usize, &mut [T]) + Sync,
     {
         if row_len == 0 || data.is_empty() {
             return;
         }
+        let raster_pool = Self::raster();
         let rows = data.len() / row_len;
         let usable = rows * row_len;
-        if usable < min_elems || rows < 8 || self.workers < 2 {
+        if usable < min_elems || rows < 8 || raster_pool.workers < 2 {
             f(0, &mut data[..usable]);
             return;
         }
-        let bands = self.workers.min(4).min(rows / 4).max(1);
+        let max_by_work = (usable / min_elems.max(1)).max(2);
+        let bands = (raster_pool.workers + 1)
+            .min(8)
+            .min(max_by_work)
+            .min(rows / 4)
+            .max(1);
         if bands <= 1 {
             f(0, &mut data[..usable]);
             return;
         }
         let rows_per_band = rows.div_ceil(bands);
         let elems_per_band = rows_per_band * row_len;
-        let f_ref = &f;
-        thread::scope(|s| {
+
+        let mut raw_bands: Vec<(usize, usize, usize)> = Vec::with_capacity(bands);
+        {
             let mut rest = &mut data[..usable];
             let mut row_off = 0usize;
             while !rest.is_empty() {
                 let take = elems_per_band.min(rest.len());
                 let (head, tail) = rest.split_at_mut(take);
                 let band_rows = take / row_len;
-                let start = row_off;
+                raw_bands.push((row_off, head.as_mut_ptr() as usize, head.len()));
                 row_off += band_rows;
                 rest = tail;
-                if rest.is_empty() {
-                    // Run the last band on the calling thread to avoid spawning an extra thread.
-                    f_ref(start, head);
-                } else {
-                    s.spawn(move || f_ref(start, head));
-                }
             }
+        }
+        let actual_bands = raw_bands.len();
+        if actual_bands <= 1 {
+            f(0, &mut data[..usable]);
+            return;
+        }
+
+        let dyn_f: &(dyn Fn(usize, &mut [T]) + Sync) = &f;
+        // Store raw fat-pointer words and reconstruct the reference ONLY inside
+        // claimed bands (`idx < actual_bands`) while the caller is parked on
+        // `remaining_bands > 0`. Late-waking helpers (`idx >= actual_bands`)
+        // exit immediately without touching `f_raw` or `raw_bands`, so a caller
+        // that steals all bands returns in 0.00 ms without waiting on busy threads!
+        let f_raw: [usize; 2] = unsafe { std::mem::transmute(dyn_f) };
+
+        let state = Arc::new(BandStealState::<T> {
+            bands: raw_bands,
+            next: AtomicUsize::new(0),
+            f_raw,
+            remaining_bands: (Mutex::new(actual_bands), Condvar::new()),
+            _marker: std::marker::PhantomData,
         });
+
+        let helpers = raster_pool.workers.min(actual_bands - 1);
+        {
+            let mut guard = raster_pool.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+            let max_q = (raster_pool.workers * 4).min(MAX_QUEUED_JOBS);
+            for _ in 0..helpers {
+                if guard.jobs.len() >= max_q {
+                    break;
+                }
+                let st = Arc::clone(&state);
+                guard.jobs.push_back(Box::new(move || st.drain_bands()));
+                raster_pool.queue.1.notify_one();
+            }
+        }
+
+        // Calling thread steals bands immediately so even a busy pool never stalls.
+        state.drain_bands();
+
+        // Wait only until all `actual_bands` have completed (NOT unpopped queue entries!).
+        let mut rem = state
+            .remaining_bands
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while *rem > 0 {
+            rem = state
+                .remaining_bands
+                .1
+                .wait(rem)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct BandStealState<T: Send + 'static> {
+    bands: Vec<(usize, usize, usize)>,
+    next: AtomicUsize,
+    f_raw: [usize; 2],
+    remaining_bands: (Mutex<usize>, Condvar),
+    _marker: std::marker::PhantomData<fn(&mut [T])>,
+}
+
+struct BandDoneGuard<'a, T: Send + 'static>(&'a BandStealState<T>);
+
+impl<T: Send + 'static> Drop for BandDoneGuard<'_, T> {
+    fn drop(&mut self) {
+        let mut rem = self
+            .0
+            .remaining_bands
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *rem = rem.saturating_sub(1);
+        if *rem == 0 {
+            self.0.remaining_bands.1.notify_all();
+        }
+    }
+}
+
+impl<T: Send + 'static> BandStealState<T> {
+    fn drain_bands(&self) {
+        let len = self.bands.len();
+        loop {
+            let idx = self.next.fetch_add(1, Ordering::AcqRel);
+            if idx >= len {
+                break;
+            }
+            let _band_done = BandDoneGuard(self);
+            let (start_row, ptr_addr, slice_len) = self.bands[idx];
+            // SAFETY: `idx < len` guarantees `remaining_bands > 0`, so the caller's
+            // stack frame (`f` and `data`) is strictly live until `_band_done` drops
+            // after `f` returns and `slice` + `f_ref` go out of scope; each `idx` is
+            // claimed by at most one thread via `fetch_add(1, AcqRel)`.
+            unsafe {
+                let f_ref: &(dyn Fn(usize, &mut [T]) + Sync) = std::mem::transmute(self.f_raw);
+                let slice = std::slice::from_raw_parts_mut(ptr_addr as *mut T, slice_len);
+                let _ = catch_unwind(AssertUnwindSafe(|| f_ref(start_row, slice)));
+            }
+        }
     }
 }
 

@@ -83,7 +83,7 @@ impl WheelSpeedModel {
         let base = match self.setting(now) {
             WheelScrollSetting::Lines(0) => return 0.0,
             WheelScrollSetting::Lines(n) => (n as f32) * Self::PX_PER_LINE,
-            WheelScrollSetting::Page => (viewport_h * 0.85).max(100.0),
+            WheelScrollSetting::Page => (viewport_h * 0.85).round().max(100.0),
         };
         let dir: i8 = if notches > 0.0 { 1 } else { -1 };
         let elapsed_ms = self
@@ -164,9 +164,11 @@ pub struct BrowserApp {
     gpu_video_overlay: bool,
     top_chrome_dirty: bool,
     last_toolbar_pill_sig: Option<(bool, u32)>,
-    last_present_sig: Option<(u32, u32, u32, u64, u32)>,
+    last_present_sig: Option<(u32, u32, u32, u64, u32, usize, u8)>,
     last_present_scrollbar: (u32, Option<u32>, bool),
     last_present_hovered_link: Option<String>,
+    presented_vp_state: Option<(u32, u64, (u32, u32, u32, u32), u64)>,
+    vp_underlays: Vec<(ferrum_platform::PixelBox, Vec<u32>)>,
     os_wheel_enabled: bool,
     wheel_speed: WheelSpeedModel,
     start_time: Instant,
@@ -292,7 +294,7 @@ impl BrowserApp {
             devtools_console: crate::ui::console::DevToolsConsoleStore::default(),
             devtools_network: crate::ui::network::DevToolsNetworkStore::default(),
             perf_state: crate::ui::perf::AppPerfState::default(),
-            mouse_pos: (0.0, 0.0),
+            mouse_pos: (-1000.0, -1000.0),
             dragging_scrollbar: None,
             dragging_console_scrollbar: None,
             dragging_omnibox: false,
@@ -305,6 +307,8 @@ impl BrowserApp {
             last_present_sig: None,
             last_present_scrollbar: (0, None, false),
             last_present_hovered_link: None,
+            presented_vp_state: None,
+            vp_underlays: Vec::new(),
             os_wheel_enabled: threaded,
             wheel_speed: WheelSpeedModel::default(),
             start_time: Instant::now(),
@@ -365,12 +369,16 @@ impl BrowserApp {
         }
         let _ = self.tabs[self.active_tab].take_video_overlay_dirty();
         let (win_w, win_h) = window.size();
+        let nav_flags = u8::from(self.tabs[self.active_tab].can_go_back())
+            | (u8::from(self.tabs[self.active_tab].can_go_forward()) << 1);
         let cur_sig = (
             win_w,
             win_h,
             self.tabs[self.active_tab].id,
             self.tabs[self.active_tab].nav_generation,
             self.tabs[self.active_tab].zoom.to_bits(),
+            self.tabs.len(),
+            nav_flags,
         );
         if self.last_present_sig == Some(cur_sig) && (win_w, win_h) == (self.painter.width, self.painter.height) {
             let vp = self.chrome_layout.webpage_viewport;
@@ -447,7 +455,7 @@ impl BrowserApp {
     pub fn next_event_wait(&self) -> Duration {
         let now = Instant::now();
         let cap = if crate::ui::has_active_ui_animation() || self.has_console_edge_autoscroll() {
-            Duration::from_nanos(1_000_000_000 / 60)
+            ferrum_platform::frame_interval()
         } else {
             Duration::from_millis(100)
         };
@@ -1094,6 +1102,9 @@ impl BrowserApp {
                 self.shutdown();
             }
             WindowEvent::Resized { width, height, .. } => {
+                if (width, height) != (self.painter.width, self.painter.height) {
+                    self.preserve_presented_viewport_before_change(None);
+                }
                 self.painter.resize(width, height);
                 self.sync_active_viewport();
                 self.needs_redraw = true;
@@ -1147,7 +1158,14 @@ impl BrowserApp {
                     let avail = (track.height - thumb_h).max(1.0);
                     let frac = ((y - track.y - grab_offset) / avail).clamp(0.0, 1.0);
                     let max_sy = self.cur_tab().max_scroll_y();
-                    self.cur_tab_mut().set_scroll_position(frac * max_sy);
+                    let target_sy = if frac >= 0.9999 {
+                        max_sy
+                    } else if frac <= 0.0001 {
+                        0.0
+                    } else {
+                        (frac * max_sy).round().clamp(0.0, max_sy)
+                    };
+                    self.cur_tab_mut().set_scroll_position(target_sy);
                     self.needs_redraw = true;
                     return;
                 }
@@ -1234,12 +1252,11 @@ impl BrowserApp {
                         || self.chrome_layout.devtools_rect.contains(prev_x, prev_y));
                 if in_chrome
                     || in_floating
-                    || in_scrollbar
                     || in_devtools
                 {
                     self.top_chrome_dirty = true;
                     self.needs_redraw = true;
-                } else if self.cur_tab().needs_repaint {
+                } else if in_scrollbar || self.cur_tab().needs_repaint {
                     self.needs_redraw = true;
                 }
             }
@@ -1326,6 +1343,7 @@ impl BrowserApp {
                 y,
                 modifiers,
             } => {
+                self.mouse_pos = (x, y);
                 if let Some(menu) = &mut self.context_menu {
                     let win_h = self.painter.height as f32;
                     if delta_y != 0.0 && menu.is_scrollable(win_h) {
@@ -1867,7 +1885,14 @@ impl BrowserApp {
                 let track = self.chrome_layout.scrollbar_track;
                 let frac = ((y - track.y) / track.height.max(1.0)).clamp(0.0, 1.0);
                 let max_sy = self.cur_tab().max_scroll_y();
-                self.cur_tab_mut().set_scroll_position(frac * max_sy);
+                let target_sy = if frac >= 0.9999 {
+                    max_sy
+                } else if frac <= 0.0001 {
+                    0.0
+                } else {
+                    (frac * max_sy).round().clamp(0.0, max_sy)
+                };
+                self.cur_tab_mut().set_scroll_position(target_sy);
                 self.dragging_scrollbar = Some(thumb.height * 0.5);
             }
             self.needs_redraw = true;
@@ -2606,6 +2631,153 @@ impl BrowserApp {
         self.needs_redraw = true;
     }
 
+    pub(super) fn rect_to_pixel_box(
+        r: ferrum_layout::Rect,
+        win_w: u32,
+        win_h: u32,
+        pad: f32,
+    ) -> Option<ferrum_platform::PixelBox> {
+        if r.width <= 0.0 || r.height <= 0.0 || win_w == 0 || win_h == 0 {
+            return None;
+        }
+        let x0 = ((r.x - pad).floor().max(0.0) as u32).min(win_w);
+        let y0 = ((r.y - pad).floor().max(0.0) as u32).min(win_h);
+        let x1 = ((r.right() + pad).ceil().max(0.0) as u32).min(win_w);
+        let y1 = ((r.bottom() + pad).ceil().max(0.0) as u32).min(win_h);
+        (x1 > x0 && y1 > y0).then(|| ferrum_platform::PixelBox {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    }
+
+    pub(super) fn intersect_pixel_box(
+        a: ferrum_platform::PixelBox,
+        b: ferrum_platform::PixelBox,
+    ) -> Option<ferrum_platform::PixelBox> {
+        let x0 = a.x.max(b.x);
+        let y0 = a.y.max(b.y);
+        let x1 = a.x.saturating_add(a.width).min(b.x.saturating_add(b.width));
+        let y1 = a.y.saturating_add(a.height).min(b.y.saturating_add(b.height));
+        (x1 > x0 && y1 > y0).then(|| ferrum_platform::PixelBox {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    }
+
+    pub(super) fn restore_vp_underlays(
+        &mut self,
+        restored_boxes: &mut Vec<ferrum_platform::PixelBox>,
+    ) {
+        let stride = self.painter.width as usize;
+        let max_h = self.painter.height as usize;
+        while let Some((b, pixels)) = self.vp_underlays.pop() {
+            let (bx, by, bw, bh) = (b.x as usize, b.y as usize, b.width as usize, b.height as usize);
+            if bw == 0
+                || bh == 0
+                || bx.saturating_add(bw) > stride
+                || by.saturating_add(bh) > max_h
+                || pixels.len() != bw * bh
+            {
+                continue;
+            }
+            for row in 0..bh {
+                let src_off = row * bw;
+                let dst_off = (by + row) * stride + bx;
+                self.painter.pixels[dst_off..dst_off + bw]
+                    .copy_from_slice(&pixels[src_off..src_off + bw]);
+            }
+            restored_boxes.push(b);
+        }
+    }
+
+    pub(super) fn save_vp_underlay(
+        &mut self,
+        vp_box: ferrum_platform::PixelBox,
+        overlay: ferrum_platform::PixelBox,
+    ) {
+        let Some(b) = Self::intersect_pixel_box(vp_box, overlay) else {
+            return;
+        };
+        let stride = self.painter.width as usize;
+        let (bx, by, bw, bh) = (b.x as usize, b.y as usize, b.width as usize, b.height as usize);
+        if bw == 0
+            || bh == 0
+            || bx.saturating_add(bw) > stride
+            || by.saturating_add(bh) > self.painter.height as usize
+        {
+            return;
+        }
+        let mut snap = Vec::with_capacity(bw * bh);
+        for row in 0..bh {
+            let s = (by + row) * stride + bx;
+            snap.extend_from_slice(&self.painter.pixels[s..s + bw]);
+        }
+        self.vp_underlays.push((b, snap));
+    }
+
+    pub(super) fn preserve_presented_viewport_before_change(
+        &mut self,
+        keep_target: Option<(u32, u64, (u32, u32, u32, u32))>,
+    ) {
+        let Some((tid, ngen, vp_px, seq)) = self.presented_vp_state else {
+            self.vp_underlays.clear();
+            return;
+        };
+        if Some((tid, ngen, vp_px)) == keep_target {
+            return;
+        }
+        let mut dummy = Vec::new();
+        self.restore_vp_underlays(&mut dummy);
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tid && t.nav_generation == ngen)
+        {
+            tab.preserve_presented_viewport(&self.painter, vp_px, seq);
+        }
+        self.presented_vp_state = None;
+    }
+
+    fn append_restored_overlay_damage(
+        restored: &[ferrum_platform::PixelBox],
+        gpu_shift: Option<ferrum_platform::GpuScrollShift>,
+        dirty_boxes: &mut Vec<ferrum_platform::PixelBox>,
+    ) {
+        for &rb in restored {
+            if let Some(sh) = gpu_shift
+                && sh.dy != 0
+            {
+                if let Some(inside) = Self::intersect_pixel_box(rb, sh.rect) {
+                    let sy0 = (inside.y as i32 - sh.dy)
+                        .clamp(sh.rect.y as i32, (sh.rect.y + sh.rect.height) as i32)
+                        as u32;
+                    let sy1 = ((inside.y + inside.height) as i32 - sh.dy)
+                        .clamp(sh.rect.y as i32, (sh.rect.y + sh.rect.height) as i32)
+                        as u32;
+                    if sy1 > sy0 {
+                        dirty_boxes.push(ferrum_platform::PixelBox {
+                            x: inside.x,
+                            y: sy0,
+                            width: inside.width,
+                            height: sy1 - sy0,
+                        });
+                    }
+                    if inside != rb {
+                        dirty_boxes.push(rb);
+                    }
+                } else {
+                    dirty_boxes.push(rb);
+                }
+            } else {
+                dirty_boxes.push(rb);
+            }
+        }
+    }
+
     pub fn render_and_present(&mut self, window: &mut PlatformWindow) {
         if !self.window_visible || self.should_quit {
             self.needs_redraw = false;
@@ -2614,16 +2786,23 @@ impl BrowserApp {
         self.sync_fullscreen(window);
         self.check_panel();
         let (win_w, win_h) = window.size();
+        if (win_w, win_h) != (self.painter.width, self.painter.height) {
+            self.preserve_presented_viewport_before_change(None);
+        }
         self.painter.resize(win_w, win_h);
         if self.is_fullscreen() {
             self.top_chrome_dirty = true;
             self.paint_fullscreen(window);
+            let nav_flags = u8::from(self.tabs[self.active_tab].can_go_back())
+                | (u8::from(self.tabs[self.active_tab].can_go_forward()) << 1);
             self.last_present_sig = Some((
                 win_w,
                 win_h,
                 self.tabs[self.active_tab].id,
                 self.tabs[self.active_tab].nav_generation,
                 self.tabs[self.active_tab].zoom.to_bits(),
+                self.tabs.len(),
+                nav_flags,
             ));
             return;
         }
@@ -2655,13 +2834,37 @@ impl BrowserApp {
         );
 
         let vp = self.chrome_layout.webpage_viewport;
+        let vp_x = vp.x.round().max(0.0) as u32;
+        let vp_y = vp.y.round().max(0.0) as u32;
+        let vp_w = vp.width.round().max(1.0) as u32;
+        let vp_h = vp.height.round().max(1.0) as u32;
+        let vp_tuple = (vp_x, vp_y, vp_w, vp_h);
+        let vp_box = ferrum_platform::PixelBox {
+            x: vp_x,
+            y: vp_y,
+            width: vp_w,
+            height: vp_h,
+        };
+        let active_id = self.tabs[self.active_tab].id;
+        let active_gen = self.tabs[self.active_tab].nav_generation;
+        self.preserve_presented_viewport_before_change(Some((active_id, active_gen, vp_tuple)));
+        let mut restored_overlay_boxes = Vec::new();
+        self.restore_vp_underlays(&mut restored_overlay_boxes);
+        let cached_vp_seq = self.presented_vp_state.and_then(|(tid, ngen, vpt, seq)| {
+            (tid == active_id && ngen == active_gen && vpt == vp_tuple).then_some(seq)
+        });
+
         let caret_on = self.caret_is_visible();
+        let nav_flags = u8::from(self.tabs[self.active_tab].can_go_back())
+            | (u8::from(self.tabs[self.active_tab].can_go_forward()) << 1);
         let cur_sig = (
             win_w,
             win_h,
-            self.tabs[self.active_tab].id,
-            self.tabs[self.active_tab].nav_generation,
+            active_id,
+            active_gen,
             self.tabs[self.active_tab].zoom.to_bits(),
+            self.tabs.len(),
+            nav_flags,
         );
         let scrollbar_hovered = self
             .chrome_layout
@@ -2675,6 +2878,9 @@ impl BrowserApp {
         let scrollbar_dirty = cur_scrollbar != self.last_present_scrollbar;
         let sb_track = self.chrome_layout.scrollbar_track;
         let overlay_scrollbar = sb_track.width > 0.0 && sb_track.x < vp.right();
+        let top_tooltip_possible = self.mouse_pos.0 >= 0.0
+            && (0.0..=vp.y + 4.0).contains(&self.mouse_pos.1)
+            && crate::ui::is_hovering_top_tooltip_control(&self.chrome_layout, self.mouse_pos);
         let chrome_t0 = Instant::now();
         if self.show_devtools {
             let _ = self.tabs[self.active_tab].process_memory_bytes();
@@ -2684,20 +2890,21 @@ impl BrowserApp {
             self.last_toolbar_pill_sig = pill_sig;
             self.top_chrome_dirty = true;
         }
-        let floating_or_panel = self.show_find
-            || self.show_devtools
+        let floating_popup = self.show_find
             || self.show_site_info
             || self.context_menu.is_some()
-            || self.focus != ActiveFocus::Page
+            || (self.focus == ActiveFocus::Omnibox
+                && !self.chrome_layout.suggestion_rows.is_empty())
+            || top_tooltip_possible;
+        let floating_or_panel = floating_popup
+            || self.show_devtools
+            || crate::ui::has_active_ui_animation()
             || self.tabs[self.active_tab].is_loading();
         let can_reuse_chrome = !self.top_chrome_dirty
             && !floating_or_panel
-            && self.last_present_sig == Some(cur_sig)
-            && self.tabs[self.active_tab].is_remote();
-        let hovered_changed =
-            self.tabs[self.active_tab].hovered_link != self.last_present_hovered_link;
+            && self.last_present_sig == Some(cur_sig);
 
-        let frame_dirty_rows = self.tabs[self.active_tab].take_frame_dirty_rows();
+        let _ = self.tabs[self.active_tab].take_frame_dirty_rows();
         let _ = self.tabs[self.active_tab].take_video_overlay_dirty();
 
         let page_caret = caret_on
@@ -2706,89 +2913,42 @@ impl BrowserApp {
 
         let dark = self.storage.settings.dark_mode;
         let lang = self.storage.settings.language;
-        let pill_top = win_h.saturating_sub(32);
-        let is_in_proc_tab = !self.tabs[self.active_tab].is_remote();
-        let mut in_proc_page_us = 0u32;
+        let pill_top = win_h.saturating_sub(32).max(vp_y);
+        let pill_box = (win_h > pill_top && vp_w > 0).then_some(ferrum_platform::PixelBox {
+            x: vp_x,
+            y: pill_top,
+            width: vp_w,
+            height: win_h - pill_top,
+        });
+        let sb_box = Self::rect_to_pixel_box(sb_track, win_w, win_h, 0.0);
 
-        let (dirty_y0, dirty_y1) = if can_reuse_chrome
-            && !scrollbar_dirty
-            && !overlay_scrollbar
-            && !hovered_changed
-            && let Some(rows) = frame_dirty_rows
-            && rows.1 > rows.0
-        {
-            // Pure viewport-localized update (e.g. partial paint, caret/hover in page):
-            // copy and upload ONLY the dirty viewport rows, skipping chrome redraw!
-            // If the dirty rows overlap the bottom-left hovered-link pill, expand the
-            // copied range through the full pill band first so the prior translucent
-            // pill is restored cleanly before repainting it once.
-            let vp_y = vp.y.round().max(0.0) as u32;
-            let pill_vp_y0 = pill_top.saturating_sub(vp_y);
-            let hovered_active = self.tabs[self.active_tab].hovered_link.is_some();
-            let copy_rows = if hovered_active && vp_y.saturating_add(rows.1) > pill_top {
-                (rows.0.min(pill_vp_y0), rows.1.max(vp.height.ceil() as u32))
-            } else {
-                rows
-            };
-            let vp_t0 = is_in_proc_tab.then(Instant::now);
-            let (wy0, wy1) = self.tabs[self.active_tab].paint_viewport_dirty(
-                &mut self.painter,
-                &mut self.fonts,
-                vp,
-                page_caret,
-                Some(copy_rows),
-            );
-            if let Some(t0) = vp_t0 {
-                in_proc_page_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
-            }
-            self.tabs[self.active_tab].needs_repaint = false;
-            if hovered_active && wy1 > pill_top {
-                paint_hovered_link_pill(
-                    &mut self.painter,
-                    &mut self.fonts,
-                    &self.chrome_layout,
-                    &self.tabs[self.active_tab],
-                    dark,
-                    lang,
-                );
-                (wy0.min(pill_top).min(win_h), win_h)
-            } else {
-                (wy0.min(win_h), wy1.min(win_h))
-            }
-        } else if can_reuse_chrome {
-            // Top chrome (0..vp.y) is clean: skip redrawing the tab bar, toolbar,
-            // omnibox, and bookmarks; copy viewport rows and repaint ONLY the 12 px
-            // scrollbar track (when scroll offset, page height, or hover changed) and
-            // bottom-left hovered-link pill if present!
-            let copy_rows = if scrollbar_dirty || overlay_scrollbar {
-                None
-            } else {
-                match (frame_dirty_rows, hovered_changed) {
-                    (Some((r0, r1)), true) if r1 > r0 => {
-                        let pill_vp_y0 = pill_top.saturating_sub(vp.y.round().max(0.0) as u32);
-                        Some((r0.min(pill_vp_y0), r1.max(vp.height.ceil() as u32)))
-                    }
-                    (Some((r0, r1)), false) if r1 > r0 => Some((r0, r1)),
-                    (None, true) => {
-                        let pill_vp_y0 = pill_top.saturating_sub(vp.y.round().max(0.0) as u32);
-                        Some((pill_vp_y0, vp.height.ceil() as u32))
-                    }
-                    _ => None,
-                }
-            };
-            let vp_t0 = is_in_proc_tab.then(Instant::now);
-            let (wy0, wy1) = self.tabs[self.active_tab].paint_viewport_dirty(
-                &mut self.painter,
-                &mut self.fonts,
-                vp,
-                page_caret,
-                copy_rows,
-            );
-            if let Some(t0) = vp_t0 {
-                in_proc_page_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
-            }
-            self.tabs[self.active_tab].needs_repaint = false;
+        let is_in_proc_tab = !self.tabs[self.active_tab].is_remote();
+        let vp_t0 = is_in_proc_tab.then(Instant::now);
+        let vp_damage = self.tabs[self.active_tab].paint_viewport_damage(
+            &mut self.painter,
+            &mut self.fonts,
+            vp,
+            page_caret,
+            cached_vp_seq,
+        );
+        let in_proc_page_us = vp_t0
+            .map(|t0| t0.elapsed().as_micros().min(u32::MAX as u128) as u32)
+            .unwrap_or(0);
+        self.tabs[self.active_tab].needs_repaint = false;
+        self.presented_vp_state = vp_damage
+            .new_seq
+            .map(|seq| (active_id, active_gen, vp_tuple, seq));
+
+        let (gpu_shift, dirty_boxes) = if can_reuse_chrome {
+            let mut boxes = vp_damage.dirty_boxes;
+            Self::append_restored_overlay_damage(&restored_overlay_boxes, vp_damage.gpu_shift, &mut boxes);
+
             if scrollbar_dirty || overlay_scrollbar {
+                if overlay_scrollbar
+                    && let Some(sbb) = sb_box
+                {
+                    self.save_vp_underlay(vp_box, sbb);
+                }
                 paint_scrollbar(
                     &mut self.painter,
                     &mut self.chrome_layout,
@@ -2796,10 +2956,20 @@ impl BrowserApp {
                     self.mouse_pos,
                     dark,
                 );
+                if let Some(sbb) = sb_box
+                    && !boxes.contains(&sbb)
+                {
+                    boxes.push(sbb);
+                }
             }
-            if self.tabs[self.active_tab].hovered_link.is_some()
-                && (scrollbar_dirty || overlay_scrollbar || hovered_changed || wy1 > pill_top)
-            {
+
+            if self.tabs[self.active_tab].hovered_link.is_some() {
+                if let Some(pb) = pill_box {
+                    self.save_vp_underlay(vp_box, pb);
+                    if !boxes.contains(&pb) {
+                        boxes.push(pb);
+                    }
+                }
                 paint_hovered_link_pill(
                     &mut self.painter,
                     &mut self.fonts,
@@ -2809,24 +2979,69 @@ impl BrowserApp {
                     lang,
                 );
             }
-            if scrollbar_dirty || overlay_scrollbar {
-                ((vp.y.floor().max(0.0) as u32).min(win_h), win_h)
-            } else {
-                (wy0.min(win_h), wy1.min(win_h))
-            }
+
+            (vp_damage.gpu_shift, boxes)
         } else {
-            let vp_t0 = is_in_proc_tab.then(Instant::now);
-            let _ = self.tabs[self.active_tab].paint_viewport_dirty(
-                &mut self.painter,
-                &mut self.fonts,
-                vp,
-                page_caret,
-                None,
-            );
-            if let Some(t0) = vp_t0 {
-                in_proc_page_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+            // Save clean webpage underlays before `paint_browser_chrome` draws any floating
+            // overlays over `vp` so future incremental scroll frames remain bit-exact!
+            if overlay_scrollbar
+                && let Some(sbb) = sb_box
+            {
+                self.save_vp_underlay(vp_box, sbb);
             }
-            self.tabs[self.active_tab].needs_repaint = false;
+            if self.tabs[self.active_tab].hovered_link.is_some()
+                && let Some(pb) = pill_box
+            {
+                self.save_vp_underlay(vp_box, pb);
+            }
+            if self.show_find
+                && let Some(fb) =
+                    Self::rect_to_pixel_box(self.chrome_layout.find_box_rect, win_w, win_h, 40.0)
+            {
+                self.save_vp_underlay(vp_box, fb);
+            }
+            if self.focus == ActiveFocus::Omnibox && !self.chrome_layout.suggestion_rows.is_empty()
+            {
+                let first = self.chrome_layout.suggestion_rows[0].0;
+                let total_h = (self.chrome_layout.suggestion_rows.len() as f32)
+                    * crate::ui::SUGGESTION_ROW_H;
+                let sug_rect = ferrum_layout::Rect {
+                    x: first.x,
+                    y: first.y,
+                    width: first.width,
+                    height: total_h,
+                };
+                if let Some(sb) = Self::rect_to_pixel_box(sug_rect, win_w, win_h, 52.0) {
+                    self.save_vp_underlay(vp_box, sb);
+                }
+            }
+            if self.show_site_info
+                && let Some(sib) =
+                    Self::rect_to_pixel_box(self.chrome_layout.site_info_rect, win_w, win_h, 52.0)
+            {
+                self.save_vp_underlay(vp_box, sib);
+            }
+            if self.context_menu.is_some()
+                && let Some(cmb) = Self::rect_to_pixel_box(
+                    self.chrome_layout.context_menu_rect,
+                    win_w,
+                    win_h,
+                    52.0,
+                )
+            {
+                self.save_vp_underlay(vp_box, cmb);
+            }
+            if top_tooltip_possible && vp_h > 0 {
+                self.save_vp_underlay(
+                    vp_box,
+                    ferrum_platform::PixelBox {
+                        x: vp_x,
+                        y: vp_y,
+                        width: vp_w,
+                        height: 60.min(vp_h),
+                    },
+                );
+            }
 
             let anim_phase = self.start_time.elapsed().as_secs_f32();
             let is_maximized = window.is_maximized();
@@ -2859,11 +3074,65 @@ impl BrowserApp {
                     is_maximized,
                 },
             );
-            (0, win_h)
+
+            // When no floating popup overlaps `vp` and the window signature matches
+            // (e.g. progressive loading bar or docked DevTools open while scrolling),
+            // preserve GPU `CopySubresourceRegion` on `vp` and upload ONLY top chrome,
+            // right side (scrollbar + docked DevTools), and the newly exposed page strips!
+            if !floating_popup && self.last_present_sig == Some(cur_sig) {
+                let mut boxes = vp_damage.dirty_boxes;
+                Self::append_restored_overlay_damage(
+                    &restored_overlay_boxes,
+                    vp_damage.gpu_shift,
+                    &mut boxes,
+                );
+                if vp_y > 0 && win_w > 0 {
+                    boxes.push(ferrum_platform::PixelBox {
+                        x: 0,
+                        y: 0,
+                        width: win_w,
+                        height: vp_y,
+                    });
+                }
+                let right_x = vp_x.saturating_add(vp_w);
+                if right_x < win_w && win_h > vp_y {
+                    boxes.push(ferrum_platform::PixelBox {
+                        x: right_x,
+                        y: vp_y,
+                        width: win_w - right_x,
+                        height: win_h - vp_y,
+                    });
+                }
+                if overlay_scrollbar
+                    && let Some(sbb) = sb_box
+                {
+                    boxes.push(sbb);
+                }
+                if self.tabs[self.active_tab].hovered_link.is_some()
+                    && let Some(pb) = pill_box
+                {
+                    boxes.push(pb);
+                }
+                (vp_damage.gpu_shift, boxes)
+            } else {
+                (
+                    None,
+                    vec![ferrum_platform::PixelBox {
+                        x: 0,
+                        y: 0,
+                        width: win_w,
+                        height: win_h,
+                    }],
+                )
+            }
         };
         let ui_chrome_us = (chrome_t0.elapsed().as_micros().min(u32::MAX as u128) as u32)
             .saturating_sub(in_proc_page_us);
-        let present_mode = if can_reuse_chrome && !(dirty_y0 == 0 && dirty_y1 == win_h) {
+        let is_full_window_upload = gpu_shift.is_none()
+            && dirty_boxes
+                .iter()
+                .any(|b| b.x == 0 && b.y == 0 && b.width == win_w && b.height == win_h);
+        let present_mode = if can_reuse_chrome && !is_full_window_upload {
             crate::ui::perf::PresentMode::DirtyRows
         } else {
             crate::ui::perf::PresentMode::Full
@@ -2871,12 +3140,12 @@ impl BrowserApp {
 
         let present_t0 = Instant::now();
         let video_overlay = self.tabs[self.active_tab].active_video_overlay(vp);
-        window.present_with_video(
+        window.present_damage(
             &self.painter.pixels,
             self.painter.width,
             self.painter.height,
-            dirty_y0,
-            dirty_y1,
+            gpu_shift,
+            &dirty_boxes,
             video_overlay,
         );
         let present_us = present_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;

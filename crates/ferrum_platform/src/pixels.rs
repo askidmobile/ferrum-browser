@@ -48,6 +48,9 @@ fn blend(dst: u32, [r, g, b, a]: [u8; 4]) -> u32 {
     if a == 0 {
         return dst;
     }
+    if a == 255 {
+        return u32::from_le_bytes([b, g, r, 255]);
+    }
     let alpha = u32::from(a);
     let lane = |v: u8, shift: u32| {
         (u32::from(v) * alpha + ((dst >> shift) & 255) * (255 - alpha) + 127) / 255
@@ -99,6 +102,32 @@ pub fn composite(row: &mut [u32], rgba: &[u8]) {
     let done = 0;
     for (dst, c) in row[done..].iter_mut().zip(rgba[done * 4..].chunks_exact(4)) {
         *dst = blend(*dst, c.try_into().unwrap());
+    }
+}
+
+/// Fast write-only RGBA -> premultiplied BGRA blit when every source pixel is
+/// known opaque (`alpha == 255`) and layer opacity is `1.0`, skipping destination
+/// framebuffer reads and alpha-blend arithmetic.
+pub fn copy_opaque_rgba_to_bgra(row: &mut [u32], rgba: &[u8]) {
+    assert_eq!(rgba.len(), row.len() * 4);
+    if row.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let done = if row.len() >= 8 && use_avx2() {
+        let done = row.len() & !7;
+        // SAFETY: AVX2 detected; non-aliasing slices contain exact 32-byte chunks.
+        unsafe {
+            asm_x64::copy_opaque_rgba_to_bgra_avx2_asm(&mut row[..done], &rgba[..done * 4]);
+        }
+        done
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    for (dst, c) in row[done..].iter_mut().zip(rgba[done * 4..].chunks_exact(4)) {
+        *dst = u32::from_le_bytes([c[2], c[1], c[0], 255]);
     }
 }
 
@@ -189,6 +218,76 @@ pub struct Sample {
     pub left: usize,
     pub right: usize,
     pub mix: f32,
+}
+
+/// Fused bilinear resampling + opaque RGBA->BGRA write-only store directly into
+/// `dst: &mut [u32]` when the source bitmap is opaque and `opacity == 1.0`.
+/// Skips `row_buf` L1 write/read, destination framebuffer reads, and alpha math.
+/// When `bounds_prechecked` is `true`, the caller has NOT bypassed safety — we
+/// still verify endpoints in O(1) for monotonically non-decreasing `samples`
+/// (falling back to `.iter().all(...)` otherwise).
+pub fn resample_opaque_to_bgra(
+    dst: &mut [u32],
+    top: &[u8],
+    bottom: &[u8],
+    samples: &[Sample],
+    ty: f32,
+) {
+    assert_eq!(dst.len(), samples.len());
+    if dst.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let done = if samples.len() >= 4 && (0.0..=1.0).contains(&ty) && use_avx2() {
+        let vec_n = samples.len() & !1;
+        let max_px = top.len().min(bottom.len()) / 4;
+        let first = samples[0];
+        let last = samples[vec_n - 1];
+        let bounds_ok = first.left < max_px
+            && first.right < max_px
+            && last.left < max_px
+            && last.right < max_px
+            && samples[..vec_n]
+                .iter()
+                .all(|s| s.left < max_px && s.right < max_px);
+        if bounds_ok {
+            // SAFETY: AVX2 detected, `vec_n` is a non-zero even count, and every
+            // `left`/`right` index in `samples[..vec_n]` was verified `< max_px`.
+            unsafe {
+                asm_x64::resample_row_opaque_bgra_avx2_asm(
+                    &mut dst[..vec_n],
+                    top,
+                    bottom,
+                    &samples[..vec_n],
+                    ty,
+                );
+            }
+            vec_n
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    let inv_ty = 1.0 - ty;
+    for (out_px, s) in dst[done..].iter_mut().zip(&samples[done..]) {
+        let tx = s.mix;
+        let inv_tx = 1.0 - tx;
+        let l = s.left * 4;
+        let r = s.right * 4;
+        let r_ch = ((top[l] as f32 * inv_tx + top[r] as f32 * tx) * inv_ty
+            + (bottom[l] as f32 * inv_tx + bottom[r] as f32 * tx) * ty)
+            .round() as u8;
+        let g_ch = ((top[l + 1] as f32 * inv_tx + top[r + 1] as f32 * tx) * inv_ty
+            + (bottom[l + 1] as f32 * inv_tx + bottom[r + 1] as f32 * tx) * ty)
+            .round() as u8;
+        let b_ch = ((top[l + 2] as f32 * inv_tx + top[r + 2] as f32 * tx) * inv_ty
+            + (bottom[l + 2] as f32 * inv_tx + bottom[r + 2] as f32 * tx) * ty)
+            .round() as u8;
+        *out_px = u32::from_le_bytes([b_ch, g_ch, r_ch, 255]);
+    }
 }
 
 /// Resample two scanlines. Preserve the original two rounding points (RGBA

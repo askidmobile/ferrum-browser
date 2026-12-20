@@ -108,6 +108,10 @@ class Handler(SimpleHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
         if self.path[1:] not in FILES:
             return self.send_error(404)
         super().do_GET()

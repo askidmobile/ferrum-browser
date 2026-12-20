@@ -925,6 +925,47 @@ pub(super) fn ctx_rs_set_scissor_rects(ctx: &Com, rect: &D3D11_RECT) {
     }
 }
 
+/// SAFETY: `dst` and `src` must be distinct compatible D3D11 resources and `src_box`
+/// (plus `(dst_x, dst_y, dst_z)`) must fit within both subresources.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn ctx_copy_subresource_region(
+    ctx: &Com,
+    dst: &Com,
+    dst_subresource: UINT,
+    dst_x: UINT,
+    dst_y: UINT,
+    dst_z: UINT,
+    src: &Com,
+    src_subresource: UINT,
+    src_box: Option<&D3D11_BOX>,
+) {
+    // SAFETY: ID3D11DeviceContext slot 46 = CopySubresourceRegion.
+    unsafe {
+        let f: unsafe extern "system" fn(
+            Raw,
+            Raw,
+            UINT,
+            UINT,
+            UINT,
+            UINT,
+            Raw,
+            UINT,
+            *const D3D11_BOX,
+        ) = std::mem::transmute(ctx.slot(46));
+        f(
+            ctx.raw(),
+            dst.raw(),
+            dst_subresource,
+            dst_x,
+            dst_y,
+            dst_z,
+            src.raw(),
+            src_subresource,
+            src_box.map_or(null(), |b| b as *const _),
+        );
+    }
+}
+
 /// SAFETY: `src` must point to readable bytes covering the destination box/resource
 /// with row stride `row_pitch`.
 pub(super) unsafe fn ctx_update_subresource(

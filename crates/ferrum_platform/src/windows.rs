@@ -8,10 +8,13 @@
 //! - In-memory TrueType (`.ttf`) table extraction via `GetFontData` (zero disk path access)
 
 use crate::d3d11::{D3d11Presenter, PresentStatus};
-use crate::{CursorIcon, GpuVideoOverlay, Key, Modifiers, MouseButton, WindowConfig, WindowEvent};
+use crate::{
+    CursorIcon, GpuScrollShift, GpuVideoOverlay, Key, Modifiers, MouseButton, PixelBox,
+    WindowConfig, WindowEvent,
+};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 
 mod frame_trace;
@@ -55,12 +58,14 @@ const PM_REMOVE: UINT = 0x0001;
 const QS_ALLINPUT: DWORD = 0x04FF;
 
 const WM_DESTROY: UINT = 0x0002;
+const WM_MOVE: UINT = 0x0003;
 const WM_SIZE: UINT = 0x0005;
 const WM_SETFOCUS: UINT = 0x0007;
 const WM_KILLFOCUS: UINT = 0x0008;
 const WM_PAINT: UINT = 0x000F;
 const WM_CLOSE: UINT = 0x0010;
 const WM_ERASEBKGND: UINT = 0x0014;
+const WM_DISPLAYCHANGE: UINT = 0x007E;
 const WM_SETCURSOR: UINT = 0x0020;
 const WM_GETMINMAXINFO: UINT = 0x0024;
 const WM_NCCALCSIZE: UINT = 0x0083;
@@ -205,6 +210,15 @@ struct MONITORINFO {
     rcWork: RECT,
     dwFlags: DWORD,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MONITORINFOEXW {
+    info: MONITORINFO,
+    szDevice: [u16; 32],
+}
+
+static ACTIVE_REFRESH_HZ: AtomicU32 = AtomicU32::new(0);
 
 #[repr(C)]
 struct NCCALCSIZE_PARAMS {
@@ -468,6 +482,69 @@ unsafe extern "system" {
         cjBuffer: DWORD,
     ) -> DWORD;
     fn GetTextFaceW(hdc: HDC, c: i32, lpName: *mut u16) -> i32;
+    fn GetDeviceCaps(hdc: HDC, index: i32) -> i32;
+    fn CreateDCW(
+        pwszDriver: *const u16,
+        pwszDevice: *const u16,
+        pszPort: *const u16,
+        pdm: *const c_void,
+    ) -> HDC;
+}
+
+const VREFRESH: i32 = 116;
+
+fn sanitize_refresh_hz(raw: i32) -> u32 {
+    if (50..=360).contains(&raw) {
+        raw as u32
+    } else {
+        60
+    }
+}
+
+fn refresh_monitor_hz_for_hwnd(hwnd: HWND) -> u32 {
+    unsafe {
+        if !hwnd.is_null() {
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if !mon.is_null() {
+                let mut mex = MONITORINFOEXW {
+                    info: MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFOEXW>() as DWORD,
+                        ..Default::default()
+                    },
+                    szDevice: [0; 32],
+                };
+                if GetMonitorInfoW(mon, (&raw mut mex).cast()) != 0 && mex.szDevice[0] != 0 {
+                    let dc = CreateDCW(null(), mex.szDevice.as_ptr(), null(), null());
+                    if !dc.is_null() {
+                        let hz = sanitize_refresh_hz(GetDeviceCaps(dc, VREFRESH));
+                        let _ = DeleteDC(dc);
+                        ACTIVE_REFRESH_HZ.store(hz, Ordering::Relaxed);
+                        return hz;
+                    }
+                }
+            }
+        }
+        let hdc = GetDC(null_mut());
+        let hz = if !hdc.is_null() {
+            let v = sanitize_refresh_hz(GetDeviceCaps(hdc, VREFRESH));
+            let _ = ReleaseDC(null_mut(), hdc);
+            v
+        } else {
+            60
+        };
+        ACTIVE_REFRESH_HZ.store(hz, Ordering::Relaxed);
+        hz
+    }
+}
+
+#[inline]
+pub(super) fn display_refresh_hz() -> u32 {
+    let cached = ACTIVE_REFRESH_HZ.load(Ordering::Relaxed);
+    if cached >= 50 {
+        cached
+    } else {
+        refresh_monitor_hz_for_hwnd(null_mut())
+    }
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -981,6 +1058,7 @@ impl Win32Window {
             let width = (client.right - client.left).max(1) as u32;
             let height = (client.bottom - client.top).max(1) as u32;
             let dpi_scale = query_window_dpi(hwnd);
+            let _ = refresh_monitor_hz_for_hwnd(hwnd);
 
             let wake = Arc::new(WakeInner {
                 hwnd: AtomicUsize::new(hwnd as usize),
@@ -1076,16 +1154,16 @@ impl Win32Window {
         self.present_with_video(pixels_bgra, width, height, y0, y1, None);
     }
 
-    /// Presents dirty rows `y0..y1` of `pixels_bgra` via Direct3D 11 Flip-Model
-    /// (with optional hardware NV12 video layer compositing), automatically
-    /// recovering from `DXGI_ERROR_DEVICE_REMOVED` or falling back to GDI `BitBlt`.
-    pub fn present_with_video(
+    /// Presents localized GPU scroll-shifts and dirty boxes via Direct3D 11 Flip-Model
+    /// (with optional hardware NV12 video layer compositing), automatically recovering
+    /// from `DXGI_ERROR_DEVICE_REMOVED` or falling back to GDI `BitBlt`.
+    pub fn present_damage(
         &mut self,
         pixels_bgra: &[u32],
         width: u32,
         height: u32,
-        y0: u32,
-        y1: u32,
+        shift: Option<GpuScrollShift>,
+        dirty_boxes: &[PixelBox],
         video: Option<GpuVideoOverlay<'_>>,
     ) {
         let Some(count) = (width as usize).checked_mul(height as usize) else {
@@ -1101,7 +1179,7 @@ impl Win32Window {
                 .d3d11
                 .as_mut()
                 .unwrap()
-                .present_with_video(pixels_bgra, width, height, y0, y1, video);
+                .present_damage(pixels_bgra, width, height, shift, dirty_boxes, video);
             if status == PresentStatus::Ok {
                 if let Some(trace) = &mut self.state.trace {
                     trace.present("ui", video);
@@ -1110,23 +1188,64 @@ impl Win32Window {
             }
             // Device removed/reset: drop old D3D11 resources and attempt one clean recreate.
             self.state.d3d11 = None;
-            if let Ok(mut fresh) = D3d11Presenter::new(self.hwnd, width, height) {
-                if fresh.present_with_video(pixels_bgra, width, height, 0, height, video)
+            if let Ok(mut fresh) = D3d11Presenter::new(self.hwnd, width, height)
+                && fresh.present_with_video(pixels_bgra, width, height, 0, height, video)
                     == PresentStatus::Ok
-                {
-                    self.state.d3d11 = Some(fresh);
-                    if let Some(trace) = &mut self.state.trace {
-                        trace.present("ui", video);
-                    }
-                    return;
+            {
+                self.state.d3d11 = Some(fresh);
+                if let Some(trace) = &mut self.state.trace {
+                    trace.present("ui", video);
                 }
+                return;
             }
         }
 
-        self.present_gdi_rows(pixels_bgra, width, height, y0, y1);
+        let mut min_y = height;
+        let mut max_y = 0u32;
+        if let Some(sh) = shift
+            && sh.rect.width > 0
+            && sh.rect.height > 0
+            && sh.dy != 0
+        {
+            min_y = min_y.min(sh.rect.y.min(height));
+            max_y = max_y.max(sh.rect.y.saturating_add(sh.rect.height).min(height));
+        }
+        for b in dirty_boxes {
+            if b.width > 0 && b.height > 0 {
+                min_y = min_y.min(b.y.min(height));
+                max_y = max_y.max(b.y.saturating_add(b.height).min(height));
+            }
+        }
+        if max_y > min_y {
+            self.present_gdi_rows(pixels_bgra, width, height, min_y, max_y);
+        }
         if let Some(trace) = &mut self.state.trace {
             trace.present("gdi", None);
         }
+    }
+
+    /// Presents dirty rows `y0..y1` of `pixels_bgra` via Direct3D 11 Flip-Model
+    /// (with optional hardware NV12 video layer compositing), automatically
+    /// recovering from `DXGI_ERROR_DEVICE_REMOVED` or falling back to GDI `BitBlt`.
+    pub fn present_with_video(
+        &mut self,
+        pixels_bgra: &[u32],
+        width: u32,
+        height: u32,
+        y0: u32,
+        y1: u32,
+        video: Option<GpuVideoOverlay<'_>>,
+    ) {
+        let cy0 = y0.min(height);
+        let cy1 = y1.min(height);
+        let boxes = [PixelBox {
+            x: 0,
+            y: cy0,
+            width,
+            height: cy1.saturating_sub(cy0),
+        }];
+        let slice = if cy1 > cy0 { &boxes[..] } else { &[] };
+        self.present_damage(pixels_bgra, width, height, None, slice, video);
     }
 
     /// Fast-path video-only presentation updating ONLY the D3D11 NV12 textures.
@@ -1533,6 +1652,10 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => 0,
+        WM_MOVE | WM_DISPLAYCHANGE => {
+            let _ = refresh_monitor_hz_for_hwnd(hwnd);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_ERASEBKGND => 1,
         WM_APP_WAKE => {
             state.wake.pending.store(false, Ordering::Release);
@@ -1571,6 +1694,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DPICHANGED => {
+            let _ = refresh_monitor_hz_for_hwnd(hwnd);
             let dpi = (wparam & 0xFFFF) as f32;
             if dpi >= 72.0 {
                 state.dpi_scale = dpi / 96.0;

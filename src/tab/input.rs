@@ -977,12 +977,13 @@ impl Tab {
         if mods.ctrl || mods.alt {
             return false;
         }
+        let page_step = (self.viewport_h * 0.85).round().max(1.0);
         let delta = match key {
             Key::Down => 56.,
             Key::Up => -56.,
-            Key::PageDown => self.viewport_h * 0.85,
-            Key::PageUp => -self.viewport_h * 0.85,
-            Key::Space => (if mods.shift { -1. } else { 1. }) * self.viewport_h * 0.85,
+            Key::PageDown => page_step,
+            Key::PageUp => -page_step,
+            Key::Space => (if mods.shift { -1. } else { 1. }) * page_step,
             Key::Home => -1.0e8,
             Key::End => 1.0e8,
             _ => return false,

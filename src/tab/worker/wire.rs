@@ -49,6 +49,12 @@ pub(super) struct ShmFrameRef {
     pub slot: u8,
     pub w: u32,
     pub h: u32,
+    pub seq: u64,
+    pub base_seq: u64,
+    pub partial_only: bool,
+    pub shift_rect: (u32, u32, u32, u32),
+    pub shift_dy: i32,
+    pub dirty_spans: Vec<(u32, u32)>,
     pub dirty_y0: u32,
     pub dirty_y1: u32,
 }
@@ -57,6 +63,12 @@ wire_fields!(ShmFrameRef {
     slot,
     w,
     h,
+    seq,
+    base_seq,
+    partial_only,
+    shift_rect,
+    shift_dy,
+    dirty_spans,
     dirty_y0,
     dirty_y1
 });
@@ -167,7 +179,8 @@ wire_fields!(Work {
     input,
     video_gaps,
     version,
-    serial
+    serial,
+    force_full_paint
 });
 wire_fields!(ContextReply { serial, allowed, node, link });
 wire_fields!(Status {
@@ -469,6 +482,7 @@ impl Update {
         Ok(Output {
             status: self.status,
             frame: None,
+            deltas: VecDeque::new(),
             video: None,
             icon,
             pointer: self.pointer,
@@ -481,14 +495,17 @@ impl Update {
 }
 
 impl Output {
-    pub(super) fn merge(&mut self, mut other: Output) -> (Option<Frame>, Option<Option<VideoLayer>>) {
-        let mut spare_frame = None;
+    pub(super) fn merge(&mut self, mut other: Output) -> (Vec<Frame>, Option<Option<VideoLayer>>) {
+        let mut spare_frames = Vec::new();
         let mut spare_video = None;
         if let Some(status) = other.status {
             if self.status.as_ref().is_some_and(|old| {
                 old.generation != status.generation || old.renderer_epoch != status.renderer_epoch
             }) {
-                spare_frame = self.frame.take();
+                if let Some(f) = self.frame.take() {
+                    spare_frames.push(f);
+                }
+                spare_frames.extend(self.deltas.drain(..));
                 spare_video = self.video.replace(None);
                 self.inspector = None;
                 self.pointer = None;
@@ -498,17 +515,27 @@ impl Output {
             self.status = Some(status);
         }
         if let Some(mut incoming) = other.frame.take() {
-            if let Some(prev) = self.frame.take() {
-                if (prev.w, prev.h) == (incoming.w, incoming.h) {
-                    incoming.dirty_y0 = incoming.dirty_y0.min(prev.dirty_y0);
-                    incoming.dirty_y1 = incoming.dirty_y1.max(prev.dirty_y1);
-                } else {
-                    incoming.dirty_y0 = 0;
-                    incoming.dirty_y1 = incoming.h;
+            if incoming.partial_only {
+                self.deltas.push_back(incoming);
+            } else {
+                if let Some(prev) = self.frame.take() {
+                    if (prev.w, prev.h) == (incoming.w, incoming.h) {
+                        incoming.dirty_y0 = incoming.dirty_y0.min(prev.dirty_y0);
+                        incoming.dirty_y1 = incoming.dirty_y1.max(prev.dirty_y1);
+                    } else {
+                        incoming.dirty_y0 = 0;
+                        incoming.dirty_y1 = incoming.h;
+                    }
+                    spare_frames.push(prev);
                 }
-                spare_frame = Some(prev).or(spare_frame);
+                spare_frames.extend(self.deltas.drain(..));
+                incoming.base_seq = 0;
+                incoming.scroll_shift = None;
+                self.frame = Some(incoming);
             }
-            self.frame = Some(incoming);
+        }
+        if !other.deltas.is_empty() {
+            self.deltas.append(&mut other.deltas);
         }
         if let Some(mut video) = other.video.take() {
             if let (Some(next), Some(Some(current))) = (&mut video, &mut self.video) {
@@ -547,6 +574,6 @@ impl Output {
                 .take(MAX_INPUT.saturating_sub(self.opened.len())),
         );
         self.ack = other.ack;
-        (spare_frame, spare_video)
+        (spare_frames, spare_video)
     }
 }

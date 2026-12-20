@@ -326,7 +326,7 @@ fn paint_inner(
                     );
                 }
             }
-            Source::Bitmap(img) => {
+            Source::Bitmap(res) => {
                 let visible = painter.current_clip();
                 let (tx, cols) = x.visible(
                     clip.x.max(visible.x0 as f32),
@@ -339,8 +339,8 @@ fn paint_inner(
                 if rows == 0 || cols == 0 {
                     return;
                 }
-                let img = img.for_display(w, h);
-                if img.width == 1 && img.height == 1 && full_x && full_y {
+                if res.width == 1 && res.height == 1 && full_x && full_y {
+                    let img = res.for_display(w, h);
                     let mut color = img.get_pixel(0, 0);
                     color[3] = (color[3] as f32 * opacity).round() as u8;
                     painter.fill_rounded_rect(
@@ -357,6 +357,7 @@ fn paint_inner(
                     || (cols > 1 && x.fractional())
                     || (rows > 1 && y.fractional())
                 {
+                    let img = res.for_display(w, h);
                     // Sampling the visible area once avoids both fractional
                     // seams and unbounded work for sub-pixel tiles.
                     painter.fill_shaded_rounded(
@@ -381,13 +382,13 @@ fn paint_inner(
                     painter.push_rounded_clip(clip.x, clip.y, clip.width, clip.height, radii);
                     for row in 0..rows {
                         for col in 0..cols {
-                            painter.draw_image(
+                            painter.draw_image_resource(
                                 tx + col as f32 * x.step.unwrap_or(0.),
                                 ty + row as f32 * y.step.unwrap_or(0.),
                                 w,
                                 h,
                                 [0.; 4],
-                                img,
+                                res,
                                 opacity,
                             );
                         }

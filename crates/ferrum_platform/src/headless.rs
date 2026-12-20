@@ -15,6 +15,9 @@ pub struct HeadlessWindow {
     pub cursor: CursorIcon,
     pub framebuffer: Vec<u32>,
     pub queued_events: Vec<WindowEvent>,
+    pub last_scroll_shift: Option<crate::GpuScrollShift>,
+    pub last_damage_boxes: Vec<crate::PixelBox>,
+    pub present_count: u64,
 }
 
 impl HeadlessWindow {
@@ -28,6 +31,9 @@ impl HeadlessWindow {
             cursor: CursorIcon::Default,
             framebuffer: vec![0; len],
             queued_events: Vec::new(),
+            last_scroll_shift: None,
+            last_damage_boxes: Vec::new(),
+            present_count: 0,
         }
     }
 
@@ -47,10 +53,104 @@ impl HeadlessWindow {
     }
 
     pub fn present(&mut self, pixels_bgra: &[u32], width: u32, height: u32) {
-        self.width = width.max(1);
-        self.height = height.max(1);
+        let w = width.max(1);
+        let h = height.max(1);
+        let count = (w as usize).saturating_mul(h as usize);
+        self.width = w;
+        self.height = h;
         self.framebuffer.clear();
-        self.framebuffer.extend_from_slice(pixels_bgra);
+        self.framebuffer
+            .extend_from_slice(&pixels_bgra[..count.min(pixels_bgra.len())]);
+        self.last_scroll_shift = None;
+        self.last_damage_boxes.clear();
+        self.last_damage_boxes.push(crate::PixelBox {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        });
+        self.present_count += 1;
+    }
+
+    pub fn present_rows(
+        &mut self,
+        pixels_bgra: &[u32],
+        width: u32,
+        height: u32,
+        y0: u32,
+        y1: u32,
+    ) {
+        let box_all = crate::PixelBox {
+            x: 0,
+            y: y0.min(height),
+            width,
+            height: y1.min(height).saturating_sub(y0.min(height)),
+        };
+        self.present_damage(pixels_bgra, width, height, None, &[box_all]);
+    }
+
+    pub fn present_damage(
+        &mut self,
+        pixels_bgra: &[u32],
+        width: u32,
+        height: u32,
+        shift: Option<crate::GpuScrollShift>,
+        dirty_boxes: &[crate::PixelBox],
+    ) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let Some(count) = (w as usize).checked_mul(h as usize) else {
+            return;
+        };
+        if pixels_bgra.len() < count {
+            return;
+        }
+        if self.width != w || self.height != h || self.framebuffer.len() != count {
+            self.present(pixels_bgra, w, h);
+            return;
+        }
+        self.last_scroll_shift = shift;
+        self.last_damage_boxes.clear();
+        self.last_damage_boxes.extend_from_slice(dirty_boxes);
+        self.present_count += 1;
+        if let Some(sh) = shift {
+            let rx = (sh.rect.x as usize).min(w as usize);
+            let ry = (sh.rect.y as usize).min(h as usize);
+            let rw = (sh.rect.width as usize).min(w as usize - rx);
+            let rh = (sh.rect.height as usize).min(h as usize - ry);
+            if rw > 0 && rh > 0 && sh.dy != 0 {
+                crate::pixels::shift_rect_rows(
+                    &mut self.framebuffer,
+                    w as usize,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    sh.dy as isize,
+                );
+            }
+        }
+        for b in dirty_boxes {
+            let x0 = (b.x as usize).min(w as usize);
+            let y0 = (b.y as usize).min(h as usize);
+            let x1 = b.x.saturating_add(b.width).min(w) as usize;
+            let y1 = b.y.saturating_add(b.height).min(h) as usize;
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let stride = w as usize;
+            if x0 == 0 && x1 == stride {
+                let start = y0 * stride;
+                let end = y1 * stride;
+                self.framebuffer[start..end].copy_from_slice(&pixels_bgra[start..end]);
+            } else {
+                for row in y0..y1 {
+                    let s = row * stride + x0;
+                    let e = row * stride + x1;
+                    self.framebuffer[s..e].copy_from_slice(&pixels_bgra[s..e]);
+                }
+            }
+        }
     }
 
     pub fn set_title(&mut self, title: &str) {

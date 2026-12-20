@@ -43,33 +43,58 @@ enum ResourceInner {
 #[derive(Debug)]
 struct Level {
     image: RgbaImage,
+    opaque: bool,
     smaller: OnceLock<Box<Level>>,
+}
+
+#[inline]
+fn is_rgba_opaque(data: &[u8]) -> bool {
+    const MASK: u64 = 0xFF00_0000_FF00_0000;
+    let mut chunks = data.chunks_exact(32);
+    for c in &mut chunks {
+        let w0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+        let w2 = u64::from_le_bytes(c[16..24].try_into().unwrap());
+        let w3 = u64::from_le_bytes(c[24..32].try_into().unwrap());
+        if (w0 & w1 & w2 & w3 & MASK) != MASK {
+            return false;
+        }
+    }
+    chunks.remainder().chunks_exact(4).all(|px| px[3] == 255)
 }
 
 impl Level {
     #[inline]
     fn new(image: RgbaImage) -> Self {
+        let opaque = is_rgba_opaque(&image.data);
         Self {
             image,
+            opaque,
             smaller: OnceLock::new(),
         }
     }
 
-    fn for_display(&self, width: f32, height: f32) -> &RgbaImage {
+    #[inline]
+    fn for_display_with_opacity(&self, width: f32, height: f32) -> (&RgbaImage, bool) {
         let mut level = self;
+        let target_w = width.max(1.) * 1.75;
+        let target_h = height.max(1.) * 1.75;
         while level.image.width >= 2
             && level.image.height >= 2
-            && level.image.width as f32 >= width.max(1.) * 1.75
-            && level.image.height as f32 >= height.max(1.) * 1.75
+            && level.image.width as f32 >= target_w
+            && level.image.height as f32 >= target_h
         {
+            let parent_opaque = level.opaque;
             level = level.smaller.get_or_init(|| {
+                let (image, opaque) = half_size(&level.image, parent_opaque);
                 Box::new(Level {
-                    image: half_size(&level.image),
+                    image,
+                    opaque,
                     smaller: OnceLock::new(),
                 })
             });
         }
-        &level.image
+        (&level.image, level.opaque)
     }
 }
 
@@ -353,20 +378,89 @@ impl ImageResource {
         }
     }
 
-    pub fn for_display(&self, width: f32, height: f32) -> &RgbaImage {
+    #[inline]
+    pub fn is_opaque(&self) -> bool {
         match &self.inner {
-            ResourceInner::Static(level) => level.for_display(width, height),
-            ResourceInner::Animated { data, frame } => data.frames[*frame].level.for_display(width, height),
+            ResourceInner::Static(level) => level.opaque,
+            ResourceInner::Animated { data, frame } => data.frames[*frame].level.opaque,
+        }
+    }
+
+    #[inline]
+    pub fn for_display_with_opacity(&self, width: f32, height: f32) -> (&RgbaImage, bool) {
+        match &self.inner {
+            ResourceInner::Static(level) => level.for_display_with_opacity(width, height),
+            ResourceInner::Animated { data, frame } => {
+                data.frames[*frame].level.for_display_with_opacity(width, height)
+            }
+        }
+    }
+
+    pub fn for_display(&self, width: f32, height: f32) -> &RgbaImage {
+        self.for_display_with_opacity(width, height).0
+    }
+
+    /// Eagerly populates the 2x2 mipmap pyramid down to thumbnail resolution (`32x32`)
+    /// on a background decode worker so scrolling an image into view never stalls the
+    /// paint thread building cold mip levels.
+    pub fn prewarm_mip_pyramid(&self) {
+        match &self.inner {
+            ResourceInner::Static(level) => {
+                let _ = level.for_display_with_opacity(32.0, 32.0);
+            }
+            ResourceInner::Animated { data, .. } => {
+                for f in data.frames.iter().take(4) {
+                    let _ = f.level.for_display_with_opacity(32.0, 32.0);
+                }
+            }
         }
     }
 }
 
-fn half_size(src: &RgbaImage) -> RgbaImage {
-    let mut dst = RgbaImage::new(src.width.div_ceil(2), src.height.div_ceil(2));
+fn half_size(src: &RgbaImage, src_opaque: bool) -> (RgbaImage, bool) {
+    let dst_w = src.width.div_ceil(2);
+    let dst_h = src.height.div_ceil(2);
+    let mut dst = RgbaImage::new(dst_w, dst_h);
     let stride = src.width as usize * 4;
+    if stride == 0 || src.data.len() < stride {
+        return (dst, src_opaque);
+    }
+    let full_pairs = (src.width as usize) / 2;
+    if src_opaque {
+        for (y, row) in dst.data.chunks_exact_mut(dst_w as usize * 4).enumerate() {
+            let top_row = &src.data[y * 2 * stride..][..stride];
+            let bot_off = (y * 2 * stride + stride).min(src.data.len() - stride);
+            let bot_row = &src.data[bot_off..][..stride];
+            let (interior, tail) = row.split_at_mut(full_pairs * 4);
+            for (x, px) in interior.chunks_exact_mut(4).enumerate() {
+                let s = x * 8;
+                let t = &top_row[s..s + 8];
+                let b = &bot_row[s..s + 8];
+                px[0] = ((t[0] as u16 + t[4] as u16 + b[0] as u16 + b[4] as u16 + 2) >> 2) as u8;
+                px[1] = ((t[1] as u16 + t[5] as u16 + b[1] as u16 + b[5] as u16 + 2) >> 2) as u8;
+                px[2] = ((t[2] as u16 + t[6] as u16 + b[2] as u16 + b[6] as u16 + 2) >> 2) as u8;
+                px[3] = 255;
+            }
+            if !tail.is_empty() {
+                let left = full_pairs * 8;
+                let right = (left + 4).min(stride - 4);
+                let a = &top_row[left..left + 4];
+                let b = &top_row[right..right + 4];
+                let c = &bot_row[left..left + 4];
+                let d = &bot_row[right..right + 4];
+                tail[0] = ((a[0] as u16 + b[0] as u16 + c[0] as u16 + d[0] as u16 + 2) >> 2) as u8;
+                tail[1] = ((a[1] as u16 + b[1] as u16 + c[1] as u16 + d[1] as u16 + 2) >> 2) as u8;
+                tail[2] = ((a[2] as u16 + b[2] as u16 + c[2] as u16 + d[2] as u16 + 2) >> 2) as u8;
+                tail[3] = 255;
+            }
+        }
+        return (dst, true);
+    }
+
+    let mut all_opaque = true;
     for (y, row) in dst
         .data
-        .chunks_exact_mut(dst.width as usize * 4)
+        .chunks_exact_mut(dst_w as usize * 4)
         .enumerate()
     {
         let top = y * 2 * stride;
@@ -379,7 +473,9 @@ fn half_size(src: &RgbaImage) -> RgbaImage {
             let c = &src.data[bot + left..][..4];
             let d = &src.data[bot + right..][..4];
             let alpha = a[3] as u32 + b[3] as u32 + c[3] as u32 + d[3] as u32;
-            px[3] = ((alpha + 2) / 4) as u8;
+            let out_a = ((alpha + 2) / 4) as u8;
+            px[3] = out_a;
+            all_opaque &= out_a == 255;
             if alpha == 1020 {
                 for k in 0..3 {
                     px[k] = ((a[k] as u16 + b[k] as u16 + c[k] as u16 + d[k] as u16 + 2) / 4) as u8;
@@ -395,7 +491,7 @@ fn half_size(src: &RgbaImage) -> RgbaImage {
             }
         }
     }
-    dst
+    (dst, all_opaque)
 }
 
 #[cfg(test)]

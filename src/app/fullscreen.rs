@@ -216,12 +216,29 @@ impl BrowserApp {
     pub(super) fn paint_fullscreen(&mut self, window: &mut PlatformWindow) {
         self.update_fullscreen_layout(window);
         let vp = self.chrome_layout.webpage_viewport;
+        let vp_x = vp.x.round().max(0.0) as u32;
+        let vp_y = vp.y.round().max(0.0) as u32;
+        let vp_w = vp.width.round().max(1.0) as u32;
+        let vp_h = vp.height.round().max(1.0) as u32;
+        let vp_tuple = (vp_x, vp_y, vp_w, vp_h);
+        let active_id = self.tabs[self.active_tab].id;
+        let active_gen = self.tabs[self.active_tab].nav_generation;
+        self.preserve_presented_viewport_before_change(Some((active_id, active_gen, vp_tuple)));
+        let mut restored_overlay_boxes = Vec::new();
+        self.restore_vp_underlays(&mut restored_overlay_boxes);
+        let cached_vp_seq = self.presented_vp_state.and_then(|(tid, ngen, vpt, seq)| {
+            (tid == active_id && ngen == active_gen && vpt == vp_tuple).then_some(seq)
+        });
         let caret = self.caret_is_visible();
         let tab = &mut self.tabs[self.active_tab];
         let _ = tab.take_video_overlay_dirty();
         let _ = tab.take_frame_dirty_rows();
-        tab.paint(&mut self.painter, &mut self.fonts, vp, caret);
+        let vp_damage =
+            tab.paint_viewport_damage(&mut self.painter, &mut self.fonts, vp, caret, cached_vp_seq);
         tab.needs_repaint = false;
+        self.presented_vp_state = vp_damage
+            .new_seq
+            .map(|seq| (active_id, active_gen, vp_tuple, seq));
         let lang = self.storage.settings.language;
         let s = lang.strings();
         let exit_label = s.fullscreen_exit_label();
@@ -234,8 +251,9 @@ impl BrowserApp {
         if let Some(session) = &mut self.fullscreen {
             session.exit_width = exit_width;
         }
-        let mut origin = match tab.url.scheme.as_str() {
-            "https" | "http" => tab.url.web_origin(),
+        let tab_url = &self.tabs[self.active_tab].url;
+        let mut origin = match tab_url.scheme.as_str() {
+            "https" | "http" => tab_url.web_origin(),
             "file" => s.address_local_file.into(),
             "about" => s.address_internal_page.into(),
             _ => s.address_no_domain.into(),
@@ -297,16 +315,28 @@ impl BrowserApp {
             0.,
             if hot { pal.text } else { pal.on_primary },
         );
+        let mut dirty_boxes = vp_damage.dirty_boxes;
+        for rb in restored_overlay_boxes {
+            dirty_boxes.push(rb);
+        }
+        if painter.width > 0 && painter.height > 0 {
+            dirty_boxes.push(ferrum_platform::PixelBox {
+                x: 0,
+                y: 0,
+                width: painter.width,
+                height: (STRIP as u32).min(painter.height),
+            });
+        }
         // The same viewport clipping as in windowed mode leaves the trusted
         // strip above the page. Keep the NV12 plane resident so later video
         // frames can be presented without repainting the fullscreen page.
         let overlay = self.tabs[self.active_tab].active_video_overlay(vp);
-        window.present_with_video(
+        window.present_damage(
             &painter.pixels,
             painter.width,
             painter.height,
-            0,
-            painter.height,
+            vp_damage.gpu_shift,
+            &dirty_boxes,
             overlay,
         );
         self.tabs[self.active_tab].note_video_submission(window.submitted_video());

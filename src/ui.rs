@@ -14,7 +14,9 @@ pub mod network;
 mod paint;
 pub mod perf;
 pub use menu::{BrowserCommand, MenuPage};
-pub use paint::{paint_browser_chrome, paint_hovered_link_pill, paint_scrollbar};
+pub use paint::{
+    is_hovering_top_tooltip_control, paint_browser_chrome, paint_hovered_link_pill, paint_scrollbar,
+};
 pub use motion::has_active_ui_animation;
 pub(crate) mod site_info;
 use crate::assets::FONT_UI;

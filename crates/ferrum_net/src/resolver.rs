@@ -236,6 +236,16 @@ impl crate::HttpClient {
 }
 
 impl Resolver {
+    #[cfg(test)]
+    pub(crate) fn seed_for_test(&self, key: &str, addrs: Vec<SocketAddr>) {
+        self.cache.lock().unwrap_or_else(|p| p.into_inner()).put(
+            key.to_owned(),
+            Ok(addrs),
+            Duration::from_secs(60),
+            Instant::now(),
+        );
+    }
+
     pub(crate) fn invalidate(&self, key: &str) {
         let mut table = self.active.lock().unwrap_or_else(|p| p.into_inner());
         table.remove(key);

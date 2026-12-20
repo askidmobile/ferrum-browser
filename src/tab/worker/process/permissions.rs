@@ -261,7 +261,7 @@ fn context_reply_needs_one_current_active_press_and_release() {
     let down = || Input::Task(Command::MouseDown(vp, MouseButton::Right, 20., 85., Modifiers::default()));
     let up = || Input::Task(Command::MouseUp(vp, MouseButton::Right, 20., 85., Modifiers::default(), Some(7)));
     let work = |input: VecDeque<Input>, focused| Work {
-        input, version: 1, serial: 3,
+        input, version: 1, serial: 3, force_full_paint: false,
         video_gaps: Vec::new(),
         view: View { w: 800, h: 500, dark: false, reduced_motion: false, preserve_net_log: false, lang: crate::i18n::Language::En, caret: false, visible: true, focused, panel: None, gpu_video: false },
     };
