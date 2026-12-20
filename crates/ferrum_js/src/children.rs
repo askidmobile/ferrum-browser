@@ -19,6 +19,7 @@ enum Operation {
 
 fn detach(rt: &mut JsRuntime, node: NodeId) {
     if rt.doc.nodes[node.0].parent.is_some() {
+        crate::frames::live::detach_in_mirror(rt, node);
         notify_dom_pre_remove(rt, node);
         rt.doc.detach(node);
         rt.dom_mutated = true;
@@ -169,10 +170,16 @@ fn insert(
             .unwrap_or(children.len())
     };
     for &id in &nodes {
-        if rt.doc.nodes[id.0].owner_doc != owner {
+        let prev_owner = rt.doc.nodes[id.0].owner_doc;
+        if prev_owner != owner {
+            crate::frames::live::adopt_out_of_mirror(rt, id, owner);
             rt.doc.set_subtree_owner_doc(id, owner);
+            crate::attributes::adopt_subtree_attrs(rt, id, owner);
         }
         rt.doc.insert_before(parent, id, before);
+        if rt.frames.has_mirror(owner) {
+            crate::frames::live::insert_into_mirror(rt, parent, id, before);
+        }
         notify_dom_post_insert(rt, parent, index);
         index += 1;
         rt.dom_mutated = true;

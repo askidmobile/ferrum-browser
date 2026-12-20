@@ -798,12 +798,16 @@ pub(crate) fn submit_with_snapshot(
 ) -> ObjId {
     let p = rt.create_promise(PromiseState::Pending);
     let id = rt.requests.next_id();
-    let result = parsed.and_then(|(req, credentials, signal)| {
+    let result = parsed.and_then(|(mut req, credentials, signal)| {
         if let Some(reason) = signal.and_then(|s| aborted(rt, s)) {
             return Err(reason);
         }
-        if req.same_origin_only && req.url.scheme != "blob" && !rt.base_url.same_origin(&req.url) {
-            return Err(rt.throw_str("TypeError: Cross-origin request"));
+        if req.same_origin_only {
+            if matches!(req.url.scheme.as_str(), "blob" | "data") {
+                req.same_origin_only = false;
+            } else if !rt.base_url.same_origin(&req.url) {
+                return Err(rt.throw_str("TypeError: Cross-origin request"));
+            }
         }
         enqueue_with_snapshot(rt, id, p, req, credentials, None, signal, snapshot)
             .map_err(|e| rt.throw_str(e))

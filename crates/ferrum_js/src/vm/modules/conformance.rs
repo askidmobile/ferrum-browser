@@ -25,6 +25,7 @@ impl JsRuntime {
             self.accept_module(id, mime, bytes)
         } else {
             let msg = format!("TypeError: missing offline fixture {path}");
+            self.modules.entries[id].fetch_failed = true;
             Err(self.throw_str(msg))
         };
         if let Err(reason) = result {

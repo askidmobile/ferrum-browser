@@ -736,11 +736,7 @@ fn report(rt: &mut JsRuntime, error: JsVal) {
     if crate::interrupt::requested() {
         return;
     }
-    let msg = rt.format_console_val(&error, 0);
-    rt.console.push(ConsoleEntry {
-        level: LogLevel::Error,
-        text: format!("Event Error: {msg}"),
-    });
+    rt.report_exception(error);
 }
 fn call(rt: &mut JsRuntime, callback: ObjId, id: ObjId, event: ObjId, handler: bool) {
     let (cb, receiver) = if rt.is_callable(callback) {
@@ -1025,10 +1021,33 @@ struct RelayEvent {
 impl RelayEvent {
     fn capture(rt: &JsRuntime, event: ObjId) -> Self {
         let proto = rt.heap[event.0].proto;
-        let interface = [
-            "KeyboardEvent", "MouseEvent", "PointerEvent", "WheelEvent", "FocusEvent",
-            "InputEvent", "SubmitEvent", "CustomEvent", "UIEvent",
-        ].into_iter().find(|ty| prototype(rt, ty).is_some_and(|p| Some(p) == proto))
+        let interface = rt
+            .events
+            .brands
+            .get(&event)
+            .copied()
+            .filter(|&b| {
+                matches!(
+                    b,
+                    "KeyboardEvent"
+                        | "MouseEvent"
+                        | "PointerEvent"
+                        | "WheelEvent"
+                        | "FocusEvent"
+                        | "InputEvent"
+                        | "SubmitEvent"
+                        | "CustomEvent"
+                        | "UIEvent"
+                )
+            })
+            .or_else(|| {
+                [
+                    "KeyboardEvent", "MouseEvent", "PointerEvent", "WheelEvent", "FocusEvent",
+                    "InputEvent", "SubmitEvent", "CustomEvent", "UIEvent",
+                ]
+                .into_iter()
+                .find(|ty| prototype(rt, ty).is_some_and(|p| Some(p) == proto))
+            })
             .unwrap_or("Event");
         let fields = [
             "bubbles", "cancelable", "composed", "defaultPrevented", "returnValue",
@@ -1378,7 +1397,7 @@ fn apply_event_defaults(rt: &mut JsRuntime, ev: ObjId, interface: &str) {
         set_event_field(rt, ev, "detail", JsVal::Null);
     }
     if interface == "MessageEvent" {
-        let ports = JsVal::Object(rt.alloc_array(Vec::new()));
+        let ports = JsVal::Object(rt.alloc_frozen_array(Vec::new()));
         set_event_field(rt, ev, "ports", ports);
     }
     if interface == "ErrorEvent" {
@@ -1844,7 +1863,7 @@ fn message_ports_value(rt: &mut JsRuntime, value: Option<&JsVal>) -> Result<JsVa
             Ok(JsVal::Object(oid))
         })?,
     };
-    Ok(JsVal::Object(rt.alloc_array(items)))
+    Ok(JsVal::Object(rt.alloc_frozen_array(items)))
 }
 
 fn init_message_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {

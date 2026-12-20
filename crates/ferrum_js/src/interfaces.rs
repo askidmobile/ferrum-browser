@@ -7,30 +7,57 @@ const HTML: &[(&str, &str)] = &[
     ("area", "HTMLAreaElement"),
     ("audio", "HTMLAudioElement"),
     ("base", "HTMLBaseElement"),
+    ("blockquote", "HTMLQuoteElement"),
     ("body", "HTMLBodyElement"),
     ("br", "HTMLBRElement"),
     ("button", "HTMLButtonElement"),
     ("canvas", "HTMLCanvasElement"),
+    ("caption", "HTMLTableCaptionElement"),
+    ("col", "HTMLTableColElement"),
+    ("colgroup", "HTMLTableColElement"),
+    ("data", "HTMLDataElement"),
     ("datalist", "HTMLDataListElement"),
+    ("del", "HTMLModElement"),
     ("details", "HTMLDetailsElement"),
     ("div", "HTMLDivElement"),
     ("dialog", "HTMLDialogElement"),
+    ("dl", "HTMLDListElement"),
+    ("embed", "HTMLEmbedElement"),
     ("fieldset", "HTMLFieldSetElement"),
     ("form", "HTMLFormElement"),
+    ("frameset", "HTMLFrameSetElement"),
+    ("h1", "HTMLHeadingElement"),
+    ("h2", "HTMLHeadingElement"),
+    ("h3", "HTMLHeadingElement"),
+    ("h4", "HTMLHeadingElement"),
+    ("h5", "HTMLHeadingElement"),
+    ("h6", "HTMLHeadingElement"),
     ("head", "HTMLHeadElement"),
+    ("hr", "HTMLHRElement"),
     ("html", "HTMLHtmlElement"),
     ("iframe", "HTMLIFrameElement"),
     ("img", "HTMLImageElement"),
     ("input", "HTMLInputElement"),
+    ("ins", "HTMLModElement"),
     ("label", "HTMLLabelElement"),
+    ("legend", "HTMLLegendElement"),
     ("li", "HTMLLIElement"),
     ("link", "HTMLLinkElement"),
+    ("map", "HTMLMapElement"),
+    ("menu", "HTMLMenuElement"),
     ("meta", "HTMLMetaElement"),
+    ("meter", "HTMLMeterElement"),
     ("object", "HTMLObjectElement"),
     ("ol", "HTMLOListElement"),
+    ("optgroup", "HTMLOptGroupElement"),
     ("option", "HTMLOptionElement"),
+    ("output", "HTMLOutputElement"),
     ("p", "HTMLParagraphElement"),
+    ("param", "HTMLParamElement"),
     ("picture", "HTMLPictureElement"),
+    ("pre", "HTMLPreElement"),
+    ("progress", "HTMLProgressElement"),
+    ("q", "HTMLQuoteElement"),
     ("script", "HTMLScriptElement"),
     ("select", "HTMLSelectElement"),
     ("source", "HTMLSourceElement"),
@@ -38,14 +65,65 @@ const HTML: &[(&str, &str)] = &[
     ("span", "HTMLSpanElement"),
     ("style", "HTMLStyleElement"),
     ("table", "HTMLTableElement"),
+    ("tbody", "HTMLTableSectionElement"),
+    ("td", "HTMLTableCellElement"),
     ("template", "HTMLTemplateElement"),
     ("textarea", "HTMLTextAreaElement"),
+    ("tfoot", "HTMLTableSectionElement"),
+    ("th", "HTMLTableCellElement"),
+    ("thead", "HTMLTableSectionElement"),
+    ("time", "HTMLTimeElement"),
     ("title", "HTMLTitleElement"),
+    ("tr", "HTMLTableRowElement"),
+    ("track", "HTMLTrackElement"),
     ("ul", "HTMLUListElement"),
     ("video", "HTMLVideoElement"),
 ];
+
+const PLAIN_HTML_TAGS: &[&str] = &[
+    "abbr",
+    "address",
+    "article",
+    "aside",
+    "b",
+    "bdi",
+    "bdo",
+    "cite",
+    "code",
+    "dd",
+    "dfn",
+    "dt",
+    "em",
+    "figcaption",
+    "figure",
+    "footer",
+    "header",
+    "hgroup",
+    "i",
+    "kbd",
+    "main",
+    "mark",
+    "nav",
+    "noscript",
+    "rp",
+    "rt",
+    "ruby",
+    "s",
+    "samp",
+    "search",
+    "section",
+    "small",
+    "strong",
+    "sub",
+    "summary",
+    "sup",
+    "u",
+    "var",
+    "wbr",
+];
+
 pub(crate) fn known_element(tag: &str) -> bool {
-    HTML.iter().any(|(name, _)| *name == tag)
+    HTML.iter().any(|(name, _)| *name == tag) || PLAIN_HTML_TAGS.contains(&tag)
 }
 fn interface(rt: &mut JsRuntime, name: &'static str, parent: ObjId) -> ObjId {
     let proto = rt.alloc_obj(Some(parent), ObjectKind::Ordinary);
@@ -58,28 +136,51 @@ fn interface(rt: &mut JsRuntime, name: &'static str, parent: ObjId) -> ObjId {
                 Err(rt.throw_str("TypeError: EventTarget requires new"))
             }
         }),
-        "Text" => rt.alloc_native_fn(name, |rt, _, args| {
-            let data = args
-                .first()
-                .map(|v| rt.val_to_string(v))
-                .unwrap_or_default();
+        "Text" => rt.alloc_native_fn(name, |rt, this, args| {
+            if !matches!(this, JsVal::Object(o) if o != rt.global_obj && rt.realms.realm_for_global(o).is_none()) {
+                return Err(rt.throw_str("TypeError: Text requires new"));
+            }
+            let data = match args.first() {
+                None | Some(JsVal::Undefined) => String::new(),
+                Some(v) => rt.checked_text(v)?.to_string(),
+            };
             let node = rt.doc.create_text(&data);
             rt.doc.nodes[node.0].owner_doc = rt.current_doc_root();
             Ok(wrap_dom_node(rt, node))
         }),
-        "Comment" => rt.alloc_native_fn(name, |rt, _, args| {
-            let data = args
-                .first()
-                .map(|v| rt.val_to_string(v))
-                .unwrap_or_default();
+        "Comment" => rt.alloc_native_fn(name, |rt, this, args| {
+            if !matches!(this, JsVal::Object(o) if o != rt.global_obj && rt.realms.realm_for_global(o).is_none()) {
+                return Err(rt.throw_str("TypeError: Comment requires new"));
+            }
+            let data = match args.first() {
+                None | Some(JsVal::Undefined) => String::new(),
+                Some(v) => rt.checked_text(v)?.to_string(),
+            };
             let node = rt.doc.create_comment(&data);
             rt.doc.nodes[node.0].owner_doc = rt.current_doc_root();
             Ok(wrap_dom_node(rt, node))
         }),
-        "DocumentFragment" => rt.alloc_native_fn(name, |rt, _, _| {
+        "DocumentFragment" => rt.alloc_native_fn(name, |rt, this, _| {
+            if !matches!(this, JsVal::Object(o) if o != rt.global_obj && rt.realms.realm_for_global(o).is_none()) {
+                return Err(rt.throw_str("TypeError: DocumentFragment requires new"));
+            }
             let node = rt.doc.create_fragment();
             rt.doc.nodes[node.0].owner_doc = rt.current_doc_root();
             Ok(wrap_dom_node(rt, node))
+        }),
+        "Document" => rt.alloc_native_fn(name, |rt, this, _| {
+            if !matches!(this, JsVal::Object(o) if o != rt.global_obj && rt.realms.realm_for_global(o).is_none()) {
+                return Err(rt.throw_str("TypeError: Document requires new"));
+            }
+            let sub_doc = rt.doc.alloc_node(NodeKind::Document);
+            rt.doc.set_doc_meta(
+                sub_doc,
+                "application/xml",
+                "about:blank",
+                false,
+                ferrum_html::DocWrapperKind::PlainDocument,
+            );
+            Ok(crate::web_apis::wrap_constructed_document(rt, sub_doc))
         }),
         "CSSStyleSheet" => rt.alloc_native_fn(name, |rt, _, _| {
             Ok(crate::web_apis::create_constructed_stylesheet(rt))
@@ -140,8 +241,12 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
     rt.set_native_method(css_sheet, "replace", crate::web_apis::stylesheet_replace);
     let element = interface(rt, "Element", node);
     let html = interface(rt, "HTMLElement", element);
+    interface(rt, "HTMLUnknownElement", html);
     let media = interface(rt, "HTMLMediaElement", html);
     for &(tag, name) in HTML {
+        if rt.dom_interfaces.contains_key(name) {
+            continue;
+        }
         interface(
             rt,
             name,
@@ -201,6 +306,7 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
     interface(rt, "SVGElement", element);
     let document = interface(rt, "Document", node);
     interface(rt, "HTMLDocument", document);
+    interface(rt, "XMLDocument", document);
     let fragment = interface(rt, "DocumentFragment", node);
     let shadow_root = interface(rt, "ShadowRoot", fragment);
     // Constructable stylesheets (`adoptedStyleSheets`) on Document and ShadowRoot.
@@ -348,17 +454,50 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
 
 pub(crate) fn prototype_for(rt: &JsRuntime, node: NodeId) -> ObjId {
     let name = match &rt.doc.nodes[node.0].kind {
-        NodeKind::Document => "HTMLDocument",
+        NodeKind::Document => match rt.doc.doc_wrapper_kind(node) {
+            ferrum_html::DocWrapperKind::HtmlDocument => "HTMLDocument",
+            ferrum_html::DocWrapperKind::XmlDocument => "XMLDocument",
+            ferrum_html::DocWrapperKind::PlainDocument => "Document",
+        },
         NodeKind::DocumentFragment if rt.doc.shadow(node).is_some() => "ShadowRoot",
         NodeKind::DocumentFragment => "DocumentFragment",
-        NodeKind::Text(_) => "Text",
-        NodeKind::Comment(_) => "Comment",
+        NodeKind::Text(_) => {
+            if rt.doc.is_cdata(node) {
+                "CDATASection"
+            } else {
+                "Text"
+            }
+        }
+        NodeKind::Comment(_) => {
+            if rt.doc.pi_target(node).is_some() {
+                "ProcessingInstruction"
+            } else {
+                "Comment"
+            }
+        }
         NodeKind::Doctype { .. } => "DocumentType",
-        NodeKind::Element(el) if el.namespace == Namespace::Svg => "SVGElement",
-        NodeKind::Element(el) => HTML
-            .iter()
-            .find(|(tag, _)| *tag == el.tag_name)
-            .map_or("HTMLElement", |p| p.1),
+        NodeKind::Element(el) => match el.namespace_uri.as_deref() {
+            Some("http://www.w3.org/2000/svg") => "SVGElement",
+            Some("http://www.w3.org/1999/xhtml") => {
+                let local = el.local_name();
+                if let Some(&(_, iface)) = HTML.iter().find(|(tag, _)| *tag == local) {
+                    iface
+                } else if PLAIN_HTML_TAGS.contains(&local)
+                    || ferrum_html::valid_custom_element_name(local)
+                {
+                    "HTMLElement"
+                } else {
+                    "HTMLUnknownElement"
+                }
+            }
+            _ => {
+                if el.namespace == Namespace::Svg {
+                    "SVGElement"
+                } else {
+                    "Element"
+                }
+            }
+        },
     };
     rt.dom_interfaces.get(name).copied().unwrap_or(rt.dom_proto)
 }
@@ -396,6 +535,8 @@ fn descriptors(rt: &mut JsRuntime) {
     let doc = rt.dom_interfaces["Document"];
     let fragment = rt.dom_interfaces["DocumentFragment"];
     let char_data = rt.dom_interfaces["CharacterData"];
+    let pi = rt.dom_interfaces["ProcessingInstruction"];
+    let doctype = rt.dom_interfaces["DocumentType"];
     read!(
         n,
         "nodeType",
@@ -426,9 +567,42 @@ fn descriptors(rt: &mut JsRuntime) {
     let frame = rt.dom_interfaces["HTMLIFrameElement"];
     mutable!(frame, "srcdoc", "allow", "allowFullscreen");
     mutable!(html, "innerText", "style", "hidden");
-    read!(doc, "all", "hidden", "visibilityState");
+    read!(
+        doc,
+        "all",
+        "hidden",
+        "visibilityState",
+        "doctype",
+        "documentElement",
+        "head",
+        "scrollingElement",
+        "activeElement",
+        "currentScript",
+        "rootElement",
+        "contentType",
+        "compatMode",
+        "characterSet",
+        "charset",
+        "inputEncoding",
+        "URL",
+        "documentURI",
+        "defaultView",
+        "implementation",
+        "location",
+        "forms",
+        "scripts",
+        "images",
+        "links",
+        "styleSheets"
+    );
+    mutable!(doc, "title", "cookie", "body");
     read!(html, "dataset");
+    read!(char_data, "length");
     mutable!(char_data, "data");
+    read!(pi, "target");
+    read!(doctype, "name", "publicId", "systemId");
+    crate::web_apis::selectors::install_interfaces(rt);
+    crate::web_apis::install_document_prototype_methods(rt, doc, el);
     for p in [el, doc, fragment] {
         read!(
             p,
@@ -437,13 +611,7 @@ fn descriptors(rt: &mut JsRuntime) {
             "firstElementChild",
             "lastElementChild"
         );
-        for k in [
-            "append",
-            "prepend",
-            "replaceChildren",
-            "querySelector",
-            "querySelectorAll",
-        ] {
+        for k in ["append", "prepend", "replaceChildren"] {
             if let Some(slot) = rt.heap[n.0].props.get(k).cloned() {
                 rt.heap[p.0].put(k, slot);
             }
@@ -462,8 +630,6 @@ fn descriptors(rt: &mut JsRuntime) {
         "hasAttributeNS",
         "removeAttributeNS",
         "toggleAttribute",
-        "matches",
-        "closest",
         "getBoundingClientRect",
         "getClientRects",
         "insertAdjacentElement",

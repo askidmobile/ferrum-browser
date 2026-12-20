@@ -1,0 +1,553 @@
+//! Comprehensive integration tests for WPT DOM Core, XML/DOM factories & namespaces,
+//! cross-realm exceptions/constructors/functions, mirror DOM adoption, HTML §4.12.1.1
+//! `<script>` document tracking & strict MIME/emptyish semantics, Selector API exposure,
+//! `xhr.responseXML`, `fetch` `data:` `same-origin`, and frozen `MessageEvent.ports`.
+mod common;
+
+use ferrum_browser::app::BrowserApp;
+use ferrum_platform::{PlatformWindow, WindowConfig};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct TestPage {
+    app: BrowserApp,
+    window: PlatformWindow,
+}
+
+impl TestPage {
+    fn open(url: &str) -> Self {
+        let window = PlatformWindow::new_headless(WindowConfig {
+            width: 1000,
+            height: 760,
+            ..Default::default()
+        });
+        let app = BrowserApp::new_isolated(1000, 760, Some(url));
+        Self { app, window }
+    }
+
+    fn wait_until(&mut self, expr: &str, expected: &str, timeout: Duration) {
+        let start = Instant::now();
+        loop {
+            self.app.tick(&mut self.window);
+            if let Some(js) = self.app.cur_tab_mut().js.as_mut()
+                && let Ok(v) = js.eval_script(expr)
+                && js.val_to_string(&v) == expected
+            {
+                return;
+            }
+            assert!(
+                start.elapsed() < timeout,
+                "timed out waiting for `{expr}` == `{expected}`; current = {:?}",
+                self.app
+                    .cur_tab_mut()
+                    .js
+                    .as_mut()
+                    .and_then(|js| js.eval_script(expr).ok().map(|v| js.val_to_string(&v)))
+            );
+            thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    fn eval(&mut self, expr: &str) -> String {
+        let js = self.app.cur_tab_mut().js.as_mut().unwrap();
+        let val = js.eval_script(expr).unwrap();
+        js.val_to_string(&val)
+    }
+}
+
+#[test]
+fn new_document_xml_factories_namespaces_and_isolated_event_bubbling() {
+    let mut page =
+        TestPage::open("data:text/html;charset=utf-8,<!doctype html><body><div id='seed'><b>x</b></div></body>");
+    page.wait_until("document.readyState", "complete", Duration::from_secs(5));
+
+    let res = page.eval(
+        r##"
+        (() => {
+            const d = new Document();
+            if (Object.getPrototypeOf(d) !== Document.prototype) return "bad-proto";
+            if (d instanceof XMLDocument) return "unexpected-xmldoc";
+            if (d.contentType !== "application/xml") return "bad-ct:" + d.contentType;
+            if (d.compatMode !== "CSS1Compat") return "bad-compat:" + d.compatMode;
+            if (d.defaultView !== null) return "bad-view";
+            if (d.URL !== "about:blank" || d.documentURI !== "about:blank") return "bad-url:" + d.URL;
+
+            // CDATASection validation on HTML vs XML documents
+            let htmlCdataErr = "";
+            try { document.createCDATASection("abc"); } catch (e) { htmlCdataErr = e.name; }
+            if (htmlCdataErr !== "NotSupportedError") return "html-cdata:" + htmlCdataErr;
+
+            let badCdataErr = "";
+            try { d.createCDATASection("bad]]>data"); } catch (e) { badCdataErr = e.name; }
+            if (badCdataErr !== "InvalidCharacterError") return "bad-cdata:" + badCdataErr;
+
+            const cdata = d.createCDATASection("raw <tag> & text");
+            if (cdata.nodeType !== 4 || cdata.nodeName !== "#cdata-section") return "cdata-meta";
+            if (!(cdata instanceof CDATASection) || !(cdata instanceof Text)) return "cdata-brand";
+
+            // ProcessingInstruction validation
+            let badPiTarget = "";
+            try { d.createProcessingInstruction("123bad", "ok"); } catch (e) { badPiTarget = e.name; }
+            if (badPiTarget !== "InvalidCharacterError") return "bad-pi-target:" + badPiTarget;
+
+            let badPiData = "";
+            try { d.createProcessingInstruction("xml-stylesheet", "href='a'?>"); } catch (e) { badPiData = e.name; }
+            if (badPiData !== "InvalidCharacterError") return "bad-pi-data:" + badPiData;
+
+            const pi = d.createProcessingInstruction("xml-stylesheet", "type='text/xsl'");
+            if (pi.nodeType !== 7 || pi.nodeName !== "xml-stylesheet" || pi.target !== "xml-stylesheet") {
+                return "pi-meta";
+            }
+            if (!(pi instanceof ProcessingInstruction) || !(pi instanceof CharacterData)) return "pi-brand";
+
+            // getElementsByTagNameNS and namespaced Attr methods
+            const root = d.createElementNS("urn:ns1", "p:Root");
+            const child1 = d.createElementNS("urn:ns1", "p:Item");
+            const child2 = d.createElementNS("urn:ns2", "q:Item");
+            d.appendChild(root);
+            root.appendChild(cdata);
+            root.appendChild(pi);
+            root.appendChild(child1);
+            root.appendChild(child2);
+
+            if (d.getElementsByTagNameNS("urn:ns1", "Item").length !== 1) return "ns1-count";
+            if (d.getElementsByTagNameNS("*", "Item").length !== 2) return "any-ns-count";
+            if (root.getElementsByTagNameNS("urn:ns2", "*").length !== 1) return "el-ns2-count";
+
+            const attr = d.createAttributeNS("urn:attr", "a:flag");
+            attr.value = "yes";
+            if (attr.namespaceURI !== "urn:attr" || attr.prefix !== "a" || attr.localName !== "flag") {
+                return "attr-ns-meta";
+            }
+            const clonedAttr = attr.cloneNode(true);
+            if (!(clonedAttr instanceof Attr) || clonedAttr.ownerElement !== null || clonedAttr.value !== "yes") {
+                return "attr-clone";
+            }
+            if (d.createComment("a -- b").textContent !== "a -- b" || pi.textContent !== "type='text/xsl'") {
+                return "comment-pi-textcontent";
+            }
+            child1.setAttributeNodeNS(attr);
+            if (child1.getAttributeNS("urn:attr", "flag") !== "yes") return "get-attr-ns";
+            if (child1.getAttributeNodeNS("urn:attr", "flag") !== attr) return "get-attr-node-ns";
+            if (child1.attributes.getNamedItemNS("urn:attr", "flag") !== attr) return "named-item-ns";
+            if (!Object.prototype.hasOwnProperty.call(root.childNodes, 0)) return "childnodes-hasown";
+
+            // Document.body getter & setter (WHATWG HTML §3.1.3)
+            const hd = document.implementation.createHTMLDocument("");
+            const fs = hd.createElement("frameset");
+            hd.body = fs;
+            if (hd.body !== fs) return "doc-body-frameset";
+
+            let inUseErr = "";
+            try { child2.setAttributeNodeNS(attr); } catch (e) { inUseErr = e.name; }
+            if (inUseErr !== "InUseAttributeError") return "in-use:" + inUseErr;
+
+            // Event bubbling in new Document() and document.cloneNode(true) must NOT reach window
+            let winClicks = 0;
+            const onWin = () => { winClicks++; };
+            window.addEventListener("click", onWin, true);
+            window.addEventListener("click", onWin, false);
+            let docClicks = 0;
+            d.addEventListener("click", () => { docClicks++; });
+            child1.dispatchEvent(new Event("click", { bubbles: true }));
+
+            const clonedDoc = document.cloneNode(true);
+            let clonedClicks = 0;
+            clonedDoc.addEventListener("click", () => { clonedClicks++; });
+            clonedDoc.getElementById("seed").dispatchEvent(new Event("click", { bubbles: true }));
+            window.removeEventListener("click", onWin, true);
+            window.removeEventListener("click", onWin, false);
+
+            if (winClicks !== 0 || docClicks !== 1 || clonedClicks !== 1) {
+                return `bubble:${winClicks}:${docClicks}:${clonedClicks}`;
+            }
+            return "ok";
+        })()
+        "##,
+    );
+    assert_eq!(res, "ok");
+}
+
+#[test]
+fn modern_unicode_create_element_xml_case_selectors_and_webmessaging() {
+    let mut page =
+        TestPage::open("data:text/html;charset=utf-8,<!doctype html><body><div id='a'><span class='c'></span></div></body>");
+    page.wait_until("document.readyState", "complete", Duration::from_secs(5));
+
+    let res = page.eval(
+        r##"
+        (() => {
+            // 1. Modern WHATWG DOM §4.5 createElement / createElementNS Unicode & case rules
+            const colonHtml = document.createElement("f:oo");
+            if (colonHtml.prefix !== null || colonHtml.localName !== "f:oo" || colonHtml.tagName !== "F:OO") {
+                return "colon-html:" + colonHtml.prefix + ":" + colonHtml.localName + ":" + colonHtml.tagName;
+            }
+            const uniHtml = document.createElement("A-·-‿-⁀-Ω");
+            if (uniHtml.localName !== "a-·-‿-⁀-Ω" || uniHtml.tagName !== "A-·-‿-⁀-Ω") {
+                return "uni-html:" + uniHtml.localName + ":" + uniHtml.tagName;
+            }
+            for (const bad of ["", "1abc", "-abc", ".abc", "a b", "a>b", "a/b"]) {
+                let name = "";
+                try { document.createElement(bad); } catch (e) { name = e.name; }
+                if (name !== "InvalidCharacterError") return "bad-ce-" + bad + ":" + name;
+            }
+
+            const xmlDoc = new Document();
+            const xmlEl = xmlDoc.createElement("MixedCase");
+            if (xmlEl.namespaceURI !== null || xmlEl.localName !== "MixedCase" || xmlEl.tagName !== "MixedCase") {
+                return "xml-ce:" + xmlEl.namespaceURI + ":" + xmlEl.tagName;
+            }
+            const xhtmlDoc = new DOMParser().parseFromString(
+                "<html xmlns='http://www.w3.org/1999/xhtml'><body></body></html>",
+                "application/xhtml+xml"
+            );
+            const xhtmlEl = xhtmlDoc.createElement("MixedXhtml");
+            if (xhtmlEl.namespaceURI !== "http://www.w3.org/1999/xhtml" || xhtmlEl.tagName !== "MixedXhtml") {
+                return "xhtml-ce:" + xhtmlEl.namespaceURI + ":" + xhtmlEl.tagName;
+            }
+
+            // 2. Selector exposure & 0-arg TypeError
+            if (typeof Element.prototype.matches !== "function" || typeof Element.prototype.closest !== "function") {
+                return "missing-el-matches";
+            }
+            if ("matches" in Document.prototype || "closest" in Document.prototype) {
+                return "leaked-doc-matches";
+            }
+            if ("matches" in DocumentFragment.prototype || "closest" in DocumentFragment.prototype) {
+                return "leaked-frag-matches";
+            }
+            const div = document.getElementById("a");
+            for (const fn of [
+                () => document.querySelector(),
+                () => document.querySelectorAll(),
+                () => div.querySelector(),
+                () => div.querySelectorAll(),
+                () => div.matches(),
+                () => div.closest(),
+            ]) {
+                let ok = false;
+                try { fn(); } catch (e) { ok = e instanceof TypeError; }
+                if (!ok) return "zero-arg-did-not-throw-typeerror";
+            }
+
+            // 3. Frozen MessageEvent.ports & window.onmessage
+            if (!("onmessage" in window) || window.onmessage !== null) {
+                return "bad-onmessage:" + window.onmessage;
+            }
+            const me = new MessageEvent("message");
+            if (!Object.isFrozen(me.ports)) return "ctor-ports-not-frozen";
+
+            // 4. Event listener uncaught exception -> window.onerror + ErrorEvent
+            let reportedErr = null;
+            const onErr = (ev) => {
+                reportedErr = ev.error;
+                ev.preventDefault();
+            };
+            window.addEventListener("error", onErr);
+            const boom = new RangeError("listener-boom");
+            const target = new EventTarget();
+            target.addEventListener("ping", () => { throw boom; });
+            target.dispatchEvent(new Event("ping"));
+            window.removeEventListener("error", onErr);
+            if (reportedErr !== boom) return "listener-error-not-reported";
+
+            return "ok";
+        })()
+        "##,
+    );
+    assert_eq!(res, "ok");
+}
+
+#[test]
+fn strict_script_type_emptyish_scripts_current_script_xhr_xml_and_fetch_data() {
+    let html = r#"<!doctype html><html><head></head><body>
+        <script id="s-empty"></script>
+        <script id="s-ws"> </script>
+        <script type="">window.__ranEmptyType = true;</script>
+        <script type=" ">window.__ranSpaceType = true;</script>
+        <script type="text/javascript; charset=utf-8">window.__ranParamType = true;</script>
+        <script language="JavaScript">window.__ranJsLang = true;</script>
+        <script language="VBScript">window.__ranVbsLang = true;</script>
+        <svg><script language="VBScript">window.__ranSvgIgnoreLang = true;</script></svg>
+        <script id="s-move-eval">
+            const otherDoc = document.implementation.createHTMLDocument("dest");
+            window.__csBefore = document.currentScript === document.getElementById("s-move-eval");
+            otherDoc.body.appendChild(document.getElementById("s-move-eval"));
+            window.__csAfterMoveSource = document.currentScript !== null && document.currentScript.id === "s-move-eval";
+            window.__csAfterMoveDest = otherDoc.currentScript === null;
+        </script>
+        <script id="s-after">
+            const st = document.createElement("script");
+            st.appendChild(document.createTextNode("a"));
+            const sp = document.createElement("span");
+            sp.appendChild(document.createTextNode("IGNORED"));
+            st.appendChild(sp);
+            st.appendChild(document.createComment("comment"));
+            st.appendChild(document.createTextNode("b"));
+            window.__scriptTextGetter = st.text;
+
+            const e = document.getElementById("s-empty");
+            e.appendChild(document.createElement("span"));
+            e.appendChild(document.createTextNode("window.__emptyActivated = true;"));
+            const ws = document.getElementById("s-ws");
+            ws.appendChild(document.createTextNode("window.__wsActivated = true;"));
+
+            window.__asyncSummary = "pending";
+            (async () => {
+                const dataResp = await fetch("data:text/plain;base64,aGVsbG8td3B0", { mode: "same-origin" });
+                const dataTxt = await dataResp.text();
+                window.__csAfterDone = document.currentScript === null;
+
+                const xmlText = await new Promise((resolve) => {
+                    const xhr = new XMLHttpRequest();
+                    xhr.open("GET", "/sample.xml");
+                    xhr.onload = () => {
+                        const xd = xhr.responseXML;
+                        if (!xd) return resolve("null-xml");
+                        if (xd instanceof XMLDocument) return resolve("was-xmldocument");
+                        const rootTag = xd.documentElement ? xd.documentElement.tagName : "none";
+                        const hasHtmlWrap = xd.getElementsByTagName("html").length > 0;
+                        resolve(`${rootTag}:${hasHtmlWrap}:${xd.contentType}:${Boolean(window.__xhrXmlScript)}`);
+                    };
+                    xhr.send();
+                });
+
+                const portFrozen = await new Promise((resolve) => {
+                    const ch = new MessageChannel();
+                    const transferred = new MessageChannel();
+                    ch.port1.onmessage = (ev) => resolve(`${Object.isFrozen(ev.ports)}:${ev.ports.length}`);
+                    ch.port2.postMessage("hi", [transferred.port1]);
+                });
+
+                window.__asyncSummary = `${dataTxt}|${xmlText}|${portFrozen}`;
+            })();
+        </script>
+    </body></html>"#;
+
+    let xml_body = r#"<?xml version="1.0" encoding="UTF-8"?><Catalog><Book id="1"><![CDATA[raw]]><?note ok?><script xmlns="http://www.w3.org/1999/xhtml">window.__xhrXmlScript = true;</script></Book></Catalog>"#;
+
+    let (base, server) = common::server(3, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html),
+            "/sample.xml" => common::response("200 OK", "Content-Type: application/xml\r\n", xml_body),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    page.wait_until(
+        "window.__asyncSummary !== 'pending' ? 'done' : 'wait'",
+        "done",
+        Duration::from_secs(6),
+    );
+
+    let sync_check = page.eval(
+        r#"
+        [
+            Boolean(window.__ranEmptyType),
+            Boolean(window.__ranSpaceType),
+            Boolean(window.__ranParamType),
+            Boolean(window.__ranJsLang),
+            Boolean(window.__ranVbsLang),
+            Boolean(window.__ranSvgIgnoreLang),
+            Boolean(window.__emptyActivated),
+            Boolean(window.__wsActivated),
+            window.__scriptTextGetter,
+            window.__csBefore,
+            window.__csAfterMoveSource,
+            window.__csAfterMoveDest,
+            window.__csAfterDone,
+        ].join("|")
+        "#,
+    );
+    assert_eq!(
+        sync_check,
+        "true|false|false|true|false|true|true|false|ab|true|true|true|true"
+    );
+    assert_eq!(
+        page.eval("window.__asyncSummary"),
+        "hello-wpt|Catalog:false:application/xml:false|true:1"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn cross_frame_constructors_callbacks_mirror_adoption_and_moving_scripts_abort_cleanly() {
+    let allow_slow = Arc::new(AtomicBool::new(false));
+    let allow_slow_srv = allow_slow.clone();
+
+    let main_html = r#"<!doctype html><html><body>
+        <iframe id="srcFrame" src="/source.html"></iframe>
+        <iframe id="dstFrame" src="/dest.html"></iframe>
+    </body></html>"#;
+
+    let source_html = r#"<!doctype html><html><head>
+        <script>parent.postMessage("source-ready", "*");</script>
+    </head><body>
+        <div id="carrier">
+            <script id="s-classic" src="/slow.js" onload="onScriptLoad('classic')" onerror="onScriptError(event)"></script>
+            <script id="s-err" src="/missing.js" onload="onScriptLoad('err')" onerror="onScriptError(event)"></script>
+            <script id="s-mod" type="module" src="/slow-mod.js" onload="onScriptLoad('mod')" onerror="onScriptError(event)"></script>
+        </div>
+    </body></html>"#;
+
+    let dest_html = r#"<!doctype html><html><head>
+        <script>parent.postMessage("dest-ready", "*");</script>
+    </head><body></body></html>"#;
+
+    let (base, server) = common::server(7, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", main_html),
+            "/favicon.ico" => common::response("404 Not Found", "", ""),
+            "/source.html" => common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", source_html),
+            "/dest.html" => common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", dest_html),
+            "/slow.js" | "/slow-mod.js" => {
+                let start = Instant::now();
+                while !allow_slow_srv.load(Ordering::Acquire)
+                    && start.elapsed() < Duration::from_secs(4)
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                common::response(
+                    "200 OK",
+                    "Content-Type: text/javascript; charset=utf-8\r\n",
+                    "window.didExecute = 'executed';",
+                )
+            }
+            "/missing.js" => {
+                let start = Instant::now();
+                while !allow_slow_srv.load(Ordering::Acquire)
+                    && start.elapsed() < Duration::from_secs(4)
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                common::response("404 Not Found", "Content-Type: text/plain\r\n", "not found")
+            }
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    // Wait until both child Tab documents have committed their mirrors.
+    page.wait_until(
+        "Boolean(document.getElementById('srcFrame').contentDocument && document.getElementById('srcFrame').contentDocument.getElementById('carrier') && document.getElementById('dstFrame').contentDocument && document.getElementById('dstFrame').contentDocument.body) ? 'ready' : 'wait'",
+        "ready",
+        Duration::from_secs(5),
+    );
+
+    // 1. Run cross-frame assertions inside a real `app.tick()` timer task so `with_children`
+    //    links the child Tab runtimes just as in real web pages and WPT.
+    page.eval(
+        r#"
+        window.__setupRes = "pending";
+        setTimeout(() => {
+            window.__setupRes = (() => {
+              try {
+                const srcWin = document.getElementById("srcFrame").contentWindow;
+                const srcDoc = document.getElementById("srcFrame").contentDocument;
+                const dstWin = document.getElementById("dstFrame").contentWindow;
+                const dstDoc = document.getElementById("dstFrame").contentDocument;
+
+                // Cross-frame constructors & prototypes
+                const te = new srcWin.TypeError("child-te");
+                if (!(te instanceof srcWin.TypeError) || !(te instanceof srcWin.Error)) return "bad-te-instanceof";
+                if (te instanceof TypeError) return "te-matched-parent";
+                if (Object.getPrototypeOf(srcWin.TypeError) !== srcWin.Error) return "bad-te-super";
+                const de = new srcWin.DOMException("m", "SyntaxError");
+                if (!(de instanceof srcWin.DOMException)) return "bad-de-instanceof";
+                const cd = new srcWin.Document();
+                if (!(cd instanceof srcWin.Document) || cd.contentType !== "application/xml") return "bad-child-doc-ctor";
+
+                // Receiver-realm DOMException & TypeError on mirrored child Document
+                let domErrOk = false;
+                try { srcDoc.createElement(""); } catch (e) {
+                    domErrOk = (e instanceof srcWin.DOMException) && e.name === "InvalidCharacterError";
+                }
+                if (!domErrOk) return "bad-child-domexception-realm";
+
+                let typeErrOk = false;
+                try { srcDoc.querySelector(); } catch (e) {
+                    typeErrOk = (e instanceof srcWin.TypeError) && e.constructor === srcWin.TypeError;
+                }
+                if (!typeErrOk) return "bad-child-typeerror-realm";
+
+                // Cross-frame JS function assignment & Event propagation back to child
+                window.__events = [];
+                const fnLoad = (tag) => window.__events.push("load:" + tag);
+                const fnErr = (ev) => {
+                    ev.stopPropagation();
+                    window.__events.push("error:" + ev.type);
+                };
+                srcWin.onScriptLoad = fnLoad;
+                srcWin.onScriptError = fnErr;
+                dstWin.onScriptLoad = fnLoad;
+                dstWin.onScriptError = fnErr;
+                if (srcWin.onScriptLoad !== fnLoad) return "fn-identity-lost";
+
+                srcWin.onCustomPing = (ev) => {
+                    ev.preventDefault();
+                    window.__events.push("ping:" + ev.type);
+                };
+                srcWin.eval("window.__pingRes = !window.onCustomPing ? 'missing' : (() => { const e = new Event('p', { cancelable: true }); onCustomPing(e); return String(e.defaultPrevented); })()");
+                if (srcWin.__pingRes !== "true") return "bad-ping:" + srcWin.__pingRes;
+
+                srcWin.didExecute = false;
+                dstWin.didExecute = false;
+
+                // Move <div id="carrier"> from srcDoc to dstDoc, then move it back (move-back!)
+                const carrier = srcDoc.getElementById("carrier");
+                dstDoc.body.appendChild(carrier);
+                if (srcWin.eval("document.getElementById('carrier') !== null")) return "not-detached-in-source-child";
+                srcDoc.body.appendChild(dstDoc.getElementById("carrier"));
+                return "moved";
+              } catch (err) {
+                return "threw:" + String(err);
+              }
+            })();
+        }, 0);
+        "#,
+    );
+    page.wait_until(
+        "window.__setupRes !== 'pending' ? 'done' : 'wait'",
+        "done",
+        Duration::from_secs(5),
+    );
+    assert_eq!(page.eval("window.__setupRes"), "moved");
+
+    // Now release the in-flight slow scripts and wait for srcFrame's window load event!
+    allow_slow.store(true, Ordering::Release);
+    page.wait_until(
+        "document.getElementById('srcFrame').contentDocument.readyState",
+        "complete",
+        Duration::from_secs(5),
+    );
+    // Give extra ticks for any module/event tasks to settle.
+    for _ in 0..20 {
+        page.app.tick(&mut page.window);
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    page.eval(
+        r#"
+        window.__finalState = "pending";
+        setTimeout(() => {
+            const srcWin = document.getElementById("srcFrame").contentWindow;
+            const dstWin = document.getElementById("dstFrame").contentWindow;
+            window.__finalState = `${srcWin.didExecute}|${dstWin.didExecute}|${window.__events.join(",")}`;
+        }, 0);
+        "#,
+    );
+    page.wait_until(
+        "window.__finalState !== 'pending' ? 'done' : 'wait'",
+        "done",
+        Duration::from_secs(5),
+    );
+    assert_eq!(page.eval("window.__finalState"), "false|false|ping:p");
+    server.join().unwrap();
+}

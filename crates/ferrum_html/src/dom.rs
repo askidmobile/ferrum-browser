@@ -17,6 +17,21 @@ pub enum Namespace {
     Svg,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocWrapperKind {
+    HtmlDocument,
+    XmlDocument,
+    PlainDocument,
+}
+
+#[derive(Debug, Clone)]
+pub struct DocNodeMeta {
+    pub content_type: String,
+    pub url: String,
+    pub is_html: bool,
+    pub wrapper_kind: DocWrapperKind,
+}
+
 #[derive(Debug, Clone)]
 pub struct CanvasSurface {
     pub width: u32,
@@ -65,6 +80,8 @@ pub struct ElementFields {
     pub namespace: Namespace,
     pub namespace_uri: Option<String>,
     pub attributes: Vec<(String, String)>,
+    /// Parallel per-attribute namespace URIs; empty when all attributes have `None` namespace.
+    pub attr_ns: Vec<Option<String>>,
     pub id: Option<String>,
     pub classes: Vec<String>,
     pub input_value: String,
@@ -79,6 +96,7 @@ pub struct ElementFields {
     pub disabled: bool,
     pub selected: bool,
     pub default_selected: bool,
+    pub has_prefix: bool,
 }
 
 impl ElementData {
@@ -87,27 +105,23 @@ impl ElementData {
             Namespace::Html => Some(String::from("http://www.w3.org/1999/xhtml")),
             Namespace::Svg => Some(String::from("http://www.w3.org/2000/svg")),
         };
-        Self::new_with_ns(tag_name, namespace, ns_uri, attributes)
+        Self::new_local(tag_name, namespace, ns_uri, attributes)
     }
 
-    pub fn new_with_ns(
-        qualified_name: &str,
+    pub fn new_local(
+        local_name: &str,
         namespace: Namespace,
         namespace_uri: Option<String>,
         attributes: Vec<(String, String)>,
     ) -> Self {
-        let local_lower = qualified_name
-            .split_once(':')
-            .map(|(_, l)| l)
-            .unwrap_or(qualified_name)
-            .to_ascii_lowercase();
         let mut elem = Self(Arc::new(ElementFields {
-            tag_name: local_lower,
-            qualified_name: qualified_name.to_owned(),
+            tag_name: local_name.to_ascii_lowercase(),
+            qualified_name: local_name.to_owned(),
             attribute_generation: 0,
             namespace,
             namespace_uri,
             attributes,
+            attr_ns: Vec::new(),
             id: None,
             classes: Vec::new(),
             input_value: String::new(),
@@ -121,20 +135,67 @@ impl ElementData {
             disabled: false,
             selected: false,
             default_selected: false,
+            has_prefix: false,
+        }));
+        elem.sync_fast_fields(true);
+        elem
+    }
+
+    pub fn new_with_ns(
+        qualified_name: &str,
+        namespace: Namespace,
+        namespace_uri: Option<String>,
+        attributes: Vec<(String, String)>,
+    ) -> Self {
+        let (has_prefix, local_lower) = if let Some((_, l)) = qualified_name.split_once(':') {
+            (true, l.to_ascii_lowercase())
+        } else {
+            (false, qualified_name.to_ascii_lowercase())
+        };
+        let mut elem = Self(Arc::new(ElementFields {
+            tag_name: local_lower,
+            qualified_name: qualified_name.to_owned(),
+            attribute_generation: 0,
+            namespace,
+            namespace_uri,
+            attributes,
+            attr_ns: Vec::new(),
+            id: None,
+            classes: Vec::new(),
+            input_value: String::new(),
+            dirty_value: false,
+            user_edited: false,
+            custom_validity: String::new(),
+            selection: None,
+            checked: false,
+            default_checked: false,
+            dirty_checked: false,
+            disabled: false,
+            selected: false,
+            default_selected: false,
+            has_prefix,
         }));
         elem.sync_fast_fields(true);
         elem
     }
 
     pub fn prefix(&self) -> Option<&str> {
-        self.qualified_name.split_once(':').map(|(p, _)| p)
+        if self.has_prefix {
+            self.qualified_name.split_once(':').map(|(p, _)| p)
+        } else {
+            None
+        }
     }
 
     pub fn local_name(&self) -> &str {
-        self.qualified_name
-            .split_once(':')
-            .map(|(_, l)| l)
-            .unwrap_or(&self.qualified_name)
+        if self.has_prefix {
+            self.qualified_name
+                .split_once(':')
+                .map(|(_, l)| l)
+                .unwrap_or(&self.qualified_name)
+        } else {
+            &self.qualified_name
+        }
     }
 
     pub fn get_attr(&self, name: &str) -> Option<&str> {
@@ -142,6 +203,66 @@ impl ElementData {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+
+    #[inline]
+    pub fn attr_namespace(&self, index: usize) -> Option<&str> {
+        self.attr_ns.get(index).and_then(|ns| ns.as_deref())
+    }
+
+    #[inline]
+    pub fn attr_prefix(&self, index: usize) -> Option<&str> {
+        if self.attr_namespace(index).is_some() {
+            self.attributes
+                .get(index)?
+                .0
+                .split_once(':')
+                .map(|(p, _)| p)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn attr_local_name(&self, index: usize) -> Option<&str> {
+        let qname = self.attributes.get(index)?.0.as_str();
+        if self.attr_namespace(index).is_some() {
+            Some(qname.split_once(':').map_or(qname, |(_, l)| l))
+        } else {
+            Some(qname)
+        }
+    }
+
+    pub fn find_attr_no_ns(&self, qname: &str) -> Option<usize> {
+        self.attributes
+            .iter()
+            .enumerate()
+            .find(|(i, (k, _))| self.attr_namespace(*i).is_none() && k == qname)
+            .map(|(i, _)| i)
+    }
+
+    pub fn find_attr_by_qname(&self, qname: &str, ascii_ci: bool) -> Option<usize> {
+        self.attributes
+            .iter()
+            .enumerate()
+            .find(|(_, (k, _))| {
+                if ascii_ci {
+                    k.eq_ignore_ascii_case(qname)
+                } else {
+                    k == qname
+                }
+            })
+            .map(|(i, _)| i)
+    }
+
+    pub fn find_attr_ns(&self, ns: Option<&str>, local_name: &str) -> Option<usize> {
+        self.attributes
+            .iter()
+            .enumerate()
+            .find(|(i, _)| {
+                self.attr_namespace(*i) == ns && self.attr_local_name(*i) == Some(local_name)
+            })
+            .map(|(i, _)| i)
     }
 
     pub fn has_class(&self, class_name: &str) -> bool {
@@ -394,6 +515,9 @@ pub struct Document {
     /// need not invalidate the script engine's document ID index.
     pub id_generation: u64,
     pub mutations: crate::mutation::Observers,
+    pub doc_meta: HashMap<NodeId, DocNodeMeta>,
+    pub cdata_nodes: std::collections::HashSet<NodeId>,
+    pub pi_targets: HashMap<NodeId, String>,
 }
 
 impl Default for Document {
@@ -433,12 +557,110 @@ impl Document {
             tree_mutations: HashMap::new(),
             id_generation: 1,
             mutations: Default::default(),
+            doc_meta: HashMap::new(),
+            cdata_nodes: Default::default(),
+            pi_targets: HashMap::new(),
         }
     }
 
     #[inline]
     pub fn root(&self) -> NodeId {
         NodeId(0)
+    }
+
+    pub fn set_doc_meta(
+        &mut self,
+        doc_id: NodeId,
+        content_type: impl Into<String>,
+        url: impl Into<String>,
+        is_html: bool,
+        wrapper_kind: DocWrapperKind,
+    ) {
+        self.doc_meta.insert(
+            doc_id,
+            DocNodeMeta {
+                content_type: content_type.into(),
+                url: url.into(),
+                is_html,
+                wrapper_kind,
+            },
+        );
+    }
+
+    #[inline]
+    pub fn is_html_doc(&self, doc_id: NodeId) -> bool {
+        self.doc_meta.get(&doc_id).map_or(true, |m| m.is_html)
+    }
+
+    #[inline]
+    pub fn doc_content_type(&self, doc_id: NodeId) -> &str {
+        self.doc_meta
+            .get(&doc_id)
+            .map_or("text/html", |m| m.content_type.as_str())
+    }
+
+    #[inline]
+    pub fn doc_url(&self, doc_id: NodeId) -> Option<&str> {
+        self.doc_meta.get(&doc_id).map(|m| m.url.as_str())
+    }
+
+    #[inline]
+    pub fn doc_wrapper_kind(&self, doc_id: NodeId) -> DocWrapperKind {
+        self.doc_meta
+            .get(&doc_id)
+            .map_or(DocWrapperKind::HtmlDocument, |m| m.wrapper_kind)
+    }
+
+    pub fn create_cdata_section(&mut self, data: &str) -> NodeId {
+        let id = self.alloc_node(NodeKind::Text(data.to_owned()));
+        self.cdata_nodes.insert(id);
+        id
+    }
+
+    #[inline]
+    pub fn is_cdata(&self, id: NodeId) -> bool {
+        self.cdata_nodes.contains(&id)
+    }
+
+    pub fn set_cdata(&mut self, id: NodeId, cdata: bool) {
+        if cdata {
+            self.cdata_nodes.insert(id);
+        } else {
+            self.cdata_nodes.remove(&id);
+        }
+    }
+
+    pub fn create_processing_instruction(&mut self, target: &str, data: &str) -> NodeId {
+        let id = self.alloc_node(NodeKind::Comment(data.to_owned()));
+        self.pi_targets.insert(id, target.to_owned());
+        id
+    }
+
+    #[inline]
+    pub fn pi_target(&self, id: NodeId) -> Option<&str> {
+        self.pi_targets.get(&id).map(String::as_str)
+    }
+
+    pub fn set_pi_target(&mut self, id: NodeId, target: Option<String>) {
+        match target {
+            Some(t) => {
+                self.pi_targets.insert(id, t);
+            }
+            None => {
+                self.pi_targets.remove(&id);
+            }
+        }
+    }
+
+    /// WHATWG DOM §4.2.5 `child text content` (concatenation of direct `Text`/`CDATASection` children).
+    pub fn child_text_content(&self, node: NodeId) -> String {
+        let mut out = String::new();
+        for cid in self.child_ids(node) {
+            if let NodeKind::Text(t) = &self.nodes[cid.0].kind {
+                out.push_str(t);
+            }
+        }
+        out
     }
 
     pub fn mark_dirty(&mut self) {
@@ -610,6 +832,21 @@ impl Document {
             Namespace::Html
         };
         let el = ElementData::new_with_ns(qualified_name, ns, ns_uri.map(str::to_owned), attrs);
+        self.alloc_element(el)
+    }
+
+    pub fn create_element_local(
+        &mut self,
+        ns_uri: Option<&str>,
+        local_name: &str,
+        attrs: Vec<(String, String)>,
+    ) -> NodeId {
+        let ns = if ns_uri.is_some_and(|u| u.contains("svg")) {
+            Namespace::Svg
+        } else {
+            Namespace::Html
+        };
+        let el = ElementData::new_local(local_name, ns, ns_uri.map(str::to_owned), attrs);
         self.alloc_element(el)
     }
 
@@ -943,13 +1180,49 @@ impl Document {
     }
 
     pub fn get_elements_by_tag_name(&self, root: NodeId, tag: &str) -> Vec<NodeId> {
-        let lower = tag.to_ascii_lowercase();
-        let all = lower == "*";
+        if tag == "*" {
+            return self
+                .descendant_ids(root)
+                .filter(|&id| self.as_element(id).is_some())
+                .collect();
+        }
+        let doc_id = self
+            .nodes
+            .get(root.0)
+            .map_or(self.root(), |n| n.owner_doc);
+        let is_html = self.is_html_doc(doc_id);
+        let lower = is_html.then(|| tag.to_ascii_lowercase());
         self.descendant_ids(root)
             .filter(|&id| {
-                self.as_element(id)
-                    .map(|el| all || el.tag_name == lower)
-                    .unwrap_or(false)
+                self.as_element(id).is_some_and(|el| {
+                    if let Some(ref low) = lower
+                        && el.namespace_uri.as_deref() == Some("http://www.w3.org/1999/xhtml")
+                    {
+                        el.qualified_name == *low
+                    } else {
+                        el.qualified_name == tag
+                    }
+                })
+            })
+            .collect()
+    }
+
+    pub fn get_elements_by_tag_name_ns(
+        &self,
+        root: NodeId,
+        ns: Option<&str>,
+        local_name: &str,
+    ) -> Vec<NodeId> {
+        let ns = ns.filter(|s| !s.is_empty());
+        let any_ns = ns == Some("*");
+        let any_local = local_name == "*";
+        self.descendant_ids(root)
+            .filter(|&id| {
+                self.as_element(id).is_some_and(|el| {
+                    let ns_ok = any_ns || el.namespace_uri.as_deref() == ns;
+                    let local_ok = any_local || el.local_name() == local_name;
+                    ns_ok && local_ok
+                })
             })
             .collect()
     }
@@ -973,46 +1246,75 @@ impl Document {
     }
 
     pub fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) {
-        self.component_attribute(node,name,Some(value));
-        self.attribute_record(node,name,false);
+        let html_lower = self.is_html_doc(self.nodes[node.0].owner_doc)
+            && self
+                .as_element(node)
+                .is_some_and(|el| el.namespace_uri.as_deref() == Some("http://www.w3.org/1999/xhtml"));
+        let canonical = if html_lower {
+            std::borrow::Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(name)
+        };
+        self.component_attribute(node, &canonical, Some(value));
+        self.attribute_record(node, &canonical, false);
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
-            if let Some(index) = el
-                .attributes
-                .iter()
-                .position(|(k, _)| k.eq_ignore_ascii_case(name))
-            {
+            if let Some(index) = el.find_attr_by_qname(&canonical, false) {
                 // Identical writes still enqueue mutation records and custom
                 // element reactions. Canvas dimensions reset even if unchanged.
-                if el.attributes[index].1 == value && !(el.tag_name == "canvas"
-                    && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height"))) {
+                if el.attributes[index].1 == value
+                    && !(el.tag_name == "canvas"
+                        && (canonical.eq_ignore_ascii_case("width")
+                            || canonical.eq_ignore_ascii_case("height")))
+                {
                     return;
                 }
                 el.attributes[index].1 = value.to_owned();
             } else {
-                el.attributes.push((name.to_owned(), value.to_owned()));
+                if !el.attr_ns.is_empty() {
+                    el.attr_ns.push(None);
+                }
+                el.attributes.push((canonical.as_ref().to_owned(), value.to_owned()));
             }
             el.attribute_generation = change;
-            let update_val = name.eq_ignore_ascii_case("value") || name.eq_ignore_ascii_case("checked");
+            let update_val =
+                canonical.eq_ignore_ascii_case("value") || canonical.eq_ignore_ascii_case("checked");
             el.sync_fast_fields(update_val);
         }
-        self.reset_canvas_attribute(node, name);
+        self.reset_canvas_attribute(node, &canonical);
         self.mark_tree_mutated(node);
-        if name.eq_ignore_ascii_case("id") {
+        if canonical.eq_ignore_ascii_case("id") {
             self.id_generation = self.dirty_generation;
         }
     }
 
     pub fn remove_attribute(&mut self, node: NodeId, name: &str) {
-        self.component_attribute(node,name,None);
-        self.attribute_record(node,name,true);
+        let html_lower = self.is_html_doc(self.nodes[node.0].owner_doc)
+            && self
+                .as_element(node)
+                .is_some_and(|el| el.namespace_uri.as_deref() == Some("http://www.w3.org/1999/xhtml"));
+        let canonical = if html_lower {
+            std::borrow::Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(name)
+        };
+        self.component_attribute(node, &canonical, None);
+        self.attribute_record(node, &canonical, true);
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
-            if el.get_attr(name).is_none() { return; }
+            let Some(idx) = el.find_attr_by_qname(&canonical, false) else {
+                return;
+            };
             el.attribute_generation = change;
-            el.attributes.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+            el.attributes.remove(idx);
+            if idx < el.attr_ns.len() {
+                el.attr_ns.remove(idx);
+                if el.attr_ns.iter().all(Option::is_none) {
+                    el.attr_ns.clear();
+                }
+            }
             if matches!(el.tag_name.as_str(), "input" | "button")
-                && name.eq_ignore_ascii_case("value")
+                && canonical.eq_ignore_ascii_case("value")
                 && !el.dirty_value
             {
                 el.input_value.clear();
@@ -1020,14 +1322,160 @@ impl Document {
             }
             el.sync_fast_fields(false);
         }
-        if name.eq_ignore_ascii_case("open") && !self.modal_dialogs.is_empty() {
+        if canonical.eq_ignore_ascii_case("open") && !self.modal_dialogs.is_empty() {
             self.modal_dialogs.retain(|&n| n != node);
         }
-        self.reset_canvas_attribute(node, name);
+        self.reset_canvas_attribute(node, &canonical);
         self.mark_tree_mutated(node);
-        if name.eq_ignore_ascii_case("id") {
+        if canonical.eq_ignore_ascii_case("id") {
             self.id_generation = self.dirty_generation;
         }
+    }
+
+    pub fn get_attribute_dom(&self, node: NodeId, name: &str) -> Option<String> {
+        let el = self.as_element(node)?;
+        let html_lower = self.is_html_doc(self.nodes[node.0].owner_doc)
+            && el.namespace_uri.as_deref() == Some("http://www.w3.org/1999/xhtml");
+        let idx = if html_lower {
+            let low = name.to_ascii_lowercase();
+            el.find_attr_by_qname(&low, false)?
+        } else {
+            el.find_attr_by_qname(name, false)?
+        };
+        Some(el.attributes[idx].1.clone())
+    }
+
+    pub fn get_attribute_ns(&self, node: NodeId, ns: Option<&str>, local_name: &str) -> Option<String> {
+        let ns = ns.filter(|s| !s.is_empty());
+        let el = self.as_element(node)?;
+        let idx = el.find_attr_ns(ns, local_name)?;
+        Some(el.attributes[idx].1.clone())
+    }
+
+    pub fn has_attribute_ns(&self, node: NodeId, ns: Option<&str>, local_name: &str) -> bool {
+        let ns = ns.filter(|s| !s.is_empty());
+        self.as_element(node)
+            .and_then(|el| el.find_attr_ns(ns, local_name))
+            .is_some()
+    }
+
+    /// Sets or updates an attribute by `(namespace, localName)`, returning the final
+    /// stored `qualified_name` (preserving existing prefix when updating in place per DOM §4.9).
+    pub fn set_attribute_ns(
+        &mut self,
+        node: NodeId,
+        ns: Option<&str>,
+        qualified_name: &str,
+        value: &str,
+    ) -> Option<String> {
+        let ns = ns.filter(|s| !s.is_empty());
+        let local = if ns.is_some() {
+            qualified_name
+                .split_once(':')
+                .map_or(qualified_name, |(_, l)| l)
+        } else {
+            qualified_name
+        };
+        let old_value = self
+            .as_element(node)
+            .and_then(|el| el.find_attr_ns(ns, local).map(|i| el.attributes[i].1.clone()));
+        if ns.is_none() {
+            self.component_attribute(node, local, Some(value));
+        }
+        self.attribute_ns_record(node, ns, local, old_value.as_deref());
+        let change = self.dirty_generation.wrapping_add(1);
+        let mut stored_qname = None;
+        if let Some(el) = self.as_element_mut(node) {
+            if let Some(idx) = el.find_attr_ns(ns, local) {
+                stored_qname = Some(el.attributes[idx].0.clone());
+                if el.attributes[idx].1 == value
+                    && !(ns.is_none()
+                        && el.tag_name == "canvas"
+                        && (local.eq_ignore_ascii_case("width")
+                            || local.eq_ignore_ascii_case("height")))
+                {
+                    return stored_qname;
+                }
+                el.attributes[idx].1 = value.to_owned();
+            } else {
+                let attr_len = el.attributes.len();
+                if let Some(ns_uri) = ns {
+                    if el.attr_ns.len() < attr_len {
+                        el.attr_ns.resize(attr_len, None);
+                    }
+                    el.attr_ns.push(Some(ns_uri.to_owned()));
+                } else if !el.attr_ns.is_empty() {
+                    if el.attr_ns.len() < attr_len {
+                        el.attr_ns.resize(attr_len, None);
+                    }
+                    el.attr_ns.push(None);
+                }
+                el.attributes
+                    .push((qualified_name.to_owned(), value.to_owned()));
+                stored_qname = Some(qualified_name.to_owned());
+            }
+            el.attribute_generation = change;
+            let update_val = ns.is_none()
+                && (local.eq_ignore_ascii_case("value") || local.eq_ignore_ascii_case("checked"));
+            el.sync_fast_fields(update_val);
+        }
+        if ns.is_none() {
+            self.reset_canvas_attribute(node, local);
+            if local.eq_ignore_ascii_case("id") {
+                self.id_generation = self.dirty_generation;
+            }
+        }
+        self.mark_tree_mutated(node);
+        stored_qname
+    }
+
+    pub fn remove_attribute_ns(
+        &mut self,
+        node: NodeId,
+        ns: Option<&str>,
+        local_name: &str,
+    ) -> Option<(String, String)> {
+        let ns = ns.filter(|s| !s.is_empty());
+        let (idx, old_qname, old_val) = {
+            let el = self.as_element(node)?;
+            let idx = el.find_attr_ns(ns, local_name)?;
+            (idx, el.attributes[idx].0.clone(), el.attributes[idx].1.clone())
+        };
+        if ns.is_none() {
+            self.component_attribute(node, local_name, None);
+        }
+        self.attribute_ns_record(node, ns, local_name, Some(&old_val));
+        let change = self.dirty_generation.wrapping_add(1);
+        if let Some(el) = self.as_element_mut(node) {
+            el.attribute_generation = change;
+            el.attributes.remove(idx);
+            if idx < el.attr_ns.len() {
+                el.attr_ns.remove(idx);
+                if el.attr_ns.iter().all(Option::is_none) {
+                    el.attr_ns.clear();
+                }
+            }
+            if ns.is_none()
+                && matches!(el.tag_name.as_str(), "input" | "button")
+                && local_name.eq_ignore_ascii_case("value")
+                && !el.dirty_value
+            {
+                el.input_value.clear();
+                el.selection = None;
+            }
+            el.sync_fast_fields(false);
+        }
+        if ns.is_none() {
+            if local_name.eq_ignore_ascii_case("open") && !self.modal_dialogs.is_empty() {
+                self.modal_dialogs.retain(|&n| n != node);
+            }
+            self.reset_canvas_attribute(node, local_name);
+            if local_name.eq_ignore_ascii_case("id") {
+                self.id_generation = self.dirty_generation;
+            }
+        }
+        self.mark_tree_mutated(node);
+        Some((old_qname, old_val))
     }
 
     fn reset_canvas_attribute(&mut self, node: NodeId, name: &str) {
@@ -1046,6 +1494,9 @@ impl Document {
     }
 
     pub fn text_content(&self, node: NodeId) -> String {
+        if let Some(NodeKind::Comment(c)) = self.nodes.get(node.0).map(|n| &n.kind) {
+            return c.clone();
+        }
         let mut out = String::new();
         let mut stack = vec![node];
         while let Some(id) = stack.pop() {
@@ -1141,8 +1592,20 @@ impl Document {
         let node = &other.nodes[other_id.0];
         let new_id = match &node.kind {
             NodeKind::Element(el) => self.alloc_element(el.for_clone()),
-            NodeKind::Text(t) => self.create_text(t),
-            NodeKind::Comment(c) => self.create_comment(c),
+            NodeKind::Text(t) => {
+                if other.is_cdata(other_id) {
+                    self.create_cdata_section(t)
+                } else {
+                    self.create_text(t)
+                }
+            }
+            NodeKind::Comment(c) => {
+                if let Some(target) = other.pi_target(other_id) {
+                    self.create_processing_instruction(target, c)
+                } else {
+                    self.create_comment(c)
+                }
+            }
             NodeKind::Doctype {
                 name,
                 public_id,
@@ -1203,8 +1666,20 @@ impl Document {
         let node = &other.nodes[other_id.0];
         let new_id = match &node.kind {
             NodeKind::Element(el) => self.alloc_element(el.clone()),
-            NodeKind::Text(t) => self.create_text(t),
-            NodeKind::Comment(c) => self.create_comment(c),
+            NodeKind::Text(t) => {
+                if other.is_cdata(other_id) {
+                    self.create_cdata_section(t)
+                } else {
+                    self.create_text(t)
+                }
+            }
+            NodeKind::Comment(c) => {
+                if let Some(target) = other.pi_target(other_id) {
+                    self.create_processing_instruction(target, c)
+                } else {
+                    self.create_comment(c)
+                }
+            }
             NodeKind::Doctype {
                 name,
                 public_id,
@@ -1278,20 +1753,40 @@ impl Document {
     }
 
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
-        let copy=self.clone_shallow(id);
+        let mut ignored = Vec::new();
+        self.clone_node_with_pairs(id, deep, &mut ignored)
+    }
+
+    pub fn clone_node_with_pairs(
+        &mut self,
+        id: NodeId,
+        deep: bool,
+        pairs: &mut Vec<(NodeId, NodeId)>,
+    ) -> NodeId {
+        let copy = self.clone_shallow(id);
+        pairs.push((id, copy));
         if deep {
-            let mut stack=vec![(id,copy)];
-            while let Some((source,target))=stack.pop() {
-                if let Some(shadow)=self.shadow_root(source)
-                    && let Some(config)=self.shadow(shadow).copied().filter(|s|s.clonable)
-                    && let Some(cloned)=self.attach_shadow(crate::ShadowRoot{host:target,..config}){
-                    stack.push((shadow,cloned));
+            let mut stack = vec![(id, copy)];
+            while let Some((source, target)) = stack.pop() {
+                if let Some(shadow) = self.shadow_root(source)
+                    && let Some(config) = self.shadow(shadow).copied().filter(|s| s.clonable)
+                    && let Some(cloned) = self.attach_shadow(crate::ShadowRoot {
+                        host: target,
+                        ..config
+                    })
+                {
+                    pairs.push((shadow, cloned));
+                    stack.push((shadow, cloned));
                 }
-                for child in self.children(self.content_target(source)){
-                    let cloned=self.clone_shallow(child);
-                    self.append_from_parser(target,cloned);
-                    stack.push((child,cloned));
+                for child in self.children(self.content_target(source)) {
+                    let cloned = self.clone_shallow(child);
+                    pairs.push((child, cloned));
+                    self.append_from_parser(target, cloned);
+                    stack.push((child, cloned));
                 }
+            }
+            if matches!(self.nodes[copy.0].kind, NodeKind::Document) {
+                self.set_subtree_owner_doc(copy, copy);
             }
         }
         copy
@@ -1324,22 +1819,25 @@ impl Document {
                         system_id: s2,
                     },
                 ) => n1 == n2 && p1 == p2 && s1 == s2,
-                (NodeKind::Text(t1), NodeKind::Text(t2)) => t1 == t2,
-                (NodeKind::Comment(c1), NodeKind::Comment(c2)) => c1 == c2,
+                (NodeKind::Text(t1), NodeKind::Text(t2)) => {
+                    self.is_cdata(na) == self.is_cdata(nb) && t1 == t2
+                }
+                (NodeKind::Comment(c1), NodeKind::Comment(c2)) => {
+                    self.pi_target(na) == self.pi_target(nb) && c1 == c2
+                }
                 (NodeKind::Element(e1), NodeKind::Element(e2)) => {
                     e1.namespace == e2.namespace
                         && e1.namespace_uri == e2.namespace_uri
                         && e1.prefix() == e2.prefix()
                         && e1.local_name() == e2.local_name()
                         && e1.attributes.len() == e2.attributes.len()
-                        && e1
-                            .attributes
-                            .iter()
-                            .all(|(k1, v1)| e2.attributes.iter().any(|(k2, v2)| k1 == k2 && v1 == v2))
-                        && e2
-                            .attributes
-                            .iter()
-                            .all(|(k2, v2)| e1.attributes.iter().any(|(k1, v1)| k1 == k2 && v1 == v2))
+                        && (0..e1.attributes.len()).all(|i1| {
+                            (0..e2.attributes.len()).any(|i2| {
+                                e1.attr_namespace(i1) == e2.attr_namespace(i2)
+                                    && e1.attr_local_name(i1) == e2.attr_local_name(i2)
+                                    && e1.attributes[i1].1 == e2.attributes[i2].1
+                            })
+                        })
                 }
                 _ => false,
             };
@@ -1360,10 +1858,26 @@ impl Document {
 
     fn clone_shallow(&mut self, id: NodeId) -> NodeId {
         let owner = self.nodes[id.0].owner_doc;
+        let is_cdata = self.is_cdata(id);
+        let pi_target = self.pi_target(id).map(str::to_owned);
+        let doc_meta = self.doc_meta.get(&id).cloned();
         let kind = self.nodes[id.0].kind.clone();
         let new_id = match kind {
             NodeKind::Element(el) => self.alloc_element(el.for_clone()),
-            k @ (NodeKind::Text(_) | NodeKind::Comment(_)) => self.alloc_node(k),
+            NodeKind::Text(t) => {
+                if is_cdata {
+                    self.create_cdata_section(&t)
+                } else {
+                    self.create_text(&t)
+                }
+            }
+            NodeKind::Comment(c) => {
+                if let Some(target) = pi_target {
+                    self.create_processing_instruction(&target, &c)
+                } else {
+                    self.create_comment(&c)
+                }
+            }
             NodeKind::Doctype {
                 name,
                 public_id,
@@ -1373,7 +1887,14 @@ impl Document {
                 public_id,
                 system_id,
             }),
-            NodeKind::Document | NodeKind::DocumentFragment => self.create_fragment(),
+            NodeKind::Document => {
+                let d = self.alloc_node(NodeKind::Document);
+                if let Some(meta) = doc_meta {
+                    self.doc_meta.insert(d, meta);
+                }
+                return d;
+            }
+            NodeKind::DocumentFragment => self.create_fragment(),
         };
         self.nodes[new_id.0].owner_doc = owner;
         new_id
@@ -1418,17 +1939,33 @@ impl Document {
                 out.push('>');
             }
             NodeKind::Comment(c) => {
-                out.push_str("<!--");
-                out.push_str(c);
-                out.push_str("-->");
+                if let Some(target) = self.pi_target(node) {
+                    out.push_str("<?");
+                    out.push_str(target);
+                    if !c.is_empty() {
+                        out.push(' ');
+                        out.push_str(c);
+                    }
+                    out.push_str("?>");
+                } else {
+                    out.push_str("<!--");
+                    out.push_str(c);
+                    out.push_str("-->");
+                }
             }
             NodeKind::Text(t) => {
-                for ch in t.chars() {
-                    match ch {
-                        '&' => out.push_str("&amp;"),
-                        '<' => out.push_str("&lt;"),
-                        '>' => out.push_str("&gt;"),
-                        _ => out.push(ch),
+                if self.is_cdata(node) {
+                    out.push_str("<![CDATA[");
+                    out.push_str(t);
+                    out.push_str("]]>");
+                } else {
+                    for ch in t.chars() {
+                        match ch {
+                            '&' => out.push_str("&amp;"),
+                            '<' => out.push_str("&lt;"),
+                            '>' => out.push_str("&gt;"),
+                            _ => out.push(ch),
+                        }
                     }
                 }
             }

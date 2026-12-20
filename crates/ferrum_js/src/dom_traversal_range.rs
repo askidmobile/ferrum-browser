@@ -42,12 +42,24 @@ pub struct RangeState {
 
 fn node_type_bit(doc: &Document, nid: NodeId) -> u32 {
     match &doc.nodes[nid.0].kind {
-        NodeKind::Element(_) => 1 << 0,          // SHOW_ELEMENT (0x01)
-        NodeKind::Text(_) => 1 << 2,             // SHOW_TEXT (0x04)
-        NodeKind::Comment(_) => 1 << 7,          // SHOW_COMMENT (0x80)
-        NodeKind::Document => 1 << 8,            // SHOW_DOCUMENT (0x100)
-        NodeKind::Doctype { .. } => 1 << 9,      // SHOW_DOCUMENT_TYPE (0x200)
-        NodeKind::DocumentFragment => 1 << 10,   // SHOW_DOCUMENT_FRAGMENT (0x400)
+        NodeKind::Element(_) => 1 << 0, // SHOW_ELEMENT (0x01)
+        NodeKind::Text(_) => {
+            if doc.is_cdata(nid) {
+                1 << 3 // SHOW_CDATA_SECTION (0x08)
+            } else {
+                1 << 2 // SHOW_TEXT (0x04)
+            }
+        }
+        NodeKind::Comment(_) => {
+            if doc.pi_target(nid).is_some() {
+                1 << 6 // SHOW_PROCESSING_INSTRUCTION (0x40)
+            } else {
+                1 << 7 // SHOW_COMMENT (0x80)
+            }
+        }
+        NodeKind::Document => 1 << 8,          // SHOW_DOCUMENT (0x100)
+        NodeKind::Doctype { .. } => 1 << 9,    // SHOW_DOCUMENT_TYPE (0x200)
+        NodeKind::DocumentFragment => 1 << 10, // SHOW_DOCUMENT_FRAGMENT (0x400)
     }
 }
 

@@ -87,6 +87,7 @@ impl JsRuntime {
             ModuleType::Unsupported => false,
         };
         if !valid {
+            self.modules.entries[id].fetch_failed = true;
             return Err(self.throw_str("TypeError: expected a matching module MIME type"));
         }
         self.parse_module(id, &String::from_utf8_lossy(bytes))

@@ -16,7 +16,43 @@ fn transfer(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], clone: bool) -> Res
     if !matches!(rt.doc.nodes[owner.0].kind, NodeKind::Document) {
         return Err(rt.throw_str("TypeError: expected Document"));
     }
-    let source = node(rt, args.first().unwrap_or(&JsVal::Undefined))?;
+    let Some(first_arg) = args.first() else {
+        return Err(rt.throw_str("TypeError: 1 argument required"));
+    };
+    if let JsVal::Object(attr_oid) = first_arg
+        && let crate::value::ObjectKind::Attribute(attr_box) = rt.heap[attr_oid.0].kind.clone()
+    {
+        if clone {
+            let mut copy = *attr_box;
+            copy.owner_element = None;
+            copy.owner_doc = owner;
+            let new_attr = rt.alloc_obj(
+                Some(rt.dom_interfaces["Attr"]),
+                crate::value::ObjectKind::Attribute(Box::new(copy)),
+            );
+            return Ok(JsVal::Object(new_attr));
+        } else {
+            let mut data = *attr_box;
+            if let Some(el_id) = data.owner_element {
+                let local = data.local_name().to_owned();
+                if data.namespace_uri.is_some() {
+                    crate::attributes::remove_ns(
+                        rt,
+                        el_id,
+                        data.namespace_uri.as_deref(),
+                        &local,
+                    );
+                } else {
+                    crate::attributes::remove(rt, el_id, &data.name);
+                }
+                data.owner_element = None;
+            }
+            data.owner_doc = owner;
+            rt.heap[attr_oid.0].kind = crate::value::ObjectKind::Attribute(Box::new(data));
+            return Ok(JsVal::Object(*attr_oid));
+        }
+    }
+    let source = node(rt, first_arg)?;
     if rt.doc.shadow(source).is_some() || matches!(rt.doc.nodes[source.0].kind, NodeKind::Document)
     {
         return Err(throw_dom_exception(rt, 9, "NotSupportedError"));
@@ -25,6 +61,10 @@ fn transfer(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], clone: bool) -> Res
         rt.doc
             .clone_node(source, args.get(1).is_some_and(JsVal::to_bool))
     } else {
+        let prev_owner = rt.doc.nodes[source.0].owner_doc;
+        if prev_owner != owner {
+            crate::frames::live::adopt_out_of_mirror(rt, source, owner);
+        }
         if rt.doc.nodes[source.0].parent.is_some() {
             crate::dom_traversal_range::notify_dom_pre_remove(rt, source);
             rt.doc.detach(source);
@@ -33,13 +73,28 @@ fn transfer(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], clone: bool) -> Res
         source
     };
     rt.doc.set_subtree_owner_doc(id, owner);
+    if !clone {
+        crate::attributes::adopt_subtree_attrs(rt, id, owner);
+    }
     if clone {
-        for node_id in std::iter::once(id).chain(rt.doc.descendant_ids(id)) {
+        // HTML §4.12.1 `<script>` cloning steps: copy `already started` from `source` to `copy`.
+        // Only unstarted source scripts (`rt.created_scripts.contains(&src_id)`) remain unstarted!
+        let src_nodes: Vec<NodeId> = std::iter::once(source)
+            .chain(rt.doc.descendant_ids(source))
+            .collect();
+        let dst_nodes: Vec<NodeId> = std::iter::once(id)
+            .chain(rt.doc.descendant_ids(id))
+            .collect();
+        for (src_id, node_id) in src_nodes.into_iter().zip(dst_nodes) {
             if rt.doc.as_element(node_id).is_some_and(|e| {
                 e.namespace == ferrum_html::Namespace::Html && e.tag_name == "script"
             }) {
-                rt.created_scripts.insert(node_id);
-                if rt.doc.get_attribute(node_id, "async").is_none() {
+                if rt.created_scripts.contains(&src_id) {
+                    rt.created_scripts.insert(node_id);
+                }
+                if rt.force_async_scripts.contains(&src_id)
+                    || rt.doc.get_attribute(node_id, "async").is_none()
+                {
                     rt.force_async_scripts.insert(node_id);
                 }
             }

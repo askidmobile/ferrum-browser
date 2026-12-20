@@ -713,7 +713,7 @@ fn message_event_with_ports(
     rt.set_prop_raw(ev, "origin", JsVal::str(origin));
     rt.set_prop_raw(ev, "lastEventId", JsVal::str(""));
     rt.set_prop_raw(ev, "source", JsVal::Null);
-    let ports = rt.alloc_array(port_ids.into_iter().map(JsVal::Object).collect());
+    let ports = rt.alloc_frozen_array(port_ids.into_iter().map(JsVal::Object).collect());
     rt.set_prop_raw(ev, "ports", JsVal::Object(ports));
     events::dispatch(rt, id, ev);
     rt.drain_microtasks();

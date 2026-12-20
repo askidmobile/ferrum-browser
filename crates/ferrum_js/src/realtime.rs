@@ -326,7 +326,7 @@ fn dispatch(rt: &mut JsRuntime, id: ObjId, item: Event) {
             rt.set_prop_raw(ev, "origin", JsVal::str(origin));
             rt.set_prop_raw(ev, "lastEventId", JsVal::str(seq));
             rt.set_prop_raw(ev, "source", JsVal::Null);
-            let ports = rt.alloc_array(Vec::new());
+            let ports = rt.alloc_frozen_array(Vec::new());
             rt.set_prop_raw(ev, "ports", JsVal::Object(ports));
             fire(rt, id, ev);
         }

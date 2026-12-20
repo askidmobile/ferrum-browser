@@ -184,6 +184,7 @@ pub struct FrameState {
     pub pending_child_ops: VecDeque<(NodeId, ChildLocationOp)>,
     mirrors: HashMap<NodeId, live::Mirror>,
     functions: live::Functions,
+    parent_methods: HashMap<u32, (ObjId, Rc<u32>)>,
     embedding: Option<(NodeId, NodeId)>,
     parent: Weak<RefCell<JsRuntime>>,
 }
@@ -191,6 +192,13 @@ pub struct FrameState {
 impl FrameState {
     pub(crate) fn has_mirror(&self, sub: NodeId) -> bool {
         self.mirrors.contains_key(&sub)
+    }
+
+    pub(crate) fn mirror_realms(&self) -> Vec<u16> {
+        self.mirrors
+            .values()
+            .filter_map(|m| m.realm)
+            .collect()
     }
 }
 
@@ -1836,12 +1844,7 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
             rt.iframe_docs.insert(frame, doc);
             doc
         };
-        let doc_val = wrap_sub_document(rt, sub);
-        if let JsVal::Object(doc_obj) = doc_val {
-            rt.set_prop_raw(doc_obj, "defaultView", proxy_val);
-            return Ok(JsVal::Object(doc_obj));
-        }
-        return Ok(doc_val);
+        return Ok(wrap_sub_document(rt, sub));
     }
     if let Some(slot) = rt.heap[target.0].props.get(key.as_str()).cloned() {
         if slot.accessor || slot.configurable {
@@ -1891,6 +1894,17 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
             .map(|e| e.target.clone())
     {
         return Ok(resolve_child_target(rt, &target));
+    }
+    if let Some(mirror_realm) = rt
+        .iframe_docs
+        .get(&frame)
+        .and_then(|&sub| rt.frames.mirrors.get(&sub))
+        .and_then(|m| m.realm)
+    {
+        return rt.with_realm(mirror_realm, |rt| {
+            let g = rt.global_obj;
+            rt.get_prop(&JsVal::Object(g), &key)
+        });
     }
     let global = rt.global_obj;
     let val = rt.get_prop(&JsVal::Object(global), &key)?;
@@ -3314,7 +3328,7 @@ pub fn deliver(rt: &mut JsRuntime, source: Endpoint, msg: Message) {
     rt.set_prop_raw(ev, "source", from);
     rt.set_prop_raw(ev, "origin", JsVal::str(msg.origin));
     rt.set_prop_raw(ev, "data", data);
-    let ports_arr = rt.alloc_array(adopted.into_iter().map(JsVal::Object).collect());
+    let ports_arr = rt.alloc_frozen_array(adopted.into_iter().map(JsVal::Object).collect());
     rt.set_prop_raw(ev, "ports", JsVal::Object(ports_arr));
     rt.set_prop_raw(ev, "isTrusted", JsVal::Bool(true));
     rt.step_budget = rt.task_budget();
@@ -3337,9 +3351,6 @@ pub fn detach(rt: &mut JsRuntime, id: NodeId) {
     rt.frames.name_updates.remove(&id);
     if let Some(sub) = rt.iframe_docs.remove(&id) {
         rt.frames.mirrors.remove(&sub);
-        if let Some(&doc_obj) = rt.dom_wrappers.get(&sub) {
-            rt.set_prop_raw(doc_obj, "defaultView", JsVal::Null);
-        }
     }
     rt.frames.pending_child_ops.retain(|(n, _)| *n != id);
     rt.frames.restricted.remove(&id);
@@ -3356,9 +3367,6 @@ pub fn sync_mirror_url(rt: &mut JsRuntime, id: NodeId, url: &Url) {
 pub fn set_document(rt: &mut JsRuntime, id: NodeId, doc: Option<(&Document, &Url)>) {
     if let Some(sub) = rt.iframe_docs.remove(&id) {
         rt.frames.mirrors.remove(&sub);
-        if let Some(&doc_obj) = rt.dom_wrappers.get(&sub) {
-            rt.set_prop_raw(doc_obj, "defaultView", JsVal::Null);
-        }
     }
     if let Some(&win) = rt.frames.proxies.get(&Endpoint::Child(id)) {
         clear_child_proxy_target(rt, win);

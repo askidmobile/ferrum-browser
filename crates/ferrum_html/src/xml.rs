@@ -7,7 +7,7 @@
 //!   duplicate attribute rejection, and valid XML Name tokens
 //! - Scoped `xmlns` / `xmlns:prefix` namespace resolution (preserving exact case & prefix)
 
-use crate::dom::{Document, NodeId, NodeKind};
+use crate::dom::{DocWrapperKind, Document, NodeId, NodeKind};
 use std::collections::HashMap;
 
 pub fn parse_xml_strict(bytes: &[u8]) -> Result<Document, String> {
@@ -28,10 +28,19 @@ pub fn parse_xml_strict(bytes: &[u8]) -> Result<Document, String> {
         }
     }
 
+    let mut doc = Document::new();
+    let root = doc.root();
+    doc.set_doc_meta(
+        root,
+        "application/xml",
+        "about:blank",
+        false,
+        DocWrapperKind::XmlDocument,
+    );
     let mut parser = XmlParser {
         src: text.as_bytes(),
         pos: 0,
-        doc: Document::new(),
+        doc,
         elem_stack: Vec::new(),
         ns_stack: vec![HashMap::from([(
             Some(String::from("xml")),
@@ -164,7 +173,7 @@ impl<'a> XmlParser<'a> {
                 let body = std::str::from_utf8(&self.src[start..self.pos])
                     .map_err(|e| e.to_string())?;
                 self.pos += 3;
-                let tid = self.doc.create_text(body);
+                let tid = self.doc.create_cdata_section(body);
                 let parent = self.current_parent();
                 self.doc.append_child(parent, tid);
                 return Ok(());
@@ -175,10 +184,30 @@ impl<'a> XmlParser<'a> {
     }
 
     fn parse_pi(&mut self) -> Result<(), String> {
+        let at_start = self.pos == 0;
         self.pos += 2; // `<?`
+        let target = self.read_name()?;
+        let data_start_before_ws = self.pos;
+        self.skip_ws();
+        let had_ws = self.pos > data_start_before_ws;
+        let data_start = self.pos;
         while self.pos < self.src.len() {
             if self.starts_with("?>") {
+                if !had_ws && self.pos != data_start_before_ws {
+                    return Err(String::from("Missing whitespace after PI target"));
+                }
+                let data = std::str::from_utf8(&self.src[data_start..self.pos])
+                    .map_err(|e| e.to_string())?;
                 self.pos += 2;
+                if target.eq_ignore_ascii_case("xml") {
+                    if !at_start {
+                        return Err(String::from("XML declaration allowed only at start of document"));
+                    }
+                } else {
+                    let pid = self.doc.create_processing_instruction(&target, data);
+                    let parent = self.current_parent();
+                    self.doc.append_child(parent, pid);
+                }
                 return Ok(());
             }
             self.pos += 1;
@@ -340,7 +369,31 @@ impl<'a> XmlParser<'a> {
             }
         }
 
+        let mut attr_ns: Vec<Option<String>> = Vec::new();
+        let mut any_attr_ns = false;
+        for (k, _) in &raw_attrs {
+            let ns = if k == "xmlns" || k.starts_with("xmlns:") {
+                any_attr_ns = true;
+                Some(String::from("http://www.w3.org/2000/xmlns/"))
+            } else if let Some((pfx, local)) = k.split_once(':') {
+                if pfx.is_empty() || local.is_empty() || local.contains(':') {
+                    return Err(format!("Invalid attribute QName '{k}'"));
+                }
+                let Some(uri) = self.resolve_ns(Some(pfx)) else {
+                    return Err(format!("Unbound XML attribute namespace prefix '{pfx}'"));
+                };
+                any_attr_ns = true;
+                Some(uri)
+            } else {
+                None
+            };
+            attr_ns.push(ns);
+        }
+
         let elem_id = self.doc.create_element_ns(ns_uri.as_deref(), &qname, raw_attrs);
+        if any_attr_ns && let Some(el) = self.doc.as_element_mut(elem_id) {
+            el.attr_ns = attr_ns;
+        }
         let parent = self.current_parent();
         self.doc.append_child(parent, elem_id);
 

@@ -605,7 +605,7 @@ pub enum ObjectKind {
     PerformanceObserver(Box<crate::performance::Listener>),
     PerformanceList(Vec<crate::performance::Entry>),
     LayoutObserver(Box<crate::observers::Observer>),
-    Attribute(Box<(Option<NodeId>, String, String)>),
+    Attribute(Box<AttrData>),
     CssRuleList(NodeId),
     CssStyleSheet(NodeId),
     ImageData,
@@ -635,6 +635,35 @@ pub enum ObjectKind {
 impl std::fmt::Debug for ObjectKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "ObjectKind")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AttrData {
+    pub owner_element: Option<NodeId>,
+    pub owner_doc: NodeId,
+    pub namespace_uri: Option<String>,
+    pub name: String,
+    pub value: String,
+}
+
+impl AttrData {
+    #[inline]
+    pub fn prefix(&self) -> Option<&str> {
+        if self.namespace_uri.is_some() {
+            self.name.split_once(':').map(|(p, _)| p)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn local_name(&self) -> &str {
+        if self.namespace_uri.is_some() {
+            self.name.split_once(':').map_or(&self.name, |(_, l)| l)
+        } else {
+            &self.name
+        }
     }
 }
 

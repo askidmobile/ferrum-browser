@@ -2013,7 +2013,7 @@ fn detach_realm_by_id(rt: &mut JsRuntime, realm: RealmId, frame: Option<NodeId>)
             entry.val = JsVal::Null;
         }
     }
-    rt.set_prop_raw(doc_obj, "defaultView", JsVal::Null);
+    let _ = doc_obj;
     // Cancel pending timers, rAF, idle, pointer capture, resize, and history tasks belonging to the discarded context.
     rt.release_disconnected_pointer_captures();
     rt.discard_realm_tasks(realm);
@@ -2469,12 +2469,11 @@ fn create_child_realm_named(
         _ => ObjId::new(0),
     };
     if doc_obj.0 != 0 {
-        rt.set_prop_raw(doc_obj, "defaultView", JsVal::Object(global_obj));
         if initial_html.is_some() {
             rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
         } else {
             // HTML §7.5.2: the initial `about:blank` document is always in no-quirks mode.
-            rt.set_prop_raw(doc_obj, "compatMode", JsVal::str("CSS1Compat"));
+            rt.set_hidden(doc_obj, "@@no_quirks_blank", JsVal::Bool(true));
         }
     }
 
@@ -2500,6 +2499,121 @@ fn create_child_realm_named(
 
     rt.switch_realm(saved_realm);
     Some(new_id)
+}
+
+/// Allocates an inactive (`active: false`, `scripts_allowed: false`) intrinsic realm
+/// associated with a mirrored same-origin child `Tab` document `sub_doc` so DOM wrappers,
+/// constructors (`win.Element`, `win.Document`, `win.TypeError`, `win.DOMException`),
+/// and WebIDL exceptions belong to a distinct per-frame realm matching `win.*`.
+pub(crate) fn create_mirror_realm(
+    rt: &mut JsRuntime,
+    sub_doc: NodeId,
+    url: &Url,
+) -> Option<RealmId> {
+    if ferrum_platform::stack_is_low() {
+        return None;
+    }
+    let new_id = if let Some(id) = rt.realms.free_ids.pop() {
+        id
+    } else {
+        if rt.realms.slots.len() >= 128 {
+            return None;
+        }
+        let id = rt.realms.slots.len() as RealmId;
+        rt.realms.slots.push(None);
+        id
+    };
+    let initial_vp = rt.viewport_size;
+    let initial_doc_gen = rt.doc.tree_mutation_generation(sub_doc);
+    rt.realms.slots[new_id as usize] = Some(RealmSlot {
+        meta: RealmMeta {
+            global_obj: ObjId::new(0),
+            global_env: EnvId(0),
+            location: ObjId::new(0),
+            document_root: sub_doc,
+            document_obj: ObjId::new(0),
+            frame_node: None,
+            parent_realm: Some(0),
+            depth: 1,
+            active: false,
+            scripts_allowed: false,
+            dcl_completed: true,
+            load_completed: true,
+            initial_doc_gen,
+            viewport_size: initial_vp,
+            content_size: (0.0, 0.0),
+            layout_version: None,
+            layout_nodes: Vec::new(),
+            layout_tree: None,
+            live_to_mirror: HashMap::new(),
+            mirror_to_live: HashMap::new(),
+            mirror_doc: None,
+            mirror_styles: None,
+            mirror_svg_sprites: None,
+            external_stylesheets: Vec::new(),
+            doc_url: url.to_string(),
+            pending_parser_scripts: VecDeque::new(),
+            written_insert_pos: 0,
+            awaiting_script: None,
+            executing_awaited_script: false,
+            pending_async_scripts: HashSet::new(),
+            pending_remote_frames: HashSet::new(),
+            pending_in_heap_children: HashSet::new(),
+            awaiting_mirror_resources: false,
+            mirror_resources_checked: false,
+            awaiting_mirror_styles: false,
+            mirror_styles_settled: false,
+            style_barrier_gen: 0,
+            settled_mirror_styles: HashSet::new(),
+            autofocus_applied: false,
+            fired_mirror_links: HashMap::new(),
+            defer_finish_frame: None,
+        },
+        saved: Some(Box::new(RealmIntrinsics::empty(
+            url.clone(),
+            initial_vp,
+            None,
+        ))),
+    });
+    rt.realms.by_doc.insert(sub_doc, new_id);
+
+    let saved_realm = rt.realms.current;
+    rt.call_depth += 1;
+    rt.switch_realm(new_id);
+    rt.init_realm_intrinsics();
+
+    let global_obj = rt.global_obj;
+    let global_env = rt.global_env;
+    let location = rt.location;
+    let doc_obj = match wrap_dom_node(rt, sub_doc) {
+        JsVal::Object(id) => id,
+        _ => ObjId::new(0),
+    };
+    if doc_obj.0 != 0 {
+        rt.heap[doc_obj.0].proto = Some(crate::interfaces::prototype_for(rt, sub_doc));
+    }
+    if let Some(Some(slot)) = rt.realms.slots.get_mut(new_id as usize) {
+        slot.meta.global_obj = global_obj;
+        slot.meta.global_env = global_env;
+        slot.meta.location = location;
+        slot.meta.document_obj = doc_obj;
+    }
+    rt.realms.global_by_obj.insert(global_obj, new_id);
+    rt.realms.location_by_obj.insert(location, new_id);
+    rt.call_depth -= 1;
+    rt.switch_realm(saved_realm);
+    Some(new_id)
+}
+
+pub(crate) fn update_mirror_realm_url(rt: &mut JsRuntime, realm: RealmId, url: &Url) {
+    if realm == 0 {
+        return;
+    }
+    if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) {
+        slot.meta.doc_url = url.to_string();
+    }
+    rt.realms
+        .set_document_base_url_for(realm, url.clone(), &mut rt.document_base_url);
 }
 
 /// Connects blank (`about:blank` / empty `src`), nested `srcdoc`, and tracks
@@ -3980,24 +4094,26 @@ pub(crate) fn run_parsed_subdoc_scripts(
             Some("script") => {}
             _ => continue,
         }
-        let (kind, has_nomodule, src, is_async, is_defer) = {
+        let (block_kind, has_nomodule, src, is_async, is_defer) = {
             let Some(el) = rt.doc.as_element(sid) else {
                 continue;
             };
-            let kind = el.get_attr("type").unwrap_or("").trim().to_ascii_lowercase();
             (
-                kind,
+                crate::web_apis::classify_script_element(el),
                 el.get_attr("nomodule").is_some(),
-                el.get_attr("src").map(str::to_owned),
+                crate::web_apis::script_source_attr(el).map(str::to_owned),
                 el.get_attr("async").is_some(),
                 el.get_attr("defer").is_some(),
             )
         };
-        if kind == "importmap" {
+        if block_kind == crate::web_apis::ScriptBlockKind::DataBlock {
+            continue;
+        }
+        if block_kind == crate::web_apis::ScriptBlockKind::ImportMap {
             if src.is_none() {
-                let code = rt.doc.text_content(sid);
+                let code = rt.doc.child_text_content(sid);
                 let nonce = rt.doc.get_attribute(sid, "nonce");
-                if !code.trim().is_empty() {
+                if !code.is_empty() {
                     rt.with_realm(realm, |rt| {
                         if rt
                             .csp
@@ -4011,7 +4127,7 @@ pub(crate) fn run_parsed_subdoc_scripts(
             }
             continue;
         }
-        if kind == "module" {
+        if block_kind == crate::web_apis::ScriptBlockKind::Module {
             let base = rt.with_realm(realm, |rt| rt.document_base_url.clone());
             let ext_opt = match src {
                 Some(raw) => {
@@ -4027,14 +4143,16 @@ pub(crate) fn run_parsed_subdoc_scripts(
                 None => None,
             };
             let inline_code = if ext_opt.is_none() {
-                let code = rt.doc.text_content(sid);
-                if code.trim().is_empty() {
+                let code = rt.doc.child_text_content(sid);
+                if code.is_empty() {
+                    rt.created_scripts.insert(sid);
                     continue;
                 }
                 code
             } else {
                 String::new()
             };
+            rt.record_script_prepared(sid);
             let queued = rt.with_realm(realm, |rt| {
                 rt.queue_module_inner(sid, ext_opt, &inline_code, !is_async, true)
             });
@@ -4047,8 +4165,12 @@ pub(crate) fn run_parsed_subdoc_scripts(
             }
             continue;
         }
-        let skip = has_nomodule || !(kind.is_empty() || crate::vm::javascript_mime(&kind));
-        if skip {
+        if src.is_none() && rt.doc.child_text_content(sid).is_empty() {
+            rt.created_scripts.insert(sid);
+            continue;
+        }
+        rt.record_script_prepared(sid);
+        if has_nomodule {
             continue;
         }
         if let Some(src) = src {
@@ -4213,8 +4335,11 @@ fn advance_child_parser_scripts(rt: &mut JsRuntime, realm: RealmId) -> bool {
         };
         match item {
             ChildParserScript::Inline(sid) => {
-                let code = rt.doc.text_content(sid);
-                if code.trim().is_empty() {
+                if !rt.script_can_execute_in_current_doc(sid) {
+                    continue;
+                }
+                let code = rt.doc.child_text_content(sid);
+                if code.is_empty() {
                     continue;
                 }
                 let nonce = rt.doc.get_attribute(sid, "nonce");
@@ -4229,9 +4354,9 @@ fn advance_child_parser_scripts(rt: &mut JsRuntime, realm: RealmId) -> bool {
                     {
                         return;
                     }
-                    let prev = rt.current_script.replace(sid);
+                    let saved = rt.push_current_script(Some(sid));
                     let _ = rt.eval_script(&code);
-                    rt.current_script = prev;
+                    rt.pop_current_script(saved);
                     rt.clear_write_cursor(sid);
                 });
                 if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) {
@@ -4352,7 +4477,11 @@ pub(crate) fn tick_deferred_modules(rt: &mut JsRuntime) -> bool {
 /// Resumes a child realm's deferred parser/async script queue and completes
 /// the child document lifecycle once all blocking, defer, and async scripts finish.
 pub(crate) fn on_child_external_script_done(rt: &mut JsRuntime, nid: NodeId) {
-    let owner_doc = rt.doc.nodes[nid.0].owner_doc;
+    let owner_doc = rt
+        .script_prep_docs
+        .get(&nid)
+        .copied()
+        .unwrap_or_else(|| rt.doc.nodes[nid.0].owner_doc);
     if owner_doc == rt.doc.root() {
         return;
     }
@@ -4502,7 +4631,7 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
             rt.set_prop_raw(ev, "source", from_win);
             rt.set_prop_raw(ev, "origin", JsVal::str(msg.origin));
             rt.set_prop_raw(ev, "data", data);
-            let ports_arr = rt.alloc_array(adopted.into_iter().map(JsVal::Object).collect());
+            let ports_arr = rt.alloc_frozen_array(adopted.into_iter().map(JsVal::Object).collect());
             rt.set_prop_raw(ev, "ports", JsVal::Object(ports_arr));
             rt.set_prop_raw(ev, "isTrusted", JsVal::Bool(true));
             rt.step_budget = rt.task_budget();

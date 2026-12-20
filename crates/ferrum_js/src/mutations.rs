@@ -78,9 +78,16 @@ fn take(rt: &mut JsRuntime, id: ObjId) -> JsVal {
         let mut added = Vec::new();
         let mut removed = Vec::new();
         let mut name = JsVal::Null;
+        let mut attr_ns = JsVal::Null;
         let ty = match record.change.as_ref() {
-            Change::Attribute(key) => {
-                name = JsVal::str(key);
+            Change::Attribute {
+                local_name,
+                namespace,
+            } => {
+                name = JsVal::str(local_name);
+                if let Some(ns) = namespace {
+                    attr_ns = JsVal::str(ns);
+                }
                 "attributes"
             }
             Change::Data => "characterData",
@@ -103,7 +110,7 @@ fn take(rt: &mut JsRuntime, id: ObjId) -> JsVal {
             ("target", target),
             ("type", JsVal::str(ty)),
             ("attributeName", name),
-            ("attributeNamespace", JsVal::Null),
+            ("attributeNamespace", attr_ns),
             ("previousSibling", prev),
             ("nextSibling", next),
             (
