@@ -179,13 +179,13 @@ impl JsRuntime {
         let mut base = HashMap::new();
         let mut tracks = Vec::new();
         let mut excluded = HashSet::new();
+        let mut visible = HashSet::new();
         for &id in &self.animations.active {
             let Some(a) = animation(self, id) else { continue };
             let Some(e) = effect(self, a.effect) else { continue };
             let Some(target) = e.target else { continue };
             let Some(style) = self.animations.underlying.get(&target) else { continue };
-            if self.animations.culled.contains(&id)
-                || a.status != Status::Playing || a.rate == 0.
+            if a.status != Status::Playing || a.rate == 0.
                 || e.timing.end().is_finite() || e.timing.sample(a.time(now)).is_none()
                 || e.transition.is_some() || e.pseudo != PseudoTarget::None
                 || e.frames.is_empty() || e.frames.len() > 64
@@ -199,6 +199,9 @@ impl JsRuntime {
             if tracks.len() >= 64 {
                 return None;
             }
+            if !self.animations.culled.contains(&id) {
+                visible.insert(target);
+            }
             base.insert(target, style.clone());
             tracks.push((MirroredAnimation {
                 target,
@@ -209,8 +212,15 @@ impl JsRuntime {
                 progress: 0.,
             }, e.timing.clone(), a.time(now), a.rate));
         }
-        tracks.retain(|(t, ..)| !excluded.contains(&t.target));
-        base.retain(|id, _| !excluded.contains(id));
+        // Culling is evaluated at one instant. A loader may cross-fade
+        // several rotating layers. A transform invisible now must still be
+        // sampled when the opacity track on it or its parent reveals it.
+        visible.retain(|id| !excluded.contains(id));
+        base.retain(|id, _| {
+            !excluded.contains(id) && (visible.contains(id)
+                || self.doc.ancestors(*id).iter().any(|parent| visible.contains(parent)))
+        });
+        tracks.retain(|(t, ..)| base.contains_key(&t.target));
         (!tracks.is_empty()).then_some(CompositorAnimations {
             origin, viewport: self.viewport_size, base, tracks,
         })

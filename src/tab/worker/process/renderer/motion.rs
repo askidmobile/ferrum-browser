@@ -490,6 +490,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn temporarily_transparent_rotating_layer_reappears_without_js() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 400., 240.);
+        tab.install_html_document(url, r#"<!doctype html>
+          <style>
+            body { margin:0; background:white }
+            #layer { position:absolute; left:90px; top:90px; width:32px; height:32px;
+                     background:black; animation: fade 10s linear infinite, turn 10s linear infinite }
+            @keyframes fade { 0%,40% { opacity:0 } 50%,100% { opacity:1 } }
+            @keyframes turn { from { transform: rotate(0deg) } to { transform: rotate(360deg) } }
+          </style><div id=layer></div>"#.into(), None, None, &mut storage);
+        let mut painter = Painter::new(400, 240);
+        let mut fonts = FontSystem::new();
+        let rect = Rect {
+            x: 0.,
+            y: 0.,
+            width: 400.,
+            height: 240.,
+        };
+        for _ in 0..2 {
+            tab.tick(&mut storage);
+            tab.paint(&mut painter, &mut fonts, rect, false);
+        }
+        let frame = Frame::from_owned(400, 240, painter.pixels, 4);
+        let mut scene = Scene::capture(&tab, &frame, None).expect("opacity track");
+        assert!(scene.validate(&mut fonts));
+        assert_eq!(scene.painter.pixels[106 * 400 + 106] & 255, 255);
+        assert!(scene.advance(&mut fonts, Instant::now() + Duration::from_secs(6)));
+        assert_eq!(scene.painter.pixels[106 * 400 + 106] & 255, 0);
+    }
+
+    #[test]
     fn committed_transform_is_paintable_without_the_runtime() {
         let mut storage = BrowserStorage::in_memory();
         let url = Url::parse("about:blank").unwrap();
