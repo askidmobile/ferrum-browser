@@ -542,6 +542,7 @@ impl BrowserApp {
         target_sandbox: Option<ferrum_js::PopupSandbox>,
         initiator_url: Option<&Url>,
         explicit_base_url: Option<&Url>,
+        explicit_origin: Option<&str>,
     ) -> Option<crate::tab::BlankCreator> {
         if target_url.scheme != "about"
             || target_url.opaque.as_deref() != Some("blank")
@@ -549,9 +550,14 @@ impl BrowserApp {
         {
             return None;
         }
-        let origin = initiator_url
-            .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
-            .map(Url::web_origin);
+        let origin = explicit_origin
+            .filter(|o| !o.is_empty() && *o != "null")
+            .map(str::to_owned)
+            .or_else(|| {
+                initiator_url
+                    .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+                    .map(Url::web_origin)
+            });
         let base_url = explicit_base_url
             .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
             .cloned()
@@ -609,12 +615,14 @@ impl BrowserApp {
                 }
                 if request.navigate_if_reused {
                     let req_creator_base = request.creator_base_url.clone();
+                    let req_creator_origin = request.creator_origin.clone();
                     let http_req = request.into_http_request();
                     let blank_creator = Self::blank_creator_for_navigation(
                         &http_req.url,
                         self.tabs[idx].popup_sandbox,
                         http_req.initiator_url.as_ref(),
                         req_creator_base.as_ref(),
+                        req_creator_origin.as_deref(),
                     );
                     self.tabs[idx].send_request_with_blank_creator(
                         http_req,
@@ -649,6 +657,7 @@ impl BrowserApp {
         let window_name = request.window_name.clone();
         let sandbox = request.sandbox;
         let req_creator_base = request.creator_base_url.clone();
+        let req_creator_origin = request.creator_origin.clone();
         let http_req = request.into_http_request();
         let vp = self.chrome_layout.webpage_viewport;
         let width = vp.width + crate::ui::scrollbar_gutter(&self.cur_tab().url)
@@ -657,31 +666,20 @@ impl BrowserApp {
             .zip(popup_id)
             .map(|((opener_tab_id, opener_nav_gen), pid)| (opener_tab_id, opener_nav_gen, pid));
         let has_named_link = tab_opener.is_some() || window_name.is_some();
-        let is_initial_blank = tab_opener.is_some()
-            && sandbox.is_none_or(|sb| sb.allow_same_origin)
-            && http_req.url.scheme == "about"
-            && http_req.url.opaque.as_deref() == Some("blank");
-        let creator_origin = if is_initial_blank {
-            http_req
-                .initiator_url
-                .as_ref()
-                .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
-                .map(Url::web_origin)
+        let initial_blank = if tab_opener.is_some() {
+            Self::blank_creator_for_navigation(
+                &http_req.url,
+                sandbox,
+                http_req.initiator_url.as_ref(),
+                req_creator_base.as_ref(),
+                req_creator_origin.as_deref(),
+            )
         } else {
             None
         };
-        let creator_base_url = if is_initial_blank {
-            req_creator_base
-                .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
-                .or_else(|| {
-                    http_req
-                        .initiator_url
-                        .as_ref()
-                        .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
-                        .cloned()
-                })
-        } else {
-            None
+        let (creator_base_url, creator_origin) = match initial_blank {
+            Some(bc) => (bc.base_url, bc.origin),
+            None => (None, None),
         };
         let popup_init = crate::tab::TabPopupInit {
             opener: tab_opener,
@@ -836,6 +834,7 @@ impl BrowserApp {
                 initiator_url,
                 referrer_policy,
                 creator_base_url,
+                creator_origin,
             ) => {
                 if let Some(tab) = self
                     .tabs
@@ -847,6 +846,7 @@ impl BrowserApp {
                         tab.popup_sandbox,
                         initiator_url.as_ref(),
                         creator_base_url.as_ref(),
+                        creator_origin.as_deref(),
                     );
                     let mut req = ferrum_net::HttpRequest::get(url);
                     req.initiator_url = initiator_url;
@@ -1079,7 +1079,18 @@ impl BrowserApp {
             }
         }
         for tab in &mut self.tabs {
-            tab.popup_aliases.retain(|&(oid, _, _)| oid != removed.id);
+            let mut removed_aliases = Vec::new();
+            tab.popup_aliases.retain(|&(oid, ogen, pid)| {
+                if oid == removed.id {
+                    removed_aliases.push((oid, ogen, pid));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (oid, ogen, pid) in removed_aliases {
+                tab.notify_opener_closed(oid, ogen, pid);
+            }
             if tab.named_opener.is_some_and(|(oid, _)| oid == removed.id) {
                 tab.named_opener = None;
             }

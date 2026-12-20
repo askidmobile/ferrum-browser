@@ -2075,9 +2075,13 @@ impl Tab {
                                     if self.frames.context.is_none() && !allows_top_uncond {
                                         rt.consume_user_activation();
                                     }
+                                    let is_blank = nav.url.scheme == "about"
+                                        && nav.url.opaque.as_deref() == Some("blank");
                                     js.pending_navigation = Some(nav.url.to_string());
                                     js.pending_navigation_referrer_policy = nav.referrer_policy;
                                     js.pending_navigation_creator_base = nav.creator_base_url;
+                                    js.pending_navigation_creator_origin = nav.creator_origin;
+                                    js.pending_navigation_explicit_blank = is_blank;
                                     js.replace_navigation = nav.replace;
                                 }
                             }
@@ -2087,9 +2091,13 @@ impl Tab {
                                         if !allows_top_uncond {
                                             rt.consume_user_activation();
                                         }
+                                        let is_blank = nav.url.scheme == "about"
+                                            && nav.url.opaque.as_deref() == Some("blank");
                                         js.pending_navigation = Some(nav.url.to_string());
                                         js.pending_navigation_referrer_policy = nav.referrer_policy;
                                         js.pending_navigation_creator_base = nav.creator_base_url;
+                                        js.pending_navigation_creator_origin = nav.creator_origin;
+                                        js.pending_navigation_explicit_blank = is_blank;
                                         js.replace_navigation = nav.replace;
                                     } else {
                                         js.frames.nav_outbox.push_back(nav);
@@ -4176,6 +4184,7 @@ impl Tab {
                             allow_create: true,
                             navigate_if_reused: true,
                             creator_base_url: None,
+                            creator_origin: None,
                         });
                     }
                     if button == MouseButton::Left
@@ -4282,6 +4291,7 @@ impl Tab {
                                         allow_create: true,
                                         navigate_if_reused: true,
                                         creator_base_url: None,
+                                        creator_origin: None,
                                     });
                                 }
                             } else if target_str.eq_ignore_ascii_case("_blank") || is_named_target {
@@ -4322,6 +4332,7 @@ impl Tab {
                                             allow_create: true,
                                             navigate_if_reused: true,
                                             creator_base_url: None,
+                                            creator_origin: None,
                                         });
                                     }
                                 }

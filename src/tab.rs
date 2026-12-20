@@ -1368,6 +1368,7 @@ impl Tab {
             allow_create: true,
             navigate_if_reused: true,
             creator_base_url: None,
+            creator_origin: None,
         }
     }
 
@@ -1391,7 +1392,7 @@ impl Tab {
             if let ferrum_js::PopupOp::Close(pid) = op {
                 self.owned_popup_ids.retain(|&id| id != pid);
             }
-            if let ferrum_js::PopupOp::Navigate(_, _, _, _, ref mut rp, _) = op {
+            if let ferrum_js::PopupOp::Navigate(_, _, _, _, ref mut rp, _, _) = op {
                 rp.get_or_insert(doc_ref_pol);
             }
             let _ = ferrum_js::enqueue_tagged_popup_op(
@@ -2230,9 +2231,10 @@ impl Tab {
                     request: req,
                     push: push_history,
                     window_name: self.window_name.clone(),
-                    creator_base_url: is_about_blank
-                        .then(|| self.creator_base_url.clone())
-                        .flatten(),
+                    blank_creator: is_about_blank.then(|| BlankCreator {
+                        base_url: self.creator_base_url.clone(),
+                        origin: self.creator_origin.clone(),
+                    }),
                 };
                 let _ = renderer.peer.request::<bool>(ferrum_platform::ipc::Service::Begin, &begin);
                 return;
@@ -4891,6 +4893,8 @@ impl Tab {
         let mut js_nav: Option<String> = None;
         let mut js_nav_ref_pol: Option<ferrum_net::ReferrerPolicy> = None;
         let mut js_nav_creator_base: Option<Url> = None;
+        let mut js_nav_creator_origin: Option<String> = None;
+        let mut js_nav_explicit_blank = false;
         let mut form_request = None;
         let mut js_reload = false;
         let mut js_replace = false;
@@ -5063,6 +5067,8 @@ impl Tab {
             js_nav = js.pending_navigation.take();
             js_nav_ref_pol = js.pending_navigation_referrer_policy.take();
             js_nav_creator_base = js.pending_navigation_creator_base.take();
+            js_nav_creator_origin = js.pending_navigation_creator_origin.take();
+            js_nav_explicit_blank = std::mem::take(&mut js.pending_navigation_explicit_blank);
             form_request = js.pending_form.take();
             js_replace = std::mem::take(&mut js.replace_navigation);
             if js.pending_reload {
@@ -5151,27 +5157,41 @@ impl Tab {
                     let blank_creator = if is_blank
                         && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin)
                     {
-                        let origin = if matches!(self.url.scheme.as_str(), "http" | "https") {
-                            Some(self.url.web_origin())
-                        } else if self.url.scheme == "about"
-                            && self.url.opaque.as_deref() == Some("blank")
-                        {
-                            self.creator_origin.clone()
-                        } else {
-                            None
-                        };
-                        let base_url = js_nav_creator_base
-                            .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
-                            .or_else(|| {
-                                matches!(self.resolve_base_url.scheme.as_str(), "http" | "https")
-                                    .then(|| self.resolve_base_url.clone())
-                            })
-                            .or_else(|| {
-                                matches!(self.url.scheme.as_str(), "http" | "https")
-                                    .then(|| self.url.clone())
+                        if js_nav_explicit_blank {
+                            let origin = js_nav_creator_origin
+                                .filter(|o| !o.is_empty() && o != "null");
+                            let base_url = origin.as_ref().and_then(|_| {
+                                js_nav_creator_base
+                                    .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
                             });
-                        (origin.is_some() || base_url.is_some())
-                            .then_some(BlankCreator { base_url, origin })
+                            (origin.is_some() || base_url.is_some())
+                                .then_some(BlankCreator { base_url, origin })
+                        } else {
+                            let origin = if matches!(self.url.scheme.as_str(), "http" | "https") {
+                                Some(self.url.web_origin())
+                            } else if self.url.scheme == "about"
+                                && self.url.opaque.as_deref() == Some("blank")
+                            {
+                                self.creator_origin.clone()
+                            } else {
+                                None
+                            };
+                            let base_url = js_nav_creator_base
+                                .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+                                .or_else(|| {
+                                    matches!(
+                                        self.resolve_base_url.scheme.as_str(),
+                                        "http" | "https"
+                                    )
+                                    .then(|| self.resolve_base_url.clone())
+                                })
+                                .or_else(|| {
+                                    matches!(self.url.scheme.as_str(), "http" | "https")
+                                        .then(|| self.url.clone())
+                                });
+                            (origin.is_some() || base_url.is_some())
+                                .then_some(BlankCreator { base_url, origin })
+                        }
                     } else {
                         None
                     };

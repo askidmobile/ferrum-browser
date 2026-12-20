@@ -449,6 +449,7 @@ pub fn submit(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>, fire:
                 allow_create: true,
                 navigate_if_reused: true,
                 creator_base_url: None,
+                creator_origin: None,
             });
         }
         return;

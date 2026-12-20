@@ -111,6 +111,9 @@ pub struct OpenTabRequest {
     /// Creator document's effective base URL (including `<base href>` / `pushState`)
     /// inherited as the fallback base URL of an unsandboxed initial `about:blank` popup.
     pub creator_base_url: Option<Url>,
+    /// Creator document's serialized effective web origin inherited by an unsandboxed
+    /// `about:blank` popup (including when opened from another inherited-origin blank document).
+    pub creator_origin: Option<String>,
 }
 
 impl OpenTabRequest {
@@ -126,6 +129,7 @@ impl OpenTabRequest {
             allow_create: true,
             navigate_if_reused: true,
             creator_base_url: None,
+            creator_origin: None,
         }
     }
 
@@ -147,7 +151,8 @@ wire_fields!(OpenTabRequest {
     sandbox,
     allow_create,
     navigate_if_reused,
-    creator_base_url
+    creator_base_url,
+    creator_origin
 });
 
 /// Sender browsing-context identity carried with a host-routed popup `MessageEvent`.
@@ -174,7 +179,7 @@ wire_enum!(PopupSource {
 /// Host-routed control operation issued against an opened popup window handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupOp {
-    /// Navigate an existing opened popup tab (`popup_id, url, replace, initiator_url, referrer_policy, creator_base_url`).
+    /// Navigate an existing opened popup tab (`popup_id, url, replace, initiator_url, referrer_policy, creator_base_url, creator_origin`).
     Navigate(
         u64,
         Url,
@@ -182,6 +187,7 @@ pub enum PopupOp {
         Option<Url>,
         Option<ReferrerPolicy>,
         Option<Url>,
+        Option<String>,
     ),
     /// Close the opened popup tab (`popup_id`).
     Close(u64),
@@ -194,7 +200,7 @@ pub enum PopupOp {
 }
 
 wire_enum!(PopupOp {
-    0 => Navigate(popup_id, url, replace, initiator_url, referrer_policy, creator_base_url),
+    0 => Navigate(popup_id, url, replace, initiator_url, referrer_policy, creator_base_url, creator_origin),
     1 => Close(popup_id),
     2 => Focus(popup_id),
     3 => PostMessage(popup_id, sender_realm, payload, source_origin, target_origin),

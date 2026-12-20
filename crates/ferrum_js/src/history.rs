@@ -73,6 +73,8 @@ impl JsRuntime {
             rt.pending_navigation = None;
             rt.pending_navigation_referrer_policy = None;
             rt.pending_navigation_creator_base = None;
+            rt.pending_navigation_creator_origin = None;
+            rt.pending_navigation_explicit_blank = false;
             rt.replace_navigation = false;
             let frag_scroll = target.fragment.clone().unwrap_or_default();
             if target == rt.base_url {

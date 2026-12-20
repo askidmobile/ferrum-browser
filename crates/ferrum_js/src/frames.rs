@@ -118,6 +118,7 @@ pub struct RemoteNav {
     pub replace: bool,
     pub referrer_policy: Option<ferrum_net::ReferrerPolicy>,
     pub creator_base_url: Option<Url>,
+    pub creator_origin: Option<String>,
     pub user_activation: bool,
 }
 
@@ -733,12 +734,27 @@ fn schedule_remote_navigation(
     }
     match ep {
         Endpoint::Local => {
+            let is_blank = resolved.scheme == "about" && resolved.opaque.as_deref() == Some("blank");
+            let opaque = crate::realms::effective_popup_sandbox(rt, rt.realms.caller)
+                .is_some_and(|sb| !sb.allow_same_origin);
+            let (creator_base, creator_origin) = if is_blank && !opaque {
+                let caller_base = rt
+                    .realms
+                    .document_base_url_for(rt.realms.caller, &rt.document_base_url)
+                    .clone();
+                let origin = rt.with_realm(rt.realms.caller, |rt| origin_string(rt));
+                (
+                    matches!(caller_base.scheme.as_str(), "http" | "https").then_some(caller_base),
+                    (!origin.is_empty() && origin != "null").then_some(origin),
+                )
+            } else {
+                (None, None)
+            };
             rt.pending_navigation = Some(resolved.to_string());
             rt.pending_navigation_referrer_policy = None;
-            rt.pending_navigation_creator_base = (resolved.scheme == "about"
-                && resolved.opaque.as_deref() == Some("blank")
-                && matches!(rt.document_base_url.scheme.as_str(), "http" | "https"))
-            .then(|| rt.document_base_url.clone());
+            rt.pending_navigation_creator_base = creator_base;
+            rt.pending_navigation_creator_origin = creator_origin;
+            rt.pending_navigation_explicit_blank = is_blank;
             rt.replace_navigation = replace;
         }
         Endpoint::Child(frame) => {
@@ -750,16 +766,31 @@ fn schedule_remote_navigation(
         | Endpoint::TopChild(_)
         | Endpoint::RemotePath(_) => {
             if rt.frames.nav_outbox.len() < 64 {
-                let creator_base_url = (resolved.scheme == "about"
-                    && resolved.opaque.as_deref() == Some("blank")
-                    && matches!(rt.document_base_url.scheme.as_str(), "http" | "https"))
-                .then(|| rt.document_base_url.clone());
+                let is_blank =
+                    resolved.scheme == "about" && resolved.opaque.as_deref() == Some("blank");
+                let opaque = crate::realms::effective_popup_sandbox(rt, rt.realms.caller)
+                    .is_some_and(|sb| !sb.allow_same_origin);
+                let (creator_base_url, creator_origin) = if is_blank && !opaque {
+                    let caller_base = rt
+                        .realms
+                        .document_base_url_for(rt.realms.caller, &rt.document_base_url)
+                        .clone();
+                    let origin = rt.with_realm(rt.realms.caller, |rt| origin_string(rt));
+                    (
+                        matches!(caller_base.scheme.as_str(), "http" | "https")
+                            .then_some(caller_base),
+                        (!origin.is_empty() && origin != "null").then_some(origin),
+                    )
+                } else {
+                    (None, None)
+                };
                 rt.frames.nav_outbox.push_back(RemoteNav {
                     to: ep,
                     url: resolved,
                     replace,
                     referrer_policy: None,
                     creator_base_url,
+                    creator_origin,
                     user_activation: rt.fullscreen.transient(),
                 });
             }

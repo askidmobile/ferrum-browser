@@ -3782,18 +3782,31 @@ pub(crate) fn navigate_location_with_referrer(
             rt.apply_same_document_fragment(target, replace);
             return Ok(());
         }
-        let creator_base = if trimmed.eq_ignore_ascii_case("about:blank") {
-            let caller_base = rt
-                .realms
-                .document_base_url_for(initiator, &rt.document_base_url)
-                .clone();
-            matches!(caller_base.scheme.as_str(), "http" | "https").then_some(caller_base)
+        let is_blank = trimmed.eq_ignore_ascii_case("about:blank");
+        let (creator_base, creator_origin) = if is_blank {
+            let opaque = effective_popup_sandbox(rt, initiator)
+                .is_some_and(|sb| !sb.allow_same_origin);
+            if opaque {
+                (None, None)
+            } else {
+                let caller_base = rt
+                    .realms
+                    .document_base_url_for(initiator, &rt.document_base_url)
+                    .clone();
+                let base_opt = matches!(caller_base.scheme.as_str(), "http" | "https")
+                    .then_some(caller_base);
+                let origin = rt.with_realm(initiator, |rt| crate::frames::origin_string(rt));
+                let origin_opt = (!origin.is_empty() && origin != "null").then_some(origin);
+                (base_opt, origin_opt)
+            }
         } else {
-            None
+            (None, None)
         };
         rt.pending_navigation = Some(raw_url);
         rt.pending_navigation_referrer_policy = referrer_policy;
         rt.pending_navigation_creator_base = creator_base;
+        rt.pending_navigation_creator_origin = creator_origin;
+        rt.pending_navigation_explicit_blank = is_blank;
         rt.replace_navigation = replace;
         return Ok(());
     }

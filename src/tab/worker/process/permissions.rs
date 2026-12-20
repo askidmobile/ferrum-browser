@@ -206,21 +206,35 @@ impl Permissions {
             && request.url.opaque.as_deref() == Some("blank")
             && self.sandbox.is_none_or(|sb| sb.allow_same_origin)
         {
-            let origin = if matches!(current.scheme.as_str(), "http" | "https") {
-                Some(current.web_origin())
-            } else if current.scheme == "about" && current.opaque.as_deref() == Some("blank") {
-                self.creator_origin.clone()
-            } else {
-                None
-            };
-            let base_url = begin
-                .creator_base_url
-                .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
-                .or_else(|| {
-                    matches!(current.scheme.as_str(), "http" | "https").then(|| current.clone())
+            if let Some(bc) = begin.blank_creator {
+                let current_blank_origin =
+                    (current.scheme == "about" && current.opaque.as_deref() == Some("blank"))
+                        .then(|| self.creator_origin.as_deref())
+                        .flatten();
+                let origin = bc.origin.filter(|o| {
+                    !o.is_empty()
+                        && o != "null"
+                        && (net.permits_origin(o) || current_blank_origin == Some(o.as_str()))
                 });
-            (origin.is_some() || base_url.is_some())
-                .then_some(crate::tab::BlankCreator { base_url, origin })
+                let base_url = origin.as_ref().and_then(|_| {
+                    bc.base_url
+                        .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+                });
+                (origin.is_some() || base_url.is_some())
+                    .then_some(crate::tab::BlankCreator { base_url, origin })
+            } else {
+                let origin = if matches!(current.scheme.as_str(), "http" | "https") {
+                    Some(current.web_origin())
+                } else if current.scheme == "about" && current.opaque.as_deref() == Some("blank") {
+                    self.creator_origin.clone()
+                } else {
+                    None
+                };
+                let base_url = matches!(current.scheme.as_str(), "http" | "https")
+                    .then(|| current.clone());
+                (origin.is_some() || base_url.is_some())
+                    .then_some(crate::tab::BlankCreator { base_url, origin })
+            }
         } else {
             None
         };
@@ -317,6 +331,32 @@ impl Permissions {
                 *initiator = None;
             }
         };
+        let is_about_blank = url.scheme == "about" && url.opaque.as_deref() == Some("blank");
+        let top_origin = if opaque_tab {
+            String::from("null")
+        } else if matches!(url.scheme.as_str(), "http" | "https") {
+            url.web_origin()
+        } else if is_about_blank
+            && let Some(ref co) = self.creator_origin
+        {
+            co.clone()
+        } else {
+            String::from("null")
+        };
+        let blank_creator_origin = (!opaque_tab && is_about_blank)
+            .then(|| self.creator_origin.as_deref())
+            .flatten();
+        let sanitize_creator_origin = |origin: &mut Option<String>| {
+            if opaque_tab {
+                *origin = None;
+            } else if let Some(co) = origin.as_deref()
+                && (co.is_empty()
+                    || co == "null"
+                    || (!net.permits_origin(co) && blank_creator_origin != Some(co)))
+            {
+                *origin = None;
+            }
+        };
         update.opened.retain_mut(|(req, _)| {
             if !content_target(&url, &req.url) {
                 return false;
@@ -346,27 +386,21 @@ impl Permissions {
             {
                 req.creator_base_url = None;
             }
+            sanitize_creator_origin(&mut req.creator_origin);
             sanitize_initiator(&mut req.initiator_url);
             true
         });
         update.opened.truncate(8);
-        let is_about_blank = url.scheme == "about" && url.opaque.as_deref() == Some("blank");
-        let top_origin = if opaque_tab {
-            String::from("null")
-        } else if matches!(url.scheme.as_str(), "http" | "https") {
-            url.web_origin()
-        } else if is_about_blank
-            && let Some(ref co) = self.creator_origin
-        {
-            co.clone()
-        } else {
-            String::from("null")
-        };
-        let blank_creator_origin = (!opaque_tab && is_about_blank)
-            .then(|| self.creator_origin.as_deref())
-            .flatten();
         update.popup_ops.retain_mut(|op| match op {
-            ferrum_js::PopupOp::Navigate(_, target, _, initiator, _, creator_base_url) => {
+            ferrum_js::PopupOp::Navigate(
+                _,
+                target,
+                _,
+                initiator,
+                _,
+                creator_base_url,
+                creator_origin,
+            ) => {
                 if !content_target(&url, target) {
                     return false;
                 }
@@ -377,6 +411,7 @@ impl Permissions {
                 {
                     *creator_base_url = None;
                 }
+                sanitize_creator_origin(creator_origin);
                 sanitize_initiator(initiator);
                 true
             }
@@ -576,19 +611,34 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
         PopupOp::ReplyMessage(1, 1, 10, None, _, src, _) if src == "null"
     ));
 
-    // `Begin` wire round-trip preserves updated `window_name` and `creator_base_url` across renderer handoff.
+    // `Begin` wire round-trip preserves updated `window_name` and `blank_creator` across renderer handoff.
     let begin = Begin {
         request: HttpRequest::get(top_url),
         push: true,
         window_name: Some(String::from("renamedPopup")),
-        creator_base_url: Some(Url::parse("https://top.example/assets/").unwrap()),
+        blank_creator: Some(crate::tab::BlankCreator {
+            base_url: Some(Url::parse("https://top.example/assets/").unwrap()),
+            origin: Some(String::from("https://top.example")),
+        }),
     };
     let encoded = begin.encode().expect("encode Begin");
     let decoded = Begin::decode(&encoded).expect("decode Begin");
     assert_eq!(decoded.window_name.as_deref(), Some("renamedPopup"));
     assert_eq!(
-        decoded.creator_base_url.as_ref().map(ToString::to_string).as_deref(),
+        decoded
+            .blank_creator
+            .as_ref()
+            .and_then(|b| b.base_url.as_ref())
+            .map(ToString::to_string)
+            .as_deref(),
         Some("https://top.example/assets/")
+    );
+    assert_eq!(
+        decoded
+            .blank_creator
+            .as_ref()
+            .and_then(|b| b.origin.as_deref()),
+        Some("https://top.example")
     );
 
     // `TabPopupInit` wire round-trip preserves `host_named_windows`, `creator_base_url`, and `creator_origin`.

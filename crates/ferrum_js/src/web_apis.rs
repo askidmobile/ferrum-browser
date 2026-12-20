@@ -170,6 +170,16 @@ fn popup_handle_id(rt: &JsRuntime, win_id: ObjId) -> Option<u64> {
     }
 }
 
+fn effective_creator_origin(rt: &mut JsRuntime, caller_realm: u16) -> Option<String> {
+    if crate::realms::effective_popup_sandbox(rt, caller_realm)
+        .is_some_and(|sb| !sb.allow_same_origin)
+    {
+        return None;
+    }
+    let origin = rt.with_realm(caller_realm, |rt| crate::frames::origin_string(rt));
+    (!origin.is_empty() && origin != "null").then_some(origin)
+}
+
 fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str, replace: bool) {
     let Some(JsVal::Object(win_id)) = rt.get_hidden(loc_id, "@@opened_win") else {
         return;
@@ -208,8 +218,12 @@ fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str, replac
     if let Some(url) = resolved {
         let initiator_url = matches!(caller_doc_url.scheme.as_str(), "http" | "https")
             .then_some(caller_doc_url);
-        let creator_base_url = (url.scheme == "about"
-            && url.opaque.as_deref() == Some("blank")
+        let is_blank = url.scheme == "about" && url.opaque.as_deref() == Some("blank");
+        let creator_origin = is_blank
+            .then(|| effective_creator_origin(rt, caller_realm))
+            .flatten();
+        let creator_base_url = (is_blank
+            && creator_origin.is_some()
             && matches!(base.scheme.as_str(), "http" | "https"))
         .then_some(base);
         rt.set_hidden(loc_id, "@@opened_href", JsVal::str(url.to_string()));
@@ -221,6 +235,7 @@ fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str, replac
                 initiator_url,
                 None,
                 creator_base_url,
+                creator_origin,
             ));
         }
     }
@@ -609,8 +624,13 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                     && !url.scheme.eq_ignore_ascii_case("javascript")
                     && rt.frames.nav_outbox.len() < 64
                 {
-                    let creator_base_url = (url.scheme == "about"
-                        && url.opaque.as_deref() == Some("blank")
+                    let is_blank =
+                        url.scheme == "about" && url.opaque.as_deref() == Some("blank");
+                    let creator_origin = is_blank
+                        .then(|| effective_creator_origin(rt, caller_realm))
+                        .flatten();
+                    let creator_base_url = (is_blank
+                        && creator_origin.is_some()
                         && matches!(base_url.scheme.as_str(), "http" | "https"))
                     .then(|| base_url.clone());
                     rt.frames.nav_outbox.push_back(crate::frames::RemoteNav {
@@ -619,6 +639,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                         replace: false,
                         referrer_policy,
                         creator_base_url,
+                        creator_origin,
                         user_activation,
                     });
                 }
@@ -647,8 +668,12 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                 && !url.scheme.eq_ignore_ascii_case("javascript")
                 && rt.frames.nav_outbox.len() < 64
             {
-                let creator_base_url = (url.scheme == "about"
-                    && url.opaque.as_deref() == Some("blank")
+                let is_blank = url.scheme == "about" && url.opaque.as_deref() == Some("blank");
+                let creator_origin = is_blank
+                    .then(|| effective_creator_origin(rt, caller_realm))
+                    .flatten();
+                let creator_base_url = (is_blank
+                    && creator_origin.is_some()
                     && matches!(base_url.scheme.as_str(), "http" | "https"))
                 .then(|| base_url.clone());
                 rt.frames.nav_outbox.push_back(crate::frames::RemoteNav {
@@ -657,6 +682,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                     replace: false,
                     referrer_policy,
                     creator_base_url,
+                    creator_origin,
                     user_activation,
                 });
             }
@@ -752,8 +778,12 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                 && !url.scheme.eq_ignore_ascii_case("javascript")
                 && rt.frames.nav_outbox.len() < 64
             {
-                let creator_base_url = (url.scheme == "about"
-                    && url.opaque.as_deref() == Some("blank")
+                let is_blank = url.scheme == "about" && url.opaque.as_deref() == Some("blank");
+                let creator_origin = is_blank
+                    .then(|| effective_creator_origin(rt, caller_realm))
+                    .flatten();
+                let creator_base_url = (is_blank
+                    && creator_origin.is_some()
                     && matches!(base_url.scheme.as_str(), "http" | "https"))
                 .then(|| base_url.clone());
                 rt.frames.nav_outbox.push_back(crate::frames::RemoteNav {
@@ -762,6 +792,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                     replace: false,
                     referrer_policy,
                     creator_base_url,
+                    creator_origin,
                     user_activation,
                 });
             }
@@ -799,8 +830,13 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                 })
             };
             if let Some(resolved) = resolved {
-                let creator_base_url = (resolved.scheme == "about"
-                    && resolved.opaque.as_deref() == Some("blank")
+                let is_blank =
+                    resolved.scheme == "about" && resolved.opaque.as_deref() == Some("blank");
+                let creator_origin = is_blank
+                    .then(|| effective_creator_origin(rt, caller_realm))
+                    .flatten();
+                let creator_base_url = (is_blank
+                    && creator_origin.is_some()
                     && matches!(base_url.scheme.as_str(), "http" | "https"))
                 .then(|| base_url.clone());
                 if let Some(JsVal::Object(loc_id)) = rt.get_hidden(existing_win, "@@opened_loc") {
@@ -814,6 +850,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                         initiator_url,
                         referrer_policy,
                         creator_base_url,
+                        creator_origin,
                     ));
                 }
             }
@@ -872,8 +909,12 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
     if !host_known_target {
         rt.fullscreen.consume_transient();
     }
-    let creator_base_url = (resolved.scheme == "about"
-        && resolved.opaque.as_deref() == Some("blank")
+    let is_blank = resolved.scheme == "about" && resolved.opaque.as_deref() == Some("blank");
+    let creator_origin = is_blank
+        .then(|| effective_creator_origin(rt, caller_realm))
+        .flatten();
+    let creator_base_url = (is_blank
+        && creator_origin.is_some()
         && matches!(base_url.scheme.as_str(), "http" | "https"))
     .then(|| base_url.clone());
     rt.pending_open_tabs.push_back(crate::OpenTabRequest {
@@ -886,6 +927,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
         allow_create,
         navigate_if_reused,
         creator_base_url,
+        creator_origin,
     });
     match popup_id {
         None => Ok(JsVal::Null),
@@ -3374,6 +3416,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                                 allow_create: can_create,
                                 navigate_if_reused: true,
                                 creator_base_url: None,
+                                creator_origin: None,
                             });
                         }
                     } else if target_realm == 0 {

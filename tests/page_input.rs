@@ -7328,3 +7328,181 @@ fn blank_popup_reload_preserves_creator_and_sandboxed_host_iframe_top_nav_by_act
     drop(task);
     drop(frame_task);
 }
+
+#[test]
+fn chained_blank_origin_remote_frame_blank_top_origin_and_alias_peer_close_notification() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+
+    // Separate origin for cross-origin host-managed iframe navigating `_top` to `about:blank`.
+    let (frame_base, frame_task) = common::server(16, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let body = match path {
+            "/xo-frame" => concat!(
+                "<!doctype html><html><head><base href='/xo-dir/'></head><body style='margin:0'>",
+                "<button id='blank-top' style='display:block;width:180px;height:40px' ",
+                "onclick=\"window.open('about:blank', '_top');\">blank-top</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/xo-dir/rel" => "<!doctype html><html><body>xo-rel</body></html>".to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let xo_url = format!("{frame_base}/xo-frame");
+    let (base, task) = common::server(32, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let body = match path {
+            "/page" => format!(
+                "<!doctype html><html><head><base href='/assets/'></head><body style='margin:0'>\
+                 <button id='open-b1' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.__b1 = window.open('about:blank', 'b1');\">b1</button>\
+                 <button id='open-a' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.__a = window.open('/sib-a', 'sibA');\">a</button>\
+                 <button id='open-b' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.__b = window.open('/sib-b', 'sibB');\">b</button>\
+                 <iframe src='{xo_url}' style='display:block;width:220px;height:50px;border:0'></iframe>\
+                 </body></html>"
+            ),
+            "/assets/nested-next" => {
+                "<!doctype html><html><body>nested-next</body></html>".to_owned()
+            }
+            "/sib-a" => "<!doctype html><html><body>sib-a</body></html>".to_owned(),
+            "/sib-b" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__peer = null;",
+                "window.addEventListener('message', (e) => { window.__peer = e.source; });",
+                "</script>sib-b</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/page"));
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Blank popup #1 opened from HTTP `/page` opens blank popup #2 via user click:
+    // blank popup #2 must preserve creator origin `base` and fallback base `/assets/`.
+    click_at(&mut p, 50.0, 12.0); // b1 -> tabs[1]
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.to_string(), "about:blank");
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.origin"), base);
+    p.eval(
+        "document.body.style.margin = '0'; \
+         const btn = document.createElement('button'); \
+         btn.style.cssText = 'display:block;width:160px;height:40px'; \
+         btn.onclick = () => { window.__b2 = window.open('about:blank', 'b2'); }; \
+         document.body.appendChild(btn);",
+    );
+    p.frame();
+    click_at(&mut p, 50.0, 20.0); // b2 -> tabs[2]
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.to_string(), "about:blank");
+    p.app.active_tab = 2;
+    assert_eq!(
+        p.eval("window.origin"),
+        base,
+        "second blank popup opened from an inherited-origin blank popup must preserve creator origin"
+    );
+    p.eval("window.__b2msg = ''; window.addEventListener('message', (e) => { window.__b2msg = e.data; });");
+    p.app.active_tab = 1;
+    p.eval(&format!("window.__b2.postMessage('chained-ok', '{base}');"));
+    for _ in 0..8 {
+        p.frame();
+    }
+    p.app.active_tab = 2;
+    assert_eq!(p.eval("window.__b2msg"), "chained-ok");
+    p.eval("location.href = 'nested-next';");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[2].url.path, "/assets/nested-next");
+
+    // 2. Sibling A obtains alias handle to B, sends message so B retains `event.source` reply proxy;
+    // closing A must notify B so `window.__peer.closed` becomes `true`.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 37.0); // sibA -> tabs[3]
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 62.0); // sibB -> tabs[4]
+    assert_eq!(p.app.tabs.len(), 5);
+
+    p.app.active_tab = 3; // sibA
+    p.eval("const b = window.open('', 'sibB'); b.postMessage('from-a', '*');");
+    for _ in 0..8 {
+        p.frame();
+    }
+    p.app.active_tab = 4; // sibB
+    assert_eq!(p.eval("String(Boolean(window.__peer))"), "true");
+    assert_eq!(p.eval("String(window.__peer.closed)"), "false");
+
+    p.app.close_tab(3); // close sibA; sibB moves to index 3
+    for _ in 0..6 {
+        p.frame();
+    }
+    p.app.active_tab = 3; // sibB
+    assert_eq!(
+        p.eval("String(window.__peer.closed)"),
+        "true",
+        "closing alias sender A must mark B's retained event.source reply proxy as closed"
+    );
+
+    // 3. Cross-origin host-managed iframe (`frame_base`) navigating `_top` to `about:blank`
+    // must give the top tab `frame_base` as its origin and `/xo-dir/` as its base, NOT `base`.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 95.0);
+    assert_eq!(p.app.tabs[0].url.to_string(), "about:blank");
+    assert_eq!(
+        p.eval("window.origin"),
+        frame_base,
+        "remote cross-origin iframe navigating _top to about:blank must inherit iframe's origin, not old top origin"
+    );
+    p.eval("location.href = 'rel';");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.to_string(), format!("{frame_base}/xo-dir/rel"));
+
+    drop(task);
+    drop(frame_task);
+}
