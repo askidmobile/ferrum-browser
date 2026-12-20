@@ -1299,7 +1299,10 @@ fn lexer_source_url_pragma_error_stack_edge_cases_and_observer_root_bounds() {
           }, { root: detachedRoot }).observe(insideBox);
 
           new IntersectionObserver(entries => {
-              window.__ioRootRes.nonDesc = [entries[0].rootBounds === null, entries[0].isIntersecting].join(':');
+              window.__ioRootRes.nonDesc = [
+                  entries[0].rootBounds instanceof DOMRectReadOnly && entries[0].rootBounds.width === 200,
+                  entries[0].isIntersecting
+              ].join(':');
           }, { root: connectedRoot }).observe(outsideBox);
 
           new IntersectionObserver(entries => {

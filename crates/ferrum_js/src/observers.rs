@@ -421,7 +421,7 @@ impl Observer {
                 };
                 let threshold = info.thresholds.partition_point(|v| *v <= ratio);
                 let state = Previous::Ratio(threshold, visible);
-                let entry_root = (connected && descendant).then_some(root);
+                let entry_root = connected.then_some(root);
                 if target.previous != state {
                     target.previous = state;
                     self.pending.push(Entry::Intersection {
