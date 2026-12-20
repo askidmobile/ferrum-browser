@@ -60,8 +60,7 @@ fn transfer(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], clone: bool) -> Res
         return Err(throw_dom_exception(rt, 9, "NotSupportedError"));
     }
     let id = if clone {
-        rt.doc
-            .clone_node(source, args.get(1).is_some_and(JsVal::to_bool))
+        crate::web_apis::clone_with_script_state(rt, source, args.get(1).is_some_and(JsVal::to_bool))
     } else {
         let prev_owner = rt.doc.nodes[source.0].owner_doc;
         if prev_owner != owner {
@@ -79,28 +78,6 @@ fn transfer(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], clone: bool) -> Res
         crate::attributes::adopt_subtree_attrs(rt, id, owner);
     }
     if clone {
-        // HTML §4.12.1 `<script>` cloning steps: copy `already started` from `source` to `copy`.
-        // Only unstarted source scripts (`rt.created_scripts.contains(&src_id)`) remain unstarted!
-        let src_nodes: Vec<NodeId> = std::iter::once(source)
-            .chain(rt.doc.descendant_ids(source))
-            .collect();
-        let dst_nodes: Vec<NodeId> = std::iter::once(id)
-            .chain(rt.doc.descendant_ids(id))
-            .collect();
-        for (src_id, node_id) in src_nodes.into_iter().zip(dst_nodes) {
-            if rt.doc.as_element(node_id).is_some_and(|e| {
-                e.namespace == ferrum_html::Namespace::Html && e.tag_name == "script"
-            }) {
-                if rt.created_scripts.contains(&src_id) {
-                    rt.created_scripts.insert(node_id);
-                }
-                if rt.force_async_scripts.contains(&src_id)
-                    || rt.doc.get_attribute(node_id, "async").is_none()
-                {
-                    rt.force_async_scripts.insert(node_id);
-                }
-            }
-        }
         if owner == rt.doc.root() {
             rt.with_realm(0, |rt| upgrade_tree(rt, id));
         } else if let Some(realm) = rt.realms.active_realm_for_doc(owner) {

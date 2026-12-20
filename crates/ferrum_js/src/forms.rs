@@ -439,7 +439,7 @@ pub fn submit(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>, fire:
             && matches!(req.url.scheme.as_str(), "http" | "https")
             && rt.pending_open_tabs.len() < 8
         {
-            rt.pending_open_tabs.push_back(crate::OpenTabRequest {
+            let open = crate::OpenTabRequest {
                 url: req.url,
                 initiator_url: req.initiator_url,
                 referrer_policy: req.referrer_policy,
@@ -452,7 +452,8 @@ pub fn submit(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>, fire:
                 creator_origin: None,
                 session_storage_snapshot: None,
                 seq: crate::popup::alloc_popup_seq(),
-            });
+            };
+            rt.pending_open_tabs.push_back((open, false));
         }
         return;
     }
