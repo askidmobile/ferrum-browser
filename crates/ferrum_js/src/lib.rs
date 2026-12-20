@@ -69,8 +69,8 @@ pub use animations::{CssAnimationNotice, PreservedMirrorCssState};
 pub use parser::{pre_parse_script, pre_parse_script_with_url, PreParsedScript};
 pub use realms::{InHeapRemoteFrame, MirrorDoc};
 pub use requests::{
-    Transfer, TransferKind, TransferState, current_net_request_id, next_net_request_id,
-    seed_net_request_namespace,
+    Transfer, TransferKind, TransferState, current_net_request_epoch, current_net_request_id,
+    next_net_request_id, seed_net_request_namespace,
 };
 pub use value::{ConsoleEntry, JsVal, LogLevel, ObjId};
 pub use vm::{

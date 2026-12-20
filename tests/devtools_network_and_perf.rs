@@ -953,7 +953,7 @@ fn sparkline_stacked_segments_never_panic_under_dominant_or_extreme_headroom() {
         app.perf_state.record_frame(
             now,
             1,
-            (step * 33_000, step * 80, step * 90, step * 70, i % 2 == 0, 15, i + 1),
+            (step * 33_000, step * 80, step * 90, step * 70, i % 2 == 0, 15, i + 1, 0),
             110,
             95,
             PresentMode::Full,
@@ -2394,4 +2394,202 @@ fn child_iframe_long_task_and_js_timings_aggregate_into_parent_perf_snapshot_and
         app.perf_state.history
     );
     app.shutdown();
+}
+
+#[test]
+fn renderer_incarnation_epoch_prevents_underreporting_and_same_seq_suppression_across_process_swaps() {
+    use ferrum_browser::ui::perf::AppPerfState;
+
+    let mut perf = AppPerfState::default();
+    let t0 = Instant::now();
+
+    // Renderer incarnation #1 on tab 1 accumulates 40 ms of JS at seq = 5.
+    perf.record_frame(t0, 1, (40_000, 3_000, 4_000, 2_000, false, 100, 5, 1), 100, 50, PresentMode::Full);
+    assert_eq!(perf.last_sample().js_us, 40_000);
+
+    // Full-document navigation replaces the renderer on the SAME tab 1 (`renderer_epoch = 2`).
+    // Coalesced initial startup work reaches 60 ms (`> 40_000`) AND happens to hit `seq == 5`:
+    // must record the full 60_000 us startup work instead of `60_000 - 40_000 = 20_000` or `0`!
+    perf.record_frame(
+        t0 + Duration::from_millis(16),
+        1,
+        (60_000, 5_000, 7_000, 3_000, false, 100, 5, 2),
+        100,
+        50,
+        PresentMode::Full,
+    );
+    let swapped = perf.last_sample();
+    assert_eq!(swapped.js_us, 60_000);
+    assert_eq!(swapped.style_us, 5_000);
+    assert_eq!(swapped.layout_us, 7_000);
+    assert_eq!(swapped.paint_us, 3_000);
+}
+
+#[test]
+fn late_created_iframe_long_task_is_not_discarded_behind_24_older_parent_records() {
+    let child_done = Arc::new(AtomicBool::new(false));
+    let cd = Arc::clone(&child_done);
+
+    let child_srv = FlexServer::start(move |path, stream| match path {
+        "/late-child" => {
+            write_http(
+                stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                br#"<!doctype html><html><body>
+                    <script>
+                        const t0 = performance.now();
+                        while (performance.now() - t0 < 54) {}
+                    </script>
+                </body></html>"#,
+            );
+            cd.store(true, Ordering::SeqCst);
+        }
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+
+    let child_url = format!("{}/late-child", child_srv.base);
+    let parent_srv = FlexServer::start(move |path, stream| match path {
+        "/parent" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body><div id="slot"></div></body></html>"#,
+        ),
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+
+    let mut storage = BrowserStorage::in_memory();
+    let url = Url::parse(&format!("{}/parent", parent_srv.base)).unwrap();
+    let mut tab = Tab::new(1, url, HttpClient::new(), &mut storage, 800.0, 600.0);
+    while tab.is_loading() {
+        let _ = tab.tick(&mut storage);
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Fill all 24 parent Long Task slots with older ~19 ms slow tasks (`is_long_task == false`).
+    for i in 0..24 {
+        let js = tab.js.as_mut().unwrap();
+        js.record_external_long_task(
+            ferrum_js::PerfStage::JsEval,
+            19_000,
+            format!("parent-slow-{i}"),
+        );
+    }
+    let before = tab.inspector(DevToolsTab::Performance).perf.clone().unwrap();
+    assert_eq!(before.long_tasks.len(), 24);
+    assert!(before.long_tasks.iter().all(|t| !t.is_long_task));
+
+    // Wait 60 ms so the new child iframe's document clock starts later than the parent's,
+    // then dynamically insert the cross-origin iframe that runs a >= 50 ms LongTask (`at_ms ~ 54`
+    // in the child's own document clock, which is smaller than the parent's older `at_ms > 400`).
+    thread::sleep(Duration::from_millis(60));
+    {
+        let js = tab.js.as_mut().unwrap();
+        let code = format!(
+            "const f = document.createElement('iframe'); f.src = '{child_url}'; document.getElementById('slot').appendChild(f);"
+        );
+        let _ = js.eval_script(&code);
+    }
+
+    let mut fonts = FontSystem::new();
+    let mut painter = Painter::new(800, 600);
+    let vp = Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_retained = false;
+    while Instant::now() < deadline {
+        let _ = tab.tick(&mut storage);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        if child_done.load(Ordering::SeqCst) {
+            let snap = tab.inspector(DevToolsTab::Performance).perf.clone().unwrap();
+            if snap.long_tasks.last().is_some_and(|t| t.is_long_task && t.duration_us >= 50_000) {
+                saw_retained = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let final_snap = tab.inspector(DevToolsTab::Performance).perf.clone().unwrap();
+    assert!(
+        saw_retained,
+        "newly created iframe's >= 50 ms LongTask must sort after 24 older parent records and not be discarded: {:?}",
+        final_snap.long_tasks
+    );
+}
+
+#[test]
+fn worker_import_scripts_publishes_pending_transfer_and_bg_count_while_blocking() {
+    let imp_gate = Arc::new(Gate::default());
+    let ig = Arc::clone(&imp_gate);
+
+    let srv = FlexServer::start(move |path, stream| match path {
+        "/page" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body>
+                <script>window.__w = new Worker('/w.js');</script>
+            </body></html>"#,
+        ),
+        "/w.js" => write_http(
+            stream,
+            "200 OK",
+            "application/javascript",
+            br#"importScripts('/blocking-lib.js'); postMessage('ok');"#,
+        ),
+        "/blocking-lib.js" => {
+            ig.arrive_and_wait(Duration::from_secs(15));
+            write_http(stream, "200 OK", "application/javascript", b"self.__lib = 1;");
+        }
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+
+    let mut storage = BrowserStorage::in_memory();
+    let url = Url::parse(&format!("{}/page", srv.base)).unwrap();
+    let mut tab = Tab::new(1, url, HttpClient::new(), &mut storage, 800.0, 600.0);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_pending_import = false;
+    while Instant::now() < deadline {
+        let _ = tab.tick(&mut storage);
+        if imp_gate.wait_entered(1, Duration::from_millis(5)) {
+            let (_, bg_net) = tab.active_network_counts();
+            let net = tab.inspector(DevToolsTab::Network).network.clone();
+            if bg_net >= 1
+                && net.iter().any(|e| {
+                    e.url.ends_with("/blocking-lib.js")
+                        && e.kind == NetInitiatorKind::Script
+                        && e.state == NetReqState::Pending
+                })
+            {
+                saw_pending_import = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+    assert!(
+        saw_pending_import,
+        "blocking importScripts() must publish Pending row and non-zero bg_net before completing"
+    );
+
+    imp_gate.release();
+    let wait_done = Instant::now() + Duration::from_secs(10);
+    let mut saw_done = false;
+    while Instant::now() < wait_done {
+        let _ = tab.tick(&mut storage);
+        let net = tab.inspector(DevToolsTab::Network).network.clone();
+        if tab.active_network_counts() == (0, 0)
+            && net.iter().any(|e| {
+                e.url.ends_with("/blocking-lib.js")
+                    && e.state == NetReqState::Done
+                    && e.status == 200
+            })
+        {
+            saw_done = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+    assert!(saw_done, "completed importScripts() must settle to Done 200 with zero active count");
 }

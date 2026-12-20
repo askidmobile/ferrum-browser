@@ -68,6 +68,7 @@ impl PerfStage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LongTaskRecord {
     pub at_ms: u64,
+    pub recorded_at: Instant,
     pub duration_us: u32,
     pub stage: PerfStage,
     pub is_long_task: bool,
@@ -191,9 +192,10 @@ impl JsRuntime {
             if stage != PerfStage::JsGc && gc_delta >= 5_000 {
                 label = format!("{label} (+GC {:.1}ms)", gc_delta as f64 / 1000.0);
             }
-            let at_ms = self.start_instant.elapsed().as_millis() as u64;
+            let at_ms = end.saturating_duration_since(self.start_instant).as_millis() as u64;
             self.perf.push_record(LongTaskRecord {
                 at_ms,
+                recorded_at: end,
                 duration_us: wall_us,
                 stage: attributed_stage,
                 is_long_task: wall_us >= LONG_TASK_THRESHOLD_US,
@@ -247,14 +249,22 @@ impl JsRuntime {
         if duration_us < SLOW_FRAME_THRESHOLD_US {
             return;
         }
-        let at_ms = self.start_instant.elapsed().as_millis() as u64;
+        let now = Instant::now();
+        let at_ms = now.saturating_duration_since(self.start_instant).as_millis() as u64;
         self.perf.push_record(LongTaskRecord {
             at_ms,
+            recorded_at: now,
             duration_us,
             stage,
             is_long_task: duration_us >= LONG_TASK_THRESHOLD_US,
             detail,
         });
+    }
+
+    /// Returns the monotonic `Instant` origin of this runtime's document clock.
+    #[inline]
+    pub fn clock_origin(&self) -> Instant {
+        self.start_instant
     }
 
     /// Returns a snapshot of the bounded slow-frame / Long Task ring (oldest first).

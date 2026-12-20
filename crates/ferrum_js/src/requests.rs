@@ -19,6 +19,7 @@ const MAX_PENDING: usize = 128;
 type Response = Result<HttpResponse, String>;
 
 static NEXT_NET_REQ_ID: AtomicU64 = AtomicU64::new(1);
+static NET_REQ_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Seeds the high 30 bits (`bits 32..62`, leaving bit 63 reserved for broker
 /// provisional navigation rows) of [`NEXT_NET_REQ_ID`] for a freshly spawned
@@ -26,8 +27,15 @@ static NEXT_NET_REQ_ID: AtomicU64 = AtomicU64::new(1);
 /// cross-origin process swaps under `preserve_net_log`.
 #[inline]
 pub fn seed_net_request_namespace(epoch: u32) {
+    NET_REQ_EPOCH.store(epoch, Ordering::Relaxed);
     let base = ((u64::from(epoch) & 0x3FFF_FFFF) << 32) | 1;
     NEXT_NET_REQ_ID.store(base, Ordering::Relaxed);
+}
+
+/// Returns the seeded renderer process incarnation epoch (`0` when in-process).
+#[inline]
+pub fn current_net_request_epoch() -> u32 {
+    NET_REQ_EPOCH.load(Ordering::Relaxed)
 }
 
 /// Allocates a globally unique, strictly monotonic network request ID across

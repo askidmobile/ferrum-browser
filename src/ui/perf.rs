@@ -68,6 +68,7 @@ pub struct AppPerfState {
     pub present_mode: PresentMode,
     last_tab_id: u32,
     last_tab_seq: u32,
+    last_renderer_epoch: u32,
     last_cum: (u64, u64, u64, u64),
     pub long_task_scroll: usize,
 }
@@ -82,6 +83,7 @@ impl Default for AppPerfState {
             present_mode: PresentMode::Full,
             last_tab_id: 0,
             last_tab_seq: 0,
+            last_renderer_epoch: 0,
             last_cum: (0, 0, 0, 0),
             long_task_scroll: 0,
         }
@@ -119,7 +121,7 @@ impl AppPerfState {
         &mut self,
         now: Instant,
         tab_id: u32,
-        stage_timings: (u64, u64, u64, u64, bool, u8, u32),
+        stage_timings: (u64, u64, u64, u64, bool, u8, u32, u32),
         ui_chrome_us: u32,
         present_us: u32,
         present_mode: PresentMode,
@@ -142,12 +144,25 @@ impl AppPerfState {
         }
         self.present_times.push_back(now);
 
-        let (cum_js, cum_style, cum_layout, cum_paint, scroll_blit_hit, dirty_pixels_pct, seq) =
-            stage_timings;
+        let (
+            cum_js,
+            cum_style,
+            cum_layout,
+            cum_paint,
+            scroll_blit_hit,
+            dirty_pixels_pct,
+            seq,
+            renderer_epoch,
+        ) = stage_timings;
         let switched_existing_tab = self.last_tab_id != 0 && tab_id != self.last_tab_id;
-        let new_tab_turn = tab_id != self.last_tab_id || seq != self.last_tab_seq;
+        let renderer_replaced = !switched_existing_tab
+            && self.last_tab_id != 0
+            && renderer_epoch != self.last_renderer_epoch;
+        let new_tab_turn =
+            tab_id != self.last_tab_id || renderer_replaced || seq != self.last_tab_seq;
         self.last_tab_id = tab_id;
         self.last_tab_seq = seq;
+        self.last_renderer_epoch = renderer_epoch;
 
         let sample = if switched_existing_tab {
             // Re-baseline cumulative counters when switching to another already-running
@@ -164,7 +179,11 @@ impl AppPerfState {
                 dirty_pixels_pct: 0,
             }
         } else if new_tab_turn {
-            let (prev_js, prev_style, prev_layout, prev_paint) = self.last_cum;
+            let (prev_js, prev_style, prev_layout, prev_paint) = if renderer_replaced {
+                (0, 0, 0, 0)
+            } else {
+                self.last_cum
+            };
             self.last_cum = (cum_js, cum_style, cum_layout, cum_paint);
             FrameSample {
                 js_us: stage_delta_u32(cum_js, prev_js),

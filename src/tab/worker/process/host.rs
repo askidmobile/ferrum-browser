@@ -168,14 +168,13 @@ struct FlightGuard {
 
 impl Drop for FlightGuard {
     fn drop(&mut self) {
-        let rem = {
+        {
             let mut used = lock(&self.permits);
             used.active.remove(&self.id);
             used.bytes = used.bytes.saturating_sub(self.size);
-            live_flight_count(&used)
-        };
-        self.inflight_count
-            .store(rem, std::sync::atomic::Ordering::Relaxed);
+            self.inflight_count
+                .store(live_flight_count(&used), std::sync::atomic::Ordering::Relaxed);
+        }
         self.pipe.wake_ui();
     }
 }

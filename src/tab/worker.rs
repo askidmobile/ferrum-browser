@@ -471,6 +471,7 @@ struct Status {
     scroll_blit_hit: bool,
     dirty_pixels_pct: u8,
     telemetry_seq: u32,
+    renderer_epoch: u32,
 }
 impl Status {
     fn new(tab: &Tab) -> Self {
@@ -520,6 +521,7 @@ impl Status {
             scroll_blit_hit,
             dirty_pixels_pct,
             telemetry_seq,
+            renderer_epoch: ferrum_js::current_net_request_epoch(),
         }
     }
 }
@@ -780,7 +782,7 @@ pub(super) struct Client {
     inspector_received_at: Option<Instant>,
     pending_doc_net: u16,
     pending_bg_net: u16,
-    last_stage_timings: (u64, u64, u64, u64, bool, u8, u32),
+    last_stage_timings: (u64, u64, u64, u64, bool, u8, u32, u32),
     work_dispatched_at: std::cell::Cell<Option<Instant>>,
     last_ram_poll: Option<Instant>,
     cached_ram_bytes: (u64, u64),
@@ -1125,7 +1127,7 @@ impl Client {
             .min(u32::MAX as u128) as u32
     }
 
-    pub(super) fn latest_stage_timings(&self) -> (u64, u64, u64, u64, bool, u8, u32) {
+    pub(super) fn latest_stage_timings(&self) -> (u64, u64, u64, u64, bool, u8, u32, u32) {
         self.last_stage_timings
     }
     pub(super) fn viewport(&self, w: f32, h: f32, dark: bool) {
@@ -1456,6 +1458,7 @@ impl Client {
                 status.scroll_blit_hit,
                 status.dirty_pixels_pct,
                 status.telemetry_seq,
+                status.renderer_epoch,
             );
             tab.title = status.title;
             tab.nav_generation = status.generation;
@@ -2403,7 +2406,7 @@ impl Tab {
             inspector_received_at: None,
             pending_doc_net: 0,
             pending_bg_net: 0,
-            last_stage_timings: (0, 0, 0, 0, false, 0, 0),
+            last_stage_timings: (0, 0, 0, 0, false, 0, 0, 0),
             work_dispatched_at: std::cell::Cell::new(None),
             last_ram_poll: None,
             cached_ram_bytes: (0, 0),

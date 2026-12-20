@@ -241,9 +241,41 @@ pub(super) fn import_scripts(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Re
         policy.parser_inserted = false;
         req.resource = Some(policy);
         let start = Instant::now();
-        let transfer = Transfer::with_kind(&req, TransferKind::Script, start);
+        let mut pending = Transfer::with_kind(&req, TransferKind::Script, start);
+        pending.state = TransferState::Pending;
+        let pending_id = pending.id;
+        if let Some(scope) = &rt.workers.scope {
+            let mut active = rt.collect_active_transfers();
+            active.push(pending.clone());
+            *scope
+                .active_transfers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = active;
+            scope
+                .activity_gen
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(w) = &scope.parent_waker {
+                w();
+            }
+        }
         let send_res = rt.http_client.send(req);
-        rt.transfers.push(transfer.finish(&send_res, start));
+        let finished = pending.finish(&send_res, start);
+        if let Some(scope) = &rt.workers.scope {
+            scope
+                .active_transfers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|t| t.id != pending_id);
+            scope.outgoing.send(super::Task::Transfers(vec![finished]));
+            scope
+                .activity_gen
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(w) = &scope.parent_waker {
+                w();
+            }
+        } else {
+            rt.transfers.push(finished);
+        }
         rt.requests.bump_activity();
         let response = send_res.map_err(|_| throw_dom_exception(rt, 19, "NetworkError"))?;
         let text = script(&response).map_err(|_| throw_dom_exception(rt, 19, "NetworkError"))?;

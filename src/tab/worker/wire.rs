@@ -205,7 +205,8 @@ wire_fields!(Status {
     cum_paint_us,
     scroll_blit_hit,
     dirty_pixels_pct,
-    telemetry_seq
+    telemetry_seq,
+    renderer_epoch
 });
 wire_fields!(NetLogEntry {
     id,
@@ -484,11 +485,9 @@ impl Output {
         let mut spare_frame = None;
         let mut spare_video = None;
         if let Some(status) = other.status {
-            if self
-                .status
-                .as_ref()
-                .is_some_and(|old| old.generation != status.generation)
-            {
+            if self.status.as_ref().is_some_and(|old| {
+                old.generation != status.generation || old.renderer_epoch != status.renderer_epoch
+            }) {
                 spare_frame = self.frame.take();
                 spare_video = self.video.replace(None);
                 self.inspector = None;

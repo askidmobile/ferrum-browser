@@ -834,7 +834,7 @@ pub struct Tab {
     pub(super) preserve_net_log: bool,
     pub telemetry: RenderTelemetry,
     pub(super) telemetry_seq: u32,
-    pub(super) retained_child_long_tasks: Vec<PerfLongTask>,
+    pub(super) retained_child_long_tasks: Vec<(std::time::Instant, PerfLongTask)>,
     last_ram_poll: Option<std::time::Instant>,
     cached_ram_bytes: (u64, u64),
 
@@ -5039,11 +5039,26 @@ impl Tab {
         }
     }
 
-    fn collect_long_tasks_tree(tab: &Tab, depth: usize, out: &mut Vec<PerfLongTask>) {
+    fn tab_time_origin(&self) -> std::time::Instant {
+        self.js.as_ref().map_or(self.navigation_started, |js| {
+            js.clock_origin().min(self.navigation_started)
+        })
+    }
+
+    fn collect_timed_long_tasks_tree(
+        tab: &Tab,
+        origin: std::time::Instant,
+        depth: usize,
+        out: &mut Vec<(std::time::Instant, PerfLongTask)>,
+    ) {
         if depth > 4 {
             return;
         }
-        out.extend(tab.retained_child_long_tasks.iter().cloned());
+        for (ts, item) in &tab.retained_child_long_tasks {
+            let mut norm = item.clone();
+            norm.at_ms = ts.saturating_duration_since(origin).as_millis() as u64;
+            out.push((*ts, norm));
+        }
         if let Some(js) = &tab.js {
             let mirror = tab.frames.is_visual_mirror;
             for r in js.long_tasks() {
@@ -5053,22 +5068,25 @@ impl Tab {
                 if mirror && stage < 7 {
                     continue;
                 }
-                out.push(PerfLongTask {
-                    at_ms: r.at_ms,
-                    duration_us: r.duration_us,
-                    stage,
-                    is_long_task: r.is_long_task,
-                    detail: r.detail.chars().take(120).collect(),
-                });
+                out.push((
+                    r.recorded_at,
+                    PerfLongTask {
+                        at_ms: r.recorded_at.saturating_duration_since(origin).as_millis() as u64,
+                        duration_us: r.duration_us,
+                        stage,
+                        is_long_task: r.is_long_task,
+                        detail: r.detail.chars().take(120).collect(),
+                    },
+                ));
             }
         }
         for child in tab.frames.child_tabs() {
-            Self::collect_long_tasks_tree(child, depth + 1, out);
+            Self::collect_timed_long_tasks_tree(child, origin, depth + 1, out);
         }
     }
 
-    fn trim_long_tasks(tasks: &mut Vec<PerfLongTask>) {
-        tasks.sort_by_key(|t| t.at_ms);
+    fn trim_timed_long_tasks(tasks: &mut Vec<(std::time::Instant, PerfLongTask)>) {
+        tasks.sort_by_key(|(ts, _)| *ts);
         if tasks.len() > 24 {
             let drop_n = tasks.len() - 24;
             tasks.drain(..drop_n);
@@ -5130,8 +5148,14 @@ impl Tab {
         }
         zero_tree(child, 0);
         if keep_long_tasks {
-            Self::collect_long_tasks_tree(child, 0, &mut self.retained_child_long_tasks);
-            Self::trim_long_tasks(&mut self.retained_child_long_tasks);
+            let origin = self.tab_time_origin();
+            Self::collect_timed_long_tasks_tree(
+                child,
+                origin,
+                0,
+                &mut self.retained_child_long_tasks,
+            );
+            Self::trim_timed_long_tasks(&mut self.retained_child_long_tasks);
         }
     }
 
@@ -5299,9 +5323,11 @@ impl Tab {
 
         let mut acc = TreePerfAcc::default();
         walk(self, 0, &mut acc);
-        let mut long_tasks = Vec::new();
-        Self::collect_long_tasks_tree(self, 0, &mut long_tasks);
-        Self::trim_long_tasks(&mut long_tasks);
+        let origin = self.tab_time_origin();
+        let mut timed_tasks = Vec::new();
+        Self::collect_timed_long_tasks_tree(self, origin, 0, &mut timed_tasks);
+        Self::trim_timed_long_tasks(&mut timed_tasks);
+        let long_tasks: Vec<PerfLongTask> = timed_tasks.into_iter().map(|(_, t)| t).collect();
 
         PerfSnapshot {
             js_eval_us: acc.js_eval_us,
@@ -5374,13 +5400,14 @@ impl Tab {
             .map_or(0, |w| w.net_snapshot_elapsed_ms(now))
     }
 
-    /// Returns `(cum_js_us, cum_style_us, cum_layout_us, cum_paint_us, scroll_blit_hit, dirty_pixels_pct, telemetry_seq)`
+    /// Returns `(cum_js_us, cum_style_us, cum_layout_us, cum_paint_us, scroll_blit_hit, dirty_pixels_pct, telemetry_seq, renderer_epoch)`
     /// for monotonic per-frame stage delta computation in `AppPerfState`.
-    pub fn latest_stage_timings(&self) -> (u64, u64, u64, u64, bool, u8, u32) {
+    pub fn latest_stage_timings(&self) -> (u64, u64, u64, u64, bool, u8, u32, u32) {
         if let Some(worker) = &self.worker {
             return worker.latest_stage_timings();
         }
-        self.tree_stage_timings()
+        let (js, style, layout, paint, blit, dirty, seq) = self.tree_stage_timings();
+        (js, style, layout, paint, blit, dirty, seq, 0)
     }
 
     pub fn set_viewport(&mut self, w: f32, h: f32, dark_mode: bool) {
