@@ -4718,3 +4718,4125 @@ fn coalesced_history_queue_preserves_push_before_ninety_nine_replaces_and_fragme
     assert_eq!(p.app.omnibox.text, format!("{base}/start"));
     assert_eq!(p.app.cur_tab().nav_generation, nav_gen);
 }
+
+#[test]
+fn pseudo_element_stretched_link_and_target_blank_open_product_card_in_new_tab() {
+    use ferrum_platform::MouseButton;
+
+    let mut p = Page::new(
+        r#"<!doctype html>
+        <style>
+          body { margin: 0; }
+          .card { position: relative; width: 220px; height: 260px; background: #eee; }
+          .photo { width: 220px; height: 180px; background: #ccc; }
+          .title a { display: inline-block; position: static; }
+          .title a::after { content: ""; position: absolute; inset: 0; z-index: 2; }
+          .disabled-card { position: relative; width: 220px; height: 80px; }
+          .disabled-card a::after { content: ""; position: absolute; inset: 0; pointer-events: none; }
+        </style>
+        <div class="card" id="card">
+          <div class="photo" id="photo"></div>
+          <div class="title"><a id="link" href="https://shop.example/product/42" target="_blank">Curtain</a></div>
+        </div>
+        <div class="disabled-card" id="dcard">
+          <div id="under" style="width:220px;height:80px"></div>
+          <a id="dlink" href="https://shop.example/ignored" target="_blank">x</a>
+        </div>"#,
+    );
+
+    // Clicking the photo area (covered by `a::after { position: absolute; inset: 0 }`)
+    // must hit-test to `#link` and open the `_blank` URL in a new active tab.
+    assert_eq!(
+        p.eval("document.elementFromPoint(100, 60)?.id"),
+        "link",
+        "a::after stretched overlay must resolve to its originating <a> element"
+    );
+    assert_eq!(
+        p.eval("document.elementFromPoint(100, 290)?.id"),
+        "under",
+        "a::after with pointer-events:none must let clicks pass through"
+    );
+
+    let tabs_before = p.app.tabs.len();
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let (x, y) = (vp.x + 100.0, vp.y + 60.0);
+    for ev in [
+        WindowEvent::MouseDown {
+            x,
+            y,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+        WindowEvent::MouseUp {
+            x,
+            y,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+    ] {
+        p.app.handle_event(ev, &mut p.window);
+    }
+    p.frame();
+
+    assert_eq!(
+        p.app.tabs.len(),
+        tabs_before + 1,
+        "clicking stretched a::after with target=_blank must open a new tab"
+    );
+    assert_eq!(
+        p.app.cur_tab().url.to_string(),
+        "https://shop.example/product/42"
+    );
+}
+
+#[test]
+fn window_open_and_programmatic_blank_anchor_respect_user_activation_and_noopener() {
+    use ferrum_platform::MouseButton;
+
+    let mut p = Page::new(
+        r#"<!doctype html>
+        <style>
+          body { margin: 0; }
+          button { display: block; width: 200px; height: 40px; }
+        </style>
+        <button id="btn-direct">Direct</button>
+        <button id="btn-deferred">Deferred</button>
+        <button id="btn-noopener">Noopener</button>
+        <a id="hidden-link" href="https://shop.example/card/99" target="_blank" style="display:block;height:20px"><span id="inner-span">Go</span></a>
+        <button id="btn-click-span">ClickSpan</button>
+        <script>
+          window.__blocked = window.open('https://shop.example/spam', '_blank');
+          document.getElementById('btn-direct').addEventListener('click', (e) => {
+            e.preventDefault();
+            const w = window.open('https://shop.example/card/1', '_blank');
+            window.__directOk = !!(w && w.closed === false && w.opener === window && w.location.href === 'https://shop.example/card/1');
+          });
+          document.getElementById('btn-deferred').addEventListener('click', () => {
+            const w = window.open('', '_blank');
+            w.location.href = 'https://shop.example/card/2';
+            window.__deferredOk = !!(w && w.location.href === 'https://shop.example/card/2');
+          });
+          document.getElementById('btn-noopener').addEventListener('click', () => {
+            const w = window.open('https://shop.example/card/3', '_blank', 'noopener,noreferrer');
+            window.__noopenerNull = (w === null);
+          });
+          document.getElementById('btn-click-span').addEventListener('click', () => {
+            document.getElementById('inner-span').click();
+          });
+        </script>"#,
+    );
+
+    // Unsolicited popup on load must be blocked.
+    assert_eq!(p.eval("String(window.__blocked)"), "null");
+    assert_eq!(p.app.tabs.len(), 1);
+
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        p.frame();
+    };
+
+    // 1. Direct window.open inside preventDefault() click opens active tab and returns handle.
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.cur_tab().url.to_string(), "https://shop.example/card/1");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(window.__directOk)"), "true");
+
+    // 2. Deferred window.open('', '_blank') + w.location.href = url opens new tab.
+    click_at(&mut p, 50.0, 60.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.cur_tab().url.to_string(), "https://shop.example/card/2");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(window.__deferredOk)"), "true");
+
+    // 3. window.open with noopener,noreferrer opens new tab and returns null.
+    click_at(&mut p, 50.0, 100.0);
+    assert_eq!(p.app.tabs.len(), 4);
+    assert_eq!(p.app.cur_tab().url.to_string(), "https://shop.example/card/3");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(window.__noopenerNull)"), "true");
+
+    // 4. Programmatic span.click() inside <a target="_blank"> during click opens new tab.
+    click_at(&mut p, 50.0, 160.0);
+    assert_eq!(p.app.tabs.len(), 5);
+    assert_eq!(p.app.cur_tab().url.to_string(), "https://shop.example/card/99");
+}
+
+#[test]
+fn popup_handle_controls_real_tab_navigate_postmessage_focus_and_close() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(6, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/opener" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="open1" style="display:block;width:200px;height:40px">Open1</button>
+                  <button id="open2" style="display:block;width:200px;height:40px">Open2</button>
+                  <script>
+                    window.__replies = [];
+                    window.addEventListener('message', (e) => {
+                      window.__replies.push((e.source === window.__w) + '|' + e.origin + '|' + e.data.reply);
+                    });
+                    document.getElementById('open1').addEventListener('click', () => {
+                      window.__w = window.open('/popup1', 'cardWin');
+                    });
+                    document.getElementById('open2').addEventListener('click', () => {
+                      window.__w2 = window.open('/popup1', '_blank');
+                    });
+                  </script>
+                </body>"#,
+            ),
+            "/popup1" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><script>
+                  window.__msgs = [];
+                  window.__openerInit = !!(window.opener && window.opener.closed === false);
+                  if (window.opener) {
+                    window.opener.postMessage({ reply: 'boot' }, '*');
+                  }
+                  window.addEventListener('message', (e) => {
+                    window.__msgs.push((e.source === window.opener) + '|' + e.origin + '|' + e.data.text);
+                    if (e.source) {
+                      e.source.postMessage({ reply: 'pong:' + e.data.text }, e.origin);
+                    }
+                  });
+                </script>Popup 1</body>"#,
+            ),
+            "/popup2" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>Popup 2</body>"#,
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/opener"));
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..8 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Open named popup tab; popup's inline script must already see live `window.opener`
+    // and be able to call `window.opener.postMessage(...)` before any message arrives from opener.
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.active_tab, 1);
+    assert_eq!(p.app.tabs[1].url.path, "/popup1");
+    assert_eq!(p.eval("String(window.__openerInit)"), "true");
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("window.__replies.join(',')"),
+        format!("true|{base}|boot")
+    );
+
+    // 2. postMessage() delivers real MessageEvent with a reply-capable event.source,
+    // rejects unsupported MessagePort transfer with DataCloneError without detaching the port,
+    // and routes event.source.postMessage() replies back to the opener with event.source === w.
+    p.app.active_tab = 0;
+    let port_check = p.eval(
+        r#"(() => {
+          const ch = new MessageChannel();
+          let errName = '';
+          try {
+            window.__w.postMessage('init', '*', [ch.port2]);
+          } catch (e) {
+            errName = e.name || String(e);
+          }
+          let got = '';
+          ch.port1.onmessage = (e) => { got = e.data; };
+          ch.port2.postMessage('still-alive');
+          window.__portGot = () => got;
+          return errName;
+        })()"#,
+    );
+    assert_eq!(port_check, "DataCloneError");
+    p.frame();
+    assert_eq!(p.eval("window.__portGot()"), "still-alive");
+
+    p.eval(&format!("window.__w.postMessage({{text: 'hello'}}, '{base}')"));
+    p.eval("window.__w.postMessage({text: 'blocked'}, 'https://wrong.example')");
+    for _ in 0..6 {
+        p.frame();
+    }
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.__msgs.join(',')"), format!("true|{base}|hello"));
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("window.__replies.join(',')"),
+        format!("true|{base}|boot,true|{base}|pong:hello")
+    );
+
+    // 3. focus() switches active tab back to the popup tab.
+    p.app.active_tab = 0;
+    p.eval("window.__w.focus()");
+    p.frame();
+    assert_eq!(p.app.active_tab, 1);
+
+    // 4. Subsequent location.href assignment navigates the existing popup tab (no duplicate tab).
+    p.app.active_tab = 0;
+    p.eval("window.__w.location.href = '/popup2'");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/popup2");
+
+    // 5. Re-targeting the same open named popup reuses the handle and existing tab.
+    assert_eq!(p.eval("String(window.open('/popup1', 'cardWin') === window.__w)"), "true");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/popup1");
+
+    // 6. close() closes the real opened tab and updates `closed`.
+    p.eval("window.__w.close()");
+    p.frame();
+    assert_eq!(p.app.tabs.len(), 1);
+    assert_eq!(p.eval("String(window.__w.closed)"), "true");
+
+    // 7. Closing the popup tab from the browser updates `w2.closed === true` in the opener.
+    click_at(&mut p, 50.0, 60.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.close_tab(1);
+    p.frame();
+    assert_eq!(p.app.tabs.len(), 1);
+    assert_eq!(p.eval("String(window.__w2.closed)"), "true");
+
+    drop(task);
+}
+
+#[test]
+fn window_open_resolves_named_iframes_and_caller_relative_urls() {
+    let (base, task) = common::server(6, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/host/page" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>
+                  <iframe id="pv" name="preview" src="/preview/init"></iframe>
+                  <iframe id="sub" src="/embedded/page"></iframe>
+                </body>"#,
+            ),
+            "/preview/init" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>Preview Init</body>"#,
+            ),
+            "/preview/updated" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>Preview Updated</body>"#,
+            ),
+            "/embedded/page" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><script>
+                  window.addEventListener('message', (e) => {
+                    if (e.data === 'go') window.open('next', '_top');
+                  });
+                </script>Embedded</body>"#,
+            ),
+            "/embedded/next" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>Embedded Next</body>"#,
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/host/page"));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // 1. window.open('/preview/updated', 'preview') navigates the existing named iframe
+    // without requiring user activation and without creating a new tab.
+    let same_win = p.eval("String(window.open('/preview/updated', 'preview') === document.getElementById('pv').contentWindow)");
+    assert_eq!(same_win, "true");
+    assert_eq!(p.app.tabs.len(), 1);
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.eval("document.getElementById('pv').contentWindow.location.pathname"),
+        "/preview/updated"
+    );
+
+    // 2. Relative URL passed from an iframe at `/embedded/page` targeting `_top` resolves
+    // against `/embedded/page` (`/embedded/next`), not `/host/page` (`/host/next`).
+    p.eval("document.getElementById('sub').contentWindow.postMessage('go', '*')");
+    for _ in 0..16 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.cur_tab().url.path, "/embedded/next");
+    drop(task);
+}
+
+#[test]
+fn target_blank_preserves_navigation_initiator_and_referrer_policy() {
+    use ferrum_platform::MouseButton;
+    use std::sync::{Arc, Mutex};
+
+    let seen_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let seen_b = Arc::clone(&seen_headers);
+    let (target_base_ip, task_b) = common::server(4, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/").to_owned();
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        seen_b.lock().unwrap().push((path, req.to_owned()));
+        common::response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "<!doctype html><body>Target</body>",
+        )
+    });
+    // Use `localhost` for target while opener is `127.0.0.1` so the navigation is cross-site.
+    let target_base = target_base_ip.replacen("127.0.0.1", "localhost", 1);
+    let html = format!(
+        r#"<!doctype html><body style="margin:0">
+          <a id="a1" href="{target_base}/item1" target="_blank" style="display:block;width:200px;height:40px">Item 1</a>
+          <a id="a2" href="{target_base}/item2" target="_blank" rel="noreferrer" style="display:block;width:200px;height:40px">Item 2</a>
+        </body>"#
+    );
+    let (opener_base, task_a) = common::server(2, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        common::response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            &html,
+        )
+    });
+
+    let mut p = Page::open(&format!("{opener_base}/catalog"));
+    let target_url = ferrum_net::Url::parse(&format!("{target_base}/item1")).unwrap();
+    assert!(p.app.http.cookies.store_from_header(&target_url, "strict_tok=SECRET; SameSite=Strict; Path=/"));
+    assert!(p.app.http.cookies.store_from_header(&target_url, "lax_tok=OK; SameSite=Lax; Path=/"));
+
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..8 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Cross-site target=_blank preserves cross-site Sec-Fetch-Site, Referer, and SameSite=Strict exclusion.
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 2);
+
+    // 2. Cross-site target=_blank rel="noreferrer" omits Referer while still enforcing cross-site Sec-Fetch-Site / SameSite=Strict.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 60.0);
+    assert_eq!(p.app.tabs.len(), 3);
+
+    let captured = seen_headers.lock().unwrap();
+    let req1 = captured.iter().find(|(path, _)| path == "/item1").expect("request for /item1").1.to_ascii_lowercase();
+    assert!(req1.contains("sec-fetch-site: cross-site"), "req1 headers:\n{req1}");
+    assert!(req1.contains(&format!("referer: {opener_base}/")), "req1 headers:\n{req1}");
+    assert!(req1.contains("lax_tok=ok"), "req1 headers:\n{req1}");
+    assert!(!req1.contains("strict_tok=secret"), "SameSite=Strict cookie leaked on _blank:\n{req1}");
+
+    let req2 = captured.iter().find(|(path, _)| path == "/item2").expect("request for /item2").1.to_ascii_lowercase();
+    assert!(req2.contains("sec-fetch-site: cross-site"), "req2 headers:\n{req2}");
+    assert!(!req2.contains("referer:"), "rel=noreferrer leaked Referer:\n{req2}");
+    assert!(!req2.contains("strict_tok=secret"), "SameSite=Strict cookie leaked on noreferrer _blank:\n{req2}");
+
+    drop(task_a);
+    drop(task_b);
+}
+
+#[test]
+fn popup_ids_survive_opener_reload_noopener_bypasses_named_iframe_and_anchor_preserves_script_open() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(10, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/opener" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="open-btn" style="display:block;width:200px;height:40px">Open</button>
+                  <button id="noop-btn" style="display:block;width:200px;height:40px">NoopenerNamed</button>
+                  <a id="both-link" href="/anchor-dest" target="_blank" style="display:block;width:200px;height:40px">Both</a>
+                  <iframe id="pv" name="preview" src="/preview-init" style="width:100px;height:40px"></iframe>
+                  <script>
+                    document.getElementById('open-btn').addEventListener('click', () => {
+                      window.__p = window.open('/pop', '_blank');
+                    });
+                    document.getElementById('noop-btn').addEventListener('click', () => {
+                      window.__noopRet = window.open('/fresh-tab', 'preview', 'noopener');
+                    });
+                    document.getElementById('both-link').addEventListener('click', () => {
+                      window.open('/script-dest', '_blank');
+                    });
+                  </script>
+                </body>"#,
+            ),
+            "/preview-init" | "/pop" | "/fresh-tab" | "/anchor-dest" | "/script-dest" => {
+                common::response(
+                    "200 OK",
+                    "Content-Type: text/html; charset=utf-8\r\n",
+                    &format!("<!doctype html><body>{path}</body>"),
+                )
+            }
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/opener"));
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..8 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Open popup #1, reload opener tab, then open popup #2.
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 0;
+    p.app.tabs[0].reload(&mut p.app.storage);
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    let old_tab_id = p.app.tabs[1].id;
+    let new_tab_id = p.app.tabs[2].id;
+
+    // Closing popup #1 from UI must NOT mark the post-reload popup #2 handle closed.
+    p.app.close_tab(1);
+    p.frame();
+    p.app.active_tab = 0;
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].id, new_tab_id);
+    assert_ne!(p.app.tabs[1].id, old_tab_id);
+    assert_eq!(p.eval("String(window.__p.closed)"), "false");
+
+    // Closing popup #2 via the new document's handle closes popup #2 cleanly.
+    p.eval("window.__p.close()");
+    p.frame();
+    assert_eq!(p.app.tabs.len(), 1);
+    assert_eq!(p.eval("String(window.__p.closed)"), "true");
+
+    // 2. window.open(url, 'preview', 'noopener') opens a new tab instead of overwriting `<iframe name="preview">`.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 60.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/fresh-tab");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(window.__noopRet)"), "null");
+    assert_eq!(
+        p.eval("document.getElementById('pv').contentWindow.location.pathname"),
+        "/preview-init"
+    );
+
+    // 3. Non-prevented <a target="_blank"> click whose handler also calls window.open() opens BOTH tabs.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 100.0);
+    assert_eq!(p.app.tabs.len(), 4);
+    let paths: Vec<&str> = p.app.tabs.iter().map(|t| t.url.path.as_str()).collect();
+    assert!(paths.contains(&"/anchor-dest"), "paths={paths:?}");
+    assert!(paths.contains(&"/script-dest"), "paths={paths:?}");
+
+    drop(task);
+}
+
+#[test]
+fn pseudo_element_hit_offsets_and_document_referrer_policy_on_target_blank() {
+    use ferrum_platform::MouseButton;
+    use std::sync::{Arc, Mutex};
+
+    // 1. Positioned ::after starting at (40, 20) inside its owner reports owner-relative
+    // offsetX/offsetY (50, 30), not pseudo-box-relative (10, 10).
+    let mut p = Page::new(
+        r#"<!doctype html>
+        <style>
+          body { margin: 0; }
+          #owner { position: relative; width: 120px; height: 80px; background: #eee; }
+          #owner::after { content: ""; position: absolute; left: 40px; top: 20px; width: 60px; height: 40px; }
+        </style>
+        <div id="owner"></div>
+        <script>
+          window.__off = '';
+          document.getElementById('owner').addEventListener('click', (e) => {
+            window.__off = Math.round(e.offsetX) + ',' + Math.round(e.offsetY);
+          });
+        </script>"#,
+    );
+    let vp = p.app.chrome_layout.webpage_viewport;
+    for ev in [
+        WindowEvent::MouseDown {
+            x: vp.x + 50.0,
+            y: vp.y + 30.0,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+        WindowEvent::MouseUp {
+            x: vp.x + 50.0,
+            y: vp.y + 30.0,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+    ] {
+        p.app.handle_event(ev, &mut p.window);
+    }
+    p.frame();
+    assert_eq!(p.eval("window.__off"), "50,30");
+
+    // 2. Document `Referrer-Policy: no-referrer` applies to `<a target="_blank">` without
+    // per-link rel/referrerpolicy attributes.
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen_b = Arc::clone(&seen);
+    let (target_base_ip, task_b) = common::server(2, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        seen_b.lock().unwrap().push(req.to_owned());
+        common::response("200 OK", "Content-Type: text/html\r\n", "<!doctype html>ok")
+    });
+    let target_base = target_base_ip.replacen("127.0.0.1", "localhost", 1);
+    let html = format!(
+        r#"<!doctype html><body style="margin:0"><a href="{target_base}/dest" target="_blank" style="display:block;width:200px;height:40px">Go</a></body>"#
+    );
+    let (opener_base, task_a) = common::server(2, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        common::response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\nReferrer-Policy: no-referrer\r\n",
+            &html,
+        )
+    });
+    let mut p2 = Page::open(&format!("{opener_base}/doc"));
+    let vp2 = p2.app.chrome_layout.webpage_viewport;
+    for ev in [
+        WindowEvent::MouseDown {
+            x: vp2.x + 50.0,
+            y: vp2.y + 20.0,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+        WindowEvent::MouseUp {
+            x: vp2.x + 50.0,
+            y: vp2.y + 20.0,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+    ] {
+        p2.app.handle_event(ev, &mut p2.window);
+    }
+    for _ in 0..8 {
+        p2.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let req = seen.lock().unwrap().first().expect("request to /dest").to_ascii_lowercase();
+    assert!(req.contains("sec-fetch-site: cross-site"), "headers:\n{req}");
+    assert!(!req.contains("referer:"), "document Referrer-Policy: no-referrer leaked Referer:\n{req}");
+
+    drop(task_a);
+    drop(task_b);
+}
+
+#[test]
+fn iframe_opened_popup_routes_replies_to_opening_realm_and_self_window_name_navigates_in_place() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(6, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/host" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="from-iframe" style="display:block;width:200px;height:40px">OpenFromIframe</button>
+                  <a id="self-named" href="/same-tab" target="mywin" style="display:block;width:200px;height:40px">SelfNamed</a>
+                  <iframe id="child"></iframe>
+                  <script>
+                    window.name = 'mywin';
+                    window.__outerMsgs = [];
+                    window.addEventListener('message', (e) => { window.__outerMsgs.push(e.data); });
+                    const cw = document.getElementById('child').contentWindow;
+                    cw.eval(`
+                      window.__childMsgs = [];
+                      window.addEventListener('message', (e) => {
+                        window.__childMsgs.push((e.source === window.__pw) + ':' + e.data);
+                      });
+                      window.openPop = () => { window.__pw = window.open('/child-pop', '_blank'); };
+                    `);
+                    document.getElementById('from-iframe').addEventListener('click', () => {
+                      cw.openPop();
+                    });
+                  </script>
+                </body>"#,
+            ),
+            "/child-pop" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><script>
+                  if (window.opener) window.opener.postMessage('to-iframe', '*');
+                </script>Pop</body>"#,
+            ),
+            "/same-tab" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><body>SameTab</body>",
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/host"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Popup opened by in-heap child iframe sends window.opener.postMessage() back to
+    // the opening iframe realm (not realm 0).
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("window.__outerMsgs.length"), "0");
+    assert_eq!(
+        p.eval("document.getElementById('child').contentWindow.__childMsgs.join(',')"),
+        "true:to-iframe"
+    );
+
+    // 2. Clicking <a target="mywin"> when window.name === "mywin" navigates in place (no new tab).
+    let tabs_before = p.app.tabs.len();
+    click_at(&mut p, 50.0, 60.0);
+    assert_eq!(p.app.tabs.len(), tabs_before);
+    assert_eq!(p.app.tabs[0].url.path, "/same-tab");
+
+    drop(task);
+}
+
+#[test]
+fn popup_inherits_sandbox_initializes_window_name_and_forwards_from_http_iframe() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(12, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/host" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <iframe id="sb-locked" sandbox="allow-scripts allow-popups" src="/child-sb"
+                          style="display:block;border:0;width:200px;height:40px"></iframe>
+                  <iframe id="sb-escape" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox" src="/child-esc"
+                          style="display:block;border:0;width:200px;height:40px"></iframe>
+                  <iframe id="http-child" src="/child-http"
+                          style="display:block;border:0;width:200px;height:40px"></iframe>
+                </body>"#,
+            ),
+            "/child-sb" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="b" style="width:200px;height:40px" onclick="window.open('/sb-pop', 'sbWin')">OpenSB</button>
+                </body>"#,
+            ),
+            "/child-esc" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="b" style="width:200px;height:40px" onclick="window.open('/sb-pop', 'escWin')">OpenEsc</button>
+                </body>"#,
+            ),
+            "/sb-pop" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <a id="self-link" href="/sb-pop-next" target="escWin" style="display:block;width:200px;height:40px">SelfLink</a>
+                  <form id="f" action="/form-submitted"><button type="submit">Go</button></form>
+                  <script>
+                    window.__initName = window.name;
+                    window.__initOrigin = window.origin;
+                  </script>
+                </body>"#,
+            ),
+            "/sb-pop-next" | "/form-submitted" | "/http-pop-2" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!("<!doctype html><body>{path}</body>"),
+            ),
+            "/child-http" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="b" style="width:200px;height:40px">OpenHttp</button>
+                  <script>
+                    window.__childReplies = [];
+                    window.addEventListener('message', (e) => { window.__childReplies.push(e.data); });
+                    document.getElementById('b').addEventListener('click', () => {
+                      window.__hp = window.open('/http-pop-1', 'httpPop');
+                    });
+                    window.addEventListener('message', (e) => {
+                      if (e.data === 'nav') window.__hp.location.href = '/http-pop-2';
+                      if (e.data === 'close') window.__hp.close();
+                    });
+                  </script>
+                </body>"#,
+            ),
+            "/http-pop-1" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><script>
+                  window.__popName = window.name;
+                  if (window.opener) window.opener.postMessage('from-http-pop', '*');
+                </script>Pop1</body>"#,
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/host"));
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..12 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Popup from `sandbox="allow-scripts allow-popups"` (without allow-popups-to-escape-sandbox)
+    // inherits opaque origin (`window.origin === "null"`) and disabled form submission, and gets `window.name`.
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.eval("window.__initName"), "sbWin");
+    assert_eq!(p.eval("window.__initOrigin"), "null");
+    p.eval("document.getElementById('f').submit()");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.app.cur_tab().url.path,
+        "/sb-pop",
+        "sandboxed popup without allow-forms must block form submission"
+    );
+
+    // 2. Popup from `sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"` escapes sandbox,
+    // gets real origin and `window.name === 'escWin'`, and clicking `<a target="escWin">` navigates in place.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 60.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.eval("window.__initName"), "escWin");
+    assert_eq!(p.eval("window.__initOrigin"), base);
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 3, "<a target='escWin'> inside popup named 'escWin' must navigate in place");
+    assert_eq!(p.app.cur_tab().url.path, "/sb-pop-next");
+
+    // 3. Host-managed HTTP `<iframe>` opens a popup, gets `window.name === 'httpPop'`,
+    // receives reply from `window.opener.postMessage`, navigates via `location.href`, and closes the tab.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 100.0);
+    assert_eq!(p.app.tabs.len(), 4);
+    assert_eq!(p.app.tabs[3].url.path, "/http-pop-1");
+    assert_eq!(p.eval("window.__popName"), "httpPop");
+    p.app.active_tab = 0;
+    p.eval("document.getElementById('http-child').contentWindow.postMessage('nav', '*')");
+    for _ in 0..14 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 4);
+    assert_eq!(p.app.tabs[3].url.path, "/http-pop-2");
+    p.eval("document.getElementById('http-child').contentWindow.postMessage('close', '*')");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 3);
+
+    drop(task);
+}
+
+#[test]
+fn anchor_target_reuses_existing_named_popup_and_tracks_window_name_updates() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(24, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/host" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="open-btn" style="display:block;width:200px;height:30px"
+                          onclick="window.__w = window.open('/p1', 'preview')">Open</button>
+                  <a id="a-mouse" href="/p2" target="preview"
+                     style="display:block;width:200px;height:30px">Mouse</a>
+                  <button id="btn-prog" style="display:block;width:200px;height:30px"
+                          onclick="document.getElementById('a-prog').click()">Prog</button>
+                  <a id="a-prog" href="/p3" target="preview" style="display:none">ProgLink</a>
+                  <a id="a-noop" href="/p4" target="preview" rel="noopener"
+                     style="display:block;width:200px;height:30px">Noop</a>
+                  <a id="a-renamed" href="/p7" target="renamed"
+                     style="display:block;width:200px;height:30px">Renamed</a>
+                </body>"#,
+            ),
+            "/p1" | "/p2" | "/p3" | "/p4" | "/p5" | "/p7" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!(
+                    "<!doctype html><body><script>window.__seenName = window.name;</script>{path}</body>"
+                ),
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/host"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Open named popup `'preview'` via `window.open`.
+    click_at(&mut p, 50.0, 15.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/p1");
+    assert_eq!(p.eval("window.__seenName"), "preview");
+
+    // 2. Mouse click on `<a target="preview">` reuses tab 1 instead of opening tab 2.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 45.0);
+    assert_eq!(p.app.tabs.len(), 2, "<a target='preview'> must reuse existing popup tab");
+    assert_eq!(p.app.active_tab, 1);
+    assert_eq!(p.app.tabs[1].url.path, "/p2");
+
+    // 3. Programmatic `anchor.click()` on `<a target="preview">` also reuses tab 1.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 75.0);
+    assert_eq!(p.app.tabs.len(), 2, "programmatic a.click() must reuse existing popup tab");
+    assert_eq!(p.app.active_tab, 1);
+    assert_eq!(p.app.tabs[1].url.path, "/p3");
+
+    // 4. `<a target="preview" rel="noopener">` opens a fresh tab without reusing tab 1.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 105.0);
+    assert_eq!(p.app.tabs.len(), 3, "rel=noopener must not reuse named popup");
+    assert_eq!(p.app.tabs[2].url.path, "/p4");
+    assert_eq!(p.eval("window.__seenName"), "");
+
+    // 5. Rename tab 1 to `'renamed'` and navigate same-origin; new name persists
+    // and `<a target="renamed">` reuses tab 1 while `<a target="preview">` opens a new tab.
+    p.app.active_tab = 1;
+    p.eval("window.name = 'renamed'; location.href = '/p5';");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[1].url.path, "/p5");
+    assert_eq!(p.eval("window.__seenName"), "renamed");
+
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 135.0);
+    assert_eq!(p.app.tabs.len(), 3, "<a target='renamed'> must reuse renamed tab 1");
+    assert_eq!(p.app.active_tab, 1);
+    assert_eq!(p.app.tabs[1].url.path, "/p7");
+
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 45.0);
+    assert_eq!(p.app.tabs.len(), 4, "old name 'preview' must open a new tab after rename");
+    assert_eq!(p.app.tabs[3].url.path, "/p2");
+
+    drop(task);
+}
+
+#[test]
+fn sibling_popup_alias_handle_and_script_open_after_window_name_change() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(24, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/host" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="open-a" style="display:block;width:200px;height:30px"
+                          onclick="window.__wa = window.open('/pop-a', 'winA')">A</button>
+                  <button id="open-b" style="display:block;width:200px;height:30px"
+                          onclick="window.__wb = window.open('/pop-b', 'winB')">B</button>
+                  <button id="open-preview" style="display:block;width:200px;height:30px"
+                          onclick="window.__wp = window.open('/p-first', 'preview')">P1</button>
+                  <button id="open-preview-2" style="display:block;width:200px;height:30px"
+                          onclick="window.__wp2 = window.open('/p-second', 'preview')">P2</button>
+                  <button id="open-renamed" style="display:block;width:200px;height:30px"
+                          onclick="window.__wp3 = window.open('/p-third', 'renamed')">P3</button>
+                </body>"#,
+            ),
+            "/pop-a" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="reuse-b" style="display:block;width:200px;height:30px"
+                          onclick="window.__aliasB = window.open('/pop-b-2', 'winB')">ReuseB</button>
+                  <script>
+                    window.__replies = [];
+                    window.addEventListener('message', (e) => { window.__replies.push(e.data); });
+                  </script>
+                </body>"#,
+            ),
+            "/pop-b" | "/pop-b-2" | "/pop-b-3" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!(
+                    r#"<!doctype html><body><script>
+                      window.__msgs = [];
+                      window.addEventListener('message', (e) => {{
+                        window.__msgs.push(e.data);
+                        if (e.source) e.source.postMessage('ack:' + e.data, '*');
+                      }});
+                    </script>{path}</body>"#
+                ),
+            ),
+            "/p-first" | "/p-second" | "/p-third" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!("<!doctype html><body><script>window.__n = window.name;</script>{path}</body>"),
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/host"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Host opens sibling popups `winA` (tab 1) and `winB` (tab 2).
+    click_at(&mut p, 50.0, 15.0);
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 45.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[1].url.path, "/pop-a");
+    assert_eq!(p.app.tabs[2].url.path, "/pop-b");
+
+    // 2. `winA` calls `window.open('/pop-b-2', 'winB')`: must reuse tab 2 AND bind alias handle!
+    p.app.active_tab = 1;
+    click_at(&mut p, 50.0, 15.0);
+    assert_eq!(p.app.tabs.len(), 3, "sibling window.open('winB') must reuse tab 2");
+    assert_eq!(p.app.tabs[2].url.path, "/pop-b-2");
+
+    // Alias handle controls tab 2: postMessage + reply, navigate, and close.
+    p.app.active_tab = 1;
+    p.eval("window.__aliasB.postMessage('from-A', '*');");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.eval("window.__replies.join(',')"), "ack:from-A");
+    p.eval("window.__aliasB.location.href = '/pop-b-3';");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[2].url.path, "/pop-b-3");
+    p.eval("window.__aliasB.close();");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 2, "alias handle close() must close reused tab 2");
+    assert_eq!(p.eval("String(window.__aliasB.closed)"), "true");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(window.__wb.closed)"), "true", "original opener handle must also see closed=true");
+
+    // 3. Script `window.open` after popup changes `window.name` from `'preview'` to `'renamed'`.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 75.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.path, "/p-first");
+    assert_eq!(p.eval("window.__n"), "preview");
+    p.eval("window.name = 'renamed';");
+    for _ in 0..6 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Opening `'preview'` again must create a new tab (tab 3) instead of navigating renamed tab 2.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 105.0);
+    assert_eq!(p.app.tabs.len(), 4, "window.open('preview') must open a new tab after rename");
+    assert_eq!(p.app.tabs[2].url.path, "/p-first");
+    assert_eq!(p.app.tabs[3].url.path, "/p-second");
+
+    // Opening `'renamed'` reuses tab 2 and returns the original handle.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 135.0);
+    assert_eq!(p.app.tabs.len(), 4, "window.open('renamed') must reuse renamed tab 2");
+    assert_eq!(p.app.tabs[2].url.path, "/p-third");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(window.__wp3 === window.__wp)"), "true");
+
+    drop(task);
+}
+
+#[test]
+fn non_activated_sibling_lookup_preserves_empty_url_doc_and_opener_messaging_survives_reload() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(24, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/host" | "/host-reloaded" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="open-a" style="display:block;width:200px;height:30px"
+                          onclick="window.__wa = window.open('/sib-a', 'sibA')">A</button>
+                  <button id="open-b" style="display:block;width:200px;height:30px"
+                          onclick="window.__wb = window.open('/sib-b', 'sibB')">B</button>
+                  <script>
+                    window.__hostInbox = [];
+                    window.__lastSource = null;
+                    window.addEventListener('message', (e) => {
+                      window.__hostInbox.push(e.origin + '|' + e.data);
+                      window.__lastSource = e.source;
+                    });
+                  </script>
+                </body>"#,
+            ),
+            "/sib-a" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><script>
+                  window.__aInbox = [];
+                  window.addEventListener('message', (e) => { window.__aInbox.push(e.data); });
+                </script>SibA</body>"#,
+            ),
+            "/sib-b" | "/sib-b-next" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!(
+                    r#"<!doctype html><body><script>
+                      window.__marker = 'alive:{path}';
+                      window.__bInbox = [];
+                      window.addEventListener('message', (e) => {{ window.__bInbox.push(e.data); }});
+                    </script>{path}</body>"#
+                ),
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/host"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // Host opens sibling popups `sibA` (tab 1) and `sibB` (tab 2).
+    click_at(&mut p, 50.0, 15.0);
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 45.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.path, "/sib-b");
+
+    // 1. Without transient user activation, `sibA` calls `window.open('', 'sibB')`:
+    // must return a live handle and PRESERVE `sibB`'s existing document (not navigate to about:blank!).
+    p.app.active_tab = 1;
+    assert_eq!(
+        p.eval("window.__hB = window.open('', 'sibB'); String(window.__hB !== null && !window.__hB.closed)"),
+        "true"
+    );
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.path, "/sib-b", "empty URL lookup must preserve sibB's document");
+    p.app.active_tab = 2;
+    assert_eq!(p.eval("window.__marker"), "alive:/sib-b");
+
+    // Non-activated handle controls `sibB` (postMessage + navigate without creating a new tab).
+    p.app.active_tab = 1;
+    p.eval("window.__hB.postMessage('ping-sib', '*');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 2;
+    assert_eq!(p.eval("window.__bInbox.join(',')"), "ping-sib");
+
+    // Non-activated `window.open('/sib-b-next', 'sibB')` navigates existing `sibB`.
+    p.app.active_tab = 1;
+    p.eval("window.open('/sib-b-next', 'sibB');");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.path, "/sib-b-next");
+
+    // Non-activated `window.open('/sib-b-next', 'nonexistent')` must still be blocked by popup blocker.
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("String(window.open('/sib-b-next', 'nonexistent'))"), "null");
+    for _ in 0..4 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 3);
+
+    // 2. Opener navigates to a replacement same-origin document (`/host-reloaded`);
+    // `sibA`'s `window.opener.postMessage` must still reach the replacement document
+    // (honoring targetOrigin), and `event.source` on the reloaded opener can reply back!
+    p.app.active_tab = 0;
+    p.eval("location.href = '/host-reloaded';");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.path, "/host-reloaded");
+
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("String(window.opener.closed)"), "false");
+    p.eval(&format!(
+        "window.opener.postMessage('wrong-origin', 'https://other.invalid'); window.opener.postMessage('after-reload', '{base}');"
+    ));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("window.__hostInbox.join(',')"),
+        format!("{base}|after-reload"),
+        "reloaded opener must receive postMessage with targetOrigin validation"
+    );
+    p.eval("window.__lastSource.postMessage('back-from-reloaded', '*');");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.__aInbox.join(',')"), "back-from-reloaded");
+
+    // 3. Reloading `sibA` preserves its `host_named_windows` snapshot so a non-activated
+    // `window.open('', 'sibB')` still resolves `sibB` without recreating or erasing it.
+    p.app.tabs[1].reload(&mut p.app.storage);
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 1;
+    assert_eq!(
+        p.eval("const h = window.open('', 'sibB'); String(h !== null && !h.closed)"),
+        "true",
+        "reloaded sibling tab must retain host_named_windows for non-activated lookup"
+    );
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.path, "/sib-b-next");
+
+    // 4. Reloaded opener opens a fresh popup and still receives distinct rebound handle
+    // from surviving `sibA` (closing `event.source` closes `sibA`, leaving the new popup open).
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 15.0);
+    assert_eq!(p.app.tabs.len(), 3); // reuses `sibA`
+    p.app.active_tab = 1;
+    p.eval("window.opener.postMessage('again-from-a', '*');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("String(window.__lastSource !== null && window.__lastSource !== window.__wa)"),
+        "true"
+    );
+    p.eval("window.__lastSource.close();");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 2, "rebound handle close() must close surviving sibA cleanly");
+    assert_eq!(p.app.tabs[1].url.path, "/sib-b-next");
+
+    drop(task);
+}
+
+#[test]
+fn popup_consumes_activation_resolves_live_base_and_avoids_opener_cycle() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(24, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/old/host" | "/new/dir/index.html" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="double-open" style="display:block;width:200px;height:30px"
+                          onclick="window.__first = window.open('/pop', 'p1'); window.__second = window.open('/pop2', '_blank');">Open</button>
+                  <script>
+                    window.name = 'mainHost';
+                    window.__hostOpener = String(window.opener);
+                  </script>
+                </body>"#,
+            ),
+            "/pop" | "/pop2" | "/new/dir/leaf" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!("<!doctype html><body>{path}</body>"),
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/old/host"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let (x, y) = (vp.x + 50.0, vp.y + 15.0);
+    for ev in [
+        WindowEvent::MouseDown {
+            x,
+            y,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+        WindowEvent::MouseUp {
+            x,
+            y,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+    ] {
+        p.app.handle_event(ev, &mut p.window);
+    }
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // 1. One trusted click creates only the first popup and consumes transient activation.
+    assert_eq!(p.app.tabs.len(), 2, "second window.open in same click must be blocked after consuming activation");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(window.__first !== null && window.__second === null)"), "true");
+
+    // 2. SPA `history.pushState` changes caller base URL; relative `w.location.href` uses live base!
+    p.eval("history.pushState({}, '', '/new/dir/index.html'); window.__first.location.href = 'leaf';");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[1].url.path, "/new/dir/leaf");
+
+    // 3. Popup targeting named top-level `'mainHost'` registers an alias without setting `tabs[0].opener`
+    // (avoiding an opener cycle and preserving `window.opener === null` across reload).
+    p.app.active_tab = 1;
+    assert_eq!(
+        p.eval("const h = window.open('', 'mainHost'); String(h !== null && !h.closed)"),
+        "true"
+    );
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.tabs[0].reload(&mut p.app.storage);
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("window.__hostOpener"), "null", "reloading original top-level tab must not fabricate window.opener");
+
+    drop(task);
+}
+
+#[test]
+fn blank_popup_initializes_runtime_and_named_link_preserves_opener() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(24, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/host" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="open-blank" style="display:block;width:200px;height:30px"
+                          onclick="window.__b = window.open('about:blank', 'blankWin')">Blank</button>
+                  <a id="cb-link" href="/callback" target="cbWin"
+                     style="display:block;width:200px;height:30px">Callback</a>
+                  <a id="cb-noop" href="/callback" target="cbNoop" rel="noopener"
+                     style="display:block;width:200px;height:30px">Noop</a>
+                  <script>
+                    window.__inbox = [];
+                    window.addEventListener('message', (e) => {
+                      window.__inbox.push(e.data);
+                      if (e.source && e.data === 'oauth-ok') e.source.postMessage('ack-cb', '*');
+                    });
+                  </script>
+                </body>"#,
+            ),
+            "/callback" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><script>
+                  window.__hasOpener = window.opener !== null;
+                  window.__cbInbox = [];
+                  window.addEventListener('message', (e) => { window.__cbInbox.push(e.data); });
+                  if (window.opener) window.opener.postMessage('oauth-ok', '*');
+                </script>Callback</body>"#,
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/host"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. `window.open('about:blank', 'blankWin')` from HTTP page initializes a live blank document & JS runtime.
+    click_at(&mut p, 50.0, 15.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.to_string(), "about:blank");
+    assert_eq!(p.eval("window.name"), "blankWin");
+    assert_eq!(p.eval("String(window.opener !== null && !window.opener.closed)"), "true");
+    p.eval("window.opener.postMessage('from-blank', '*');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("window.__inbox.join(',')"), "from-blank");
+
+    // 2. `<a href="/callback" target="cbWin">` (without noopener) preserves real `window.opener`
+    // and supports bidirectional postMessage via `window.opener` + `event.source`.
+    click_at(&mut p, 50.0, 45.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.path, "/callback");
+    assert_eq!(p.eval("String(window.__hasOpener)"), "true");
+    assert_eq!(p.eval("window.__cbInbox.join(',')"), "ack-cb");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("window.__inbox.join(',')"), "from-blank,oauth-ok");
+
+    // 3. `<a href="/callback" target="cbNoop" rel="noopener">` still keeps `window.opener === null`.
+    click_at(&mut p, 50.0, 75.0);
+    assert_eq!(p.app.tabs.len(), 4);
+    assert_eq!(p.eval("String(window.__hasOpener)"), "false");
+
+    drop(task);
+}
+
+#[test]
+fn close_then_reopen_same_name_explicit_blank_reuse_and_blank_creator_origin() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(24, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/dir/host" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="open-p" style="display:block;width:200px;height:30px"
+                          onclick="window.__w = window.open('/dir/first', 'preview')">Open</button>
+                  <button id="reopen-p" style="display:block;width:200px;height:30px"
+                          onclick="window.__w.close(); window.__w = window.open('/dir/second', 'preview')">Reopen</button>
+                  <button id="open-blank" style="display:block;width:200px;height:30px"
+                          onclick="window.__b = window.open('', 'blankOrig')">Blank</button>
+                  <script>
+                    window.__hostMsgs = [];
+                    window.addEventListener('message', (e) => { window.__hostMsgs.push(e.origin + '|' + e.data); });
+                  </script>
+                </body>"#,
+            ),
+            "/dir/first" | "/dir/second" | "/dir/rel" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!("<!doctype html><body>{path}</body>"),
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/dir/host"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Open `'preview'`, then in one click `w.close(); w = window.open('/dir/second', 'preview')`:
+    // replacement tab must stay open at `/dir/second` and handle must remain open!
+    click_at(&mut p, 50.0, 15.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/dir/first");
+
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 45.0);
+    assert_eq!(p.app.tabs.len(), 2, "close()+reopen same name must leave replacement tab open");
+    assert_eq!(p.app.tabs[1].url.path, "/dir/second");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(window.__w !== null && !window.__w.closed)"), "true");
+
+    // 2. Explicit `window.open('about:blank', 'preview')` navigates the reused popup to `about:blank`.
+    assert_eq!(p.eval("String(window.open('about:blank', 'preview') === window.__w)"), "true");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.to_string(), "about:blank");
+
+    // 3. Initial unsandboxed `about:blank` popup inherits creator origin and fallback base URL.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 75.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.to_string(), "about:blank");
+    assert_eq!(p.eval("location.href"), "about:blank");
+    assert_eq!(p.eval("window.origin"), base);
+    p.eval(&format!(
+        "window.__bInbox = []; window.addEventListener('message', (e) => {{ window.__bInbox.push(e.origin + '|' + e.data); }}); window.opener.postMessage('hi-from-blank', '{base}');"
+    ));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("window.__hostMsgs.join(',')"),
+        format!("{base}|hi-from-blank"),
+        "blank popup messages must carry inherited creator origin"
+    );
+    p.eval(&format!("window.__b.postMessage('hi-to-blank', '{base}');"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 2;
+    assert_eq!(
+        p.eval("window.__bInbox.join(',')"),
+        format!("{base}|hi-to-blank"),
+        "blank popup must accept messages addressed to creator origin"
+    );
+    // Relative navigation from blank popup resolves against creator fallback base `/dir/host`.
+    p.eval("location.href = 'rel';");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[2].url.path, "/dir/rel");
+
+    drop(task);
+}
+
+#[test]
+fn blank_popup_inherits_base_href_and_shared_handle_replies_to_sending_realm() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(24, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/page" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html>
+                <head><base href="/assets/"></head>
+                <body style="margin:0">
+                  <button id="open-blank" style="display:block;width:200px;height:30px"
+                          onclick="window.__b = window.open('', 'blankBase')">Blank</button>
+                  <button id="open-echo" style="display:block;width:200px;height:30px"
+                          onclick="window.__shared = window.open('/echo', 'sharedPop')">Echo</button>
+                  <iframe id="f2" style="width:200px;height:40px"></iframe>
+                  <script>
+                    window.__topReplies = [];
+                    window.addEventListener('message', (e) => { window.__topReplies.push(e.data); });
+                  </script>
+                </body>"#,
+            ),
+            "/echo" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><script>
+                  window.addEventListener('message', (e) => {
+                    if (e.source) e.source.postMessage('reply:' + e.data, '*');
+                  });
+                </script>Echo</body>"#,
+            ),
+            "/assets/next" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><body>assets-next</body>",
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/page"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Opener at `/page` with `<base href="/assets/">` opens blank popup:
+    // relative `location.href = 'next'` must resolve to `/assets/next`, not `/next`.
+    click_at(&mut p, 50.0, 15.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.to_string(), "about:blank");
+    assert_eq!(p.eval("window.origin"), base);
+    p.eval("location.href = 'next';");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[1].url.path, "/assets/next");
+
+    // 2. Top-level opens `/echo` (`sharedPop`), then same-origin in-heap iframe `f2`
+    // posts via the shared handle; popup's `e.source.postMessage` reply must arrive in `f2`!
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 45.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.path, "/echo");
+
+    p.app.active_tab = 0;
+    p.eval(
+        "const cw = document.getElementById('f2').contentWindow; \
+         cw.eval(\"window.__f2Replies = []; window.addEventListener('message', (e) => { window.__f2Replies.push(e.data); }); const h = window.open('', 'sharedPop'); h.postMessage('from-f2', '*');\");",
+    );
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("document.getElementById('f2').contentWindow.eval('window.__f2Replies.join(\",\")')"),
+        "reply:from-f2",
+        "reply to message sent from iframe f2 must be delivered to f2, not opening realm 0"
+    );
+    assert_eq!(
+        p.eval("window.__topReplies.join(',')"),
+        "",
+        "top-level realm 0 must not receive reply addressed to iframe f2"
+    );
+
+    drop(task);
+}
+
+#[test]
+fn noreferrer_self_nav_reused_blank_creator_and_obsolete_alias_pruning() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+    use std::sync::{Arc, Mutex};
+
+    let referers: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let referers_srv = Arc::clone(&referers);
+
+    let (base, task) = common::server(160, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let referer = req.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("referer").then(|| v.trim().to_owned())
+        });
+        let body = if path.starts_with("/dest-") {
+            referers_srv.lock().unwrap().push((path.to_owned(), referer));
+            format!("<!doctype html><html><body>dest:{path}</body></html>")
+        } else {
+            match path {
+                "/page" => concat!(
+                    "<!doctype html><html><head><base href='/assets/'></head>",
+                    "<body style='margin:0'>",
+                    "<button id='open-preview' style='display:block;width:120px;height:25px' ",
+                    "onclick=\"window.__p = window.open('/popup-http', 'preview');\">open</button>",
+                    "<button id='reuse-blank' style='display:block;width:120px;height:25px' ",
+                    "onclick=\"window.open('about:blank', 'preview');\">blank</button>",
+                    "<button id='open-sib-a' style='display:block;width:120px;height:25px' ",
+                    "onclick=\"window.open('/sib-a', 'winA');\">a</button>",
+                    "<button id='open-sib-b' style='display:block;width:120px;height:25px' ",
+                    "onclick=\"window.open('/sib-b', 'winB');\">b</button>",
+                    "<iframe id='sub' src='/sub'></iframe>",
+                    "</body></html>",
+                )
+                .to_owned(),
+                "/sub" => "<!doctype html><html><body>sub</body></html>".to_owned(),
+                "/popup-http" => "<!doctype html><html><body>http-popup</body></html>".to_owned(),
+                "/assets/reused-next" => {
+                    "<!doctype html><html><body>reused-next</body></html>".to_owned()
+                }
+                "/sib-a" => concat!(
+                    "<!doctype html><html><body>",
+                    "<script>",
+                    "window.__replies = [];",
+                    "window.addEventListener('message', (e) => { window.__replies.push(e.data); });",
+                    "</script></body></html>",
+                )
+                .to_owned(),
+                "/sib-b" => concat!(
+                    "<!doctype html><html><body>",
+                    "<script>",
+                    "window.addEventListener('message', (e) => {",
+                    "  if (e.source) e.source.postMessage('pong:' + e.data, '*');",
+                    "});",
+                    "</script></body></html>",
+                )
+                .to_owned(),
+                _ => format!("<!doctype html><html><body>{path}</body></html>"),
+            }
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/page"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..8 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Reusing an HTTP popup with `window.open('about:blank', 'preview')` must
+    // install creator origin & `<base href>` fallback on the reused blank document.
+    click_at(&mut p, 50.0, 12.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/popup-http");
+
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 37.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.to_string(), "about:blank");
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.origin"), base);
+    p.eval("window.__got = ''; window.addEventListener('message', (e) => { window.__got = e.data; });");
+    p.app.active_tab = 0;
+    p.eval(&format!("window.__p.postMessage('ok-blank', '{base}');"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.__got"), "ok-blank");
+    p.eval("location.href = 'reused-next';");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[1].url.path, "/assets/reused-next");
+
+    // 2. Sibling A reloading >32 times and re-obtaining B via `window.open('', 'winB')`
+    // must prune obsolete aliases so the 35th generation still communicates with B.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 62.0); // winA -> tabs[2]
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 87.0); // winB -> tabs[3]
+    assert_eq!(p.app.tabs.len(), 4);
+
+    for round in 0..35 {
+        p.app.active_tab = 2;
+        p.app.tabs[2].navigate(
+            ferrum_net::Url::parse(&format!("{base}/sib-a")).unwrap(),
+            false,
+            &mut p.app.storage,
+        );
+        for _ in 0..4 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        p.eval(&format!(
+            "window.__b = window.open('', 'winB'); window.__b.postMessage('r{round}', '*');"
+        ));
+        for _ in 0..4 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    p.app.active_tab = 2;
+    assert_eq!(p.eval("String(window.__b.closed)"), "false");
+    assert_eq!(p.eval("window.__replies.join(',')"), "pong:r34");
+
+    // Exhausting the 32-alias cap across 33 live sibling tabs must explicitly
+    // close the rejected 33rd handle instead of leaving it silently dead.
+    let opener0 = (p.app.tabs[0].id, p.app.tabs[0].nav_generation);
+    for i in 0..32 {
+        let mut req = ferrum_js::OpenTabRequest::bare(
+            ferrum_net::Url::parse("about:blank").unwrap(),
+        );
+        req.window_name = Some(format!("holder_{i}"));
+        p.app.open_new_tab_request(req, false, Some(opener0));
+        let idx = p.app.tabs.len() - 1;
+        p.app.active_tab = idx;
+        p.frame();
+        p.eval("window.__cap = window.open('', 'winB');");
+        for _ in 0..3 {
+            p.frame();
+        }
+    }
+    let last_idx = p.app.tabs.len() - 1;
+    p.app.active_tab = last_idx;
+    assert_eq!(
+        p.eval("String(window.__cap.closed)"),
+        "true",
+        "handle exceeding the live 32-alias cap (winA + 31 holders already bound) must be explicitly invalidated"
+    );
+
+    // 3. `window.open(..., '_self'/'_top'/'_parent', 'noreferrer')` must omit `Referer`.
+    p.app.active_tab = 0;
+    p.eval("window.open('/dest-self', '_self', 'noreferrer');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.path, "/dest-self");
+
+    // Re-open `/page` so its child iframe `/sub` can navigate `_top` and `_parent` with `noreferrer`.
+    p.app.tabs[0].navigate(
+        ferrum_net::Url::parse(&format!("{base}/page")).unwrap(),
+        false,
+        &mut p.app.storage,
+    );
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.eval("document.getElementById('sub').contentWindow.open('/dest-top', '_top', 'noreferrer');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.path, "/dest-top");
+
+    p.app.tabs[0].navigate(
+        ferrum_net::Url::parse(&format!("{base}/page")).unwrap(),
+        false,
+        &mut p.app.storage,
+    );
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.eval(
+        "document.getElementById('sub').contentWindow.open('/dest-parent', '_parent', 'noreferrer');",
+    );
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.path, "/dest-parent");
+
+    let recorded = referers.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            (String::from("/dest-self"), None),
+            (String::from("/dest-top"), None),
+            (String::from("/dest-parent"), None),
+        ],
+        "noreferrer top-level navigations must not send a Referer header"
+    );
+
+    drop(task);
+}
+
+#[test]
+fn host_iframe_popup_rebinds_across_iframe_nav_and_close_survives_full_op_queue() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+
+    // Separate origin for a host-managed cross-origin child iframe.
+    let (iframe_base, iframe_task) = common::server(24, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let body = match path {
+            "/frame1" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<button id='open-pop' style='display:block;width:180px;height:40px' ",
+                "onclick=\"window.open('/popup', 'framePop'); location.href='/frame2';\">open</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/frame2" => concat!(
+                "<!doctype html><html><body>",
+                "<script>",
+                "window.__msgs = [];",
+                "window.addEventListener('message', (e) => {",
+                "  window.__msgs.push(e.data);",
+                "  if (e.source) e.source.postMessage('v2-ack:' + e.data, '*');",
+                "});",
+                "</script>frame2</body></html>",
+            )
+            .to_owned(),
+            "/popup" => concat!(
+                "<!doctype html><html><body>",
+                "<script>",
+                "window.__fromV2 = [];",
+                "window.addEventListener('message', (e) => { window.__fromV2.push(e.data); });",
+                "</script>popup</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let iframe_url = format!("{iframe_base}/frame1");
+    let (outer_base, outer_task) = common::server(24, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let body = match path {
+            "/outer" => format!(
+                "<!doctype html><html><body style='margin:0'>\
+                 <iframe src='{iframe_url}' style='display:block;width:220px;height:60px;border:0'></iframe>\
+                 <button id='flood-close' style='display:block;width:180px;height:40px' \
+                 onclick=\"window.__w = window.open('/flood-pop', 'floodPop');\">open-flood</button>\
+                 </body></html>"
+            ),
+            "/flood-pop" => "<!doctype html><html><body>flood-pop</body></html>".to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{outer_base}/outer"));
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..12 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Click button inside cross-origin host-managed iframe: opens `/popup` AND
+    // navigates the iframe from `/frame1` to `/frame2` while outer tab stays on `/outer`.
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/popup");
+
+    // Popup sends a message to `window.opener`; `/frame2` must receive it and reply!
+    p.app.active_tab = 1;
+    p.eval("window.opener.postMessage('after-iframe-nav', '*');");
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 1;
+    assert_eq!(
+        p.eval("window.__fromV2.join(',')"),
+        "v2-ack:after-iframe-nav",
+        "reloaded host-managed opening iframe must receive opener postMessage and reply via rebound event.source"
+    );
+
+    // 2. Filling `pending_popup_ops` with 64 `postMessage` calls before `w.close()`
+    // must still enqueue `Close` and close the real browser tab.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 80.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.path, "/flood-pop");
+
+    p.app.active_tab = 0;
+    p.eval(
+        "for (let i = 0; i < 64; i++) { window.__w.postMessage('m' + i, '*'); } \
+         window.__w.close();",
+    );
+    assert_eq!(p.eval("String(window.__w.closed)"), "true");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.app.tabs.len(),
+        2,
+        "w.close() after 64 queued postMessages must still close the popup tab"
+    );
+
+    drop(outer_task);
+    drop(iframe_task);
+}
+
+#[test]
+fn self_blank_nav_group_survival_after_intermediate_close_and_timer_close_before_nav() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+
+    let (base, task) = common::server(40, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let body = match path {
+            "/root" => concat!(
+                "<!doctype html><html><head><base href='/assets/'></head><body style='margin:0'>",
+                "<button id='open-a' style='display:block;width:120px;height:25px' ",
+                "onclick=\"window.__a = window.open('/tab-a', 'winA');\">a</button>",
+                "<button id='open-c' style='display:block;width:120px;height:25px' ",
+                "onclick=\"window.__c = window.open('/tab-c', 'winC');\">c</button>",
+                "<button id='open-tmp' style='display:block;width:120px;height:25px' ",
+                "onclick=\"window.__tmp = window.open('/tmp', 'tmpPop');\">tmp</button>",
+                "<iframe id='sub' src='/sub'></iframe>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/sub" => "<!doctype html><html><body>sub</body></html>".to_owned(),
+            "/tab-a" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<button id='open-b' style='display:block;width:120px;height:25px' ",
+                "onclick=\"window.__b = window.open('/tab-b', 'winB');\">b</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/tab-b" => concat!(
+                "<!doctype html><html><body>",
+                "<script>",
+                "window.__fromC = [];",
+                "window.addEventListener('message', (e) => { window.__fromC.push(e.data); });",
+                "</script>tab-b</body></html>",
+            )
+            .to_owned(),
+            "/tab-c" => concat!(
+                "<!doctype html><html><body>",
+                "<script>",
+                "window.addEventListener('message', (e) => {",
+                "  if (e.source) e.source.postMessage('c-ack:' + e.data, '*');",
+                "});",
+                "</script>tab-c</body></html>",
+            )
+            .to_owned(),
+            "/tmp" => "<!doctype html><html><body>tmp</body></html>".to_owned(),
+            "/next" => "<!doctype html><html><body>next</body></html>".to_owned(),
+            "/assets/after-blank" => "<!doctype html><html><body>after-blank</body></html>".to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/root"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..8 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Root opens A (`winA`) and C (`winC`), A opens B (`winB`), then A closes.
+    // B must remain in the same browsing-context group as C so non-activated
+    // `window.open('', 'winC')` resolves C instead of returning null.
+    click_at(&mut p, 50.0, 12.0); // winA -> tabs[1]
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 37.0); // winC -> tabs[2]
+    p.app.active_tab = 1;
+    click_at(&mut p, 50.0, 12.0); // winB -> tabs[3]
+    assert_eq!(p.app.tabs.len(), 4);
+
+    // Close intermediate opener A (index 1); surviving tabs: [root, winC, winB].
+    p.app.close_tab(1);
+    for _ in 0..6 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 3);
+    p.app.active_tab = 2; // winB
+    p.eval("window.__cRef = window.open('', 'winC'); if (window.__cRef) window.__cRef.postMessage('hi-c', '*');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 3, "reusing winC from B must not open a duplicate tab");
+    p.app.active_tab = 2;
+    assert_eq!(
+        p.eval("window.__fromC.join(',')"),
+        "c-ack:hi-c",
+        "closing intermediate opener A must preserve group connectivity between B and C"
+    );
+
+    // 2. `window.open('about:blank', '_self')` from HTTP page with `<base href='/assets/'>`
+    // must navigate to `about:blank`, preserve origin & base fallback, and resolve relative URLs.
+    p.app.active_tab = 0;
+    p.eval("window.open('about:blank', '_self');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.to_string(), "about:blank");
+    assert_eq!(p.eval("window.origin"), base);
+    p.eval("location.href = 'after-blank';");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.path, "/assets/after-blank");
+
+    // 3. Timer callback running `w.close(); location.href = '/next';` in the same tick
+    // must retain the outgoing document's generation on the queued Close so the popup closes.
+    p.app.tabs[0].navigate(
+        ferrum_net::Url::parse(&format!("{base}/root")).unwrap(),
+        false,
+        &mut p.app.storage,
+    );
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 62.0); // opens `/tmp` -> tabs[3]
+    assert_eq!(p.app.tabs.len(), 4);
+    assert_eq!(p.app.tabs[3].url.path, "/tmp");
+
+    p.app.active_tab = 0;
+    p.eval("setTimeout(() => { window.__tmp.close(); location.href = '/next'; }, 0);");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.path, "/next");
+    assert_eq!(
+        p.app.tabs.len(),
+        3,
+        "w.close() queued right before location.href navigation in a timer must close the popup tab"
+    );
+
+    drop(task);
+}
+
+#[test]
+fn blank_popup_reload_preserves_creator_and_sandboxed_host_iframe_top_nav_by_activation() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+
+    // Separate origin so the sandboxed iframe is guaranteed to be host-managed.
+    let (frame_base, frame_task) = common::server(16, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let body = match path {
+            "/sb-frame" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<script>",
+                "// Non-activated top navigation must be blocked by allow-top-navigation-by-user-activation.",
+                "window.open('/blocked-top', '_top');",
+                "</script>",
+                "<button id='go-top' style='display:block;width:180px;height:40px' ",
+                "onclick=\"window.open('/allowed-top', '_top');\">go-top</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let sb_frame_url = format!("{frame_base}/sb-frame");
+    let (base, task) = common::server(24, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let body = match path {
+            "/page" => format!(
+                "<!doctype html><html><head><base href='/assets/'></head><body style='margin:0'>\
+                 <button id='open-blank' style='display:block;width:160px;height:30px' \
+                 onclick=\"window.__b = window.open('about:blank', 'blankReload');\">open</button>\
+                 <iframe sandbox='allow-scripts allow-top-navigation-by-user-activation' \
+                 src='{sb_frame_url}' style='display:block;width:220px;height:60px;border:0'></iframe>\
+                 </body></html>"
+            ),
+            "/assets/after-reload" => {
+                "<!doctype html><html><body>after-reload</body></html>".to_owned()
+            }
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/page"));
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Non-activated top navigation from sandboxed iframe must NOT have navigated `/page`.
+    assert_eq!(p.app.tabs[0].url.path, "/page");
+
+    // 2. Open an unsandboxed `about:blank` popup, then reload it via `reload()`,
+    // `reload_bypass_cache()`, and `location.reload()`: creator origin & base must persist!
+    click_at(&mut p, 50.0, 15.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.to_string(), "about:blank");
+
+    p.app.tabs[1].reload(&mut p.app.storage);
+    for _ in 0..6 {
+        p.frame();
+    }
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.origin"), base);
+
+    p.app.tabs[1].reload_bypass_cache(&mut p.app.storage);
+    for _ in 0..6 {
+        p.frame();
+    }
+    assert_eq!(p.eval("window.origin"), base);
+
+    p.eval("location.reload();");
+    for _ in 0..6 {
+        p.frame();
+    }
+    assert_eq!(p.eval("window.origin"), base);
+    p.eval("window.__msg = ''; window.addEventListener('message', (e) => { window.__msg = e.data; });");
+    p.app.active_tab = 0;
+    p.eval(&format!("window.__b.postMessage('still-same-origin', '{base}');"));
+    for _ in 0..6 {
+        p.frame();
+    }
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.__msg"), "still-same-origin");
+    p.eval("location.href = 'after-reload';");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[1].url.path, "/assets/after-reload");
+
+    // 3. Trusted click inside sandboxed host-managed iframe (`allow-top-navigation-by-user-activation`)
+    // calling `window.open('/allowed-top', '_top')` must navigate the top-level tab!
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 50.0);
+    assert_eq!(
+        p.app.tabs[0].url.path, "/allowed-top",
+        "trusted click in sandboxed host iframe with allow-top-navigation-by-user-activation must navigate _top"
+    );
+
+    drop(task);
+    drop(frame_task);
+}
+
+#[test]
+fn chained_blank_origin_remote_frame_blank_top_origin_and_alias_peer_close_notification() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+
+    // Separate origin for cross-origin host-managed iframe navigating `_top` to `about:blank`.
+    let (frame_base, frame_task) = common::server(16, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let body = match path {
+            "/xo-frame" => concat!(
+                "<!doctype html><html><head><base href='/xo-dir/'></head><body style='margin:0'>",
+                "<button id='blank-top' style='display:block;width:180px;height:40px' ",
+                "onclick=\"window.open('about:blank', '_top');\">blank-top</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/xo-dir/rel" => "<!doctype html><html><body>xo-rel</body></html>".to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let xo_url = format!("{frame_base}/xo-frame");
+    let (base, task) = common::server(32, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let body = match path {
+            "/page" => format!(
+                "<!doctype html><html><head><base href='/assets/'></head><body style='margin:0'>\
+                 <button id='open-b1' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.__b1 = window.open('about:blank', 'b1');\">b1</button>\
+                 <button id='open-a' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.__a = window.open('/sib-a', 'sibA');\">a</button>\
+                 <button id='open-b' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.__b = window.open('/sib-b', 'sibB');\">b</button>\
+                 <iframe src='{xo_url}' style='display:block;width:220px;height:50px;border:0'></iframe>\
+                 </body></html>"
+            ),
+            "/assets/nested-next" => {
+                "<!doctype html><html><body>nested-next</body></html>".to_owned()
+            }
+            "/sib-a" => "<!doctype html><html><body>sib-a</body></html>".to_owned(),
+            "/sib-b" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__peer = null;",
+                "window.addEventListener('message', (e) => { window.__peer = e.source; });",
+                "</script>sib-b</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/page"));
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Blank popup #1 opened from HTTP `/page` opens blank popup #2 via user click:
+    // blank popup #2 must preserve creator origin `base` and fallback base `/assets/`.
+    click_at(&mut p, 50.0, 12.0); // b1 -> tabs[1]
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.to_string(), "about:blank");
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.origin"), base);
+    p.eval(
+        "document.body.style.margin = '0'; \
+         const btn = document.createElement('button'); \
+         btn.style.cssText = 'display:block;width:160px;height:40px'; \
+         btn.onclick = () => { window.__b2 = window.open('about:blank', 'b2'); }; \
+         document.body.appendChild(btn);",
+    );
+    p.frame();
+    click_at(&mut p, 50.0, 20.0); // b2 -> tabs[2]
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.to_string(), "about:blank");
+    p.app.active_tab = 2;
+    assert_eq!(
+        p.eval("window.origin"),
+        base,
+        "second blank popup opened from an inherited-origin blank popup must preserve creator origin"
+    );
+    p.eval("window.__b2msg = ''; window.addEventListener('message', (e) => { window.__b2msg = e.data; });");
+    p.app.active_tab = 1;
+    p.eval(&format!("window.__b2.postMessage('chained-ok', '{base}');"));
+    for _ in 0..8 {
+        p.frame();
+    }
+    p.app.active_tab = 2;
+    assert_eq!(p.eval("window.__b2msg"), "chained-ok");
+    p.eval("location.href = 'nested-next';");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[2].url.path, "/assets/nested-next");
+
+    // 2. Sibling A obtains alias handle to B, sends message so B retains `event.source` reply proxy;
+    // closing A must notify B so `window.__peer.closed` becomes `true`.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 37.0); // sibA -> tabs[3]
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 62.0); // sibB -> tabs[4]
+    assert_eq!(p.app.tabs.len(), 5);
+
+    p.app.active_tab = 3; // sibA
+    p.eval("const b = window.open('', 'sibB'); b.postMessage('from-a', '*');");
+    for _ in 0..8 {
+        p.frame();
+    }
+    p.app.active_tab = 4; // sibB
+    assert_eq!(p.eval("String(Boolean(window.__peer))"), "true");
+    assert_eq!(p.eval("String(window.__peer.closed)"), "false");
+
+    p.app.close_tab(3); // close sibA; sibB moves to index 3
+    for _ in 0..6 {
+        p.frame();
+    }
+    p.app.active_tab = 3; // sibB
+    assert_eq!(
+        p.eval("String(window.__peer.closed)"),
+        "true",
+        "closing alias sender A must mark B's retained event.source reply proxy as closed"
+    );
+    assert_eq!(
+        p.eval("String(Boolean(window.opener) && !window.opener.closed)"),
+        "true",
+        "closing alias sender A must leave B's primary opener alive"
+    );
+
+    // 3. Cross-origin host-managed iframe (`frame_base`) navigating `_top` to `about:blank`
+    // must give the top tab `frame_base` as its origin and `/xo-dir/` as its base, NOT `base`.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 95.0);
+    assert_eq!(p.app.tabs[0].url.to_string(), "about:blank");
+    assert_eq!(
+        p.eval("window.origin"),
+        frame_base,
+        "remote cross-origin iframe navigating _top to about:blank must inherit iframe's origin, not old top origin"
+    );
+    p.eval("location.href = 'rel';");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.to_string(), format!("{frame_base}/xo-dir/rel"));
+
+    drop(task);
+    drop(frame_task);
+}
+
+#[test]
+fn popup_batch_order_blank_history_back_session_storage_clone_and_live_location_sync() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+
+    // Cross-origin server to verify SOP blocks reading cross-origin popup `location.href`.
+    let (xo_base, xo_task) = common::server(8, |_req| {
+        let body = "<!doctype html><html><body>xo-secret</body></html>";
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let xo_secret_url = format!("{xo_base}/secret");
+    let (base, task) = common::server(48, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/start" {
+            return String::from(
+                "HTTP/1.1 302 Found\r\nLocation: /callback?code=42#ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+        let body = match path {
+            "/opener" => format!(
+                "<!doctype html><html><head><base href='/assets/'></head><body style='margin:0'>\
+                 <script>sessionStorage.setItem('state', 'from-opener');</script>\
+                 <button id='open-child' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.__c = window.open('/start', 'livePop');\">child</button>\
+                 <button id='open-noop' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.open('/noop-child', '_blank', 'noopener');\">noop</button>\
+                 <button id='open-a' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.open('/sib-a', 'sibA');\">a</button>\
+                 <button id='open-b' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.open('/sib-b', 'sibB');\">b</button>\
+                 <button id='open-hist' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.__h = window.open('/hist1', 'histPop');\">hist</button>\
+                 <button id='go-blank' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.open('about:blank', 'histPop');\">go-blank</button>\
+                 </body></html>"
+            ),
+            "/callback?code=42" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__initState = sessionStorage.getItem('state');",
+                "sessionStorage.setItem('state', 'from-popup');",
+                "</script>callback</body></html>",
+            )
+            .to_owned(),
+            "/noop-child" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__noopState = String(sessionStorage.getItem('state'));",
+                "</script>noop</body></html>",
+            )
+            .to_owned(),
+            "/sib-a" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<button id='replace-b' style='display:block;width:180px;height:40px' ",
+                "onclick=\"const w = window.open('', 'sibB'); w.close(); window.__repl = window.open('/replacement', 'sibB');\">repl</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/sib-b" => "<!doctype html><html><body>old-b</body></html>".to_owned(),
+            "/replacement" => "<!doctype html><html><body>new-b</body></html>".to_owned(),
+            "/hist1" => "<!doctype html><html><body>hist1</body></html>".to_owned(),
+            "/step2" => "<!doctype html><html><body>step2</body></html>".to_owned(),
+            "/assets/back-next" => "<!doctype html><html><body>back-next</body></html>".to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/opener"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. SessionStorage snapshot + live popup location sync across 302 redirect, pushState, and cross-origin SOP.
+    click_at(&mut p, 50.0, 12.0); // open `/start` -> 302 `/callback?code=42#ok` -> tabs[1]
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/callback");
+
+    p.app.active_tab = 1;
+    assert_eq!(
+        p.eval("window.__initState"),
+        "from-opener",
+        "same-origin popup without noopener must inherit an independent copy of opener sessionStorage"
+    );
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("sessionStorage.getItem('state')"),
+        "from-opener",
+        "popup mutations to sessionStorage must not mutate opener's sessionStorage"
+    );
+    p.eval("sessionStorage.setItem('state', 'opener-mutated');");
+    p.app.active_tab = 1;
+    assert_eq!(
+        p.eval("sessionStorage.getItem('state')"),
+        "from-popup",
+        "opener mutations after window.open must not leak into popup's sessionStorage"
+    );
+
+    // Opener sees redirected URL via `w.location.href` / `pathname` / `search` / `hash`!
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("window.__c.location.href"), format!("{base}/callback?code=42#ok"));
+    assert_eq!(p.eval("window.__c.location.pathname"), "/callback");
+    assert_eq!(p.eval("window.__c.location.search"), "?code=42");
+    assert_eq!(p.eval("window.__c.location.hash"), "#ok");
+
+    // Popup changes URL via `history.pushState`: opener's `w.location.href` updates live!
+    p.app.active_tab = 1;
+    p.eval("history.pushState({}, '', '/spa-done?step=2');");
+    for _ in 0..6 {
+        p.frame();
+    }
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("window.__c.location.href"), format!("{base}/spa-done?step=2"));
+
+    // Popup navigates cross-origin: opener reading `w.location.href` must throw SecurityError!
+    p.app.active_tab = 1;
+    p.eval(&format!("location.href = '{xo_secret_url}';"));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("(() => { try { return window.__c.location.href; } catch (e) { return e.name; } })()"),
+        "SecurityError",
+        "reading cross-origin popup location.href must throw SecurityError"
+    );
+
+    // `noopener` popup must NOT copy opener's sessionStorage!
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 37.0); // tabs[2]
+    assert_eq!(p.app.tabs.len(), 3);
+    p.app.active_tab = 2;
+    assert_eq!(p.eval("window.__noopState"), "null");
+
+    // 2. `const w = window.open('', 'sibB'); w.close(); window.__repl = window.open('/replacement', 'sibB');`
+    // must close old sibB FIRST and keep the new `/replacement` tab alive!
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 62.0); // sibA -> tabs[3]
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 87.0); // sibB -> tabs[4]
+    assert_eq!(p.app.tabs.len(), 5);
+    assert_eq!(p.app.tabs[4].url.path, "/sib-b");
+
+    p.app.active_tab = 3; // sibA
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 5, "old sibB closed and replacement sibB created");
+    assert_eq!(
+        p.app.tabs[4].url.path, "/replacement",
+        "replacement tab opened after close() of newly obtained named handle must survive"
+    );
+    p.app.active_tab = 3;
+    assert_eq!(p.eval("String(window.__repl.closed)"), "false");
+
+    // 3. Blank-document creator metadata saved in session history & restored on Back traversal.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 112.0); // hist1 -> tabs[5]
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 137.0); // navigate histPop to about:blank (inherits origin & /assets/)
+    assert_eq!(p.app.tabs.len(), 6);
+    assert_eq!(p.app.tabs[5].url.to_string(), "about:blank");
+
+    p.app.active_tab = 5;
+    p.eval(&format!("location.href = '{base}/step2';"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[5].url.path, "/step2");
+
+    // Traverse Back to `about:blank`: creator origin & `<base href='/assets/'>` must be restored!
+    p.app.tabs[5].go_back(&mut p.app.storage);
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[5].url.to_string(), "about:blank");
+    p.app.active_tab = 5;
+    assert_eq!(
+        p.eval("window.origin"),
+        base,
+        "Back traversal to about:blank must restore creator origin"
+    );
+    p.eval("window.__backMsg = ''; window.addEventListener('message', (e) => { window.__backMsg = e.data; });");
+    p.app.active_tab = 0;
+    p.eval(&format!("window.__h.postMessage('back-ok', '{base}');"));
+    for _ in 0..8 {
+        p.frame();
+    }
+    p.app.active_tab = 5;
+    assert_eq!(p.eval("window.__backMsg"), "back-ok");
+    p.eval("location.href = 'back-next';");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.app.tabs[5].url.path, "/assets/back-next",
+        "Back traversal to about:blank must restore fallback base URL"
+    );
+
+    drop(task);
+    drop(xo_task);
+}
+
+#[test]
+fn popup_iframe_alias_origin_creation_session_snapshot_and_script_closable() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+    let (base_b, task_b) = common::server(32, |req| {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let body = match path {
+            "/frame1" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<button id='open' style='display:block;width:200px;height:40px' ",
+                "onclick=\"window.__p = window.open('/popup1', 'preview');\">open</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/frame2" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<script>",
+                "window.__r = window.open('', 'preview');",
+                "window.addEventListener('message', (e) => {",
+                "  if (e.data === 'read-href') {",
+                "    let out;",
+                "    try { out = window.__r.location.href; } catch (err) { out = err.name; }",
+                "    window.parent.postMessage('href:' + out, '*');",
+                "  }",
+                "});",
+                "</script>frame2</body></html>",
+            )
+            .to_owned(),
+            "/popup1" => "<!doctype html><html><body>popup1</body></html>".to_owned(),
+            "/popup2" => "<!doctype html><html><body>popup2</body></html>".to_owned(),
+            _ => format!("<!doctype html><html><body>b:{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+    let base_b_clone = base_b.clone();
+    let (base_a, task_a) = common::server(32, move |req| {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let body = match path {
+            "/r1" => format!(
+                concat!(
+                    "<!doctype html><html><body style='margin:0'>",
+                    "<script>window.__lastHref = ''; window.addEventListener('message', (e) => {{ if (String(e.data).startsWith('href:')) window.__lastHref = String(e.data).slice(5); }});</script>",
+                    "<iframe id='f' src='{}/frame1' style='display:block;width:240px;height:60px;border:0'></iframe>",
+                    "<button id='snap' style='display:block;width:200px;height:30px' ",
+                    "onclick=\"sessionStorage.setItem('k','at-open');window.__c1=window.open('/child1');sessionStorage.setItem('k','mutated');sessionStorage.removeItem('k');\">snap</button>",
+                    "<button id='empty-snap' style='display:block;width:200px;height:30px' ",
+                    "onclick=\"sessionStorage.clear();window.__c2=window.open('/child2');sessionStorage.setItem('k','after-open');\">empty</button>",
+                    "<button id='pop' style='display:block;width:200px;height:30px' ",
+                    "onclick=\"window.__pop=window.open('/pop1','scriptPop');\">pop</button>",
+                    "</body></html>",
+                ),
+                base_b_clone,
+            ),
+            "/r2" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<script>window.name = 'rootWin';</script>",
+                "<button id='pop' style='display:block;width:200px;height:30px' ",
+                "onclick=\"window.__pop=window.open('/pop1','scriptPop');\">pop</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/child1" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__seen = String(sessionStorage.getItem('k'));",
+                "</script>child1</body></html>",
+            )
+            .to_owned(),
+            "/child2" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__seen = String(sessionStorage.getItem('k'));",
+                "</script>child2</body></html>",
+            )
+            .to_owned(),
+            "/pop1" => "<!doctype html><html><body>pop1</body></html>".to_owned(),
+            "/pop2" => "<!doctype html><html><body>pop2</body></html>".to_owned(),
+            "/secret" => "<!doctype html><html><body>secret-a</body></html>".to_owned(),
+            _ => format!("<!doctype html><html><body>a:{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base_a}/r1"));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..12 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let read_iframe_href = |p: &mut Page| -> String {
+        p.app.active_tab = 0;
+        p.eval("window.__lastHref = ''; document.getElementById('f').contentWindow.postMessage('read-href', '*');");
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        p.eval("window.__lastHref")
+    };
+
+    // 1. Cross-origin host-managed iframe (origin B inside top-level origin A) opens
+    //    B-origin popup `'preview'`, reloads to `/frame2`, recovers `'preview'` via
+    //    `window.open('', 'preview')`, and checks SOP against origin B (not outer A).
+    click_at(&mut p, 40.0, 20.0); // click button inside iframe B -> tabs[1] (`preview`)
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.to_string(), format!("{base_b}/popup1"));
+
+    p.app.active_tab = 0;
+    p.eval(&format!("document.getElementById('f').src = '{base_b}/frame2';"));
+    for _ in 0..14 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        read_iframe_href(&mut p),
+        format!("{base_b}/popup1"),
+        "reloaded origin-B iframe alias must be allowed to read same-origin B popup location"
+    );
+
+    // Navigate `'preview'` to another origin-B URL -> iframe B alias sees live update.
+    p.app.active_tab = 1;
+    p.eval(&format!("location.href = '{base_b}/popup2';"));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        read_iframe_href(&mut p),
+        format!("{base_b}/popup2"),
+        "subsequent same-origin B navigation must keep updating origin-B iframe alias location"
+    );
+
+    // Navigate `'preview'` to outer tab's origin A -> iframe B alias MUST throw SecurityError!
+    p.app.active_tab = 1;
+    p.eval(&format!("location.href = '{base_a}/secret';"));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        read_iframe_href(&mut p),
+        "SecurityError",
+        "origin-B iframe alias must NOT read outer tab origin-A URL after cross-origin navigation"
+    );
+    p.app.close_tab(1);
+    assert_eq!(p.app.tabs.len(), 1);
+
+    // 2. `sessionStorage` is snapshotted at `window.open()` request time before later mutations
+    //    in the same JS task take effect.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 75.0); // snap -> tabs[1] (`/child1`)
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 1;
+    assert_eq!(
+        p.eval("window.__seen"),
+        "at-open",
+        "popup must receive sessionStorage snapshot from window.open() call time, not post-call removal"
+    );
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(sessionStorage.getItem('k'))"), "null");
+
+    click_at(&mut p, 40.0, 105.0); // empty-snap -> tabs[2] (`/child2`)
+    assert_eq!(p.app.tabs.len(), 3);
+    p.app.active_tab = 2;
+    assert_eq!(
+        p.eval("window.__seen"),
+        "null",
+        "writes after window.open() in the same JS task must not leak into an empty creation-time snapshot"
+    );
+    p.app.close_tab(2);
+    p.app.close_tab(1);
+    assert_eq!(p.app.tabs.len(), 1);
+
+    // 3. Browser-created root tab with >1 history entries is NOT script-closable via named reuse,
+    //    and a rejected `close()` must leave the tab open AND the handle `closed === false`.
+    p.app.active_tab = 0;
+    p.eval(&format!("location.href = '{base_a}/r2';"));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.path, "/r2");
+    click_at(&mut p, 40.0, 15.0); // open scriptPop -> tabs[1] (`/pop1`)
+    assert_eq!(p.app.tabs.len(), 2);
+
+    p.app.active_tab = 1;
+    p.eval("window.__root = window.open('', 'rootWin'); window.__root.close();");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.app.tabs.len(),
+        2,
+        "non-script-closable browser-created tab with >1 history entries must NOT be closed by named alias"
+    );
+    assert_eq!(p.app.tabs[0].url.path, "/r2");
+    p.app.active_tab = 1;
+    assert_eq!(
+        p.eval("String(window.__root.closed)"),
+        "false",
+        "rejected close() on non-script-closable tab must keep handle.closed === false"
+    );
+
+    // Script-opened popup WITH >1 history entries MUST still remain script-closable!
+    p.app.active_tab = 1;
+    p.eval(&format!("location.href = '{base_a}/pop2';"));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[1].url.path, "/pop2");
+    p.app.active_tab = 0;
+    p.eval("window.__pop.close();");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.app.tabs.len(),
+        1,
+        "script-opened popup with multiple history entries must remain script-closable"
+    );
+
+    drop(task_a);
+    drop(task_b);
+}
+
+#[test]
+fn lazy_anchor_popup_event_source_location_and_srcdoc_top_named_target() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+    let (xo_base, xo_task) = common::server(16, |req| {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let body = match path {
+            "/xo-pop" => concat!(
+                "<!doctype html><html><body><script>",
+                "if (window.opener) window.opener.postMessage('from-xo-anchor', '*');",
+                "</script>xo-pop</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>xo:{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+    let xo_pop_url = format!("{xo_base}/xo-pop");
+    let (base, task) = common::server(24, move |req| {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let body = match path {
+            "/start" => format!(
+                concat!(
+                    "<!doctype html><html><body style='margin:0'>",
+                    "<script>",
+                    "window.name = 'main';",
+                    "window.__anchorResults = [];",
+                    "window.addEventListener('message', (e) => {{",
+                    "  let href;",
+                    "  try {{ href = e.source.location.href; }} catch (err) {{ href = err.name; }}",
+                    "  window.__anchorResults.push(e.data + '|' + href);",
+                    "}});",
+                    "</script>",
+                    "<a id='same' href='/anchor-pop' target='preview' style='display:block;width:200px;height:30px'>same</a>",
+                    "<a id='xo' href='{}' target='xoPreview' style='display:block;width:200px;height:30px'>xo</a>",
+                    "<iframe id='sb' sandbox='allow-scripts allow-popups allow-same-origin' style='display:block;width:200px;height:30px;border:0' ",
+                    "srcdoc=\"<body style='margin:0'><a href='/blocked-top' target='main' style='display:block;width:200px;height:30px'>sb</a></body>\"></iframe>",
+                    "<iframe id='ok' style='display:block;width:200px;height:30px;border:0' ",
+                    "srcdoc=\"<body style='margin:0'><a href='/top-dest' target='main' style='display:block;width:200px;height:30px'>ok</a></body>\"></iframe>",
+                    "<script>",
+                    "const dyn = document.createElement('iframe');",
+                    "dyn.id = 'inheap';",
+                    "dyn.style.cssText = 'display:block;width:200px;height:30px;border:0';",
+                    "dyn.srcdoc = \"<body style='margin:0'><a href='/top-dest-inheap' target='main' style='display:block;width:200px;height:30px'>inheap</a></body>\";",
+                    "document.body.appendChild(dyn);",
+                    "void dyn.contentWindow;",
+                    "</script>",
+                    "</body></html>",
+                ),
+                xo_pop_url,
+            ),
+            "/anchor-pop" => concat!(
+                "<!doctype html><html><body><script>",
+                "if (window.opener) window.opener.postMessage('from-anchor', '*');",
+                "</script>anchor-pop</body></html>",
+            )
+            .to_owned(),
+            "/top-dest" => "<!doctype html><html><body>top-dest</body></html>".to_owned(),
+            "/top-dest-inheap" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<script>window.name = 'main';</script>",
+                "<iframe id='ok2' style='display:block;width:200px;height:30px;border:0' ",
+                "srcdoc=\"<body style='margin:0'><a href='/top-dest' target='main' style='display:block;width:200px;height:30px'>ok2</a></body>\"></iframe>",
+                "</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/start"));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..12 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1a. Same-origin `<a target="preview">` popup sends its first message immediately on load:
+    //     lazily materialized `event.source.location.href` must report the committed URL, not `about:blank`.
+    click_at(&mut p, 40.0, 15.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/anchor-pop");
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("window.__anchorResults.join(',')"),
+        format!("from-anchor|{base}/anchor-pop"),
+        "lazily created event.source for same-origin anchor popup must expose committed URL"
+    );
+    p.app.close_tab(1);
+    assert_eq!(p.app.tabs.len(), 1);
+
+    // 1b. Cross-origin `<a target="xoPreview">` popup sends its first message:
+    //     lazily materialized `event.source.location.href` must throw SecurityError, not return `about:blank`.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 45.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("window.__anchorResults[1] || ''"),
+        "from-xo-anchor|SecurityError",
+        "lazily created event.source for cross-origin anchor popup must throw SecurityError"
+    );
+    p.app.close_tab(1);
+    assert_eq!(p.app.tabs.len(), 1);
+
+    // 2a. Sandboxed `srcdoc` iframe (allow-scripts allow-popups, no top-nav) clicking `<a target='main'>`
+    //     matches the top window's name `main` and is blocked by top-navigation sandbox rules instead
+    //     of opening a duplicate tab.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 75.0);
+    assert_eq!(
+        p.app.tabs.len(),
+        1,
+        "sandboxed srcdoc iframe clicking target matching top.name must not spawn a duplicate tab"
+    );
+    assert_eq!(
+        p.app.tabs[0].url.path, "/start",
+        "sandboxed srcdoc iframe without top-nav permission must not navigate top window"
+    );
+
+    // 2b. In-heap (`VisualMirror`) `srcdoc` iframe clicking `<a href='/top-dest-inheap' target='main'>`
+    //     must navigate the existing top-level window in-place rather than opening a duplicate tab.
+    click_at(&mut p, 40.0, 135.0);
+    assert_eq!(
+        p.app.tabs.len(),
+        1,
+        "in-heap srcdoc iframe clicking target matching top.name must reuse top window"
+    );
+    assert_eq!(
+        p.app.tabs[0].url.path, "/top-dest-inheap",
+        "in-heap srcdoc iframe clicking target matching top.name must navigate the top window"
+    );
+
+    // 2c. Host-managed parser `srcdoc` iframe clicking `<a href='/top-dest' target='main'>`
+    //     must likewise navigate the existing top-level window in-place.
+    click_at(&mut p, 40.0, 15.0);
+    assert_eq!(
+        p.app.tabs.len(),
+        1,
+        "host-managed srcdoc iframe clicking target matching top.name must reuse top window"
+    );
+    assert_eq!(
+        p.app.tabs[0].url.path, "/top-dest",
+        "host-managed srcdoc iframe clicking target matching top.name must navigate the top window"
+    );
+
+    drop(task);
+    drop(xo_task);
+}
+
+#[test]
+fn alias_redirect_back_blank_popup_storage_and_same_origin_iframe_top_name_open() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+    let (base, task) = common::server(40, |req| {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        if path == "/redir-callback" {
+            return concat!(
+                "HTTP/1.1 302 Found\r\n",
+                "Location: /callback\r\n",
+                "Content-Length: 0\r\n",
+                "Connection: close\r\n\r\n",
+            )
+            .to_owned();
+        }
+        let body = match path {
+            "/main" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<script>",
+                "window.name = 'main';",
+                "sessionStorage.setItem('s', 'from-opener');",
+                "localStorage.setItem('l', 'persisted-val');",
+                "window.__topMsgs = [];",
+                "window.addEventListener('message', (e) => { window.__topMsgs.push(e.data); });",
+                "</script>",
+                "<iframe id='sf' src='/same-frame' style='display:block;width:220px;height:40px;border:0'></iframe>",
+                "<button id='open-cb' style='display:block;width:200px;height:25px' ",
+                "onclick=\"window.__p = window.open('/callback', 'preview');\">open-cb</button>",
+                "<button id='open-sib' style='display:block;width:200px;height:25px' ",
+                "onclick=\"window.__sib = window.open('/sib', 'sibWin');\">open-sib</button>",
+                "<button id='open-blank' style='display:block;width:200px;height:25px' ",
+                "onclick=\"window.__blank = window.open('about:blank', 'blankPop');\">open-blank</button>",
+                "<button id='open-noop-blank' style='display:block;width:200px;height:25px' ",
+                "onclick=\"window.open('about:blank', '_blank', 'noopener');\">open-noop-blank</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/same-frame" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<button id='msg-main' style='display:block;width:200px;height:40px' ",
+                "onclick=\"const w = window.open('', 'main'); window.__sameTop = (w === window.top); if (w) w.postMessage('ready-from-frame', '*');\">msg</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/callback" => "<!doctype html><html><body>callback</body></html>".to_owned(),
+            "/sib" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<button id='reuse-redir' style='display:block;width:200px;height:40px' ",
+                "onclick=\"window.__alias = window.open('/redir-callback', 'preview');\">reuse</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/main"));
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..14 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Same-origin host-managed HTTP(S) iframe clicking `window.open('', 'main')`
+    //    must bind to the existing top window (not drop postMessage or spawn a duplicate tab).
+    click_at(&mut p, 40.0, 20.0);
+    assert_eq!(
+        p.app.tabs.len(),
+        1,
+        "window.open('', 'main') from same-origin iframe must not open a second tab"
+    );
+    assert_eq!(
+        p.eval("window.__topMsgs.join(',')"),
+        "ready-from-frame",
+        "postMessage on handle returned by window.open('', 'main') in same-origin iframe must reach top"
+    );
+
+    // 2. Sibling opens existing named popup `'preview'` (already committed at `/callback`)
+    //    with `/redir-callback` which 302-redirects right back to `/callback`:
+    //    sibling's alias handle must update from `/redir-callback` to `/callback`!
+    click_at(&mut p, 40.0, 52.0); // tabs[1] = preview (`/callback`)
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 77.0); // tabs[2] = sibWin (`/sib`)
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[1].url.path, "/callback");
+
+    p.app.active_tab = 2;
+    click_at(&mut p, 40.0, 20.0); // sib clicks `window.open('/redir-callback', 'preview')`
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[1].url.path, "/callback");
+    p.app.active_tab = 2;
+    assert_eq!(
+        p.eval("window.__alias.location.href"),
+        format!("{base}/callback"),
+        "alias opened with URL redirecting back to unchanged committed URL must still sync to /callback"
+    );
+
+    // 3a. Unsandboxed inherited-origin `about:blank` popup must access copied `sessionStorage` and `localStorage`.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 102.0); // tabs[3] = about:blank (inherits origin)
+    assert_eq!(p.app.tabs.len(), 4);
+    assert_eq!(p.app.tabs[3].url.to_string(), "about:blank");
+    p.app.active_tab = 3;
+    assert_eq!(
+        p.eval("sessionStorage.getItem('s') + '|' + localStorage.getItem('l')"),
+        "from-opener|persisted-val",
+        "inherited-origin about:blank popup must be connected to copied sessionStorage and origin localStorage"
+    );
+    p.eval("sessionStorage.setItem('s', 'blank-only');");
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("sessionStorage.getItem('s')"),
+        "from-opener",
+        "sessionStorage edits in inherited-origin about:blank popup must not mutate opener"
+    );
+
+    // 3b. Opaque `noopener` `about:blank` popup must STILL throw SecurityError for storage.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 127.0); // tabs[4] = opaque about:blank
+    assert_eq!(p.app.tabs.len(), 5);
+    p.app.active_tab = 4;
+    assert_eq!(
+        p.eval("(() => { try { return String(sessionStorage.length); } catch (e) { return e.name; } })()"),
+        "SecurityError",
+        "opaque about:blank popup must still reject sessionStorage with SecurityError"
+    );
+    assert_eq!(
+        p.eval("(() => { try { return String(localStorage.length); } catch (e) { return e.name; } })()"),
+        "SecurityError",
+        "opaque about:blank popup must still reject localStorage with SecurityError"
+    );
+
+    drop(task);
+}
+
+#[test]
+fn iframe_blank_reset_nested_parent_noreferrer_and_recycled_realm_reply_isolation() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+    use std::sync::{Arc, Mutex};
+    let dest_referers: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let dest_referers_srv = Arc::clone(&dest_referers);
+    let (base, task) = common::server(40, move |req| {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        if path == "/dest-noref" {
+            let referer = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("referer:"))
+                .map(|l| l.trim().to_owned());
+            dest_referers_srv.lock().unwrap().push(referer);
+        }
+        let body = match path {
+            "/host" => concat!(
+                "<!doctype html><html><head><base href='/assets/'></head><body style='margin:0'>",
+                "<iframe id='prev' name='preview' src='/old' style='display:block;width:160px;height:30px;border:0'></iframe>",
+                "<button id='open-pop' style='display:block;width:160px;height:30px' ",
+                "onclick=\"window.__pop = window.open('/pop', 'replyPop');\">pop</button>",
+                "<script>",
+                "const outer = document.createElement('iframe');",
+                "outer.id = 'outer-sd';",
+                "outer.style.cssText = 'display:block;width:200px;height:50px;border:0';",
+                "outer.srcdoc = \"<body style='margin:0'><iframe src='/inner' style='display:block;width:200px;height:50px;border:0'></iframe></body>\";",
+                "document.body.appendChild(outer);",
+                "void outer.contentWindow;",
+                "</script>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/old" => "<!doctype html><html><body>old-remote</body></html>".to_owned(),
+            "/inner" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<button id='go' style='display:block;width:200px;height:50px' ",
+                "onclick=\"window.open('/dest-noref', '_parent', 'noreferrer');\">go</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/dest-noref" => "<!doctype html><html><body>dest-noref</body></html>".to_owned(),
+            "/pop" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__savedSource = null;",
+                "window.addEventListener('message', (e) => {",
+                "  if (e.data === 'from-f1') window.__savedSource = e.source;",
+                "});",
+                "</script>pop</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/host"));
+    for _ in 0..16 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..16 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. `window.open('about:blank', 'preview')` on an already-loaded host-managed `<iframe src='/old'>`
+    //    must reset it to a live same-origin `about:blank` document inheriting origin and `<base href>`.
+    p.eval("window.__bwin = window.open('about:blank', 'preview');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.eval("window.__bwin.location.href"),
+        "about:blank",
+        "navigating loaded remote iframe to about:blank must initialize a blank document"
+    );
+    assert_eq!(
+        p.eval("window.__bwin.origin"),
+        base,
+        "reset blank iframe must inherit creator origin"
+    );
+    assert_eq!(
+        p.eval("window.__bwin.document.baseURI"),
+        format!("{base}/assets/"),
+        "reset blank iframe must inherit creator fallback base URL"
+    );
+    assert_eq!(
+        p.eval("window.__bwin.name"),
+        "preview",
+        "reset blank iframe must preserve browsing context name"
+    );
+
+    // 2. Host-managed `/inner` nested inside in-heap `srcdoc` `#outer-sd` calling
+    //    `window.open('/dest-noref', '_parent', 'noreferrer')` must omit `Referer`.
+    click_at(&mut p, 40.0, 80.0);
+    {
+        let refs = dest_referers.lock().unwrap();
+        assert_eq!(
+            refs.len(),
+            1,
+            "nested host-managed iframe _parent navigation must reach /dest-noref"
+        );
+        assert_eq!(
+            refs[0], None,
+            "noreferrer must be forwarded through in-heap parent navigation fallback"
+        );
+    }
+
+    // 3. Delayed popup reply to a removed in-heap child realm whose slot ID was recycled
+    //    by a newly created iframe must NOT be delivered to the unrelated replacement iframe.
+    click_at(&mut p, 40.0, 45.0); // open `/pop` -> tabs[1]
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 0;
+    p.eval(concat!(
+        "const f1 = document.createElement('iframe');",
+        "f1.id = 'f1';",
+        "document.body.appendChild(f1);",
+        "f1.contentWindow.eval(\"window.parent.__pop.postMessage('from-f1', '*');\");",
+    ));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Remove f1, trigger GC to recycle its realm slot ID, then create unrelated f2.
+    p.eval(concat!(
+        "document.getElementById('f1').remove();",
+        "for (let i = 0; i < 6000; i++) { ({ a: i }); }",
+        "window.__f2Got = [];",
+        "const f2 = document.createElement('iframe');",
+        "f2.id = 'f2';",
+        "document.body.appendChild(f2);",
+        "f2.contentWindow.addEventListener('message', (e) => { window.__f2Got.push(e.data); });",
+    ));
+    for _ in 0..6 {
+        p.frame();
+    }
+    // Now popup replies to the saved `event.source` from dead f1!
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("String(!!window.__savedSource)"), "true");
+    p.eval("window.__savedSource.postMessage('late-reply-for-f1', '*');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("window.__f2Got.join(',')"),
+        "",
+        "reply addressed to a destroyed child realm must never be delivered to a replacement iframe reusing its slot ID"
+    );
+
+    drop(task);
+}
+
+#[test]
+fn iframe_self_about_blank_navigation_and_inherited_blank_same_origin_fetch() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+    use std::sync::{Arc, Mutex};
+    let api_origins: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let api_origins_srv = Arc::clone(&api_origins);
+    let (base, task) = common::server(32, move |req| {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        if path == "/api" {
+            let origin_hdr = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("origin:"))
+                .map(|l| l.trim().to_owned());
+            api_origins_srv.lock().unwrap().push(origin_hdr);
+            let body = "api-ok";
+            return format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+        }
+        let body = match path {
+            "/top" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<iframe id='sub' src='/sub' style='display:block;width:200px;height:40px;border:0'></iframe>",
+                "<button id='open-blank' style='display:block;width:200px;height:30px' ",
+                "onclick=\"window.__b = window.open('about:blank', 'bFetch');\">open-blank</button>",
+                "<button id='open-noop' style='display:block;width:200px;height:30px' ",
+                "onclick=\"window.open('about:blank', '_blank', 'noopener');\">open-noop</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/sub" => concat!(
+                "<!doctype html><html><head><base href='/sub-assets/'></head><body style='margin:0'>",
+                "<button id='self-blank' style='display:block;width:200px;height:40px' ",
+                "onclick=\"window.open('about:blank', '_self');\">self-blank</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/top"));
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..14 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Loaded host-managed HTTP(S) iframe calling `window.open('about:blank', '_self')`
+    //    must replace its document with `about:blank` while preserving creator origin and base URL.
+    click_at(&mut p, 40.0, 20.0);
+    assert_eq!(
+        p.eval("document.getElementById('sub').contentDocument.URL"),
+        "about:blank",
+        "host-managed iframe window.open('about:blank', '_self') must commit about:blank"
+    );
+    assert_eq!(
+        p.eval("document.getElementById('sub').contentDocument.baseURI"),
+        format!("{base}/sub-assets/"),
+        "host-managed iframe self-navigation to about:blank must retain fallback base URL"
+    );
+
+    // 2a. Unsandboxed inherited-origin `about:blank` popup must succeed on same-origin `fetch('/api', { mode: 'same-origin' })`
+    //     without sending `Origin: null`.
+    click_at(&mut p, 40.0, 55.0); // tabs[1] = inherited-origin about:blank
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.to_string(), "about:blank");
+    p.app.active_tab = 1;
+    p.eval(
+        "window.__fetchOut = 'pending'; \
+         fetch('/api', { mode: 'same-origin' })\
+           .then(r => r.text())\
+           .then(t => { window.__fetchOut = 'ok:' + t; })\
+           .catch(e => { window.__fetchOut = 'err:' + e.name; });",
+    );
+    for _ in 0..14 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.eval("window.__fetchOut"),
+        "ok:api-ok",
+        "unsandboxed inherited-origin about:blank popup must allow same-origin fetch to creator's origin"
+    );
+    {
+        let origins = api_origins.lock().unwrap();
+        assert_eq!(origins.len(), 1);
+        assert_ne!(
+            origins[0].as_deref(),
+            Some("Origin: null"),
+            "same-origin fetch from inherited-origin about:blank must not send Origin: null"
+        );
+    }
+
+    // 2b. Opaque `noopener` `about:blank` popup must still reject `fetch(base + '/api', { mode: 'same-origin' })`.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 85.0); // tabs[2] = opaque about:blank
+    assert_eq!(p.app.tabs.len(), 3);
+    p.app.active_tab = 2;
+    p.eval(&format!(
+        "window.__opaqueFetch = 'pending'; \
+         fetch('{base}/api', {{ mode: 'same-origin' }})\
+           .then(() => {{ window.__opaqueFetch = 'ok'; }})\
+           .catch(e => {{ window.__opaqueFetch = 'err:' + e.name; }});"
+    ));
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.eval("window.__opaqueFetch"),
+        "err:TypeError",
+        "opaque about:blank popup must still reject same-origin mode fetch"
+    );
+
+    drop(task);
+}
+
+#[test]
+fn target_blank_rel_opener_preserves_opener_for_click_programmatic_and_iframe() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+    let (base, task) = common::server(24, |req| {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let body = match path {
+            "/start" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<script>",
+                "window.__topGot = [];",
+                "window.__iframeGot = [];",
+                "window.addEventListener('message', (e) => { window.__topGot.push(e.data + '|' + e.source.location.pathname); });",
+                "</script>",
+                "<a id='a-op' href='/cb-top' target='_blank' rel='opener' style='display:block;width:200px;height:25px'>top-op</a>",
+                "<a id='a-both' href='/cb-both' target='_blank' rel='opener noopener' style='display:block;width:200px;height:25px'>both</a>",
+                "<button id='btn-prog' style='display:block;width:200px;height:25px' ",
+                "onclick=\"document.getElementById('a-prog').click();\">prog</button>",
+                "<a id='a-prog' href='/cb-prog' target='_blank' rel='opener' style='display:none'>p</a>",
+                "<script>",
+                "const f = document.createElement('iframe');",
+                "f.style.cssText = 'display:block;width:200px;height:30px;border:0';",
+                "f.srcdoc = \"<body style='margin:0'><script>window.addEventListener('message', (e) => { window.parent.__iframeGot.push(e.data); });<\\/script><a href='/cb-iframe' target='_blank' rel='opener' style='display:block;width:200px;height:30px'>if-op</a></body>\";",
+                "document.body.appendChild(f);",
+                "void f.contentWindow;",
+                "</script>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/cb-top" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__hasOpener = String(!!window.opener);",
+                "if (window.opener) window.opener.postMessage('top-cb', '*');",
+                "</script>cb-top</body></html>",
+            )
+            .to_owned(),
+            "/cb-both" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__hasOpener = String(!!window.opener);",
+                "</script>cb-both</body></html>",
+            )
+            .to_owned(),
+            "/cb-prog" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__hasOpener = String(!!window.opener);",
+                "if (window.opener) window.opener.postMessage('prog-cb', '*');",
+                "</script>cb-prog</body></html>",
+            )
+            .to_owned(),
+            "/cb-iframe" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__hasOpener = String(!!window.opener);",
+                "if (window.opener) window.opener.postMessage('iframe-cb', '*');",
+                "</script>cb-iframe</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/start"));
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..14 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Top-level `<a target="_blank" rel="opener">` preserves opener & routes postMessage.
+    click_at(&mut p, 40.0, 12.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.__hasOpener"), "true");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("window.__topGot.join(',')"), "top-cb|/cb-top");
+    p.app.close_tab(1);
+
+    // 2. `<a target="_blank" rel="opener noopener">` lets `noopener` override `opener`.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 37.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.__hasOpener"), "false");
+    p.app.close_tab(1);
+
+    // 3. Programmatic `a.click()` on `<a target="_blank" rel="opener">` preserves opener.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 62.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.__hasOpener"), "true");
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("window.__topGot.join(',')"),
+        "top-cb|/cb-top,prog-cb|/cb-prog"
+    );
+    p.app.close_tab(1);
+
+    // 4. In-heap iframe `<a target="_blank" rel="opener">` preserves opener & routes reply to iframe.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 90.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.__hasOpener"), "true");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("window.__iframeGot.join(',')"), "iframe-cb");
+
+    drop(task);
+}

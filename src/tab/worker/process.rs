@@ -34,6 +34,7 @@ fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
 fn write_packet(out: &Mutex<impl Write>, packet: Packet) -> io::Result<()> {
     packet.send(&mut *lock(out))
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn start(
     pipe: Arc<Pipe>,
     tab: u32,
@@ -41,20 +42,25 @@ pub(super) fn start(
     http: HttpClient,
     store: BrowserStorage,
     view: View,
+    popup: TabPopupInit,
+    session_storage: ferrum_js::StorageNamespace,
 ) {
+    let js_allowed = store.settings.js_enabled
+        && popup.sandbox.is_none_or(|sb| sb.allow_scripts);
     let init = Init {
         tab,
         url,
         view,
-        js: store.settings.js_enabled,
+        js: js_allowed,
         zoom: store.settings.default_zoom,
         seed: Seed::default(),
         search_template: store.settings.search_template.clone(),
         user_activated: false,
+        popup,
         net_epoch_id: 0,
         net_clock_base_ms: 0,
     };
-    let result = host::launch(pipe.clone(), http, store, init);
+    let result = host::launch(pipe.clone(), http, store, init, session_storage);
     if let Err(error) = result {
         let mut state = pipe.lock();
         if !state.closed {
@@ -69,5 +75,12 @@ pub(super) fn start(
 pub(in crate::tab) struct Begin {
     pub request: HttpRequest,
     pub push: bool,
+    pub window_name: Option<String>,
+    pub blank_creator: Option<crate::tab::BlankCreator>,
 }
-ferrum_platform::wire_fields!(Begin { request, push });
+ferrum_platform::wire_fields!(Begin {
+    request,
+    push,
+    window_name,
+    blank_creator
+});

@@ -10,6 +10,7 @@ pub(in crate::tab::worker) struct Navigation {
     pub push: bool,
     pub traversal: Option<usize>,
     pub version: u64,
+    pub blank_creator: Option<crate::tab::BlankCreator>,
 }
 
 #[derive(Default)]
@@ -40,18 +41,24 @@ struct Entry {
     url: Url,
     state: Option<Vec<u8>>,
     scroll: Option<(f32, f32)>,
+    blank_creator: Option<crate::tab::BlankCreator>,
 }
 impl Entry {
-    fn new(group: u64, url: Url) -> Self {
+    fn new(group: u64, url: Url, blank_creator: Option<crate::tab::BlankCreator>) -> Self {
         Self {
             group,
             url,
             state: None,
             scroll: None,
+            blank_creator,
         }
     }
     fn size(&self) -> usize {
-        self.state.as_ref().map_or(0, Vec::len) + self.url.to_string().len()
+        let blank_bytes = self.blank_creator.as_ref().map_or(0, |bc| {
+            bc.base_url.as_ref().map_or(0, |u| u.to_string().len())
+                + bc.origin.as_ref().map_or(0, String::len)
+        });
+        self.state.as_ref().map_or(0, Vec::len) + self.url.to_string().len() + blank_bytes
     }
 }
 
@@ -83,13 +90,33 @@ impl Ledger {
             .is_some_and(|e| e.url == next.request.url);
         if let Some(index) = next.traversal {
             self.cursor = index;
+            if next.blank_creator.is_none() {
+                next.blank_creator = self.entries[self.cursor].blank_creator.clone();
+            }
         } else if !same {
             self.write(
-                Entry::new(self.generation, next.request.url.clone()),
+                Entry::new(
+                    self.generation,
+                    next.request.url.clone(),
+                    next.blank_creator.clone(),
+                ),
                 !next.push,
             );
         } else if next.push {
-            self.write(Entry::new(self.generation, next.request.url.clone()), true);
+            self.write(
+                Entry::new(
+                    self.generation,
+                    next.request.url.clone(),
+                    next.blank_creator.clone(),
+                ),
+                true,
+            );
+        } else if let Some(cur) = self.entries.get_mut(self.cursor) {
+            if next.blank_creator.is_some() {
+                cur.blank_creator = next.blank_creator.clone();
+            } else if cur.blank_creator.is_some() {
+                next.blank_creator = cur.blank_creator.clone();
+            }
         }
         self.committed = false;
         // Top-level addresses can be very large data URLs. Retire old
@@ -160,7 +187,7 @@ impl Ledger {
                 self.committed = true;
                 let allowed = net.permits(&url);
                 if !permissions::same_page(&url, &current.url) {
-                    self.entries[self.cursor] = Entry::new(self.generation, url.clone());
+                    self.entries[self.cursor] = Entry::new(self.generation, url.clone(), None);
                 } else {
                     self.entries[self.cursor].url = url.clone();
                 }
@@ -194,7 +221,7 @@ impl Ledger {
                 {
                     return Err(ipc::invalid());
                 }
-                let mut entry = Entry::new(group, url);
+                let mut entry = Entry::new(group, url, current.blank_creator.clone());
                 entry.state = state;
                 // Limit retained serialized graph data, even if a script
                 // updates session history once per frame indefinitely.
@@ -218,6 +245,7 @@ impl Ledger {
                             push: false,
                             traversal: Some(index),
                             version,
+                            blank_creator: target.blank_creator.clone(),
                         }),
                     ));
                 }

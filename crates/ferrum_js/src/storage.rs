@@ -138,6 +138,28 @@ impl StorageNamespace {
         namespace.mark_saved();
         namespace
     }
+    /// Creates an independent deep copy of every origin's key-value map in this
+    /// namespace (used to snapshot opener `sessionStorage` into a newly opened
+    /// same-origin popup without sharing subsequent mutations).
+    pub fn deep_clone(&self) -> Self {
+        let entries: Vec<(String, Area)> = {
+            let areas = self.areas.lock().unwrap_or_else(|e| e.into_inner());
+            areas.iter().map(|(k, a)| (k.clone(), a.clone())).collect()
+        };
+        let mut cloned = HashMap::with_capacity(entries.len());
+        for (origin, area) in entries {
+            let values = area
+                .bucket
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values
+                .clone();
+            if !values.is_empty() {
+                cloned.insert(origin, values);
+            }
+        }
+        Self::from_serialized(cloned)
+    }
     fn area(&self, origin: &str) -> Area {
         let mut areas = self.areas.lock().unwrap_or_else(|e| e.into_inner());
         areas
@@ -180,6 +202,9 @@ impl StorageNamespace {
     }
     pub fn replace(&self, origin: &str, values: Data) {
         self.replace_encoded(origin, Self::encode_area(values))
+    }
+    pub fn replace_encoded_entries(&self, origin: &str, entries: Vec<(String, String)>) {
+        self.replace_encoded(origin, entries.into_iter().collect());
     }
     fn replace_encoded(&self, origin: &str, values: Data) {
         let area = self.area(origin);
@@ -407,8 +432,26 @@ impl State {
     }
 }
 
+pub(crate) fn storage_origin_url(rt: &JsRuntime) -> Option<Url> {
+    if rt.frames.opaque {
+        return None;
+    }
+    if matches!(rt.base_url.scheme.as_str(), "http" | "https") {
+        return Some(rt.base_url.clone());
+    }
+    if rt.base_url.scheme == "about"
+        && rt.base_url.opaque.as_deref() == Some("blank")
+        && let Some(ref origin) = rt.frames.inherited_origin
+        && let Ok(url) = Url::parse(origin)
+        && matches!(url.scheme.as_str(), "http" | "https")
+    {
+        return Some(url);
+    }
+    None
+}
+
 fn storage_global(rt: &mut JsRuntime, persistent: bool) -> Result<JsVal, JsVal> {
-    if rt.frames.opaque || !matches!(rt.base_url.scheme.as_str(), "http" | "https") {
+    if storage_origin_url(rt).is_none() {
         return Err(throw_dom_exception(rt, 18, "SecurityError"));
     }
     Ok(rt.web_storage.get(persistent))
@@ -541,13 +584,17 @@ impl JsRuntime {
         tab: &StorageNamespace,
         top: &Url,
     ) {
-        if self.frames.opaque
-            || !matches!(self.base_url.scheme.as_str(), "http" | "https")
-            || !matches!(top.scheme.as_str(), "http" | "https")
-        {
+        let Some(effective_url) = storage_origin_url(self) else {
             return;
-        }
-        let key = partition_key(top, &self.base_url);
+        };
+        let effective_top = if matches!(top.scheme.as_str(), "http" | "https") {
+            top.clone()
+        } else if self.frames.depth == 0 {
+            effective_url.clone()
+        } else {
+            return;
+        };
+        let key = partition_key(&effective_top, &effective_url);
         self.indexed.profile = profile.databases.clone();
         self.indexed.partition = Some(key.clone());
         let state = &mut self.web_storage;
@@ -555,7 +602,7 @@ impl JsRuntime {
         if let Some(remote) = &self.http_client.renderer {
             state.local = Area::default();
             state.session = Area::default();
-            state.remote = broker::Replica::open(remote, &self.base_url, state);
+            state.remote = broker::Replica::open(remote, &effective_url, state);
             return;
         }
         state.remote = None;
@@ -563,6 +610,23 @@ impl JsRuntime {
         state.session = tab.area(&key);
         state.local.subscribe(&state.inbox);
         state.session.subscribe(&state.inbox);
+    }
+
+    pub(crate) fn snapshot_session_entries(&self) -> Vec<(String, String)> {
+        if let Some(replica) = &self.web_storage.remote {
+            replica.poll(&self.web_storage);
+        }
+        let store = self
+            .web_storage
+            .session
+            .bucket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        store
+            .values
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 
     pub(crate) fn storage(&self, persistent: bool) -> impl Deref<Target = Data> + '_ {
@@ -659,18 +723,18 @@ impl JsRuntime {
             .doc_url_for(sender_realm)
             .map(str::to_owned)
             .unwrap_or_else(|| self.base_url.to_string());
+        let storage_url = storage_origin_url(self);
         let state = &self.web_storage;
         if let Some(link) = &state.remote {
+            let effective = storage_url.as_ref().unwrap_or(&self.base_url);
             link.edit(
                 state,
-                &self.base_url,
+                effective,
                 persistent,
                 key.as_ref(),
                 value.as_ref(),
             )?;
-        } else if self.http_client.renderer.is_some()
-            && matches!(self.base_url.scheme.as_str(), "http" | "https")
-        {
+        } else if self.http_client.renderer.is_some() && storage_url.is_some() {
             return Err(());
         }
         let change = state.area(persistent).edit_with_url(

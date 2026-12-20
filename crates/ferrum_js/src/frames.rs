@@ -116,6 +116,10 @@ pub struct RemoteNav {
     pub to: Endpoint,
     pub url: Url,
     pub replace: bool,
+    pub referrer_policy: Option<ferrum_net::ReferrerPolicy>,
+    pub creator_base_url: Option<Url>,
+    pub creator_origin: Option<String>,
+    pub user_activation: bool,
 }
 
 /// Remote browsing-context focus/blur request queued by `WindowProxy.focus()` / `blur()`.
@@ -160,6 +164,9 @@ pub struct FrameState {
     pub nav_outbox: VecDeque<RemoteNav>,
     pub focus_outbox: VecDeque<RemoteFocus>,
     pub opaque: bool,
+    /// Inherited web origin for an unsandboxed initial `about:blank` document
+    /// created by an HTTP(S) opener (WHATWG HTML §7.5.1).
+    pub inherited_origin: Option<String>,
     pub forms_disabled: bool,
     pub host_managed: bool,
     pub waiting: usize,
@@ -168,6 +175,8 @@ pub struct FrameState {
     pub parent_path: FramePath,
     pub grandparent_path: FramePath,
     pub frame_name: String,
+    pub parent_window_name: Option<String>,
+    pub top_window_name: Option<String>,
     pub same_origin_parent: bool,
     pub parent_frames: Vec<FrameEntry>,
     pub top_frames: Vec<FrameEntry>,
@@ -333,10 +342,17 @@ fn restore(rt: &mut JsRuntime, data: Data) -> JsVal {
     }
 }
 fn origin(rt: &JsRuntime) -> String {
-    if rt.frames.opaque || !matches!(rt.base_url.scheme.as_str(), "http" | "https") {
+    if rt.frames.opaque {
         "null".into()
-    } else {
+    } else if matches!(rt.base_url.scheme.as_str(), "http" | "https") {
         rt.base_url.origin()
+    } else if rt.base_url.scheme == "about"
+        && rt.base_url.opaque.as_deref() == Some("blank")
+        && let Some(ref inherited) = rt.frames.inherited_origin
+    {
+        inherited.clone()
+    } else {
+        "null".into()
     }
 }
 pub(crate) fn origin_string(rt: &JsRuntime) -> String {
@@ -672,6 +688,15 @@ fn decode_endpoint(rt: &JsRuntime, handler: ObjId) -> Option<Endpoint> {
 }
 
 pub fn schedule_child_nav(rt: &mut JsRuntime, frame: NodeId, url: Url) {
+    schedule_child_nav_with_referrer(rt, frame, url, None);
+}
+
+pub fn schedule_child_nav_with_referrer(
+    rt: &mut JsRuntime,
+    frame: NodeId,
+    url: Url,
+    referrer_policy: Option<ferrum_net::ReferrerPolicy>,
+) {
     crate::realms::detach_frame_realm(rt, frame);
     rt.frames.nav_seq = rt.frames.nav_seq.wrapping_add(1).max(1);
     let seq = rt.frames.nav_seq;
@@ -682,7 +707,7 @@ pub fn schedule_child_nav(rt: &mut JsRuntime, frame: NodeId, url: Url) {
     rt.frames.pending_child_ops.retain(|(id, _)| *id != frame);
     rt.frames
         .nav_overrides
-        .insert(frame, (seq, FrameNav::Url(url, None)));
+        .insert(frame, (seq, FrameNav::Url(url, referrer_policy)));
     // Never lift `restricted` early before the new document commits.
     if restricted {
         rt.frames.restricted.insert(frame);
@@ -711,7 +736,27 @@ fn schedule_remote_navigation(
     }
     match ep {
         Endpoint::Local => {
+            let is_blank = resolved.scheme == "about" && resolved.opaque.as_deref() == Some("blank");
+            let opaque = crate::realms::effective_popup_sandbox(rt, rt.realms.caller)
+                .is_some_and(|sb| !sb.allow_same_origin);
+            let (creator_base, creator_origin) = if is_blank && !opaque {
+                let caller_base = rt
+                    .realms
+                    .document_base_url_for(rt.realms.caller, &rt.document_base_url)
+                    .clone();
+                let origin = rt.with_realm(rt.realms.caller, |rt| origin_string(rt));
+                (
+                    matches!(caller_base.scheme.as_str(), "http" | "https").then_some(caller_base),
+                    (!origin.is_empty() && origin != "null").then_some(origin),
+                )
+            } else {
+                (None, None)
+            };
             rt.pending_navigation = Some(resolved.to_string());
+            rt.pending_navigation_referrer_policy = None;
+            rt.pending_navigation_creator_base = creator_base;
+            rt.pending_navigation_creator_origin = creator_origin;
+            rt.pending_navigation_explicit_blank = is_blank;
             rt.replace_navigation = replace;
         }
         Endpoint::Child(frame) => {
@@ -723,10 +768,32 @@ fn schedule_remote_navigation(
         | Endpoint::TopChild(_)
         | Endpoint::RemotePath(_) => {
             if rt.frames.nav_outbox.len() < 64 {
+                let is_blank =
+                    resolved.scheme == "about" && resolved.opaque.as_deref() == Some("blank");
+                let opaque = crate::realms::effective_popup_sandbox(rt, rt.realms.caller)
+                    .is_some_and(|sb| !sb.allow_same_origin);
+                let (creator_base_url, creator_origin) = if is_blank && !opaque {
+                    let caller_base = rt
+                        .realms
+                        .document_base_url_for(rt.realms.caller, &rt.document_base_url)
+                        .clone();
+                    let origin = rt.with_realm(rt.realms.caller, |rt| origin_string(rt));
+                    (
+                        matches!(caller_base.scheme.as_str(), "http" | "https")
+                            .then_some(caller_base),
+                        (!origin.is_empty() && origin != "null").then_some(origin),
+                    )
+                } else {
+                    (None, None)
+                };
                 rt.frames.nav_outbox.push_back(RemoteNav {
                     to: ep,
                     url: resolved,
                     replace,
+                    referrer_policy: None,
+                    creator_base_url,
+                    creator_origin,
+                    user_activation: rt.fullscreen.transient(),
                 });
             }
         }
@@ -3240,11 +3307,23 @@ pub fn sync_remote_state(
     parent_frames: Vec<FrameEntry>,
     top_frames: Vec<FrameEntry>,
     same_origin_parent: bool,
+    parent_window_name: Option<String>,
+    top_window_name: Option<String>,
 ) {
     rt.frames.parent_frames = parent_frames;
     rt.frames.top_frames = top_frames;
     rt.frames.parent_frames_synced = true;
     rt.frames.same_origin_parent = same_origin_parent && !rt.frames.opaque;
+    rt.frames.parent_window_name = if rt.frames.same_origin_parent {
+        parent_window_name.filter(|n| !n.is_empty())
+    } else {
+        None
+    };
+    rt.frames.top_window_name = if !rt.frames.opaque {
+        top_window_name.filter(|n| !n.is_empty())
+    } else {
+        None
+    };
     if !rt.frames.same_origin_parent {
         rt.frames.frame_element_proxy = None;
     }
@@ -3254,11 +3333,24 @@ pub fn set_child_frame_entries(rt: &mut JsRuntime, frame: NodeId, entries: Vec<F
     rt.frames.child_frame_entries.insert(frame, entries);
 }
 
-pub fn navigate_in_heap_frame(rt: &mut JsRuntime, frame: NodeId, url: Url, replace: bool) -> bool {
+pub fn navigate_in_heap_frame(
+    rt: &mut JsRuntime,
+    frame: NodeId,
+    url: Url,
+    replace: bool,
+    referrer_policy: Option<ferrum_net::ReferrerPolicy>,
+) -> bool {
     let Some(realm) = active_realm_for_frame(rt, frame) else {
         return false;
     };
-    let _ = crate::realms::navigate_location(rt, realm, url.to_string(), replace);
+    let _ = crate::realms::navigate_location_with_referrer(
+        rt,
+        realm,
+        url.to_string(),
+        replace,
+        false,
+        referrer_policy,
+    );
     true
 }
 
@@ -3379,6 +3471,14 @@ pub fn sync_mirror_url(rt: &mut JsRuntime, id: NodeId, url: &Url) {
 }
 
 pub fn set_document(rt: &mut JsRuntime, id: NodeId, doc: Option<(&Document, &Url)>) {
+    set_document_with_base(rt, id, doc.map(|(d, u)| (d, u, u)));
+}
+
+pub fn set_document_with_base(
+    rt: &mut JsRuntime,
+    id: NodeId,
+    doc: Option<(&Document, &Url, &Url)>,
+) {
     if let Some(sub) = rt.iframe_docs.remove(&id)
         && let Some(old_mirror) = rt.frames.mirrors.remove(&sub)
         && let Some(mirror_realm) = old_mirror.realm
@@ -3388,14 +3488,14 @@ pub fn set_document(rt: &mut JsRuntime, id: NodeId, doc: Option<(&Document, &Url
     if let Some(&win) = rt.frames.proxies.get(&Endpoint::Child(id)) {
         clear_child_proxy_target(rt, win);
     }
-    let Some((doc, url)) = doc else {
+    let Some((doc, url, base_url)) = doc else {
         rt.frames.pending_child_ops.retain(|(n, _)| *n != id);
         rt.frames.restricted.insert(id);
         return;
     };
     rt.frames.restricted.remove(&id);
     let sub = rt.doc.alloc_node(NodeKind::Document);
-    live::install(rt, id, sub, doc, url);
+    live::install(rt, id, sub, doc, url, base_url);
     rt.iframe_docs.insert(id, sub);
 }
 
@@ -3405,23 +3505,27 @@ pub type Parent = Weak<RefCell<JsRuntime>>;
 
 pub fn link_parent(rt: &mut JsRuntime, parent: &Parent) {
     rt.frames.parent = Weak::new();
-    if parent.upgrade().is_some_and(|p| {
-        p.try_borrow().is_ok_and(|outer| {
-            !rt.frames.opaque
-                && !outer.frames.opaque
-                && matches!(rt.base_url.scheme.as_str(), "http" | "https")
-                && rt.base_url.same_origin(&outer.base_url)
+    let child_origin = origin_string(rt);
+    if !rt.frames.opaque
+        && child_origin != "null"
+        && parent.upgrade().is_some_and(|p| {
+            p.try_borrow().is_ok_and(|outer| {
+                !outer.frames.opaque && origin_string(&outer) == child_origin
+            })
         })
-    }) {
+    {
         rt.frames.parent = parent.clone();
     }
 }
 
 fn same_origin_parent(rt: &JsRuntime) -> Option<Rc<RefCell<JsRuntime>>> {
     let p = rt.frames.parent.upgrade()?;
-    let valid = p.try_borrow().ok().is_some_and(|outer| {
-        !rt.frames.opaque && !outer.frames.opaque && rt.base_url.same_origin(&outer.base_url)
-    });
+    let child_origin = origin_string(rt);
+    let valid = !rt.frames.opaque
+        && child_origin != "null"
+        && p.try_borrow()
+            .ok()
+            .is_some_and(|outer| !outer.frames.opaque && origin_string(&outer) == child_origin);
     valid.then_some(p)
 }
 

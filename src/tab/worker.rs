@@ -644,6 +644,7 @@ struct Status {
     dirty_pixels_pct: u8,
     telemetry_seq: u32,
     renderer_epoch: u32,
+    window_name: Option<String>,
 }
 impl Status {
     fn new(tab: &Tab) -> Self {
@@ -694,6 +695,13 @@ impl Status {
             dirty_pixels_pct,
             telemetry_seq,
             renderer_epoch: ferrum_js::current_net_request_epoch(),
+            window_name: tab.current_window_name().and_then(|n| {
+                let mut end = n.len().min(4096);
+                while end > 0 && !n.is_char_boundary(end) {
+                    end -= 1;
+                }
+                (end > 0).then(|| n[..end].to_owned())
+            }),
         }
     }
 }
@@ -722,7 +730,8 @@ struct Output {
     pointer: Option<Cursor>,
     context: Option<ContextReply>,
     inspector: Option<Inspector>,
-    opened: VecDeque<(Url, bool)>,
+    opened: VecDeque<(u64, ferrum_js::OpenTabRequest, bool)>,
+    popup_ops: VecDeque<(u64, u64, ferrum_js::PopupOp)>,
     ack: u64,
 }
 struct State {
@@ -948,7 +957,7 @@ pub(super) struct Client {
     pub(super) forward: bool,
     pub(super) back_same_doc: bool,
     pub(super) forward_same_doc: bool,
-    committed_url: Option<Url>,
+    pub(super) committed_url: Option<Url>,
     pub(super) has_csp: bool,
     pub(super) selected: bool,
     pub(super) pointer_captured: bool,
@@ -971,7 +980,8 @@ pub(super) struct Client {
     cached_ram_bytes: (u64, u64),
     ack: u64,
     last_tick: std::cell::Cell<Instant>,
-    opened: VecDeque<(Url, bool)>,
+    opened: VecDeque<(u64, ferrum_js::OpenTabRequest, bool)>,
+    popup_ops: VecDeque<(u64, u64, ferrum_js::PopupOp)>,
 }
 impl Drop for Client {
     fn drop(&mut self) {
@@ -1045,7 +1055,7 @@ impl Client {
     }
     pub(super) fn navigate(&mut self, command: Command) {
         let nav_preview = match &command {
-            Command::Navigate(req, _) => Some((req.method.clone(), req.url.to_string())),
+            Command::Navigate(req, _, _) => Some((req.method.clone(), req.url.to_string())),
             _ => None,
         };
         let preserve = self.preserve_net_log;
@@ -1941,6 +1951,7 @@ impl Client {
             self.work_dispatched_at.set(Some(Instant::now()));
         }
         self.opened.append(&mut out.opened);
+        self.popup_ops.append(&mut out.popup_ops);
         let mut change = false;
         if let Some(status) = out.status {
             let navigated = tab.nav_generation != status.generation
@@ -2017,6 +2028,7 @@ impl Client {
                 status.renderer_epoch,
             );
             tab.title = status.title;
+            tab.window_name = status.window_name;
             tab.nav_generation = status.generation;
             tab.url = status.url;
             tab.resolve_base_url = status.base;
@@ -2204,7 +2216,8 @@ impl Client {
                 || !state.output.deltas.is_empty()
                 || state.output.video.is_some()
                 || state.output.context.is_some()
-                || !state.output.opened.is_empty())
+                || !state.output.opened.is_empty()
+                || !state.output.popup_ops.is_empty())
     }
 }
 
@@ -2354,8 +2367,10 @@ struct Renderer {
     last_telemetry_seq: u32,
     last_inspector_panel: Option<DevToolsTab>,
     last_inspector_at: Option<Instant>,
+    last_window_name: Option<String>,
 }
 impl Renderer {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         pipe: Arc<Pipe>,
         id: u32,
@@ -2364,8 +2379,14 @@ impl Renderer {
         store: BrowserStorage,
         initial: View,
         user_activated: bool,
+        popup: TabPopupInit,
+        session_storage: Option<ferrum_js::StorageNamespace>,
     ) -> Self {
         let mut tab = Tab::empty(id, url, http, &store, initial.w as f32, initial.h as f32);
+        if let Some(session) = session_storage {
+            tab.session_storage = session;
+        }
+        tab.apply_popup_init(popup);
         tab.set_reduced_motion(initial.reduced_motion);
         tab.set_preserve_net_log(initial.preserve_net_log);
         tab.set_smooth_wheel_enabled(true);
@@ -2380,6 +2401,7 @@ impl Renderer {
                 }
             }
         }));
+        let last_window_name = tab.window_name.clone();
         Self {
             pipe,
             tab,
@@ -2405,6 +2427,7 @@ impl Renderer {
             last_telemetry_seq: 0,
             last_inspector_panel: None,
             last_inspector_at: None,
+            last_window_name,
         }
     }
     fn attach_media_waker(&mut self) {
@@ -2424,6 +2447,7 @@ impl Renderer {
             self.waker_attached_gen = Some(self.tab.nav_generation);
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn start(
         pipe: Arc<Pipe>,
         id: u32,
@@ -2431,8 +2455,20 @@ impl Renderer {
         http: HttpClient,
         store: BrowserStorage,
         initial: View,
+        popup: TabPopupInit,
+        session_storage: ferrum_js::StorageNamespace,
     ) {
-        let mut page = Self::new(pipe.clone(), id, url, http, store, initial, false);
+        let mut page = Self::new(
+            pipe.clone(),
+            id,
+            url,
+            http,
+            store,
+            initial,
+            false,
+            popup,
+            Some(session_storage),
+        );
         while let Some(work) = pipe.work() {
             pipe.interrupt.run(work.version, || page.render(work));
         }
@@ -2481,6 +2517,7 @@ impl Renderer {
         let mut report = changed || !input.is_empty();
         let mut pointer = None;
         let mut opened = VecDeque::new();
+        let mut popup_ops = VecDeque::new();
         let tab = &mut self.tab;
         // Delivery can race a hide or a fallback. These are gaps already
         // confirmed while visible, so retain them for the same document.
@@ -2543,11 +2580,14 @@ impl Renderer {
                         task,
                         Command::ClearConsole | Command::ClearNetLog | Command::ClearPerfLog
                     );
+                    let pre_gen = tab.nav_generation;
                     match task.run(tab, &mut self.store, &mut self.fonts) {
-                        TabAction::OpenNewTab(url) => opened.push_back((url, true)),
+                        TabAction::OpenNewTab(req) => opened.push_back((pre_gen, req, true)),
                         TabAction::TitleOrUrlChanged => report = true,
                         _ => {}
                     }
+                    opened.extend(tab.opened_by_page());
+                    popup_ops.extend(tab.take_popup_ops());
                     if dev_cmd {
                         report = true;
                     }
@@ -2593,16 +2633,19 @@ impl Renderer {
         }
         self.attach_media_waker();
         let tab = &mut self.tab;
+        let pre_tick_gen = tab.nav_generation;
         let tick_action = if scroll_gesture {
             tab.tick_input(&mut self.store)
         } else {
             tab.tick(&mut self.store)
         };
         match tick_action {
-            TabAction::OpenNewTab(url) => opened.push_back((url, false)),
+            TabAction::OpenNewTab(req) => opened.push_back((pre_tick_gen, req, false)),
             TabAction::TitleOrUrlChanged => report = true,
             _ => {}
         }
+        opened.extend(tab.opened_by_page());
+        popup_ops.extend(tab.take_popup_ops());
         if version != self.pipe.interrupt.version() {
             return;
         }
@@ -2858,6 +2901,11 @@ impl Renderer {
             && self
                 .last_inspector_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(250));
+        let cur_win_name = tab.current_window_name();
+        let win_name_changed = cur_win_name != self.last_window_name;
+        if win_name_changed {
+            self.last_window_name = cur_win_name;
+        }
         report |=
             old != (
                 tab.nav_generation,
@@ -2869,6 +2917,7 @@ impl Renderer {
                 || frame.is_some()
                 || favicon.is_some()
                 || net_changed
+                || win_name_changed
                 || (view.visible && view.panel.is_some() && tel_changed)
                 || panel_changed
                 || periodic_inspector_due;
@@ -2916,6 +2965,7 @@ impl Renderer {
                 || context.is_some()
                 || inspector.is_some()
                 || !opened.is_empty()
+                || !popup_ops.is_empty()
                 || frame.is_some()
                 || video_update.is_some();
             if status.is_some() {
@@ -2942,6 +2992,15 @@ impl Renderer {
             }
             let free = MAX_INPUT.saturating_sub(out.opened.len());
             out.opened.extend(opened.into_iter().take(free));
+            for (nav_gen, seq, op) in popup_ops {
+                let _ = ferrum_js::enqueue_tagged_popup_op(
+                    &mut out.popup_ops,
+                    nav_gen,
+                    seq,
+                    op,
+                    MAX_INPUT,
+                );
+            }
             if let Some(video) = video_update {
                 out.video = Some(video);
             }
@@ -2980,7 +3039,45 @@ impl Tab {
         visible: bool,
         ui_wake: Arc<OnceLock<ferrum_platform::WindowWaker>>,
     ) -> Self {
+        Self::desktop_with_request(
+            id,
+            HttpRequest::get(url),
+            http,
+            store,
+            width,
+            height,
+            visible,
+            ui_wake,
+            TabPopupInit::default(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn desktop_with_request(
+        id: u32,
+        initial_request: HttpRequest,
+        http: HttpClient,
+        store: &mut BrowserStorage,
+        width: f32,
+        height: f32,
+        visible: bool,
+        ui_wake: Arc<OnceLock<ferrum_platform::WindowWaker>>,
+        popup: TabPopupInit,
+        session_storage: Option<ferrum_js::StorageNamespace>,
+    ) -> Self {
+        let url = initial_request.url.clone();
         let mut shell = Self::empty(id, url.clone(), http.clone(), store, width, height);
+        if let Some(session) = session_storage {
+            shell.session_storage = session;
+        }
+        let shared_session = shell.session_storage.clone();
+        let initial_blank = (popup.creator_base_url.is_some() || popup.creator_origin.is_some())
+            .then(|| BlankCreator {
+                base_url: popup.creator_base_url.clone(),
+                origin: popup.creator_origin.clone(),
+            });
+        shell.apply_popup_init(popup.clone());
         let view = View {
             w: width.round().max(1.) as u32,
             h: height.round().max(1.) as u32,
@@ -3004,10 +3101,28 @@ impl Tab {
             .spawn(move || {
                 #[cfg(windows)]
                 if process::enabled() {
-                    process::start(endpoint, id, target, http, profile, view);
+                    process::start(
+                        endpoint,
+                        id,
+                        target,
+                        http,
+                        profile,
+                        view,
+                        popup,
+                        shared_session,
+                    );
                     return;
                 }
-                Renderer::start(endpoint, id, target, http, profile, view)
+                Renderer::start(
+                    endpoint,
+                    id,
+                    target,
+                    http,
+                    profile,
+                    view,
+                    popup,
+                    shared_session,
+                )
             });
         // Keep a failed proxy attached. Otherwise later address-bar
         // navigation on this shell would accidentally run on the UI thread.
@@ -3059,9 +3174,10 @@ impl Tab {
             last_ram_poll: None,
             cached_ram_bytes: (0, 0),
             opened: VecDeque::new(),
+            popup_ops: VecDeque::new(),
         }));
         if started {
-            shell.navigate(url, true, store);
+            shell.send_request_with_blank_creator(initial_request, true, initial_blank, store);
         }
         shell
     }
@@ -3311,11 +3427,21 @@ impl Tab {
         }
         Some(wait)
     }
-    pub(crate) fn opened_by_page(&mut self) -> VecDeque<(Url, bool)> {
-        self.worker
-            .as_mut()
-            .map(|c| std::mem::take(&mut c.opened))
-            .unwrap_or_default()
+    pub(crate) fn opened_by_page(&mut self) -> VecDeque<(u64, ferrum_js::OpenTabRequest, bool)> {
+        if let Some(c) = &mut self.worker {
+            return std::mem::take(&mut c.opened);
+        }
+        self.drain_js_popup_queues(false);
+        self.drain_child_popup_queues(false);
+        std::mem::take(&mut self.pending_open_tabs)
+    }
+    pub(crate) fn take_popup_ops(&mut self) -> VecDeque<(u64, u64, ferrum_js::PopupOp)> {
+        if let Some(c) = &mut self.worker {
+            return std::mem::take(&mut c.popup_ops);
+        }
+        self.drain_js_popup_queues(false);
+        self.drain_child_popup_queues(false);
+        std::mem::take(&mut self.pending_popup_ops)
     }
     pub(crate) fn page_cursor(&self, x: f32, y: f32) -> Option<CursorIcon> {
         self.worker.as_ref()?.pointer(x, y)
@@ -3445,6 +3571,7 @@ impl Tab {
         &mut self,
         req: HttpRequest,
         push: bool,
+        blank_creator: Option<BlankCreator>,
         storage: &mut BrowserStorage,
     ) {
         if self.worker.as_ref().is_some_and(|c| c.thread.is_none()) {
@@ -3453,22 +3580,37 @@ impl Tab {
                 .as_ref()
                 .map(|c| Arc::clone(&c.pipe.ui_wake))
                 .unwrap_or_default();
-            let restart = Self::desktop(
+            let mut restart = Self::desktop_with_request(
                 self.id,
-                req.url,
+                req,
                 self.http.clone(),
                 storage,
                 self.viewport_w,
                 self.viewport_h,
                 true,
                 ui_wake,
+                TabPopupInit {
+                    opener: self.opener,
+                    window_name: self.window_name.clone(),
+                    sandbox: self.popup_sandbox,
+                    host_named_windows: self.last_synced_host_names.clone(),
+                    creator_base_url: self.creator_base_url.clone(),
+                    creator_origin: self.creator_origin.clone(),
+                },
+                Some(self.session_storage.clone()),
             );
+            restart.popup_aliases = self.popup_aliases.clone();
+            restart.popup_alias_origins = self.popup_alias_origins.clone();
+            restart.named_opener = self.named_opener;
+            restart.opened_by_script = self.opened_by_script;
+            restart.browsing_group_id = self.browsing_group_id;
+            restart.opener_origin = self.opener_origin.clone();
             *self = restart;
             return;
         }
         let c = self.worker.as_mut().unwrap();
         if retains_document(c.committed_url.as_ref(), &req, push) {
-            c.post(Command::Navigate(Box::new(req), push));
+            c.post(Command::Navigate(Box::new(req), push, blank_creator));
             return;
         }
         // Never show a previous origin's frame or TLS badge under the
@@ -3490,7 +3632,7 @@ impl Tab {
         self.title = self.language.strings().tab_loading_generic.to_owned();
         self.pending_requests = 1;
         self.needs_repaint = true;
-        c.navigate(Command::Navigate(Box::new(req), push));
+        c.navigate(Command::Navigate(Box::new(req), push, blank_creator));
     }
     pub(crate) fn stop_renderer(&mut self) -> Option<JoinHandle<()>> {
         let c = self.worker.as_mut()?;

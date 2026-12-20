@@ -319,15 +319,23 @@ impl Host {
             false.encode()
         }
     }
-    fn begin(&self, data: &[u8]) -> io::Result<Vec<u8>> {
+    fn begin(&mut self, data: &[u8]) -> io::Result<Vec<u8>> {
         let begin = Begin::decode(data)?;
+        let updated_name = begin
+            .window_name
+            .as_deref()
+            .filter(|n| !n.is_empty() && n.len() <= 4096)
+            .map(str::to_owned);
         let nav = lock(&self.gate).from_page(
             begin,
             &self.current.network,
             self.session.history.address(),
         );
         match nav {
-            Some(next) => self.handoff(next),
+            Some(next) => {
+                self.session.popup.window_name = updated_name;
+                self.handoff(next)
+            }
             None => false.encode(),
         }
     }
@@ -408,20 +416,42 @@ impl Host {
                 }
             }
             _ => {
+                let opaque_sandbox = self
+                    .session
+                    .popup
+                    .sandbox
+                    .is_some_and(|sb| !sb.allow_same_origin);
                 let current = &mut self.current;
                 let net = &current.network;
                 match tag {
-                    Service::Cookie => net.cookie(data)?,
+                    Service::Cookie => {
+                        if opaque_sandbox {
+                            return Err(ipc::invalid());
+                        }
+                        net.cookie(data)?
+                    }
                     Service::Socket => self.sockets.handle(net, data)?,
-                    Service::Indexed => self.session.storage.indexed(
-                        &self.session.profile.origin_storage,
-                        net,
-                        data,
-                    )?,
-                    Service::Storage => {
-                        let reply = self.session.storage.handle(
+                    Service::Indexed => {
+                        if opaque_sandbox {
+                            return Err(ipc::invalid());
+                        }
+                        self.session.storage.indexed(
                             &self.session.profile.origin_storage,
                             net,
+                            data,
+                        )?
+                    }
+                    Service::Storage => {
+                        if opaque_sandbox {
+                            return Err(ipc::invalid());
+                        }
+                        let blank_origin = (!opaque_sandbox)
+                            .then(|| self.session.popup.creator_origin.as_deref())
+                            .flatten();
+                        let reply = self.session.storage.handle_with_blank_origin(
+                            &self.session.profile.origin_storage,
+                            net,
+                            blank_origin,
                             data,
                         )?;
                         if self.last_save.elapsed() >= Duration::from_millis(800) {
@@ -431,6 +461,9 @@ impl Host {
                         reply
                     }
                     Service::Channel => {
+                        if opaque_sandbox {
+                            return Err(ipc::invalid());
+                        }
                         self.channels
                             .handle(&self.session.profile.channels, net, data)?
                     }
@@ -714,6 +747,11 @@ impl Host {
             if (0.1..=10.).contains(&status.zoom) {
                 self.session.zoom = status.zoom;
             }
+            self.session.popup.window_name = status
+                .window_name
+                .as_deref()
+                .filter(|n| !n.is_empty() && n.len() <= 4096)
+                .map(str::to_owned);
         }
         if !lock(&self.gate).validate(&mut update, &doc.network, &doc.requested) {
             save_ranges(&mut self.prev_ranges, frame_delta.as_ref());
@@ -723,7 +761,7 @@ impl Host {
         if (shm_frame.is_some() || frame_delta.is_some()) && update.status.is_none() {
             return Err(ipc::invalid());
         }
-        let mut other = update.checked()?;
+        let mut other = update.checked(doc.network.document)?;
         if self.segment_live != live || self.segment_input != total {
             // Counters are informational. Never use a child-supplied size to
             // allocate buffers or count implausible/backwards reports.
@@ -825,7 +863,8 @@ impl Host {
                     || other.pointer.is_some()
                     || other.context.is_some()
                     || other.inspector.is_some()
-                    || !other.opened.is_empty();
+                    || !other.opened.is_empty()
+                    || !other.popup_ops.is_empty();
                 let (old_frames, old_video) = state.output.merge(other);
                 dropped_frames = old_frames;
                 dropped_video = old_video;
@@ -931,6 +970,7 @@ struct Session {
     history: session::Ledger,
     zoom: f32,
     user_activated: bool,
+    popup: TabPopupInit,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -942,7 +982,7 @@ fn initial_command(input: &mut VecDeque<Input>, version: u64) -> Option<Navigati
     if !matches!(input.front(), Some(Input::Task(Command::Navigate(..)))) {
         return None;
     }
-    let Some(Input::Task(Command::Navigate(req, push))) = input.pop_front() else {
+    let Some(Input::Task(Command::Navigate(req, push, blank_creator))) = input.pop_front() else {
         unreachable!()
     };
     Some(Navigation {
@@ -950,6 +990,7 @@ fn initial_command(input: &mut VecDeque<Input>, version: u64) -> Option<Navigati
         push,
         traversal: None,
         version,
+        blank_creator,
     })
 }
 
@@ -971,6 +1012,7 @@ pub(super) fn launch(
     http: HttpClient,
     profile: BrowserStorage,
     mut init: Init,
+    session_storage: ferrum_js::StorageNamespace,
 ) -> io::Result<()> {
     let Some(mut work) = pipe.work() else {
         return Ok(());
@@ -980,13 +1022,20 @@ pub(super) fn launch(
         push: true,
         traversal: None,
         version: work.version,
+        blank_creator: (init.popup.creator_base_url.is_some()
+            || init.popup.creator_origin.is_some())
+        .then(|| crate::tab::BlankCreator {
+            base_url: init.popup.creator_base_url.clone(),
+            origin: init.popup.creator_origin.clone(),
+        }),
     });
     let mut session = Session {
         profile,
-        storage: StorageBroker::default(),
+        storage: StorageBroker::with_session(session_storage),
         history: session::Ledger::default(),
         zoom: init.zoom,
         user_activated: init.user_activated,
+        popup: init.popup.clone(),
     };
     loop {
         if pipe.lock().closed {
@@ -997,13 +1046,36 @@ pub(super) fn launch(
         init.zoom = session.zoom;
         init.view = work.view;
         init.user_activated = session.user_activated;
+        if next.request.url.scheme == "about"
+            && next.request.url.opaque.as_deref() == Some("blank")
+            && session.popup.sandbox.is_none_or(|sb| sb.allow_same_origin)
+        {
+            if let Some(creator) = next.blank_creator.take() {
+                session.popup.creator_base_url = creator.base_url;
+                session.popup.creator_origin = creator.origin;
+            } else {
+                session.popup.creator_base_url = None;
+                session.popup.creator_origin = None;
+            }
+        } else {
+            session.popup.creator_base_url = None;
+            session.popup.creator_origin = None;
+        }
+        init.popup = session.popup.clone();
         init.net_epoch_id = next_child_net_epoch_id();
         init.net_clock_base_ms = crate::tab::net_now_ms();
         // Do not expose the previous URL, a form's body or the addresses
         // behind the Back/Forward buttons to this fresh process.
+        let initial_blank = (init.popup.creator_base_url.is_some()
+            || init.popup.creator_origin.is_some())
+        .then(|| crate::tab::BlankCreator {
+            base_url: init.popup.creator_base_url.clone(),
+            origin: init.popup.creator_origin.clone(),
+        });
         work.input.push_front(Input::Task(Command::Navigate(
             Box::new(HttpRequest::get(init.url.clone())),
             false,
+            initial_blank,
         )));
         let Some(old) = run_document(&pipe, &http, session, &init, next.request, work)? else {
             return Ok(());
@@ -1053,7 +1125,7 @@ fn run_document(
         state.broker_inflight = Some(Arc::clone(&inflight_count));
         state.starting = Some(Instant::now());
     }
-    let gate: Gate = Arc::default();
+    let gate: Gate = Arc::new(Mutex::new(Permissions::with_popup(&init.popup)));
     let writer = Arc::new(Mutex::new(child.send));
     let resource = if request.url.scheme == "view-source" {
         HttpRequest::get(Url::from_user_input(
@@ -1067,21 +1139,32 @@ fn run_document(
     let main =
         matches!(resource.url.scheme.as_str(), "http" | "https" | "file").then_some(resource);
     let mut activated = session.user_activated;
+    let mut opener_closed = false;
+    let mut latest_host_names: Option<Vec<(String, bool)>> = None;
     let shm_reg: Arc<Mutex<ShmRegistry>> = Arc::default();
-    let mut host = Host {
-        pipe: pipe.clone(),
-        gate: gate.clone(),
-        writer: writer.clone(),
-        session,
-        http: http.clone(),
-        current: Document {
-            network: Network::new(
-                http.clone(),
-                init.tab,
-                init.seed.generation,
-                init.url.clone(),
-                main,
-            ),
+        let network = Network::new(
+            http.clone(),
+            init.tab,
+            init.seed.generation,
+            init.url.clone(),
+            main,
+        );
+        if init.url.scheme == "about"
+            && init.url.opaque.as_deref() == Some("blank")
+            && session.popup.sandbox.is_none_or(|sb| sb.allow_same_origin)
+            && let Some(ref origin_str) = session.popup.creator_origin
+            && let Ok(origin_url) = Url::parse(origin_str)
+        {
+            network.allow_inherited_origin(&origin_url);
+        }
+        let mut host = Host {
+            pipe: pipe.clone(),
+            gate: gate.clone(),
+            writer: writer.clone(),
+            session,
+            http: http.clone(),
+            current: Document {
+                network,
             requested: init.url.clone(),
             internal,
             alive: Arc::new(()),
@@ -1131,6 +1214,19 @@ fn run_document(
         write_packet(&writer, Packet::new(INIT, 0, init)?)?;
         ensure_frame_shm(&shm_reg, &job, &writer, first.view.w, first.view.h);
         activated |= work_activates_media(&first);
+        for item in &first.input {
+            match item {
+                Input::Task(Command::OpenerClosed(oid, ogen, pid))
+                    if init.popup.opener == Some((*oid, *ogen, *pid)) =>
+                {
+                    opener_closed = true;
+                }
+                Input::Task(Command::SyncNamedWindows(names)) => {
+                    latest_host_names = Some(names.clone());
+                }
+                _ => {}
+            }
+        }
         lock(&gate).observe(&first);
         write_packet(&writer, Packet::new(WORK, 0, &first)?)?;
         while let Some(ev) = pipe.next_supervisor_event() {
@@ -1145,7 +1241,20 @@ fn run_document(
             }
             if let Some(mut work) = ev.work {
                 activated |= work_activates_media(&work);
-                if let Some(Input::Task(Command::Navigate(req, push))) = work.input.front()
+                for item in &work.input {
+                    match item {
+                        Input::Task(Command::OpenerClosed(oid, ogen, pid))
+                            if init.popup.opener == Some((*oid, *ogen, *pid)) =>
+                        {
+                            opener_closed = true;
+                        }
+                        Input::Task(Command::SyncNamedWindows(names)) => {
+                            latest_host_names = Some(names.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(Input::Task(Command::Navigate(req, push, _))) = work.input.front()
                     && !lock(&gate).retain_document(req, *push)
                 {
                     let nav = initial_command(&mut work.input, work.version).unwrap();
@@ -1171,6 +1280,12 @@ fn run_document(
     }
     let (mut session, read) = reader.join().map_err(|_| ipc::invalid())?;
     session.user_activated |= activated;
+    if opener_closed {
+        session.popup.opener = None;
+    }
+    if let Some(names) = latest_host_names {
+        session.popup.host_named_windows = names;
+    }
     let exit_code = job
         .wait(Duration::from_secs(1))
         .ok()

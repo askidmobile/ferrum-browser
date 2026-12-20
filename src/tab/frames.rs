@@ -291,6 +291,8 @@ pub(super) struct Context {
     pub src_origin: Option<String>,
     pub initial_parent_frames: Vec<bridge::FrameEntry>,
     pub initial_top_frames: Vec<bridge::FrameEntry>,
+    pub initial_parent_window_name: Option<String>,
+    pub initial_top_window_name: Option<String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct InheritPolicy {
@@ -343,6 +345,8 @@ struct Spec {
 enum Source {
     Inline(String),
     Written(u64, String),
+    /// Explicit host-managed `about:blank` reset (e.g. opaque sandboxed iframe).
+    Blank(u64),
     /// Live scriptless visual surface mirror for an in-heap child realm `(sub_doc, live_gen)`.
     VisualMirror(NodeId, u64),
     Remote(u64, Url),
@@ -376,7 +380,11 @@ impl Spec {
             match nav {
                 bridge::FrameNav::Url(url, rpol) => {
                     nav_referrer = *rpol;
-                    Source::Remote(*seq, url.clone())
+                    if url.scheme == "about" && url.opaque.as_deref() == Some("blank") {
+                        Source::Blank(*seq)
+                    } else {
+                        Source::Remote(*seq, url.clone())
+                    }
                 }
                 bridge::FrameNav::Form(req) => Source::RemoteForm(*seq, req.url.clone()),
             }
@@ -580,10 +588,28 @@ impl Tab {
         }
         let opaque = inherit.opaque
             || !spec.allows("allow-same-origin")
-            || self.frames.context.as_ref().is_some_and(|p| p.opaque);
+            || self.frames.context.as_ref().is_some_and(|p| p.opaque)
+            || self.popup_sandbox.is_some_and(|sb| !sb.allow_same_origin);
         let no_forms = inherit.no_forms
             || !spec.allows("allow-forms")
-            || self.frames.context.as_ref().is_some_and(|p| p.no_forms);
+            || self.frames.context.as_ref().is_some_and(|p| p.no_forms)
+            || self.popup_sandbox.is_some_and(|sb| !sb.allow_forms);
+        let mut child_popup_sandbox = self.popup_sandbox;
+        if let Some(in_heap_sb) = self
+            .js
+            .as_ref()
+            .and_then(|js| js.realm_effective_popup_sandbox(inherit.parent_realm))
+        {
+            child_popup_sandbox = Some(
+                child_popup_sandbox.map_or(in_heap_sb, |prev| prev.intersect(in_heap_sb)),
+            );
+        }
+        if let Some(attr) = &spec.sandbox {
+            let frame_sb = ferrum_js::PopupSandbox::from_attr(attr);
+            child_popup_sandbox = Some(
+                child_popup_sandbox.map_or(frame_sb, |prev| prev.intersect(frame_sb)),
+            );
+        }
         let mut client = self.http.clone();
         if opaque {
             client.cookies = ferrum_net::CookieJar::new();
@@ -654,6 +680,15 @@ impl Tab {
                 (pp, bridge::FramePath::default(), bridge::FramePath::default())
             };
         self_path.push_back(id);
+        let initial_parent_window_name = self.current_window_name().filter(|n| !n.is_empty());
+        let initial_top_window_name = if self.frames.context.is_none() {
+            initial_parent_window_name.clone()
+        } else {
+            self.frames
+                .context
+                .as_ref()
+                .and_then(|c| c.initial_top_window_name.clone())
+        };
         tab.frames.context = Some(Context {
             frame_id: id,
             policy,
@@ -673,9 +708,13 @@ impl Tab {
             src_origin: src_origin.clone(),
             initial_parent_frames,
             initial_top_frames,
+            initial_parent_window_name,
+            initial_top_window_name,
         });
         tab.frames.is_visual_mirror = is_visual_mirror;
         tab.frames.tree = self.frames.tree.clone();
+        tab.popup_sandbox = child_popup_sandbox;
+        tab.host_named_windows = self.host_named_windows.clone();
         // Opaque sandboxed frames have isolated cookies, cache, sessionStorage,
         // and no synchronous parent VM bridge, so `sandbox="allow-scripts"` can
         // safely execute scripts inside the frame.
@@ -726,6 +765,18 @@ impl Tab {
                         storage,
                     );
                 }
+            }
+            Source::Blank(_) => {
+                let blank_url = Url::parse("about:blank").expect("about:blank is valid");
+                tab.with_parent_in_realm(inherit.parent_realm, &mut self.js, |frame| {
+                    frame.install_html_document(
+                        blank_url,
+                        String::new(),
+                        None,
+                        self.csp.clone(),
+                        storage,
+                    )
+                });
             }
             Source::Inline(contents) | Source::Written(_, contents) => {
                 let child_policy = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
@@ -1325,6 +1376,16 @@ impl Tab {
                 child_name_for_parent,
             ));
         }
+        let self_eff_origin = self.effective_origin();
+        let self_window_name = self.current_window_name().filter(|n| !n.is_empty());
+        let top_window_name_raw = if self.frames.context.is_none() {
+            self_window_name.clone()
+        } else {
+            self.frames
+                .context
+                .as_ref()
+                .and_then(|c| c.initial_top_window_name.clone())
+        };
         for (
             id,
             parent_entries,
@@ -1347,14 +1408,30 @@ impl Tab {
                     .context
                     .as_ref()
                     .is_some_and(|c| c.opaque);
+                let child_eff_origin = child.tab.effective_origin();
                 let same_origin_parent = !child.tab.frames.denied
                     && !parent_opaque
                     && !child_opaque
-                    && parent_http
-                    && self.url.same_origin(&child.tab.url);
+                    && self_eff_origin != "null"
+                    && child_eff_origin == self_eff_origin;
+                let same_origin_top = !child.tab.frames.denied
+                    && !child_opaque
+                    && child_eff_origin != "null"
+                    && child
+                        .tab
+                        .frames
+                        .context
+                        .as_ref()
+                        .and_then(|c| c.policy.ancestors.first())
+                        .is_some_and(|top| {
+                            matches!(top.scheme.as_str(), "http" | "https")
+                                && top.web_origin() == child_eff_origin
+                        });
                 if let Some(ctx) = child.tab.frames.context.as_mut() {
                     ctx.initial_parent_frames = parent_entries.clone();
                     ctx.initial_top_frames = top_entries.clone();
+                    ctx.initial_parent_window_name = self_window_name.clone();
+                    ctx.initial_top_window_name = top_window_name_raw.clone();
                     ctx.container_allow = container_allow;
                     ctx.container_allow_fullscreen = container_allow_fs;
                     ctx.src_origin = container_src_origin;
@@ -1365,6 +1442,12 @@ impl Tab {
                         parent_entries,
                         top_entries,
                         same_origin_parent,
+                        same_origin_parent
+                            .then(|| self_window_name.clone())
+                            .flatten(),
+                        same_origin_top
+                            .then(|| top_window_name_raw.clone())
+                            .flatten(),
                     );
                 }
             }
@@ -1427,6 +1510,7 @@ impl Tab {
         target_id: NodeId,
         url: Url,
         replace: bool,
+        referrer_policy: Option<ferrum_net::ReferrerPolicy>,
         storage: &mut BrowserStorage,
     ) {
         if let Some(child) = self.frames.children.get_mut(&target_id)
@@ -1491,17 +1575,18 @@ impl Tab {
                     }
                 }
                 let mut req = HttpRequest::subresource_get(url, &self.url);
-                req.referrer_policy = child.spec.referrer;
+                req.referrer_policy = referrer_policy.or(child.spec.referrer);
                 req.initiator_url = Some(self.url.clone());
                 child.tab.send_request(req, !replace, storage);
                 return;
             }
         }
         if let Some(js) = self.js.as_mut() {
-            if bridge::navigate_in_heap_frame(js, target_id, url.clone(), replace) {
+            if bridge::navigate_in_heap_frame(js, target_id, url.clone(), replace, referrer_policy)
+            {
                 return;
             }
-            bridge::schedule_child_nav(js, target_id, url);
+            bridge::schedule_child_nav_with_referrer(js, target_id, url, referrer_policy);
         }
     }
 
@@ -1510,13 +1595,14 @@ impl Tab {
         mut target_path: bridge::FramePath,
         url: Url,
         replace: bool,
+        referrer_policy: Option<ferrum_net::ReferrerPolicy>,
         storage: &mut BrowserStorage,
     ) {
         let Some(next_id) = target_path.pop_front() else {
             return;
         };
         if target_path.is_empty() {
-            self.navigate_child_frame(next_id, url, replace, storage);
+            self.navigate_child_frame(next_id, url, replace, referrer_policy, storage);
             return;
         }
         if let Some(child) = self.frames.children.get_mut(&next_id)
@@ -1524,7 +1610,7 @@ impl Tab {
         {
             child
                 .tab
-                .navigate_along_path(target_path, url, replace, storage);
+                .navigate_along_path(target_path, url, replace, referrer_policy, storage);
         }
     }
 
@@ -1691,6 +1777,25 @@ impl Tab {
                 bridge::ChildLocationOp::Reload => {
                     let mut ran_inline = false;
                     match &child.spec.source {
+                        Source::Blank(_) => {
+                            let blank_url =
+                                Url::parse("about:blank").expect("about:blank is valid");
+                            let parent_csp = self.csp.clone();
+                            let parent_realm = child.parent_realm;
+                            child.tab.with_parent_in_realm(
+                                parent_realm,
+                                &mut self.js,
+                                |frame| {
+                                    frame.install_html_document(
+                                        blank_url,
+                                        String::new(),
+                                        None,
+                                        parent_csp,
+                                        storage,
+                                    )
+                                },
+                            );
+                        }
                         Source::Inline(html) | Source::Written(_, html) => {
                             let html = html.clone();
                             let parent_url = self.url.clone();
@@ -1734,20 +1839,26 @@ impl Tab {
         let mut inbox: Vec<(u16, Endpoint, Message)> = Vec::new();
         let mut sibling_msgs: Vec<(Endpoint, NodeId, Message)> = Vec::new();
         let mut path_msgs: Vec<(bridge::FramePath, bridge::FramePath, Message)> = Vec::new();
-        let mut child_navs: Vec<(NodeId, Url, bool)> = Vec::new();
-        let mut path_navs: Vec<(bridge::FramePath, Url, bool)> = Vec::new();
+        let mut child_navs: Vec<(NodeId, Url, bool, Option<ferrum_net::ReferrerPolicy>)> =
+            Vec::new();
+        let mut path_navs: Vec<(
+            bridge::FramePath,
+            Url,
+            bool,
+            Option<ferrum_net::ReferrerPolicy>,
+        )> = Vec::new();
         let mut focus_ops: Vec<(NodeId, bool)> = Vec::new();
         let mut path_focus_ops: Vec<(bridge::FramePath, bool)> = Vec::new();
         for nav in std::mem::take(&mut js.frames.nav_outbox) {
             match nav.to {
                 Endpoint::Child(id) => {
-                    child_navs.push((id, nav.url, nav.replace));
+                    child_navs.push((id, nav.url, nav.replace, nav.referrer_policy));
                 }
                 Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
-                    child_navs.push((target_id, nav.url, nav.replace));
+                    child_navs.push((target_id, nav.url, nav.replace, nav.referrer_policy));
                 }
                 Endpoint::RemotePath(path) if self.frames.context.is_none() => {
-                    path_navs.push((path, nav.url, nav.replace));
+                    path_navs.push((path, nav.url, nav.replace, nav.referrer_policy));
                 }
                 Endpoint::Parent
                 | Endpoint::Top
@@ -1848,6 +1959,9 @@ impl Tab {
         let mut installed_mirror_gens: HashMap<u16, u64> = HashMap::new();
         let mut mirror_link_events: Vec<(u16, NodeId, &'static str)> = Vec::new();
         let mut mirror_anim_notices: Vec<(u16, NodeId, ferrum_js::CssAnimationNotice)> = Vec::new();
+        let mut child_open_reqs: Vec<(bool, String, bool, bool, ferrum_js::OpenTabRequest, bool)> =
+            Vec::new();
+        let self_eff_origin = self.effective_origin();
         let child_ids: Vec<NodeId> = self.frames.children.keys().copied().collect();
         for id in child_ids {
             let sibling_pending = self.js.as_ref().is_some_and(|p| {
@@ -1927,11 +2041,47 @@ impl Tab {
                     }
                 }
                 tab.frames.ancestor_microtasks_pending = peer_pending;
-                tab.with_parent_in_realm(parent_realm, &mut self.js, |child| {
+                let child_action = tab.with_parent_in_realm(parent_realm, &mut self.js, |child| {
                     child.set_page_activity(self.page_visible, focused);
                     child.tick(storage)
                 });
                 tab.frames.ancestor_microtasks_pending = false;
+                let issuing_gen = self.nav_generation;
+                let child_opaque = tab.frames.context.as_ref().is_some_and(|c| c.opaque);
+                let child_origin = tab.effective_origin();
+                let allows_top_uncond = child.spec.allows("allow-top-navigation");
+                let allows_top_activated = child
+                    .spec
+                    .allows("allow-top-navigation-by-user-activation");
+                if let TabAction::OpenNewTab(req) = child_action {
+                    child_open_reqs.push((
+                        child_opaque,
+                        child_origin.clone(),
+                        allows_top_uncond,
+                        allows_top_activated,
+                        req,
+                        false,
+                    ));
+                }
+                for (_, req, focus) in tab.opened_by_page() {
+                    child_open_reqs.push((
+                        child_opaque,
+                        child_origin.clone(),
+                        allows_top_uncond,
+                        allows_top_activated,
+                        req,
+                        focus,
+                    ));
+                }
+                for (_, seq, op) in tab.take_popup_ops() {
+                    let _ = ferrum_js::enqueue_tagged_popup_op(
+                        &mut self.pending_popup_ops,
+                        issuing_gen,
+                        seq,
+                        op,
+                        64,
+                    );
+                }
                 let js = self.js.as_mut().unwrap();
                 if !tab.frames.denied
                     && tab.js.is_some()
@@ -2001,25 +2151,53 @@ impl Tab {
                         }
                     }
                     let nav_batch = std::mem::take(&mut rt.frames.nav_outbox);
-                    let allows_top_nav = child.spec.allows("allow-top-navigation");
+                    let allows_top_uncond = child.spec.allows("allow-top-navigation");
+                    let allows_top_activated = child
+                        .spec
+                        .allows("allow-top-navigation-by-user-activation");
                     for nav in nav_batch {
+                        let allows_top_nav =
+                            allows_top_uncond || (allows_top_activated && nav.user_activation);
                         match nav.to {
                             Endpoint::Parent => {
                                 if parent_realm != 0 {
                                     if let Some((parent_frame, _)) =
                                         bridge::frame_for_realm(js, parent_realm)
                                     {
-                                        child_navs.push((parent_frame, nav.url, nav.replace));
+                                        child_navs.push((
+                                            parent_frame,
+                                            nav.url,
+                                            nav.replace,
+                                            nav.referrer_policy,
+                                        ));
                                     }
                                 } else if self.frames.context.is_some() || allows_top_nav {
+                                    if self.frames.context.is_none() && !allows_top_uncond {
+                                        rt.consume_user_activation();
+                                    }
+                                    let is_blank = nav.url.scheme == "about"
+                                        && nav.url.opaque.as_deref() == Some("blank");
                                     js.pending_navigation = Some(nav.url.to_string());
+                                    js.pending_navigation_referrer_policy = nav.referrer_policy;
+                                    js.pending_navigation_creator_base = nav.creator_base_url;
+                                    js.pending_navigation_creator_origin = nav.creator_origin;
+                                    js.pending_navigation_explicit_blank = is_blank;
                                     js.replace_navigation = nav.replace;
                                 }
                             }
                             Endpoint::Top => {
                                 if allows_top_nav {
                                     if self.frames.context.is_none() {
+                                        if !allows_top_uncond {
+                                            rt.consume_user_activation();
+                                        }
+                                        let is_blank = nav.url.scheme == "about"
+                                            && nav.url.opaque.as_deref() == Some("blank");
                                         js.pending_navigation = Some(nav.url.to_string());
+                                        js.pending_navigation_referrer_policy = nav.referrer_policy;
+                                        js.pending_navigation_creator_base = nav.creator_base_url;
+                                        js.pending_navigation_creator_origin = nav.creator_origin;
+                                        js.pending_navigation_explicit_blank = is_blank;
                                         js.replace_navigation = nav.replace;
                                     } else {
                                         js.frames.nav_outbox.push_back(nav);
@@ -2027,14 +2205,24 @@ impl Tab {
                                 }
                             }
                             Endpoint::Sibling(target_id) => {
-                                child_navs.push((target_id, nav.url, nav.replace));
+                                child_navs.push((
+                                    target_id,
+                                    nav.url,
+                                    nav.replace,
+                                    nav.referrer_policy,
+                                ));
                             }
                             Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
-                                child_navs.push((target_id, nav.url, nav.replace));
+                                child_navs.push((
+                                    target_id,
+                                    nav.url,
+                                    nav.replace,
+                                    nav.referrer_policy,
+                                ));
                             }
                             Endpoint::TopChild(_) => js.frames.nav_outbox.push_back(nav),
                             Endpoint::RemotePath(path) if self.frames.context.is_none() => {
-                                path_navs.push((path, nav.url, nav.replace));
+                                path_navs.push((path, nav.url, nav.replace, nav.referrer_policy));
                             }
                             Endpoint::RemotePath(_) => js.frames.nav_outbox.push_back(nav),
                             _ => rt.frames.nav_outbox.push_back(nav),
@@ -2125,13 +2313,18 @@ impl Tab {
                     if child.doc_exposed != Some(tab.nav_generation) {
                         if tab.synced_parent_doc_gen != Some(tab.nav_generation) {
                             let same_origin = !tab.frames.context.as_ref().unwrap().opaque
-                                && self.url.same_origin(&tab.url);
+                                && self_eff_origin != "null"
+                                && tab.effective_origin() == self_eff_origin;
                             let child_url = tab.js.as_ref().map_or(&tab.url, |rt| &rt.base_url);
-                            bridge::set_document(
+                            let child_base = tab
+                                .js
+                                .as_ref()
+                                .map_or(&tab.resolve_base_url, |rt| &rt.document_base_url);
+                            bridge::set_document_with_base(
                                 js,
                                 id,
                                 if same_origin {
-                                    tab.doc().map(|doc| (doc, child_url))
+                                    tab.doc().map(|doc| (doc, child_url, child_base))
                                 } else {
                                     None
                                 },
@@ -2155,13 +2348,18 @@ impl Tab {
                         if child.doc_exposed != Some(tab.nav_generation) {
                             let same_origin = !tab.frames.denied
                                 && !tab.frames.context.as_ref().unwrap().opaque
-                                && self.url.same_origin(&tab.url);
+                                && self_eff_origin != "null"
+                                && tab.effective_origin() == self_eff_origin;
                             let child_url = tab.js.as_ref().map_or(&tab.url, |rt| &rt.base_url);
-                            bridge::set_document(
+                            let child_base = tab
+                                .js
+                                .as_ref()
+                                .map_or(&tab.resolve_base_url, |rt| &rt.document_base_url);
+                            bridge::set_document_with_base(
                                 js,
                                 id,
                                 if same_origin {
-                                    tab.doc().map(|doc| (doc, child_url))
+                                    tab.doc().map(|doc| (doc, child_url, child_base))
                                 } else {
                                     None
                                 },
@@ -2177,6 +2375,26 @@ impl Tab {
                 }
             }
             self.drain_parent_microtasks_linked();
+        }
+        let issuing_gen = self.nav_generation;
+        for (child_opaque, child_origin, allows_top_uncond, allows_top_activated, req, focus) in
+            child_open_reqs
+        {
+            if self.try_resolve_child_named_open(
+                child_opaque,
+                &child_origin,
+                allows_top_uncond,
+                allows_top_activated,
+                &req,
+                req.allow_create,
+                storage,
+            ) {
+                continue;
+            }
+            if Tab::url_allows_open_target(&self.url, &req.url) && self.pending_open_tabs.len() < 8
+            {
+                self.pending_open_tabs.push_back((issuing_gen, req, focus));
+            }
         }
         // Route sibling-to-sibling and relayed TopChild messages.
         for (source_ep, target_id, msg) in sibling_msgs {
@@ -2209,11 +2427,11 @@ impl Tab {
         for (target_path, source_path, msg) in path_msgs {
             self.deliver_along_path(target_path, source_path, msg);
         }
-        for (target_id, url, replace) in child_navs {
-            self.navigate_child_frame(target_id, url, replace, storage);
+        for (target_id, url, replace, ref_pol) in child_navs {
+            self.navigate_child_frame(target_id, url, replace, ref_pol, storage);
         }
-        for (target_path, url, replace) in path_navs {
-            self.navigate_along_path(target_path, url, replace, storage);
+        for (target_path, url, replace, ref_pol) in path_navs {
+            self.navigate_along_path(target_path, url, replace, ref_pol, storage);
         }
         for (target_id, focus) in focus_ops {
             self.focus_remote_child(target_id, focus);
@@ -3772,6 +3990,15 @@ impl Tab {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn child_top_nav_policy(&self, id: NodeId) -> (bool, bool) {
+        self.frames.children.get(&id).map_or((true, true), |c| {
+            (
+                c.spec.allows("allow-top-navigation"),
+                c.spec.allows("allow-top-navigation-by-user-activation"),
+            )
+        })
+    }
+
     pub(super) fn mirror_mouse_up(
         &mut self,
         id: NodeId,
@@ -4073,7 +4300,33 @@ impl Tab {
                         && js.base_url.allows_navigation_to(&u)
                         && matches!(u.scheme.as_str(), "http" | "https")
                     {
-                        tab_action = TabAction::OpenNewTab(u);
+                        let ref_pol = js.doc.as_element(aid).and_then(|el| {
+                            if el.get_attr("rel").is_some_and(|v| {
+                                v.split_ascii_whitespace()
+                                    .any(|tok| tok.eq_ignore_ascii_case("noreferrer"))
+                            }) {
+                                Some(ReferrerPolicy::NoReferrer)
+                            } else {
+                                el.get_attr("referrerpolicy")
+                                    .and_then(ReferrerPolicy::parse)
+                            }
+                        });
+                        let initiator_url = matches!(js.base_url.scheme.as_str(), "http" | "https")
+                            .then(|| js.base_url.clone());
+                        tab_action = TabAction::OpenNewTab(ferrum_js::OpenTabRequest {
+                            url: u,
+                            initiator_url,
+                            referrer_policy: ref_pol.or(Some(self.http.referrer_policy)),
+                            popup_id: None,
+                            window_name: None,
+                            sandbox: js.realm_inherited_popup_sandbox(realm),
+                            allow_create: true,
+                            navigate_if_reused: true,
+                            creator_base_url: None,
+                            creator_origin: None,
+                            session_storage_snapshot: None,
+                            seq: ferrum_js::alloc_popup_seq(),
+                        });
                     }
                     if button == MouseButton::Left
                         && !mirror_has_selection
@@ -4125,11 +4378,24 @@ impl Tab {
                             && let Some((aid, href)) = resolve_live_anchor(&js.doc, target)
                             && !ferrum_js::forms::disabled(&js.doc, aid)
                         {
-                            let (link_target, ref_pol) = js
+                            let (link_target, has_noopener, has_explicit_opener, ref_pol) = js
                                 .doc
                                 .as_element(aid)
                                 .map(|el| {
                                     let t = el.get_attr("target").map(str::to_owned);
+                                    let mut noopener = false;
+                                    let mut opener = false;
+                                    if let Some(v) = el.get_attr("rel") {
+                                        for tok in v.split_ascii_whitespace() {
+                                            if tok.eq_ignore_ascii_case("noopener")
+                                                || tok.eq_ignore_ascii_case("noreferrer")
+                                            {
+                                                noopener = true;
+                                            } else if tok.eq_ignore_ascii_case("opener") {
+                                                opener = true;
+                                            }
+                                        }
+                                    }
                                     let rp = if el.get_attr("rel").is_some_and(|v| {
                                         v.split_ascii_whitespace()
                                             .any(|tok| tok.eq_ignore_ascii_case("noreferrer"))
@@ -4139,26 +4405,101 @@ impl Tab {
                                         el.get_attr("referrerpolicy")
                                             .and_then(ReferrerPolicy::parse)
                                     };
-                                    (t, rp)
+                                    (t, noopener, opener, rp)
                                 })
-                                .unwrap_or((None, None));
+                                .unwrap_or((None, false, false, None));
                             let target_str = link_target.as_deref().unwrap_or("").trim();
+                            let is_self_name = !has_noopener
+                                && !target_str.is_empty()
+                                && !target_str.eq_ignore_ascii_case("_blank")
+                                && !target_str.eq_ignore_ascii_case("_top")
+                                && !target_str.eq_ignore_ascii_case("_parent")
+                                && js.window_name_matches(realm, target_str);
+                            let is_top_name = !has_noopener
+                                && !target_str.is_empty()
+                                && !is_self_name
+                                && !target_str.eq_ignore_ascii_case("_blank")
+                                && !target_str.eq_ignore_ascii_case("_self")
+                                && !target_str.eq_ignore_ascii_case("_parent")
+                                && js.window_name_matches(0, target_str);
+                            let is_named_target = !target_str.is_empty()
+                                && !is_self_name
+                                && !is_top_name
+                                && !target_str.eq_ignore_ascii_case("_blank")
+                                && !target_str.eq_ignore_ascii_case("_self")
+                                && !target_str.eq_ignore_ascii_case("_top")
+                                && !target_str.eq_ignore_ascii_case("_parent");
                             if mods.ctrl {
                                 if let Ok(u) = js.document_base_url.join(href.trim())
                                     && js.base_url.allows_navigation_to(&u)
                                     && matches!(u.scheme.as_str(), "http" | "https")
                                 {
-                                    tab_action = TabAction::OpenNewTab(u);
+                                    let initiator_url =
+                                        matches!(js.base_url.scheme.as_str(), "http" | "https")
+                                            .then(|| js.base_url.clone());
+                                    tab_action = TabAction::OpenNewTab(ferrum_js::OpenTabRequest {
+                                        url: u,
+                                        initiator_url,
+                                        referrer_policy: ref_pol.or(Some(self.http.referrer_policy)),
+                                        popup_id: None,
+                                        window_name: None,
+                                        sandbox: js.realm_inherited_popup_sandbox(realm),
+                                        allow_create: true,
+                                        navigate_if_reused: true,
+                                        creator_base_url: None,
+                                        creator_origin: None,
+                                        session_storage_snapshot: None,
+                                        seq: ferrum_js::alloc_popup_seq(),
+                                    });
                                 }
-                            } else if target_str.eq_ignore_ascii_case("_blank") {
-                                if js.realm_sandbox_allows(realm, "allow-popups")
-                                    && let Ok(u) = js.document_base_url.join(href.trim())
+                            } else if target_str.eq_ignore_ascii_case("_blank") || is_named_target {
+                                if let Ok(u) = js.document_base_url.join(href.trim())
                                     && js.base_url.allows_navigation_to(&u)
                                     && matches!(u.scheme.as_str(), "http" | "https")
                                 {
-                                    tab_action = TabAction::OpenNewTab(u);
+                                    let eff_rp = ref_pol.or(Some(self.http.referrer_policy));
+                                    if is_named_target
+                                        && !has_noopener
+                                        && js.navigate_named_iframe(realm, target_str, u.clone(), eff_rp)
+                                    {
+                                        // Navigated an existing named iframe in-place.
+                                    } else if js.realm_allows_popup(realm) {
+                                        let initiator_url =
+                                            matches!(js.base_url.scheme.as_str(), "http" | "https")
+                                                .then(|| js.base_url.clone());
+                                        let window_name = (is_named_target && !has_noopener)
+                                            .then(|| target_str.to_owned());
+                                        let needs_opener = window_name.is_some()
+                                            || (has_explicit_opener && !has_noopener);
+                                        let popup_id = needs_opener.then(|| {
+                                            let id = ferrum_js::alloc_popup_id();
+                                            js.register_anchor_popup(id, realm);
+                                            id
+                                        });
+                                        if let Some(id) = popup_id
+                                            && !self.owned_popup_ids.contains(&id)
+                                            && self.owned_popup_ids.len() < 32
+                                        {
+                                            self.owned_popup_ids.push(id);
+                                        }
+                                        let creator_origin = js.realm_effective_origin(realm);
+                                        tab_action = TabAction::OpenNewTab(ferrum_js::OpenTabRequest {
+                                            url: u,
+                                            initiator_url,
+                                            referrer_policy: eff_rp,
+                                            popup_id,
+                                            window_name,
+                                            sandbox: js.realm_inherited_popup_sandbox(realm),
+                                            allow_create: true,
+                                            navigate_if_reused: true,
+                                            creator_base_url: None,
+                                            creator_origin,
+                                            session_storage_snapshot: None,
+                                            seq: ferrum_js::alloc_popup_seq(),
+                                        });
+                                    }
                                 }
-                            } else if target_str.eq_ignore_ascii_case("_top") {
+                            } else if target_str.eq_ignore_ascii_case("_top") || is_top_name {
                                 if js.realm_sandbox_allows_top_nav(realm, true) {
                                     let resolved = js
                                         .document_base_url
@@ -4198,10 +4539,13 @@ impl Tab {
                             }
                         }
                         if matches!(tab_action, TabAction::None)
-                            && let Some(open_url) = js.pending_open_url.take()
-                            && matches!(open_url.scheme.as_str(), "http" | "https")
+                            && let Some(mut open_req) = js.pending_open_tabs.pop_front()
+                            && (matches!(open_req.url.scheme.as_str(), "http" | "https")
+                                || (open_req.url.scheme == "about"
+                                    && open_req.url.opaque.as_deref() == Some("blank")))
                         {
-                            tab_action = TabAction::OpenNewTab(open_url);
+                            open_req.referrer_policy.get_or_insert(self.http.referrer_policy);
+                            tab_action = TabAction::OpenNewTab(open_req);
                         }
                     }
                     js.doc.mark_dirty();

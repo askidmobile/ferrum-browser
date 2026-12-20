@@ -291,6 +291,7 @@ pub(crate) struct RealmMeta {
     pub frame_node: Option<NodeId>,
     pub parent_realm: Option<RealmId>,
     pub depth: u8,
+    pub generation: u64,
     pub active: bool,
     pub scripts_allowed: bool,
     pub dcl_completed: bool,
@@ -364,6 +365,7 @@ pub(crate) struct RealmTable {
     pending_hashchanges: VecDeque<(RealmId, String, String)>,
     pending_resizes: VecDeque<RealmId>,
     active_child_count: usize,
+    next_generation: u64,
 }
 
 impl Default for RealmTable {
@@ -385,6 +387,7 @@ impl Default for RealmTable {
             pending_hashchanges: VecDeque::new(),
             pending_resizes: VecDeque::new(),
             active_child_count: 0,
+            next_generation: 1,
         }
     }
 }
@@ -411,6 +414,7 @@ impl RealmTable {
                 frame_node: None,
                 parent_realm: None,
                 depth: 0,
+                generation: 0,
                 active: true,
                 scripts_allowed: true,
                 dcl_completed: true,
@@ -496,6 +500,25 @@ impl RealmTable {
     #[inline]
     pub(crate) fn meta(&self, realm: RealmId) -> Option<&RealmMeta> {
         self.slots.get(realm as usize)?.as_ref().map(|s| &s.meta)
+    }
+
+    #[inline]
+    pub(crate) fn realm_identity(&self, realm: RealmId) -> Option<(u16, u64)> {
+        if realm == 0 {
+            return Some((0, 0));
+        }
+        self.meta(realm)
+            .filter(|m| m.active)
+            .map(|m| (realm, m.generation))
+    }
+
+    #[inline]
+    pub(crate) fn is_active_identity(&self, realm: RealmId, generation: u64) -> bool {
+        if realm == 0 {
+            return generation == 0;
+        }
+        self.meta(realm)
+            .is_some_and(|m| m.active && m.generation == generation)
     }
 
     #[inline]
@@ -1276,6 +1299,54 @@ pub(crate) fn sandbox_allows_chain(rt: &JsRuntime, mut realm: RealmId, token: &s
     false
 }
 
+/// Computes the effective sandbox flags active on `realm` (combining the
+/// runtime's inherited sandbox and every enclosing in-heap iframe's `sandbox`
+/// attribute). Returns `None` if unsandboxed.
+pub(crate) fn effective_popup_sandbox(
+    rt: &JsRuntime,
+    mut realm: RealmId,
+) -> Option<crate::PopupSandbox> {
+    let mut combined = rt.popup_sandbox;
+    for _ in 0..=MAX_REALM_DEPTH {
+        if realm == 0 {
+            break;
+        }
+        let Some(meta) = rt.realms.meta(realm) else {
+            break;
+        };
+        if let Some(frame) = meta.frame_node
+            && let Some(attr) = rt.doc.get_attribute(frame, "sandbox")
+        {
+            let frame_sb = crate::PopupSandbox::from_attr(&attr);
+            combined = Some(match combined {
+                Some(prev) => prev.intersect(frame_sb),
+                None => frame_sb,
+            });
+        }
+        match meta.parent_realm {
+            Some(parent) => realm = parent,
+            None => break,
+        }
+    }
+    combined
+}
+
+/// Returns whether `realm` is permitted to open auxiliary popups (`allow-popups`
+/// on the runtime's inherited sandbox and every enclosing in-heap iframe).
+pub(crate) fn sandbox_allows_popup(rt: &JsRuntime, realm: RealmId) -> bool {
+    effective_popup_sandbox(rt, realm).is_none_or(|sb| sb.allow_popups)
+}
+
+/// Returns the sandbox flags a popup opened from `realm` must inherit (`None`
+/// if unsandboxed or if `allow-popups-to-escape-sandbox` is granted across the
+/// full enclosing sandbox chain).
+pub(crate) fn inherited_sandbox_for_popup(
+    rt: &JsRuntime,
+    realm: RealmId,
+) -> Option<crate::PopupSandbox> {
+    effective_popup_sandbox(rt, realm).and_then(crate::PopupSandbox::inherited_for_popup)
+}
+
 /// Returns whether `realm` and every enclosing in-heap iframe allow top-level
 /// navigation (`allow-top-navigation`, or `allow-top-navigation-by-user-activation`
 /// when `user_activation` is true).
@@ -1639,6 +1710,153 @@ pub(crate) fn window_has_named_frame(rt: &JsRuntime, win_obj: ObjId, name: &str)
         return false;
     };
     named_iframe_for_realm(rt, realm, name).is_some()
+}
+
+/// Resolves an existing connected `<iframe>` matching `name` reachable from
+/// `start_realm` (direct child first, then ancestor/sibling realms and active
+/// descendant realms in document order).
+pub(crate) fn find_named_iframe_from_realm(
+    rt: &JsRuntime,
+    start_realm: RealmId,
+    name: &str,
+) -> Option<NodeId> {
+    if name.is_empty() {
+        return None;
+    }
+    if let Some(nid) = named_iframe_for_realm(rt, start_realm, name) {
+        return Some(nid);
+    }
+    // Sandboxed / opaque child frames without `allow-same-origin` cannot look up
+    // sibling or ancestor named frames outside their own subtree.
+    let can_search_outer = start_realm == 0
+        || (!rt.frames.opaque && sandbox_allows_chain(rt, start_realm, "allow-same-origin"));
+    let mut visited = Vec::with_capacity(8);
+    visited.push(start_realm);
+    if can_search_outer {
+        let mut cur = start_realm;
+        while cur != 0 {
+            let Some(parent) = rt.realms.meta(cur).and_then(|m| m.parent_realm) else {
+                break;
+            };
+            if !visited.contains(&parent) {
+                visited.push(parent);
+                if let Some(nid) = named_iframe_for_realm(rt, parent, name) {
+                    return Some(nid);
+                }
+            }
+            cur = parent;
+        }
+        if !visited.contains(&0) {
+            visited.push(0);
+            if let Some(nid) = named_iframe_for_realm(rt, 0, name) {
+                return Some(nid);
+            }
+        }
+    }
+    let root_start = if can_search_outer { 0 } else { start_realm };
+    let mut stack = vec![root_start];
+    let mut seen_tree = vec![root_start];
+    while let Some(r) = stack.pop() {
+        if !visited.contains(&r) {
+            visited.push(r);
+            if let Some(nid) = named_iframe_for_realm(rt, r, name) {
+                return Some(nid);
+            }
+        }
+        if let Some(meta) = rt.realms.meta(r)
+            && meta.active
+        {
+            for nid in connected_iframes_in(&rt.doc, meta.document_root)
+                .into_iter()
+                .rev()
+            {
+                if let Some(child_r) = rt.realms.realm_for_frame(nid)
+                    && rt.realms.is_active(child_r)
+                    && !seen_tree.contains(&child_r)
+                {
+                    seen_tree.push(child_r);
+                    stack.push(child_r);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Navigates an existing `<iframe>` node (whether backed by an in-heap child
+/// realm or a host-managed remote frame) to an already-resolved URL string.
+pub(crate) fn navigate_iframe_node(
+    rt: &mut JsRuntime,
+    frame_nid: NodeId,
+    resolved_url: String,
+    base_url: &Url,
+    replace: bool,
+    user_activation: bool,
+    referrer_policy: Option<ferrum_net::ReferrerPolicy>,
+) -> Result<(), JsVal> {
+    if let Some(child_realm) = rt.realms.realm_for_frame(frame_nid)
+        && rt.realms.is_active(child_realm)
+    {
+        return navigate_location_with_referrer(
+            rt,
+            child_realm,
+            resolved_url,
+            replace,
+            user_activation,
+            referrer_policy,
+        );
+    }
+    let trimmed = resolved_url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .as_bytes()
+            .get(..11)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"javascript:"))
+    {
+        return Ok(());
+    }
+    if let Ok(url) = base_url.join(trimmed) {
+        if url.scheme == "about" && url.opaque.as_deref() == Some("blank") {
+            let parent_realm = connected_active_realm(rt, frame_nid).unwrap_or(0);
+            let can_be_in_heap = !rt.frames.opaque
+                && sandbox_allows(&rt.doc, frame_nid, "allow-same-origin")
+                && (parent_realm == 0 || sandbox_allows_chain(rt, parent_realm, "allow-same-origin"));
+            if can_be_in_heap {
+                let prev_name = rt.frames.child_frame_names.get(&frame_nid).cloned();
+                rt.frames.nav_overrides.remove(&frame_nid);
+                rt.frames.restricted.remove(&frame_nid);
+                rt.frames.pending_child_ops.retain(|(id, _)| *id != frame_nid);
+                rt.iframe_docs.remove(&frame_nid);
+                let scripts_allowed = sandbox_allows(&rt.doc, frame_nid, "allow-scripts");
+                if let Some(child_realm) = create_child_realm_named(
+                    rt,
+                    frame_nid,
+                    parent_realm,
+                    &url.to_string(),
+                    scripts_allowed,
+                    None,
+                    None,
+                    prev_name.as_deref(),
+                ) {
+                    if matches!(base_url.scheme.as_str(), "http" | "https") {
+                        rt.with_realm(child_realm, |rt| {
+                            rt.document_base_url = base_url.clone();
+                        });
+                    }
+                    rt.realms.queue_nav(frame_nid, PendingNav::BlankLoad);
+                    rt.doc.mark_dirty();
+                }
+                return Ok(());
+            }
+            crate::frames::schedule_child_nav_with_referrer(rt, frame_nid, url, referrer_policy);
+        } else if matches!(url.scheme.as_str(), "http" | "https")
+            && base_url.allows_navigation_to(&url)
+            && rt.base_url.allows_navigation_to(&url)
+        {
+            crate::frames::schedule_child_nav_with_referrer(rt, frame_nid, url, referrer_policy);
+        }
+    }
+    Ok(())
 }
 
 /// Result of attempting to ensure an in-heap realm for a connected `<iframe>`.
@@ -2461,6 +2679,8 @@ fn create_child_realm_named(
     let initial_vp = initial_iframe_viewport(rt, frame);
 
     // Install placeholder slot for new_id before switching into it.
+    let generation = rt.realms.next_generation;
+    rt.realms.next_generation = rt.realms.next_generation.wrapping_add(1).max(1);
     rt.realms.slots[new_id as usize] = Some(RealmSlot {
         meta: RealmMeta {
             global_obj: ObjId::new(0),
@@ -2471,6 +2691,7 @@ fn create_child_realm_named(
             frame_node: Some(frame),
             parent_realm: Some(parent_realm),
             depth: parent_depth.saturating_add(1),
+            generation,
             active: true,
             scripts_allowed,
             dcl_completed: false,
@@ -2573,6 +2794,7 @@ pub(crate) fn create_mirror_realm(
     rt: &mut JsRuntime,
     sub_doc: NodeId,
     url: &Url,
+    base_url: &Url,
 ) -> Option<RealmId> {
     if ferrum_platform::stack_is_low() {
         return None;
@@ -2589,6 +2811,8 @@ pub(crate) fn create_mirror_realm(
     };
     let initial_vp = rt.viewport_size;
     let initial_doc_gen = rt.doc.tree_mutation_generation(sub_doc);
+    let generation = rt.realms.next_generation;
+    rt.realms.next_generation = rt.realms.next_generation.wrapping_add(1).max(1);
     rt.realms.slots[new_id as usize] = Some(RealmSlot {
         meta: RealmMeta {
             global_obj: ObjId::new(0),
@@ -2599,6 +2823,7 @@ pub(crate) fn create_mirror_realm(
             frame_node: None,
             parent_realm: Some(0),
             depth: 1,
+            generation,
             active: false,
             scripts_allowed: false,
             dcl_completed: true,
@@ -2634,7 +2859,7 @@ pub(crate) fn create_mirror_realm(
             defer_finish_frame: None,
         },
         saved: Some(Box::new(RealmIntrinsics::empty(
-            url.clone(),
+            base_url.clone(),
             initial_vp,
             None,
         ))),
@@ -3620,7 +3845,31 @@ pub(crate) fn navigate_location_with_referrer(
             rt.apply_same_document_fragment(target, replace);
             return Ok(());
         }
+        let is_blank = trimmed.eq_ignore_ascii_case("about:blank");
+        let (creator_base, creator_origin) = if is_blank {
+            let opaque = effective_popup_sandbox(rt, initiator)
+                .is_some_and(|sb| !sb.allow_same_origin);
+            if opaque {
+                (None, None)
+            } else {
+                let caller_base = rt
+                    .realms
+                    .document_base_url_for(initiator, &rt.document_base_url)
+                    .clone();
+                let base_opt = matches!(caller_base.scheme.as_str(), "http" | "https")
+                    .then_some(caller_base);
+                let origin = rt.with_realm(initiator, |rt| crate::frames::origin_string(rt));
+                let origin_opt = (!origin.is_empty() && origin != "null").then_some(origin);
+                (base_opt, origin_opt)
+            }
+        } else {
+            (None, None)
+        };
         rt.pending_navigation = Some(raw_url);
+        rt.pending_navigation_referrer_policy = referrer_policy;
+        rt.pending_navigation_creator_base = creator_base;
+        rt.pending_navigation_creator_origin = creator_origin;
+        rt.pending_navigation_explicit_blank = is_blank;
         rt.replace_navigation = replace;
         return Ok(());
     }

@@ -319,8 +319,22 @@ pub struct JsRuntime {
     pub(crate) media_session: crate::web_apis::media_session::State,
     pub(crate) history: crate::history::Session,
     pub pending_navigation: Option<String>,
+    pub pending_navigation_referrer_policy: Option<ferrum_net::ReferrerPolicy>,
+    pub pending_navigation_creator_base: Option<ferrum_net::Url>,
+    pub pending_navigation_creator_origin: Option<String>,
+    pub pending_navigation_explicit_blank: bool,
     pub pending_form: Option<ferrum_net::HttpRequest>,
-    pub pending_open_url: Option<ferrum_net::Url>,
+    pub pending_open_tabs: VecDeque<crate::OpenTabRequest>,
+    pub pending_popup_ops: VecDeque<(u64, crate::PopupOp)>,
+    pub popup_sandbox: Option<crate::PopupSandbox>,
+    pub(crate) popup_handles: HashMap<u64, ObjId>,
+    pub(crate) popup_realms: HashMap<u64, (u16, u64)>,
+    pub(crate) popup_locations: HashMap<u64, (String, String)>,
+    pub(crate) popup_closables: HashMap<u64, bool>,
+    pub(crate) named_popups: HashMap<String, u64>,
+    pub(crate) host_named_windows: HashMap<String, bool>,
+    pub(crate) rejected_close_handles: HashMap<u64, (ObjId, (u16, u64), Option<String>)>,
+    pub(crate) opener_reply_handles: HashMap<(u32, u64, u64, Option<(u16, u64)>), ObjId>,
     pub(crate) submitting: Vec<NodeId>,
     pub(crate) form_data_stack: Vec<NodeId>,
     pub replace_navigation: bool,
@@ -666,8 +680,22 @@ impl JsRuntime {
             media_session: Default::default(),
             history: Default::default(),
             pending_navigation: None,
+            pending_navigation_referrer_policy: None,
+            pending_navigation_creator_base: None,
+            pending_navigation_creator_origin: None,
+            pending_navigation_explicit_blank: false,
             pending_form: None,
-            pending_open_url: None,
+            pending_open_tabs: VecDeque::new(),
+            pending_popup_ops: VecDeque::new(),
+            popup_sandbox: None,
+            popup_handles: HashMap::new(),
+            popup_realms: HashMap::new(),
+            popup_locations: HashMap::new(),
+            popup_closables: HashMap::new(),
+            named_popups: HashMap::new(),
+            host_named_windows: HashMap::new(),
+            rejected_close_handles: HashMap::new(),
+            opener_reply_handles: HashMap::new(),
             submitting: Vec::new(),
             form_data_stack: Vec::new(),
             replace_navigation: false,
@@ -1603,6 +1631,358 @@ impl JsRuntime {
         )
     }
 
+    /// Marks the popup handle associated with `popup_id` as closed by the host
+    /// and releases its named-popup registration so future calls with the same
+    /// name open a fresh tab.
+    pub fn mark_popup_closed(&mut self, popup_id: u64) {
+        let removed_win = self.popup_handles.remove(&popup_id);
+        let rejected_win = self
+            .rejected_close_handles
+            .remove(&popup_id)
+            .map(|(win, _, _)| win);
+        for win in removed_win.into_iter().chain(rejected_win) {
+            if self.heap.get(win.0).is_some_and(|o| o.alive) {
+                self.set_hidden(win, "@@opened_closed", JsVal::Bool(true));
+            }
+        }
+        let mut closed_names = Vec::new();
+        self.named_popups.retain(|name, id| {
+            if *id == popup_id {
+                closed_names.push(name.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for name in &closed_names {
+            self.host_named_windows.remove(name);
+        }
+        self.popup_realms.remove(&popup_id);
+        self.popup_locations.remove(&popup_id);
+        self.popup_closables.remove(&popup_id);
+    }
+
+    /// Optimistically marks a popup handle closed after a local `win.close()` call,
+    /// retaining it briefly so a host rejection on a non-script-closable target
+    /// can restore `closed = false`.
+    pub(crate) fn mark_popup_closed_optimistic(&mut self, popup_id: u64) {
+        let removed_win = self.popup_handles.remove(&popup_id);
+        if let Some(win) = removed_win
+            && self.heap.get(win.0).is_some_and(|o| o.alive)
+        {
+            self.set_hidden(win, "@@opened_closed", JsVal::Bool(true));
+        }
+        let mut closed_names = Vec::new();
+        self.named_popups.retain(|name, id| {
+            if *id == popup_id {
+                closed_names.push(name.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for name in &closed_names {
+            self.host_named_windows.remove(name);
+        }
+        let removed_realm = self.popup_realms.remove(&popup_id).unwrap_or((0, 0));
+        if let Some(win) = removed_win {
+            if self.rejected_close_handles.len() >= 32
+                && let Some(&evict_key) = self.rejected_close_handles.keys().next()
+            {
+                self.rejected_close_handles.remove(&evict_key);
+            }
+            self.rejected_close_handles
+                .insert(popup_id, (win, removed_realm, closed_names.into_iter().next()));
+        }
+    }
+
+    /// Updates script-closability of an opened popup handle. When the host rejects
+    /// a close on a non-script-closable browsing context, restores `closed = false`
+    /// and returns `true`.
+    pub fn mark_popup_closable(&mut self, popup_id: u64, closable: bool) -> bool {
+        if self.popup_closables.len() >= 128
+            && !self.popup_closables.contains_key(&popup_id)
+            && let Some(&evict) = self.popup_closables.keys().next()
+        {
+            self.popup_closables.remove(&evict);
+        }
+        self.popup_closables.insert(popup_id, closable);
+        if let Some(&win) = self.popup_handles.get(&popup_id)
+            && self.heap.get(win.0).is_some_and(|o| o.alive)
+        {
+            self.set_hidden(win, "@@opened_closable", JsVal::Bool(closable));
+            return false;
+        }
+        if !closable
+            && let Some((win, realm, name)) = self.rejected_close_handles.remove(&popup_id)
+            && self.heap.get(win.0).is_some_and(|o| o.alive)
+        {
+            self.set_hidden(win, "@@opened_closed", JsVal::Bool(false));
+            self.set_hidden(win, "@@opened_closable", JsVal::Bool(false));
+            self.popup_handles.insert(popup_id, win);
+            self.popup_realms.insert(popup_id, realm);
+            if let Some(n) = name
+                && !n.is_empty()
+            {
+                self.named_popups.insert(n.clone(), popup_id);
+                self.host_named_windows.insert(n, false);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Synchronizes `named_popups` when an opened popup changes its live `window.name`.
+    pub fn mark_popup_renamed(&mut self, popup_id: u64, new_name: &str) {
+        self.named_popups.retain(|_, id| *id != popup_id);
+        if !new_name.is_empty()
+            && let Some(&win) = self.popup_handles.get(&popup_id)
+            && self.heap.get(win.0).is_some_and(|o| o.alive)
+            && !matches!(
+                self.get_hidden(win, "@@opened_closed"),
+                Some(JsVal::Bool(true))
+            )
+        {
+            self.named_popups.insert(new_name.to_owned(), popup_id);
+        }
+    }
+
+    /// Synchronizes an opened popup handle's live committed URL and origin
+    /// (empty `url` with `"null"` origin marks a cross-origin destination so
+    /// reads throw `SecurityError` without exposing cross-origin URLs).
+    pub fn mark_popup_navigated(&mut self, popup_id: u64, url: &str, origin: &str) {
+        if self.popup_locations.len() >= 128
+            && !self.popup_locations.contains_key(&popup_id)
+            && let Some(&evict) = self.popup_locations.keys().next()
+        {
+            self.popup_locations.remove(&evict);
+        }
+        self.popup_locations
+            .insert(popup_id, (url.to_owned(), origin.to_owned()));
+        if let Some(&win) = self.popup_handles.get(&popup_id)
+            && self.heap.get(win.0).is_some_and(|o| o.alive)
+            && let Some(JsVal::Object(loc_id)) = self.get_hidden(win, "@@opened_loc")
+            && self.heap.get(loc_id.0).is_some_and(|o| o.alive)
+        {
+            if url.is_empty() || origin.is_empty() || origin == "null" {
+                self.set_hidden(loc_id, "@@opened_cross_origin", JsVal::Bool(true));
+                self.set_hidden(loc_id, "@@opened_origin", JsVal::str("null"));
+            } else {
+                self.set_hidden(loc_id, "@@opened_cross_origin", JsVal::Bool(false));
+                self.set_hidden(loc_id, "@@opened_href", JsVal::str(url));
+                self.set_hidden(loc_id, "@@opened_origin", JsVal::str(origin));
+            }
+        }
+    }
+
+    /// Updates the set of live host-managed named windows reachable in this
+    /// tab's browsing-context group along with whether each is script-closable.
+    pub fn set_host_named_windows(&mut self, names: &[(String, bool)]) {
+        self.host_named_windows.clear();
+        for (name, closable) in names.iter().take(64) {
+            if !name.is_empty() && name.len() <= 4096 {
+                self.host_named_windows.insert(name.clone(), *closable);
+            }
+        }
+    }
+
+    /// Marks all opener reply proxies for `(opener_tab_id, opener_nav_gen, popup_id)`
+    /// as closed when the opener tab closes.
+    pub fn mark_opener_closed(&mut self, opener_tab_id: u32, opener_nav_gen: u64, popup_id: u64) {
+        let mut closed = Vec::new();
+        self.opener_reply_handles.retain(|&(tid, nav_gen, pid, _), &mut proxy| {
+            if tid == opener_tab_id && nav_gen == opener_nav_gen && pid == popup_id {
+                closed.push(proxy);
+                false
+            } else {
+                true
+            }
+        });
+        for proxy in closed {
+            if self.heap.get(proxy.0).is_some_and(|o| o.alive) {
+                self.set_hidden(proxy, "@@reply_closed", JsVal::Bool(true));
+            }
+        }
+    }
+
+    /// Initializes `window.opener` on a newly created popup document before any
+    /// page scripts execute, binding it to the host-routed opener reply proxy.
+    pub fn set_window_opener(&mut self, opener_tab_id: u32, opener_nav_gen: u64, popup_id: u64) {
+        self.with_realm(0, |rt| {
+            let proxy = crate::web_apis::opener_reply_proxy(
+                rt,
+                opener_tab_id,
+                opener_nav_gen,
+                popup_id,
+                None,
+            );
+            rt.set_global("opener", JsVal::Object(proxy));
+        });
+    }
+
+    /// Returns true if `realm`'s `window.name` equals `target`.
+    pub fn window_name_matches(&self, realm: u16, target: &str) -> bool {
+        !target.is_empty()
+            && crate::frames::window_name_for_realm(self, realm).as_deref() == Some(target)
+    }
+
+    /// Returns true if this runtime opened and owns the popup handle `popup_id`.
+    pub fn owns_popup(&self, popup_id: u64) -> bool {
+        self.popup_realms.contains_key(&popup_id) || self.popup_handles.contains_key(&popup_id)
+    }
+
+    /// Registers a named-anchor popup ID against its opening `realm` so replies
+    /// via `window.opener.postMessage` route back to that realm even when no
+    /// script handle was returned up front.
+    pub fn register_anchor_popup(&mut self, popup_id: u64, realm: u16) {
+        if let Some(identity) = self.realms.realm_identity(realm) {
+            self.popup_realms.insert(popup_id, identity);
+        }
+    }
+
+    /// Returns the effective sandbox flags active on `realm`.
+    pub fn realm_effective_popup_sandbox(&self, realm: u16) -> Option<crate::PopupSandbox> {
+        crate::realms::effective_popup_sandbox(self, realm)
+    }
+
+    /// Returns the inherited sandbox flags for a popup opened from `realm`.
+    pub fn realm_inherited_popup_sandbox(&self, realm: u16) -> Option<crate::PopupSandbox> {
+        crate::realms::inherited_sandbox_for_popup(self, realm)
+    }
+
+    /// Returns whether `realm` permits opening auxiliary popup tabs.
+    pub fn realm_allows_popup(&self, realm: u16) -> bool {
+        crate::realms::sandbox_allows_popup(self, realm)
+    }
+
+    /// Delivers a host-routed cross-tab `postMessage` payload to this document's
+    /// target window (`realm 0` for messages from opener, or the opening realm
+    /// for replies from a popup), verifying `target_origin` before dispatching.
+    pub fn deliver_popup_message(
+        &mut self,
+        source: crate::PopupSource,
+        payload: &[u8],
+        source_origin: String,
+        target_origin: &str,
+    ) -> bool {
+        let Ok(snapshot) =
+            crate::structured::Snapshot::from_packet(payload, crate::MAX_POPUP_MESSAGE_BYTES)
+        else {
+            return false;
+        };
+        let target_realm = match source {
+            crate::PopupSource::Opener(..) | crate::PopupSource::ReboundPopup(_) => 0,
+            crate::PopupSource::Popup(popup_id, reply_realm) => {
+                let Some((realm, gen_id)) =
+                    reply_realm.or_else(|| self.popup_realms.get(&popup_id).copied())
+                else {
+                    return false;
+                };
+                if !self.realms.is_active_identity(realm, gen_id) {
+                    return false;
+                }
+                realm
+            }
+        };
+        self.with_realm(target_realm, |rt| {
+            let receiver_origin = if crate::realms::effective_popup_sandbox(rt, target_realm)
+                .is_some_and(|sb| !sb.allow_same_origin)
+            {
+                String::from("null")
+            } else {
+                crate::frames::origin_string(rt)
+            };
+            let matches_origin = target_origin == "*"
+                || (!target_origin.is_empty()
+                    && target_origin != "null"
+                    && receiver_origin == target_origin);
+            if !matches_origin {
+                return false;
+            }
+            let (kind, data) = if snapshot.allowed(rt) {
+                ("message", snapshot.restore_with_ports(rt, &[]))
+            } else {
+                ("messageerror", JsVal::Null)
+            };
+            let source_val = match source {
+                crate::PopupSource::Opener(tab_id, nav_gen, popup_id, sender_realm) => {
+                    JsVal::Object(crate::web_apis::opener_reply_proxy(
+                        rt,
+                        tab_id,
+                        nav_gen,
+                        popup_id,
+                        sender_realm,
+                    ))
+                }
+                crate::PopupSource::Popup(popup_id, _) => {
+                    let handle = rt
+                        .popup_handles
+                        .get(&popup_id)
+                        .copied()
+                        .filter(|&id| rt.heap.get(id.0).is_some_and(|o| o.alive))
+                        .unwrap_or_else(|| {
+                            crate::web_apis::rebind_popup_window_handle(rt, popup_id, target_realm)
+                        });
+                    JsVal::Object(handle)
+                }
+                crate::PopupSource::ReboundPopup(popup_id) => {
+                    let handle = rt
+                        .popup_handles
+                        .get(&popup_id)
+                        .copied()
+                        .filter(|&id| rt.heap.get(id.0).is_some_and(|o| o.alive))
+                        .unwrap_or_else(|| {
+                            crate::web_apis::rebind_popup_window_handle(rt, popup_id, 0)
+                        });
+                    JsVal::Object(handle)
+                }
+            };
+            let ev = crate::events::create(rt, kind, true);
+            rt.set_prop_raw(ev, "source", source_val);
+            rt.set_prop_raw(ev, "origin", JsVal::str(source_origin));
+            rt.set_prop_raw(ev, "data", data);
+            let ports_arr = rt.alloc_frozen_array(Vec::new());
+            rt.set_prop_raw(ev, "ports", JsVal::Object(ports_arr));
+            rt.set_prop_raw(ev, "isTrusted", JsVal::Bool(true));
+            rt.step_budget = rt.task_budget();
+            crate::events::dispatch_dom(rt, None, ev);
+            true
+        })
+    }
+
+    /// Returns the effective serialized origin of `realm`, or `None` for opaque/sandboxed origins.
+    pub fn realm_effective_origin(&mut self, realm: u16) -> Option<String> {
+        crate::web_apis::effective_creator_origin(self, realm)
+    }
+
+    /// Resolves and navigates an existing connected `<iframe>` matching `name`
+    /// reachable from `realm`. Returns `true` if a named iframe was found.
+    pub fn navigate_named_iframe(
+        &mut self,
+        realm: u16,
+        name: &str,
+        url: ferrum_net::Url,
+        referrer_policy: Option<ferrum_net::ReferrerPolicy>,
+    ) -> bool {
+        let Some(frame_nid) = crate::realms::find_named_iframe_from_realm(self, realm, name) else {
+            return false;
+        };
+        let base_url = self
+            .realms
+            .document_base_url_for(realm, &self.document_base_url)
+            .clone();
+        let _ = crate::realms::navigate_iframe_node(
+            self,
+            frame_nid,
+            url.to_string(),
+            &base_url,
+            false,
+            self.fullscreen.transient(),
+            referrer_policy,
+        );
+        true
+    }
+
     #[inline]
     pub(crate) fn transition_shape(&mut self, from: u32, key: &str) -> u32 {
         if from == 0 || self.shape_transitions.len() >= 65_536 {
@@ -2027,6 +2407,16 @@ impl JsRuntime {
                     }
                 }
             }
+        }
+
+        for &handle in self.popup_handles.values() {
+            mark_obj(handle, &mut obj_marked, &mut obj_work);
+        }
+        for &(handle, _, _) in self.rejected_close_handles.values() {
+            mark_obj(handle, &mut obj_marked, &mut obj_work);
+        }
+        for &handle in self.opener_reply_handles.values() {
+            mark_obj(handle, &mut obj_marked, &mut obj_work);
         }
 
         // 2. Transitive closure over object graph & lexical environments

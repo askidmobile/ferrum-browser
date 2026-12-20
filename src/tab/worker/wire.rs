@@ -139,6 +139,7 @@ pub(super) struct Init {
     pub seed: process::Seed,
     pub search_template: String,
     pub user_activated: bool,
+    pub popup: TabPopupInit,
     pub net_epoch_id: u32,
     pub net_clock_base_ms: u64,
 }
@@ -151,6 +152,7 @@ wire_fields!(Init {
     seed,
     search_template,
     user_activated,
+    popup,
     net_epoch_id,
     net_clock_base_ms
 });
@@ -219,7 +221,8 @@ wire_fields!(Status {
     scroll_blit_hit,
     dirty_pixels_pct,
     telemetry_seq,
-    renderer_epoch
+    renderer_epoch,
+    window_name
 });
 wire_fields!(NetLogEntry {
     id,
@@ -371,7 +374,8 @@ pub(super) struct Update {
     pointer: Option<Cursor>,
     pub context: Option<ContextReply>,
     inspector: Option<Inspector>,
-    pub opened: VecDeque<(Url, bool)>,
+    pub opened: VecDeque<(ferrum_js::OpenTabRequest, bool)>,
+    pub popup_ops: VecDeque<(u64, ferrum_js::PopupOp)>,
     pub ack: u64,
 }
 wire_fields!(Update {
@@ -386,6 +390,7 @@ wire_fields!(Update {
     context,
     inspector,
     opened,
+    popup_ops,
     ack
 });
 impl Update {
@@ -421,13 +426,22 @@ impl Update {
                 pointer: out.pointer,
                 context: out.context,
                 inspector: out.inspector,
-                opened: out.opened,
+                opened: out
+                    .opened
+                    .into_iter()
+                    .map(|(_, req, focus)| (req, focus))
+                    .collect(),
+                popup_ops: out
+                    .popup_ops
+                    .into_iter()
+                    .map(|(_, seq, op)| (seq, op))
+                    .collect(),
                 ack: out.ack,
             },
             out.frame,
         )
     }
-    pub fn checked(self) -> ipc::Result<Output> {
+    pub fn checked(self, document_gen: u64) -> ipc::Result<Output> {
         if let Some(Some(icon)) = &self.icon
             && (icon.width == 0
                 || icon.height == 0
@@ -467,6 +481,7 @@ impl Update {
         }
         let has_frame = self.delta.is_some() || self.frame_shm.is_some();
         if self.opened.len() > MAX_INPUT
+            || self.popup_ops.len() > MAX_INPUT
             || (self.delta.is_some() && self.frame_shm.is_some())
             || (has_frame && self.status.is_none())
         {
@@ -488,7 +503,16 @@ impl Update {
             pointer: self.pointer,
             context: self.context,
             inspector: self.inspector,
-            opened: self.opened,
+            opened: self
+                .opened
+                .into_iter()
+                .map(|(req, focus)| (document_gen, req, focus))
+                .collect(),
+            popup_ops: self
+                .popup_ops
+                .into_iter()
+                .map(|(seq, op)| (document_gen, seq, op))
+                .collect(),
             ack: self.ack,
         })
     }
@@ -573,6 +597,15 @@ impl Output {
                 .into_iter()
                 .take(MAX_INPUT.saturating_sub(self.opened.len())),
         );
+        for (nav_gen, seq, op) in other.popup_ops {
+            let _ = ferrum_js::enqueue_tagged_popup_op(
+                &mut self.popup_ops,
+                nav_gen,
+                seq,
+                op,
+                MAX_INPUT,
+            );
+        }
         self.ack = other.ack;
         (spare_frames, spare_video)
     }

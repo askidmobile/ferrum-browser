@@ -162,6 +162,15 @@ pub enum PseudoOrigin {
     After(NodeId),
 }
 
+impl PseudoOrigin {
+    #[inline]
+    pub const fn owner(self) -> NodeId {
+        match self {
+            Self::Before(id) | Self::After(id) => id,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LayoutNode {
     pub dom_node: Option<NodeId>,
