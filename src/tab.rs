@@ -5598,10 +5598,14 @@ impl Tab {
     }
 
     pub fn tick_input(&mut self, storage: &mut BrowserStorage) -> TabAction {
+        self.tick_input_frame(storage, false)
+    }
+
+    fn tick_input_frame(&mut self, storage: &mut BrowserStorage, presentation_only: bool) -> TabAction {
         if self.worker.is_some() {
             return TabAction::None;
         }
-        self.deferred_tick_work = false;
+        self.deferred_tick_work = presentation_only;
         let mut action = TabAction::None;
         let tick_start = std::time::Instant::now();
         let image_anim_changed = self.advance_animated_images();
@@ -5610,13 +5614,15 @@ impl Tab {
         // loaded images and subresources are never trapped in `self.rx`
         // during scroll gestures, without ever falling back to an unbounded
         // full `self.tick()` mid-scroll.
-        self.drain_net_rx(
-            storage,
-            tick_start,
-            Some(2),
-            Some(tick_start + std::time::Duration::from_millis(2)),
-            &mut action,
-        );
+        if !presentation_only {
+            self.drain_net_rx(
+                storage,
+                tick_start,
+                Some(2),
+                Some(tick_start + std::time::Duration::from_millis(2)),
+                &mut action,
+            );
+        }
         if ferrum_js::Interrupt::requested() {
             return action;
         }
@@ -5666,6 +5672,8 @@ impl Tab {
                 || self.frames.has_same_origin_descendant_microtasks(js)
             {
                 self.frames.with_children(js, JsRuntime::tick_microtasks_only);
+            } else if presentation_only {
+                self.frames.with_children(js, JsRuntime::tick_scroll_presentation);
             } else {
                 self.frames.with_children(js, JsRuntime::tick_scroll_frame);
             }

@@ -2655,8 +2655,7 @@ impl Renderer {
                 now.duration_since(last) < Duration::from_millis(48)
             });
         let tick_action = if present_scroll {
-            tab.deferred_tick_work = true;
-            TabAction::None
+            tab.tick_input_frame(&mut self.store, true)
         } else if scroll_gesture || (resized && !has_non_scroll_task && tab.layout.is_some()) {
             let action = tab.tick_input(&mut self.store);
             self.last_scroll_service = Some(Instant::now());

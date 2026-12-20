@@ -58,6 +58,31 @@ fn eval(app: &mut BrowserApp, script: &str) -> String {
 }
 
 #[test]
+fn scroll_presentation_delivers_a_brief_intersection_before_the_next_timer() {
+    let (mut app, _window, _) = open_isolated(
+        r#"<!doctype html><body style="margin:0;height:3000px">
+           <div id="target" style="position:absolute;top:800px;width:25px;height:40px"></div>"#,
+        800, 600,
+    );
+    eval(&mut app, r#"
+        const events = [];
+        const observer = new IntersectionObserver(entries => {
+            for (const entry of entries) events.push(entry.isIntersecting ? 'in' : 'out');
+        });
+        observer.observe(document.getElementById('target'));
+        setTimeout(() => events.push('timer'), 0);
+    "#);
+    for dy in [0., 600., 600.] {
+        let tab = app.cur_tab_mut();
+        tab.scroll_by(0., dy);
+        tab.js.as_mut().unwrap().tick_scroll_presentation();
+    }
+    assert_eq!(eval(&mut app, "events.join()"), "out,in,out");
+    app.cur_tab_mut().js.as_mut().unwrap().tick_timers_and_raf();
+    assert_eq!(eval(&mut app, "events.join()"), "out,in,out,timer");
+}
+
+#[test]
 fn passive_wheel_decouples_native_scroll_and_coalesces_wheel_and_scroll_events() {
     let html = r#"<!doctype html><style>
         body { margin: 0; height: 3200px; position: relative; }
