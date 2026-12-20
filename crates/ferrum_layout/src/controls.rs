@@ -625,6 +625,65 @@ fn option_is_disabled(doc: &ferrum_html::Document, opt_id: NodeId) -> bool {
     false
 }
 
+fn option_is_hidden(
+    doc: &ferrum_html::Document,
+    styles: &std::collections::HashMap<NodeId, ferrum_css::ComputedStyle>,
+    select_id: NodeId,
+    opt_id: NodeId,
+    opt_el: &ElementData,
+) -> bool {
+    if option_or_group_hidden(opt_el, styles.get(&opt_id)) {
+        return true;
+    }
+    for anc in doc.ancestors(opt_id) {
+        if anc == select_id {
+            break;
+        }
+        if let Some(anc_el) = doc.as_element(anc)
+            && anc_el.tag_name == "optgroup"
+            && option_or_group_hidden(anc_el, styles.get(&anc))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Computes the intrinsic text width of a closed `<select>` as the widest
+/// visible `<option>` label (plus any explicitly selected option, even if hidden).
+pub(crate) fn select_intrinsic_label_width(
+    doc: &ferrum_html::Document,
+    styles: &std::collections::HashMap<NodeId, ferrum_css::ComputedStyle>,
+    fonts: &mut FontSystem,
+    select_id: NodeId,
+    el: &ElementData,
+    style: &ferrum_css::ComputedStyle,
+) -> f32 {
+    let mut max_w = 0.0f32;
+    let mut any_option = false;
+    for desc in doc.descendants(select_id) {
+        if let Some(opt_el) = doc.as_element(desc)
+            && opt_el.tag_name == "option"
+        {
+            if !opt_el.selected && option_is_hidden(doc, styles, select_id, desc, opt_el) {
+                continue;
+            }
+            any_option = true;
+            let label = option_label(doc, desc, opt_el);
+            if !label.is_empty() {
+                max_w = max_w.max(fonts.measure_style(&label, style));
+            }
+        }
+    }
+    if !any_option {
+        let fallback = select_display_label(doc, styles, select_id, el);
+        if !fallback.is_empty() {
+            max_w = fonts.measure_style(&fallback, style);
+        }
+    }
+    max_w
+}
+
 /// Returns the label of the currently selected visible `<option>` for a closed `<select>`.
 pub(crate) fn select_display_label(
     doc: &ferrum_html::Document,
@@ -634,23 +693,6 @@ pub(crate) fn select_display_label(
 ) -> String {
     let mut selected_label: Option<String> = None;
     let mut first_enabled_label: Option<String> = None;
-    let is_hidden_option = |opt_id: NodeId, opt_el: &ElementData| -> bool {
-        if option_or_group_hidden(opt_el, styles.get(&opt_id)) {
-            return true;
-        }
-        for anc in doc.ancestors(opt_id) {
-            if anc == select_id {
-                break;
-            }
-            if let Some(anc_el) = doc.as_element(anc)
-                && anc_el.tag_name == "optgroup"
-                && option_or_group_hidden(anc_el, styles.get(&anc))
-            {
-                return true;
-            }
-        }
-        false
-    };
     for desc in doc.descendants(select_id) {
         if let Some(opt_el) = doc.as_element(desc)
             && opt_el.tag_name == "option"
@@ -662,7 +704,7 @@ pub(crate) fn select_display_label(
                 selected_label = Some(label.clone());
             }
             if first_enabled_label.is_none()
-                && !is_hidden_option(desc, opt_el)
+                && !option_is_hidden(doc, styles, select_id, desc, opt_el)
                 && !option_is_disabled(doc, desc)
             {
                 first_enabled_label = Some(label);
