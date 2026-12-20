@@ -516,12 +516,14 @@ pub(crate) struct TabPopupInit {
     pub opener: Option<(u32, u64, u64)>,
     pub window_name: Option<String>,
     pub sandbox: Option<ferrum_js::PopupSandbox>,
+    pub host_named_windows: Vec<String>,
 }
 
 ferrum_platform::wire_fields!(TabPopupInit {
     opener,
     window_name,
-    sandbox
+    sandbox,
+    host_named_windows
 });
 
 /// One answer to a browser-issued right-button release. Menu placement
@@ -1017,8 +1019,9 @@ pub struct Tab {
     pub(crate) last_reported_window_name: Option<String>,
     /// Live host-managed named windows reachable in this tab's browsing-context group.
     pub(crate) host_named_windows: Vec<String>,
-    /// Last `host_named_windows` snapshot sent to this tab / worker.
+    /// Last `host_named_windows` snapshot and `nav_generation` sent to this tab / worker.
     pub(crate) last_synced_host_names: Vec<String>,
+    pub(crate) last_synced_host_gen: u64,
     /// Inherited sandbox restrictions active on this tab or host-managed iframe.
     pub(crate) popup_sandbox: Option<ferrum_js::PopupSandbox>,
     pending_open_tabs: VecDeque<(ferrum_js::OpenTabRequest, bool)>,
@@ -1073,6 +1076,7 @@ impl Tab {
         self.last_reported_window_name = popup.window_name.clone();
         self.window_name = popup.window_name;
         self.popup_sandbox = popup.sandbox;
+        self.host_named_windows = popup.host_named_windows;
         if let Some(sb) = popup.sandbox {
             self.js_enabled &= sb.allow_scripts;
         }
@@ -1250,6 +1254,7 @@ impl Tab {
             last_reported_window_name: None,
             host_named_windows: Vec::new(),
             last_synced_host_names: Vec::new(),
+            last_synced_host_gen: u64::MAX,
             popup_sandbox: None,
             pending_open_tabs: VecDeque::new(),
             pending_popup_ops: VecDeque::new(),

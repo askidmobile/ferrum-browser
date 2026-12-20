@@ -3524,7 +3524,7 @@ impl Tab {
                 .as_ref()
                 .map(|c| Arc::clone(&c.pipe.ui_wake))
                 .unwrap_or_default();
-            let restart = Self::desktop_with_request(
+            let mut restart = Self::desktop_with_request(
                 self.id,
                 req,
                 self.http.clone(),
@@ -3537,8 +3537,11 @@ impl Tab {
                     opener: self.opener,
                     window_name: self.window_name.clone(),
                     sandbox: self.popup_sandbox,
+                    host_named_windows: self.last_synced_host_names.clone(),
                 },
             );
+            restart.popup_aliases = self.popup_aliases.clone();
+            restart.named_opener = self.named_opener;
             *self = restart;
             return;
         }

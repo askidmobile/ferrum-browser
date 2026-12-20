@@ -608,6 +608,7 @@ impl BrowserApp {
             opener: tab_opener,
             window_name,
             sandbox,
+            host_named_windows: Vec::new(),
         };
         let mut client = self.http.clone();
         if sandbox.is_some_and(|sb| !sb.allow_same_origin) {
@@ -699,8 +700,12 @@ impl BrowserApp {
                 .collect();
             reachable.sort();
             reachable.dedup();
-            if reachable != self.tabs[idx].last_synced_host_names {
+            let tab_gen = self.tabs[idx].nav_generation;
+            if reachable != self.tabs[idx].last_synced_host_names
+                || tab_gen != self.tabs[idx].last_synced_host_gen
+            {
                 self.tabs[idx].last_synced_host_names = reachable.clone();
+                self.tabs[idx].last_synced_host_gen = tab_gen;
                 self.tabs[idx].notify_host_named_windows(reachable);
             }
         }

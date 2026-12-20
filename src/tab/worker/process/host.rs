@@ -1106,6 +1106,7 @@ fn run_document(
         matches!(resource.url.scheme.as_str(), "http" | "https" | "file").then_some(resource);
     let mut activated = session.user_activated;
     let mut opener_closed = false;
+    let mut latest_host_names: Option<Vec<String>> = None;
     let shm_reg: Arc<Mutex<ShmRegistry>> = Arc::default();
     let mut host = Host {
         pipe: pipe.clone(),
@@ -1170,10 +1171,15 @@ fn run_document(
         write_packet(&writer, Packet::new(INIT, 0, init)?)?;
         ensure_frame_shm(&shm_reg, &job, &writer, first.view.w, first.view.h);
         activated |= work_activates_media(&first);
-        opener_closed |= first
-            .input
-            .iter()
-            .any(|i| matches!(i, Input::Task(Command::OpenerClosed(..))));
+        for item in &first.input {
+            match item {
+                Input::Task(Command::OpenerClosed(..)) => opener_closed = true,
+                Input::Task(Command::SyncNamedWindows(names)) => {
+                    latest_host_names = Some(names.clone());
+                }
+                _ => {}
+            }
+        }
         lock(&gate).observe(&first);
         write_packet(&writer, Packet::new(WORK, 0, &first)?)?;
         while let Some(ev) = pipe.next_supervisor_event() {
@@ -1188,10 +1194,15 @@ fn run_document(
             }
             if let Some(mut work) = ev.work {
                 activated |= work_activates_media(&work);
-                opener_closed |= work
-                    .input
-                    .iter()
-                    .any(|i| matches!(i, Input::Task(Command::OpenerClosed(..))));
+                for item in &work.input {
+                    match item {
+                        Input::Task(Command::OpenerClosed(..)) => opener_closed = true,
+                        Input::Task(Command::SyncNamedWindows(names)) => {
+                            latest_host_names = Some(names.clone());
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(Input::Task(Command::Navigate(req, push))) = work.input.front()
                     && !lock(&gate).retain_document(req, *push)
                 {
@@ -1220,6 +1231,9 @@ fn run_document(
     session.user_activated |= activated;
     if opener_closed {
         session.popup.opener = None;
+    }
+    if let Some(names) = latest_host_names {
+        session.popup.host_named_windows = names;
     }
     let exit_code = job
         .wait(Duration::from_secs(1))

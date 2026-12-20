@@ -485,4 +485,15 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
     let encoded = begin.encode().expect("encode Begin");
     let decoded = Begin::decode(&encoded).expect("decode Begin");
     assert_eq!(decoded.window_name.as_deref(), Some("renamedPopup"));
+
+    // `TabPopupInit` wire round-trip preserves `host_named_windows` for renderer replacement.
+    let init = crate::tab::TabPopupInit {
+        opener: Some((1, 2, 3)),
+        window_name: Some(String::from("sibA")),
+        sandbox: Some(opaque_sb),
+        host_named_windows: vec![String::from("sibB")],
+    };
+    let decoded_init = crate::tab::TabPopupInit::decode(&init.encode().expect("encode TabPopupInit"))
+        .expect("decode TabPopupInit");
+    assert_eq!(decoded_init, init);
 }

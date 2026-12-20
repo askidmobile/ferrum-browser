@@ -6152,5 +6152,25 @@ fn non_activated_sibling_lookup_preserves_empty_url_doc_and_opener_messaging_sur
     p.app.active_tab = 1;
     assert_eq!(p.eval("window.__aInbox.join(',')"), "back-from-reloaded");
 
+    // 3. Reloading `sibA` preserves its `host_named_windows` snapshot so a non-activated
+    // `window.open('', 'sibB')` still resolves `sibB` without recreating or erasing it.
+    p.app.tabs[1].reload(&mut p.app.storage);
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 1;
+    assert_eq!(
+        p.eval("const h = window.open('', 'sibB'); String(h !== null && !h.closed)"),
+        "true",
+        "reloaded sibling tab must retain host_named_windows for non-activated lookup"
+    );
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.path, "/sib-b-next");
+
     drop(task);
 }
