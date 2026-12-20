@@ -8,6 +8,35 @@ pub fn initialize_desktop(){
     worker::process::enter();
 }
 
+/// Computes the per-tab sandboxed renderer memory limit from host physical RAM:
+/// - `< 8 GiB` -> `2 GiB`
+/// - `8..16 GiB` -> `3 GiB`
+/// - `16..32 GiB` -> `4 GiB`
+/// - `32..64 GiB` -> `6 GiB`
+/// - `>= 64 GiB` -> `8 GiB`
+/// - unknown / zero -> `4 GiB`
+pub const fn tab_memory_limit_for_total_ram(total_ram_bytes: Option<u64>) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    match total_ram_bytes {
+        Some(0) | None => 4 * GIB,
+        Some(total) if total < 8 * GIB => 2 * GIB,
+        Some(total) if total < 16 * GIB => 3 * GIB,
+        Some(total) if total < 32 * GIB => 4 * GIB,
+        Some(total) if total < 64 * GIB => 6 * GIB,
+        Some(_) => 8 * GIB,
+    }
+}
+
+/// Returns the cached adaptive per-tab memory limit (in bytes) shared between
+/// the Windows AppContainer Job Object and the DevTools `Performance` meter.
+pub fn tab_memory_limit_bytes() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let total = ferrum_platform::system_memory_info().map(|info| info.total_bytes);
+        tab_memory_limit_for_total_ram(total).min(usize::MAX as u64)
+    })
+}
+
 mod input;
 mod pointer;
 pub(crate) mod pool;
@@ -12128,13 +12157,13 @@ impl Tab {
         let Some(js) = &mut self.js else {
             return;
         };
-        js.console.push(ConsoleEntry {
+        js.push_console_entry(ConsoleEntry {
             level: LogLevel::Info,
             text: format!("> {expr}"),
         });
         if let Ok(val) = js.eval_script(expr) {
             let formatted = js.format_console_val(&val, 0);
-            js.console.push(ConsoleEntry {
+            js.push_console_entry(ConsoleEntry {
                 level: LogLevel::Log,
                 text: format!("<- {formatted}"),
             });
@@ -12464,7 +12493,7 @@ fn svg_subtree_fingerprint(
             }
             mix_str(&mut h, st.mask_image_url.as_deref());
             mix(&mut h, u64::from(st.has_clip_path));
-            if let Some(cp) = &st.clip_path {
+            if let Some(cp) = st.clip_path.as_deref() {
                 mix(&mut h, 1);
                 let dbg = format!("{cp:?}");
                 mix(&mut h, dbg.len() as u64);
@@ -15132,5 +15161,19 @@ mod scroll_blit_tests {
             before, after,
             "outside list marker color must update on <li>:hover"
         );
+    }
+
+    #[test]
+    fn tab_memory_limit_scales_adaptively_with_host_ram() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(tab_memory_limit_for_total_ram(None), 4 * GIB);
+        assert_eq!(tab_memory_limit_for_total_ram(Some(0)), 4 * GIB);
+        assert_eq!(tab_memory_limit_for_total_ram(Some(4 * GIB)), 2 * GIB);
+        assert_eq!(tab_memory_limit_for_total_ram(Some(8 * GIB)), 3 * GIB);
+        assert_eq!(tab_memory_limit_for_total_ram(Some(16 * GIB)), 4 * GIB);
+        assert_eq!(tab_memory_limit_for_total_ram(Some(32 * GIB)), 6 * GIB);
+        assert_eq!(tab_memory_limit_for_total_ram(Some(64 * GIB)), 8 * GIB);
+        assert_eq!(tab_memory_limit_for_total_ram(Some(128 * GIB)), 8 * GIB);
+        assert!(tab_memory_limit_bytes() >= 2 * GIB);
     }
 }

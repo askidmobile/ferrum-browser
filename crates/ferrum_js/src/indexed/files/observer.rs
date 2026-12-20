@@ -245,7 +245,7 @@ pub(super) fn poll(rt: &mut JsRuntime) -> bool {
                 let observer = JsVal::Object(ObjId::new(id));
                 if let Err(e) = rt.call_function(callback, observer.clone(), &[list, observer]) {
                     let text = rt.val_to_string(&e);
-                    rt.console.push(crate::ConsoleEntry {
+                    rt.push_console_entry(crate::ConsoleEntry {
                         level: crate::LogLevel::Error,
                         text,
                     });

@@ -573,7 +573,7 @@ impl Placement<'_> {
     }
 
     pub fn clip_path_shape(&self) -> Option<(Rect, ferrum_render::canvas::ClipShape)> {
-        let cp = self.node.style.clip_path.as_ref()?;
+        let cp = self.node.style.clip_path.as_deref()?;
         let bb = self.client_rect(self.node.dims.border_box());
         match cp {
             ferrum_css::ClipPath::Inset { edges, round } => {
@@ -1033,7 +1033,7 @@ impl LayoutTree {
                                         height: (bb.height - t - b).max(0.0),
                                     },
                                 );
-                            } else if let Some(cp) = &node.style.clip_path {
+                            } else if let Some(cp) = node.style.clip_path.as_deref() {
                                 match cp {
                                     ferrum_css::ClipPath::Inset { edges: ci, .. } => {
                                         let t = ci[0].resolve_or(bb.height, 0.0);

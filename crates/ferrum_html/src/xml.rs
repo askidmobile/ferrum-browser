@@ -254,11 +254,13 @@ impl<'a> XmlParser<'a> {
                         .unwrap_or("")
                         .trim();
                     let dt_name = raw.split_whitespace().next().unwrap_or("").to_owned();
-                    let dt = self.doc.alloc_node(NodeKind::Doctype {
-                        name: dt_name,
-                        public_id: String::new(),
-                        system_id: String::new(),
-                    });
+                    let dt = self.doc.alloc_node(NodeKind::Doctype(Box::new(
+                        crate::dom::DoctypeData {
+                            name: dt_name,
+                            public_id: String::new(),
+                            system_id: String::new(),
+                        },
+                    )));
                     let root = self.doc.root();
                     self.doc.append_child(root, dt);
                     return Ok(());

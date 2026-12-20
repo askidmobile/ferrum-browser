@@ -101,7 +101,7 @@ impl JsRuntime {
             && !crate::interrupt::requested()
         {
             let msg = self.format_console_val(&err, 0);
-            self.console.push(ConsoleEntry {
+            self.push_console_entry(ConsoleEntry {
                 level: LogLevel::Error,
                 text: format!("{label} Error: {msg}"),
             });

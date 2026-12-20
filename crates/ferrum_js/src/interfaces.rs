@@ -475,7 +475,7 @@ pub(crate) fn prototype_for(rt: &JsRuntime, node: NodeId) -> ObjId {
                 "Comment"
             }
         }
-        NodeKind::Doctype { .. } => "DocumentType",
+        NodeKind::Doctype(_) => "DocumentType",
         NodeKind::Element(el) => match el.namespace_uri.as_deref() {
             Some("http://www.w3.org/2000/svg") => "SVGElement",
             Some("http://www.w3.org/1999/xhtml") => {

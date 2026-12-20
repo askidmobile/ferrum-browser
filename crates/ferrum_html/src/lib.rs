@@ -12,8 +12,8 @@ pub mod tokenizer;
 pub mod xml;
 
 pub use dom::{
-    is_void_element, CanvasSurface, DocNodeMeta, DocWrapperKind, Document, ElementData, Namespace,
-    Node, NodeId, NodeKind,
+    is_void_element, CanvasSurface, DocNodeMeta, DocWrapperKind, DoctypeData, Document,
+    ElementData, Namespace, Node, NodeId, NodeKind,
 };
 pub use parser::{parse_fragment, parse_html};
 pub use xml::parse_xml_strict;
@@ -58,5 +58,43 @@ mod tests {
         let scripts = doc.get_elements_by_tag_name(doc.root(), "script");
         assert_eq!(scripts.len(), 1);
         assert!(doc.text_content(scripts[0]).contains("i < 5"));
+    }
+
+    #[test]
+    fn node_kind_is_compact_and_standard_namespaces_do_not_allocate() {
+        use std::borrow::Cow;
+
+        assert!(
+            std::mem::size_of::<NodeKind>() <= 32,
+            "NodeKind should stay <= 32 bytes (boxed DoctypeData), got {}",
+            std::mem::size_of::<NodeKind>()
+        );
+
+        let mut doc = parse_html("<!DOCTYPE html><html><body><div id='a'></div><svg></svg></body></html>");
+        let a = doc.get_element_by_id("a").unwrap();
+        let el = doc.as_element(a).unwrap();
+        assert!(matches!(el.namespace_uri, Some(Cow::Borrowed(dom::HTML_NAMESPACE_URI))));
+
+        let svg_id = doc.create_element_ns(Some(dom::SVG_NAMESPACE_URI), "path", Vec::new());
+        let svg_el = doc.as_element(svg_id).unwrap();
+        assert!(matches!(svg_el.namespace_uri, Some(Cow::Borrowed(dom::SVG_NAMESPACE_URI))));
+
+        let custom_id = doc.create_element_ns(Some("https://example.test/ns"), "x", Vec::new());
+        let custom_el = doc.as_element(custom_id).unwrap();
+        assert!(matches!(custom_el.namespace_uri, Some(Cow::Owned(_))));
+
+        let shared = doc.as_element(a).unwrap().clone();
+        assert!(shared.ptr_eq(doc.as_element(a).unwrap()));
+        doc.set_attribute(a, "data-k", "1");
+        assert!(!shared.ptr_eq(doc.as_element(a).unwrap()));
+
+        let dt = doc
+            .children(doc.root())
+            .into_iter()
+            .find(|&c| matches!(doc.nodes[c.0].kind, NodeKind::Doctype(_)))
+            .expect("document should have doctype");
+        let dt_clone = doc.clone_node(dt, false);
+        assert!(doc.is_equal_node(dt, dt_clone));
+        assert_eq!(doc.outer_html(dt), "<!DOCTYPE html>");
     }
 }

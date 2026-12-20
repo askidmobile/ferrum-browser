@@ -535,6 +535,28 @@ fn pat_visit(pat: &BindingPattern, out: &mut Vec<JsString>) {
     });
 }
 
+/// Maximum retained `JsRuntime::console` entries before oldest messages are pruned.
+pub const MAX_CONSOLE_ENTRIES: usize = 4096;
+/// Maximum dead `heap` / `envs` slots allowed to retain a small pooled `Slots` buffer (`cap <= 8`).
+const RETAINED_FREE_SLOTS: usize = 4096;
+
+/// Appends a console entry to `console` while keeping it bounded at `MAX_CONSOLE_ENTRIES`.
+pub(crate) fn push_console_vec(console: &mut Vec<ConsoleEntry>, entry: ConsoleEntry) {
+    if console.len() >= MAX_CONSOLE_ENTRIES {
+        let overflow = console.len() + 1 - MAX_CONSOLE_ENTRIES;
+        let drop_count = overflow.max(256).min(console.len());
+        console.drain(..drop_count);
+    }
+    console.push(entry);
+}
+
+impl JsRuntime {
+    /// Appends a console entry while keeping `self.console` bounded at `MAX_CONSOLE_ENTRIES`.
+    pub fn push_console_entry(&mut self, entry: ConsoleEntry) {
+        push_console_vec(&mut self.console, entry);
+    }
+}
+
 impl JsRuntime {
     pub fn new(doc: Document, base_url: Url, http_client: HttpClient) -> Self {
         let mut rt = Self::new_realm(doc, base_url, http_client, Default::default());
@@ -1595,16 +1617,13 @@ impl JsRuntime {
         }
     }
     fn release_env_slot(&mut self, id:usize){
+        let retain_small = self.free_envs.len() < RETAINED_FREE_SLOTS;
         let scope=&mut self.envs[id];
         scope.parent=None;
         scope.resources=None;
         scope.generation=scope.generation.wrapping_add(1);
         scope.live=false;
-        if scope.bindings.capacity()>64{
-            scope.bindings=Slots::default();
-        }else{
-            scope.bindings.clear();
-        }
+        scope.bindings.reset_for_pool(retain_small, 8);
         self.free_envs.push(id);
         self.allocs_since_gc=self.allocs_since_gc.saturating_sub(1);
     }
@@ -2712,8 +2731,11 @@ impl JsRuntime {
         let mut live_objs = 0usize;
         for (i, &marked) in obj_marked[..new_heap_len].iter().enumerate() {
             if !marked {
+                let keep_buf = self.free_objs.len() < RETAINED_FREE_SLOTS;
                 if self.heap[i].alive {
-                    self.heap[i].recycle();
+                    self.heap[i].recycle(keep_buf);
+                } else {
+                    self.heap[i].props.reset_for_pool(keep_buf, 8);
                 }
                 self.free_objs.push(i);
             } else {
@@ -2736,24 +2758,20 @@ impl JsRuntime {
             .rposition(|&m| m)
             .map_or(0, |last| last + 1);
         let mut live_envs = 0usize;
-        for (i, &marked) in env_marked[..new_env_len].iter().enumerate().rev() {
+        for (i, &marked) in env_marked[..new_env_len].iter().enumerate() {
             if !marked {
+                let keep_buf = self.free_envs.len() < RETAINED_FREE_SLOTS;
                 let env = &mut self.envs[i];
                 env.live = false;
                 env.resources = None;
-                if env.parent.is_some() || !env.bindings.is_empty() {
-                    env.parent = None;
-                    if env.bindings.is_small() && env.bindings.capacity() <= 8 {
-                        env.bindings.clear();
-                    } else {
-                        env.bindings = Slots::default();
-                    }
-                }
+                env.parent = None;
+                env.bindings.reset_for_pool(keep_buf, 8);
                 self.free_envs.push(i);
             } else {
                 live_envs += 1;
             }
         }
+        self.free_envs.reverse();
         if new_env_len < self.envs.len() {
             self.envs.truncate(new_env_len);
             self.retained_scopes.truncate(new_env_len);
@@ -3289,7 +3307,7 @@ impl JsRuntime {
             return;
         }
         if !crate::workers::propagate_error(self, &text) {
-            self.console.push(ConsoleEntry {
+            self.push_console_entry(ConsoleEntry {
                 level: LogLevel::Error,
                 text,
             });
@@ -3299,7 +3317,7 @@ impl JsRuntime {
     fn log_script_compile_error(&mut self, e: &str) {
         let normalized = crate::parser::format_compile_error(e);
         let text = format!("Uncaught {normalized}");
-        self.console.push(ConsoleEntry {
+        self.push_console_entry(ConsoleEntry {
             level: LogLevel::Error,
             text: text.clone(),
         });
@@ -3407,7 +3425,7 @@ impl JsRuntime {
                 let msg = self.format_console_val(&thrown, 0);
                 if !crate::interrupt::requested() {
                     let text = format!("Uncaught {msg}");
-                    self.console.push(ConsoleEntry {
+                    self.push_console_entry(ConsoleEntry {
                         level: LogLevel::Error,
                         text: text.clone(),
                     });
@@ -3430,7 +3448,7 @@ impl JsRuntime {
                 let msg = self.format_console_val(&thrown, 0);
                 if !crate::interrupt::requested() {
                     let text = format!("Uncaught {msg}");
-                    self.console.push(ConsoleEntry {
+                    self.push_console_entry(ConsoleEntry {
                         level: LogLevel::Error,
                         text: text.clone(),
                     });

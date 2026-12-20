@@ -990,7 +990,7 @@ fn fail(rt: &mut JsRuntime, id: NodeId, code: u32, message: &str) {
         1 => "aborted", 2 => "network", 3 => "decode", _ => "unsupported",
     });
     if code != 1 {
-        rt.console.push(ConsoleEntry {
+        rt.push_console_entry(ConsoleEntry {
             level: LogLevel::Warn,
             text: format!("Media error (code {code}): {message}"),
         });
@@ -1273,10 +1273,13 @@ fn present(rt: &mut JsRuntime, id: NodeId, now: f64) -> bool {
         if next.audio_error != e.last_audio_error {
             e.last_audio_error = next.audio_error.clone();
             if let Some(msg) = &e.last_audio_error {
-                rt.console.push(ConsoleEntry {
-                    level: LogLevel::Warn,
-                    text: format!("Media audio warning: {msg}"),
-                });
+                crate::vm::push_console_vec(
+                    &mut rt.console,
+                    ConsoleEntry {
+                        level: LogLevel::Warn,
+                        text: format!("Media audio warning: {msg}"),
+                    },
+                );
             }
         }
         e.record_playback(&next);

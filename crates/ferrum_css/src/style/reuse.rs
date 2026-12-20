@@ -797,8 +797,7 @@ struct State {
 
 struct Entry {
     state: State,
-    tag: String,
-    attrs: Vec<(String, String)>,
+    element: ElementData,
     children: Vec<NodeId>,
     own_changed: bool,
     subtree_changed: bool,
@@ -816,8 +815,7 @@ impl Entry {
     fn new(el: &ElementData, state: State) -> Self {
         Self {
             state,
-            tag: el.tag_name.clone(),
-            attrs: el.attributes.clone(),
+            element: el.clone(),
             children: Vec::new(),
             own_changed: true,
             subtree_changed: true,
@@ -909,20 +907,13 @@ impl Elements {
             .flat_map(|id| std::iter::once(id).chain(doc.event_path(id, true)))
             .collect();
         let mut count = 0usize;
-        let mut bytes = 0usize;
         let mut visit = vec![root];
         while let Some(node) = visit.pop() {
             let Some(el) = doc.as_element(node) else {
                 continue;
             };
             count += 1;
-            bytes = bytes.saturating_add(el.tag_name.len());
-            for (name, value) in &el.attributes {
-                bytes = bytes.saturating_add(
-                    name.len() + value.len() + std::mem::size_of::<(String, String)>(),
-                );
-            }
-            if count > 65536 || bytes > 32 * 1024 * 1024 {
+            if count > 65536 {
                 return false;
             }
             let empty = is_empty_element(doc, node);
@@ -1014,7 +1005,6 @@ impl Elements {
             .flat_map(|id| std::iter::once(id).chain(doc.event_path(id, true)))
             .collect();
         let mut count = 0;
-        let mut bytes = 0usize;
         let mut visit = vec![root];
         let mut order = Vec::new();
         while let Some(node) = visit.pop() {
@@ -1022,13 +1012,7 @@ impl Elements {
                 continue;
             };
             count += 1;
-            bytes = bytes.saturating_add(el.tag_name.len());
-            for (name, value) in &el.attributes {
-                bytes = bytes.saturating_add(
-                    name.len() + value.len() + std::mem::size_of::<(String, String)>(),
-                );
-            }
-            if count > 65536 || bytes > 32 * 1024 * 1024 {
+            if count > 65536 {
                 return false;
             }
             let empty = is_empty_element(doc, node);
@@ -1066,11 +1050,17 @@ impl Elements {
                 .entries
                 .entry(node)
                 .or_insert_with(|| Entry::new(el, state));
-            let changed = e.state != state || e.tag != el.tag_name || e.attrs != el.attributes;
+            let element_same = e.element.ptr_eq(el)
+                || (e.element.tag_name == el.tag_name
+                    && e.element.attributes == el.attributes
+                    && e.element.attr_ns == el.attr_ns
+                    && e.element.cssom_style == el.cssom_style);
+            let changed = e.state != state || !element_same;
+            if !e.element.ptr_eq(el) {
+                e.element = el.clone();
+            }
             if changed {
                 e.state = state;
-                e.tag.clone_from(&el.tag_name);
-                e.attrs.clone_from(&el.attributes);
             }
             let skip_children = relational.is_empty()
                 && !changed
@@ -1846,5 +1836,45 @@ mod tests {
         let s1 = cache.compute(&doc, &sheets, vp, &interaction);
         assert_eq!(s1[&a].color, crate::CssColor::rgb(1, 2, 3));
         assert!(!cache.nodes.entries[&b].invalid);
+    }
+
+    #[test]
+    fn style_cache_shares_element_data_and_invalidates_on_cssom_style_mutation() {
+        let mut doc = parse_html(
+            "<body><div id='a' data-blob='payload'>A</div><div id='b'>B</div></body>",
+        );
+        let a = doc.get_element_by_id("a").unwrap();
+        let b = doc.get_element_by_id("b").unwrap();
+        let sheets = [Rc::new(parse_stylesheet("div { color: rgb(10, 20, 30); }"))];
+        let vp = MediaViewport::default();
+        let interaction = InteractionState::default();
+        let mut cache = StyleCache::default();
+
+        let s0 = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(s0[&a].color, crate::CssColor::rgb(10, 20, 30));
+        assert!(
+            cache.nodes.entries[&a]
+                .element
+                .ptr_eq(doc.as_element(a).unwrap()),
+            "StyleCache entry must share ElementData Arc without duplicating attributes"
+        );
+
+        // Mutating cssom_style (even with identical raw `style` attr) must invalidate `#a`
+        // while keeping `#b` cached.
+        doc.set_cssom_style(
+            a,
+            "color: rgb(200, 10, 20);",
+            Some(vec![(String::from("color"), String::from("rgb(200, 10, 20)"), false)]),
+        );
+        let s1 = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(s1[&a].color, crate::CssColor::rgb(200, 10, 20));
+        assert!(cache.nodes.entries[&a].own_changed);
+        assert!(!cache.nodes.entries[&b].invalid);
+        assert!(
+            cache.nodes.entries[&a]
+                .element
+                .ptr_eq(doc.as_element(a).unwrap()),
+            "StyleCache entry must refresh to the latest ElementData Arc after mutation"
+        );
     }
 }

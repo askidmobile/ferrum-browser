@@ -19,20 +19,46 @@ enum Operation {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct List(Option<Arc<[Operation]>>);
 
+const DEFAULT_ORIGIN: [LengthVal; 2] = [LengthVal::Percent(50.), LengthVal::Percent(50.)];
+static DEFAULT_ORIGIN_STATIC: [LengthVal; 2] = [LengthVal::Percent(50.), LengthVal::Percent(50.)];
+static EMPTY_LIST: List = List(None);
+
 #[derive(Clone, Debug, PartialEq)]
-pub struct Transforms {
+struct TransformsInner {
     // CSS Transforms 2 §5: individual transforms precede the list.
     lists: [List; 4],
-    pub origin: [LengthVal; 2],
+    origin: [LengthVal; 2],
 }
-impl Default for Transforms {
+
+impl Default for TransformsInner {
     fn default() -> Self {
         Self {
             lists: Default::default(),
-            origin: [LengthVal::Percent(50.), LengthVal::Percent(50.)],
+            origin: DEFAULT_ORIGIN,
         }
     }
 }
+
+impl TransformsInner {
+    fn is_default(&self) -> bool {
+        self.lists.iter().all(|l| l.0.is_none()) && self.origin == DEFAULT_ORIGIN
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Transforms(Option<Box<TransformsInner>>);
+
+impl PartialEq for Transforms {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b,
+            (Some(a), None) => a.is_default(),
+            (None, Some(b)) => b.is_default(),
+        }
+    }
+}
+
 fn slot(name: &str) -> usize {
     match name {
         "translate" => 0,
@@ -43,13 +69,51 @@ fn slot(name: &str) -> usize {
 }
 impl Transforms {
     pub fn active(&self) -> bool {
-        self.lists.iter().any(|l| l.0.is_some())
+        self.0
+            .as_deref()
+            .is_some_and(|inner| inner.lists.iter().any(|l| l.0.is_some()))
     }
     pub fn get(&self, name: &str) -> &List {
-        &self.lists[slot(name)]
+        self.0
+            .as_deref()
+            .map_or(&EMPTY_LIST, |inner| &inner.lists[slot(name)])
     }
     pub fn set(&mut self, name: &str, list: List) {
-        self.lists[slot(name)] = list;
+        let idx = slot(name);
+        if list.0.is_none() {
+            if let Some(inner) = self.0.as_deref_mut() {
+                inner.lists[idx] = list;
+                if inner.is_default() {
+                    self.0 = None;
+                }
+            }
+            return;
+        }
+        let inner = self
+            .0
+            .get_or_insert_with(|| Box::new(TransformsInner::default()));
+        inner.lists[idx] = list;
+    }
+    pub fn origin(&self) -> &[LengthVal; 2] {
+        self.0
+            .as_deref()
+            .map_or(&DEFAULT_ORIGIN_STATIC, |inner| &inner.origin)
+    }
+    pub fn copy_origin_from(&mut self, other: &Self) {
+        let origin = other.origin();
+        if *origin == DEFAULT_ORIGIN {
+            if let Some(inner) = self.0.as_deref_mut() {
+                inner.origin = DEFAULT_ORIGIN;
+                if inner.is_default() {
+                    self.0 = None;
+                }
+            }
+            return;
+        }
+        let inner = self
+            .0
+            .get_or_insert_with(|| Box::new(TransformsInner::default()));
+        inner.origin = origin.clone();
     }
     pub fn set_origin(&mut self, value: &str, ctx: UnitContext) {
         let mut parts = split_top_level_spaces(value);
@@ -62,20 +126,37 @@ impl Transforms {
         if (1..=2).contains(&parts.len())
             && let Some(p) = crate::gradient::object_position(&parts.join(" "), ctx)
         {
-            self.origin = p;
+            if p == DEFAULT_ORIGIN {
+                if let Some(inner) = self.0.as_deref_mut() {
+                    inner.origin = p;
+                    if inner.is_default() {
+                        self.0 = None;
+                    }
+                }
+            } else {
+                self.0
+                    .get_or_insert_with(|| Box::new(TransformsInner::default()))
+                    .origin = p;
+            }
         }
     }
     pub fn pivot(&self, w: f32, h: f32) -> (f32, f32) {
+        let Some(inner) = self.0.as_deref() else {
+            return (w * 0.5, h * 0.5);
+        };
         (
-            self.origin[0].resolve_or(w, w * 0.5),
-            self.origin[1].resolve_or(h, h * 0.5),
+            inner.origin[0].resolve_or(w, w * 0.5),
+            inner.origin[1].resolve_or(h, h * 0.5),
         )
     }
     pub fn resolve(&self, w: f32, h: f32) -> Affine {
-        if !self.active() {
+        let Some(inner) = self.0.as_deref() else {
+            return Affine::IDENTITY;
+        };
+        if !inner.lists.iter().any(|l| l.0.is_some()) {
             return Affine::IDENTITY;
         }
-        let steps = self.lists.iter().flat_map(|l| l.ops());
+        let steps = inner.lists.iter().flat_map(|l| l.ops());
         Affine::flatten(compose(steps, w, h))
     }
     /// Computes a conservative axis-aligned bounding box `(min_x, min_y, max_x, max_y)`
@@ -105,8 +186,14 @@ impl Transforms {
         let mut ymin = -oy;
         let mut ymax = h as f64 - oy;
         for slot_idx in (0..4).rev() {
-            let la = a.lists[slot_idx].ops();
-            let lb = b.lists[slot_idx].ops();
+            let la = a
+                .0
+                .as_deref()
+                .map_or(&[][..], |inner| inner.lists[slot_idx].ops());
+            let lb = b
+                .0
+                .as_deref()
+                .map_or(&[][..], |inner| inner.lists[slot_idx].ops());
             let n = la.len().max(lb.len());
             for i in (0..n).rev() {
                 let (op_a, op_b) = match (la.get(i), lb.get(i)) {
@@ -543,5 +630,31 @@ mod tests {
                 .point(0., 0.),
             (50., 0.)
         );
+    }
+
+    #[test]
+    fn transforms_is_boxed_and_preserves_canonical_equality() {
+        assert_eq!(
+            std::mem::size_of::<Transforms>(),
+            std::mem::size_of::<Option<Box<()>>>(),
+            "Transforms should stay pointer-sized on StyleData"
+        );
+        let mut t = Transforms::default();
+        assert_eq!(t, Transforms::default());
+        assert!(t.0.is_none());
+
+        t.set("transform", parsed("translateX(12px)"));
+        assert!(t.0.is_some());
+        assert_ne!(t, Transforms::default());
+        t.set("transform", parsed("none"));
+        assert!(t.0.is_none());
+        assert_eq!(t, Transforms::default());
+
+        t.set_origin("0px 0px", UnitContext::default());
+        assert!(t.0.is_some());
+        assert_ne!(t, Transforms::default());
+        t.copy_origin_from(&Transforms::default());
+        assert!(t.0.is_none());
+        assert_eq!(t, Transforms::default());
     }
 }

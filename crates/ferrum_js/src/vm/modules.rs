@@ -824,7 +824,7 @@ impl JsRuntime {
         self.import_function(JsVal::str(base.to_string()), &base)
     }
     fn module_error(&mut self, reason: String) {
-        self.console.push(ConsoleEntry {
+        self.push_console_entry(ConsoleEntry {
             level: LogLevel::Error,
             text: format!("Module error: {reason}"),
         });

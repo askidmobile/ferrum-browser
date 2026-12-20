@@ -1528,4 +1528,97 @@ mod tests {
             "numeric loop must enter bytecode path (not Plan::one) in both default and portable-kernels modes: stats=({entries}, {chunks}, {iters})"
         );
     }
+
+    #[test]
+    fn gc_releases_zombie_slot_buffers_beyond_retained_pool() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        // Allocate >5000 temporary objects with properties AND >5000 temporary closure scopes,
+        // then pin one tail object & closure so neither `heap` nor `envs` can truncate.
+        rt.eval_script(
+            r#"
+            (function () {
+                var tmp = [];
+                for (var i = 0; i < 5200; i++) {
+                    tmp.push({ a: i, b: i + 1, c: i + 2 });
+                }
+                window.__pinObj = { sentinel: 99 };
+                tmp = null;
+
+                var fns = [];
+                for (var j = 0; j < 5200; j++) {
+                    (function (x) {
+                        var y = x + 1;
+                        fns.push(function () { return x + y; });
+                    })(j);
+                }
+                window.__pinFn = (function (k) {
+                    var m = k * 2;
+                    return function () { return k + m; };
+                })(14);
+                fns = null;
+            })();
+            "#,
+        )
+        .expect("allocate and drop objects + scopes");
+
+        rt.collect_garbage();
+
+        let dead_objs = rt.heap.iter().filter(|o| !o.alive).count();
+        let retained_dead_obj_bufs = rt
+            .heap
+            .iter()
+            .filter(|o| !o.alive && o.props.capacity() > 0)
+            .count();
+        let retained_dead_env_bufs = rt
+            .envs
+            .iter()
+            .filter(|e| !e.live && (!e.bindings.is_small() || e.bindings.capacity() > 0))
+            .count();
+        assert!(
+            dead_objs > 4500,
+            "expected >4500 dead obj slots pinned behind tail, got {dead_objs}"
+        );
+        assert!(
+            retained_dead_obj_bufs <= 4096,
+            "dead object Slots buffers should be capped at 4096, got {retained_dead_obj_bufs}"
+        );
+        assert!(
+            retained_dead_env_bufs <= 4096,
+            "dead env Slots buffers should be capped at 4096, got {retained_dead_env_bufs}"
+        );
+        let check = rt
+            .eval_script("window.__pinObj.sentinel + ':' + window.__pinFn()")
+            .expect("pinned values remain intact");
+        assert_eq!(rt.val_to_string(&check), "99:42");
+    }
+
+    #[test]
+    fn console_log_is_bounded_and_preserves_latest_entries() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        rt.eval_script(
+            r#"
+            for (var i = 0; i < 4600; i++) {
+                console.log("msg-" + i);
+            }
+            for (var j = 0; j < 4300; j++) {
+                console.count("c-" + j);
+                console.time("t-" + j);
+            }
+            "#,
+        )
+        .expect("console spam");
+        assert!(
+            rt.console.len() <= crate::vm::MAX_CONSOLE_ENTRIES,
+            "console log must stay bounded at {}, got {}",
+            crate::vm::MAX_CONSOLE_ENTRIES,
+            rt.console.len()
+        );
+        assert!(
+            rt.console.last().is_some_and(|e| e.text == "c-4299: 1"),
+            "latest console entry must be retained, got {:?}",
+            rt.console.last()
+        );
+        assert!(rt.console_counts.len() <= crate::vm::MAX_CONSOLE_ENTRIES);
+        assert!(rt.console_timers.len() <= crate::vm::MAX_CONSOLE_ENTRIES);
+    }
 }

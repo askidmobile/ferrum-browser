@@ -58,7 +58,7 @@ fn node_type_bit(doc: &Document, nid: NodeId) -> u32 {
             }
         }
         NodeKind::Document => 1 << 8,          // SHOW_DOCUMENT (0x100)
-        NodeKind::Doctype { .. } => 1 << 9,    // SHOW_DOCUMENT_TYPE (0x200)
+        NodeKind::Doctype(_) => 1 << 9,    // SHOW_DOCUMENT_TYPE (0x200)
         NodeKind::DocumentFragment => 1 << 10, // SHOW_DOCUMENT_FRAGMENT (0x400)
     }
 }
@@ -66,7 +66,7 @@ fn node_type_bit(doc: &Document, nid: NodeId) -> u32 {
 fn node_length(doc: &Document, nid: NodeId) -> usize {
     match &doc.nodes[nid.0].kind {
         NodeKind::Text(t) | NodeKind::Comment(t) => JsString::utf16_len_str(t),
-        NodeKind::Doctype { .. } => 0,
+        NodeKind::Doctype(_) => 0,
         _ => doc.children(nid).len(),
     }
 }
@@ -753,7 +753,7 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
         let Some(node) = args.first().and_then(|v| unwrap_dom_node(rt, v)) else {
             return Err(throw_dom_exception(rt, 24, "INVALID_NODE_TYPE_ERR"));
         };
-        if matches!(rt.doc.nodes[node.0].kind, NodeKind::Doctype { .. }) {
+        if matches!(rt.doc.nodes[node.0].kind, NodeKind::Doctype(_)) {
             return Err(throw_dom_exception(rt, 24, "INVALID_NODE_TYPE_ERR"));
         }
         let len = node_length(&rt.doc, node);

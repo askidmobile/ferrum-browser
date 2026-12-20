@@ -53,11 +53,13 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
         match tok {
             HtmlToken::Doctype(d) => {
                 let (name, public_id, system_id) = crate::dom::parse_doctype_raw(&d);
-                let dt = doc.alloc_node(crate::dom::NodeKind::Doctype {
-                    name,
-                    public_id,
-                    system_id,
-                });
+                let dt = doc.alloc_node(crate::dom::NodeKind::Doctype(Box::new(
+                    crate::dom::DoctypeData {
+                        name,
+                        public_id,
+                        system_id,
+                    },
+                )));
                 doc.append_child(root, dt);
             }
             HtmlToken::Comment(c) => {

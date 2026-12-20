@@ -15,7 +15,6 @@ pub const TELEMETRY_STRIP_H: f32 = 22.0;
 pub const FRAME_HISTORY_CAP: usize = 60;
 pub const BUDGET_60FPS_US: u32 = 16_667;
 pub const LONG_TASK_US: u32 = 50_000;
-const SANDBOX_RAM_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PresentMode {
@@ -424,9 +423,10 @@ pub fn paint_strip(
 
     let stall_ms = tab.live_stall_ms(now);
     let pending_net = usize::from(tab.pending_total_net());
-    let (ram_ws, _) = tab.cached_memory_bytes();
-    let ram_str = if ram_ws > 0 {
-        format_bytes(lang, ram_ws)
+    let (ram_ws, ram_priv) = tab.cached_memory_bytes();
+    let ram_used = ram_ws.max(ram_priv);
+    let ram_str = if ram_used > 0 {
+        format_bytes(lang, ram_used)
     } else {
         String::new()
     };
@@ -999,22 +999,29 @@ pub fn paint_panel(
     };
 
     let (ram_ws, ram_priv) = tab.cached_memory_bytes();
-    let ram_label = if ram_priv > 0 && ram_priv != ram_ws {
+    let ram_used = ram_ws.max(ram_priv);
+    let ram_limit = crate::tab::tab_memory_limit_bytes();
+    let ram_label = if right - left >= 420.0 && ram_priv > 0 && ram_priv != ram_ws {
         format!(
-            "{} ({})",
+            "{} ({}) / {}",
             format_bytes(lang, ram_ws),
-            format_bytes(lang, ram_priv)
+            format_bytes(lang, ram_priv),
+            format_bytes(lang, ram_limit),
         )
     } else {
-        format_bytes(lang, ram_ws)
+        format!(
+            "{} / {}",
+            format_bytes(lang, ram_used),
+            format_bytes(lang, ram_limit),
+        )
     };
     draw_mem_meter(
         p,
         fonts,
         y,
         s.perf_ram_tab,
-        ram_ws,
-        SANDBOX_RAM_LIMIT_BYTES,
+        ram_used,
+        ram_limit,
         &ram_label,
     );
     y += 15.0;

@@ -87,7 +87,7 @@ impl JsRuntime {
             self.step_budget = self.task_budget();
             if let Err(e) = self.call_function(callback, JsVal::Undefined, &[cell.held]) {
                 let text = self.format_console_val(&e, 0);
-                self.console.push(ConsoleEntry {
+                self.push_console_entry(ConsoleEntry {
                     level: LogLevel::Error,
                     text: format!("FinalizationRegistry Error: {text}"),
                 });
