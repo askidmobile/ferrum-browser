@@ -279,14 +279,14 @@ impl JsRuntime {
         let code = r.code.take().unwrap();
         let source = r.source;
         let env = r.env;
-        let previous = self.current_script.take();
+        let saved = self.push_current_script(None);
         let result = if let Some(source) = source {
             self.evaluate_wasm(i, source)
                 .map(|_| self.settle_promise(p, JsVal::Undefined, false))
         } else {
             code.run(self, env, p)
         };
-        self.current_script = previous;
+        self.pop_current_script(saved);
         if let Err(e) = result {
             self.settle_promise(p, e, true)
         }

@@ -184,6 +184,11 @@ pub enum PendingWrittenScript {
     },
 }
 
+pub struct SavedCurrentScript {
+    prev_global: Option<NodeId>,
+    doc_slot: Option<(NodeId, Option<NodeId>)>,
+}
+
 pub struct JsRuntime {
     pub heap: Vec<JsObject>,
     pub envs: Vec<LexEnv>,
@@ -222,6 +227,9 @@ pub struct JsRuntime {
     pub document_base_url: Url,
     pub(crate) created_scripts: std::collections::HashSet<NodeId>,
     pub(crate) force_async_scripts: std::collections::HashSet<NodeId>,
+    pub(crate) script_parser_docs: FxHashMap<NodeId, NodeId>,
+    pub(crate) script_prep_docs: FxHashMap<NodeId, NodeId>,
+    pub(crate) doc_current_scripts: FxHashMap<NodeId, NodeId>,
     pub pending_scripts: Vec<PendingDynamicScript>,
     pub written_scripts: VecDeque<PendingWrittenScript>,
     pub http_client: HttpClient,
@@ -247,7 +255,7 @@ pub struct JsRuntime {
     pub(crate) style_sheets: FxHashMap<NodeId, ObjId>,
     pub(crate) attribute_maps: FxHashMap<NodeId, ObjId>,
     pub(crate) dom_collections: FxHashMap<(NodeId, &'static str), ObjId>,
-    pub(crate) attributes: FxHashMap<(NodeId, String), ObjId>,
+    pub(crate) attributes: FxHashMap<(NodeId, Option<String>, String), ObjId>,
     pub iframe_docs: HashMap<NodeId, NodeId>,
     pub frames: crate::frames::FrameState,
     pub(crate) realms: crate::realms::RealmTable,
@@ -572,6 +580,9 @@ impl JsRuntime {
             base_url,
             created_scripts: Default::default(),
             force_async_scripts: Default::default(),
+            script_parser_docs: fx_hash_map(),
+            script_prep_docs: fx_hash_map(),
+            doc_current_scripts: fx_hash_map(),
             pending_scripts: Vec::new(),
             written_scripts: VecDeque::new(),
             http_client,
@@ -1206,6 +1217,15 @@ impl JsRuntime {
         crate::realms::connected_active_realm(self, frame).is_some()
     }
 
+    /// Returns `true` if `realm` is the main document (`0`), an active in-heap
+    /// child realm, or a live connected same-origin mirror realm.
+    #[inline]
+    pub(crate) fn is_live_context_realm(&self, realm: u16) -> bool {
+        realm == 0
+            || self.realms.is_active(realm)
+            || self.frames.is_live_mirror_realm(self, realm)
+    }
+
     /// Enters `realm` if active (returning the previous realm ID for `leave_realm`).
     pub fn enter_active_realm(&mut self, realm: u16) -> Option<u16> {
         if realm != 0 && !self.realms.is_active(realm) {
@@ -1400,6 +1420,95 @@ impl JsRuntime {
         self.alloc_obj(Some(self.array_proto), ObjectKind::Array(items))
     }
 
+    pub fn alloc_frozen_array(&mut self, items: Vec<JsVal>) -> ObjId {
+        let arr = self.alloc_array(items);
+        let obj = &mut self.heap[arr.0];
+        obj.extensible = false;
+        obj.sealed_elements = true;
+        obj.frozen_elements = true;
+        obj.length_readonly = true;
+        arr
+    }
+
+    pub fn record_script_parser_doc(&mut self, nid: NodeId, doc_id: NodeId) {
+        self.script_parser_docs.insert(nid, doc_id);
+    }
+
+    pub fn clear_script_parser_doc(&mut self, nid: NodeId) {
+        self.script_parser_docs.remove(&nid);
+    }
+
+    pub fn mark_script_unstarted(&mut self, nid: NodeId) {
+        self.created_scripts.insert(nid);
+    }
+
+    pub fn record_script_prepared(&mut self, nid: NodeId) {
+        if let Some(node) = self.doc.nodes.get(nid.0) {
+            self.script_prep_docs.insert(nid, node.owner_doc);
+        }
+    }
+
+    pub fn script_can_execute_in_current_doc(&self, nid: NodeId) -> bool {
+        let Some(node) = self.doc.nodes.get(nid.0) else {
+            return false;
+        };
+        let cur_doc = node.owner_doc;
+        if let Some(&parser_doc) = self.script_parser_docs.get(&nid)
+            && parser_doc != cur_doc
+        {
+            return false;
+        }
+        if let Some(&prep_doc) = self.script_prep_docs.get(&nid)
+            && prep_doc != cur_doc
+        {
+            return false;
+        }
+        true
+    }
+
+    pub fn push_current_script(&mut self, next: Option<NodeId>) -> SavedCurrentScript {
+        let prev_global = std::mem::replace(&mut self.current_script, next);
+        let doc_slot = match next {
+            Some(nid) => {
+                let in_shadow = self.doc.shadow(self.doc.tree_root_id(nid)).is_some();
+                if let Some(node) = self.doc.nodes.get(nid.0) {
+                    let doc_id = node.owner_doc;
+                    let prev_doc = if in_shadow {
+                        self.doc_current_scripts.remove(&doc_id)
+                    } else {
+                        self.doc_current_scripts.insert(doc_id, nid)
+                    };
+                    Some((doc_id, prev_doc))
+                } else {
+                    None
+                }
+            }
+            None => {
+                let doc_id = self.current_doc_root();
+                let prev_doc = self.doc_current_scripts.remove(&doc_id);
+                prev_doc.map(|p| (doc_id, Some(p)))
+            }
+        };
+        SavedCurrentScript {
+            prev_global,
+            doc_slot,
+        }
+    }
+
+    pub fn pop_current_script(&mut self, saved: SavedCurrentScript) {
+        self.current_script = saved.prev_global;
+        if let Some((doc_id, prev_doc)) = saved.doc_slot {
+            match prev_doc {
+                Some(prev_nid) => {
+                    self.doc_current_scripts.insert(doc_id, prev_nid);
+                }
+                None => {
+                    self.doc_current_scripts.remove(&doc_id);
+                }
+            }
+        }
+    }
+
     pub fn alloc_native_fn(&mut self, name: &'static str, func: NativeFn) -> ObjId {
         self.alloc_obj(
             Some(self.function_proto),
@@ -1521,9 +1630,10 @@ impl JsRuntime {
                 visit(*node);
             }
             ObjectKind::Attribute(attr) => {
-                if let Some(node) = attr.0 {
+                if let Some(node) = attr.owner_element {
                     visit(node);
                 }
+                visit(attr.owner_doc);
             }
             ObjectKind::NodeCollection(collection) => collection.trace_nodes(visit),
             ObjectKind::DomRange(index) => {
@@ -1728,6 +1838,17 @@ impl JsRuntime {
         crate::frames::live::trace_functions(&mut self.frames, |id| {
             mark_obj(id, &mut obj_marked, &mut obj_work);
         });
+        for r in self.frames.mirror_realms() {
+            let idx = r as usize;
+            if idx < realm_marked.len() && !realm_marked[idx] {
+                realm_marked[idx] = true;
+                self.realms.trace_realm(
+                    r,
+                    |o| mark_obj(o, &mut obj_marked, &mut obj_work),
+                    |e| mark_env(e, &mut env_marked, &mut env_work),
+                );
+            }
+        }
         for read in &self.reads { mark_obj(read.id, &mut obj_marked, &mut obj_work); }
         for id in self.web_storage.roots() {mark_obj(id,&mut obj_marked,&mut obj_work);}
         self.trace_waiters(|id| mark_obj(id, &mut obj_marked, &mut obj_work));
@@ -1820,7 +1941,7 @@ impl JsRuntime {
         // a separate reference in JS. Treat the owner as their weak key so
         // retaining element.children does not pin unrelated removed trees.
         for (&node, &view) in self.attribute_maps.iter()
-            .chain(self.attributes.iter().map(|((n, _), v)| (n, v)))
+            .chain(self.attributes.iter().map(|((n, _, _), v)| (n, v)))
             .chain(self.dom_collections.iter().map(|((n, _), v)| (n, v)))
         {
             let Some(&owner) = self.dom_wrappers.get(&node) else { continue };
@@ -2359,6 +2480,10 @@ impl JsRuntime {
         let mut slot = PropSlot::data(value);
         slot.enumerable = false;
         self.heap[obj.0].put(key, slot);
+    }
+
+    pub(crate) fn get_hidden(&self, obj: ObjId, key: &str) -> Option<JsVal> {
+        self.heap[obj.0].props.get(key).map(|s| s.value.clone())
     }
 
     pub(crate) fn native_getter(&mut self, proto: ObjId, key: &str, name: &'static str, f: NativeFn) {
@@ -5018,8 +5143,8 @@ impl JsRuntime {
                         }
                     }
                     ObjectKind::Attribute(attr) => {
-                        let (node, name, value) = (attr.0, attr.1.clone(), attr.2.clone());
-                        if let Some(v) = crate::attributes::get_attr(self, node, &name, value, key) {
+                        let attr_snapshot = (**attr).clone();
+                        if let Some(v) = crate::attributes::get_attr(self, &attr_snapshot, key) {
                             return Ok(v);
                         }
                     }
@@ -5324,20 +5449,29 @@ impl JsRuntime {
                 if c.set_value(self, &val) { return Ok(()); }
             }
             ObjectKind::Attribute(attr) if matches!(key, "value" | "nodeValue" | "textContent") => {
-                let (owner, name, _) = *attr;
-                let value = if let Some(node)=owner {
-                    crate::trusted::attribute(self,node,&name,&val)?
-                }else{self.checked_text(&val)?.to_string()};
+                let mut data = *attr;
+                let local = data.local_name().to_owned();
+                let value = if let Some(node) = data.owner_element {
+                    crate::trusted::attribute(self, node, &local, &val)?
+                } else {
+                    self.checked_text(&val)?.to_string()
+                };
                 // A default policy or string conversion may detach or move the attribute.
-                if !matches!(&self.heap[obj_id.0].kind,ObjectKind::Attribute(now) if now.0==owner){
+                if !matches!(&self.heap[obj_id.0].kind, ObjectKind::Attribute(now) if now.owner_element == data.owner_element) {
                     return Err(self.throw_str("TypeError: attribute owner changed"));
                 }
-                if let Some(node) = owner {
-                    self.doc.set_attribute(node, &name, &value);
+                if let Some(node) = data.owner_element {
+                    self.doc.set_attribute_ns(
+                        node,
+                        data.namespace_uri.as_deref(),
+                        &data.name,
+                        &value,
+                    );
                     self.reset_canvas_buffers();
                     self.dom_mutated = true;
                 }
-                self.heap[obj_id.0].kind = ObjectKind::Attribute(Box::new((owner, name, value)));
+                data.value = value;
+                self.heap[obj_id.0].kind = ObjectKind::Attribute(Box::new(data));
                 return Ok(());
             }
             ObjectKind::DomNode(nid) => {

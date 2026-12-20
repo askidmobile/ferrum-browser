@@ -49,124 +49,6 @@ fn xml_decl_charset(bytes: &[u8]) -> Option<String> {
     (!enc.is_empty()).then(|| format!("application/xml; charset={enc}"))
 }
 
-/// Basic XML well-formedness check: requires a single balanced root element
-/// and properly terminated comments/PI/CDATA sections.
-fn is_well_formed_xml(src: &str) -> bool {
-    let bytes = src.as_bytes();
-    let mut i = 0usize;
-    let mut stack: Vec<&str> = Vec::new();
-    let mut root_count = 0usize;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'<' {
-                i += 1;
-            }
-            if stack.is_empty()
-                && bytes[start..i]
-                    .iter()
-                    .any(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-            {
-                return false;
-            }
-            continue;
-        }
-        if src[i..].starts_with("<!--") {
-            let Some(end) = src[i + 4..].find("-->") else {
-                return false;
-            };
-            i += 4 + end + 3;
-            continue;
-        }
-        if src[i..].starts_with("<![CDATA[") {
-            if stack.is_empty() {
-                return false;
-            }
-            let Some(end) = src[i + 9..].find("]]>") else {
-                return false;
-            };
-            i += 9 + end + 3;
-            continue;
-        }
-        if src[i..].starts_with("<?") {
-            let Some(end) = src[i + 2..].find("?>") else {
-                return false;
-            };
-            i += 2 + end + 2;
-            continue;
-        }
-        if src[i..].starts_with("<!DOCTYPE") || src[i..].starts_with("<!doctype") {
-            let Some(end) = src[i + 9..].find('>') else {
-                return false;
-            };
-            i += 9 + end + 1;
-            continue;
-        }
-        if src[i..].starts_with("</") {
-            let start = i + 2;
-            let Some(rel_end) = src[start..].find('>') else {
-                return false;
-            };
-            let name = src[start..start + rel_end].trim();
-            if name.is_empty() || stack.pop() != Some(name) {
-                return false;
-            }
-            i = start + rel_end + 1;
-            continue;
-        }
-        // Start or self-closing tag
-        let start = i + 1;
-        let mut j = start;
-        while j < bytes.len()
-            && !matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')
-        {
-            j += 1;
-        }
-        let name = &src[start..j];
-        if name.is_empty()
-            || !name
-                .as_bytes()
-                .first()
-                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b':' || *b >= 0x80)
-        {
-            return false;
-        }
-        // Scan to closing '>' respecting quoted attribute values
-        let mut quote = 0u8;
-        let mut k = j;
-        while k < bytes.len() {
-            let b = bytes[k];
-            if quote != 0 {
-                if b == quote {
-                    quote = 0;
-                }
-            } else if b == b'"' || b == b'\'' {
-                quote = b;
-            } else if b == b'<' {
-                return false;
-            } else if b == b'>' {
-                break;
-            }
-            k += 1;
-        }
-        if k >= bytes.len() || quote != 0 {
-            return false;
-        }
-        let self_closing = k > start && bytes[k - 1] == b'/';
-        if stack.is_empty() {
-            root_count += 1;
-            if root_count > 1 {
-                return false;
-            }
-        }
-        if !self_closing {
-            stack.push(name);
-        }
-        i = k + 1;
-    }
-    root_count == 1 && stack.is_empty()
-}
-
 fn parse_document(rt: &mut JsRuntime, o: ObjId, allow_html: bool) -> JsVal {
     let x = &rt.requests.xhr[&o];
     if x.ready != 4 || x.response.status == 0 {
@@ -189,6 +71,12 @@ fn parse_document(rt: &mut JsRuntime, o: ObjId, allow_html: bool) -> JsVal {
     }
     let raw_bytes = rt.requests.xhr[&o].response.data.clone();
     let orig_mime = rt.requests.xhr[&o].response.mime.clone();
+    let resp_url = rt.requests.xhr[&o].response.url.clone();
+    let doc_url = if resp_url.is_empty() {
+        String::from("about:blank")
+    } else {
+        resp_url
+    };
     let xml_hint = if is_xml {
         xml_decl_charset(&raw_bytes)
     } else {
@@ -202,14 +90,35 @@ fn parse_document(rt: &mut JsRuntime, o: ObjId, allow_html: bool) -> JsVal {
     } else {
         charset::decode_response_text(&raw_bytes, &eff_mime, &orig_mime, false)
     };
-    if is_xml && !is_well_formed_xml(&text) {
-        rt.requests.xhr.get_mut(&o).unwrap().response.document = Some(JsVal::Null);
-        return JsVal::Null;
-    }
-    let parsed = ferrum_html::parser::parse_inert_html(&text);
+    let parsed = if is_xml {
+        let Ok(xml_doc) = ferrum_html::parse_xml_strict(text.as_bytes()) else {
+            rt.requests.xhr.get_mut(&o).unwrap().response.document = Some(JsVal::Null);
+            return JsVal::Null;
+        };
+        xml_doc
+    } else {
+        ferrum_html::parser::parse_inert_html(&text)
+    };
     let sub_doc = rt.doc.alloc_node(NodeKind::Document);
+    let content_type = if essence.is_empty() {
+        "application/xml"
+    } else {
+        essence.as_str()
+    };
+    rt.doc.set_doc_meta(
+        sub_doc,
+        content_type,
+        &doc_url,
+        !is_xml,
+        if is_xml {
+            ferrum_html::DocWrapperKind::PlainDocument
+        } else {
+            ferrum_html::DocWrapperKind::HtmlDocument
+        },
+    );
     for c in parsed.children(parsed.root()) {
         let imp = rt.doc.import_subtree(&parsed, c);
+        rt.doc.set_subtree_owner_doc(imp, sub_doc);
         rt.doc.append_child(sub_doc, imp);
     }
     let wrapped = wrap_sub_document(rt, sub_doc);

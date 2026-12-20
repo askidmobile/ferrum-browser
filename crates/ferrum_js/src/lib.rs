@@ -77,7 +77,10 @@ pub use vm::{
     JsRuntime, JsTickTelemetry, LONG_TASK_RING_CAP, LONG_TASK_THRESHOLD_US, LongTaskRecord,
     PerfStage, SLOW_FRAME_THRESHOLD_US, uses_native_vm,
 };
-pub use web_apis::{dispatch_dom_event, wrap_dom_node, DomEventInit};
+pub use web_apis::{
+    DomEventInit, ScriptBlockKind, classify_script_element, dispatch_dom_event,
+    is_js_mime_essence_exact, script_source_attr, wrap_dom_node,
+};
 
 /// Active execution backend for compiled numeric-loop bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

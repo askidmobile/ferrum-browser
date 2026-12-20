@@ -68,7 +68,7 @@ impl Document {
 #[derive(Clone, Debug)]
 pub enum Reaction {
     Connection(NodeId, bool),
-    Attribute(NodeId, String, Option<String>, Option<String>),
+    Attribute(NodeId, String, Option<String>, Option<String>, Option<String>),
     Adopted(NodeId, NodeId, NodeId),
 }
 impl Document {
@@ -222,23 +222,46 @@ impl Document {
         }
     }
     pub(crate) fn component_attribute(&mut self, node: NodeId, name: &str, next: Option<&str>) {
+        if !self.components.observed.contains_key(&node) {
+            return;
+        }
+        let found = self.as_element(node).and_then(|el| {
+            let idx = el.find_attr_by_qname(name, false)?;
+            Some((
+                el.attr_namespace(idx).map(str::to_owned),
+                el.attr_local_name(idx).unwrap_or(name).to_owned(),
+                el.attributes[idx].1.clone(),
+            ))
+        });
+        if let Some((ns, local, old_val)) = found {
+            self.component_attribute_ns(node, ns.as_deref(), &local, Some(&old_val), next);
+        } else {
+            let local = name.to_ascii_lowercase();
+            self.component_attribute_ns(node, None, &local, None, next);
+        }
+    }
+
+    pub(crate) fn component_attribute_ns(
+        &mut self,
+        node: NodeId,
+        ns: Option<&str>,
+        local_name: &str,
+        old: Option<&str>,
+        next: Option<&str>,
+    ) {
         let Some(watch) = self.components.observed.get(&node) else {
             return;
         };
-        if watch.is_empty() {
+        if watch.is_empty() || !watch.contains(local_name) {
             return;
         }
-        let name = name.to_ascii_lowercase();
-        if !watch.contains(&name) {
-            return;
-        }
-        let old = self.get_attribute(node, &name);
         if old.is_some() || next.is_some() {
             self.components.changes.push(Reaction::Attribute(
                 node,
-                name,
-                old,
+                local_name.to_owned(),
+                old.map(str::to_owned),
                 next.map(str::to_owned),
+                ns.map(str::to_owned),
             ));
         }
     }

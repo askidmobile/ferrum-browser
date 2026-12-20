@@ -70,6 +70,7 @@ struct Entry {
     error: Option<JsVal>,
     transfer_id: u64,
     queued_at: Instant,
+    fetch_failed: bool,
 }
 #[derive(Clone, Copy)]
 enum Target {
@@ -328,6 +329,7 @@ impl ModuleMap {
             if e.error.take().is_some() {
                 reclaimed = true;
             }
+            e.fetch_failed = false;
             if !self.free_slots.contains(&id) {
                 self.free_slots.push(id);
             }
@@ -421,6 +423,7 @@ impl ModuleMap {
             error: None,
             transfer_id,
             queued_at,
+            fetch_failed: false,
         };
         let id = if let Some(slot) = self.free_slots.pop() {
             self.entries[slot] = entry;
@@ -826,6 +829,27 @@ impl JsRuntime {
             text: format!("Module error: {reason}"),
         });
     }
+    fn module_graph_fetch_failed(&self, root: usize) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(i) = stack.pop() {
+            if !seen.insert(i) {
+                continue;
+            }
+            let entry = &self.modules.entries[i];
+            if entry.fetch_failed {
+                return true;
+            }
+            if let Some(r) = &entry.record {
+                for (&child, req) in r.dependencies.iter().zip(&r.program.requests) {
+                    if req.2 != Phase::Source || self.modules.entries[child].fetch_failed {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        false
+    }
     fn finish_module(&mut self, target: Target, id: usize) -> bool {
         let realm = self.modules.entries[id].realm;
         if realm != 0 && (!self.realms.is_active(realm) || !self.realms.scripts_allowed(realm)) {
@@ -837,9 +861,31 @@ impl JsRuntime {
             move |_| format!("module: {mod_label}"),
             |rt| {
                 rt.with_realm(realm, |rt| {
+                    if let Target::Script(nid) = target {
+                        let graph_ready = match rt.loaded_graph(id) {
+                            Ok(Some(_)) => true,
+                            Ok(None) => false,
+                            Err(_) => true,
+                        };
+                        if !graph_ready {
+                            return false;
+                        }
+                        let already_evaluating = rt.modules.entries[id]
+                            .record
+                            .as_ref()
+                            .is_some_and(|r| r.evaluation.is_some());
+                        if !already_evaluating && !rt.script_can_execute_in_current_doc(nid) {
+                            return true;
+                        }
+                    }
                     let result = match target {
                         Target::Promise(_, phase) => rt.module_phase(id, phase),
-                        Target::Script(_) => rt.evaluate_module(id),
+                        Target::Script(_) => {
+                            let saved = rt.push_current_script(None);
+                            let res = rt.evaluate_module(id);
+                            rt.pop_current_script(saved);
+                            res
+                        }
                     };
                     if matches!(&result, Ok(None)) {
                         return false;
@@ -857,24 +903,34 @@ impl JsRuntime {
                             _ => {}
                         },
                         Target::Script(nid) => {
-                            let external = rt.doc.get_attribute(nid, "src").is_some();
-                            let name = if let Err(e) = result {
-                                let message = rt.format_console_val(&e, 0);
-                                rt.module_error(message);
-                                "error"
-                            } else if external {
-                                "load"
-                            } else {
-                                return true;
+                            let external = rt
+                                .doc
+                                .as_element(nid)
+                                .and_then(crate::web_apis::script_source_attr)
+                                .is_some();
+                            let fetch_failed = rt.module_graph_fetch_failed(id);
+                            let event_name = match result {
+                                Err(e) if fetch_failed => {
+                                    let message = rt.format_console_val(&e, 0);
+                                    rt.module_error(message);
+                                    Some("error")
+                                }
+                                Err(e) => {
+                                    rt.report_exception(e);
+                                    external.then_some("load")
+                                }
+                                Ok(_) => external.then_some("load"),
                             };
-                            crate::dispatch_dom_event(
-                                rt,
-                                Some(nid),
-                                crate::DomEventInit {
-                                    event_type: name.into(),
-                                    ..Default::default()
-                                },
-                            );
+                            if let Some(name) = event_name {
+                                crate::dispatch_dom_event(
+                                    rt,
+                                    Some(nid),
+                                    crate::DomEventInit {
+                                        event_type: name.into(),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
                         }
                     }
                     rt.drain_microtasks_reclaiming();
@@ -917,6 +973,7 @@ impl JsRuntime {
         defer: bool,
         parser_inserted: bool,
     ) -> bool {
+        self.record_script_prepared(nid);
         let realm = self.realms.current;
         let options = Options {
             kind: ModuleType::JavaScript,
@@ -1165,9 +1222,13 @@ impl JsRuntime {
                     rt.record_resource(&initial, response, "script");
                 }
                 let evaluated = result
-                    .map_err(|e| rt.throw_str(format!("TypeError: {e}")))
+                    .map_err(|e| {
+                        rt.modules.entries[id].fetch_failed = true;
+                        rt.throw_str(format!("TypeError: {e}"))
+                    })
                     .and_then(|r| {
                         if !(200..300).contains(&r.status) {
+                            rt.modules.entries[id].fetch_failed = true;
                             return Err(rt.throw_str(format!(
                                 "TypeError: HTTP {} while loading a module",
                                 r.status

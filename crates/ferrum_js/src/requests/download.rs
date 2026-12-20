@@ -98,7 +98,7 @@ pub(super) fn drain(rt: &mut JsRuntime, id: u64) -> bool {
     };
     let realm = p.realm;
     if p.xhr {
-        if realm != 0 && !rt.realms.is_active(realm) {
+        if !rt.is_live_context_realm(realm) {
             return false;
         }
         let mut changed = false;

@@ -11,7 +11,10 @@ pub mod parser;
 pub mod tokenizer;
 pub mod xml;
 
-pub use dom::{is_void_element, CanvasSurface, Document, ElementData, Namespace, Node, NodeId, NodeKind};
+pub use dom::{
+    is_void_element, CanvasSurface, DocNodeMeta, DocWrapperKind, Document, ElementData, Namespace,
+    Node, NodeId, NodeKind,
+};
 pub use parser::{parse_fragment, parse_html};
 pub use xml::parse_xml_strict;
 

@@ -24,7 +24,10 @@ pub struct Children {
 }
 #[derive(Clone, Debug)]
 pub enum Change {
-    Attribute(String),
+    Attribute {
+        local_name: String,
+        namespace: Option<String>,
+    },
     Data,
     ChildList(Children),
 }
@@ -186,12 +189,14 @@ impl Observers {
             }
             let keep_old = match &change {
                 Change::Data if opts.character_data => opts.character_data_old_value,
-                Change::Attribute(name)
-                    if opts.attributes
-                        && opts
-                            .filter
-                            .as_ref()
-                            .is_none_or(|names| names.contains(name)) =>
+                Change::Attribute {
+                    local_name,
+                    namespace,
+                } if opts.attributes
+                    && opts
+                        .filter
+                        .as_ref()
+                        .is_none_or(|names| namespace.is_none() && names.contains(local_name)) =>
                 {
                     opts.attribute_old_value
                 }
@@ -222,7 +227,10 @@ impl Observers {
             Change::ChildList(kids) => {
                 (kids.removed.len() + kids.added.len()) * std::mem::size_of::<NodeId>()
             }
-            Change::Attribute(s) => s.len(),
+            Change::Attribute {
+                local_name,
+                namespace,
+            } => local_name.len() + namespace.as_ref().map_or(0, String::len),
             _ => 0,
         } + if interested.iter().any(|&(_, old)| old) {
             old.map_or(0, str::len)
@@ -327,20 +335,59 @@ impl Document {
         if self.mutations.subscriptions.is_empty() {
             return;
         }
+        let html_doc = self.is_html_doc(self.nodes[target.0].owner_doc);
         if let Some(el) = self.as_element(target) {
-            let old = el.get_attr(name);
-            if removing && old.is_none() {
-                return;
-            }
-            let name = if el.namespace == crate::Namespace::Html {
-                name.to_ascii_lowercase()
+            let html_lower = el.namespace_uri.as_deref() == Some("http://www.w3.org/1999/xhtml")
+                && html_doc;
+            let lookup = if html_lower {
+                std::borrow::Cow::Owned(name.to_ascii_lowercase())
             } else {
-                name.to_owned()
+                std::borrow::Cow::Borrowed(name)
             };
-            let old = old.map(str::to_owned);
-            self.mutations
-                .push(&self.nodes, target, Change::Attribute(name), old.as_deref());
+            let idx = el.find_attr_by_qname(&lookup, false);
+            let (local_name, namespace, old) = if let Some(i) = idx {
+                (
+                    el.attr_local_name(i).unwrap_or(&lookup).to_owned(),
+                    el.attr_namespace(i).map(str::to_owned),
+                    Some(el.attributes[i].1.to_owned()),
+                )
+            } else {
+                if removing {
+                    return;
+                }
+                (lookup.into_owned(), None, None)
+            };
+            self.mutations.push(
+                &self.nodes,
+                target,
+                Change::Attribute {
+                    local_name,
+                    namespace,
+                },
+                old.as_deref(),
+            );
         }
+    }
+
+    pub(crate) fn attribute_ns_record(
+        &mut self,
+        target: NodeId,
+        namespace: Option<&str>,
+        local_name: &str,
+        old_value: Option<&str>,
+    ) {
+        if self.mutations.subscriptions.is_empty() {
+            return;
+        }
+        self.mutations.push(
+            &self.nodes,
+            target,
+            Change::Attribute {
+                local_name: local_name.to_owned(),
+                namespace: namespace.map(str::to_owned),
+            },
+            old_value,
+        );
     }
     pub fn set_character_data(&mut self, id: NodeId, value: String) {
         if let NodeKind::Text(old) = &self.nodes[id.0].kind && *old != value {
