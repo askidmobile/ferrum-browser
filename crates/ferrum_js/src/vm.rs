@@ -46,6 +46,11 @@ pub use json::json_parse_str;
 pub(crate) use json::stringify as json_stringify;
 mod modules;
 pub use modules::javascript_mime;
+pub mod perf;
+pub use perf::{
+    JsTickTelemetry, LONG_TASK_RING_CAP, LONG_TASK_THRESHOLD_US, LongTaskRecord, PerfStage,
+    SLOW_FRAME_THRESHOLD_US,
+};
 
 pub const TASK_STEP_BUDGET: usize = 1_500_000_000;
 /// Dedicated workers run on their own OS thread and are terminated through
@@ -92,6 +97,7 @@ pub struct FrameLoadResult {
     pub status: u16,
     pub content_type: String,
     pub body: Vec<u8>,
+    pub transfer: Option<crate::requests::Transfer>,
 }
 
 #[derive(Clone)]
@@ -238,6 +244,8 @@ pub struct JsRuntime {
     pub frame_rx: std::sync::mpsc::Receiver<FrameLoadResult>,
     pub loaded_frame_urls: HashMap<NodeId, String>,
     pub pending_frame_count: usize,
+    pub(crate) in_flight_frames: HashMap<NodeId, crate::requests::Transfer>,
+    pub(crate) frame_activity_gen: u64,
     pub current_script: Option<NodeId>,
     pub(crate) write_cursors: HashMap<NodeId, NodeId>,
     reporting_error: bool,
@@ -364,6 +372,7 @@ pub struct JsRuntime {
     /// Weak references guard against pointer reuse after a dynamic script is dropped.
     annex_b_functions: HashMap<usize, (std::sync::Weak<FunctionAst>, bool)>,
     pub(crate) dom_version: u64,
+    pub(crate) perf: perf::JsPerfTracker,
 }
 
 const NO_CACHE_INDEX: u16 = u16::MAX;
@@ -582,6 +591,8 @@ impl JsRuntime {
             frame_rx,
             loaded_frame_urls: HashMap::new(),
             pending_frame_count: 0,
+            in_flight_frames: HashMap::new(),
+            frame_activity_gen: 0,
             current_script: None,
             write_cursors: HashMap::new(),
             reporting_error: false,
@@ -689,6 +700,7 @@ impl JsRuntime {
             ident_cache: IdentCache::new(),
             annex_b_functions: HashMap::new(),
             dom_version: 0,
+            perf: perf::JsPerfTracker::default(),
             rng_state: 0x9E37_79B9_7F4A_7C15
                 ^ (SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1242,6 +1254,30 @@ impl JsRuntime {
         self.realms.active_child_count()
     }
 
+    /// Number of live dedicated Web Workers owned by this runtime.
+    pub fn active_worker_count(&self) -> usize {
+        self.workers.live_count()
+    }
+
+    pub(crate) fn collect_active_frame_transfers(&self, out: &mut Vec<crate::requests::Transfer>) {
+        out.extend(self.in_flight_frames.values().cloned());
+    }
+
+    pub(crate) fn active_frame_transfer_count(&self) -> usize {
+        self.in_flight_frames.len()
+    }
+
+    pub(crate) fn cancel_in_flight_frame_transfers(&mut self) {
+        if self.in_flight_frames.is_empty() {
+            return;
+        }
+        for (_, t) in self.in_flight_frames.drain() {
+            let start = t.started_at;
+            self.transfers.push(t.cancel(start));
+        }
+        self.frame_activity_gen = self.frame_activity_gen.wrapping_add(1);
+    }
+
     /// Returns the primary BCP-47 locale tag for `navigator.language` and
     /// ECMA-402 `Intl` defaults (falling back to `"en-US"` if empty).
     pub fn default_locale(&self) -> &str {
@@ -1482,6 +1518,19 @@ impl JsRuntime {
         if self.call_depth > 0 {
             return;
         }
+        self.with_perf_stage(
+            PerfStage::JsGc,
+            |rt| {
+                format!(
+                    "GC ({} objs)",
+                    rt.heap.len().saturating_sub(rt.free_objs.len())
+                )
+            },
+            Self::collect_garbage_inner,
+        );
+    }
+
+    fn collect_garbage_inner(&mut self) {
         let sample = ferrum_media::trace_start().map(|_| (Instant::now(), self.gc_live_counts()));
         // Identifier cache entries hold raw JsVal snapshots; dropping them
         // avoids keeping freed/reused heap slots reachable across a sweep.
@@ -2803,7 +2852,15 @@ impl JsRuntime {
     }
 
     fn run_parsed(&mut self, stmts: &[JsStmt], budget: usize) -> Result<JsVal, JsVal> {
-        self.with_canvas_batch(|rt| rt.run_parsed_inner(stmts, budget))
+        if self.call_depth == 0 {
+            self.with_perf_stage(
+                PerfStage::JsEval,
+                Self::current_script_perf_detail,
+                |rt| rt.with_canvas_batch(|rt| rt.run_parsed_inner(stmts, budget)),
+            )
+        } else {
+            self.with_canvas_batch(|rt| rt.run_parsed_inner(stmts, budget))
+        }
     }
 
     fn run_parsed_inner(&mut self, stmts: &[JsStmt], budget: usize) -> Result<JsVal, JsVal> {
@@ -3383,6 +3440,45 @@ impl JsRuntime {
         if self.call_depth != 0 || self.draining {
             return;
         }
+        let has_work = !self.microtasks.is_empty()
+            || self.doc.mutations.busy()
+            || crate::frames::live::any_child_microtasks_pending(self);
+        if has_work {
+            self.with_perf_stage(
+                PerfStage::JsMicrotasksObs,
+                |_| String::from("Microtasks / MutationObserver"),
+                |rt| {
+                    rt.checkpoint_budgeted_inner(
+                        limit,
+                        remaining,
+                        jobs_left,
+                        time_budget_ms,
+                        ran_any,
+                        allow_gc,
+                    );
+                },
+            );
+        } else {
+            self.checkpoint_budgeted_inner(
+                limit,
+                remaining,
+                jobs_left,
+                time_budget_ms,
+                ran_any,
+                allow_gc,
+            );
+        }
+    }
+
+    fn checkpoint_budgeted_inner(
+        &mut self,
+        limit: usize,
+        remaining: &mut usize,
+        jobs_left: &mut usize,
+        time_budget_ms: &mut f64,
+        ran_any: &mut bool,
+        allow_gc: bool,
+    ) {
         self.draining = true;
         let outer = self.step_budget;
         if !self.microtasks.is_empty() || self.doc.mutations.busy() {

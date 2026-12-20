@@ -2,6 +2,7 @@
 //! worker. All DOM events, promises and video callbacks stay on this VM.
 use crate::{
     JsRuntime,
+    requests::{Transfer, TransferKind, TransferState, next_net_request_id},
     value::{ConsoleEntry, JsVal, LogLevel, ObjId, ObjectKind, PromiseState},
     web_apis::{
         DomEventInit, dispatch_dom_event, is_connected_to_main_doc, throw_dom_exception,
@@ -13,6 +14,7 @@ use ferrum_media::{Player, Snapshot, Source, can_play_type};
 use ferrum_net::{Credentials, HttpRequest, ResourceKind, ResourcePolicy, Url};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::Instant;
 
 mod mse;
 
@@ -87,6 +89,7 @@ struct Element {
     last_audio_error: Option<String>,
     cached_rgba_serial: u64,
     cached_rgba: Option<Arc<[u8]>>,
+    net_transfer: Option<Transfer>,
 }
 impl Default for Element {
     fn default() -> Self {
@@ -121,6 +124,7 @@ impl Default for Element {
             last_audio_error: None,
             cached_rgba_serial: 0,
             cached_rgba: None,
+            net_transfer: None,
         }
     }
 }
@@ -203,6 +207,7 @@ pub(crate) struct State {
     next_callback: u32,
     activated: bool,
     generation: u64,
+    activity_gen: u64,
 }
 impl State {
     pub fn busy(&self) -> bool {
@@ -856,6 +861,11 @@ fn reset(rt: &mut JsRuntime, id: NodeId, cause: &'static str) {
     mse::detach(rt, id);
     settle(rt, id, Some("AbortError"));
     let e = rt.media.items.entry(id).or_default();
+    if let Some(t) = e.net_transfer.take() {
+        let start = t.started_at;
+        rt.transfers.push(t.cancel(start));
+        rt.media.activity_gen = rt.media.activity_gen.wrapping_add(1);
+    }
     let notify = e.snap.ready || e.awaiting;
     e.paused_by_user = false;
     e.want_play = false;
@@ -998,6 +1008,16 @@ fn fail(rt: &mut JsRuntime, id: NodeId, code: u32, message: &str) {
     rt.set_prop_raw(error, "code", num(code));
     rt.set_prop_raw(error, "message", JsVal::str(message));
     let e = rt.media.items.entry(id).or_default();
+    if let Some(t) = e.net_transfer.take() {
+        let start = t.started_at;
+        let finished = if code == 1 {
+            t.cancel(start)
+        } else {
+            t.finish(&Err(message.to_owned()), start)
+        };
+        rt.transfers.push(finished);
+        rt.media.activity_gen = rt.media.activity_gen.wrapping_add(1);
+    }
     e.error = Some(error);
     e.awaiting = false;
     e.want_play = false;
@@ -1029,7 +1049,7 @@ fn open(
     id: NodeId,
     src: &str,
     object: Option<ObjId>,
-) -> Result<Player, String> {
+) -> Result<(Player, Option<Transfer>), String> {
     let url = Url::parse_web(src, Some(rt.node_base_url(id)))?;
     if let Some(object) = object.or_else(|| rt.media.urls.get(src).map(|&(_, id)| id)) {
         if rt
@@ -1040,10 +1060,10 @@ fn open(
             return Err("Blocked media URL".into());
         }
         if rt.media.mse.owns(object) {
-            return mse::attach(rt, object, id);
+            return mse::attach(rt, object, id).map(|p| (p, None));
         }
         let blob = crate::blob::read(rt, &JsVal::Object(object)).ok_or("Invalid media source")?;
-        return Player::open(Source::Memory(Arc::from(blob.bytes())));
+        return Player::open(Source::Memory(Arc::from(blob.bytes()))).map(|p| (p, None));
     }
     if !matches!(url.scheme.as_str(), "https" | "http" | "data" | "file") {
         return Err("Unavailable URL".into());
@@ -1058,7 +1078,26 @@ fn open(
         }
     });
     request.resource = Some(policy);
-    Player::open(Source::network(rt.http_client.clone(), request))
+    let net_transfer = matches!(request.url.scheme.as_str(), "http" | "https" | "file").then(|| {
+        Transfer::with_id_and_kind(
+            next_net_request_id(),
+            &request,
+            TransferKind::Media,
+            TransferState::Pending,
+            Instant::now(),
+        )
+    });
+    match Player::open(Source::network(rt.http_client.clone(), request)) {
+        Ok(player) => Ok((player, net_transfer)),
+        Err(err) => {
+            if let Some(t) = net_transfer {
+                let start = t.started_at;
+                rt.transfers.push(t.finish(&Err(err.clone()), start));
+                rt.media.activity_gen = rt.media.activity_gen.wrapping_add(1);
+            }
+            Err(err)
+        }
+    }
 }
 fn select(rt: &mut JsRuntime, id: NodeId, attached: bool) {
     let object = rt.media.items.get(&id).and_then(|e| e.object);
@@ -1118,8 +1157,8 @@ fn select(rt: &mut JsRuntime, id: NodeId, attached: bool) {
     e.awaiting = true;
     let automatic = autoplay && !e.paused_by_user;
     rt.media.post(id, "loadstart");
-    let player = match open(rt, id, &src, object) {
-        Ok(player) => player,
+    let (player, net_transfer) = match open(rt, id, &src, object) {
+        Ok(pair) => pair,
         Err(detail) => {
             let msg = sanitize_media_error(&detail, "Unsupported media source", false);
             fail(rt, id, 4, &msg);
@@ -1146,7 +1185,12 @@ fn select(rt: &mut JsRuntime, id: NodeId, attached: bool) {
         }
         player.play();
     }
-    rt.media.items.get_mut(&id).unwrap().player = Some(player);
+    let item = rt.media.items.get_mut(&id).unwrap();
+    item.player = Some(player);
+    if net_transfer.is_some() {
+        item.net_transfer = net_transfer;
+        rt.media.activity_gen = rt.media.activity_gen.wrapping_add(1);
+    }
     trace_element(rt, id, "player_open", "select");
 }
 
@@ -1180,6 +1224,45 @@ fn present(rt: &mut JsRuntime, id: NodeId, now: f64) -> bool {
             let msg = sanitize_media_error(detail, "Could not load or decode media", tainted);
             fail(rt, id, if ready { 3 } else { 4 }, &msg);
             return true;
+        }
+        if let Some(t) = e.net_transfer.as_mut() {
+            let prev_bytes = t.size_bytes;
+            let prev_state = t.state;
+            t.duration_ms = t.started_at.elapsed().as_millis() as u64;
+            t.status = next.net_status;
+            t.from_cache = next.net_from_cache;
+            if next.net_bytes > 0 {
+                t.size_bytes = next.net_bytes as usize;
+                t.encoded_body_size = next.net_bytes as usize;
+                t.transfer_size = if next.net_from_cache {
+                    0
+                } else {
+                    next.net_bytes as usize
+                };
+            }
+            if !next.net_content_type.is_empty() {
+                t.content_type.clone_from(&next.net_content_type);
+            }
+            if !next.net_final_url.is_empty() {
+                t.url.clone_from(&next.net_final_url);
+            }
+            if next.ready {
+                if next.net_complete {
+                    let mut done = e.net_transfer.take().unwrap();
+                    done.state = if next.origin_tainted && next.net_status == 0 {
+                        TransferState::Opaque
+                    } else {
+                        TransferState::Done
+                    };
+                    rt.transfers.push(done);
+                    rt.media.activity_gen = rt.media.activity_gen.wrapping_add(1);
+                } else {
+                    t.state = TransferState::Streaming;
+                    if prev_state != TransferState::Streaming || prev_bytes != t.size_bytes {
+                        rt.media.activity_gen = rt.media.activity_gen.wrapping_add(1);
+                    }
+                }
+            }
         }
         if next.audio_error != e.last_audio_error {
             e.last_audio_error = next.audio_error.clone();
@@ -1608,6 +1691,56 @@ impl JsRuntime {
         self.begin_task();
         self.view.begin_tick();
         self.with_canvas_batch(tick)
+    }
+
+    pub(crate) fn collect_active_media_transfers(&self, out: &mut Vec<Transfer>) {
+        for e in self.media.items.values() {
+            if let Some(t) = &e.net_transfer {
+                out.push(t.clone());
+            }
+        }
+    }
+
+    pub(crate) fn active_media_transfer_count(&self) -> usize {
+        self.media
+            .items
+            .values()
+            .filter(|e| e.net_transfer.is_some())
+            .count()
+    }
+
+    pub(crate) fn media_activity_gen(&self) -> u64 {
+        self.media.activity_gen
+    }
+
+    pub(crate) fn cancel_pending_media_transfers(&mut self) {
+        let mut any = false;
+        for e in self.media.items.values_mut() {
+            if let Some(t) = e.net_transfer.take() {
+                let start = t.started_at;
+                self.transfers.push(t.cancel(start));
+                any = true;
+            }
+        }
+        if any {
+            self.media.activity_gen = self.media.activity_gen.wrapping_add(1);
+        }
+    }
+
+    /// Total MSE SourceBuffer + decoded fallback RGBA bytes retained by media elements.
+    pub fn retained_media_bytes(&self) -> u64 {
+        let mut total = self.media.mse.retained_bytes() as u64;
+        for e in self.media.items.values() {
+            if let Some(rgba) = &e.cached_rgba {
+                total = total.saturating_add(rgba.len() as u64);
+            }
+        }
+        for s in self.doc.media_surfaces.values() {
+            if let Some(rgba) = &s.rgba {
+                total = total.saturating_add(rgba.len() as u64);
+            }
+        }
+        total
     }
 }
 

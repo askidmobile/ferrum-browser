@@ -22,6 +22,8 @@ pub(super) struct Init {
     pub isolated: bool,
     pub languages: Vec<String>,
     pub source: String,
+    pub transfer_id: u64,
+    pub started_at: Instant,
     failure: Option<String>,
 }
 fn option(
@@ -116,6 +118,12 @@ impl Init {
                 Err(e) => failure = Some(e),
             }
         }
+        let started_at = Instant::now();
+        let transfer_id = if target.scheme == "blob" || failure.is_some() {
+            0
+        } else {
+            next_net_request_id()
+        };
         Ok(Self {
             url: target,
             module,
@@ -135,16 +143,23 @@ impl Init {
             isolated: rt.workers.isolated,
             languages: rt.languages.clone(),
             source: text,
+            transfer_id,
+            started_at,
             failure,
         })
     }
-    pub fn load(mut self) -> Result<Self, String> {
+    pub fn load(mut self) -> Result<(Self, Option<Transfer>), (String, Option<Transfer>)> {
         if let Some(error) = self.failure.take() {
-            return Err(error);
+            let t = (self.url.scheme != "blob").then(|| {
+                let req = HttpRequest::subresource_get(self.url.clone(), &self.origin);
+                Transfer::with_kind(&req, TransferKind::Worker, self.started_at)
+                    .finish(&Err(error.clone()), self.started_at)
+            });
+            return Err((error, t));
         }
         if self.url.scheme == "blob" {
-            self.origin = Url::parse(&self.origin.origin())?;
-            return Ok(self);
+            self.origin = Url::parse(&self.origin.origin()).map_err(|e| (e.to_string(), None))?;
+            return Ok((self, None));
         }
         let mut request = HttpRequest::subresource_get(self.url.clone(), &self.origin);
         let mut policy = ResourcePolicy::new(ResourceKind::Worker, self.policy.take());
@@ -154,29 +169,56 @@ impl Init {
             Credentials::SameOrigin
         });
         request.resource = Some(policy);
-        let response = self
-            .http
-            .send(request)
-            .map_err(|_| "Worker script load failed")?;
+        let tid = if self.transfer_id != 0 {
+            self.transfer_id
+        } else {
+            next_net_request_id()
+        };
+        let transfer = Transfer::with_id_and_kind(
+            tid,
+            &request,
+            TransferKind::Worker,
+            TransferState::Pending,
+            self.started_at,
+        );
+        let send_res = self.http.send(request);
+        let response = match send_res {
+            Ok(resp) => resp,
+            Err(err) => {
+                let finished = transfer.finish(&Err(err), self.started_at);
+                return Err(("Worker script load failed".into(), Some(finished)));
+            }
+        };
+        let mut finished = transfer.finish(&Ok(response.clone()), self.started_at);
         if !self.origin.same_origin(&response.final_url) || response.origin_tainted {
-            return Err("Invalid worker origin".into());
+            finished.state = TransferState::Failed;
+            return Err(("Invalid worker origin".into(), Some(finished)));
         }
         let embedder = EmbedderPolicy::from_response(&response);
         if self.http.embedder_policy != EmbedderPolicy::UnsafeNone
             && embedder == EmbedderPolicy::UnsafeNone
         {
-            return Err("Worker script did not opt in to COEP".into());
+            finished.state = TransferState::Failed;
+            return Err(("Worker script did not opt in to COEP".into(), Some(finished)));
         }
         self.http.embedder_policy = embedder;
         self.http.referrer_policy = response
             .header("referrer-policy")
             .and_then(ReferrerPolicy::parse)
             .unwrap_or_default();
-        self.source = script(&response)?;
+        self.source = match script(&response) {
+            Ok(src) => src,
+            Err(e) => {
+                if (200..300).contains(&response.status) {
+                    finished.state = TransferState::Failed;
+                }
+                return Err((e, Some(finished)));
+            }
+        };
         self.policy = response.csp;
         self.origin = response.final_url.clone();
         self.url = response.final_url;
-        Ok(self)
+        Ok((self, Some(finished)))
     }
 }
 pub(super) fn import_scripts(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> ResultValue {
@@ -198,10 +240,12 @@ pub(super) fn import_scripts(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Re
         let mut policy = ResourcePolicy::new(ResourceKind::Script, rt.csp.clone());
         policy.parser_inserted = false;
         req.resource = Some(policy);
-        let response = rt
-            .http_client
-            .send(req)
-            .map_err(|_| throw_dom_exception(rt, 19, "NetworkError"))?;
+        let start = Instant::now();
+        let transfer = Transfer::with_kind(&req, TransferKind::Script, start);
+        let send_res = rt.http_client.send(req);
+        rt.transfers.push(transfer.finish(&send_res, start));
+        rt.requests.bump_activity();
+        let response = send_res.map_err(|_| throw_dom_exception(rt, 19, "NetworkError"))?;
         let text = script(&response).map_err(|_| throw_dom_exception(rt, 19, "NetworkError"))?;
         remaining = remaining
             .checked_sub(text.len())

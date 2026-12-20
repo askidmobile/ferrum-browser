@@ -787,7 +787,13 @@ fn call(rt: &mut JsRuntime, callback: ObjId, id: ObjId, event: ObjId, handler: b
         &one_arg
     };
     rt.begin_task();
-    match rt.call_function(cb, JsVal::Object(receiver), args) {
+    let ev_label = event_type(rt, event);
+    let call_res = rt.with_perf_stage(
+        crate::vm::PerfStage::JsEvents,
+        move |rt| rt.fn_perf_detail(cb, &format!("event: {ev_label}")),
+        |rt| rt.call_function(cb, JsVal::Object(receiver), args),
+    );
+    match call_res {
         Ok(JsVal::Bool(true)) if on_error_handler => cancel(rt, event),
         Ok(JsVal::Bool(false)) if handler && !on_error_handler => cancel(rt, event),
         Err(e) => {
@@ -1098,12 +1104,20 @@ fn dispatch_inner(
     rt: &mut JsRuntime, id: ObjId, ev: ObjId, relay: bool,
     boundary: &mut Option<PropagationStop>,
 ) -> (bool, bool) {
-    if rt.events.dispatching.is_empty() {
+    let is_outer_event = rt.events.dispatching.is_empty();
+    if is_outer_event {
         rt.begin_task();
     }
     if !rt.scripting_enabled || !rt.events.dispatching.insert(ev) {
         return (false, false);
     }
+    dispatch_body(rt, id, ev, relay, boundary)
+}
+
+fn dispatch_body(
+    rt: &mut JsRuntime, id: ObjId, ev: ObjId, relay: bool,
+    boundary: &mut Option<PropagationStop>,
+) -> (bool, bool) {
     let name = event_type(rt, ev);
     let bubbles = own(rt, ev, "bubbles").to_bool();
     let mut path = vec![id];

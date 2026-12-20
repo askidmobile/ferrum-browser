@@ -149,7 +149,7 @@ fn open(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal>
     }
     let was_opened = x.ready == 1;
     let old = x.id;
-    rt.requests.cancel(old);
+    rt.requests.cancel(old, &mut rt.transfers);
     let id = rt.requests.next_id();
     let mut next = rt.requests.xhr[&o].reset(id);
     next.request = Some(req);
@@ -220,7 +220,16 @@ fn send(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal>
         }
         if current(rt, o, id) && rt.requests.xhr[&o].sending {
             let timeout = rt.requests.xhr[&o].timeout;
-            if let Err(e) = requests::enqueue(rt, id, o, req, credentials, Some(timeout), None) {
+            if let Err(e) = requests::enqueue(
+                rt,
+                id,
+                o,
+                req,
+                credentials,
+                Some(timeout),
+                None,
+                requests::TransferKind::Xhr,
+            ) {
                 finish(rt, o, id, Err(e), false);
             }
         }
@@ -363,7 +372,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         }
         let was_sending = x.sending;
         let old = x.id;
-        rt.requests.cancel(old);
+        rt.requests.cancel(old, &mut rt.transfers);
         let id = rt.requests.next_id();
         let x = rt.requests.xhr.get_mut(&o).unwrap();
         x.id = id;

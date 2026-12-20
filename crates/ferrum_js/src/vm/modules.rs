@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     parser::modules::{self as parser, Module, ModuleType, Phase},
-    requests::Transfer,
+    requests::{Transfer, TransferKind, TransferState, next_net_request_id},
 };
 use ferrum_net::{Credentials, HttpRequest, HttpResponse, ReferrerPolicy};
 use std::{
@@ -68,6 +68,8 @@ struct Entry {
     options: Options,
     record: Option<Record>,
     error: Option<JsVal>,
+    transfer_id: u64,
+    queued_at: Instant,
 }
 #[derive(Clone, Copy)]
 enum Target {
@@ -219,6 +221,7 @@ pub(super) struct ModuleMap {
     queue: VecDeque<usize>,
     active: usize,
     bytes: usize,
+    activity_gen: u64,
     tx: mpsc::Sender<Finished>,
     rx: mpsc::Receiver<Finished>,
     owner: Arc<()>,
@@ -241,6 +244,7 @@ impl Default for ModuleMap {
             queue: VecDeque::new(),
             active: 0,
             bytes: 0,
+            activity_gen: 0,
             tx,
             rx,
             owner: Arc::new(()),
@@ -407,12 +411,16 @@ impl ModuleMap {
         if live_entries >= MAX_MODULES {
             return Err("Module count limit exceeded".into());
         }
+        let transfer_id = if inline { 0 } else { next_net_request_id() };
+        let queued_at = Instant::now();
         let entry = Entry {
             realm,
             base: url,
             options,
             record: None,
             error: None,
+            transfer_id,
+            queued_at,
         };
         let id = if let Some(slot) = self.free_slots.pop() {
             self.entries[slot] = entry;
@@ -425,6 +433,7 @@ impl ModuleMap {
         if !inline {
             self.by_url.insert(key, id);
             self.queue.push_back(id);
+            self.activity_gen = self.activity_gen.wrapping_add(1);
         }
         Ok(id)
     }
@@ -818,53 +827,60 @@ impl JsRuntime {
         if realm != 0 && (!self.realms.is_active(realm) || !self.realms.scripts_allowed(realm)) {
             return true;
         }
-        let finished = self.with_realm(realm, |rt| {
-            let result = match target {
-                Target::Promise(_, phase) => rt.module_phase(id, phase),
-                Target::Script(_) => rt.evaluate_module(id),
-            };
-            if matches!(&result, Ok(None)) {
-                return false;
-            }
-            if crate::interrupt::requested() {
-                // Retain interrupted dynamic import jobs in `modules.jobs` so a
-                // following `stop_modules()` rejects their promises (or a resumed
-                // uncancelled turn settles them) instead of stranding them pending.
-                return !matches!(target, Target::Promise(_, _));
-            }
-            match target {
-                Target::Promise(p, _) => match result {
-                    Ok(Some(ns)) => rt.settle_promise(p, JsVal::Object(ns), false),
-                    Err(reason) => rt.settle_promise(p, reason, true),
-                    _ => {}
-                },
-                Target::Script(nid) => {
-                    let external = rt.doc.get_attribute(nid, "src").is_some();
-                    let name = if let Err(e) = result {
-                        let message = rt.format_console_val(&e, 0);
-                        rt.module_error(message);
-                        "error"
-                    } else if external {
-                        "load"
-                    } else {
-                        return true;
+        let mod_label = perf::shorten_url_tail(&self.modules.entries[id].base.to_string());
+        let finished = self.with_perf_stage(
+            PerfStage::JsEval,
+            move |_| format!("module: {mod_label}"),
+            |rt| {
+                rt.with_realm(realm, |rt| {
+                    let result = match target {
+                        Target::Promise(_, phase) => rt.module_phase(id, phase),
+                        Target::Script(_) => rt.evaluate_module(id),
                     };
-                    crate::dispatch_dom_event(
-                        rt,
-                        Some(nid),
-                        crate::DomEventInit {
-                            event_type: name.into(),
-                            ..Default::default()
+                    if matches!(&result, Ok(None)) {
+                        return false;
+                    }
+                    if crate::interrupt::requested() {
+                        // Retain interrupted dynamic import jobs in `modules.jobs` so a
+                        // following `stop_modules()` rejects their promises (or a resumed
+                        // uncancelled turn settles them) instead of stranding them pending.
+                        return !matches!(target, Target::Promise(_, _));
+                    }
+                    match target {
+                        Target::Promise(p, _) => match result {
+                            Ok(Some(ns)) => rt.settle_promise(p, JsVal::Object(ns), false),
+                            Err(reason) => rt.settle_promise(p, reason, true),
+                            _ => {}
                         },
-                    );
-                }
-            }
-            rt.drain_microtasks_reclaiming();
-            if rt.allocs_since_gc >= 65_536 {
-                rt.maybe_collect_garbage();
-            }
-            true
-        });
+                        Target::Script(nid) => {
+                            let external = rt.doc.get_attribute(nid, "src").is_some();
+                            let name = if let Err(e) = result {
+                                let message = rt.format_console_val(&e, 0);
+                                rt.module_error(message);
+                                "error"
+                            } else if external {
+                                "load"
+                            } else {
+                                return true;
+                            };
+                            crate::dispatch_dom_event(
+                                rt,
+                                Some(nid),
+                                crate::DomEventInit {
+                                    event_type: name.into(),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    rt.drain_microtasks_reclaiming();
+                    if rt.allocs_since_gc >= 65_536 {
+                        rt.maybe_collect_garbage();
+                    }
+                    true
+                })
+            },
+        );
         finished
     }
     pub fn module_is_deferred(&self, nid: NodeId) -> bool {
@@ -957,9 +973,69 @@ impl JsRuntime {
     pub fn modules_pending(&self) -> bool {
         self.modules.busy()
     }
+    pub(crate) fn modules_active_count(&self) -> usize {
+        self.modules.in_flight.len() + self.modules.queue.len()
+    }
+    pub(crate) fn modules_activity_gen(&self) -> u64 {
+        self.modules.activity_gen
+    }
+    pub(crate) fn collect_active_module_transfers(&self, out: &mut Vec<Transfer>) {
+        for &id in &self.modules.in_flight {
+            let e = &self.modules.entries[id];
+            let req = HttpRequest::subresource_get(e.base.clone(), &self.base_url);
+            let mut t = Transfer::with_id_and_kind(
+                e.transfer_id,
+                &req,
+                TransferKind::Module,
+                TransferState::Pending,
+                e.queued_at,
+            );
+            t.duration_ms = e.queued_at.elapsed().as_millis() as u64;
+            out.push(t);
+        }
+        for &id in &self.modules.queue {
+            let e = &self.modules.entries[id];
+            let req = HttpRequest::subresource_get(e.base.clone(), &self.base_url);
+            let mut t = Transfer::with_id_and_kind(
+                e.transfer_id,
+                &req,
+                TransferKind::Module,
+                TransferState::Queued,
+                e.queued_at,
+            );
+            t.duration_ms = e.queued_at.elapsed().as_millis() as u64;
+            out.push(t);
+        }
+    }
     /// Cancels all pending/in-flight ES module fetches and deferred evaluations
     /// (e.g. when the user stops page loading). Already-evaluated modules remain valid.
     pub fn stop_modules(&mut self) {
+        let mut aborted: Vec<usize> = self
+            .modules
+            .in_flight
+            .iter()
+            .copied()
+            .chain(self.modules.queue.iter().copied())
+            .collect();
+        aborted.sort_unstable();
+        aborted.dedup();
+        for id in aborted {
+            if let Some(e) = self.modules.entries.get(id)
+                && e.transfer_id != 0
+            {
+                let req = HttpRequest::subresource_get(e.base.clone(), &self.base_url);
+                let t = Transfer::with_id_and_kind(
+                    e.transfer_id,
+                    &req,
+                    TransferKind::Module,
+                    TransferState::Pending,
+                    e.queued_at,
+                )
+                .cancel(e.queued_at);
+                self.transfers.push(t);
+            }
+        }
+        self.modules.activity_gen = self.modules.activity_gen.wrapping_add(1);
         self.modules.owner = Arc::new(());
         let (tx, rx) = mpsc::channel();
         self.modules.tx = tx;
@@ -1021,17 +1097,25 @@ impl JsRuntime {
             }
             self.modules.active += 1;
             self.modules.in_flight.insert(id);
+            self.modules.activity_gen = self.modules.activity_gen.wrapping_add(1);
             let entry = &self.modules.entries[id];
             let url = entry.base.clone();
             let opts = entry.options.clone();
+            let transfer_id = entry.transfer_id;
+            let started = entry.queued_at;
             let origin = self.base_url.clone();
             let policy = self.realms.csp_for(realm, &self.csp).cloned();
             let http = self.http_client.clone();
             let tx = self.modules.tx.clone();
             let waker = self.requests.net_waker.clone();
             let alive = Arc::downgrade(&self.modules.owner);
-            let transfer = Transfer::new(&HttpRequest::subresource_get(url.clone(), &origin));
-            let started = Instant::now();
+            let transfer = Transfer::with_id_and_kind(
+                transfer_id,
+                &HttpRequest::subresource_get(url.clone(), &origin),
+                TransferKind::Module,
+                TransferState::Pending,
+                started,
+            );
             ferrum_net::dispatch_http(
                 move || {
                     if alive.upgrade().is_none() {
@@ -1065,6 +1149,7 @@ impl JsRuntime {
             changed = true;
             self.modules.in_flight.remove(&id);
             self.modules.active -= 1;
+            self.modules.activity_gen = self.modules.activity_gen.wrapping_add(1);
             let realm = self.modules.entries[id].realm;
             self.transfers.push(info);
             if realm != 0 && !self.realms.is_active(realm) {

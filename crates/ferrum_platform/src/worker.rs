@@ -44,8 +44,35 @@ mod win {
             info: *const c_void,
             size: u32,
         ) -> i32;
+        fn QueryInformationJobObject(
+            job: RawHandle,
+            kind: i32,
+            info: *mut c_void,
+            size: u32,
+            return_len: *mut u32,
+        ) -> i32;
         fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
         fn GetCurrentProcess() -> RawHandle;
+    }
+
+    pub(crate) fn job_peak_memory(job: RawHandle) -> Option<u64> {
+        let mut info = ExtendedLimit::default();
+        let mut actual = 0u32;
+        // SAFETY: `info` is sized for `JOB_OBJECT_EXTENDED_LIMIT_INFORMATION` and valid for writes.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                std::ptr::from_mut(&mut info).cast(),
+                size_of::<ExtendedLimit>() as u32,
+                &mut actual,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let bytes = info.peak_process.max(info.peak_job) as u64;
+        (bytes > 0).then_some(bytes)
     }
     pub(crate) fn job(memory: usize, isolated: bool) -> io::Result<OwnedHandle> {
         const SINGLE_PROCESS: u32 = 0x8;
@@ -103,4 +130,4 @@ mod win {
 pub use win::limit as limit_worker_memory;
 
 #[cfg(windows)]
-pub(crate) use win::job;
+pub(crate) use win::{job, job_peak_memory};

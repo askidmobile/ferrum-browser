@@ -49,8 +49,61 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum NetReqState {
+    Queued = 0,
+    Pending = 1,
+    Streaming = 2,
+    #[default]
+    Done = 3,
+    Failed = 4,
+    Canceled = 5,
+    Opaque = 6,
+}
+
+impl NetReqState {
+    #[inline]
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Pending | Self::Streaming)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum NetInitiatorKind {
+    Document = 0,
+    Style = 1,
+    Script = 2,
+    Module = 3,
+    Fetch = 4,
+    Xhr = 5,
+    Beacon = 6,
+    Image = 7,
+    Font = 8,
+    Media = 9,
+    Worker = 10,
+    Iframe = 11,
+    Preload = 12,
+    #[default]
+    Other = 13,
+}
+
+pub(crate) fn net_clock_ms(at: std::time::Instant) -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let origin = *EPOCH.get_or_init(std::time::Instant::now);
+    at.saturating_duration_since(origin).as_millis() as u64
+}
+
+pub(crate) fn net_now_ms() -> u64 {
+    net_clock_ms(std::time::Instant::now())
+}
+
 #[derive(Debug, Clone)]
 pub struct NetLogEntry {
+    pub id: u64,
+    pub state: NetReqState,
+    pub kind: NetInitiatorKind,
     pub method: String,
     pub url: String,
     pub status: u16,
@@ -59,7 +112,137 @@ pub struct NetLogEntry {
     pub size_bytes: usize,
     pub encoded_body_size: usize,
     pub transfer_size: usize,
+    pub started_ms: u64,
     pub duration_ms: u64,
+    pub is_subframe: bool,
+}
+
+impl NetLogEntry {
+    pub(crate) fn from_js_transfer(r: ferrum_js::Transfer, is_subframe: bool) -> Self {
+        let state = match r.state {
+            ferrum_js::TransferState::Queued => NetReqState::Queued,
+            ferrum_js::TransferState::Pending => NetReqState::Pending,
+            ferrum_js::TransferState::Streaming => NetReqState::Streaming,
+            ferrum_js::TransferState::Done => NetReqState::Done,
+            ferrum_js::TransferState::Failed => NetReqState::Failed,
+            ferrum_js::TransferState::Canceled => NetReqState::Canceled,
+            ferrum_js::TransferState::Opaque => NetReqState::Opaque,
+        };
+        let kind = match r.kind {
+            ferrum_js::TransferKind::Document => NetInitiatorKind::Document,
+            ferrum_js::TransferKind::Style => NetInitiatorKind::Style,
+            ferrum_js::TransferKind::Script => NetInitiatorKind::Script,
+            ferrum_js::TransferKind::Module => NetInitiatorKind::Module,
+            ferrum_js::TransferKind::Fetch => NetInitiatorKind::Fetch,
+            ferrum_js::TransferKind::Xhr => NetInitiatorKind::Xhr,
+            ferrum_js::TransferKind::Beacon => NetInitiatorKind::Beacon,
+            ferrum_js::TransferKind::Image => NetInitiatorKind::Image,
+            ferrum_js::TransferKind::Font => NetInitiatorKind::Font,
+            ferrum_js::TransferKind::Media => NetInitiatorKind::Media,
+            ferrum_js::TransferKind::Worker => NetInitiatorKind::Worker,
+            ferrum_js::TransferKind::Iframe => NetInitiatorKind::Iframe,
+            ferrum_js::TransferKind::Preload => NetInitiatorKind::Preload,
+            ferrum_js::TransferKind::Other => NetInitiatorKind::Other,
+        };
+        Self {
+            id: r.id,
+            state,
+            kind,
+            method: r.method,
+            url: r.url,
+            status: r.status,
+            from_cache: r.from_cache,
+            content_type: r.content_type,
+            size_bytes: r.size_bytes,
+            encoded_body_size: r.encoded_body_size,
+            transfer_size: r.transfer_size,
+            started_ms: net_clock_ms(r.started_at),
+            duration_ms: r.duration_ms,
+            is_subframe,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RenderTelemetry {
+    pub js_eval_us: u32,
+    pub js_timers_us: u32,
+    pub js_raf_us: u32,
+    pub js_events_us: u32,
+    pub js_microtasks_obs_us: u32,
+    pub js_gc_us: u32,
+    pub style_us: u32,
+    pub layout_us: u32,
+    pub paint_us: u32,
+    pub scroll_blit_hit: bool,
+    pub dirty_pixels_pct: u8,
+    pub style_recalcs: u32,
+    pub layout_passes: u32,
+    pub paint_passes: u32,
+    pub scroll_blit_attempts: u32,
+    pub scroll_blit_hits_window: u32,
+}
+
+impl RenderTelemetry {
+    #[inline]
+    pub fn js_total_us(&self) -> u32 {
+        self.js_eval_us
+            .saturating_add(self.js_timers_us)
+            .saturating_add(self.js_raf_us)
+            .saturating_add(self.js_events_us)
+            .saturating_add(self.js_microtasks_obs_us)
+            .saturating_add(self.js_gc_us)
+    }
+
+    #[inline]
+    pub fn scroll_blit_hit_pct(&self) -> u8 {
+        if self.scroll_blit_attempts == 0 {
+            0
+        } else {
+            ((u64::from(self.scroll_blit_hits_window) * 100)
+                / u64::from(self.scroll_blit_attempts))
+            .min(100) as u8
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PerfLongTask {
+    pub at_ms: u64,
+    pub duration_us: u32,
+    pub stage: u8,
+    pub is_long_task: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PerfSnapshot {
+    pub js_eval_us: u32,
+    pub js_timers_us: u32,
+    pub js_raf_us: u32,
+    pub js_events_us: u32,
+    pub js_microtasks_obs_us: u32,
+    pub js_gc_us: u32,
+    pub style_us: u32,
+    pub layout_us: u32,
+    pub paint_us: u32,
+    pub scroll_blit_hit: bool,
+    pub scroll_blit_hit_pct: u8,
+    pub dirty_pixels_pct: u8,
+    pub gpu_nv12_active: bool,
+    pub style_recalcs: u32,
+    pub layout_passes: u32,
+    pub paint_passes: u32,
+    pub dom_nodes: u32,
+    pub styled_nodes: u32,
+    pub layout_boxes: u32,
+    pub decoded_images: u32,
+    pub active_subframes: u16,
+    pub active_workers: u16,
+    pub js_live_objects: u32,
+    pub js_heap_bytes: u64,
+    pub image_media_bytes: u64,
+    pub long_tasks: Vec<PerfLongTask>,
 }
 
 enum PendingScript {
@@ -292,6 +475,8 @@ enum NetResourceKind {
 }
 
 struct NetWorkerMsg {
+    req_id: u64,
+    started_at: std::time::Instant,
     generation: u64,
     kind: NetResourceKind,
     req_method: String,
@@ -616,7 +801,7 @@ pub struct Tab {
     rx: Receiver<NetWorkerMsg>,
     loading: Arc<()>,
     active_downloads: usize,
-    queue: VecDeque<(HttpRequest, NetResourceKind)>,
+    queue: VecDeque<(u64, std::time::Instant, HttpRequest, NetResourceKind)>,
     pub nav_generation: u64,
     pub(super) doc_committed_gen: Option<u64>,
     pub(super) synced_parent_doc_gen: Option<u64>,
@@ -632,6 +817,12 @@ pub struct Tab {
     /// or `document.readyState === "complete"` (HTML spec).
     pending_preload_requests: usize,
     pub net_logs: Vec<NetLogEntry>,
+    pub(super) net_ledger_gen: u64,
+    pub(super) preserve_net_log: bool,
+    pub telemetry: RenderTelemetry,
+    pub(super) telemetry_seq: u32,
+    last_ram_poll: Option<std::time::Instant>,
+    cached_ram_bytes: (u64, u64),
 
     pub external_stylesheets: Vec<(usize, Rc<Stylesheet>)>,
     pub(super) preserved_mirror_css: HashMap<String, Rc<Stylesheet>>,
@@ -798,6 +989,12 @@ impl Tab {
             pending_css_requests: 0,
             pending_preload_requests: 0,
             net_logs: Vec::new(),
+            net_ledger_gen: 1,
+            preserve_net_log: false,
+            telemetry: RenderTelemetry::default(),
+            telemetry_seq: 0,
+            last_ram_poll: None,
+            cached_ram_bytes: (0, 0),
             external_stylesheets: Vec::new(),
             preserved_mirror_css: HashMap::new(),
             stylesheets: Vec::new(),
@@ -1215,6 +1412,7 @@ impl Tab {
         self.active_downloads = 0;
         self.loading = Arc::new(());
         self.queue.clear();
+        self.cancel_active_net_logs();
         self.blocking_styles.clear();
         self.ordered_scripts.clear();
         self.defer_scripts.clear();
@@ -1232,11 +1430,14 @@ impl Tab {
         if let Some(js) = &mut self.js {
             js.pending_scripts.clear();
             js.stop_modules();
+            js.cancel_all_requests_for_stop();
             js.frames.waiting = 0;
             if !was_complete {
                 js.set_ready_state("complete");
             }
         }
+        self.drain_js_transfers();
+        self.bump_net_ledger();
         self.needs_repaint = true;
     }
 
@@ -1464,7 +1665,7 @@ impl Tab {
         self.preferences_pending = false;
         self.favicon = None;
         self.font_set = fonts::FontSet::default();
-        self.net_logs.clear();
+        self.reset_or_preserve_net_logs_on_nav();
         self.external_stylesheets.clear();
         self.stylesheets.clear();
         self.preloaded_resources.clear();
@@ -1534,6 +1735,13 @@ impl Tab {
         if url.scheme == "about" {
             let (title,html)=self.internal_page(&url,storage);
             self.net_logs.push(NetLogEntry {
+                id: ferrum_js::next_net_request_id(),
+                state: NetReqState::Done,
+                kind: if self.frames.context.is_some() {
+                    NetInitiatorKind::Iframe
+                } else {
+                    NetInitiatorKind::Document
+                },
                 method: String::from("INTERNAL"),
                 url: url.to_string(),
                 status: 200,
@@ -1542,8 +1750,11 @@ impl Tab {
                 size_bytes: html.len(),
                 encoded_body_size: 0,
                 transfer_size: 0,
+                started_ms: net_now_ms(),
                 duration_ms: 0,
+                is_subframe: self.frames.context.is_some(),
             });
+            self.bump_net_ledger();
             self.install_html_document(url.clone(), html, Some(title), None, storage);
             return;
         }
@@ -1650,7 +1861,19 @@ impl Tab {
                 self.pending_css_requests += 1;
             }
         }
+        let req_id = ferrum_js::next_net_request_id();
+        let started_at = std::time::Instant::now();
+        self.register_net_log_entry(
+            req_id,
+            NetReqState::Pending,
+            self.net_initiator_kind(&kind),
+            &req_method,
+            &req_url,
+            started_at,
+        );
         let _ = self.tx.send(NetWorkerMsg {
+            req_id,
+            started_at,
             generation: self.fetch_generation,
             kind,
             req_method,
@@ -1980,6 +2203,16 @@ impl Tab {
                 self.pending_css_requests += 1;
             }
         }
+        let req_id = ferrum_js::next_net_request_id();
+        let started_at = std::time::Instant::now();
+        self.register_net_log_entry(
+            req_id,
+            NetReqState::Queued,
+            self.net_initiator_kind(&kind),
+            &req.method,
+            &req.url.to_string(),
+            started_at,
+        );
         // Dynamic scripts and stylesheets should not get stuck behind a
         // document full of images. Execution order is tracked separately.
         if matches!(
@@ -1994,9 +2227,9 @@ impl Tab {
                     ..
                 }
         ) {
-            self.queue.push_front((req, kind));
+            self.queue.push_front((req_id, started_at, req, kind));
         } else {
-            self.queue.push_back((req, kind));
+            self.queue.push_back((req_id, started_at, req, kind));
         }
         self.pump_network();
     }
@@ -2042,7 +2275,8 @@ impl Tab {
     fn pump_network(&mut self) {
         const MAX_ACTIVE_DOWNLOADS: usize = 28;
         while self.active_downloads < MAX_ACTIVE_DOWNLOADS {
-            let Some((req, kind)) = self.queue.pop_front() else { break; };
+            let Some((req_id, started_at, req, kind)) = self.queue.pop_front() else { break; };
+            self.mark_net_log_pending(req_id);
             self.active_downloads += 1;
             let generation = self.fetch_generation;
             let tx = self.tx.clone();
@@ -2090,6 +2324,8 @@ impl Tab {
                         );
                     if !needs_pool {
                         let _ = tx.send(NetWorkerMsg {
+                            req_id,
+                            started_at,
                             generation,
                             kind,
                             req_method,
@@ -2226,6 +2462,8 @@ impl Tab {
                         }
                         if current.upgrade().is_some() {
                             let _ = tx.send(NetWorkerMsg {
+                                req_id,
+                                started_at,
                                 generation,
                                 kind,
                                 req_method,
@@ -2623,10 +2861,18 @@ impl Tab {
             rt.connect_channels(&storage.channels, &top.origin());
         }
         rt.view.sources.inline = inline_sheets;
-        rt.navigation_clock(self.navigation_started, self.net_logs.first()
-            .filter(|_| !opaque_frame)
-            .map(|log| (log.duration_ms, log.size_bytes, self.http_version)));
-        if !opaque_frame && let Some(log) = self.net_logs.first() {
+        let nav_doc_log = self
+            .net_logs
+            .iter()
+            .rev()
+            .find(|e| matches!(e.kind, NetInitiatorKind::Document | NetInitiatorKind::Iframe));
+        rt.navigation_clock(
+            self.navigation_started,
+            nav_doc_log
+                .filter(|_| !opaque_frame)
+                .map(|log| (log.duration_ms, log.size_bytes, self.http_version)),
+        );
+        if !opaque_frame && let Some(log) = nav_doc_log {
             if let Some((timing, status)) = self.navigation_network {
                 rt.navigation_network(timing, status);
             }
@@ -3130,6 +3376,7 @@ impl Tab {
                             || resp.header("content-disposition").is_some_and(|v| v.to_ascii_lowercase().contains("attachment")))
                     {
                         let frame_id = context.frame_id;
+                        self.finish_net_log_ok(msg.req_id, &msg.req_method, &resp);
                         self.frames.denied = true;
                         self.js = None;
                         self.doc_committed_gen = None;
@@ -3143,7 +3390,7 @@ impl Tab {
                         self.needs_repaint = true;
                         continue;
                     }
-                    self.record_net_log(&msg.req_method, &resp);
+                    self.finish_net_log_ok(msg.req_id, &msg.req_method, &resp);
                     self.tls_info = resp.tls_info.clone();
                     self.http_version = resp.version;
                     self.navigation_network = Some((resp.timing, resp.status));
@@ -3252,6 +3499,14 @@ impl Tab {
                 (NetResourceKind::MainDocument, Err(err)) => {
                     if let Some(context) = &self.frames.context {
                         let frame_id = context.frame_id;
+                        self.finish_net_log_err(
+                            msg.req_id,
+                            msg.started_at,
+                            &msg.req_method,
+                            &msg.req_url,
+                            &err,
+                            false,
+                        );
                         self.frames.denied = true;
                         self.js = None;
                         self.doc_committed_gen = None;
@@ -3265,17 +3520,14 @@ impl Tab {
                         self.needs_repaint = true;
                         continue;
                     }
-                    self.net_logs.push(NetLogEntry {
-                        method: msg.req_method,
-                        url: msg.req_url.clone(),
-                        status: 0,
-                        from_cache: false,
-                        content_type: String::from("error"),
-                        size_bytes: 0,
-                        encoded_body_size: 0,
-                        transfer_size: 0,
-                        duration_ms: 0,
-                    });
+                    self.finish_net_log_err(
+                        msg.req_id,
+                        msg.started_at,
+                        &msg.req_method,
+                        &msg.req_url,
+                        "error",
+                        false,
+                    );
                     let err_html =
                         generate_error_page(&msg.req_url, &err, self.dark_mode, self.language);
                     let u = self.url.clone();
@@ -3289,7 +3541,7 @@ impl Tab {
                     *action = TabAction::TitleOrUrlChanged;
                 }
                 (NetResourceKind::ViewSourceDocument { original_url }, Ok(resp)) => {
-                    self.record_net_log(&msg.req_method, &resp);
+                    self.finish_net_log_ok(msg.req_id, &msg.req_method, &resp);
                     let raw = resp.text();
                     let vs_html =
                         generate_view_source_page(&original_url, &raw, self.dark_mode, self.language);
@@ -3304,6 +3556,14 @@ impl Tab {
                     *action = TabAction::TitleOrUrlChanged;
                 }
                 (NetResourceKind::ViewSourceDocument { original_url }, Err(err)) => {
+                    self.finish_net_log_err(
+                        msg.req_id,
+                        msg.started_at,
+                        &msg.req_method,
+                        &msg.req_url,
+                        &err,
+                        false,
+                    );
                     let err_html =
                         generate_error_page(&original_url, &err, self.dark_mode, self.language);
                     let u = self.url.clone();
@@ -3319,7 +3579,7 @@ impl Tab {
                     let pre_sheet = msg.stylesheet;
                     match css_res {
                         Ok(resp) => {
-                            self.record_net_log(&msg.req_method, &resp);
+                            self.finish_net_log_ok(msg.req_id, &msg.req_method, &resp);
                             if Self::css_response_allowed(&resp) {
                                 let mut sheet = pre_sheet.unwrap_or_else(|| {
                                     let css_text = resp.text();
@@ -3355,7 +3615,14 @@ impl Tab {
                                 loaded_ok = true;
                             }
                         }
-                        Err(err) => self.record_failed_net_log(&msg.req_method, &msg.req_url, &err),
+                        Err(err) => self.finish_net_log_err(
+                            msg.req_id,
+                            msg.started_at,
+                            &msg.req_method,
+                            &msg.req_url,
+                            &err,
+                            true,
+                        ),
                     }
                     if self.js_enabled
                         && let Some(lnid) = link_nid
@@ -3382,7 +3649,7 @@ impl Tab {
                     let pre_parsed = msg.parsed_script;
                     let ready_script = match script_res {
                         Ok(resp) => {
-                            self.record_net_log(&msg.req_method, &resp);
+                            self.finish_net_log_ok(msg.req_id, &msg.req_method, &resp);
                             if Self::script_response_allowed(&resp) {
                                 match pre_parsed {
                                     Some(parsed) => ReadyScript::PreParsed(parsed),
@@ -3406,7 +3673,14 @@ impl Tab {
                             }
                         }
                         Err(err) => {
-                            self.record_failed_net_log(&msg.req_method, &msg.req_url, &err);
+                            self.finish_net_log_err(
+                                msg.req_id,
+                                msg.started_at,
+                                &msg.req_method,
+                                &msg.req_url,
+                                &err,
+                                true,
+                            );
                             ReadyScript::Failed(Some(format!(
                                 "Failed to load script ({err}): {}",
                                 msg.req_url
@@ -3442,7 +3716,7 @@ impl Tab {
                 (NetResourceKind::Preload { key, integrity }, res) => {
                     let (ok, resp_body, failed_res) = match res {
                         Ok(resp) => {
-                            self.record_net_log(&msg.req_method, &resp);
+                            self.finish_net_log_ok(msg.req_id, &msg.req_method, &resp);
                             let ok = (200..300).contains(&resp.status);
                             let resp_body = ok.then(|| resp.body.clone());
                             let failed_res = (!ok).then(|| Ok(resp.clone()));
@@ -3462,7 +3736,14 @@ impl Tab {
                             (ok, resp_body, failed_res)
                         }
                         Err(err) => {
-                            self.record_failed_net_log(&msg.req_method, &msg.req_url, &err);
+                            self.finish_net_log_err(
+                                msg.req_id,
+                                msg.started_at,
+                                &msg.req_method,
+                                &msg.req_url,
+                                &err,
+                                true,
+                            );
                             // Do not poison the preload cache with integrity-specific failures;
                             // another link or consumer with different integrity metadata must fetch independently.
                             if integrity.is_empty() {
@@ -3549,7 +3830,7 @@ impl Tab {
                 }
                 (NetResourceKind::SvgSprite, result) => match result {
                     Ok(resp) => {
-                        self.record_net_log(&msg.req_method, &resp);
+                        self.finish_net_log_ok(msg.req_id, &msg.req_method, &resp);
                         if resp.status == 200 && resp.final_url.same_origin(&self.url)
                             && resp.content_type().is_some_and(|v| {
                                 v.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("image/svg+xml")
@@ -3573,12 +3854,19 @@ impl Tab {
                             }
                         }
                     }
-                    Err(err) => self.record_failed_net_log(&msg.req_method, &msg.req_url, &err),
+                    Err(err) => self.finish_net_log_err(
+                        msg.req_id,
+                        msg.started_at,
+                        &msg.req_method,
+                        &msg.req_url,
+                        &err,
+                        true,
+                    ),
                 },
                 (NetResourceKind::Image { raw_src }, img_res) => {
                     match img_res {
                         Ok(resp) => {
-                            self.record_net_log(&msg.req_method, &resp);
+                            self.finish_net_log_ok(msg.req_id, &msg.req_method, &resp);
                             // Match Chromium/Firefox: never emit DevTools Console warnings for
                             // HTTP 2xx/3xx image decode failures (e.g. non-image tracking pixels)
                             // or detached `new Image()` probe requests. Full status/MIME/bytes
@@ -3600,14 +3888,28 @@ impl Tab {
                                 });
                             }
                         }
-                        Err(err) => self.record_failed_net_log(&msg.req_method, &msg.req_url, &err),
+                        Err(err) => self.finish_net_log_err(
+                            msg.req_id,
+                            msg.started_at,
+                            &msg.req_method,
+                            &msg.req_url,
+                            &err,
+                            true,
+                        ),
                     }
                     self.decoded_image(raw_src, msg.decoded);
                 }
                 (NetResourceKind::WebFont, response) => {
                     match response {
-                        Ok(resp) => self.record_net_log(&msg.req_method, &resp),
-                        Err(err) => self.record_failed_net_log(&msg.req_method, &msg.req_url, &err),
+                        Ok(resp) => self.finish_net_log_ok(msg.req_id, &msg.req_method, &resp),
+                        Err(err) => self.finish_net_log_err(
+                            msg.req_id,
+                            msg.started_at,
+                            &msg.req_method,
+                            &msg.req_url,
+                            &err,
+                            true,
+                        ),
                     }
                     if let Some(js) = &mut self.js {
                         self.font_set.finish(&msg.req_url,msg.font,js);
@@ -3619,6 +3921,7 @@ impl Tab {
                     }
                 }
                 (NetResourceKind::Favicon, Ok(resp)) => {
+                    self.finish_net_log_ok(msg.req_id, &msg.req_method, &resp);
                     if resp.status < 400 {
                         if let Some(img) = msg.favicon.or_else(|| decode_image(&resp.body).ok()) {
                             self.favicon = Some(img);
@@ -3626,7 +3929,16 @@ impl Tab {
                         }
                     }
                 }
-                _ => {}
+                (NetResourceKind::Favicon, Err(err)) => {
+                    self.finish_net_log_err(
+                        msg.req_id,
+                        msg.started_at,
+                        &msg.req_method,
+                        &msg.req_url,
+                        &err,
+                        false,
+                    );
+                }
             }
             if ferrum_js::Interrupt::requested() || ferrum_js::Interrupt::yield_requested() {
                 break;
@@ -3787,11 +4099,6 @@ impl Tab {
                 }
                 self.needs_repaint = true;
             }
-            self.net_logs.extend(js.transfers.drain(..).map(|r| NetLogEntry {
-                method: r.method, url: r.url, status: r.status, from_cache: r.from_cache,
-                encoded_body_size: r.encoded_body_size, transfer_size: r.transfer_size,
-                content_type: r.content_type, size_bytes: r.size_bytes, duration_ms: r.duration_ms,
-            }));
             for (&fnid, full_url) in &js.loaded_frame_urls {
                 self.interaction.visited_hrefs.insert(full_url.clone());
                 if let Some(raw_src) = js.doc.get_attribute(fnid, "src") {
@@ -3859,6 +4166,8 @@ impl Tab {
                 js_reload = true;
             }
         }
+        self.drain_js_transfers();
+        self.harvest_js_telemetry();
         let _ = self.sync_focus_from_js();
         if dom_mutated_in_tick {
             self.scan_eager_images();
@@ -4152,6 +4461,8 @@ impl Tab {
         if title_changed {
             action = TabAction::TitleOrUrlChanged;
         }
+        self.drain_js_transfers();
+        self.harvest_js_telemetry();
         action
     }
 
@@ -4209,42 +4520,158 @@ impl Tab {
         }
     }
 
-    fn record_net_log(&mut self, method: &str, resp: &HttpResponse) {
-        self.net_logs.push(NetLogEntry {
-            method: method.to_owned(),
-            url: resp.final_url.to_string(),
-            status: resp.status,
-            from_cache: resp.from_cache,
-            content_type: resp
-                .content_type()
-                .unwrap_or("unknown")
-                .split(';')
-                .next()
-                .unwrap_or("unknown")
-                .to_owned(),
-            size_bytes: resp.body.len(),
-            encoded_body_size: resp.encoded_body_size,
-            transfer_size: resp.transfer_size(),
-            duration_ms: resp.duration_ms,
-        });
+    #[inline]
+    pub(super) fn bump_net_ledger(&mut self) {
+        self.net_ledger_gen = self.net_ledger_gen.wrapping_add(1);
     }
 
-    fn record_failed_net_log(&mut self, method: &str, url: &str, err: &str) {
-        if err == "Navigation cancelled" {
-            return;
+    fn net_initiator_kind(&self, kind: &NetResourceKind) -> NetInitiatorKind {
+        match kind {
+            NetResourceKind::MainDocument | NetResourceKind::ViewSourceDocument { .. } => {
+                if self.frames.context.is_some() {
+                    NetInitiatorKind::Iframe
+                } else {
+                    NetInitiatorKind::Document
+                }
+            }
+            NetResourceKind::Stylesheet { .. } => NetInitiatorKind::Style,
+            NetResourceKind::ExternalScript { .. } => NetInitiatorKind::Script,
+            NetResourceKind::Preload { .. } => NetInitiatorKind::Preload,
+            NetResourceKind::Image { .. }
+            | NetResourceKind::SvgSprite
+            | NetResourceKind::Favicon => NetInitiatorKind::Image,
+            NetResourceKind::WebFont => NetInitiatorKind::Font,
         }
+    }
+
+    fn register_net_log_entry(
+        &mut self,
+        req_id: u64,
+        state: NetReqState,
+        kind: NetInitiatorKind,
+        method: &str,
+        url: &str,
+        started_at: std::time::Instant,
+    ) {
         self.net_logs.push(NetLogEntry {
+            id: req_id,
+            state,
+            kind,
             method: method.to_owned(),
             url: url.to_owned(),
             status: 0,
             from_cache: false,
-            content_type: err.to_owned(),
+            content_type: String::new(),
             size_bytes: 0,
             encoded_body_size: 0,
             transfer_size: 0,
+            started_ms: net_clock_ms(started_at),
             duration_ms: 0,
+            is_subframe: self.frames.context.is_some(),
         });
-        if let Some(js) = &mut self.js
+        self.cap_completed_net_logs();
+        self.bump_net_ledger();
+    }
+
+    fn mark_net_log_pending(&mut self, req_id: u64) {
+        if let Some(entry) = self.net_logs.iter_mut().rev().find(|e| e.id == req_id)
+            && entry.state == NetReqState::Queued
+        {
+            entry.state = NetReqState::Pending;
+            self.bump_net_ledger();
+        }
+    }
+
+    fn finish_net_log_ok(&mut self, req_id: u64, method: &str, resp: &HttpResponse) {
+        let state = if resp.status == 0 && resp.origin_tainted {
+            NetReqState::Opaque
+        } else {
+            NetReqState::Done
+        };
+        let content_type = resp
+            .content_type()
+            .unwrap_or("unknown")
+            .split(';')
+            .next()
+            .unwrap_or("unknown")
+            .to_owned();
+        if let Some(entry) = self.net_logs.iter_mut().rev().find(|e| e.id == req_id) {
+            entry.state = state;
+            entry.url = resp.final_url.to_string();
+            entry.status = resp.status;
+            entry.from_cache = resp.from_cache;
+            entry.content_type = content_type;
+            entry.size_bytes = resp.body.len();
+            entry.encoded_body_size = resp.encoded_body_size;
+            entry.transfer_size = resp.transfer_size();
+            entry.duration_ms = resp.duration_ms;
+        } else {
+            self.net_logs.push(NetLogEntry {
+                id: req_id,
+                state,
+                kind: NetInitiatorKind::Other,
+                method: method.to_owned(),
+                url: resp.final_url.to_string(),
+                status: resp.status,
+                from_cache: resp.from_cache,
+                content_type,
+                size_bytes: resp.body.len(),
+                encoded_body_size: resp.encoded_body_size,
+                transfer_size: resp.transfer_size(),
+                started_ms: net_now_ms().saturating_sub(resp.duration_ms),
+                duration_ms: resp.duration_ms,
+                is_subframe: self.frames.context.is_some(),
+            });
+            self.cap_completed_net_logs();
+        }
+        self.bump_net_ledger();
+    }
+
+    fn finish_net_log_err(
+        &mut self,
+        req_id: u64,
+        started_at: std::time::Instant,
+        method: &str,
+        url: &str,
+        err: &str,
+        warn_console: bool,
+    ) {
+        let canceled = err == "Navigation cancelled" || err == "Request cancelled";
+        let state = if canceled {
+            NetReqState::Canceled
+        } else {
+            NetReqState::Failed
+        };
+        let duration_ms = started_at.elapsed().as_millis() as u64;
+        if let Some(entry) = self.net_logs.iter_mut().rev().find(|e| e.id == req_id) {
+            entry.state = state;
+            entry.status = 0;
+            entry.from_cache = false;
+            entry.content_type = err.to_owned();
+            entry.duration_ms = duration_ms;
+        } else if !canceled {
+            self.net_logs.push(NetLogEntry {
+                id: req_id,
+                state,
+                kind: NetInitiatorKind::Other,
+                method: method.to_owned(),
+                url: url.to_owned(),
+                status: 0,
+                from_cache: false,
+                content_type: err.to_owned(),
+                size_bytes: 0,
+                encoded_body_size: 0,
+                transfer_size: 0,
+                started_ms: net_clock_ms(started_at),
+                duration_ms,
+                is_subframe: self.frames.context.is_some(),
+            });
+            self.cap_completed_net_logs();
+        }
+        self.bump_net_ledger();
+        if warn_console
+            && !canceled
+            && let Some(js) = &mut self.js
             && js.console.len() < 512
         {
             js.console.push(ConsoleEntry {
@@ -4252,6 +4679,252 @@ impl Tab {
                 text: format!("Network warning ({url}): {err}"),
             });
         }
+    }
+
+    fn cancel_active_net_logs(&mut self) {
+        let now_ms = net_now_ms();
+        let mut changed = false;
+        for entry in &mut self.net_logs {
+            if entry.state.is_active() {
+                entry.state = NetReqState::Canceled;
+                entry.duration_ms = now_ms.saturating_sub(entry.started_ms);
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_net_ledger();
+        }
+    }
+
+    fn reset_or_preserve_net_logs_on_nav(&mut self) {
+        if self.preserve_net_log {
+            self.cancel_active_net_logs();
+            self.cap_completed_net_logs();
+        } else if !self.net_logs.is_empty() {
+            self.net_logs.clear();
+            self.bump_net_ledger();
+        }
+    }
+
+    fn cap_completed_net_logs(&mut self) {
+        const MAX_LEDGER_LEN: usize = 512;
+        if self.net_logs.len() <= MAX_LEDGER_LEN {
+            return;
+        }
+        let mut to_drop = self.net_logs.len() - MAX_LEDGER_LEN;
+        self.net_logs.retain(|e| {
+            if to_drop > 0 && !e.state.is_active() {
+                to_drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub(super) fn drain_js_transfers(&mut self) {
+        let is_subframe = self.frames.context.is_some();
+        let drained = if let Some(js) = &mut self.js {
+            if js.transfers.is_empty() {
+                false
+            } else {
+                self.net_logs.extend(
+                    js.transfers
+                        .drain(..)
+                        .map(|r| NetLogEntry::from_js_transfer(r, is_subframe)),
+                );
+                true
+            }
+        } else {
+            false
+        };
+        if drained {
+            self.cap_completed_net_logs();
+            self.bump_net_ledger();
+        }
+    }
+
+    pub(super) fn harvest_js_telemetry(&mut self) {
+        let Some(js) = &mut self.js else {
+            return;
+        };
+        let tick = js.take_js_tick_telemetry();
+        if tick.total_us() == 0 {
+            return;
+        }
+        self.telemetry.js_eval_us = tick.eval_us;
+        self.telemetry.js_timers_us = tick.timers_us;
+        self.telemetry.js_raf_us = tick.raf_us;
+        self.telemetry.js_events_us = tick.events_us;
+        self.telemetry.js_microtasks_obs_us = tick.microtasks_obs_us;
+        self.telemetry.js_gc_us = tick.gc_us;
+        self.telemetry_seq = self.telemetry_seq.wrapping_add(1);
+    }
+
+    fn local_active_network_counts(&self, depth: usize) -> (usize, usize) {
+        if depth > 4 {
+            return (0, 0);
+        }
+        let mut doc_net = self.pending_requests + self.pending_preload_requests;
+        let mut bg_net = self
+            .js
+            .as_ref()
+            .map_or(0, JsRuntime::active_transfer_count);
+        for child in self.frames.child_tabs() {
+            let (cd, cb) = child.local_active_network_counts(depth + 1);
+            doc_net = doc_net.saturating_add(cd);
+            bg_net = bg_net.saturating_add(cb);
+        }
+        (doc_net, bg_net)
+    }
+
+    /// Returns `(pending_doc_net, pending_bg_net)` for this tab (and child frames / Workers).
+    pub fn active_network_counts(&self) -> (u16, u16) {
+        if let Some(worker) = &self.worker {
+            return worker.active_network_counts(self.pending_requests > 0);
+        }
+        let (d, b) = self.local_active_network_counts(0);
+        (d.min(u16::MAX as usize) as u16, b.min(u16::MAX as usize) as u16)
+    }
+
+    #[inline]
+    pub fn pending_total_net(&self) -> u16 {
+        let (d, b) = self.active_network_counts();
+        d.saturating_add(b)
+    }
+
+    pub(super) fn combined_net_activity_gen(&self) -> u64 {
+        fn walk(tab: &Tab, depth: usize) -> u64 {
+            if depth > 4 {
+                return 0;
+            }
+            let mut g = tab.net_ledger_gen;
+            if let Some(js) = &tab.js {
+                g = g.wrapping_add(js.net_activity_gen());
+            }
+            for child in tab.frames.child_tabs() {
+                g = g.wrapping_add(walk(child, depth + 1));
+            }
+            g
+        }
+        walk(self, 0)
+    }
+
+    pub(super) fn collect_perf_snapshot(&self) -> PerfSnapshot {
+        let (js_live_objects, js_heap_bytes, retained_media, active_workers, in_heap_children, long_tasks) =
+            if let Some(js) = &self.js {
+                let (objs, heap_b) = js.approx_heap_stats();
+                let lt: Vec<PerfLongTask> = js
+                    .long_tasks()
+                    .iter()
+                    .map(|r| PerfLongTask {
+                        at_ms: r.at_ms,
+                        duration_us: r.duration_us,
+                        stage: r.stage as u8,
+                        is_long_task: r.is_long_task,
+                        detail: r.detail.chars().take(120).collect(),
+                    })
+                    .collect();
+                (
+                    objs,
+                    heap_b,
+                    js.retained_media_bytes(),
+                    js.active_worker_count(),
+                    js.active_child_realm_count(),
+                    lt,
+                )
+            } else {
+                (0, 0, 0, 0, 0, Vec::new())
+            };
+        let mut dom_nodes = self.doc().map_or(0, |d| d.nodes.len() as u32);
+        let mut child_tabs = 0usize;
+        let mut image_bytes = self.image_queue.bytes as u64;
+        for svg in self.svg_cache.values() {
+            image_bytes = image_bytes.saturating_add(svg.data.len() as u64);
+        }
+        for child in self.frames.child_tabs() {
+            child_tabs += 1;
+            dom_nodes = dom_nodes.saturating_add(child.doc().map_or(0, |d| d.nodes.len() as u32));
+            image_bytes = image_bytes.saturating_add(child.image_queue.bytes as u64);
+        }
+        PerfSnapshot {
+            js_eval_us: self.telemetry.js_eval_us,
+            js_timers_us: self.telemetry.js_timers_us,
+            js_raf_us: self.telemetry.js_raf_us,
+            js_events_us: self.telemetry.js_events_us,
+            js_microtasks_obs_us: self.telemetry.js_microtasks_obs_us,
+            js_gc_us: self.telemetry.js_gc_us,
+            style_us: self.telemetry.style_us,
+            layout_us: self.telemetry.layout_us,
+            paint_us: self.telemetry.paint_us,
+            scroll_blit_hit: self.telemetry.scroll_blit_hit,
+            scroll_blit_hit_pct: self.telemetry.scroll_blit_hit_pct(),
+            dirty_pixels_pct: self.telemetry.dirty_pixels_pct,
+            gpu_nv12_active: self.promoted_video_node.is_some(),
+            style_recalcs: self.telemetry.style_recalcs,
+            layout_passes: self.telemetry.layout_passes,
+            paint_passes: self.telemetry.paint_passes,
+            dom_nodes,
+            styled_nodes: self.styles.len() as u32,
+            layout_boxes: self.layout.as_ref().map_or(0, |l| l.node_bounds.len() as u32),
+            decoded_images: self.images.len() as u32,
+            active_subframes: (child_tabs + in_heap_children).min(u16::MAX as usize) as u16,
+            active_workers: active_workers.min(u16::MAX as usize) as u16,
+            js_live_objects,
+            js_heap_bytes,
+            image_media_bytes: image_bytes.saturating_add(retained_media),
+            long_tasks,
+        }
+    }
+
+    /// Polls `(working_set_bytes, private_commit_bytes)` at most every 500 ms (2 Hz).
+    pub fn process_memory_bytes(&mut self) -> (u64, u64) {
+        if let Some(worker) = &mut self.worker {
+            return worker.poll_process_memory();
+        }
+        let now = std::time::Instant::now();
+        if self
+            .last_ram_poll
+            .is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(500))
+        {
+            self.last_ram_poll = Some(now);
+            if let Some(mem) = ferrum_platform::current_process_memory_bytes() {
+                self.cached_ram_bytes = mem;
+            }
+        }
+        self.cached_ram_bytes
+    }
+
+    /// Non-mutating read of the latest 2 Hz sampled `(working_set_bytes, private_commit_bytes)`.
+    pub fn cached_memory_bytes(&self) -> (u64, u64) {
+        if let Some(worker) = &self.worker {
+            return worker.cached_process_memory();
+        }
+        self.cached_ram_bytes
+    }
+
+    /// Elapsed milliseconds for an unacknowledged renderer work turn (`0` when responsive).
+    pub fn live_stall_ms(&self, now: std::time::Instant) -> u32 {
+        self.worker
+            .as_ref()
+            .map_or(0, |w| w.live_stall_ms(now))
+    }
+
+    /// Returns `(js_us, style_us, layout_us, paint_us, scroll_blit_hit, dirty_pixels_pct, telemetry_seq)`
+    /// for the latest completed renderer work turn.
+    pub fn latest_stage_timings(&self) -> (u32, u32, u32, u32, bool, u8, u32) {
+        if let Some(worker) = &self.worker {
+            return worker.latest_stage_timings();
+        }
+        (
+            self.telemetry.js_total_us(),
+            self.telemetry.style_us,
+            self.telemetry.layout_us,
+            self.telemetry.paint_us,
+            self.telemetry.scroll_blit_hit,
+            self.telemetry.dirty_pixels_pct,
+            self.telemetry_seq,
+        )
     }
 
     pub fn set_viewport(&mut self, w: f32, h: f32, dark_mode: bool) {
@@ -5001,6 +5674,7 @@ impl Tab {
             return;
         };
 
+        let style_t0 = std::time::Instant::now();
         // Re-collect live `<style>` and `<link rel="stylesheet">` tags in exact DOM document order!
         js.view.sources.external.clone_from(&self.external_stylesheets);
         let css_vp = MediaViewport {
@@ -5085,16 +5759,24 @@ impl Tab {
             measured = None;
         }
 
+        let mut style_elapsed_us = style_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        let mut layout_elapsed_us = 0u32;
         if measured.is_none() {
+            let lh_t0 = std::time::Instant::now();
             ferrum_layout::resolve_line_heights(Rc::make_mut(&mut self.styles), &mut js.fonts);
+            style_elapsed_us = style_elapsed_us
+                .saturating_add(lh_t0.elapsed().as_micros().min(u32::MAX as u128) as u32);
             if js.view.cascade.has_sizes() || self.styles.values().any(|st|
                 st.container_type != ferrum_css::ContainerType::Normal
             ) {
                 // Select background and mask resources from the *matching*
                 // container rules, not a provisional viewport-only style.
+                let lay_t0 = std::time::Instant::now();
                 measured = Some(js.layout_with_containers(
                     &mut self.styles, &combined_sheets, css_vp, Some(&self.images),
                 ));
+                layout_elapsed_us = layout_elapsed_us
+                    .saturating_add(lay_t0.elapsed().as_micros().min(u32::MAX as u128) as u32);
             }
         }
 
@@ -5414,6 +6096,7 @@ impl Tab {
             }
         }
 
+        let lay_t1 = std::time::Instant::now();
         let tree = measured.unwrap_or_else(|| js.layout_with_containers(
             &mut self.styles, &combined_sheets, css_vp, Some(&self.images),
         ));
@@ -5422,6 +6105,29 @@ impl Tab {
         js.view.svg_sprites = Rc::clone(&self.svg_sprites);
         js.view.layout = Some(Rc::clone(&tree));
         js.sync_in_heap_frame_viewports();
+        layout_elapsed_us = layout_elapsed_us
+            .saturating_add(lay_t1.elapsed().as_micros().min(u32::MAX as u128) as u32);
+        let styled_len = self.styles.len();
+        let boxes_len = tree.node_bounds.len();
+        if style_elapsed_us >= ferrum_js::SLOW_FRAME_THRESHOLD_US {
+            js.record_external_long_task(
+                ferrum_js::PerfStage::Style,
+                style_elapsed_us,
+                format!("Style cascade ({styled_len} nodes)"),
+            );
+        }
+        if layout_elapsed_us >= ferrum_js::SLOW_FRAME_THRESHOLD_US {
+            js.record_external_long_task(
+                ferrum_js::PerfStage::Layout,
+                layout_elapsed_us,
+                format!("Layout ({boxes_len} boxes)"),
+            );
+        }
+        self.telemetry.style_us = style_elapsed_us;
+        self.telemetry.layout_us = layout_elapsed_us;
+        self.telemetry.style_recalcs = self.telemetry.style_recalcs.saturating_add(1);
+        self.telemetry.layout_passes = self.telemetry.layout_passes.saturating_add(1);
+        self.telemetry_seq = self.telemetry_seq.wrapping_add(1);
         self.layout = Some(tree);
         self.has_fixed_bg = self.styles.values().any(|s| {
             s.background_fixed || s.background_layers.iter().any(|l| l.fixed)
@@ -6619,6 +7325,52 @@ impl Tab {
         let prev_layout_ptr = self.layout.as_ref().map(|l| Rc::as_ptr(l) as usize);
         self.set_viewport(vp_rect.width, vp_rect.height, self.dark_mode);
         self.ensure_layout(fonts);
+        let paint_t0 = std::time::Instant::now();
+        let (did_partial, blit_hit, dirty_pct) = self.paint_after_layout(
+            painter,
+            fonts,
+            vp_rect,
+            caret_visible,
+            dirty_rect,
+            prev_layout_ptr,
+        );
+        let paint_us = paint_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        self.telemetry.paint_us = paint_us;
+        self.telemetry.scroll_blit_hit = blit_hit;
+        self.telemetry.dirty_pixels_pct = dirty_pct;
+        self.telemetry.paint_passes = self.telemetry.paint_passes.saturating_add(1);
+        if prev_layout_ptr.is_some()
+            && prev_layout_ptr == self.layout.as_ref().map(|l| Rc::as_ptr(l) as usize)
+        {
+            self.telemetry.scroll_blit_attempts =
+                self.telemetry.scroll_blit_attempts.saturating_add(1);
+            if blit_hit {
+                self.telemetry.scroll_blit_hits_window =
+                    self.telemetry.scroll_blit_hits_window.saturating_add(1);
+            }
+        }
+        if paint_us >= ferrum_js::SLOW_FRAME_THRESHOLD_US
+            && let Some(js) = &mut self.js
+        {
+            js.record_external_long_task(
+                ferrum_js::PerfStage::Paint,
+                paint_us,
+                format!("Paint ({dirty_pct}% dirty)"),
+            );
+        }
+        self.telemetry_seq = self.telemetry_seq.wrapping_add(1);
+        did_partial
+    }
+
+    fn paint_after_layout(
+        &mut self,
+        painter: &mut Painter,
+        fonts: &mut FontSystem,
+        vp_rect: Rect,
+        caret_visible: bool,
+        dirty_rect: Option<Rect>,
+        prev_layout_ptr: Option<usize>,
+    ) -> (bool, bool, u8) {
         self.render_frames(fonts, caret_visible);
         self.sync_select_popup();
 
@@ -6849,7 +7601,8 @@ impl Tab {
                             );
                             js.record_paint();
                             self.scroll_blit_hits += 1;
-                            return false;
+                            let pct = ((dirty_area * 100) / vp_area.max(1)).min(100) as u8;
+                            return (false, true, pct);
                         }
                     }
                 } else if dy == 0 && raw_dy.abs() < 1e-3 && elem_changed {
@@ -6875,6 +7628,7 @@ impl Tab {
                         }
                     }
                     let mut inner_blit_done = false;
+                    let mut inner_blit_pct = 0u8;
                     if changed_ids.len() == 1
                         && let Some(new_plan) = layout.scroll_blit_fixed_plan(sx, sy, Some(&offsets))
                     {
@@ -7177,6 +7931,8 @@ impl Tab {
                                         );
                                         js.record_paint();
                                         self.scroll_blit_hits += 1;
+                                        inner_blit_pct =
+                                            ((dirty_area * 100) / vp_area.max(1)).min(100) as u8;
                                         inner_blit_done = true;
                                     }
                                 }
@@ -7184,7 +7940,7 @@ impl Tab {
                         }
                     }
                     if inner_blit_done {
-                        return false;
+                        return (false, true, inner_blit_pct);
                     }
                     for &id in &changed_ids {
                         match layout.scrollport_viewport_rect(id, sx, sy, Some(&offsets)) {
@@ -7233,6 +7989,10 @@ impl Tab {
                     }
                     if all_resolved {
                         let merged = merge_dirty_rects(dirty_rects);
+                        let dirty_area: u64 = merged
+                            .iter()
+                            .map(|r| (r.width.ceil() as u64) * (r.height.ceil() as u64))
+                            .sum();
                         for dr in merged {
                             paint_with_sprites(Some(&self.svg_sprites),
                                 painter,
@@ -7276,7 +8036,8 @@ impl Tab {
                         );
                         js.record_paint();
                         self.scroll_blit_hits += 1;
-                        return false;
+                        let pct = ((dirty_area * 100) / vp_area.max(1)).min(100) as u8;
+                        return (false, true, pct);
                     }
                 } else if dy != 0
                     && !elem_changed
@@ -7541,7 +8302,8 @@ impl Tab {
                                 );
                                 js.record_paint();
                                 self.scroll_blit_hits += 1;
-                                return false;
+                                let pct = ((dirty_area * 100) / vp_area.max(1)).min(100) as u8;
+                                return (false, true, pct);
                             }
                         }
                     }
@@ -7657,7 +8419,15 @@ impl Tab {
                 self.retained_scroll_bufs.retain(|e| e.buf_ptr != buf_ptr);
             }
 
-            effective_dirty.is_some()
+            let dirty_pct = if let Some(dr) = effective_dirty {
+                let vp_area = (vp_rect.width.ceil().max(1.0) as u64)
+                    * (vp_rect.height.ceil().max(1.0) as u64);
+                let area = (dr.width.ceil().max(0.0) as u64) * (dr.height.ceil().max(0.0) as u64);
+                ((area * 100) / vp_area.max(1)).min(100) as u8
+            } else {
+                100
+            };
+            (effective_dirty.is_some(), false, dirty_pct)
         } else {
             self.retained_scroll_bufs.clear();
             let bg = if self.dark_mode {
@@ -7666,7 +8436,7 @@ impl Tab {
                 [255, 255, 255, 255]
             };
             painter.fill_rect(vp_rect.x, vp_rect.y, vp_rect.width, vp_rect.height, bg);
-            false
+            (false, false, 100)
         }
     }
 
@@ -9400,6 +10170,8 @@ impl Tab {
                 self.needs_style_and_layout = true;
             }
         }
+        self.drain_js_transfers();
+        self.harvest_js_telemetry();
         self.needs_repaint = true;
     }
 

@@ -18,6 +18,20 @@ pub(super) struct Registry {
     tasks: VecDeque<(ObjId, Action)>,
     serial: u64,
 }
+impl Registry {
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.buffers
+            .values()
+            .map(|slot| {
+                slot.buffer.bytes()
+                    + match &slot.operation {
+                        Some((_, Operation::Append(data))) => data.len(),
+                        _ => 0,
+                    }
+            })
+            .sum()
+    }
+}
 struct Media {
     node: Option<NodeId>,
     feed: Feed,

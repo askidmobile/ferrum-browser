@@ -6,7 +6,11 @@ use crate::{body, byte_stream, events, pairs};
 mod download;
 use ferrum_net::{Credentials, HttpRequest, HttpResponse};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, mpsc};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant};
 
 const MAX_RUNNING_PER_ORIGIN: usize = 6;
@@ -14,11 +18,70 @@ const MAX_RUNNING_TOTAL: usize = 32;
 const MAX_PENDING: usize = 128;
 type Response = Result<HttpResponse, String>;
 
+static NEXT_NET_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a globally unique, strictly monotonic network request ID across
+/// document tabs, child frames, `JsRuntime` realms, and Web Worker threads.
+#[inline]
+pub fn next_net_request_id() -> u64 {
+    NEXT_NET_REQ_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Returns the latest allocated network request ID (`0` if none yet).
+#[inline]
+pub fn current_net_request_id() -> u64 {
+    NEXT_NET_REQ_ID.load(Ordering::Relaxed).saturating_sub(1)
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum TransferState {
+    Queued = 0,
+    Pending = 1,
+    Streaming = 2,
+    #[default]
+    Done = 3,
+    Failed = 4,
+    Canceled = 5,
+    Opaque = 6,
+}
+
+impl TransferState {
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Pending | Self::Streaming)
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum TransferKind {
+    Document = 0,
+    Style = 1,
+    Script = 2,
+    Module = 3,
+    #[default]
+    Fetch = 4,
+    Xhr = 5,
+    Beacon = 6,
+    Image = 7,
+    Font = 8,
+    Media = 9,
+    Worker = 10,
+    Iframe = 11,
+    Preload = 12,
+    Other = 13,
+}
+
 fn origin_key(url: &ferrum_net::Url) -> String {
     url.origin()
 }
 
+#[derive(Clone, Debug)]
 pub struct Transfer {
+    pub id: u64,
+    pub state: TransferState,
+    pub kind: TransferKind,
     pub method: String,
     pub url: String,
     pub status: u16,
@@ -27,11 +90,24 @@ pub struct Transfer {
     pub size_bytes: usize,
     pub encoded_body_size: usize,
     pub transfer_size: usize,
+    pub started_at: Instant,
     pub duration_ms: u64,
 }
 impl Transfer {
-    pub(crate) fn new(req: &HttpRequest) -> Self {
+    pub(crate) fn with_kind(req: &HttpRequest, kind: TransferKind, started_at: Instant) -> Self {
+        Self::with_id_and_kind(next_net_request_id(), req, kind, TransferState::Queued, started_at)
+    }
+    pub(crate) fn with_id_and_kind(
+        id: u64,
+        req: &HttpRequest,
+        kind: TransferKind,
+        state: TransferState,
+        started_at: Instant,
+    ) -> Self {
         Self {
+            id,
+            state,
+            kind,
             method: req.method.clone(),
             url: req.url.to_string(),
             status: 0,
@@ -40,16 +116,23 @@ impl Transfer {
             size_bytes: 0,
             encoded_body_size: 0,
             transfer_size: 0,
+            started_at,
             duration_ms: 0,
         }
     }
-    pub(crate) fn finish(mut self, result: &Response, start: Instant) -> Self {
+    pub(crate) fn finish(self, result: &Response, start: Instant) -> Self {
+        self.finish_ex(result, start, false)
+    }
+    pub(crate) fn finish_ex(mut self, result: &Response, start: Instant, canceled: bool) -> Self {
         self.duration_ms = start.elapsed().as_millis() as u64;
         if let Ok(r) = result {
             // An opaque response has no exposed URL. The inspector already
             // knows the requested URL and must not show the internal sentinel.
             if r.status != 0 {
                 self.url = r.final_url.to_string();
+                self.state = TransferState::Done;
+            } else {
+                self.state = TransferState::Opaque;
             }
             self.status = r.status;
             self.from_cache = r.from_cache;
@@ -60,8 +143,18 @@ impl Transfer {
         } else if let Err(error) = result {
             // Keep the same failure information as HTML subresource requests
             // for the browser's inspector. Never expose it to the JS promise.
+            self.state = if canceled {
+                TransferState::Canceled
+            } else {
+                TransferState::Failed
+            };
             self.content_type = error.chars().take(256).collect();
         }
+        self
+    }
+    pub(crate) fn cancel(mut self, start: Instant) -> Self {
+        self.duration_ms = start.elapsed().as_millis() as u64;
+        self.state = TransferState::Canceled;
         self
     }
 }
@@ -91,6 +184,7 @@ struct Job {
 
 pub(crate) struct Requests {
     serial: u64,
+    pub(crate) activity_gen: u64,
     sender: mpsc::Sender<(u64, Response)>,
     receiver: mpsc::Receiver<(u64, Response)>,
     active: usize,
@@ -107,6 +201,7 @@ impl Default for Requests {
         let (sender, receiver) = mpsc::channel();
         Self {
             serial: 0,
+            activity_gen: 0,
             sender,
             receiver,
             active: 0,
@@ -126,10 +221,56 @@ impl JsRuntime {
     /// progress or completion is queued for delivery on the document thread.
     pub fn set_net_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
         self.channels.update_waker(&waker);
+        self.workers.set_net_waker(&waker);
         self.requests.net_waker = Some(waker);
+    }
+
+    /// Snapshots all currently queued, pending, or actively streaming transfers
+    /// across `fetch()`, `XMLHttpRequest`, `sendBeacon()`, ES modules, media,
+    /// `<object>` frame fetches, and dedicated Web Workers.
+    pub fn collect_active_transfers(&self) -> Vec<Transfer> {
+        let mut out = Vec::new();
+        self.requests.collect_active(&mut out);
+        self.collect_active_module_transfers(&mut out);
+        self.collect_active_frame_transfers(&mut out);
+        self.collect_active_media_transfers(&mut out);
+        self.workers.collect_active_transfers(&mut out);
+        out.sort_by_key(|t| (t.started_at, t.id));
+        out
+    }
+
+    /// Fast O(1) count of active background transfers across this runtime and its Workers.
+    pub fn active_transfer_count(&self) -> usize {
+        self.requests.pending.len()
+            + self.modules_active_count()
+            + self.active_frame_transfer_count()
+            + self.active_media_transfer_count()
+            + self.workers.active_transfer_count()
+    }
+
+    /// Monotonic generation bumped whenever any JS network transfer changes state
+    /// or receives headers/chunks.
+    pub fn net_activity_gen(&self) -> u64 {
+        self.requests
+            .activity_gen
+            .wrapping_add(self.modules_activity_gen())
+            .wrapping_add(self.frame_activity_gen)
+            .wrapping_add(self.media_activity_gen())
+            .wrapping_add(self.workers.activity_gen())
+    }
+
+    /// Aborts all queued/in-flight JS transfers on user Stop, recording each as `Canceled`.
+    pub fn cancel_all_requests_for_stop(&mut self) {
+        self.requests.cancel_all(&mut self.transfers);
+        self.cancel_in_flight_frame_transfers();
+        self.cancel_pending_media_transfers();
     }
 }
 impl Requests {
+    #[inline]
+    pub(crate) fn bump_activity(&mut self) {
+        self.activity_gen = self.activity_gen.wrapping_add(1);
+    }
     pub fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.pending
             .values()
@@ -147,11 +288,73 @@ impl Requests {
             p.deadline = (ms != 0).then(|| p.start + Duration::from_millis(ms as u64));
         }
     }
-    pub fn cancel(&mut self, id: u64) {
-        self.pending.remove(&id);
+    pub fn cancel(&mut self, id: u64, transfers: &mut Vec<Transfer>) {
+        if let Some(p) = self.pending.remove(&id) {
+            transfers.push(p.info.cancel(p.start));
+            self.bump_activity();
+        }
         self.queue.retain(|job| job.id != id);
     }
-    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+    pub fn cancel_all(&mut self, transfers: &mut Vec<Transfer>) {
+        let mut ids: Vec<u64> = self.pending.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if let Some(p) = self.pending.remove(&id) {
+                transfers.push(p.info.cancel(p.start));
+            }
+        }
+        self.queue.clear();
+        if !transfers.is_empty() {
+            self.bump_activity();
+        }
+    }
+    pub(crate) fn collect_active(&self, out: &mut Vec<Transfer>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        for (&id, p) in &self.pending {
+            let mut snap = p.info.clone();
+            snap.duration_ms = p.start.elapsed().as_millis() as u64;
+            let is_queued = self.queue.iter().any(|j| j.id == id);
+            let mut inbox_bytes = 0usize;
+            let mut inbox_has_head = false;
+            if let Some(inbox) = &p.incoming
+                && let Ok(batch) = inbox.try_lock()
+            {
+                inbox_bytes = batch.queued_bytes();
+                if let Some(head) = batch.peek_head() {
+                    inbox_has_head = true;
+                    snap.status = head.status;
+                    snap.from_cache = head.from_cache;
+                    if head.status != 0 {
+                        snap.url = head.final_url.to_string();
+                        snap.content_type = head.content_type().unwrap_or_default().to_owned();
+                    }
+                }
+            }
+            snap.size_bytes = snap.size_bytes.saturating_add(inbox_bytes);
+            if is_queued {
+                snap.state = TransferState::Queued;
+            } else if p.stream.is_some()
+                || snap.state == TransferState::Streaming
+                || snap.size_bytes > 0
+                || inbox_has_head
+                || snap.status != 0
+            {
+                snap.state = TransferState::Streaming;
+                snap.encoded_body_size = snap.encoded_body_size.max(snap.size_bytes);
+            } else {
+                snap.state = TransferState::Pending;
+            }
+            out.push(snap);
+        }
+    }
+    pub(crate) fn discard_realm(
+        &mut self,
+        realm: u16,
+        heap: &[crate::value::JsObject],
+        transfers: &mut Vec<Transfer>,
+    ) {
         if realm == 0 {
             return;
         }
@@ -161,7 +364,7 @@ impl Requests {
             .filter_map(|(&id, p)| (p.realm == realm).then_some(id))
             .collect();
         for id in ids {
-            self.cancel(id);
+            self.cancel(id, transfers);
         }
         self.xhr
             .retain(|id, _| heap.get(id.0).is_none_or(|o| o.realm != realm));
@@ -267,8 +470,8 @@ fn realm_origin_url(rt: &JsRuntime, realm: crate::realms::RealmId) -> ferrum_net
 }
 
 pub(crate) fn sync(rt: &mut JsRuntime, req: HttpRequest, credentials: Credentials) -> Response {
-    let info = Transfer::new(&req);
     let start = Instant::now();
+    let info = Transfer::with_kind(&req, TransferKind::Xhr, start);
     let origin = realm_origin_url(rt, rt.realms.current);
     let result = if req.url.scheme == "blob" {
         blob_response(&origin, rt.csp.as_ref(), &req, resolve_blob(rt, &req).as_deref())
@@ -280,9 +483,11 @@ pub(crate) fn sync(rt: &mut JsRuntime, req: HttpRequest, credentials: Credential
         rt.record_resource(&info.url, response, "xmlhttprequest");
     }
     rt.transfers.push(info.finish(&result, start));
+    rt.requests.bump_activity();
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn enqueue(
     rt: &mut JsRuntime,
     id: u64,
@@ -291,8 +496,9 @@ pub(crate) fn enqueue(
     credentials: Credentials,
     timeout_ms: Option<u32>,
     signal: Option<ObjId>,
+    kind: TransferKind,
 ) -> Result<(), String> {
-    enqueue_with_snapshot(rt, id, owner, req, credentials, timeout_ms, signal, None)
+    enqueue_with_snapshot(rt, id, owner, req, credentials, timeout_ms, signal, None, kind)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -305,6 +511,7 @@ fn enqueue_with_snapshot(
     timeout_ms: Option<u32>,
     signal: Option<ObjId>,
     snapshot: Option<(ferrum_net::Url, Option<ferrum_net::CspPolicy>)>,
+    kind: TransferKind,
 ) -> Result<(), String> {
     if rt.requests.pending.len() >= MAX_PENDING {
         return Err("Too many pending requests".into());
@@ -329,7 +536,7 @@ fn enqueue_with_snapshot(
     let deadline = timeout_ms
         .filter(|&n| n > 0)
         .map(|n| start + Duration::from_millis(u64::from(n)));
-    let info = Transfer::new(&req);
+    let info = Transfer::with_kind(&req, kind, start);
     let realm = rt.heap[owner.0].realm;
     let (origin, csp) = snapshot.unwrap_or_else(|| {
         (
@@ -367,6 +574,7 @@ fn enqueue_with_snapshot(
     } else {
         rt.requests.queue.push_back(job)
     }
+    rt.requests.bump_activity();
     run_queue(rt);
     Ok(())
 }
@@ -408,6 +616,10 @@ fn run_queue(rt: &mut JsRuntime) {
         let tx = rt.requests.sender.clone();
         let waker = rt.requests.net_waker.clone();
         if req.url.scheme == "blob" {
+            if let Some(p) = rt.requests.pending.get_mut(&id) {
+                p.info.state = TransferState::Pending;
+            }
+            rt.requests.bump_activity();
             let response = blob_response(&origin, csp.as_ref(), &req, blob.as_deref());
             let _ = rt.requests.pending[&id].done.set(Instant::now());
             let _ = tx.send((id, response));
@@ -418,6 +630,7 @@ fn run_queue(rt: &mut JsRuntime) {
         }
         let client = rt.http_client.clone();
         let pending = rt.requests.pending.get_mut(&id).unwrap();
+        pending.info.state = TransferState::Pending;
         let done = pending.done.clone();
         let alive = Arc::downgrade(&pending.alive);
         let progress = if req.keepalive {
@@ -425,6 +638,7 @@ fn run_queue(rt: &mut JsRuntime) {
         } else {
             Some(download::attach(pending, waker.clone()))
         };
+        rt.requests.bump_activity();
         ferrum_net::dispatch_http(
             move || {
                 if !req.keepalive && alive.upgrade().is_none() {
@@ -466,7 +680,15 @@ fn complete(rt: &mut JsRuntime, id: u64, result: Response, timed_out: bool, reas
     let method = p.info.method.clone();
     let realm = p.realm;
     let size_bytes = p.info.size_bytes;
-    rt.transfers.push(p.info.finish(&result, p.start));
+    let was_canceled = !timed_out
+        && (reason.is_some()
+            || matches!(
+                result.as_ref().err().map(String::as_str),
+                Some("Request cancelled" | "Navigation cancelled")
+            ));
+    rt.transfers
+        .push(p.info.finish_ex(&result, p.start, was_canceled));
+    rt.requests.bump_activity();
     rt.with_realm(realm, |rt| {
         if let Ok(response) = &result {
             rt.record_resource_bytes(
@@ -805,8 +1027,18 @@ pub(crate) fn submit_with_snapshot(
         if req.same_origin_only && req.url.scheme != "blob" && !rt.base_url.same_origin(&req.url) {
             return Err(rt.throw_str("TypeError: Cross-origin request"));
         }
-        enqueue_with_snapshot(rt, id, p, req, credentials, None, signal, snapshot)
-            .map_err(|e| rt.throw_str(e))
+        enqueue_with_snapshot(
+            rt,
+            id,
+            p,
+            req,
+            credentials,
+            None,
+            signal,
+            snapshot,
+            TransferKind::Fetch,
+        )
+        .map_err(|e| rt.throw_str(e))
     });
     if let Err(e) = result {
         rt.settle_promise(p, e, true);
@@ -837,7 +1069,17 @@ pub(crate) fn beacon(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsV
     let owner = rt.create_promise(PromiseState::Pending);
     let id = rt.requests.next_id();
     Ok(JsVal::Bool(
-        enqueue(rt, id, owner, req, Credentials::Include, None, None).is_ok(),
+        enqueue(
+            rt,
+            id,
+            owner,
+            req,
+            Credentials::Include,
+            None,
+            None,
+            TransferKind::Beacon,
+        )
+        .is_ok(),
     ))
 }
 

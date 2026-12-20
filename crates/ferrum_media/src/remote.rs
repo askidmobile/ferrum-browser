@@ -46,6 +46,9 @@ pub struct Remote {
     taint_flag: Arc<AtomicBool>,
     pub fetched: u64,
     pub cached: u64,
+    pub initial_status: u16,
+    pub content_type: String,
+    pub from_cache: bool,
 }
 fn strong(response: &HttpResponse) -> Option<String> {
     let mut values = response
@@ -112,8 +115,14 @@ impl Remote {
             taint_flag,
             fetched: 0,
             cached: 0,
+            initial_status: 0,
+            content_type: String::new(),
+            from_cache: false,
         };
         let mut first = r.fetch(http.then_some(0))?;
+        r.initial_status = first.status;
+        r.from_cache = first.from_cache;
+        r.content_type = first.content_type().unwrap_or_default().to_owned();
         if first.status == 206 {
             let range = ByteRange::from_response(&first).ok_or(INVALID)?;
             if range.first != 0
@@ -139,6 +148,9 @@ impl Remote {
                 return Err("Missing strong media validator".into());
             }
             first = r.fetch(None)?;
+            r.initial_status = first.status;
+            r.from_cache = first.from_cache;
+            r.content_type = first.content_type().unwrap_or_default().to_owned();
         }
         if first.status != 200 || first.body.is_empty() || first.body.len() as u64 > MAX_FULL {
             return Err(INVALID.into());
@@ -147,6 +159,15 @@ impl Remote {
         r.final_url = first.final_url.to_string();
         r.full = Some(first.body);
         Ok(r)
+    }
+    pub fn final_url(&self) -> &str {
+        &self.final_url
+    }
+    pub fn total_size(&self) -> u64 {
+        self.size
+    }
+    pub fn is_fully_downloaded(&self) -> bool {
+        self.full.is_some() || (self.size > 0 && self.fetched.saturating_add(self.cached) >= self.size)
     }
     fn fetch(&mut self, at: Option<u64>) -> Res<HttpResponse> {
         self.cancel.check()?;

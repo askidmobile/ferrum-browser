@@ -160,6 +160,7 @@ struct Host {
     sockets: Sockets,
     channels: ChannelBroker,
     inflight: Arc<Mutex<Flights>>,
+    inflight_count: Arc<std::sync::atomic::AtomicU16>,
     shm: Arc<Mutex<ShmRegistry>>,
     surface: Frame,
     surface_seq: u64,
@@ -215,9 +216,14 @@ impl Host {
             let alive = Arc::downgrade(&token);
             used.active.insert(id, Some(token));
             used.bytes += size;
+            self.inflight_count
+                .store(used.active.len() as u16, std::sync::atomic::Ordering::Relaxed);
             alive
         };
+        self.pipe.wake_ui();
         let progress_writer = writer.clone();
+        let inflight_count = Arc::clone(&self.inflight_count);
+        let pipe_wake = Arc::clone(&self.pipe);
         ferrum_net::dispatch_http(
             move || {
                 if live.upgrade().is_none() {
@@ -243,9 +249,14 @@ impl Host {
                 if let Ok(packet) = payload {
                     let _ = write_packet(&writer, packet);
                 }
-                let mut used = lock(&permits);
-                used.active.remove(&id);
-                used.bytes -= size;
+                let rem = {
+                    let mut used = lock(&permits);
+                    used.active.remove(&id);
+                    used.bytes -= size;
+                    used.active.len() as u16
+                };
+                inflight_count.store(rem, std::sync::atomic::Ordering::Relaxed);
+                pipe_wake.wake_ui();
             },
         );
         Ok(())
@@ -839,12 +850,14 @@ fn run_document(
     let child = sandbox::spawn(MEMORY_LIMIT)?;
     let pid = child.process.id();
     let job = Arc::new(child.process);
+    let inflight_count = Arc::new(std::sync::atomic::AtomicU16::new(0));
     {
         let mut state = pipe.lock();
         if state.closed {
             return Ok(None);
         }
         state.process = Some(Arc::downgrade(&job));
+        state.broker_inflight = Some(Arc::clone(&inflight_count));
         state.starting = Some(Instant::now());
     }
     let gate: Gate = Arc::default();
@@ -884,6 +897,7 @@ fn run_document(
         sockets: Sockets::default(),
         channels: ChannelBroker::default(),
         inflight: Arc::default(),
+        inflight_count,
         shm: Arc::clone(&shm_reg),
         surface: Frame::default(),
         surface_seq: 0,

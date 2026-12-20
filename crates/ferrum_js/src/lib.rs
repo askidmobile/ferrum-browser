@@ -68,8 +68,14 @@ pub use ferrum_platform::js_kernels::{
 pub use animations::{CssAnimationNotice, PreservedMirrorCssState};
 pub use parser::{pre_parse_script, PreParsedScript};
 pub use realms::{InHeapRemoteFrame, MirrorDoc};
+pub use requests::{
+    Transfer, TransferKind, TransferState, current_net_request_id, next_net_request_id,
+};
 pub use value::{ConsoleEntry, JsVal, LogLevel, ObjId};
-pub use vm::{JsRuntime, uses_native_vm};
+pub use vm::{
+    JsRuntime, JsTickTelemetry, LONG_TASK_RING_CAP, LONG_TASK_THRESHOLD_US, LongTaskRecord,
+    PerfStage, SLOW_FRAME_THRESHOLD_US, uses_native_vm,
+};
 pub use web_apis::{dispatch_dom_event, wrap_dom_node, DomEventInit};
 
 /// Active execution backend for compiled numeric-loop bytecode.
