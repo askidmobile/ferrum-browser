@@ -164,6 +164,70 @@ struct Flights {
     bytes: usize,
 }
 
+fn live_flight_count(used: &Flights) -> u16 {
+    let active_live = used.active.values().filter(|t| t.is_some()).count();
+    let queued_live = used
+        .queued
+        .iter()
+        .filter(|q| q.token.is_some() && q.live.upgrade().is_some())
+        .count();
+    active_live
+        .saturating_add(queued_live)
+        .min(u16::MAX as usize) as u16
+}
+
+struct FlightGuard {
+    id: u64,
+    size: usize,
+    permits: Arc<Mutex<Flights>>,
+    inflight_count: Arc<std::sync::atomic::AtomicU16>,
+    pipe: Arc<Pipe>,
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        let mut to_launch = Vec::new();
+        {
+            let mut used = lock(&self.permits);
+            used.active.remove(&self.id);
+            used.bytes = used.bytes.saturating_sub(self.size);
+            while used.active.len() < MAX_ACTIVE_HOST_FETCHES {
+                let Some(mut next) = used.queued.pop_front() else {
+                    break;
+                };
+                let Some(tok) = next.token.take() else {
+                    used.bytes = used.bytes.saturating_sub(next.bytes.len());
+                    continue;
+                };
+                if next.live.upgrade().is_none() {
+                    used.bytes = used.bytes.saturating_sub(next.bytes.len());
+                    continue;
+                };
+                let next_alive = Arc::downgrade(&tok);
+                used.active.insert(next.id, Some(tok));
+                to_launch.push((next, next_alive));
+            }
+            self.inflight_count
+                .store(live_flight_count(&used), std::sync::atomic::Ordering::Relaxed);
+        }
+        self.pipe.wake_ui();
+        for (next, next_alive) in to_launch {
+            spawn_host_fetch(
+                next.id,
+                next.bytes,
+                next.network,
+                next.live,
+                next_alive,
+                next.writer,
+                Arc::clone(&self.permits),
+                Arc::clone(&self.inflight_count),
+                Arc::clone(&self.pipe),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_host_fetch(
     id: u64,
     bytes: Vec<u8>,
@@ -172,10 +236,18 @@ fn spawn_host_fetch(
     alive: std::sync::Weak<()>,
     writer: Writer,
     permits: Arc<Mutex<Flights>>,
+    inflight_count: Arc<std::sync::atomic::AtomicU16>,
+    pipe: Arc<Pipe>,
 ) {
     let size = bytes.len();
     let progress_writer = writer.clone();
-    let permits_after = Arc::clone(&permits);
+    let flight_guard = FlightGuard {
+        id,
+        size,
+        permits,
+        inflight_count,
+        pipe,
+    };
     ferrum_net::dispatch_http(
         move || {
             if live.upgrade().is_none() {
@@ -195,6 +267,7 @@ fn spawn_host_fetch(
                 )
         },
         move |response| {
+            let _guard = flight_guard;
             let payload = Packet::new(REPLY, id, &response).or_else(|_| {
                 let error =
                     Err::<HttpResponse, _>(String::from("NetworkError: response too large"));
@@ -203,41 +276,15 @@ fn spawn_host_fetch(
             if let Ok(packet) = payload {
                 let _ = write_packet(&writer, packet);
             }
-            let mut to_launch = Vec::new();
-            {
-                let mut used = lock(&permits_after);
-                used.active.remove(&id);
-                used.bytes = used.bytes.saturating_sub(size);
-                while used.active.len() < MAX_ACTIVE_HOST_FETCHES {
-                    let Some(mut next) = used.queued.pop_front() else {
-                        break;
-                    };
-                    let Some(tok) = next.token.take() else {
-                        used.bytes = used.bytes.saturating_sub(next.bytes.len());
-                        continue;
-                    };
-                    if next.live.upgrade().is_none() {
-                        used.bytes = used.bytes.saturating_sub(next.bytes.len());
-                        continue;
-                    }
-                    let next_alive = Arc::downgrade(&tok);
-                    used.active.insert(next.id, Some(tok));
-                    to_launch.push((next, next_alive));
-                }
-            }
-            for (next, next_alive) in to_launch {
-                spawn_host_fetch(
-                    next.id,
-                    next.bytes,
-                    next.network,
-                    next.live,
-                    next_alive,
-                    next.writer,
-                    Arc::clone(&permits_after),
-                );
-            }
         },
     );
+}
+
+fn next_child_net_epoch_id() -> u32 {
+    static NEXT_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    NEXT_EPOCH
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .max(1)
 }
 
 struct Host {
@@ -250,6 +297,7 @@ struct Host {
     sockets: Sockets,
     channels: ChannelBroker,
     inflight: Arc<Mutex<Flights>>,
+    inflight_count: Arc<std::sync::atomic::AtomicU16>,
     shm: Arc<Mutex<ShmRegistry>>,
     surface: Frame,
     surface_seq: u64,
@@ -314,14 +362,31 @@ impl Host {
                     writer,
                     token: Some(token),
                 });
+                self.inflight_count
+                    .store(live_flight_count(&used), std::sync::atomic::Ordering::Relaxed);
+                drop(used);
+                self.pipe.wake_ui();
                 return Ok(());
             }
             let alive = Arc::downgrade(&token);
             used.active.insert(id, Some(token));
             used.bytes += size;
+            self.inflight_count
+                .store(live_flight_count(&used), std::sync::atomic::Ordering::Relaxed);
             alive
         };
-        spawn_host_fetch(id, bytes, network, live, alive, writer, permits);
+        self.pipe.wake_ui();
+        spawn_host_fetch(
+            id,
+            bytes,
+            network,
+            live,
+            alive,
+            writer,
+            permits,
+            Arc::clone(&self.inflight_count),
+            Arc::clone(&self.pipe),
+        );
         Ok(())
     }
     fn service(&mut self, mut packet: Packet) -> io::Result<()> {
@@ -795,13 +860,29 @@ impl Host {
                 VIDEO_FRAME => self.direct_video(message)?,
                 CALL => self.service(message)?,
                 ABANDON if message.bytes.is_empty() => {
-                    let mut used = lock(&self.inflight);
-                    if let Some(token) = used.active.get_mut(&message.id) {
-                        *token = None;
-                    } else if let Some(pos) = used.queued.iter().position(|q| q.id == message.id)
-                        && let Some(removed) = used.queued.remove(pos)
-                    {
-                        used.bytes = used.bytes.saturating_sub(removed.bytes.len());
+                    let changed = {
+                        let mut used = lock(&self.inflight);
+                        if let Some(token) = used.active.get_mut(&message.id)
+                            && token.take().is_some()
+                        {
+                            let live = live_flight_count(&used);
+                            self.inflight_count
+                                .store(live, std::sync::atomic::Ordering::Relaxed);
+                            true
+                        } else if let Some(pos) = used.queued.iter().position(|q| q.id == message.id)
+                            && let Some(removed) = used.queued.remove(pos)
+                        {
+                            used.bytes = used.bytes.saturating_sub(removed.bytes.len());
+                            let live = live_flight_count(&used);
+                            self.inflight_count
+                                .store(live, std::sync::atomic::Ordering::Relaxed);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        self.pipe.wake_ui();
                     }
                 }
                 _ => return Err(ipc::invalid()),
@@ -916,6 +997,8 @@ pub(super) fn launch(
         init.zoom = session.zoom;
         init.view = work.view;
         init.user_activated = session.user_activated;
+        init.net_epoch_id = next_child_net_epoch_id();
+        init.net_clock_base_ms = crate::tab::net_now_ms();
         // Do not expose the previous URL, a form's body or the addresses
         // behind the Back/Forward buttons to this fresh process.
         work.input.push_front(Input::Task(Command::Navigate(
@@ -960,12 +1043,14 @@ fn run_document(
     let child = sandbox::spawn(MEMORY_LIMIT)?;
     let pid = child.process.id();
     let job = Arc::new(child.process);
+    let inflight_count = Arc::new(std::sync::atomic::AtomicU16::new(0));
     {
         let mut state = pipe.lock();
         if state.closed {
             return Ok(None);
         }
         state.process = Some(Arc::downgrade(&job));
+        state.broker_inflight = Some(Arc::clone(&inflight_count));
         state.starting = Some(Instant::now());
     }
     let gate: Gate = Arc::default();
@@ -1005,6 +1090,7 @@ fn run_document(
         sockets: Sockets::default(),
         channels: ChannelBroker::default(),
         inflight: Arc::default(),
+        inflight_count,
         shm: Arc::clone(&shm_reg),
         surface: Frame::default(),
         surface_seq: 0,
@@ -1022,6 +1108,14 @@ fn run_document(
                 host.receive(child.receive, pid)
             }))
             .unwrap_or_else(|_| Err(ipc::invalid()));
+            {
+                let mut used = lock(&host.inflight);
+                while let Some(q) = used.queued.pop_front() {
+                    used.bytes = used.bytes.saturating_sub(q.bytes.len());
+                }
+                host.inflight_count
+                    .store(live_flight_count(&used), std::sync::atomic::Ordering::Relaxed);
+            }
             {
                 let mut state = host.pipe.lock();
                 if !state.closed && state.next_document.is_none() {

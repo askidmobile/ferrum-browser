@@ -74,6 +74,7 @@ impl Drop for LinkedChild<'_> {
             self.tab.bump_paint_epoch();
         }
         self.tab.js = Some(vm);
+        self.tab.harvest_js_telemetry();
     }
 }
 
@@ -631,6 +632,7 @@ impl Tab {
             300.,
             150.,
         ));
+        tab.preserve_net_log = self.preserve_net_log;
         if let Some(waker) = &self.net_waker {
             tab.set_net_waker(Arc::clone(waker));
         }
@@ -935,20 +937,23 @@ impl Tab {
             stale.push((id, child.is_visual_mirror()));
         }
         let mut preserved_names: HashMap<NodeId, (String, Option<String>)> = HashMap::new();
+        let mut retired_children: Vec<(Box<Tab>, bool)> = Vec::new();
         for (id, was_mirror) in stale {
             let removed = self.frames.children.remove(&id);
-            if !was_mirror
-                && specs.iter().any(|(n, _, _, _)| *n == id)
-                && let Some(prev_child) = removed
-                && let Some(prev_ctx) = prev_child.tab.frames.context.as_ref()
-            {
-                let name = prev_child
-                    .tab
-                    .js
-                    .as_ref()
-                    .map(bridge::window_name)
-                    .unwrap_or_else(|| prev_ctx.frame_name.clone());
-                preserved_names.insert(id, (name, prev_ctx.prev_origin.clone()));
+            if let Some(prev_child) = removed {
+                if !was_mirror
+                    && specs.iter().any(|(n, _, _, _)| *n == id)
+                    && let Some(prev_ctx) = prev_child.tab.frames.context.as_ref()
+                {
+                    let name = prev_child
+                        .tab
+                        .js
+                        .as_ref()
+                        .map(bridge::window_name)
+                        .unwrap_or_else(|| prev_ctx.frame_name.clone());
+                    preserved_names.insert(id, (name, prev_ctx.prev_origin.clone()));
+                }
+                retired_children.push((prev_child.tab, was_mirror));
             }
             self.frames.surfaces.remove(&id);
             if self.frames.focus == Some(id) {
@@ -973,6 +978,12 @@ impl Tab {
             .values()
             .filter(|f| f.loaded.is_none())
             .count();
+        for (mut child_tab, was_mirror) in retired_children {
+            self.retire_child_telemetry(&mut child_tab, true);
+            if !was_mirror && self.preserve_net_log {
+                self.absorb_removed_child_net_logs(&mut child_tab);
+            }
+        }
         let mirror_updated = !mirror_updates.is_empty();
         for (id, spec, mirror) in mirror_updates {
             if let Some(child) = self.frames.children.get_mut(&id) {
@@ -4395,6 +4406,7 @@ fn install_mirror_doc(
         nested_tab.zoom = tab.zoom;
         nested_tab.dark_mode = tab.dark_mode;
         nested_tab.reduced_motion = tab.reduced_motion;
+        nested_tab.preserve_net_log = tab.preserve_net_log;
         nested_tab.language = tab.language;
         let (n_realm, n_doc_gen, n_scroll_notified, n_to_live, n_remote_slots) = install_mirror_doc(
             &mut nested_tab,

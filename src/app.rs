@@ -151,6 +151,8 @@ pub struct BrowserApp {
     settings_saved: bool,
     pub devtools_tab: DevToolsTab,
     pub devtools_console: crate::ui::console::DevToolsConsoleStore,
+    pub devtools_network: crate::ui::network::DevToolsNetworkStore,
+    pub perf_state: crate::ui::perf::AppPerfState,
 
     pub mouse_pos: (f32, f32),
     pub dragging_scrollbar: Option<f32>,
@@ -161,6 +163,7 @@ pub struct BrowserApp {
     pub needs_redraw: bool,
     gpu_video_overlay: bool,
     top_chrome_dirty: bool,
+    last_toolbar_pill_sig: Option<(bool, u32)>,
     last_present_sig: Option<(u32, u32, u32, u64, u32, usize, u8)>,
     last_present_scrollbar: (u32, Option<u32>, bool),
     last_present_hovered_link: Option<String>,
@@ -170,6 +173,7 @@ pub struct BrowserApp {
     wheel_speed: WheelSpeedModel,
     start_time: Instant,
     last_loading_redraw: Instant,
+    last_telemetry_redraw: Instant,
     caret_epoch: Instant,
     last_caret_on: bool,
     last_focused_node: Option<ferrum_html::NodeId>,
@@ -287,6 +291,8 @@ impl BrowserApp {
             settings_saved: true,
             devtools_tab: DevToolsTab::Elements,
             devtools_console: crate::ui::console::DevToolsConsoleStore::default(),
+            devtools_network: crate::ui::network::DevToolsNetworkStore::default(),
+            perf_state: crate::ui::perf::AppPerfState::default(),
             mouse_pos: (-1000.0, -1000.0),
             dragging_scrollbar: None,
             dragging_console_scrollbar: None,
@@ -296,6 +302,7 @@ impl BrowserApp {
             needs_redraw: true,
             gpu_video_overlay: false,
             top_chrome_dirty: true,
+            last_toolbar_pill_sig: None,
             last_present_sig: None,
             last_present_scrollbar: (0, None, false),
             last_present_hovered_link: None,
@@ -305,6 +312,7 @@ impl BrowserApp {
             wheel_speed: WheelSpeedModel::default(),
             start_time: Instant::now(),
             last_loading_redraw: Instant::now(),
+            last_telemetry_redraw: Instant::now(),
             caret_epoch: Instant::now(),
             last_caret_on: true,
             last_focused_node: None,
@@ -370,10 +378,22 @@ impl BrowserApp {
         );
         if self.last_present_sig == Some(cur_sig) && (win_w, win_h) == (self.painter.width, self.painter.height) {
             let vp = self.chrome_layout.webpage_viewport;
+            let present_t0 = Instant::now();
             if let Some(overlay) = self.tabs[self.active_tab].active_video_overlay(vp)
                 && window.present_video_only(overlay)
             {
+                let present_us = present_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
                 self.tabs[self.active_tab].note_video_submission(window.submitted_video());
+                let tab_id = self.tabs[self.active_tab].id;
+                let stages = self.tabs[self.active_tab].latest_stage_timings();
+                self.perf_state.record_frame(
+                    Instant::now(),
+                    tab_id,
+                    stages,
+                    0,
+                    present_us,
+                    crate::ui::perf::PresentMode::VideoOnly,
+                );
                 return;
             }
         }
@@ -454,6 +474,7 @@ impl BrowserApp {
         }
         self.focus = ActiveFocus::Page;
         self.cancel_console_drags();
+        self.perf_state.on_tab_switched();
         self.suggestions.clear();
         self.selected_suggestion = None;
         self.show_site_info = false;
@@ -464,6 +485,7 @@ impl BrowserApp {
             let query = self.find_input.text.clone();
             self.cur_tab_mut().update_find_query(&query);
         }
+        self.notify_active_devtools_panel();
         self.top_chrome_dirty = true;
         self.needs_redraw = true;
     }
@@ -569,6 +591,7 @@ impl BrowserApp {
         }
         let mut removed = self.tabs.remove(index);
         self.devtools_console.remove(removed.id);
+        self.devtools_network.remove(removed.id);
         if let Some(handle) = removed.stop_renderer() {
             self.retiring.push(handle);
         }
@@ -689,6 +712,29 @@ impl BrowserApp {
         self.sync_console_view();
     }
 
+    fn active_toolbar_pill_sig(&self, now: Instant) -> Option<(bool, u32)> {
+        let tab = &self.tabs[self.active_tab];
+        let stall_ms = tab.live_stall_ms(now);
+        if stall_ms >= 120 {
+            Some((true, stall_ms / 100))
+        } else if !tab.is_loading() {
+            let (_, bg_net) = tab.active_network_counts();
+            (bg_net > 0).then_some((false, u32::from(bg_net)))
+        } else {
+            None
+        }
+    }
+
+    fn notify_active_devtools_panel(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let visible = self.window_visible;
+        let focused = visible && self.window_focused && self.focus == ActiveFocus::Page;
+        let panel = (visible && self.show_devtools).then_some(self.devtools_tab);
+        self.tabs[self.active_tab].prepare_panel(visible, focused, panel);
+    }
+
     fn toggle_devtools(&mut self) {
         self.show_devtools = !self.show_devtools;
         self.cancel_console_drags();
@@ -701,6 +747,8 @@ impl BrowserApp {
             self.focus = ActiveFocus::Page;
         }
         self.sync_active_viewport();
+        self.notify_active_devtools_panel();
+        self.top_chrome_dirty = true;
         self.needs_redraw = true;
     }
 
@@ -964,6 +1012,32 @@ impl BrowserApp {
             self.sync_omnibox_from_active_tab();
             window.set_title(&self.window_title());
             self.needs_redraw = true;
+        }
+        if self.show_devtools {
+            let _ = self.cur_tab_mut().process_memory_bytes();
+        }
+        let now_tick = Instant::now();
+        let stall_ms = self.cur_tab().live_stall_ms(now_tick);
+        let pill_sig = self.active_toolbar_pill_sig(now_tick);
+        if pill_sig != self.last_toolbar_pill_sig {
+            self.top_chrome_dirty = true;
+            self.needs_redraw = true;
+        }
+        if !self.needs_redraw {
+            if stall_ms >= 120
+                && self.last_telemetry_redraw.elapsed() >= Duration::from_millis(100)
+            {
+                self.last_telemetry_redraw = now_tick;
+                self.top_chrome_dirty = true;
+                self.needs_redraw = true;
+            } else if self.show_devtools
+                && self.cur_tab().pending_total_net() > 0
+                && self.last_telemetry_redraw.elapsed() >= Duration::from_millis(250)
+            {
+                self.last_telemetry_redraw = now_tick;
+                self.top_chrome_dirty = true;
+                self.needs_redraw = true;
+            }
         }
         if self.cur_tab().is_loading()
             && !self.needs_redraw
@@ -1263,20 +1337,45 @@ impl BrowserApp {
                     return;
                 }
                 if self.show_devtools && self.chrome_layout.devtools_rect.contains(x, y) {
-                    if self.devtools_tab == DevToolsTab::Console
-                        && !modifiers.ctrl
-                        && delta_y != 0.0
-                    {
-                        self.sync_console_view();
-                        let vp_h = self.chrome_layout.devtools_console_rect.height;
-                        let tab_id = self.cur_tab().id;
-                        if self
-                            .devtools_console
-                            .get_or_default_mut(tab_id)
-                            .scroll_by(-delta_y * 48.0, vp_h)
-                        {
-                            self.top_chrome_dirty = true;
-                            self.needs_redraw = true;
+                    if !modifiers.ctrl && delta_y != 0.0 {
+                        match self.devtools_tab {
+                            DevToolsTab::Console => {
+                                self.sync_console_view();
+                                let vp_h = self.chrome_layout.devtools_console_rect.height;
+                                let tab_id = self.cur_tab().id;
+                                if self
+                                    .devtools_console
+                                    .get_or_default_mut(tab_id)
+                                    .scroll_by(-delta_y * 48.0, vp_h)
+                                {
+                                    self.top_chrome_dirty = true;
+                                    self.needs_redraw = true;
+                                }
+                            }
+                            DevToolsTab::Network => {
+                                let steps = if delta_y > 0.0 { -3 } else { 3 };
+                                let max_scroll =
+                                    self.chrome_layout.devtools_network_hits.max_scroll;
+                                let tab_id = self.cur_tab().id;
+                                if self
+                                    .devtools_network
+                                    .get_or_default_mut(tab_id)
+                                    .scroll_by(steps, max_scroll)
+                                {
+                                    self.top_chrome_dirty = true;
+                                    self.needs_redraw = true;
+                                }
+                            }
+                            DevToolsTab::Performance => {
+                                let steps = if delta_y > 0.0 { -2 } else { 2 };
+                                let max_scroll =
+                                    self.chrome_layout.devtools_perf_hits.max_long_task_scroll;
+                                if self.perf_state.scroll_long_tasks(steps, max_scroll) {
+                                    self.top_chrome_dirty = true;
+                                    self.needs_redraw = true;
+                                }
+                            }
+                            DevToolsTab::Elements => {}
                         }
                     }
                     return;
@@ -1446,6 +1545,19 @@ impl BrowserApp {
                 if cl.devtools_console_rect.contains(x, y) {
                     return CursorIcon::Text;
                 }
+            } else if self.devtools_tab == DevToolsTab::Network {
+                let nh = &cl.devtools_network_hits;
+                if nh.clear_btn.contains(x, y)
+                    || nh.preserve_btn.contains(x, y)
+                    || nh.filter_btns.iter().any(|(r, _)| r.contains(x, y))
+                    || nh.row_hits.iter().any(|(r, _)| r.contains(x, y))
+                {
+                    return CursorIcon::Pointer;
+                }
+            } else if self.devtools_tab == DevToolsTab::Performance
+                && cl.devtools_perf_hits.clear_btn.contains(x, y)
+            {
+                return CursorIcon::Pointer;
             }
             return CursorIcon::Default;
         }
@@ -1766,6 +1878,7 @@ impl BrowserApp {
                 DevToolsTab::Elements,
                 DevToolsTab::Console,
                 DevToolsTab::Network,
+                DevToolsTab::Performance,
             ]
             .into_iter()
             .enumerate()
@@ -1785,9 +1898,68 @@ impl BrowserApp {
                         self.focus = ActiveFocus::ConsoleRepl;
                         self.sync_console_view();
                     }
+                    self.notify_active_devtools_panel();
+                    self.top_chrome_dirty = true;
                     self.needs_redraw = true;
                     return;
                 }
+            }
+            if self.devtools_tab == DevToolsTab::Network {
+                let nh = &self.chrome_layout.devtools_network_hits;
+                if nh.clear_btn.contains(x, y) {
+                    let tab_id = self.cur_tab().id;
+                    self.cur_tab_mut().clear_net_log();
+                    let v = self.devtools_network.get_or_default_mut(tab_id);
+                    v.scroll = 0;
+                    v.pinned_id = None;
+                    self.notify_active_devtools_panel();
+                    self.top_chrome_dirty = true;
+                    self.needs_redraw = true;
+                    return;
+                }
+                if nh.preserve_btn.contains(x, y) {
+                    let next = !self.cur_tab().preserve_net_log();
+                    self.cur_tab_mut().set_preserve_net_log(next);
+                    self.top_chrome_dirty = true;
+                    self.needs_redraw = true;
+                    return;
+                }
+                for (r, flt) in nh.filter_btns {
+                    if r.contains(x, y) {
+                        let tab_id = self.cur_tab().id;
+                        let v = self.devtools_network.get_or_default_mut(tab_id);
+                        if v.filter != flt {
+                            v.filter = flt;
+                            v.scroll = 0;
+                        }
+                        self.top_chrome_dirty = true;
+                        self.needs_redraw = true;
+                        return;
+                    }
+                }
+                if let Some(&(_, entry_id)) = nh.row_hits.iter().find(|(r, _)| r.contains(x, y)) {
+                    let tab_id = self.cur_tab().id;
+                    let v = self.devtools_network.get_or_default_mut(tab_id);
+                    v.pinned_id = if v.pinned_id == Some(entry_id) {
+                        None
+                    } else {
+                        Some(entry_id)
+                    };
+                    self.top_chrome_dirty = true;
+                    self.needs_redraw = true;
+                    return;
+                }
+                return;
+            }
+            if self.devtools_tab == DevToolsTab::Performance {
+                if self.chrome_layout.devtools_perf_hits.clear_btn.contains(x, y) {
+                    self.cur_tab_mut().clear_perf_log();
+                    self.perf_state.clear();
+                    self.notify_active_devtools_panel();
+                    self.top_chrome_dirty = true;
+                    self.needs_redraw = true;
+                }
+                return;
             }
             if self.devtools_tab == DevToolsTab::Console {
                 self.sync_console_view();
@@ -1979,6 +2151,7 @@ impl BrowserApp {
                 self.devtools_tab = DevToolsTab::Elements;
                 self.sync_active_viewport();
                 self.cur_tab_mut().inspect(node);
+                self.notify_active_devtools_panel();
             }
         }
         self.needs_redraw = true;
@@ -2050,6 +2223,30 @@ impl BrowserApp {
                 Key::Char('i') if mods.shift => {
                     self.toggle_devtools();
                     self.needs_redraw = true;
+                    return;
+                }
+                Key::Char('m') if mods.shift => {
+                    if !repeat {
+                        if self.show_devtools && self.devtools_tab == DevToolsTab::Performance {
+                            self.toggle_devtools();
+                        } else {
+                            let was_open = self.show_devtools;
+                            self.show_devtools = true;
+                            self.devtools_tab = DevToolsTab::Performance;
+                            if matches!(
+                                self.focus,
+                                ActiveFocus::ConsoleRepl | ActiveFocus::ConsoleOutput
+                            ) {
+                                self.focus = ActiveFocus::Page;
+                            }
+                            if !was_open {
+                                self.sync_active_viewport();
+                            }
+                            self.notify_active_devtools_panel();
+                            self.top_chrome_dirty = true;
+                            self.needs_redraw = true;
+                        }
+                    }
                     return;
                 }
                 Key::Char('w') => {
@@ -2657,6 +2854,15 @@ impl BrowserApp {
         let top_tooltip_possible = self.mouse_pos.0 >= 0.0
             && (0.0..=vp.y + 4.0).contains(&self.mouse_pos.1)
             && crate::ui::is_hovering_top_tooltip_control(&self.chrome_layout, self.mouse_pos);
+        let chrome_t0 = Instant::now();
+        if self.show_devtools {
+            let _ = self.tabs[self.active_tab].process_memory_bytes();
+        }
+        let pill_sig = self.active_toolbar_pill_sig(chrome_t0);
+        if pill_sig != self.last_toolbar_pill_sig {
+            self.last_toolbar_pill_sig = pill_sig;
+            self.top_chrome_dirty = true;
+        }
         let floating_popup = self.show_find
             || self.show_site_info
             || self.context_menu.is_some()
@@ -2689,6 +2895,8 @@ impl BrowserApp {
         });
         let sb_box = Self::rect_to_pixel_box(sb_track, win_w, win_h, 0.0);
 
+        let is_in_proc_tab = !self.tabs[self.active_tab].is_remote();
+        let vp_t0 = is_in_proc_tab.then(Instant::now);
         let vp_damage = self.tabs[self.active_tab].paint_viewport_damage(
             &mut self.painter,
             &mut self.fonts,
@@ -2696,6 +2904,9 @@ impl BrowserApp {
             page_caret,
             cached_vp_seq,
         );
+        let in_proc_page_us = vp_t0
+            .map(|t0| t0.elapsed().as_micros().min(u32::MAX as u128) as u32)
+            .unwrap_or(0);
         self.tabs[self.active_tab].needs_repaint = false;
         self.presented_vp_state = vp_damage
             .new_seq
@@ -2828,6 +3039,8 @@ impl BrowserApp {
                     context_menu: self.context_menu.as_ref(),
                     devtools_tab: self.devtools_tab,
                     console_view: self.devtools_console.get(self.tabs[self.active_tab].id),
+                    network_view: self.devtools_network.get(self.tabs[self.active_tab].id),
+                    perf_state: Some(&self.perf_state),
                     mouse_pos: self.mouse_pos,
                     anim_phase,
                     caret_visible: caret_on,
@@ -2886,7 +3099,19 @@ impl BrowserApp {
                 )
             }
         };
+        let ui_chrome_us = (chrome_t0.elapsed().as_micros().min(u32::MAX as u128) as u32)
+            .saturating_sub(in_proc_page_us);
+        let is_full_window_upload = gpu_shift.is_none()
+            && dirty_boxes
+                .iter()
+                .any(|b| b.x == 0 && b.y == 0 && b.width == win_w && b.height == win_h);
+        let present_mode = if can_reuse_chrome && !is_full_window_upload {
+            crate::ui::perf::PresentMode::DirtyRows
+        } else {
+            crate::ui::perf::PresentMode::Full
+        };
 
+        let present_t0 = Instant::now();
         let video_overlay = self.tabs[self.active_tab].active_video_overlay(vp);
         window.present_damage(
             &self.painter.pixels,
@@ -2896,7 +3121,18 @@ impl BrowserApp {
             &dirty_boxes,
             video_overlay,
         );
+        let present_us = present_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
         self.tabs[self.active_tab].note_video_submission(window.submitted_video());
+        let active_id = self.tabs[self.active_tab].id;
+        let stages = self.tabs[self.active_tab].latest_stage_timings();
+        self.perf_state.record_frame(
+            Instant::now(),
+            active_id,
+            stages,
+            ui_chrome_us,
+            present_us,
+            present_mode,
+        );
         if let Some(panel) = &mut self.panel {
             panel.painted = true;
         }

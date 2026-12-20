@@ -46,11 +46,27 @@ struct ProcessInfo {
     pid: u32,
     tid: u32,
 }
+#[repr(C)]
+#[derive(Default)]
+struct ProcessMemoryCountersEx {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_usage: usize,
+}
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(
     size_of::<StartupInfo>() == 112
         && size_of::<Capabilities>() == 24
         && size_of::<ProcessInfo>() == 24
+        && size_of::<ProcessMemoryCountersEx>() == 80
 );
 
 #[link(name = "kernel32")]
@@ -91,6 +107,11 @@ unsafe extern "system" {
     fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
     fn TerminateJobObject(job: Handle, code: u32) -> i32;
     fn SetErrorMode(mode: u32) -> u32;
+    fn K32GetProcessMemoryInfo(
+        process: Handle,
+        counters: *mut ProcessMemoryCountersEx,
+        cb: u32,
+    ) -> i32;
 }
 #[link(name = "userenv")]
 unsafe extern "system" {
@@ -284,6 +305,13 @@ impl Process {
     pub fn id(&self) -> u32 {
         self.pid
     }
+    /// Queries `(working_set_bytes, private_commit_bytes)` of this sandboxed renderer
+    /// process from the trusted broker without requiring child cooperation.
+    pub fn memory_bytes(&self) -> Option<(u64, u64)> {
+        query_process_memory(self.process.as_raw_handle()).or_else(|| {
+            crate::worker::job_peak_memory(self.job.as_raw_handle()).map(|b| (b, b))
+        })
+    }
     /// Duplicates a broker-owned anonymous shared-memory section into this
     /// zero-capability AppContainer child with non-inheritable read/write access.
     pub fn duplicate_shm(&self, region: &crate::shm::ShmBrokerRegion) -> io::Result<u64> {
@@ -475,4 +503,31 @@ pub fn verify_worker() -> io::Result<()> {
         SetErrorMode(0x0001 | 0x0002 | 0x8000);
     }
     Ok(())
+}
+
+fn query_process_memory(handle: Handle) -> Option<(u64, u64)> {
+    let mut counters = ProcessMemoryCountersEx {
+        cb: size_of::<ProcessMemoryCountersEx>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `counters` is valid and sized to `ProcessMemoryCountersEx`.
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            handle,
+            &mut counters,
+            size_of::<ProcessMemoryCountersEx>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let working_set = counters.working_set_size as u64;
+    let private_bytes = counters.private_usage.max(counters.pagefile_usage) as u64;
+    Some((working_set, private_bytes))
+}
+
+/// Queries `(working_set_bytes, private_commit_bytes)` for the current process.
+pub fn current_process_memory_bytes() -> Option<(u64, u64)> {
+    // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process.
+    query_process_memory(unsafe { GetCurrentProcess() })
 }

@@ -4902,50 +4902,74 @@ fn queue_frame_load(rt: &mut JsRuntime, frame_nid: NodeId, raw_url: &str, force:
     let mut req = HttpRequest::subresource_get(resolved, &base);
     req.embedding = Some(policy.clone());
     req.same_origin_only = true;
-    ferrum_net::dispatch_http(move || {
-        let response = http.send(req)?;
-        if !policy.check_response(&response) {
-            return Err("SecurityError: object embedding blocked".into());
-        }
-        Ok(response)
-    },move |resp| {
-        let msg = match resp {
-            Ok(r) => {
-                let ct = r
-                    .header("content-type")
-                    .unwrap_or("")
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                crate::vm::FrameLoadResult {
+    let started = std::time::Instant::now();
+    let transfer = crate::requests::Transfer::with_id_and_kind(
+        crate::requests::next_net_request_id(),
+        &req,
+        crate::requests::TransferKind::Iframe,
+        crate::requests::TransferState::Pending,
+        started,
+    );
+    rt.in_flight_frames.insert(transfer.id, transfer.clone());
+    rt.frame_activity_gen = rt.frame_activity_gen.wrapping_add(1);
+    ferrum_net::dispatch_http(
+        move || {
+            let response = http.send(req)?;
+            if !policy.check_response(&response) {
+                return Err("SecurityError: object embedding blocked".into());
+            }
+            Ok(response)
+        },
+        move |resp| {
+            let finished = transfer.finish(&resp, started);
+            let msg = match resp {
+                Ok(r) => {
+                    let ct = r
+                        .header("content-type")
+                        .unwrap_or("")
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    crate::vm::FrameLoadResult {
+                        frame_nid,
+                        url: url_str,
+                        status: r.status,
+                        content_type: ct,
+                        body: r.body,
+                        transfer: Some(finished),
+                    }
+                }
+                Err(_) => crate::vm::FrameLoadResult {
                     frame_nid,
                     url: url_str,
-                    status: r.status,
-                    content_type: ct,
-                    body: r.body,
-                }
+                    status: 0,
+                    content_type: String::new(),
+                    body: Vec::new(),
+                    transfer: Some(finished),
+                },
+            };
+            let _ = tx.send(msg);
+            if let Some(wake) = &waker {
+                wake();
             }
-            Err(_) => crate::vm::FrameLoadResult {
-                frame_nid,
-                url: url_str,
-                status: 0,
-                content_type: String::new(),
-                body: Vec::new(),
-            },
-        };
-        let _ = tx.send(msg);
-        if let Some(wake) = &waker {
-            wake();
-        }
-    });
+        },
+    );
 }
 
 pub fn drain_completed_frame_loads(rt: &mut JsRuntime) -> bool {
     let mut completed = Vec::new();
     while let Ok(res) = rt.frame_rx.try_recv() {
         rt.pending_frame_count = rt.pending_frame_count.saturating_sub(1);
+        if let Some(t) = &res.transfer {
+            if rt.in_flight_frames.remove(&t.id).is_some() {
+                rt.transfers.push(t.clone());
+                rt.frame_activity_gen = rt.frame_activity_gen.wrapping_add(1);
+            } else {
+                continue;
+            }
+        }
         completed.push(res);
     }
     if completed.is_empty() {

@@ -149,7 +149,7 @@ fn open(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal>
     }
     let was_opened = x.ready == 1;
     let old = x.id;
-    rt.requests.cancel(old);
+    rt.requests.cancel(old, &mut rt.transfers);
     let id = rt.requests.next_id();
     let mut next = rt.requests.xhr[&o].reset(id);
     next.request = Some(req);
@@ -220,7 +220,16 @@ fn send(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal>
         }
         if current(rt, o, id) && rt.requests.xhr[&o].sending {
             let timeout = rt.requests.xhr[&o].timeout;
-            if let Err(e) = requests::enqueue(rt, id, o, req, credentials, Some(timeout), None) {
+            if let Err(e) = requests::enqueue(
+                rt,
+                id,
+                o,
+                req,
+                credentials,
+                Some(timeout),
+                None,
+                requests::TransferKind::Xhr,
+            ) {
                 finish(rt, o, id, Err(e), false);
             }
         }
@@ -350,6 +359,43 @@ pub(crate) fn finish(
     }
 }
 
+pub(crate) fn abort_for_stop(rt: &mut JsRuntime, o: ObjId, expected_id: u64, realm: u16) {
+    if !current(rt, o, expected_id) {
+        rt.requests.cancel(expected_id, &mut rt.transfers);
+        return;
+    }
+    let was_sending = rt.requests.xhr[&o].sending;
+    rt.requests.cancel(expected_id, &mut rt.transfers);
+    let next_id = rt.requests.next_id();
+    if let Some(x) = rt.requests.xhr.get_mut(&o) {
+        x.id = next_id;
+        x.request = None;
+        if !was_sending {
+            x.ready = 0;
+            return;
+        }
+    } else {
+        return;
+    }
+    if realm == 0 || rt.realms.is_active(realm) {
+        rt.with_realm(realm, |rt| {
+            fail(rt, o, next_id, "abort");
+            if current(rt, o, next_id) {
+                clear_response(rt, o);
+                if let Some(x) = rt.requests.xhr.get_mut(&o) {
+                    x.ready = 0;
+                }
+            }
+        });
+        rt.drain_microtasks_reclaiming();
+    } else if let Some(x) = rt.requests.xhr.get_mut(&o) {
+        x.sending = false;
+        x.upload_pending = None;
+        x.response = Default::default();
+        x.ready = 0;
+    }
+}
+
 pub(crate) fn install(rt: &mut JsRuntime) {
     let (ctor, proto) = attributes::install(rt);
     response::install(rt, proto);
@@ -363,7 +409,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         }
         let was_sending = x.sending;
         let old = x.id;
-        rt.requests.cancel(old);
+        rt.requests.cancel(old, &mut rt.transfers);
         let id = rt.requests.next_id();
         let x = rt.requests.xhr.get_mut(&o).unwrap();
         x.id = id;

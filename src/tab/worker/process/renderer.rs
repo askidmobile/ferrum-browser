@@ -997,6 +997,8 @@ pub(super) fn serve() -> io::Result<()> {
         return Err(ipc::invalid());
     }
     let init = Init::decode(&start.bytes)?;
+    ferrum_js::seed_net_request_namespace(init.net_epoch_id);
+    crate::tab::seed_net_clock_base_ms(init.net_clock_base_ms);
     let pipe = Pipe::new(init.view);
     let direct_video = DirectVideoPump::new(pipe.clone(), link.clone(), shm.clone());
     let sink_pump = Arc::clone(&direct_video);
@@ -1076,7 +1078,7 @@ mod video_pump_tests {
     fn video_callback_returns_while_the_shared_stdout_writer_is_blocked() {
         let pipe = Pipe::new(View {
             w: 320, h: 200, visible: true, focused: true,
-            dark: false, reduced_motion: false, lang: crate::i18n::Language::En, caret: false, panel: None, gpu_video: true,
+            dark: false, reduced_motion: false, preserve_net_log: false, lang: crate::i18n::Language::En, caret: false, panel: None, gpu_video: true,
         });
         let version = pipe.interrupt.version();
         let link = Arc::new(Link {

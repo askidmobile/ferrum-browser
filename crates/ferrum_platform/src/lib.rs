@@ -110,6 +110,32 @@ pub fn frame_interval() -> std::time::Duration {
     std::time::Duration::from_nanos(1_000_000_000 / hz)
 }
 
+/// Queries `(working_set_bytes, private_commit_bytes)` for the current OS process.
+pub fn current_process_memory_bytes() -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        sandbox::current_process_memory_bytes()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let mut parts = raw.split_whitespace();
+        let _total_pages: u64 = parts.next()?.parse().ok()?;
+        let resident_pages: u64 = parts.next()?.parse().ok()?;
+        let shared_pages: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        const PAGE_BYTES: u64 = 4096;
+        let rss = resident_pages.saturating_mul(PAGE_BYTES);
+        let priv_bytes = resident_pages
+            .saturating_sub(shared_pages)
+            .saturating_mul(PAGE_BYTES);
+        Some((rss, priv_bytes))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
 /// GUI builds on Windows have no stderr when opened from Explorer.
 pub fn report_startup_error(message: &str) {
     #[cfg(windows)]

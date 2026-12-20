@@ -1,0 +1,314 @@
+//! Low-overhead JS execution stage microsecond counters and Long Task attribution.
+//!
+//! Uses an exclusive active-stage switcher so nested operations (for example
+//! `eval` -> microtask checkpoint -> mark-and-sweep GC, or `setTimeout` ->
+//! `dispatchEvent`) never double-count elapsed microseconds across categories.
+
+use super::*;
+use std::collections::VecDeque;
+use std::time::Instant;
+
+/// Maximum number of slow-frame / long-task attribution entries retained per tab.
+pub const LONG_TASK_RING_CAP: usize = 24;
+/// Threshold (`16.7 ms` = `16_700 us`) for recording a 60 FPS frame-budget overrun.
+pub const SLOW_FRAME_THRESHOLD_US: u32 = 16_700;
+/// W3C Long Tasks threshold (`50.0 ms` = `50_000 us`).
+pub const LONG_TASK_THRESHOLD_US: u32 = 50_000;
+
+/// Execution or rendering pipeline stage for telemetry and Long Task attribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PerfStage {
+    #[default]
+    Idle = 0,
+    JsEval = 1,
+    JsTimers = 2,
+    JsRaf = 3,
+    JsEvents = 4,
+    JsMicrotasksObs = 5,
+    JsGc = 6,
+    Style = 7,
+    Layout = 8,
+    Paint = 9,
+}
+
+impl PerfStage {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::JsEval,
+            2 => Self::JsTimers,
+            3 => Self::JsRaf,
+            4 => Self::JsEvents,
+            5 => Self::JsMicrotasksObs,
+            6 => Self::JsGc,
+            7 => Self::Style,
+            8 => Self::Layout,
+            9 => Self::Paint,
+            _ => Self::Idle,
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::Idle => "IDLE",
+            Self::JsEval => "JS:eval",
+            Self::JsTimers => "JS:timer",
+            Self::JsRaf => "JS:rAF",
+            Self::JsEvents => "JS:event",
+            Self::JsMicrotasksObs => "JS:µtask",
+            Self::JsGc => "JS:GC",
+            Self::Style => "Style",
+            Self::Layout => "Layout",
+            Self::Paint => "Paint",
+        }
+    }
+}
+
+/// Bounded attribution record for a slow frame (`>= 16.7 ms`) or W3C Long Task (`>= 50 ms`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LongTaskRecord {
+    pub at_ms: u64,
+    pub recorded_at: Instant,
+    pub duration_us: u32,
+    pub stage: PerfStage,
+    pub is_long_task: bool,
+    pub detail: String,
+}
+
+/// Exclusive JS stage timings accumulated since the last embedder harvest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JsTickTelemetry {
+    pub eval_us: u32,
+    pub timers_us: u32,
+    pub raf_us: u32,
+    pub events_us: u32,
+    pub microtasks_obs_us: u32,
+    pub gc_us: u32,
+}
+
+impl JsTickTelemetry {
+    pub fn total_us(&self) -> u32 {
+        self.eval_us
+            .saturating_add(self.timers_us)
+            .saturating_add(self.raf_us)
+            .saturating_add(self.events_us)
+            .saturating_add(self.microtasks_obs_us)
+            .saturating_add(self.gc_us)
+    }
+
+    fn add(&mut self, stage: PerfStage, us: u32) {
+        match stage {
+            PerfStage::JsEval => self.eval_us = self.eval_us.saturating_add(us),
+            PerfStage::JsTimers => self.timers_us = self.timers_us.saturating_add(us),
+            PerfStage::JsRaf => self.raf_us = self.raf_us.saturating_add(us),
+            PerfStage::JsEvents => self.events_us = self.events_us.saturating_add(us),
+            PerfStage::JsMicrotasksObs => {
+                self.microtasks_obs_us = self.microtasks_obs_us.saturating_add(us);
+            }
+            PerfStage::JsGc => self.gc_us = self.gc_us.saturating_add(us),
+            PerfStage::Idle | PerfStage::Style | PerfStage::Layout | PerfStage::Paint => {}
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct JsPerfTracker {
+    active_stage: PerfStage,
+    stage_entered: Option<Instant>,
+    tick: JsTickTelemetry,
+    long_tasks: VecDeque<LongTaskRecord>,
+    pub(crate) script_label: Option<String>,
+}
+
+impl JsPerfTracker {
+    pub(crate) fn push_record(&mut self, mut rec: LongTaskRecord) {
+        if rec.detail.chars().count() > 96 {
+            let truncated: String = rec.detail.chars().take(93).collect();
+            rec.detail = format!("{truncated}...");
+        }
+        if self.long_tasks.len() >= LONG_TASK_RING_CAP {
+            self.long_tasks.pop_front();
+        }
+        self.long_tasks.push_back(rec);
+    }
+}
+
+impl JsRuntime {
+    /// Sets an optional human-readable URL/label for the currently evaluating
+    /// external or inline script so Long Task attribution names the exact script.
+    pub fn set_current_script_label(&mut self, label: Option<String>) {
+        self.perf.script_label = label;
+    }
+
+    /// Executes `f` attributed to `stage`, keeping per-stage counters exclusive
+    /// and recording a [`LongTaskRecord`] whenever a top-level JS turn reaches
+    /// [`SLOW_FRAME_THRESHOLD_US`] (`16.7 ms`).
+    pub(crate) fn with_perf_stage<R>(
+        &mut self,
+        stage: PerfStage,
+        detail: impl FnOnce(&Self) -> String,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let now = Instant::now();
+        let prev_stage = self.perf.active_stage;
+        if prev_stage != PerfStage::Idle
+            && let Some(entered) = self.perf.stage_entered
+        {
+            let elapsed_us = now
+                .saturating_duration_since(entered)
+                .as_micros()
+                .min(u32::MAX as u128) as u32;
+            self.perf.tick.add(prev_stage, elapsed_us);
+        }
+        let gc_before = self.perf.tick.gc_us;
+        self.perf.active_stage = stage;
+        self.perf.stage_entered = Some(now);
+
+        let result = f(self);
+
+        let end = Instant::now();
+        if let Some(entered) = self.perf.stage_entered {
+            let elapsed_us = end
+                .saturating_duration_since(entered)
+                .as_micros()
+                .min(u32::MAX as u128) as u32;
+            self.perf.tick.add(self.perf.active_stage, elapsed_us);
+        }
+        self.perf.active_stage = prev_stage;
+        self.perf.stage_entered = (prev_stage != PerfStage::Idle).then_some(end);
+
+        let wall_us = end
+            .saturating_duration_since(now)
+            .as_micros()
+            .min(u32::MAX as u128) as u32;
+        if prev_stage == PerfStage::Idle && wall_us >= SLOW_FRAME_THRESHOLD_US {
+            let gc_delta = self.perf.tick.gc_us.saturating_sub(gc_before);
+            let attributed_stage = if stage != PerfStage::JsGc && gc_delta > wall_us / 2 {
+                PerfStage::JsGc
+            } else {
+                stage
+            };
+            let mut label = detail(self);
+            if stage != PerfStage::JsGc && gc_delta >= 5_000 {
+                label = format!("{label} (+GC {:.1}ms)", gc_delta as f64 / 1000.0);
+            }
+            let at_ms = end.saturating_duration_since(self.start_instant).as_millis() as u64;
+            self.perf.push_record(LongTaskRecord {
+                at_ms,
+                recorded_at: end,
+                duration_us: wall_us,
+                stage: attributed_stage,
+                is_long_task: wall_us >= LONG_TASK_THRESHOLD_US,
+                detail: label,
+            });
+        }
+        result
+    }
+
+    pub(crate) fn current_script_perf_detail(&self) -> String {
+        if let Some(label) = &self.perf.script_label
+            && !label.is_empty()
+        {
+            return shorten_url_tail(label);
+        }
+        if let Some(nid) = self.current_script
+            && let Some(src) = self.doc.get_attribute(nid, "src")
+            && !src.is_empty()
+        {
+            return shorten_url_tail(&src);
+        }
+        String::from("inline <script>")
+    }
+
+    pub(crate) fn fn_perf_detail(&self, cb: ObjId, prefix: &str) -> String {
+        if let Some(obj) = self.heap.get(cb.0)
+            && let ObjectKind::Function(func) = &obj.kind
+        {
+            let name: &str = match func {
+                JsFunction::Native { name, .. } => name,
+                JsFunction::User { ast, .. } => ast.name.as_deref().unwrap_or(""),
+                JsFunction::Bound(_) => "bound",
+                JsFunction::WasmExport(w) => w.export_name.as_str(),
+                JsFunction::Forward(_) => "",
+            };
+            if !name.is_empty() {
+                return format!("{prefix} ({name})");
+            }
+        }
+        String::from(prefix)
+    }
+
+    /// Drains and resets the accumulated per-stage JS microsecond counters.
+    pub fn take_js_tick_telemetry(&mut self) -> JsTickTelemetry {
+        std::mem::take(&mut self.perf.tick)
+    }
+
+    /// Appends an externally measured slow stage (e.g. Style, Layout, or Paint
+    /// from `Tab`) into the bounded Long Task attribution ring.
+    pub fn record_external_long_task(&mut self, stage: PerfStage, duration_us: u32, detail: String) {
+        if duration_us < SLOW_FRAME_THRESHOLD_US {
+            return;
+        }
+        let now = Instant::now();
+        let at_ms = now.saturating_duration_since(self.start_instant).as_millis() as u64;
+        self.perf.push_record(LongTaskRecord {
+            at_ms,
+            recorded_at: now,
+            duration_us,
+            stage,
+            is_long_task: duration_us >= LONG_TASK_THRESHOLD_US,
+            detail,
+        });
+    }
+
+    /// Returns the monotonic `Instant` origin of this runtime's document clock.
+    #[inline]
+    pub fn clock_origin(&self) -> Instant {
+        self.start_instant
+    }
+
+    /// Returns a snapshot of the bounded slow-frame / Long Task ring (oldest first).
+    pub fn long_tasks(&self) -> &VecDeque<LongTaskRecord> {
+        &self.perf.long_tasks
+    }
+
+    /// Clears all recorded slow-frame / Long Task entries.
+    pub fn clear_long_tasks(&mut self) {
+        self.perf.long_tasks.clear();
+    }
+
+    /// Fast O(buffers + canvases) estimate of live JS object count and backing memory bytes.
+    pub fn approx_heap_stats(&self) -> (u32, u64) {
+        let live_objs = self.heap.len().saturating_sub(self.free_objs.len()) as u32;
+        let live_envs = self.envs.len().saturating_sub(self.free_envs.len());
+        let mut bytes = (live_objs as u64) * (std::mem::size_of::<JsObject>() as u64 + 64)
+            + (live_envs as u64) * (std::mem::size_of::<LexEnv>() as u64 + 32);
+        for &id in self.buffer_objects.values() {
+            if let Some(obj) = self.heap.get(id.0)
+                && obj.alive
+                && let ObjectKind::ArrayBuffer(buf) = &obj.kind
+            {
+                bytes = bytes.saturating_add(buf.len() as u64);
+            }
+        }
+        for c in self.canvas2d_map.values() {
+            bytes = bytes.saturating_add((c.surface.data.len() as u64) * 2);
+        }
+        for c in self.webgl_map.values() {
+            bytes = bytes.saturating_add((c.color_buffer.len() as u64) * 3);
+        }
+        (live_objs, bytes)
+    }
+}
+
+pub(crate) fn shorten_url_tail(raw: &str) -> String {
+    let trimmed = raw.split('#').next().unwrap_or(raw);
+    let no_query = trimmed.split('?').next().unwrap_or(trimmed);
+    if let Some(last) = no_query.rsplit('/').find(|seg| !seg.is_empty())
+        && last.len() <= 48
+        && !last.ends_with(':')
+    {
+        return last.to_owned();
+    }
+    trimmed.chars().take(48).collect()
+}

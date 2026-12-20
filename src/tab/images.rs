@@ -39,7 +39,7 @@ pub(super) struct ImageQueue {
     failed: HashSet<String>,
     original: HashMap<String, String>,
     aliases: HashMap<String, Vec<String>>,
-    bytes: usize,
+    pub(super) bytes: usize,
 }
 
 struct ImageAnimTrack {
@@ -425,11 +425,21 @@ impl Tab {
                 && let Some(waker) = self.net_waker.clone()
             {
                 self.pending_requests += 1;
+                let req_id = ferrum_js::next_net_request_id();
+                let started_at = std::time::Instant::now();
                 let generation = self.fetch_generation;
                 let tx = self.tx.clone();
                 let client = self.http.clone();
                 let current = Arc::downgrade(&self.loading);
                 let req_url = url.to_string();
+                self.register_net_log_entry(
+                    req_id,
+                    super::NetReqState::Pending,
+                    super::NetInitiatorKind::Image,
+                    "GET",
+                    &req_url,
+                    started_at,
+                );
                 super::pool::TabPool::global().spawn(move || {
                     if current.upgrade().is_none() {
                         return;
@@ -446,6 +456,8 @@ impl Tab {
                     });
                     if current.upgrade().is_some() {
                         let _ = tx.send(NetWorkerMsg {
+                            req_id,
+                            started_at,
                             generation,
                             kind: NetResourceKind::Image { raw_src },
                             req_method: String::from("GET"),
@@ -498,11 +510,21 @@ impl Tab {
                 && let Some(waker) = self.net_waker.clone()
             {
                 self.pending_requests += 1;
+                let req_id = ferrum_js::next_net_request_id();
+                let started_at = std::time::Instant::now();
                 let generation = self.fetch_generation;
                 let tx = self.tx.clone();
                 let current = Arc::downgrade(&self.loading);
                 let req_url = url.to_string();
                 let final_url = url.clone();
+                self.register_net_log_entry(
+                    req_id,
+                    super::NetReqState::Pending,
+                    super::NetInitiatorKind::Image,
+                    "BLOB",
+                    &req_url,
+                    started_at,
+                );
                 super::pool::TabPool::global().spawn(move || {
                     if current.upgrade().is_none() {
                         return;
@@ -534,6 +556,8 @@ impl Tab {
                     };
                     if current.upgrade().is_some() {
                         let _ = tx.send(NetWorkerMsg {
+                            req_id,
+                            started_at,
                             generation,
                             kind: NetResourceKind::Image { raw_src },
                             req_method: String::from("BLOB"),
@@ -2052,6 +2076,8 @@ mod stop_loading_tests {
         let raw_src = "https://example.test/card.png".to_string();
         tab.tx
             .send(NetWorkerMsg {
+                req_id: 0,
+                started_at: std::time::Instant::now(),
                 generation: tab.fetch_generation,
                 kind: NetResourceKind::Image {
                     raw_src: raw_src.clone(),
