@@ -31,7 +31,7 @@ const MF_LOW_LATENCY: Guid = guid(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
 const IMF_TRANSFORM: Guid = guid(0xbf94c121_5b05_4e6f_8000_ba598961414d);
 fn class(codec: Codec) -> Guid {
     guid(match codec {
-        Codec::Vp9 | Codec::Av1 => unreachable!("uses a Windows video extension"),
+        Codec::Vp8 | Codec::Vp9 | Codec::Av1 => unreachable!("uses a Windows video extension"),
         Codec::H264 => 0x62ce7e72_4c71_4d20_b15d_452831a87d9d,
         Codec::Aac => 0x32d186a7_218f_4c75_8876_dd77273a8999,
         Codec::Mp3 => 0xbbeea841_0a63_4f52_a7ab_a9b3a84ed38a,
@@ -45,6 +45,7 @@ const AUDIO: Guid = subtype(0x73647561);
 const VIDEO: Guid = subtype(0x73646976);
 const NV12: Guid = subtype(u32::from_le_bytes(*b"NV12"));
 const H264: Guid = subtype(u32::from_le_bytes(*b"H264"));
+const VP8: Guid = subtype(u32::from_le_bytes(*b"VP80"));
 const VP9: Guid = subtype(u32::from_le_bytes(*b"VP90"));
 const AV1: Guid = subtype(u32::from_le_bytes(*b"AV01"));
 const PCM: Guid = subtype(1);
@@ -190,7 +191,7 @@ impl Platform {
             let name = String::from_utf16_lossy(&buf[..n as usize]);
             if !matches!(
                 (video, name.as_str()),
-                (VP9, "VP9VideoExtensionDecoder") | (AV1, "AV1VideoExtension")
+                (VP8 | VP9, "VP9VideoExtensionDecoder") | (AV1, "AV1VideoExtension")
             ) {
                 continue;
             }
@@ -221,6 +222,7 @@ impl Platform {
         };
         let sub = match codec {
             Codec::H264 => H264,
+            Codec::Vp8 => VP8,
             Codec::Vp9 => VP9,
             Codec::Av1 => AV1,
             _ => return Err("Invalid video codec".into()),
@@ -430,6 +432,7 @@ impl Decoder {
     }
     pub fn supports(codec: Codec) -> bool {
         static H: OnceLock<bool> = OnceLock::new();
+        static V8: OnceLock<bool> = OnceLock::new();
         static V: OnceLock<bool> = OnceLock::new();
         static A1: OnceLock<bool> = OnceLock::new();
         static A: OnceLock<bool> = OnceLock::new();
@@ -437,6 +440,7 @@ impl Decoder {
         static O: OnceLock<bool> = OnceLock::new();
         let cell = match codec {
             Codec::H264 => &H,
+            Codec::Vp8 => &V8,
             Codec::Vp9 => &V,
             Codec::Av1 => &A1,
             Codec::Aac => &A,
@@ -445,7 +449,7 @@ impl Decoder {
         };
         *cell.get_or_init(|| {
             let config = match codec {
-                Codec::H264 | Codec::Vp9 | Codec::Av1 => Configuration::Video {
+                Codec::H264 | Codec::Vp8 | Codec::Vp9 | Codec::Av1 => Configuration::Video {
                     codec,
                     width: 640,
                     height: 360,
@@ -521,6 +525,7 @@ impl Decoder {
         cfg.validate()?;
         let platform = Platform::start()?;
         let sub = match cfg.codec() {
+            Codec::Vp8 => VP8,
             Codec::Vp9 => VP9,
             Codec::Av1 => AV1,
             _ => H264,

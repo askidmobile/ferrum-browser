@@ -81,6 +81,25 @@ fn wpt_movie_5_webm() {
     verify("movie_5.webm");
 }
 
+#[test]
+#[ignore = "WPT webcodecs/vp8.webm and Windows VP8 decoder"]
+fn wpt_vp8_webm() {
+    verify("vp8.webm");
+    let mime = "video/webm; codecs=vp8";
+    assert_eq!(can_play_type(mime), "probably");
+    assert!(MediaType::parse(mime).unwrap().mse_enabled());
+    let b = buffer(&asset("vp8.webm"), mime);
+    let feed = segments::Feed::default();
+    feed.publish(&[&b], None, true).unwrap();
+    let player = Player::open(Source::Segmented(feed)).unwrap();
+    player.configure(0., 1.);
+    let first = wait_until(&player, |s| s.ready && s.picture.is_some());
+    assert_eq!(first.picture.unwrap().pts, 0);
+    player.seek(500_000);
+    let after = wait_until(&player, |s| !s.seeking && s.position == 500_000);
+    assert_eq!(after.picture.unwrap().pts, 500_000);
+}
+
 fn wait_until(p: &Player, check: impl Fn(&Snapshot) -> bool) -> Snapshot {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -470,6 +489,29 @@ fn block(id: u8, time: u8, key: bool) -> [u8; 15] {
         time,
     ]
 }
+#[test]
+fn vp8_and_vp9_webm_tracks_require_their_own_codec() {
+    let mut data = vp9_init(1, 320);
+    let pos = data.windows(5).position(|s| s == b"V_VP9").unwrap();
+    data[pos..pos + 5].copy_from_slice(b"V_VP8");
+    data.extend(block(1, 0, true));
+    data.extend(block(1, 33, false));
+    let mut bytes: Arc<[u8]> = data.into();
+    let file = Movie::open(&mut bytes).unwrap();
+    assert!(matches!(
+        file.tracks[0].format(),
+        Encoding::Encoded(Configuration::Video { codec: Codec::Vp8, .. })
+    ));
+    let vp8 = "video/webm; codecs=vp8";
+    let vp9 = MediaType::parse("video/webm; codecs=vp9").unwrap();
+    let mut wrong = segments::Buffer::new(&vp9).unwrap();
+    assert!(wrong.append(&bytes).is_err());
+    let mut b = buffer(&bytes, vp8);
+    assert!(!b.ranges().is_empty());
+    assert!(b.append(&vp9_init(1, 320)).is_err());
+    assert_eq!(can_play_type(vp8) == "probably", Decoder::supports(Codec::Vp8));
+}
+
 #[test]
 fn mse_identical_segment_retry_preserves_cursor_but_changed_content_replaces_it() {
     let mime = MediaType::parse("video/webm; codecs=vp9").unwrap();

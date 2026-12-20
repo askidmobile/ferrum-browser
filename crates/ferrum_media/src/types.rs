@@ -42,6 +42,7 @@ fn parse_codec(container: Container, raw: &str) -> Option<Codec> {
         (Mp4, "mp4a") if matches!(raw, "mp4a.40.2" | "mp4a.40.5" | "mp4a.40.29") => {
             Some(Codec::Aac)
         }
+        (Webm, "vp8") if matches!(raw, "vp8" | "vp8.0") => Some(Codec::Vp8),
         (Webm, "vp9") if matches!(raw, "vp9" | "vp9.0") => Some(Codec::Vp9),
         (Webm | Mp4, "vp09") => {
             let p = parts.collect::<Vec<_>>();
@@ -118,7 +119,7 @@ impl MediaType {
             }
             for raw in x.split(',') {
                 let codec = parse_codec(container, raw.trim())?;
-                if !video && matches!(codec, Codec::H264 | Codec::Vp9 | Codec::Av1) {
+                if !video && matches!(codec, Codec::H264 | Codec::Vp8 | Codec::Vp9 | Codec::Av1) {
                     return None;
                 }
                 if !codecs.contains(&codec) {
@@ -139,7 +140,7 @@ impl MediaType {
                 Container::Mp3 => Decoder::supports(Codec::Mp3),
                 Container::Mp4 if self.video => Decoder::supports(Codec::H264),
                 Container::Mp4 | Container::Aac => Decoder::supports(Codec::Aac),
-                Container::Webm if self.video => Decoder::supports(Codec::Vp9),
+                Container::Webm if self.video => Decoder::supports(Codec::Vp9) || Decoder::supports(Codec::Vp8),
                 Container::Webm => Decoder::supports(Codec::Opus),
             }
         } else {
@@ -168,6 +169,8 @@ fn mime_and_codec_labels() {
         "audio/wav",
         "audio/mpeg",
         "video/webm; codecs=vp09.00.10.08",
+        r#"video/webm; codecs="vp8, opus""#,
+        "video/webm; codecs=vp8.0",
         "video/mp4; codecs=av01.0.05M.08",
         "audio/webm; codecs=opus",
     ] {
@@ -178,6 +181,9 @@ fn mime_and_codec_labels() {
         "video/mp4; codecs=hvc1",
         "video/mp4; codecs=avc1.6E001F",
         "audio/webm; codecs=vp9",
+        "audio/webm; codecs=vp8",
+        "video/mp4; codecs=vp8",
+        "video/webm; codecs=vp8.1",
         "audio/mpeg;codecs=mp4a.40.2",
         "video/mp4;codecs=unknown",
     ] {

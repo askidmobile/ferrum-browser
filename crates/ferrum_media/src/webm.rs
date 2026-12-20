@@ -93,13 +93,13 @@ fn track(b: &[u8]) -> Res<Option<Track>> {
     let codec = field(b, 0x86)?.ok_or(INVALID)?;
     let default_ns = number(b, 0x23e383, 0)?;
     let config = match (kind, codec) {
-        (1, b"V_VP9" | b"V_AV1") => {
+        (1, b"V_VP8" | b"V_VP9" | b"V_AV1") => {
             let info = field(b, 0xe0)?.ok_or(INVALID)?;
             Configuration::Video {
-                codec: if codec == b"V_VP9" {
-                    Codec::Vp9
-                } else {
-                    Codec::Av1
+                codec: match codec {
+                    b"V_VP8" => Codec::Vp8,
+                    b"V_VP9" => Codec::Vp9,
+                    _ => Codec::Av1,
                 },
                 width: number(info, 0xb0, 0)?.try_into().map_err(|_| INVALID)?,
                 height: number(info, 0xba, 0)?.try_into().map_err(|_| INVALID)?,
