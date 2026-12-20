@@ -379,6 +379,7 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
                 Overflow::Auto | Overflow::Scroll
             );
         }
+        "scrollbar-width" => fields!(scrollbar_width),
         "text-overflow" => fields!(text_overflow_ellipsis),
         "line-clamp" | "-webkit-line-clamp" => fields!(line_clamp),
         "font" => {

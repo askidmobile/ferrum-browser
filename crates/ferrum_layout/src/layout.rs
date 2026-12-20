@@ -1551,13 +1551,7 @@ impl LayoutTree {
         } else {
             [0.0; 4]
         };
-        let (limit_x, limit_y) = sn.scroll_limits;
-        let has_vertical_scrollbar = limit_y > 4.0 && st.overflow_y_scrollable;
-        let has_horizontal_scrollbar = limit_x.abs() > 4.0
-            && matches!(
-                st.overflow_x,
-                ferrum_css::style::Overflow::Auto | ferrum_css::style::Overflow::Scroll
-            );
+        let (has_horizontal_scrollbar, has_vertical_scrollbar) = ln.overlay_scrollbars(sn.scroll_limits);
         Some(InnerScrollBlitSpec {
             port_rect,
             unclipped_right: r.right(),
@@ -4485,7 +4479,9 @@ fn place_absolute(
         cb.x + cb.width - r - bb.width - abs_node.dims.margin.right
     } else if is_flex_parent {
         // CSS Flexbox §4.1: static position of abspos child inside a flex container
-        let free_x = (ln.dims.content.width - bb.width).max(0.0);
+        // Center/end alignment can place an oversized child before the
+        // content edge, including inside a zero-sized flex wrapper.
+        let free_x = ln.dims.content.width - abs_node.dims.margin_box().width;
         let off_x = if is_flex_row {
             match ln.style.justify_content {
                 JustifyContent::Center => free_x * 0.5,
@@ -4530,7 +4526,7 @@ fn place_absolute(
         cb.y + cb.height - b - bb.height - abs_node.dims.margin.bottom
     } else if is_flex_parent {
         // CSS Flexbox §4.1: static position of abspos child inside a flex container
-        let free_y = (ln.dims.content.height - bb.height).max(0.0);
+        let free_y = ln.dims.content.height - abs_node.dims.margin_box().height;
         let off_y = if is_flex_row {
             match cst.align_self.unwrap_or(ln.style.align_items) {
                 AlignItems::Center => free_y * 0.5,
@@ -8598,6 +8594,24 @@ mod overlay_and_scroll_tests {
         );
         let r = tree.node_bounds[&doc.get_element_by_id("popup").unwrap()];
         assert_eq!((r.x, r.y, r.width, r.height), (27., 39., 100., 100.));
+    }
+
+    #[test]
+    fn absolute_flex_children_center_their_margin_box_even_when_it_overflows() {
+        for width in [320., 640.] {
+            let (doc, tree) = layout_for(
+                r#"<div><span><i id="center"></i><i id="inset"></i></span></div>"#,
+                "body{margin:0}
+                 div,span{display:flex;justify-content:center;align-items:center}
+                 div{position:relative;height:40px}
+                 i{position:absolute;width:80px;height:40px;margin:2px 6px 6px 2px}
+                 #inset{left:20px;margin:0}",
+                width, 300.,
+            );
+            let rect = |id| tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+            assert_eq!((rect("center").x, rect("center").y), (width / 2. - 42., -2.));
+            assert_eq!((rect("inset").x, rect("inset").y), (20., 0.));
+        }
     }
 
     #[test]

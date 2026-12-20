@@ -6942,6 +6942,8 @@ impl Tab {
             || old.clip_inset != new.clip_inset
             || old.opacity != new.opacity
             || old.visibility_hidden != new.visibility_hidden
+            || old.scrollbar_width != new.scrollbar_width
+            || old.scrollbar_axes() != new.scrollbar_axes()
             || old.underline != new.underline
             || old.line_through != new.line_through
             || old.text_shadow != new.text_shadow
