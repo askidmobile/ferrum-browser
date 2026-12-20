@@ -918,3 +918,67 @@ fn fit_content_pct_basis_grid_pseudo_auto_margins_and_bdo_atomic_inline_isolatio
         "outer <bdo dir='rtl'> must not reverse text inside atomic inline-block"
     );
 }
+
+#[test]
+fn grid_pseudo_intrinsic_fit_content_width_and_aspect_ratio_height() {
+    let html = r#"
+    <body style="margin:0">
+      <div id="g_fc"></div>
+      <div id="g_ar"></div>
+    </body>
+    "#;
+    let css = parse_stylesheet(
+        r#"
+        #g_fc { display: grid; width: 300px; grid-template-columns: 300px; font-size: 16px; }
+        #g_fc::before {
+            content: "aa bb cc dd ee ff gg hh ii jj kk ll mm nn";
+            width: fit-content(100px);
+        }
+        #g_ar { display: grid; width: 200px; grid-template-columns: 200px; }
+        #g_ar::before {
+            content: "";
+            width: 100px;
+            aspect-ratio: 1;
+            align-self: start;
+        }
+        "#,
+    );
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[css],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut FontSystem::new(),
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    fn find_node(n: &LayoutNode, target: NodeId) -> Option<&LayoutNode> {
+        if n.dom_node == Some(target) {
+            return Some(n);
+        }
+        n.children.iter().find_map(|c| find_node(c, target))
+    }
+    let fc_before = &find_node(&tree.root, doc.get_element_by_id("g_fc").unwrap()).unwrap().children[0];
+    let ar_before = &find_node(&tree.root, doc.get_element_by_id("g_ar").unwrap()).unwrap().children[0];
+    assert!(
+        (fc_before.dims.border_box().width - 100.0).abs() < 0.1,
+        "expected ::before width:fit-content(100px) == 100px, got {:?}",
+        fc_before.dims
+    );
+    assert!(
+        (ar_before.dims.border_box().width - 100.0).abs() < 0.1
+            && (ar_before.dims.border_box().height - 100.0).abs() < 0.1,
+        "expected ::before width:100px; aspect-ratio:1 == 100x100, got {:?}",
+        ar_before.dims
+    );
+}
