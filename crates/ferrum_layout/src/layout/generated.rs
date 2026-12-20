@@ -152,14 +152,26 @@ pub(super) fn append(
     } else {
         bg
     };
+    let overridden_pseudo;
+    let eff_pseudo = if style.unicode_bidi.is_override()
+        && pseudo.unicode_bidi == ferrum_css::UnicodeBidi::Normal
+    {
+        let mut p = pseudo.clone();
+        p.unicode_bidi = style.unicode_bidi;
+        p.direction_rtl = style.direction_rtl;
+        overridden_pseudo = p;
+        &overridden_pseudo
+    } else {
+        pseudo
+    };
     text_atoms(
         ctx,
         owner,
-        pseudo,
+        eff_pseudo,
         text,
         bg,
         width,
-        blocked_text_props | pseudo.own_text_props,
+        blocked_text_props | eff_pseudo.own_text_props,
         atoms,
     );
 }

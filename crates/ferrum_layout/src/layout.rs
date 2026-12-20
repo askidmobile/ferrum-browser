@@ -5738,6 +5738,49 @@ fn needs_inline_position(style: &ComputedStyle) -> bool {
             || (style.left.is_auto() && style.right.is_auto()))
 }
 
+/// Propagates an active outer `unicode-bidi: bidi-override` / `isolate-override` (and its
+/// governing `direction`) onto participating inline elements and text runs whose own
+/// `unicode-bidi` is `normal`, walking any intermediate `display: contents` ancestors up to
+/// `stop_at` (CSS Writing Modes 3 §§2.1–2.2).
+fn apply_active_bidi_override(
+    styles: &HashMap<NodeId, ComputedStyle>,
+    doc: &Document,
+    mut cur: Option<NodeId>,
+    stop_at: NodeId,
+    inherited_style: &ComputedStyle,
+    target: &mut ComputedStyle,
+) {
+    if target.unicode_bidi != ferrum_css::UnicodeBidi::Normal {
+        return;
+    }
+    let mut steps = 0usize;
+    let mut reached_stop = false;
+    while let Some(anc) = cur {
+        if anc == stop_at {
+            reached_stop = true;
+            break;
+        }
+        if steps > 64 {
+            break;
+        }
+        if let Some(st) = styles.get(&anc)
+            && st.unicode_bidi != ferrum_css::UnicodeBidi::Normal
+        {
+            if st.unicode_bidi.is_override() {
+                target.unicode_bidi = st.unicode_bidi;
+                target.direction_rtl = st.direction_rtl;
+            }
+            return;
+        }
+        cur = doc.nodes.get(anc.0).and_then(|n| n.parent);
+        steps += 1;
+    }
+    if reached_stop && inherited_style.unicode_bidi.is_override() {
+        target.unicode_bidi = inherited_style.unicode_bidi;
+        target.direction_rtl = inherited_style.direction_rtl;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_inline_atoms(
     ctx: &mut LayoutSession<'_, '_>,
@@ -5757,7 +5800,15 @@ fn collect_inline_atoms(
     for &item in items {
         let nid = match item {
             FlowItem::Pseudo { owner, before } => {
-                if let Some(ost) = ctx.styles.get(&owner).cloned() {
+                if let Some(mut ost) = ctx.styles.get(&owner).cloned() {
+                    apply_active_bidi_override(
+                        ctx.styles,
+                        ctx.doc,
+                        Some(owner),
+                        inherited_style_node,
+                        inherited_style,
+                        &mut ost,
+                    );
                     let mut owner_blocked = blocked_text_props;
                     let mut cur = Some(owner);
                     let mut steps = 0usize;
@@ -5799,11 +5850,14 @@ fn collect_inline_atoms(
                 } else {
                     (inherited_style_node, inherited_style.clone(), false)
                 };
-                if inherited_style.unicode_bidi.is_override()
-                    && eff_style.unicode_bidi == ferrum_css::UnicodeBidi::Normal
-                {
-                    eff_style.unicode_bidi = inherited_style.unicode_bidi;
-                }
+                apply_active_bidi_override(
+                    ctx.styles,
+                    ctx.doc,
+                    Some(eff_node),
+                    inherited_style_node,
+                    inherited_style,
+                    &mut eff_style,
+                );
                 // Accumulate explicit text property declarations from any flattened
                 // `display: contents` ancestors between this text node and `inherited_style_node`.
                 let mut text_blocked = blocked_text_props;
@@ -5912,11 +5966,14 @@ fn collect_inline_atoms(
                     continue;
                 }
                 if cst.display == Display::Contents {
-                    if inherited_style.unicode_bidi.is_override()
-                        && cst.unicode_bidi == ferrum_css::UnicodeBidi::Normal
-                    {
-                        cst.unicode_bidi = inherited_style.unicode_bidi;
-                    }
+                    apply_active_bidi_override(
+                        ctx.styles,
+                        ctx.doc,
+                        ctx.doc.nodes.get(nid.0).and_then(|n| n.parent),
+                        inherited_style_node,
+                        inherited_style,
+                        &mut cst,
+                    );
                     let next_blocked = blocked_text_props | cst.own_text_props;
                     generated::append(
                         ctx,
@@ -5998,14 +6055,18 @@ fn collect_inline_atoms(
                     continue;
                 }
 
-                // CSS Writing Modes 3 §2.2: `bidi-override` orders participating inline
-                // descendants sequentially, while atomic inlines above establish independent
-                // formatting contexts whose internal text is not overridden.
-                if inherited_style.unicode_bidi.is_override()
-                    && cst.unicode_bidi == ferrum_css::UnicodeBidi::Normal
-                {
-                    cst.unicode_bidi = inherited_style.unicode_bidi;
-                }
+                // CSS Writing Modes 3 §§2.1–2.2: `bidi-override` orders participating inline
+                // descendants sequentially according to the override's direction (even if a
+                // `unicode-bidi: normal` descendant specifies `direction`), while atomic inlines
+                // above establish independent formatting contexts.
+                apply_active_bidi_override(
+                    ctx.styles,
+                    ctx.doc,
+                    ctx.doc.nodes.get(nid.0).and_then(|n| n.parent),
+                    inherited_style_node,
+                    inherited_style,
+                    &mut cst,
+                );
 
                 ctx.inline_insets |= cst.position==Position::Relative;
                 let container = cst.position != Position::Static || cst.establishes_containing_block();

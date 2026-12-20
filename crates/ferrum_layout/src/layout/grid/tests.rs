@@ -981,4 +981,36 @@ fn grid_pseudo_intrinsic_fit_content_width_and_aspect_ratio_height() {
         "expected ::before width:100px; aspect-ratio:1 == 100x100, got {:?}",
         ar_before.dims
     );
+
+    // Normal inline and `display: contents` descendants with `direction: ltr` inside `<bdo dir="rtl">`
+    // must still follow the outer RTL override (`"cba"` and `"fed"`).
+    let bdo_doc = parse_html(
+        r#"<body style="margin:0">
+          <div id="wrap"><bdo dir="rtl"><span style="direction:ltr">abc</span><span style="display:contents;direction:ltr">def</span></bdo></div>
+        </body>"#,
+    );
+    let bdo_styles = compute_styles(
+        &bdo_doc,
+        &[],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let bdo_tree = build_layout_tree(LayoutContext {
+        doc: &bdo_doc,
+        styles: &bdo_styles,
+        fonts: &mut FontSystem::new(),
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    let wrap_node = find_node(&bdo_tree.root, bdo_doc.get_element_by_id("wrap").unwrap()).unwrap();
+    let texts: Vec<&str> = wrap_node.text_runs.iter().map(|r| r.text.as_str()).collect();
+    assert!(
+        texts.contains(&"cba") && texts.contains(&"fed"),
+        "expected both normal inline and display:contents spans with direction:ltr inside <bdo dir='rtl'> to reverse: {texts:?}"
+    );
 }
