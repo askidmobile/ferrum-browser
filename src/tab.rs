@@ -4797,6 +4797,30 @@ impl Tab {
         }
     }
 
+    pub(super) fn absorb_removed_child_net_logs(&mut self, child: &mut Tab) {
+        if !self.preserve_net_log {
+            return;
+        }
+        child.preserve_outgoing_runtime_net_logs(0);
+        child.cancel_active_net_logs();
+        let mut changed = false;
+        for mut entry in child.net_logs.drain(..) {
+            entry.is_subframe = true;
+            if entry.id != 0
+                && let Some(existing) = self.net_logs.iter_mut().find(|e| e.id == entry.id)
+            {
+                *existing = entry;
+            } else {
+                self.net_logs.push(entry);
+            }
+            changed = true;
+        }
+        if changed {
+            self.cap_completed_net_logs();
+            self.bump_net_ledger();
+        }
+    }
+
     fn reset_or_preserve_net_logs_on_nav(&mut self) {
         if self.preserve_net_log {
             self.cancel_active_net_logs();

@@ -1951,3 +1951,183 @@ fn aggregate_event_listeners_crossing_50ms_record_long_task() {
         snap.long_tasks
     );
 }
+
+#[test]
+fn object_load_canceled_by_stop_stays_canceled_after_late_http_completion() {
+    let obj_gate = Arc::new(Gate::default());
+    let og = Arc::clone(&obj_gate);
+    let served_done = Arc::new(AtomicBool::new(false));
+    let sd = Arc::clone(&served_done);
+
+    let srv = FlexServer::start(move |path, stream| match path {
+        "/page" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body>
+                <object id="obj"></object>
+                <script>
+                    document.getElementById('obj').data = '/slow-obj.html';
+                </script>
+            </body></html>"#,
+        ),
+        "/slow-obj.html" => {
+            og.arrive_and_wait(Duration::from_secs(15));
+            write_http(
+                stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><body><p id='inside'>late</p></body></html>",
+            );
+            sd.store(true, Ordering::SeqCst);
+        }
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+
+    let mut storage = BrowserStorage::in_memory();
+    let url = Url::parse(&format!("{}/page", srv.base)).unwrap();
+    let mut tab = Tab::new(1, url, HttpClient::new(), &mut storage, 800.0, 600.0);
+
+    let wait_pending = Instant::now() + Duration::from_secs(10);
+    let mut saw_pending = false;
+    while Instant::now() < wait_pending {
+        let _ = tab.tick(&mut storage);
+        if obj_gate.wait_entered(1, Duration::from_millis(5)) {
+            let net = tab.inspector(DevToolsTab::Network).network.clone();
+            if net.iter().any(|e| {
+                e.url.ends_with("/slow-obj.html")
+                    && e.kind == NetInitiatorKind::Iframe
+                    && e.state == NetReqState::Pending
+            }) {
+                saw_pending = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+    assert!(saw_pending, "expected /slow-obj.html Pending before Stop");
+
+    tab.stop_loading();
+    let after_stop = tab.inspector(DevToolsTab::Network).network.clone();
+    assert!(
+        after_stop
+            .iter()
+            .any(|e| e.url.ends_with("/slow-obj.html") && e.state == NetReqState::Canceled),
+        "expected /slow-obj.html Canceled right after Stop: {after_stop:?}"
+    );
+
+    // Let the background HTTP thread finish delivering 200 OK after Stop, then tick
+    // repeatedly to ensure the late completion cannot overwrite Canceled with Done.
+    obj_gate.release();
+    let wait_served = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait_served && !served_done.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..10 {
+        let _ = tab.tick(&mut storage);
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let final_net = tab.inspector(DevToolsTab::Network).network.clone();
+    let obj_rows: Vec<_> = final_net
+        .iter()
+        .filter(|e| e.url.ends_with("/slow-obj.html"))
+        .collect();
+    assert_eq!(
+        obj_rows.len(),
+        1,
+        "expected single deduplicated row for /slow-obj.html: {final_net:?}"
+    );
+    assert_eq!(
+        obj_rows[0].state,
+        NetReqState::Canceled,
+        "late HTTP completion after Stop must not overwrite Canceled state: {obj_rows:?}"
+    );
+}
+
+#[test]
+fn preserve_log_enabled_before_iframe_creation_preserves_subsequent_child_navigations() {
+    let stage3_done = Arc::new(AtomicBool::new(false));
+    let s3 = Arc::clone(&stage3_done);
+
+    let srv = FlexServer::start(move |path, stream| match path {
+        "/parent" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body>
+                <iframe id="f" src="/child-1"></iframe>
+                <script>
+                    window.addEventListener('message', function(ev) {
+                        if (ev.data === 'child2-loaded') {
+                            document.getElementById('f').src = '/child-3';
+                        }
+                    });
+                </script>
+            </body></html>"#,
+        ),
+        "/child-1" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body>
+                <script src="/child-1.js"></script>
+                <script>window.location.replace('/child-2');</script>
+            </body></html>"#,
+        ),
+        "/child-1.js" => write_http(stream, "200 OK", "application/javascript", b"window.__c1 = 1;"),
+        "/child-2" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body>
+                <script src="/child-2.js"></script>
+                <script>window.parent.postMessage('child2-loaded', '*');</script>
+            </body></html>"#,
+        ),
+        "/child-2.js" => write_http(stream, "200 OK", "application/javascript", b"window.__c2 = 2;"),
+        "/child-3" => {
+            write_http(
+                stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><body>child 3</body></html>",
+            );
+            s3.store(true, Ordering::SeqCst);
+        }
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+
+    let mut storage = BrowserStorage::in_memory();
+    let blank = Url::parse("about:blank").unwrap();
+    let mut tab = Tab::new(1, blank, HttpClient::new(), &mut storage, 800.0, 600.0);
+    // Enable Preserve log BEFORE the top-level navigation and BEFORE any child iframe exists.
+    tab.set_preserve_net_log(true);
+
+    let parent_url = Url::parse(&format!("{}/parent", srv.base)).unwrap();
+    tab.navigate(parent_url, true, &mut storage);
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        let _ = tab.tick(&mut storage);
+        if stage3_done.load(Ordering::SeqCst) && !tab.is_loading() {
+            let net = tab.inspector(DevToolsTab::Network).network.clone();
+            if net
+                .iter()
+                .any(|e| e.url.ends_with("/child-3") && e.state == NetReqState::Done)
+            {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+
+    let net = tab.inspector(DevToolsTab::Network).network.clone();
+    for expected in ["/child-1", "/child-1.js", "/child-2", "/child-2.js", "/child-3"] {
+        assert!(
+            net.iter()
+                .any(|e| e.url.ends_with(expected) && e.is_subframe),
+            "expected preserved subframe request {expected} in Network log: {net:?}"
+        );
+    }
+}

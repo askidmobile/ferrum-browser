@@ -255,7 +255,7 @@ pub struct JsRuntime {
     pub frame_rx: std::sync::mpsc::Receiver<FrameLoadResult>,
     pub loaded_frame_urls: HashMap<NodeId, String>,
     pub pending_frame_count: usize,
-    pub(crate) in_flight_frames: HashMap<NodeId, crate::requests::Transfer>,
+    pub(crate) in_flight_frames: HashMap<u64, crate::requests::Transfer>,
     pub(crate) frame_activity_gen: u64,
     pub current_script: Option<NodeId>,
     pub(crate) write_cursors: HashMap<NodeId, NodeId>,
@@ -1281,7 +1281,9 @@ impl JsRuntime {
     }
 
     pub(crate) fn collect_active_frame_transfers(&self, out: &mut Vec<crate::requests::Transfer>) {
+        let start_idx = out.len();
         out.extend(self.in_flight_frames.values().cloned());
+        out[start_idx..].sort_unstable_by_key(|t| t.id);
     }
 
     pub(crate) fn active_frame_transfer_count(&self) -> usize {
@@ -1289,10 +1291,17 @@ impl JsRuntime {
     }
 
     pub(crate) fn cancel_in_flight_frame_transfers(&mut self) {
+        let (frame_tx, frame_rx) = std::sync::mpsc::channel();
+        self.frame_tx = frame_tx;
+        self.frame_rx = frame_rx;
+        self.pending_frame_count = 0;
         if self.in_flight_frames.is_empty() {
             return;
         }
-        for (_, t) in self.in_flight_frames.drain() {
+        let mut items: Vec<crate::requests::Transfer> =
+            self.in_flight_frames.drain().map(|(_, t)| t).collect();
+        items.sort_unstable_by_key(|t| t.id);
+        for t in items {
             let start = t.started_at;
             self.transfers.push(t.cancel(start));
         }

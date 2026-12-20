@@ -4242,7 +4242,7 @@ fn queue_frame_load(rt: &mut JsRuntime, frame_nid: NodeId, raw_url: &str, force:
         crate::requests::TransferState::Pending,
         started,
     );
-    rt.in_flight_frames.insert(frame_nid, transfer.clone());
+    rt.in_flight_frames.insert(transfer.id, transfer.clone());
     rt.frame_activity_gen = rt.frame_activity_gen.wrapping_add(1);
     ferrum_net::dispatch_http(
         move || {
@@ -4295,15 +4295,12 @@ pub fn drain_completed_frame_loads(rt: &mut JsRuntime) -> bool {
     while let Ok(res) = rt.frame_rx.try_recv() {
         rt.pending_frame_count = rt.pending_frame_count.saturating_sub(1);
         if let Some(t) = &res.transfer {
-            if rt
-                .in_flight_frames
-                .get(&res.frame_nid)
-                .is_some_and(|cur| cur.id == t.id)
-            {
-                rt.in_flight_frames.remove(&res.frame_nid);
+            if rt.in_flight_frames.remove(&t.id).is_some() {
+                rt.transfers.push(t.clone());
+                rt.frame_activity_gen = rt.frame_activity_gen.wrapping_add(1);
+            } else {
+                continue;
             }
-            rt.transfers.push(t.clone());
-            rt.frame_activity_gen = rt.frame_activity_gen.wrapping_add(1);
         }
         completed.push(res);
     }
