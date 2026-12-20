@@ -65,13 +65,11 @@ pub(super) fn append(
             PseudoOrigin::After(owner)
         });
         let (pad, bdr, mut mar) = resolve_edges(pseudo, width);
-        let natural_w = if text.is_empty() {
-            0.0
-        } else {
-            let t = apply_text_transform(text, pseudo.text_transform);
-            ctx.fonts.measure_style(&t, pseudo)
-        };
-        let edges = pad.horizontal() + bdr.horizontal() + mar.horizontal();
+        let h_pb = pad.horizontal() + bdr.horizontal();
+        let edges = h_pb + mar.horizontal();
+        let avail_c = (width - edges).max(0.0);
+        let (natural_w, intrinsic) =
+            pseudo_intrinsic_widths(ctx.fonts, pseudo, text, width, h_pb, avail_c);
         let fit = if pseudo.width.is_auto() && !pseudo.width_intrinsic.is_intrinsic() {
             Some((natural_w + edges).min(width))
         } else {
@@ -85,7 +83,7 @@ pub(super) fn append(
             &bdr,
             &mut mar,
             fit,
-            IntrinsicWidths::default(),
+            intrinsic,
             false,
         );
         let cx = mar.left + bdr.left + pad.left;
@@ -154,14 +152,26 @@ pub(super) fn append(
     } else {
         bg
     };
+    let overridden_pseudo;
+    let eff_pseudo = if style.unicode_bidi.is_override()
+        && pseudo.unicode_bidi == ferrum_css::UnicodeBidi::Normal
+    {
+        let mut p = pseudo.clone();
+        p.unicode_bidi = style.unicode_bidi;
+        p.direction_rtl = style.direction_rtl;
+        overridden_pseudo = p;
+        &overridden_pseudo
+    } else {
+        pseudo
+    };
     text_atoms(
         ctx,
         owner,
-        pseudo,
+        eff_pseudo,
         text,
         bg,
         width,
-        blocked_text_props | pseudo.own_text_props,
+        blocked_text_props | eff_pseudo.own_text_props,
         atoms,
     );
 }
@@ -316,6 +326,79 @@ pub(super) fn flex_box(
     outer_width: Option<f32>,
     containing_height: f32,
 ) -> LayoutNode {
+    flex_box_in_area(
+        ctx,
+        parent,
+        item,
+        parent.dims.content.width,
+        outer_width,
+        containing_height,
+    )
+}
+
+fn pseudo_intrinsic_widths(
+    fonts: &mut FontSystem,
+    style: &ComputedStyle,
+    text: &str,
+    cw: f32,
+    h_pb: f32,
+    avail_c: f32,
+) -> (f32, IntrinsicWidths) {
+    let (raw_min, raw_max) = if text.is_empty() {
+        (0.0, 0.0)
+    } else {
+        let vis = apply_text_transform(text, style.text_transform);
+        (
+            min_content_text_width(fonts, &vis, style),
+            fonts.measure_style(&vis, style),
+        )
+    };
+    let to_content = |px: f32| {
+        if style.box_sizing == BoxSizing::BorderBox {
+            (px - h_pb).max(0.0)
+        } else {
+            px.max(0.0)
+        }
+    };
+    let resolve_kind = |prop_name: &str, kind: IntrinsicSize| match kind {
+        IntrinsicSize::None | IntrinsicSize::Stretch => avail_c.max(0.0),
+        IntrinsicSize::StretchFn => style
+            .get_sizing_fn(prop_name)
+            .and_then(|l| l.resolve(cw.max(0.0)))
+            .map(to_content)
+            .unwrap_or(avail_c.max(0.0)),
+        IntrinsicSize::MaxContent | IntrinsicSize::Content => raw_max,
+        IntrinsicSize::MinContent => raw_min,
+        IntrinsicSize::FitContent => raw_max.min(avail_c.max(0.0).max(raw_min)),
+        IntrinsicSize::FitContentFn => {
+            let arg = style
+                .get_sizing_fn(prop_name)
+                .and_then(|l| l.resolve(cw.max(0.0)))
+                .map(to_content)
+                .unwrap_or(avail_c.max(0.0));
+            raw_max.min(arg.max(raw_min))
+        }
+    };
+    let intrinsic = IntrinsicWidths {
+        width: (style.width.is_auto() && style.width_intrinsic.is_intrinsic())
+            .then(|| resolve_kind("width", style.width_intrinsic)),
+        min: (style.min_width.is_auto() && style.min_width_intrinsic.is_intrinsic())
+            .then(|| resolve_kind("min-width", style.min_width_intrinsic)),
+        max: (matches!(style.max_width, LengthVal::None)
+            && style.max_width_intrinsic.is_intrinsic())
+        .then(|| resolve_kind("max-width", style.max_width_intrinsic)),
+    };
+    (raw_max, intrinsic)
+}
+
+pub(super) fn flex_box_in_area(
+    ctx: &mut LayoutSession<'_, '_>,
+    parent: &LayoutNode,
+    item: &FlexChild,
+    cw: f32,
+    outer_width: Option<f32>,
+    containing_height: f32,
+) -> LayoutNode {
     let (pseudo, text) = item.generated(ctx.styles, &parent.style).unwrap();
     let owner = item.pseudo_owner().or(parent.dom_node).unwrap_or(NodeId(0));
     let pseudo_before = match item {
@@ -326,14 +409,28 @@ pub(super) fn flex_box(
     let text = text.to_owned();
     style.display = style.display.blockify();
     style.float = FloatMode::None;
-    let cw = parent.dims.content.width;
     let (pad, border, mut margin) = resolve_edges(&style, cw);
-    let edges = pad.horizontal() + border.horizontal() + margin.horizontal();
+    let h_pb = pad.horizontal() + border.horizontal();
+    let edges = h_pb + margin.horizontal();
     let width = if let Some(outer) = outer_width {
         (outer - edges).max(0.)
     } else {
-        let natural = ctx.fonts.measure_style(&apply_text_transform(&text, style.text_transform), &style);
-        resolve_box_width(&style, cw, containing_height, &pad, &border, &mut margin, Some(natural + edges), IntrinsicWidths::default(), false)
+        let avail_c = (cw - edges).max(0.0);
+        let (natural, intrinsic) =
+            pseudo_intrinsic_widths(ctx.fonts, &style, &text, cw, h_pb, avail_c);
+        let fit = (style.width.is_auto() && !style.width_intrinsic.is_intrinsic())
+            .then_some(natural + edges);
+        resolve_box_width(
+            &style,
+            cw,
+            containing_height,
+            &pad,
+            &border,
+            &mut margin,
+            fit,
+            intrinsic,
+            false,
+        )
     };
     let mut node = LayoutNode::new(None, style);
     node.pseudo_origin = match item {
@@ -361,9 +458,35 @@ pub(super) fn flex_box(
         text_atoms(ctx, owner, &text_style, &text, None, width, 0, &mut atoms);
         layout_inline_atoms(ctx, &mut node, owner, atoms, x, y, width, None)
     };
-    node.natural_height = Some(height);
+    let aspect_h = if node.style.height.is_auto()
+        && let Some(ar) = node.style.aspect_ratio
+        && ar > 0.0
+        && width > 0.0
+    {
+        let raw_h = if node.style.box_sizing == BoxSizing::BorderBox {
+            let bb_w = width + pad.horizontal() + border.horizontal();
+            ((bb_w / ar) - pad.vertical() - border.vertical()).max(0.0)
+        } else {
+            (width / ar).max(0.0)
+        };
+        Some(apply_explicit_height_constraints(
+            &node.style,
+            containing_height,
+            &pad,
+            &border,
+            raw_h,
+        ))
+    } else {
+        None
+    };
+    let eff_auto_h = aspect_h.map_or(height, |ah| ah.max(height));
+    node.natural_height = Some(eff_auto_h);
     node.dims.content.height = apply_explicit_height_constraints(
-        &node.style, containing_height, &pad, &border, height,
+        &node.style,
+        containing_height,
+        &pad,
+        &border,
+        eff_auto_h,
     );
     if node.style.display.is_list_item() {
         let st = node.style.clone();

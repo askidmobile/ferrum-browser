@@ -102,7 +102,13 @@ impl StyleSources {
                     });
                 self.inline.insert(nid, (source, Rc::clone(&sheet)));
                 // @imports precede the enclosing sheet's declarations.
-                combined_sheets.extend(sheet.imports.iter().filter_map(|href| external(href)));
+                combined_sheets.extend(
+                    sheet
+                        .import_rules
+                        .iter()
+                        .filter(|imp| imp.is_active(viewport))
+                        .filter_map(|imp| external(&imp.url)),
+                );
                 combined_sheets.push(sheet);
             } else if el.tag_name == "link"
                 && el.get_attr("disabled").is_none()

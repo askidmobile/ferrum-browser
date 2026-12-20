@@ -97,6 +97,9 @@ pub struct ElementFields {
     pub selected: bool,
     pub default_selected: bool,
     pub has_prefix: bool,
+    /// Internal CSSOM inline declaration list (`(property, value, important)`) when pending
+    /// `var()` shorthand substitutions were partially overridden or partially removed via `el.style`.
+    pub cssom_style: Option<Vec<(String, String, bool)>>,
 }
 
 fn adjust_foreign_attr_ns(name: &str) -> Option<(&'static str, &'static str)> {
@@ -249,6 +252,7 @@ impl ElementData {
             selected: false,
             default_selected: false,
             has_prefix: false,
+            cssom_style: None,
         }));
         elem.sync_fast_fields(true);
         elem
@@ -287,6 +291,7 @@ impl ElementData {
             selected: false,
             default_selected: false,
             has_prefix,
+            cssom_style: None,
         }));
         elem.sync_fast_fields(true);
         elem
@@ -1386,10 +1391,13 @@ impl Document {
         self.attribute_record(node, &canonical, false);
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
+            let had_cssom =
+                canonical.eq_ignore_ascii_case("style") && el.cssom_style.take().is_some();
             if let Some(index) = el.find_attr_by_qname(&canonical, false) {
                 // Identical writes still enqueue mutation records and custom
                 // element reactions. Canvas dimensions reset even if unchanged.
-                if el.attributes[index].1 == value
+                if !had_cssom
+                    && el.attributes[index].1 == value
                     && !(el.tag_name == "canvas"
                         && (canonical.eq_ignore_ascii_case("width")
                             || canonical.eq_ignore_ascii_case("height")))
@@ -1429,7 +1437,13 @@ impl Document {
         self.attribute_record(node, &canonical, true);
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
+            let had_cssom =
+                canonical.eq_ignore_ascii_case("style") && el.cssom_style.take().is_some();
             let Some(idx) = el.find_attr_by_qname(&canonical, false) else {
+                if had_cssom {
+                    el.attribute_generation = change;
+                    self.mark_tree_mutated(node);
+                }
                 return;
             };
             el.attribute_generation = change;
@@ -1456,6 +1470,23 @@ impl Document {
         self.mark_tree_mutated(node);
         if canonical.eq_ignore_ascii_case("id") {
             self.id_generation = self.dirty_generation;
+        }
+    }
+
+    pub fn set_cssom_style(
+        &mut self,
+        node: NodeId,
+        attr_text: &str,
+        override_decls: Option<Vec<(String, String, bool)>>,
+    ) {
+        self.set_attribute(node, "style", attr_text);
+        if let Some(decls) = override_decls {
+            let change = self.dirty_generation.wrapping_add(1);
+            if let Some(el) = self.as_element_mut(node) {
+                el.cssom_style = Some(decls);
+                el.attribute_generation = change;
+            }
+            self.mark_tree_mutated(node);
         }
     }
 
@@ -1511,9 +1542,13 @@ impl Document {
         let change = self.dirty_generation.wrapping_add(1);
         let mut stored_qname = None;
         if let Some(el) = self.as_element_mut(node) {
+            let had_cssom = ns.is_none()
+                && local.eq_ignore_ascii_case("style")
+                && el.cssom_style.take().is_some();
             if let Some(idx) = el.find_attr_ns(ns, local) {
                 stored_qname = Some(el.attributes[idx].0.clone());
-                if el.attributes[idx].1 == value
+                if !had_cssom
+                    && el.attributes[idx].1 == value
                     && !(ns.is_none()
                         && el.tag_name == "canvas"
                         && (local.eq_ignore_ascii_case("width")
@@ -1570,6 +1605,9 @@ impl Document {
         self.attribute_ns_record(node, ns, local_name, Some(&old_val));
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
+            if ns.is_none() && local_name.eq_ignore_ascii_case("style") {
+                el.cssom_style = None;
+            }
             el.attribute_generation = change;
             el.attributes.remove(idx);
             if idx < el.attr_ns.len() {

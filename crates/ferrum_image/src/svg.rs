@@ -169,6 +169,75 @@ pub fn decode_svg(bytes: &[u8]) -> Result<RgbaImage, String> {
     decode_svg_sized(bytes, None, None, [20, 22, 28, 255])
 }
 
+pub fn decode_svg_with_intrinsic(bytes: &[u8]) -> Result<(RgbaImage, (bool, bool)), String> {
+    scene::decode_with_intrinsic(bytes)
+}
+
+/// Inspects the root `<svg>` element (including cascaded `<style>` rules and inline `style=""`
+/// declarations) to determine whether it declares definite non-percentage `width` and `height`
+/// dimensions (as opposed to a `viewBox`-only SVG that defines only an intrinsic aspect ratio
+/// per SVG 2 §7.12 / CSS Images 3 §5.2).
+pub fn svg_has_intrinsic_dimensions(bytes: &[u8]) -> (bool, bool) {
+    if let Some(flags) = scene::root_intrinsic_dimensions(bytes) {
+        return flags;
+    }
+    let prefix_len = bytes.len().min(8192);
+    let text = match std::str::from_utf8(&bytes[..prefix_len]) {
+        Ok(s) => s,
+        Err(e) => match std::str::from_utf8(&bytes[..e.valid_up_to()]) {
+            Ok(s) => s,
+            Err(_) => return (true, true),
+        },
+    };
+    let lower = text.to_ascii_lowercase();
+    let Some(svg_pos) = lower.find("<svg") else {
+        return (true, true);
+    };
+    let rest = &text[svg_pos + 4..];
+    if !rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_whitespace() || c == '>' || c == '/')
+    {
+        return (true, true);
+    }
+    let Some(close) = find_tag_close(rest) else {
+        return (true, true);
+    };
+    let attrs = parse_xml_attrs(rest[..close].trim_end_matches('/'));
+    let has_viewbox = get_attr(&attrs, "viewBox").is_some_and(|vb| {
+        let mut nums = vb
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty());
+        let (Some(a), Some(b), Some(c), Some(d), None) = (
+            nums.next().and_then(|s| s.parse::<f32>().ok()),
+            nums.next().and_then(|s| s.parse::<f32>().ok()),
+            nums.next().and_then(|s| s.parse::<f32>().ok()),
+            nums.next().and_then(|s| s.parse::<f32>().ok()),
+            nums.next(),
+        ) else {
+            return false;
+        };
+        a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite() && c > 0.0 && d > 0.0
+    });
+    if !has_viewbox {
+        return (true, true);
+    }
+    let is_definite = |val: Option<&str>| -> bool {
+        let Some(v) = val.map(str::trim) else {
+            return false;
+        };
+        !v.is_empty()
+            && !v.ends_with('%')
+            && !v.eq_ignore_ascii_case("auto")
+            && parse_svg_len(v).is_some_and(|n| n.is_finite() && n > 0.0)
+    };
+    (
+        is_definite(get_attr(&attrs, "width")),
+        is_definite(get_attr(&attrs, "height")),
+    )
+}
+
 pub fn decode_svg_sized(
     bytes: &[u8],
     target_w: Option<u32>,

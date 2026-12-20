@@ -367,14 +367,14 @@ impl Display {
     }
 }
 
-pub(crate) fn is_css_wide_keyword(s: &str) -> bool {
+pub fn is_css_wide_keyword(s: &str) -> bool {
     matches!(
         s.to_ascii_lowercase().as_str(),
         "initial" | "inherit" | "unset" | "revert" | "revert-layer"
     )
 }
 
-fn has_balanced_delimiters(s: &str) -> bool {
+pub fn has_balanced_delimiters(s: &str) -> bool {
     let bytes = s.as_bytes();
     let mut stack: Vec<u8> = Vec::new();
     let mut quote: Option<u8> = None;
@@ -413,7 +413,7 @@ fn has_balanced_delimiters(s: &str) -> bool {
     quote.is_none() && stack.is_empty()
 }
 
-fn contains_var_or_env(val: &str) -> bool {
+pub fn contains_var_or_env(val: &str) -> bool {
     let lower = val.to_ascii_lowercase();
     if lower.contains("env(") {
         return true;
@@ -493,9 +493,18 @@ fn is_valid_integer(tok: &str) -> Option<i32> {
 }
 
 /// Validates an integer/number-only math function like `calc(34.1)`, `calc(1e-2)`,
-/// `calc(36px / 1rem)`, `sign(10px)`, or `sqrt(4)` via `ferrum_css::values::math`.
+/// `calc(36px / 1rem)`, `sign(10px)`, `sqrt(4)`, or `calc(sibling-index() - 2)`
+/// via `ferrum_css::values::math`.
 fn is_unitless_math_fn(tok: &str) -> bool {
-    is_math_fn(tok) && crate::values::math::number(tok, crate::UnitContext::default()).is_some()
+    is_math_fn(tok)
+        && crate::values::math::integer_with_sibling(
+            tok,
+            crate::UnitContext::default(),
+            1,
+            -10_000,
+            10_000,
+        )
+        .is_some()
 }
 
 const LENGTH_UNITS: &[&str] = &[
@@ -534,18 +543,138 @@ fn parse_length_or_pct_value(tok: &str) -> Option<(f64, bool)> {
 }
 
 fn is_nonneg_length_or_pct(tok: &str) -> bool {
-    if is_math_fn(tok) {
-        return crate::values::parse_length(tok, crate::UnitContext::default())
-            .is_some_and(|v| !matches!(v, crate::LengthVal::Auto | crate::LengthVal::None));
+    canonical_length_or_pct(tok, false).is_some()
+}
+
+pub(crate) fn canonical_length_or_pct(tok: &str, allow_negative: bool) -> Option<String> {
+    let tok = tok.trim();
+    if tok.is_empty() {
+        return None;
     }
-    parse_length_or_pct_value(tok).is_some_and(|(v, _)| v >= 0.0)
+    if is_unitless_zero(tok) {
+        return Some("0px".to_owned());
+    }
+    if is_math_fn(tok) {
+        // Pure unitless `<number>` math expressions (e.g. `calc(0)`, `calc(10)`) are NOT `<length-percentage>`.
+        if crate::values::math::number(tok, crate::UnitContext::default()).is_some() {
+            return None;
+        }
+        return crate::values::parse_length(tok, crate::UnitContext::default())
+            .filter(|v| !matches!(v, crate::LengthVal::Auto | crate::LengthVal::None))
+            .map(|_| tok.to_owned());
+    }
+    let (val, is_pct) = parse_length_or_pct_value(tok)?;
+    if !allow_negative && val < 0.0 {
+        return None;
+    }
+    if is_pct {
+        Some(tok.to_owned())
+    } else {
+        let unit_start = tok.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len();
+        let num_part = &tok[..unit_start];
+        let unit_low = tok[unit_start..].to_ascii_lowercase();
+        Some(format!("{num_part}{unit_low}"))
+    }
+}
+
+fn canonical_fit_content_fn(tok: &str) -> Option<String> {
+    let lower = tok.to_ascii_lowercase();
+    if lower.starts_with("fit-content(") && tok.ends_with(')') {
+        let inner = canonical_length_or_pct(tok[12..tok.len() - 1].trim(), false)?;
+        Some(format!("fit-content({inner})"))
+    } else {
+        None
+    }
+}
+
+fn canonical_stretch_fn(tok: &str) -> Option<String> {
+    let lower = tok.to_ascii_lowercase();
+    if lower.starts_with("stretch(") && tok.ends_with(')') {
+        let inner = canonical_length_or_pct(tok[8..tok.len() - 1].trim(), false)?;
+        Some(format!("stretch({inner})"))
+    } else {
+        None
+    }
 }
 
 fn is_fit_content_fn(tok: &str) -> bool {
-    let lower = tok.to_ascii_lowercase();
-    lower.starts_with("fit-content(")
-        && tok.ends_with(')')
-        && is_nonneg_length_or_pct(tok[12..tok.len() - 1].trim())
+    canonical_fit_content_fn(tok).is_some()
+}
+
+pub(crate) fn canonical_size_item(tok: &str, is_max: bool) -> Option<String> {
+    let tok = tok.trim();
+    let low = tok.to_ascii_lowercase();
+    if !is_max && low == "auto" {
+        return Some("auto".to_owned());
+    }
+    if is_max && low == "none" {
+        return Some("none".to_owned());
+    }
+    if matches!(
+        low.as_str(),
+        "min-content" | "max-content" | "fit-content" | "stretch" | "-webkit-fill-available"
+    ) {
+        return Some(low);
+    }
+    if let Some(fc) = canonical_fit_content_fn(tok) {
+        return Some(fc);
+    }
+    if let Some(st) = canonical_stretch_fn(tok) {
+        return Some(st);
+    }
+    canonical_length_or_pct(tok, false)
+}
+
+pub(crate) fn canonical_inset_or_margin_item(tok: &str) -> Option<String> {
+    let tok = tok.trim();
+    if tok.eq_ignore_ascii_case("auto") {
+        Some("auto".to_owned())
+    } else {
+        canonical_length_or_pct(tok, true)
+    }
+}
+
+pub(crate) fn canonical_gap_item(tok: &str) -> Option<String> {
+    let tok = tok.trim();
+    if tok.eq_ignore_ascii_case("normal") {
+        Some("normal".to_owned())
+    } else {
+        canonical_length_or_pct(tok, false)
+    }
+}
+
+pub(crate) fn canonical_box_shorthand(
+    val: &str,
+    max_items: usize,
+    item_fn: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let toks = split_top_level_spaces(val);
+    if toks.is_empty() || toks.len() > max_items {
+        return None;
+    }
+    let mut items = Vec::with_capacity(toks.len());
+    for t in toks {
+        items.push(item_fn(t)?);
+    }
+    match max_items {
+        2 => match items.as_slice() {
+            [a] => Some(a.clone()),
+            [a, b] if a == b => Some(a.clone()),
+            [a, b] => Some(format!("{a} {b}")),
+            _ => None,
+        },
+        4 => {
+            let (t, r, b, l) = match items.as_slice() {
+                [a] => (a.as_str(), a.as_str(), a.as_str(), a.as_str()),
+                [a, b] => (a.as_str(), b.as_str(), a.as_str(), b.as_str()),
+                [a, b, c] => (a.as_str(), b.as_str(), c.as_str(), b.as_str()),
+                [a, b, c, d] => (a.as_str(), b.as_str(), c.as_str(), d.as_str()),
+                _ => return None,
+            };
+            Some(crate::shorthand::serialize_box_4(t, r, b, l))
+        }
+        _ => None,
+    }
 }
 
 fn is_nonneg_flex_unit(tok: &str) -> bool {
@@ -557,101 +686,276 @@ fn is_nonneg_flex_unit(tok: &str) -> bool {
 }
 
 fn is_valid_custom_ident(tok: &str) -> bool {
-    if tok.is_empty() {
-        return false;
-    }
-    let lower = tok.to_ascii_lowercase();
-    if is_css_wide_keyword(&lower) || lower == "default" {
-        return false;
-    }
-    let bytes = tok.as_bytes();
-    let first = bytes[0];
-    if first.is_ascii_digit() {
-        return false;
-    }
-    // CSS Syntax 3 §4.3.10: `--foo` is a valid `<custom-ident>`; only lone `-` or `-` followed by a digit is invalid.
-    if first == b'-' && (bytes.len() == 1 || bytes[1].is_ascii_digit()) {
-        return false;
-    }
-    tok.chars().all(|c| {
-        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '\\') || !c.is_ascii()
-    })
+    canonical_custom_ident(tok).is_some()
 }
 
-fn is_valid_grid_line(segment: &str) -> bool {
+pub(crate) fn canonical_custom_ident(tok: &str) -> Option<String> {
+    if tok.is_empty() {
+        return None;
+    }
+    // Raw unescaped token cannot start with an unescaped ASCII digit or `-` followed by an unescaped digit,
+    // nor be a lone unescaped `-` (whereas `\31st`, `\31 st`, and `\-` ARE valid CSS `<ident-token>`s!).
+    let raw_bytes = tok.as_bytes();
+    if raw_bytes[0].is_ascii_digit() {
+        return None;
+    }
+    if raw_bytes[0] == b'-' && (raw_bytes.len() == 1 || raw_bytes[1].is_ascii_digit()) {
+        return None;
+    }
+    // Validate unescaped characters in the raw token: unescaped characters must be ident chars;
+    // escapes (`\...`) may produce any code point.
+    let mut i = 0usize;
+    while i < raw_bytes.len() {
+        let b = raw_bytes[i];
+        if b == b'\\' {
+            if i + 1 >= raw_bytes.len() || matches!(raw_bytes[i + 1], b'\r' | b'\n' | 0x0c) {
+                return None;
+            }
+            i = crate::values::advance_css_escape(tok, i);
+            continue;
+        }
+        let ch = tok[i..].chars().next()?;
+        if !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') || !ch.is_ascii()) {
+            return None;
+        }
+        i += ch.len_utf8();
+    }
+    let unescaped = crate::values::unescape_css_ident(tok);
+    if unescaped.is_empty() {
+        return None;
+    }
+    // If unescaped value matches a CSS-wide keyword or `default` WITHOUT having been escaped
+    //? Wait: in CSS Values 4 §4.2, `<custom-ident>` compares the *unescaped* identifier value
+    // case-insensitively against excluded keywords (`initial`, `inherit`, `unset`, `revert`, `revert-layer`, `default`).
+    let lower = unescaped.to_ascii_lowercase();
+    if is_css_wide_keyword(&lower) || lower == "default" {
+        return None;
+    }
+    Some(crate::values::serialize_css_ident(&unescaped))
+}
+
+fn canonical_grid_math_integer(tok: &str) -> Option<String> {
+    if !is_unitless_math_fn(tok) {
+        return None;
+    }
+    let low = tok.trim().to_ascii_lowercase();
+    if low.contains("sibling-index()") {
+        // Canonicalize simple linear sums with `sibling-index()` per CSS Values 4 §10.1
+        // (number term before `sibling-index()`, e.g. `calc(sibling-index() - 2)` -> `calc(-2 + sibling-index())`).
+        if let Some(inner) = low.strip_prefix("calc(").and_then(|s| s.strip_suffix(')')) {
+            let inner_trim = inner.trim();
+            if let Some(rest) = inner_trim.strip_prefix("sibling-index()") {
+                let rest = rest.trim();
+                if let Some(num_s) = rest.strip_prefix('-') {
+                    if let Ok(n) = num_s.trim().parse::<f32>()
+                        && n.is_finite()
+                    {
+                        let neg = -n;
+                        return Some(format!("calc({neg} + sibling-index())"));
+                    }
+                } else if let Some(num_s) = rest.strip_prefix('+') {
+                    if let Ok(n) = num_s.trim().parse::<f32>()
+                        && n.is_finite()
+                    {
+                        return Some(format!("calc({n} + sibling-index())"));
+                    }
+                }
+            }
+        }
+        return Some(tok.trim().to_owned());
+    }
+    // Check if the expression contains any dimension/unit letters (excluding function names).
+    let has_units = {
+        let mut s = low.as_str();
+        for fn_name in [
+            "calc", "min", "max", "clamp", "abs", "sign", "sqrt", "exp", "log", "sin", "cos",
+            "tan", "pow", "mod", "rem", "pi",
+        ] {
+            let pat = format!("{fn_name}(");
+            if s.contains(&pat) {
+                s = "";
+                break;
+            }
+        }
+        let _ = s;
+        // Pure-number check: evaluate with two distinct UnitContexts; if equal and no unit suffix appears, fold!
+        let mut has_unit_token = false;
+        let bytes = low.as_bytes();
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            if bytes[idx].is_ascii_digit() {
+                while idx < bytes.len()
+                    && (bytes[idx].is_ascii_digit() || bytes[idx] == b'.')
+                {
+                    idx += 1;
+                }
+                if idx < bytes.len() && bytes[idx] == b'e' {
+                    let next = bytes.get(idx + 1).copied();
+                    if next.is_some_and(|c| c.is_ascii_digit())
+                        || (matches!(next, Some(b'+' | b'-'))
+                            && bytes.get(idx + 2).is_some_and(|c| c.is_ascii_digit()))
+                    {
+                        idx += 2;
+                        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                            idx += 1;
+                        }
+                    }
+                }
+                if idx < bytes.len() && (bytes[idx].is_ascii_alphabetic() || bytes[idx] == b'%') {
+                    has_unit_token = true;
+                    break;
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        has_unit_token
+    };
+    if !has_units {
+        if let Some(n) = crate::values::math::number(tok, crate::UnitContext::default()) {
+            let rounded = (n as f64 + 0.5).floor();
+            if rounded.is_finite() && rounded.abs() <= (i32::MAX as f64) {
+                return Some(format!("calc({})", rounded as i32));
+            }
+        }
+    }
+    Some(tok.trim().to_owned())
+}
+
+pub(crate) fn canonical_grid_line(segment: &str) -> Option<String> {
     let toks = split_top_level_spaces(segment);
     if toks.is_empty() || toks.len() > 3 {
-        return false;
+        return None;
     }
     if toks.len() == 1 {
         let t = toks[0];
         if t.eq_ignore_ascii_case("auto") {
-            return true;
+            return Some("auto".to_owned());
+        }
+        if t.eq_ignore_ascii_case("span") {
+            return None;
         }
         if let Some(n) = is_valid_integer(t) {
-            return n != 0;
+            return (n != 0).then(|| n.to_string());
         }
-        if is_unitless_math_fn(t) {
-            return true;
+        if let Some(m) = canonical_grid_math_integer(t) {
+            return Some(m);
         }
-        return !t.eq_ignore_ascii_case("span") && is_valid_custom_ident(t);
+        return canonical_custom_ident(t);
     }
-    let has_span = toks.iter().any(|t| t.eq_ignore_ascii_case("span"));
-    if has_span {
-        if toks.iter().filter(|t| t.eq_ignore_ascii_case("span")).count() != 1 {
-            return false;
+    let span_count = toks.iter().filter(|t| t.eq_ignore_ascii_case("span")).count();
+    if span_count > 1 {
+        return None;
+    }
+    if span_count == 1 {
+        // CSS Grid §8.3 grammar: `span && [ <integer [1,∞]> || <custom-ident> ]`
+        // Notice `&&` requires `span` either BEFORE or AFTER `[ <integer> || <custom-ident> ]`,
+        // NEVER in the middle of 3 tokens (e.g. `first span 1` and `2 span last` are invalid!).
+        if toks.len() == 3 && toks[1].eq_ignore_ascii_case("span") {
+            return None;
         }
-        let mut has_int = false;
-        let mut has_ident = false;
+        let mut int_str: Option<(Option<i32>, String)> = None;
+        let mut ident_str: Option<String> = None;
         for t in toks {
             if t.eq_ignore_ascii_case("span") {
                 continue;
             }
             if let Some(n) = is_valid_integer(t) {
-                if n <= 0 || has_int {
-                    return false;
+                if n <= 0 || int_str.is_some() {
+                    return None;
                 }
-                has_int = true;
-            } else if is_unitless_math_fn(t) {
-                if has_int {
-                    return false;
+                int_str = Some((Some(n), n.to_string()));
+            } else if let Some(m) = canonical_grid_math_integer(t) {
+                if int_str.is_some() {
+                    return None;
                 }
-                has_int = true;
-            } else if !t.eq_ignore_ascii_case("auto") && is_valid_custom_ident(t) {
-                if has_ident {
-                    return false;
+                int_str = Some((None, m));
+            } else if !t.eq_ignore_ascii_case("auto")
+                && let Some(id) = canonical_custom_ident(t)
+            {
+                if ident_str.is_some() {
+                    return None;
                 }
-                has_ident = true;
+                ident_str = Some(id);
             } else {
-                return false;
+                return None;
             }
         }
-        return has_int || has_ident;
+        return match (int_str, ident_str) {
+            (Some((Some(1), _)), Some(id)) => Some(format!("span {id}")),
+            (Some((_, n_s)), Some(id)) => Some(format!("span {n_s} {id}")),
+            (Some((_, n_s)), None) => Some(format!("span {n_s}")),
+            (None, Some(id)) => Some(format!("span {id}")),
+            (None, None) => None,
+        };
     }
     // `<integer != 0> && <custom-ident>` (2 tokens)
     if toks.len() != 2 {
-        return false;
+        return None;
     }
-    let is_int = |t: &str| is_valid_integer(t).is_some_and(|n| n != 0) || is_unitless_math_fn(t);
-    let is_id = |t: &str| {
-        !t.eq_ignore_ascii_case("auto")
-            && !t.eq_ignore_ascii_case("span")
-            && is_valid_custom_ident(t)
+    let parse_int = |t: &str| -> Option<String> {
+        if let Some(n) = is_valid_integer(t) {
+            (n != 0).then(|| n.to_string())
+        } else {
+            canonical_grid_math_integer(t)
+        }
     };
-    (is_int(toks[0]) && is_id(toks[1])) || (is_id(toks[0]) && is_int(toks[1]))
+    let parse_id = |t: &str| -> Option<String> {
+        if t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("span") {
+            None
+        } else {
+            canonical_custom_ident(t)
+        }
+    };
+    if let (Some(n_s), Some(id)) = (parse_int(toks[0]), parse_id(toks[1])) {
+        Some(format!("{n_s} {id}"))
+    } else if let (Some(id), Some(n_s)) = (parse_id(toks[0]), parse_int(toks[1])) {
+        Some(format!("{n_s} {id}"))
+    } else {
+        None
+    }
 }
 
 fn validate_grid_shorthand(val: &str, max_parts: usize) -> Option<String> {
-    let parts: Vec<&str> = val.split('/').map(str::trim).collect();
+    let parts = crate::values::split_top_level_char(val, b'/');
     if parts.is_empty() || parts.len() > max_parts {
         return None;
     }
+    let mut canon = Vec::with_capacity(parts.len());
     for part in &parts {
-        if !is_valid_grid_line(part) {
-            return None;
-        }
+        canon.push(canonical_grid_line(part)?);
     }
-    Some(val.trim().to_owned())
+    match max_parts {
+        2 => {
+            let s = &canon[0];
+            let e = if canon.len() == 2 {
+                canon[1].clone()
+            } else {
+                crate::shorthand::grid_line_default_end(s)
+            };
+            Some(crate::shorthand::serialize_grid_pair(s, &e))
+        }
+        4 => {
+            let rs = &canon[0];
+            let cs = if canon.len() >= 2 {
+                canon[1].clone()
+            } else {
+                crate::shorthand::grid_line_default_end(rs)
+            };
+            let re = if canon.len() >= 3 {
+                canon[2].clone()
+            } else {
+                crate::shorthand::grid_line_default_end(rs)
+            };
+            let ce = if canon.len() >= 4 {
+                canon[3].clone()
+            } else {
+                crate::shorthand::grid_line_default_end(&cs)
+            };
+            Some(crate::shorthand::serialize_grid_area(rs, &cs, &re, &ce))
+        }
+        _ => None,
+    }
 }
 
 fn is_valid_track_breadth(tok: &str, allow_flex: bool) -> bool {
@@ -976,48 +1280,90 @@ fn validate_content_dist(tok: &str) -> bool {
     )
 }
 
-fn validate_flex_shorthand(val: &str) -> Option<String> {
+pub(crate) fn canonical_flex_basis(val: &str) -> Option<String> {
+    let val = val.trim();
+    let low = val.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "auto" | "content" | "min-content" | "max-content" | "fit-content" | "stretch"
+    ) {
+        Some(low)
+    } else if let Some(fc) = canonical_fit_content_fn(val) {
+        Some(fc)
+    } else if let Some(st) = canonical_stretch_fn(val) {
+        Some(st)
+    } else {
+        canonical_length_or_pct(val, false)
+    }
+}
+
+pub(crate) fn parse_flex_shorthand_parts(val: &str) -> Option<(String, String, String)> {
     let toks = split_top_level_spaces(val);
     if toks.is_empty() || toks.len() > 3 {
         return None;
     }
     if toks.len() == 1 && toks[0].eq_ignore_ascii_case("none") {
-        return Some("none".to_owned());
+        return Some(("0".to_owned(), "0".to_owned(), "auto".to_owned()));
     }
-    let is_num = |t: &str| {
-        is_valid_number(t).is_some_and(|v| v >= 0.0) || is_unitless_math_fn(t)
+    let parse_num = |t: &str| -> Option<String> {
+        if is_valid_number(t).is_some_and(|v| v >= 0.0) || is_unitless_math_fn(t) {
+            Some(t.trim().to_owned())
+        } else {
+            None
+        }
     };
-    let is_basis = |t: &str| {
-        let low = t.to_ascii_lowercase();
-        matches!(
-            low.as_str(),
-            "auto" | "content" | "min-content" | "max-content" | "fit-content"
-        ) || is_fit_content_fn(t)
-            || (!is_unitless_zero(t) && is_nonneg_length_or_pct(t))
+    let parse_non_zero_basis = |t: &str| -> Option<String> {
+        if is_unitless_zero(t) {
+            return None;
+        }
+        canonical_flex_basis(t)
     };
     // Grammar: <flex-grow> <flex-shrink>? || <flex-basis>
     // Numbers must be contiguous (`flex: 1 10px 2` is invalid!), and a unitless
     // zero only counts as `<flex-basis>` when preceded by two flex factors.
     let mut i = 0;
+    let mut grow: Option<String> = None;
+    let mut shrink: Option<String> = None;
+    let mut basis: Option<String> = None;
     let mut num_count = 0u8;
-    let mut saw_basis = false;
     while i < toks.len() {
         let t = toks[i];
-        if num_count == 0 && is_num(t) {
+        if num_count == 0
+            && let Some(g) = parse_num(t)
+        {
+            grow = Some(g);
             num_count = 1;
             i += 1;
-            if i < toks.len() && is_num(toks[i]) {
+            if i < toks.len()
+                && let Some(s) = parse_num(toks[i])
+            {
+                shrink = Some(s);
                 num_count = 2;
                 i += 1;
             }
-        } else if !saw_basis && (is_basis(t) || (num_count == 2 && is_unitless_zero(t))) {
-            saw_basis = true;
-            i += 1;
+        } else if basis.is_none() {
+            if let Some(b) = parse_non_zero_basis(t) {
+                basis = Some(b);
+                i += 1;
+            } else if num_count == 2 && is_unitless_zero(t) {
+                basis = Some("0px".to_owned());
+                i += 1;
+            } else {
+                return None;
+            }
         } else {
             return None;
         }
     }
-    Some(val.trim().to_owned())
+    let g = grow.unwrap_or_else(|| "1".to_owned());
+    let s = shrink.unwrap_or_else(|| "1".to_owned());
+    let b = basis.unwrap_or_else(|| "0%".to_owned());
+    Some((g, s, b))
+}
+
+fn validate_flex_shorthand(val: &str) -> Option<String> {
+    let (g, s, b) = parse_flex_shorthand_parts(val)?;
+    Some(format!("{g} {s} {b}"))
 }
 
 /// Validates and canonicalizes a single CSS declaration value.
@@ -1043,6 +1389,84 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
     }
 
     match property {
+        // `all` ONLY accepts CSS-wide keywords (`initial`, `inherit`, `unset`, `revert`, `revert-layer`)
+        // or `var(--...)`/`env(...)`, both handled above. Any other value is invalid!
+        "all" => None,
+        "direction" => {
+            let low = val.to_ascii_lowercase();
+            matches!(low.as_str(), "ltr" | "rtl").then_some(low)
+        }
+        "unicode-bidi" => {
+            let low = val.to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "normal"
+                    | "embed"
+                    | "isolate"
+                    | "bidi-override"
+                    | "isolate-override"
+                    | "plaintext"
+            )
+            .then_some(low)
+        }
+        "top"
+        | "right"
+        | "bottom"
+        | "left"
+        | "inset-block-start"
+        | "inset-block-end"
+        | "inset-inline-start"
+        | "inset-inline-end"
+        | "margin-top"
+        | "margin-right"
+        | "margin-bottom"
+        | "margin-left"
+        | "margin-block-start"
+        | "margin-block-end"
+        | "margin-inline-start"
+        | "margin-inline-end" => canonical_inset_or_margin_item(val),
+        "inset" | "margin" => canonical_box_shorthand(val, 4, canonical_inset_or_margin_item),
+        "inset-block" | "inset-inline" | "margin-block" | "margin-inline" => {
+            canonical_box_shorthand(val, 2, canonical_inset_or_margin_item)
+        }
+        "padding-top"
+        | "padding-right"
+        | "padding-bottom"
+        | "padding-left"
+        | "padding-block-start"
+        | "padding-block-end"
+        | "padding-inline-start"
+        | "padding-inline-end" => canonical_length_or_pct(val, false),
+        "padding" => canonical_box_shorthand(val, 4, |t| canonical_length_or_pct(t, false)),
+        "padding-block" | "padding-inline" => {
+            canonical_box_shorthand(val, 2, |t| canonical_length_or_pct(t, false))
+        }
+        "width"
+        | "height"
+        | "min-width"
+        | "min-height"
+        | "inline-size"
+        | "block-size"
+        | "min-inline-size"
+        | "min-block-size" => canonical_size_item(val, false),
+        "max-width" | "max-height" | "max-inline-size" | "max-block-size" => {
+            canonical_size_item(val, true)
+        }
+        "max-size" => canonical_box_shorthand(val, 2, |t| canonical_size_item(t, true)),
+        "row-gap" | "grid-row-gap" | "column-gap" | "grid-column-gap" => canonical_gap_item(val),
+        "gap" | "grid-gap" => canonical_box_shorthand(val, 2, canonical_gap_item),
+        "place-items" => {
+            let (a, j) = crate::shorthand::parse_place_shorthand(val, "align-items", "justify-items", false)?;
+            Some(if a == j { a } else { format!("{a} {j}") })
+        }
+        "place-self" => {
+            let (a, j) = crate::shorthand::parse_place_shorthand(val, "align-self", "justify-self", false)?;
+            Some(if a == j { a } else { format!("{a} {j}") })
+        }
+        "place-content" => {
+            let (a, j) = crate::shorthand::parse_place_shorthand(val, "align-content", "justify-content", true)?;
+            Some(crate::shorthand::serialize_place_content(&a, &j))
+        }
         "display" => {
             let low = val.to_ascii_lowercase();
             // Preserve legacy `-webkit-box` / `-webkit-inline-box` verbatim so `-webkit-line-clamp`
@@ -1209,19 +1633,7 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
                 None
             }
         }
-        "flex-basis" | "-webkit-flex-basis" => {
-            let low = val.to_ascii_lowercase();
-            if matches!(
-                low.as_str(),
-                "auto" | "content" | "min-content" | "max-content" | "fit-content"
-            ) {
-                Some(low)
-            } else if is_fit_content_fn(val) || is_nonneg_length_or_pct(val) {
-                Some(val.to_owned())
-            } else {
-                None
-            }
-        }
+        "flex-basis" | "-webkit-flex-basis" => canonical_flex_basis(val),
         "flex" | "-webkit-flex" => validate_flex_shorthand(val),
         "order" | "-webkit-order" => {
             if is_valid_integer(val).is_some() || is_unitless_math_fn(val) {
@@ -1351,14 +1763,14 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
             }
         }
         "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end" => {
-            is_valid_grid_line(val).then(|| val.to_owned())
+            canonical_grid_line(val)
         }
         "grid-row" | "grid-column" => validate_grid_shorthand(val, 2),
         "grid-area" => validate_grid_shorthand(val, 4),
         "grid-auto-columns" | "grid-auto-rows" => {
             let toks = split_top_level_spaces(val);
             (!toks.is_empty() && toks.iter().all(|t| is_valid_track_size(t)))
-                .then(|| val.to_owned())
+                .then(|| toks.join(" "))
         }
         "grid-template-columns" | "grid-template-rows" => {
             let low = val.to_ascii_lowercase();
@@ -1418,6 +1830,7 @@ pub fn is_supported_css_property(prop: &str) -> bool {
         p.as_str(),
         "all"
             | "direction"
+            | "unicode-bidi"
             | "display"
             | "reading-flow"
             | "reading-order"
@@ -1448,6 +1861,7 @@ pub fn is_supported_css_property(prop: &str) -> bool {
             | "block-size"
             | "min-block-size"
             | "max-block-size"
+            | "max-size"
             | "aspect-ratio"
             | "box-sizing"
             | "margin"
@@ -1837,6 +2251,24 @@ pub fn eval_supports_single_arg(cond: &str) -> bool {
         return eval_supports_decl_parts(prop, val) == Some(true);
     }
     false
+}
+
+/// Evaluates an `@import ... supports(<import-supports-arg>)` condition per CSS Cascade 4/5:
+/// accepts either a `<supports-condition>` or a bare `<declaration>`.
+/// Returns `None` if syntactically invalid (e.g. `supports()`), or `Some(supported)`.
+pub fn eval_import_supports_arg(arg: &str) -> Option<bool> {
+    let clean = strip_css_comments(arg);
+    let s = clean.trim();
+    if s.is_empty() || !has_balanced_delimiters(s) {
+        return None;
+    }
+    if let Some(res) = eval_supports_expr(s) {
+        return Some(res);
+    }
+    if let Some((prop, val)) = s.split_once(':') {
+        return eval_supports_decl_parts(prop, val);
+    }
+    None
 }
 
 /// Evaluates an `@supports` condition string per CSS Conditional Rules 3 §6
