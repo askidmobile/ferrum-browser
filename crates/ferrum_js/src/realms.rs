@@ -3782,8 +3782,18 @@ pub(crate) fn navigate_location_with_referrer(
             rt.apply_same_document_fragment(target, replace);
             return Ok(());
         }
+        let creator_base = if trimmed.eq_ignore_ascii_case("about:blank") {
+            let caller_base = rt
+                .realms
+                .document_base_url_for(initiator, &rt.document_base_url)
+                .clone();
+            matches!(caller_base.scheme.as_str(), "http" | "https").then_some(caller_base)
+        } else {
+            None
+        };
         rt.pending_navigation = Some(raw_url);
         rt.pending_navigation_referrer_policy = referrer_policy;
+        rt.pending_navigation_creator_base = creator_base;
         rt.replace_navigation = replace;
         return Ok(());
     }

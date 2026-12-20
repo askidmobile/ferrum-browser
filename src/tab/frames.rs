@@ -1960,21 +1960,27 @@ impl Tab {
                     child.tick(storage)
                 });
                 tab.frames.ancestor_microtasks_pending = false;
+                let issuing_gen = self.nav_generation;
                 if let TabAction::OpenNewTab(req) = child_action
                     && Tab::url_allows_open_target(&self.url, &req.url)
                     && self.pending_open_tabs.len() < 8
                 {
-                    self.pending_open_tabs.push_back((req, false));
+                    self.pending_open_tabs.push_back((issuing_gen, req, false));
                 }
-                for (req, focus) in tab.opened_by_page() {
+                for (_, req, focus) in tab.opened_by_page() {
                     if Tab::url_allows_open_target(&self.url, &req.url)
                         && self.pending_open_tabs.len() < 8
                     {
-                        self.pending_open_tabs.push_back((req, focus));
+                        self.pending_open_tabs.push_back((issuing_gen, req, focus));
                     }
                 }
-                for op in tab.take_popup_ops() {
-                    let _ = ferrum_js::enqueue_popup_op(&mut self.pending_popup_ops, op, 64);
+                for (_, op) in tab.take_popup_ops() {
+                    let _ = ferrum_js::enqueue_tagged_popup_op(
+                        &mut self.pending_popup_ops,
+                        issuing_gen,
+                        op,
+                        64,
+                    );
                 }
                 let js = self.js.as_mut().unwrap();
                 if !tab.frames.denied
@@ -2063,6 +2069,7 @@ impl Tab {
                                 } else if self.frames.context.is_some() || allows_top_nav {
                                     js.pending_navigation = Some(nav.url.to_string());
                                     js.pending_navigation_referrer_policy = nav.referrer_policy;
+                                    js.pending_navigation_creator_base = nav.creator_base_url;
                                     js.replace_navigation = nav.replace;
                                 }
                             }
@@ -2071,6 +2078,7 @@ impl Tab {
                                     if self.frames.context.is_none() {
                                         js.pending_navigation = Some(nav.url.to_string());
                                         js.pending_navigation_referrer_policy = nav.referrer_policy;
+                                        js.pending_navigation_creator_base = nav.creator_base_url;
                                         js.replace_navigation = nav.replace;
                                     } else {
                                         js.frames.nav_outbox.push_back(nav);

@@ -117,6 +117,7 @@ pub struct RemoteNav {
     pub url: Url,
     pub replace: bool,
     pub referrer_policy: Option<ferrum_net::ReferrerPolicy>,
+    pub creator_base_url: Option<Url>,
 }
 
 /// Remote browsing-context focus/blur request queued by `WindowProxy.focus()` / `blur()`.
@@ -733,6 +734,10 @@ fn schedule_remote_navigation(
         Endpoint::Local => {
             rt.pending_navigation = Some(resolved.to_string());
             rt.pending_navigation_referrer_policy = None;
+            rt.pending_navigation_creator_base = (resolved.scheme == "about"
+                && resolved.opaque.as_deref() == Some("blank")
+                && matches!(rt.document_base_url.scheme.as_str(), "http" | "https"))
+            .then(|| rt.document_base_url.clone());
             rt.replace_navigation = replace;
         }
         Endpoint::Child(frame) => {
@@ -744,11 +749,16 @@ fn schedule_remote_navigation(
         | Endpoint::TopChild(_)
         | Endpoint::RemotePath(_) => {
             if rt.frames.nav_outbox.len() < 64 {
+                let creator_base_url = (resolved.scheme == "about"
+                    && resolved.opaque.as_deref() == Some("blank")
+                    && matches!(rt.document_base_url.scheme.as_str(), "http" | "https"))
+                .then(|| rt.document_base_url.clone());
                 rt.frames.nav_outbox.push_back(RemoteNav {
                     to: ep,
                     url: resolved,
                     replace,
                     referrer_policy: None,
+                    creator_base_url,
                 });
             }
         }

@@ -255,3 +255,47 @@ pub fn enqueue_popup_op(
         false
     }
 }
+
+/// Enqueues a `(nav_generation, PopupOp)` pair into a bounded queue, preserving
+/// `Close` operations ahead of queued non-`Close` operations.
+pub fn enqueue_tagged_popup_op(
+    queue: &mut std::collections::VecDeque<(u64, PopupOp)>,
+    nav_gen: u64,
+    op: PopupOp,
+    cap: usize,
+) -> bool {
+    if let PopupOp::Close(popup_id) = op {
+        if queue
+            .iter()
+            .any(|(g, existing)| *g == nav_gen && matches!(existing, PopupOp::Close(id) if *id == popup_id))
+        {
+            return true;
+        }
+        if queue.len() >= cap {
+            let victim = queue
+                .iter()
+                .rposition(|(g, existing)| {
+                    *g == nav_gen
+                        && !matches!(existing, PopupOp::Close(_))
+                        && existing.popup_id() == Some(popup_id)
+                })
+                .or_else(|| {
+                    queue
+                        .iter()
+                        .rposition(|(_, existing)| !matches!(existing, PopupOp::Close(_)))
+                });
+            let Some(pos) = victim else {
+                return false;
+            };
+            queue.remove(pos);
+        }
+        queue.push_back((nav_gen, PopupOp::Close(popup_id)));
+        return true;
+    }
+    if queue.len() < cap {
+        queue.push_back((nav_gen, op));
+        true
+    } else {
+        false
+    }
+}

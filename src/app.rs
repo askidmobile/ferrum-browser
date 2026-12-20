@@ -530,21 +530,11 @@ impl BrowserApp {
         self.open_new_tab_request(ferrum_js::OpenTabRequest::bare(url), switch_to, None);
     }
 
-    fn browsing_group_root(&self, mut tab_id: u32) -> u32 {
-        for _ in 0..16 {
-            let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
-                break;
-            };
-            let parent = tab
-                .opener
-                .map(|(oid, _, _)| oid)
-                .or_else(|| tab.named_opener.map(|(oid, _)| oid));
-            match parent {
-                Some(pid) if pid != tab_id => tab_id = pid,
-                _ => break,
-            }
-        }
-        tab_id
+    fn browsing_group_id_for(&self, tab_id: u32) -> u64 {
+        self.tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map_or(tab_id as u64, |t| t.browsing_group_id)
     }
 
     fn blank_creator_for_navigation(
@@ -595,12 +585,12 @@ impl BrowserApp {
             && !target_name.is_empty()
             && let Some(opener_key) = opener
         {
-            let opener_root = self.browsing_group_root(opener_key.0);
+            let opener_group = self.browsing_group_id_for(opener_key.0);
             if let Some(idx) = self.tabs.iter().position(|t| {
                 t.id != opener_key.0
                     && t.current_window_name().as_deref() == Some(target_name.as_str())
                     && t.popup_sandbox == request.sandbox
-                    && self.browsing_group_root(t.id) == opener_root
+                    && t.browsing_group_id == opener_group
             }) {
                 if let Some(pid) = request.popup_id {
                     let key = (opener_key.0, opener_key.1, pid);
@@ -731,6 +721,9 @@ impl BrowserApp {
         };
         if has_named_link {
             tab.named_opener = opener;
+            if let Some((oid, _)) = opener {
+                tab.browsing_group_id = self.browsing_group_id_for(oid);
+            }
         }
         tab.configure_gpu_video(self.gpu_video_overlay);
         self.tabs.push(tab);
@@ -766,23 +759,23 @@ impl BrowserApp {
                 opener.notify_popup_renamed(ogen, pid, &new_name);
             }
         }
-        let snapshot: Vec<(u32, u32, Option<ferrum_js::PopupSandbox>, Option<String>)> = self
+        let snapshot: Vec<(u32, u64, Option<ferrum_js::PopupSandbox>, Option<String>)> = self
             .tabs
             .iter()
             .map(|t| {
                 (
                     t.id,
-                    self.browsing_group_root(t.id),
+                    t.browsing_group_id,
                     t.popup_sandbox,
                     t.current_window_name(),
                 )
             })
             .collect();
-        for (idx, (tab_id, group_root, sandbox, _)) in snapshot.iter().enumerate() {
+        for (idx, (tab_id, group_id, sandbox, _)) in snapshot.iter().enumerate() {
             let mut reachable: Vec<String> = snapshot
                 .iter()
-                .filter_map(|(other_id, other_root, other_sb, other_name)| {
-                    (*other_id != *tab_id && *other_root == *group_root && *other_sb == *sandbox)
+                .filter_map(|(other_id, other_group, other_sb, other_name)| {
+                    (*other_id != *tab_id && *other_group == *group_id && *other_sb == *sandbox)
                         .then_some(other_name.as_ref())
                         .flatten()
                         .filter(|n| !n.is_empty())
@@ -1066,6 +1059,7 @@ impl BrowserApp {
             self.tabs[0].opener = None;
             self.tabs[0].popup_aliases.clear();
             self.tabs[0].named_opener = None;
+            self.tabs[0].browsing_group_id = self.tabs[0].id as u64;
             let home = self.storage.settings.home();
             self.tabs[0].navigate(home, true, &mut self.storage);
             self.refresh_after_tab_switch();
@@ -1086,6 +1080,9 @@ impl BrowserApp {
         }
         for tab in &mut self.tabs {
             tab.popup_aliases.retain(|&(oid, _, _)| oid != removed.id);
+            if tab.named_opener.is_some_and(|(oid, _)| oid == removed.id) {
+                tab.named_opener = None;
+            }
             if let Some((opener_tab_id, opener_nav_gen, popup_id)) = tab.opener
                 && opener_tab_id == removed.id
             {
@@ -1455,8 +1452,9 @@ impl BrowserApp {
             let tab_id = tab.id;
             tab.configure_gpu_video(allow_gpu_video);
             tab.prepare_panel(visible,focused,(visible && self.show_devtools).then_some(self.devtools_tab));
+            let pre_tick_gen = tab.nav_generation;
             match tab.tick(&mut self.storage) {
-                TabAction::OpenNewTab(req) => new_tabs.push(((tab_id, tab.nav_generation), req, false)),
+                TabAction::OpenNewTab(req) => new_tabs.push(((tab_id, pre_tick_gen), req, false)),
                 TabAction::TitleOrUrlChanged => {
                     title_changed |= active;
                     self.top_chrome_dirty = true;
@@ -1464,13 +1462,16 @@ impl BrowserApp {
                 }
                 _ => {}
             }
-            let opener_key = (tab_id, tab.nav_generation);
             new_tabs.extend(
                 tab.opened_by_page()
                     .into_iter()
-                    .map(|(req, focus)| (opener_key, req, focus && active)),
+                    .map(|(issuing_gen, req, focus)| ((tab_id, issuing_gen), req, focus && active)),
             );
-            popup_ops.extend(tab.take_popup_ops().into_iter().map(|op| (opener_key, op)));
+            popup_ops.extend(
+                tab.take_popup_ops()
+                    .into_iter()
+                    .map(|(issuing_gen, op)| ((tab_id, issuing_gen), op)),
+            );
             if std::mem::take(&mut tab.preferences_pending) && focused
                 && tab.url.scheme == "about" && tab.url.opaque.as_deref() == Some("settings")
             {
@@ -1804,10 +1805,8 @@ impl BrowserApp {
                         self.pending_page_menu = None;
                         None
                     };
-                    let opener_key = (
-                        self.tabs[self.active_tab].id,
-                        self.tabs[self.active_tab].nav_generation,
-                    );
+                    let tab_id = self.tabs[self.active_tab].id;
+                    let pre_click_gen = self.tabs[self.active_tab].nav_generation;
                     let action = self.tabs[self.active_tab].release_mouse(
                         vp,
                         button,
@@ -1822,7 +1821,7 @@ impl BrowserApp {
                     let mut batch_opens = Vec::with_capacity(extra_opened.len() + 1);
                     match action {
                         TabAction::OpenNewTab(req) => {
-                            batch_opens.push((opener_key, req, true));
+                            batch_opens.push(((tab_id, pre_click_gen), req, true));
                         }
                         TabAction::TitleOrUrlChanged => {
                             self.sync_omnibox_from_active_tab();
@@ -1830,10 +1829,13 @@ impl BrowserApp {
                         }
                         TabAction::None => {}
                     }
-                    for (req, focus) in extra_opened {
-                        batch_opens.push((opener_key, req, focus));
+                    for (issuing_gen, req, focus) in extra_opened {
+                        batch_opens.push(((tab_id, issuing_gen), req, focus));
                     }
-                    let batch_ops = extra_ops.into_iter().map(|op| (opener_key, op)).collect();
+                    let batch_ops = extra_ops
+                        .into_iter()
+                        .map(|(issuing_gen, op)| ((tab_id, issuing_gen), op))
+                        .collect();
                     self.apply_popup_batch(batch_opens, batch_ops);
                     self.sync_popup_window_names();
                     self.finish_page_menu();

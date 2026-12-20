@@ -7025,3 +7025,169 @@ fn host_iframe_popup_rebinds_across_iframe_nav_and_close_survives_full_op_queue(
     drop(outer_task);
     drop(iframe_task);
 }
+
+#[test]
+fn self_blank_nav_group_survival_after_intermediate_close_and_timer_close_before_nav() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+
+    let (base, task) = common::server(40, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let body = match path {
+            "/root" => concat!(
+                "<!doctype html><html><head><base href='/assets/'></head><body style='margin:0'>",
+                "<button id='open-a' style='display:block;width:120px;height:25px' ",
+                "onclick=\"window.__a = window.open('/tab-a', 'winA');\">a</button>",
+                "<button id='open-c' style='display:block;width:120px;height:25px' ",
+                "onclick=\"window.__c = window.open('/tab-c', 'winC');\">c</button>",
+                "<button id='open-tmp' style='display:block;width:120px;height:25px' ",
+                "onclick=\"window.__tmp = window.open('/tmp', 'tmpPop');\">tmp</button>",
+                "<iframe id='sub' src='/sub'></iframe>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/sub" => "<!doctype html><html><body>sub</body></html>".to_owned(),
+            "/tab-a" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<button id='open-b' style='display:block;width:120px;height:25px' ",
+                "onclick=\"window.__b = window.open('/tab-b', 'winB');\">b</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/tab-b" => concat!(
+                "<!doctype html><html><body>",
+                "<script>",
+                "window.__fromC = [];",
+                "window.addEventListener('message', (e) => { window.__fromC.push(e.data); });",
+                "</script>tab-b</body></html>",
+            )
+            .to_owned(),
+            "/tab-c" => concat!(
+                "<!doctype html><html><body>",
+                "<script>",
+                "window.addEventListener('message', (e) => {",
+                "  if (e.source) e.source.postMessage('c-ack:' + e.data, '*');",
+                "});",
+                "</script>tab-c</body></html>",
+            )
+            .to_owned(),
+            "/tmp" => "<!doctype html><html><body>tmp</body></html>".to_owned(),
+            "/next" => "<!doctype html><html><body>next</body></html>".to_owned(),
+            "/assets/after-blank" => "<!doctype html><html><body>after-blank</body></html>".to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/root"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..8 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Root opens A (`winA`) and C (`winC`), A opens B (`winB`), then A closes.
+    // B must remain in the same browsing-context group as C so non-activated
+    // `window.open('', 'winC')` resolves C instead of returning null.
+    click_at(&mut p, 50.0, 12.0); // winA -> tabs[1]
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 37.0); // winC -> tabs[2]
+    p.app.active_tab = 1;
+    click_at(&mut p, 50.0, 12.0); // winB -> tabs[3]
+    assert_eq!(p.app.tabs.len(), 4);
+
+    // Close intermediate opener A (index 1); surviving tabs: [root, winC, winB].
+    p.app.close_tab(1);
+    for _ in 0..6 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 3);
+    p.app.active_tab = 2; // winB
+    p.eval("window.__cRef = window.open('', 'winC'); if (window.__cRef) window.__cRef.postMessage('hi-c', '*');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 3, "reusing winC from B must not open a duplicate tab");
+    p.app.active_tab = 2;
+    assert_eq!(
+        p.eval("window.__fromC.join(',')"),
+        "c-ack:hi-c",
+        "closing intermediate opener A must preserve group connectivity between B and C"
+    );
+
+    // 2. `window.open('about:blank', '_self')` from HTTP page with `<base href='/assets/'>`
+    // must navigate to `about:blank`, preserve origin & base fallback, and resolve relative URLs.
+    p.app.active_tab = 0;
+    p.eval("window.open('about:blank', '_self');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.to_string(), "about:blank");
+    assert_eq!(p.eval("window.origin"), base);
+    p.eval("location.href = 'after-blank';");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.path, "/assets/after-blank");
+
+    // 3. Timer callback running `w.close(); location.href = '/next';` in the same tick
+    // must retain the outgoing document's generation on the queued Close so the popup closes.
+    p.app.tabs[0].navigate(
+        ferrum_net::Url::parse(&format!("{base}/root")).unwrap(),
+        false,
+        &mut p.app.storage,
+    );
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 62.0); // opens `/tmp` -> tabs[3]
+    assert_eq!(p.app.tabs.len(), 4);
+    assert_eq!(p.app.tabs[3].url.path, "/tmp");
+
+    p.app.active_tab = 0;
+    p.eval("setTimeout(() => { window.__tmp.close(); location.href = '/next'; }, 0);");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.path, "/next");
+    assert_eq!(
+        p.app.tabs.len(),
+        3,
+        "w.close() queued right before location.href navigation in a timer must close the popup tab"
+    );
+
+    drop(task);
+}

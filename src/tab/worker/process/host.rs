@@ -757,7 +757,7 @@ impl Host {
         if (shm_frame.is_some() || frame_delta.is_some()) && update.status.is_none() {
             return Err(ipc::invalid());
         }
-        let mut other = update.checked()?;
+        let mut other = update.checked(doc.network.document)?;
         if self.segment_live != live || self.segment_input != total {
             // Counters are informational. Never use a child-supplied size to
             // allocate buffers or count implausible/backwards reports.

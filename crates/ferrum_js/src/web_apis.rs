@@ -609,11 +609,16 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                     && !url.scheme.eq_ignore_ascii_case("javascript")
                     && rt.frames.nav_outbox.len() < 64
                 {
+                    let creator_base_url = (url.scheme == "about"
+                        && url.opaque.as_deref() == Some("blank")
+                        && matches!(base_url.scheme.as_str(), "http" | "https"))
+                    .then(|| base_url.clone());
                     rt.frames.nav_outbox.push_back(crate::frames::RemoteNav {
                         to: crate::frames::Endpoint::Top,
                         url,
                         replace: false,
                         referrer_policy,
+                        creator_base_url,
                     });
                 }
             } else {
@@ -641,11 +646,16 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                 && !url.scheme.eq_ignore_ascii_case("javascript")
                 && rt.frames.nav_outbox.len() < 64
             {
+                let creator_base_url = (url.scheme == "about"
+                    && url.opaque.as_deref() == Some("blank")
+                    && matches!(base_url.scheme.as_str(), "http" | "https"))
+                .then(|| base_url.clone());
                 rt.frames.nav_outbox.push_back(crate::frames::RemoteNav {
                     to: crate::frames::Endpoint::Parent,
                     url,
                     replace: false,
                     referrer_policy,
+                    creator_base_url,
                 });
             }
             return Ok(if noopener {
@@ -740,11 +750,16 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                 && !url.scheme.eq_ignore_ascii_case("javascript")
                 && rt.frames.nav_outbox.len() < 64
             {
+                let creator_base_url = (url.scheme == "about"
+                    && url.opaque.as_deref() == Some("blank")
+                    && matches!(base_url.scheme.as_str(), "http" | "https"))
+                .then(|| base_url.clone());
                 rt.frames.nav_outbox.push_back(crate::frames::RemoteNav {
                     to: ep,
                     url,
                     replace: false,
                     referrer_policy,
+                    creator_base_url,
                 });
             }
             return Ok(if noopener {

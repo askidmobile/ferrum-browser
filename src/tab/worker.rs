@@ -730,8 +730,8 @@ struct Output {
     pointer: Option<Cursor>,
     context: Option<ContextReply>,
     inspector: Option<Inspector>,
-    opened: VecDeque<(ferrum_js::OpenTabRequest, bool)>,
-    popup_ops: VecDeque<ferrum_js::PopupOp>,
+    opened: VecDeque<(u64, ferrum_js::OpenTabRequest, bool)>,
+    popup_ops: VecDeque<(u64, ferrum_js::PopupOp)>,
     ack: u64,
 }
 struct State {
@@ -980,8 +980,8 @@ pub(super) struct Client {
     cached_ram_bytes: (u64, u64),
     ack: u64,
     last_tick: std::cell::Cell<Instant>,
-    opened: VecDeque<(ferrum_js::OpenTabRequest, bool)>,
-    popup_ops: VecDeque<ferrum_js::PopupOp>,
+    opened: VecDeque<(u64, ferrum_js::OpenTabRequest, bool)>,
+    popup_ops: VecDeque<(u64, ferrum_js::PopupOp)>,
 }
 impl Drop for Client {
     fn drop(&mut self) {
@@ -2563,8 +2563,9 @@ impl Renderer {
                         task,
                         Command::ClearConsole | Command::ClearNetLog | Command::ClearPerfLog
                     );
+                    let pre_gen = tab.nav_generation;
                     match task.run(tab, &mut self.store, &mut self.fonts) {
-                        TabAction::OpenNewTab(req) => opened.push_back((req, true)),
+                        TabAction::OpenNewTab(req) => opened.push_back((pre_gen, req, true)),
                         TabAction::TitleOrUrlChanged => report = true,
                         _ => {}
                     }
@@ -2615,13 +2616,14 @@ impl Renderer {
         }
         self.attach_media_waker();
         let tab = &mut self.tab;
+        let pre_tick_gen = tab.nav_generation;
         let tick_action = if scroll_gesture {
             tab.tick_input(&mut self.store)
         } else {
             tab.tick(&mut self.store)
         };
         match tick_action {
-            TabAction::OpenNewTab(req) => opened.push_back((req, false)),
+            TabAction::OpenNewTab(req) => opened.push_back((pre_tick_gen, req, false)),
             TabAction::TitleOrUrlChanged => report = true,
             _ => {}
         }
@@ -2973,8 +2975,8 @@ impl Renderer {
             }
             let free = MAX_INPUT.saturating_sub(out.opened.len());
             out.opened.extend(opened.into_iter().take(free));
-            for op in popup_ops {
-                let _ = ferrum_js::enqueue_popup_op(&mut out.popup_ops, op, MAX_INPUT);
+            for (nav_gen, op) in popup_ops {
+                let _ = ferrum_js::enqueue_tagged_popup_op(&mut out.popup_ops, nav_gen, op, MAX_INPUT);
             }
             if let Some(video) = video_update {
                 out.video = Some(video);
@@ -3378,7 +3380,7 @@ impl Tab {
         }
         Some(wait)
     }
-    pub(crate) fn opened_by_page(&mut self) -> VecDeque<(ferrum_js::OpenTabRequest, bool)> {
+    pub(crate) fn opened_by_page(&mut self) -> VecDeque<(u64, ferrum_js::OpenTabRequest, bool)> {
         if let Some(c) = &mut self.worker {
             return std::mem::take(&mut c.opened);
         }
@@ -3386,7 +3388,7 @@ impl Tab {
         self.drain_child_popup_queues(false);
         std::mem::take(&mut self.pending_open_tabs)
     }
-    pub(crate) fn take_popup_ops(&mut self) -> VecDeque<ferrum_js::PopupOp> {
+    pub(crate) fn take_popup_ops(&mut self) -> VecDeque<(u64, ferrum_js::PopupOp)> {
         if let Some(c) = &mut self.worker {
             return std::mem::take(&mut c.popup_ops);
         }
@@ -3551,6 +3553,7 @@ impl Tab {
             );
             restart.popup_aliases = self.popup_aliases.clone();
             restart.named_opener = self.named_opener;
+            restart.browsing_group_id = self.browsing_group_id;
             *self = restart;
             return;
         }

@@ -72,6 +72,7 @@ impl JsRuntime {
         self.with_realm(0, |rt| {
             rt.pending_navigation = None;
             rt.pending_navigation_referrer_policy = None;
+            rt.pending_navigation_creator_base = None;
             rt.replace_navigation = false;
             let frag_scroll = target.fragment.clone().unwrap_or_default();
             if target == rt.base_url {

@@ -202,12 +202,34 @@ impl Permissions {
         request.cache_mode = cache_mode;
         request.bypass_cache = bypass_cache;
         request.referrer_policy = referrer_policy;
+        let blank_creator = if request.url.scheme == "about"
+            && request.url.opaque.as_deref() == Some("blank")
+            && self.sandbox.is_none_or(|sb| sb.allow_same_origin)
+        {
+            let origin = if matches!(current.scheme.as_str(), "http" | "https") {
+                Some(current.web_origin())
+            } else if current.scheme == "about" && current.opaque.as_deref() == Some("blank") {
+                self.creator_origin.clone()
+            } else {
+                None
+            };
+            let base_url = begin
+                .creator_base_url
+                .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+                .or_else(|| {
+                    matches!(current.scheme.as_str(), "http" | "https").then(|| current.clone())
+                });
+            (origin.is_some() || base_url.is_some())
+                .then_some(crate::tab::BlankCreator { base_url, origin })
+        } else {
+            None
+        };
         Some(Navigation {
             request,
             push: begin.push,
             traversal: None,
             version: self.version,
-            blank_creator: None,
+            blank_creator,
         })
     }
     pub fn clipboard(&mut self, text: Option<String>) -> Option<String> {
@@ -457,35 +479,47 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
     // rejects forged origins not loaded in `network`.
     let mut gate = Permissions::default();
     let mut out = Output::default();
-    out.popup_ops.push_back(PopupOp::PostMessage(
+    out.popup_ops.push_back((
         1,
-        None,
-        vec![1, 2],
-        String::from("https://top.example"),
-        String::from("*"),
+        PopupOp::PostMessage(
+            1,
+            None,
+            vec![1, 2],
+            String::from("https://top.example"),
+            String::from("*"),
+        ),
     ));
-    out.popup_ops.push_back(PopupOp::PostMessage(
-        2,
-        None,
-        vec![3, 4],
-        String::from("null"),
-        String::from("*"),
+    out.popup_ops.push_back((
+        1,
+        PopupOp::PostMessage(
+            2,
+            None,
+            vec![3, 4],
+            String::from("null"),
+            String::from("*"),
+        ),
     ));
-    out.popup_ops.push_back(PopupOp::PostMessage(
-        3,
-        None,
-        vec![5, 6],
-        String::from("https://forged.evil"),
-        String::from("*"),
+    out.popup_ops.push_back((
+        1,
+        PopupOp::PostMessage(
+            3,
+            None,
+            vec![5, 6],
+            String::from("https://forged.evil"),
+            String::from("*"),
+        ),
     ));
-    out.popup_ops.push_back(PopupOp::ReplyMessage(
+    out.popup_ops.push_back((
         1,
-        1,
-        1,
-        None,
-        vec![7],
-        String::from("https://forged.evil"),
-        String::from("*"),
+        PopupOp::ReplyMessage(
+            1,
+            1,
+            1,
+            None,
+            vec![7],
+            String::from("https://forged.evil"),
+            String::from("*"),
+        ),
     ));
     let (mut packet, _) = Update::from_output(out, None, (0, 0), None, None, 0);
     assert!(gate.validate(&mut packet, &network, &top_url));
@@ -508,21 +542,27 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
     let opaque_sb = PopupSandbox::from_attr("allow-scripts allow-popups");
     let mut sb_gate = Permissions::with_sandbox(Some(opaque_sb));
     let mut sb_out = Output::default();
-    sb_out.popup_ops.push_back(PopupOp::PostMessage(
-        10,
-        None,
-        vec![1],
-        String::from("https://top.example"),
-        String::from("*"),
+    sb_out.popup_ops.push_back((
+        1,
+        PopupOp::PostMessage(
+            10,
+            None,
+            vec![1],
+            String::from("https://top.example"),
+            String::from("*"),
+        ),
     ));
-    sb_out.popup_ops.push_back(PopupOp::ReplyMessage(
+    sb_out.popup_ops.push_back((
         1,
-        1,
-        10,
-        None,
-        vec![2],
-        String::from("https://top.example"),
-        String::from("*"),
+        PopupOp::ReplyMessage(
+            1,
+            1,
+            10,
+            None,
+            vec![2],
+            String::from("https://top.example"),
+            String::from("*"),
+        ),
     ));
     let (mut sb_packet, _) = Update::from_output(sb_out, None, (0, 0), None, None, 0);
     assert!(sb_gate.validate(&mut sb_packet, &network, &top_url));
@@ -536,15 +576,20 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
         PopupOp::ReplyMessage(1, 1, 10, None, _, src, _) if src == "null"
     ));
 
-    // `Begin` wire round-trip preserves updated `window_name` across renderer handoff.
+    // `Begin` wire round-trip preserves updated `window_name` and `creator_base_url` across renderer handoff.
     let begin = Begin {
         request: HttpRequest::get(top_url),
         push: true,
         window_name: Some(String::from("renamedPopup")),
+        creator_base_url: Some(Url::parse("https://top.example/assets/").unwrap()),
     };
     let encoded = begin.encode().expect("encode Begin");
     let decoded = Begin::decode(&encoded).expect("decode Begin");
     assert_eq!(decoded.window_name.as_deref(), Some("renamedPopup"));
+    assert_eq!(
+        decoded.creator_base_url.as_ref().map(ToString::to_string).as_deref(),
+        Some("https://top.example/assets/")
+    );
 
     // `TabPopupInit` wire round-trip preserves `host_named_windows`, `creator_base_url`, and `creator_origin`.
     let init = crate::tab::TabPopupInit {

@@ -426,14 +426,18 @@ impl Update {
                 pointer: out.pointer,
                 context: out.context,
                 inspector: out.inspector,
-                opened: out.opened,
-                popup_ops: out.popup_ops,
+                opened: out
+                    .opened
+                    .into_iter()
+                    .map(|(_, req, focus)| (req, focus))
+                    .collect(),
+                popup_ops: out.popup_ops.into_iter().map(|(_, op)| op).collect(),
                 ack: out.ack,
             },
             out.frame,
         )
     }
-    pub fn checked(self) -> ipc::Result<Output> {
+    pub fn checked(self, document_gen: u64) -> ipc::Result<Output> {
         if let Some(Some(icon)) = &self.icon
             && (icon.width == 0
                 || icon.height == 0
@@ -495,8 +499,16 @@ impl Update {
             pointer: self.pointer,
             context: self.context,
             inspector: self.inspector,
-            opened: self.opened,
-            popup_ops: self.popup_ops,
+            opened: self
+                .opened
+                .into_iter()
+                .map(|(req, focus)| (document_gen, req, focus))
+                .collect(),
+            popup_ops: self
+                .popup_ops
+                .into_iter()
+                .map(|op| (document_gen, op))
+                .collect(),
             ack: self.ack,
         })
     }
@@ -581,8 +593,8 @@ impl Output {
                 .into_iter()
                 .take(MAX_INPUT.saturating_sub(self.opened.len())),
         );
-        for op in other.popup_ops {
-            let _ = ferrum_js::enqueue_popup_op(&mut self.popup_ops, op, MAX_INPUT);
+        for (nav_gen, op) in other.popup_ops {
+            let _ = ferrum_js::enqueue_tagged_popup_op(&mut self.popup_ops, nav_gen, op, MAX_INPUT);
         }
         self.ack = other.ack;
         (spare_frames, spare_video)
