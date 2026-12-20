@@ -7426,6 +7426,7 @@ impl Tab {
             return false;
         }
         self.video_only_nodes.clear();
+        self.harvest_js_telemetry();
         let prev_layout_ptr = self.layout.as_ref().map(|l| Rc::as_ptr(l) as usize);
         self.set_viewport(vp_rect.width, vp_rect.height, self.dark_mode);
         self.ensure_layout(fonts);
@@ -9632,6 +9633,7 @@ impl Tab {
                 self.popup_open_origin = Some((sx, sy));
             }
         }
+        self.harvest_js_telemetry();
     }
 
     fn refresh_pointer_after_capture_release(
@@ -10167,6 +10169,7 @@ impl Tab {
             self.needs_repaint = true;
         }
         let _ = self.sync_focus_from_js();
+        self.harvest_js_telemetry();
         if release && has_capture {
             self.refresh_pointer_after_capture_release(vp_rect, sx, sy, mods);
         }

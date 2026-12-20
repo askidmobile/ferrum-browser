@@ -2683,6 +2683,8 @@ impl BrowserApp {
         let dark = self.storage.settings.dark_mode;
         let lang = self.storage.settings.language;
         let pill_top = win_h.saturating_sub(32);
+        let is_in_proc_tab = !self.tabs[self.active_tab].is_remote();
+        let mut in_proc_page_us = 0u32;
 
         let (dirty_y0, dirty_y1) = if can_reuse_chrome
             && !scrollbar_dirty
@@ -2704,6 +2706,7 @@ impl BrowserApp {
             } else {
                 rows
             };
+            let vp_t0 = is_in_proc_tab.then(Instant::now);
             let (wy0, wy1) = self.tabs[self.active_tab].paint_viewport_dirty(
                 &mut self.painter,
                 &mut self.fonts,
@@ -2711,6 +2714,9 @@ impl BrowserApp {
                 page_caret,
                 Some(copy_rows),
             );
+            if let Some(t0) = vp_t0 {
+                in_proc_page_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+            }
             self.tabs[self.active_tab].needs_repaint = false;
             if hovered_active && wy1 > pill_top {
                 paint_hovered_link_pill(
@@ -2746,6 +2752,7 @@ impl BrowserApp {
                     _ => None,
                 }
             };
+            let vp_t0 = is_in_proc_tab.then(Instant::now);
             let (wy0, wy1) = self.tabs[self.active_tab].paint_viewport_dirty(
                 &mut self.painter,
                 &mut self.fonts,
@@ -2753,6 +2760,9 @@ impl BrowserApp {
                 page_caret,
                 copy_rows,
             );
+            if let Some(t0) = vp_t0 {
+                in_proc_page_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+            }
             self.tabs[self.active_tab].needs_repaint = false;
             if scrollbar_dirty || overlay_scrollbar {
                 paint_scrollbar(
@@ -2781,6 +2791,7 @@ impl BrowserApp {
                 (wy0.min(win_h), wy1.min(win_h))
             }
         } else {
+            let vp_t0 = is_in_proc_tab.then(Instant::now);
             let _ = self.tabs[self.active_tab].paint_viewport_dirty(
                 &mut self.painter,
                 &mut self.fonts,
@@ -2788,6 +2799,9 @@ impl BrowserApp {
                 page_caret,
                 None,
             );
+            if let Some(t0) = vp_t0 {
+                in_proc_page_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+            }
             self.tabs[self.active_tab].needs_repaint = false;
 
             let anim_phase = self.start_time.elapsed().as_secs_f32();
@@ -2823,7 +2837,8 @@ impl BrowserApp {
             );
             (0, win_h)
         };
-        let ui_chrome_us = chrome_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        let ui_chrome_us = (chrome_t0.elapsed().as_micros().min(u32::MAX as u128) as u32)
+            .saturating_sub(in_proc_page_us);
         let present_mode = if can_reuse_chrome && !(dirty_y0 == 0 && dirty_y1 == win_h) {
             crate::ui::perf::PresentMode::DirtyRows
         } else {

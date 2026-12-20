@@ -168,10 +168,22 @@ struct Scope {
 }
 impl Drop for Scope {
     fn drop(&mut self) {
-        self.active_transfers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let remaining = std::mem::take(
+            &mut *self
+                .active_transfers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        if !remaining.is_empty() {
+            let canceled: Vec<Transfer> = remaining
+                .into_iter()
+                .map(|item| {
+                    let start = item.started_at;
+                    item.cancel(start)
+                })
+                .collect();
+            self.outgoing.send(Task::Transfers(canceled));
+        }
         self.activity_gen.fetch_add(1, Ordering::Relaxed);
         self.incoming.close(true);
         self.outgoing.close(false);
@@ -616,16 +628,16 @@ fn run(init: loader::Init, scope: Scope) {
         .map_err(|e| rt.format_console_val(&e, 0))
     } else {
         let res = rt.eval_script(&source).map(|_| ());
-        sync_worker_transfers(
-            &mut rt,
-            &out,
-            &active_slot,
-            &activity_gen,
-            &parent_waker,
-            &mut last_net_gen,
-        );
         res
     };
+    sync_worker_transfers(
+        &mut rt,
+        &out,
+        &active_slot,
+        &activity_gen,
+        &parent_waker,
+        &mut last_net_gen,
+    );
     drop(source);
     if let Err(msg) = status {
         out.send(Task::Error(msg, filename));

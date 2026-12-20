@@ -787,12 +787,7 @@ fn call(rt: &mut JsRuntime, callback: ObjId, id: ObjId, event: ObjId, handler: b
         &one_arg
     };
     rt.begin_task();
-    let ev_label = event_type(rt, event);
-    let call_res = rt.with_perf_stage(
-        crate::vm::PerfStage::JsEvents,
-        move |rt| rt.fn_perf_detail(cb, &format!("event: {ev_label}")),
-        |rt| rt.call_function(cb, JsVal::Object(receiver), args),
-    );
+    let call_res = rt.call_function(cb, JsVal::Object(receiver), args);
     match call_res {
         Ok(JsVal::Bool(true)) if on_error_handler => cancel(rt, event),
         Ok(JsVal::Bool(false)) if handler && !on_error_handler => cancel(rt, event),
@@ -1114,6 +1109,55 @@ fn dispatch_inner(
     dispatch_body(rt, id, ev, relay, boundary)
 }
 
+fn object_has_listener(rt: &JsRuntime, id: ObjId, name: &str, handler_key: &str) -> bool {
+    if get_list(rt, id, name).is_some_and(|l| !l.is_empty()) {
+        return true;
+    }
+    if rt
+        .requests
+        .targets
+        .get(&id)
+        .is_some_and(|h| h.contains_key(handler_key))
+    {
+        return true;
+    }
+    if rt.indexed.callback(id, handler_key).is_some() {
+        return true;
+    }
+    if rt.heap[id.0]
+        .props
+        .get(handler_key)
+        .is_some_and(|p| matches!(p.value, JsVal::Object(_)))
+    {
+        return true;
+    }
+    if crate::trusted::handler(handler_key) {
+        let node = if name == "load" && rt.realms.realm_for_global(id).is_some() {
+            let doc_root = rt
+                .realms
+                .realm_for_global(id)
+                .and_then(|r| rt.realms.meta(r))
+                .map_or_else(|| rt.doc.root(), |m| m.document_root);
+            rt.doc
+                .element_children(doc_root)
+                .into_iter()
+                .next()
+                .and_then(|de| {
+                    rt.doc
+                        .element_children(de)
+                        .into_iter()
+                        .find(|&c| rt.doc.as_element(c).is_some_and(|e| e.tag_name == "body"))
+                })
+        } else {
+            kind(rt, id)
+        };
+        if node.is_some_and(|n| rt.doc.get_attribute(n, handler_key).is_some()) {
+            return true;
+        }
+    }
+    false
+}
+
 fn dispatch_body(
     rt: &mut JsRuntime, id: ObjId, ev: ObjId, relay: bool,
     boundary: &mut Option<PropagationStop>,
@@ -1149,7 +1193,7 @@ fn dispatch_body(
         };
         if !rt.doc.has_shadow_trees() {
             return initial;
-        }
+        };
         let current = kind(rt, against);
         rt.doc
             .retarget(n, current)
@@ -1165,6 +1209,63 @@ fn dispatch_body(
         positions.push((o, target, rel));
     }
     path.truncate(positions.len());
+    let handler_key = format!("on{name}");
+    let has_any_listener = path
+        .iter()
+        .any(|&o| object_has_listener(rt, o, &name, &handler_key))
+        || (relay && node.is_some_and(|n| rt.doc.nodes[n.0].owner_doc != rt.doc.root()));
+    if has_any_listener {
+        let ev_label = name.clone();
+        rt.with_perf_stage(
+            crate::vm::PerfStage::JsEvents,
+            move |_| format!("event: {ev_label}"),
+            |rt| {
+                dispatch_positions(
+                    rt,
+                    id,
+                    ev,
+                    &name,
+                    bubbles,
+                    relay,
+                    node,
+                    related,
+                    positions,
+                    path,
+                    boundary,
+                )
+            },
+        )
+    } else {
+        dispatch_positions(
+            rt,
+            id,
+            ev,
+            &name,
+            bubbles,
+            relay,
+            node,
+            related,
+            positions,
+            path,
+            boundary,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_positions(
+    rt: &mut JsRuntime,
+    id: ObjId,
+    ev: ObjId,
+    name: &str,
+    bubbles: bool,
+    relay: bool,
+    node: Option<NodeId>,
+    related: Option<NodeId>,
+    positions: Vec<(ObjId, JsVal, JsVal)>,
+    path: Vec<ObjId>,
+    boundary: &mut Option<PropagationStop>,
+) -> (bool, bool) {
     rt.events.paths.insert(ev, path);
     let event_window = rt
         .realms

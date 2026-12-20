@@ -1724,3 +1724,230 @@ fn paint_only_scroll_frames_do_not_reuse_stale_js_or_layout_timings() {
     );
     assert!(scroll_sample.paint_us > 0);
 }
+
+#[test]
+fn worker_self_close_and_error_finalize_active_transfers_as_canceled() {
+    let close_gate = Arc::new(Gate::default());
+    let err_gate = Arc::new(Gate::default());
+    let cg = Arc::clone(&close_gate);
+    let eg = Arc::clone(&err_gate);
+
+    let srv = FlexServer::start(move |path, stream| match path {
+        "/" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body>
+                <script>
+                    window.__wc = new Worker('/w-close.js');
+                    window.__we = new Worker('/w-error.js');
+                </script>
+            </body></html>"#,
+        ),
+        "/w-close.js" => write_http(
+            stream,
+            "200 OK",
+            "application/javascript",
+            br#"fetch('/self-close-hang'); self.close();"#,
+        ),
+        "/w-error.js" => write_http(
+            stream,
+            "200 OK",
+            "application/javascript",
+            br#"fetch('/err-hang'); throw new Error('worker-top-error');"#,
+        ),
+        "/self-close-hang" => {
+            cg.arrive_and_wait(Duration::from_secs(15));
+            write_http(stream, "200 OK", "text/plain", b"late");
+        }
+        "/err-hang" => {
+            eg.arrive_and_wait(Duration::from_secs(15));
+            write_http(stream, "200 OK", "text/plain", b"late");
+        }
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+
+    let mut storage = BrowserStorage::in_memory();
+    let mut tab = Tab::new(
+        1,
+        Url::parse(&format!("{}/", srv.base)).unwrap(),
+        HttpClient::new(),
+        &mut storage,
+        900.0,
+        640.0,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut both_canceled = false;
+    while Instant::now() < deadline {
+        let _ = tab.tick(&mut storage);
+        let net = tab.inspector(DevToolsTab::Network).network.clone();
+        let has_close_canceled = net
+            .iter()
+            .any(|e| e.url.ends_with("/self-close-hang") && e.state == NetReqState::Canceled);
+        let has_err_canceled = net
+            .iter()
+            .any(|e| e.url.ends_with("/err-hang") && e.state == NetReqState::Canceled);
+        if has_close_canceled && has_err_canceled {
+            both_canceled = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Tick several extra times after worker pipes finish to prove entries are persisted
+    // in `tab.net_logs` and do not vanish when `tick_budgeted` prunes finished pipes!
+    for _ in 0..8 {
+        let _ = tab.tick(&mut storage);
+    }
+    close_gate.release();
+    err_gate.release();
+
+    let final_net = tab.inspector(DevToolsTab::Network).network.clone();
+    assert!(
+        both_canceled
+            && final_net
+                .iter()
+                .any(|e| e.url.ends_with("/self-close-hang") && e.state == NetReqState::Canceled)
+            && final_net
+                .iter()
+                .any(|e| e.url.ends_with("/err-hang") && e.state == NetReqState::Canceled),
+        "worker self.close() and top-level error must persist active transfers as Canceled: {final_net:?}"
+    );
+}
+
+#[test]
+fn in_process_ui_chrome_us_excludes_synchronous_page_layout_and_paint() {
+    let mut html = String::from("<!doctype html><html><body>");
+    for i in 0..1200 {
+        html.push_str(&format!(
+            "<div style=\"padding:2px;border:1px solid #333\">Row {i}</div>"
+        ));
+    }
+    html.push_str("</body></html>");
+    let html_bytes = html.into_bytes();
+
+    let srv = FlexServer::start(move |path, stream| match path {
+        "/big" => write_http(stream, "200 OK", "text/html; charset=utf-8", &html_bytes),
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+
+    let mut window = PlatformWindow::new_headless(WindowConfig {
+        width: 1200,
+        height: 800,
+        ..Default::default()
+    });
+    let mut app = BrowserApp::new_isolated(1200, 800, Some(&format!("{}/big", srv.base)));
+    let wait_load = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < wait_load {
+        app.tick(&mut window);
+        if !app.tabs[0].is_loading() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+
+    let t0 = Instant::now();
+    app.render_and_present(&mut window);
+    let wall_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+
+    let s = app.perf_state.last_sample();
+    let page_render_us = s
+        .style_us
+        .saturating_add(s.layout_us)
+        .saturating_add(s.paint_us);
+    assert!(page_render_us > 0, "expected non-zero page render cost: {s:?}");
+    // Because JS ran during `app.tick` prior to `render_and_present`, the synchronous
+    // `render_and_present` wall time covers `(style + layout + paint) + ui_chrome + present`.
+    // `style + layout + paint + ui_chrome + present` MUST NOT double-count `page_render_us`!
+    let non_js_total_us = page_render_us
+        .saturating_add(s.ui_chrome_us)
+        .saturating_add(s.present_us);
+    assert!(
+        non_js_total_us <= wall_us.saturating_add(3_000),
+        "ui_chrome_us double-counted synchronous page layout/paint: non_js_total_us={non_js_total_us}, wall_us={wall_us}, sample={s:?}"
+    );
+}
+
+#[test]
+fn aggregate_event_listeners_crossing_50ms_record_long_task() {
+    let srv = FlexServer::start(|path, stream| match path {
+        "/multi-listeners" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body style="margin:0">
+                <button id="btn" style="width:240px;height:120px">Click</button>
+                <script>
+                    const btn = document.getElementById('btn');
+                    window.__clicks = 0;
+                    for (let i = 0; i < 6; i++) {
+                        btn.addEventListener('click', () => {
+                            const t = performance.now();
+                            while (performance.now() - t < 10) {}
+                            window.__clicks++;
+                        });
+                    }
+                </script>
+            </body></html>"#,
+        ),
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+
+    let mut window = PlatformWindow::new_headless(WindowConfig {
+        width: 1000,
+        height: 700,
+        ..Default::default()
+    });
+    let mut app =
+        BrowserApp::new_isolated(1000, 700, Some(&format!("{}/multi-listeners", srv.base)));
+    let wait_load = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < wait_load {
+        app.tick(&mut window);
+        if !app.tabs[0].is_loading() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+    app.render_and_present(&mut window);
+    app.tabs[0].clear_perf_log();
+
+    let vp = app.chrome_layout.webpage_viewport;
+    let cx = vp.x + 60.0;
+    let cy = vp.y + 40.0;
+    app.handle_event(
+        WindowEvent::MouseDown {
+            button: MouseButton::Left,
+            x: cx,
+            y: cy,
+            modifiers: Modifiers::default(),
+        },
+        &mut window,
+    );
+    app.handle_event(
+        WindowEvent::MouseUp {
+            button: MouseButton::Left,
+            x: cx,
+            y: cy,
+            modifiers: Modifiers::default(),
+        },
+        &mut window,
+    );
+
+    let snap = app.tabs[0]
+        .inspector(DevToolsTab::Performance)
+        .perf
+        .clone()
+        .expect("PerfSnapshot");
+    assert!(
+        snap.js_events_us >= 50_000,
+        "expected aggregate js_events_us >= 50_000 us across 6x10ms listeners, got {}",
+        snap.js_events_us
+    );
+    assert!(
+        snap.long_tasks.iter().any(|t| {
+            t.is_long_task && t.duration_us >= 50_000 && t.detail.contains("click")
+        }),
+        "expected aggregate >= 50 ms click LongTask in ring: {:?}",
+        snap.long_tasks
+    );
+}
