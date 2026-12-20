@@ -14,6 +14,7 @@ struct Scene {
     doc: Document,
     styles: HashMap<NodeId, ComputedStyle>,
     remap: HashMap<NodeId, NodeId>,
+    targets: HashSet<NodeId>,
     scroll: (f32, f32),
     zoom: f32,
     regions: Vec<Rect>,
@@ -51,6 +52,19 @@ impl Fragment {
     ) -> Option<LayoutNode> {
         self.count += 1;
         if self.count > 192 {
+            return None;
+        }
+        // No image resources are transferred. A covered background image
+        // might only become visible after the first animated sample.
+        if node.style.background_image_url.is_some()
+            || node.style.mask_image_url.is_some()
+            || node.style.content_url.is_some()
+            || node
+                .style
+                .background_layers
+                .iter()
+                .any(|layer| matches!(layer.image, ferrum_css::BackgroundLayerImage::Url(_)))
+        {
             return None;
         }
         let moving = in_motion || node.dom_node.is_some_and(|id| self.targets.contains(&id));
@@ -181,6 +195,15 @@ impl Scene {
         if part.targets.iter().any(|id| !part.remap.contains_key(id)) {
             return None;
         }
+        let scroll = (tab.scroll_x, tab.scroll_y);
+        if !tree.motion_regions_fit(scroll, z, &regions, &part.targets, |id| {
+            part.remap.contains_key(&id)
+        }) {
+            return None;
+        }
+        part.remap
+            .retain(|original, _| part.targets.contains(original));
+        let targets = part.remap.values().copied().collect();
         let mut painter = Painter::new(frame.w, frame.h);
         painter.pixels.copy_from_slice(frame.pixels_slice());
         Some(Self {
@@ -189,7 +212,8 @@ impl Scene {
             doc: part.doc,
             styles: part.styles,
             remap: part.remap,
-            scroll: (tab.scroll_x, tab.scroll_y),
+            targets,
+            scroll,
             zoom: z,
             regions,
             painter,
@@ -250,10 +274,27 @@ impl Scene {
             .flat_map(|s| self.painter.pixels[s.clone()].iter().copied())
             .collect();
         self.paint(fonts);
+        // An antialiased edge can round differently when the same layer is
+        // rasterized into a smaller clip. Allow one RGB level on sparse edge
+        // pixels only. Alpha and the separate geometry check stay exact.
+        let mut rounding = before.len() / 64;
         spans
             .into_iter()
             .flat_map(|s| self.painter.pixels[s].iter().copied())
-            .eq(before)
+            .zip(before)
+            .all(|(a, b)| {
+                if a == b {
+                    return true;
+                }
+                if rounding == 0 || a >> 24 != b >> 24 {
+                    return false;
+                }
+                rounding -= 1;
+                a.to_le_bytes()
+                    .iter()
+                    .zip(b.to_le_bytes())
+                    .all(|(x, y)| x.abs_diff(y) <= 1)
+            })
     }
 
     fn advance(&mut self, fonts: &mut FontSystem, now: Instant) -> bool {
@@ -266,25 +307,14 @@ impl Scene {
         self.tree.update_layers(&layers);
         // A translation or scale may leave the validated backing region.
         // Only the document renderer can repaint content outside it.
-        let z = self.zoom;
-        for &id in layers.keys() {
-            let Some(r) =
-                self.tree
-                    .node_viewport_rect(id, self.scroll.0 / z, self.scroll.1 / z, None)
-            else {
-                return false;
-            };
-            if r.width > 0.
-                && r.height > 0.
-                && !self.regions.iter().any(|area| {
-                    r.x * z >= area.x
-                        && r.y * z >= area.y
-                        && r.right() * z <= area.right()
-                        && r.bottom() * z <= area.bottom()
-                })
-            {
-                return false;
-            }
+        if !self.tree.motion_regions_fit(
+            self.scroll,
+            self.zoom,
+            &self.regions,
+            &self.targets,
+            |_| true,
+        ) {
+            return false;
         }
         self.styles.extend(layers);
         self.paint(fonts);
@@ -488,6 +518,60 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn capture_boxes(markup: &str, extra_style: &str) -> Option<Scene> {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 400., 240.);
+        tab.install_html_document(
+            url,
+            format!(r#"<!doctype html><style>
+              body {{ margin:0; background:white }}
+              #moving, #under {{ position:absolute; left:90px; top:90px; width:32px; height:32px }}
+              #under {{ background:red }}
+              #moving {{ background:black; animation: spin 20s linear infinite }}
+              @keyframes spin {{ 0%,20% {{transform: rotate(0deg)}} to {{transform:rotate(360deg)}} }}
+              {extra_style}
+            </style>{markup}"#),
+            None, None, &mut storage,
+        );
+        let mut painter = Painter::new(400, 240);
+        let mut fonts = FontSystem::new();
+        tab.tick(&mut storage);
+        tab.paint(
+            &mut painter,
+            &mut fonts,
+            Rect {
+                x: 0.,
+                y: 0.,
+                width: 400.,
+                height: 240.,
+            },
+            false,
+        );
+        Scene::capture(&tab, &Frame::from_owned(400, 240, painter.pixels, 3), None)
+    }
+
+    #[test]
+    fn opaque_box_cannot_hide_missing_backdrop_from_validation() {
+        let boxes = "<div id=under></div><div id=moving></div>";
+        assert!(capture_boxes(boxes, "").is_none());
+        assert!(capture_boxes(boxes, "#under {left:190px}").is_some());
+        assert!(capture_boxes(boxes, "#under {height:0}").is_some());
+    }
+
+    #[test]
+    fn overflowing_children_must_fit_at_capture_and_on_every_sample() {
+        let boxes =
+            "<div id=moving><div style='width:16px;height:16px;background:red'></div></div>";
+        assert!(capture_boxes(boxes, "#moving div {position:absolute;left:50px}").is_none());
+        let mut scene = capture_boxes(boxes, "#moving div {position:absolute;left:26px;top:26px}")
+            .expect("child still inside the reserved region at zero degrees");
+        let mut fonts = FontSystem::new();
+        assert!(scene.validate(&mut fonts));
+        // At 45 degrees the child's far corner crosses the reserved area.
+        assert!(!scene.advance(&mut fonts, Instant::now() + Duration::from_secs(6)));
+    }
 
     #[test]
     fn temporarily_transparent_rotating_layer_reappears_without_js() {

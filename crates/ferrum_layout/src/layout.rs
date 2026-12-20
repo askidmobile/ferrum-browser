@@ -461,6 +461,105 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
 }
 
 impl LayoutTree {
+    /// Verify the area of a compositor sample. Traverse in placement order so
+    /// a transform covers *all* descendants, even boxes without DOM IDs. On
+    /// capture also reject any omitted paint that could be uncovered later.
+    pub fn motion_regions_fit(
+        &self,
+        scroll: (f32, f32),
+        zoom: f32,
+        regions: &[Rect],
+        targets: &std::collections::HashSet<NodeId>,
+        retained: impl Fn(NodeId) -> bool,
+    ) -> bool {
+        let placed = self.placements(scroll.0 / zoom, scroll.1 / zoom, None);
+        let mut moving = vec![false; placed.len()];
+        for (i, sn) in self.static_nodes.iter().enumerate() {
+            let node = placed.node(i);
+            let active = sn.parent.is_some_and(|p| moving[p])
+                || node.dom_node.is_some_and(|id| targets.contains(&id));
+            moving[i] = active;
+            let item = placed.item(i);
+            let represented = node.dom_node.is_some_and(&retained);
+            if active && (sn.has_filter || sn.has_outset_paint || !node.text_runs.is_empty()) {
+                return false;
+            }
+            if !active && (item.opacity <= 0.002 || node.style.visibility_hidden) {
+                continue;
+            }
+            if item.clip.width <= 0. || item.clip.height <= 0. {
+                continue;
+            }
+            let clip = item.plane_parent.map_or(item.clip, |p| {
+                crate::stacking::mapped(item.clip, placed.item(p).world)
+            });
+            let check = |mut r: Rect, pad: f32| {
+                r.x -= item.x_scroll + pad;
+                r.y -= item.y_scroll + pad;
+                r.width += 2. * pad;
+                r.height += 2. * pad;
+                // Empty layout sentinels have no ink. Apply antialiasing
+                // padding only after intersecting a nonempty painted box.
+                if r.width <= 0. || r.height <= 0. {
+                    return true;
+                }
+                let r = crate::stacking::mapped(r, item.world);
+                if r.right() <= clip.x || r.bottom() <= clip.y
+                    || r.x >= clip.right() || r.y >= clip.bottom()
+                {
+                    return true;
+                }
+                let x0 = (r.x.max(clip.x) * zoom - 1.).max(0.);
+                let y0 = (r.y.max(clip.y) * zoom - 1.).max(0.);
+                let x1 = (r.right().min(clip.right()) * zoom + 1.).min(self.viewport_width * zoom);
+                let y1 = (r.bottom().min(clip.bottom()) * zoom + 1.).min(self.viewport_height * zoom);
+                if x0 >= x1 || y0 >= y1 { return true; }
+                if active {
+                    regions.iter().any(|area| x0 >= area.x && y0 >= area.y
+                        && x1 <= area.right() && y1 <= area.bottom())
+                } else {
+                    !regions.iter().any(|area| x0 < area.right() && y0 < area.bottom()
+                        && x1 > area.x && y1 > area.y)
+                }
+            };
+            if active {
+                if !check(sn.border_box, 0.) { return false; }
+                continue;
+            }
+            // Text runs and markers are not copied even on retained ancestors.
+            if let Some(mut text) = node.text_bounds {
+                text.x -= item.local_x;
+                text.y -= item.local_y;
+                let pad = node.style.text_shadow.map_or(4., |(x,y,_)| 4. + x.abs().max(y.abs()));
+                if !check(text, pad) { return false; }
+            }
+            if node.list_marker_rect().is_some_and(|r| !check(r, 4.)) { return false; }
+            if represented || !Self::node_paints_itself(node) { continue; }
+            let mut pad = 0.0_f32;
+            if node.style.outline_visible {
+                pad = node.style.outline_width + node.style.outline_offset.max(0.) + 2.;
+            }
+            for shadow in &node.style.box_shadows {
+                if !shadow.inset {
+                    pad = pad.max(shadow.offset_x.abs().max(shadow.offset_y.abs())
+                        + shadow.spread.max(0.) + shadow.blur * 1.6 + 2.);
+                }
+            }
+            if let Some(filters) = &node.style.filters {
+                for filter in filters.iter() {
+                    use ferrum_css::effects::Effect;
+                    pad += match filter {
+                        Effect::Shadow { x, y, sigma, .. } => x.abs() + y.abs() + 3. * sigma + 2.,
+                        Effect::Blur(sigma) => 3. * sigma + 2.,
+                        _ => 0.,
+                    };
+                }
+            }
+            if !check(sn.border_box, pad) { return false; }
+        }
+        true
+    }
+
     /// Rebuild paint order and placement indices for a reduced, already
     /// positioned set of boxes. The original tree stays in use for input.
     pub fn paint_fragment(&self, mut root: LayoutNode) -> Self {
