@@ -247,17 +247,24 @@ struct CachedCred {
     used: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TlsMode {
+    Default,
+    Tls13Only,
+    Tls12Only,
+}
+
 #[derive(Default)]
 struct CredCache {
-    entries: HashMap<(bool, String), CachedCred>,
+    entries: HashMap<(TlsMode, String), CachedCred>,
     seq: u64,
 }
 
 impl CredCache {
     #[cfg(test)]
-    fn get_or_acquire(&mut self, tls13_only: bool, partition: &str) -> io::Result<Arc<SharedCred>> {
+    fn get_or_acquire(&mut self, mode: TlsMode, partition: &str) -> io::Result<Arc<SharedCred>> {
         let now = Instant::now();
-        let key = (tls13_only, partition.to_owned());
+        let key = (mode, partition.to_owned());
         if let Some(entry) = self.entries.get_mut(&key) {
             if now.saturating_duration_since(entry.created) < CRED_CACHE_TTL {
                 self.seq += 1;
@@ -266,7 +273,7 @@ impl CredCache {
             }
             self.entries.remove(&key);
         }
-        let handle = credentials(tls13_only)?;
+        let handle = credentials(mode)?;
         let cred = Arc::new(SharedCred { handle });
         if self.entries.len() >= MAX_CACHED_CREDS
             && let Some(victim) = self
@@ -290,18 +297,18 @@ impl CredCache {
     }
 }
 
-pub(crate) fn shared_credentials(tls13_only: bool, partition: &str) -> io::Result<Arc<SharedCred>> {
+pub(crate) fn shared_credentials(mode: TlsMode, partition: &str) -> io::Result<Arc<SharedCred>> {
     if partition.is_empty() {
         // Unpartitioned / opaque-origin connections must never share a
         // process-global Schannel credential handle or TLS session ticket cache.
         return Ok(Arc::new(SharedCred {
-            handle: credentials(tls13_only)?,
+            handle: credentials(mode)?,
         }));
     }
     static CACHE: OnceLock<Mutex<CredCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(CredCache::default()));
     let now = Instant::now();
-    let key = (tls13_only, partition.to_owned());
+    let key = (mode, partition.to_owned());
     {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         let next_seq = guard.seq + 1;
@@ -316,7 +323,7 @@ pub(crate) fn shared_credentials(tls13_only: bool, partition: &str) -> io::Resul
         }
     }
     // Acquire outside the lock so SSPI never blocks other threads.
-    let handle = credentials(tls13_only)?;
+    let handle = credentials(mode)?;
     let fresh = Arc::new(SharedCred { handle });
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     let next_seq = guard.seq + 1;
@@ -397,12 +404,17 @@ struct SchCredentials {
     parameters:*mut TlsParameters,
 }
 
-fn credentials(tls13_only:bool)->io::Result<SecHandle>{
+fn credentials(mode: TlsMode) -> io::Result<SecHandle> {
     let package:Vec<u16>="Microsoft Unified Security Protocol Provider\0".encode_utf16().collect();
     let mut params=TlsParameters{
         alpn_count:0,alpn_ids:null_mut(),
-        // SSL 2/3, TLS 1.0/1.1. TLS 1.3 recordless mode is QUIC-only.
-        disabled_protocols:0x0000_02aa | if tls13_only{SP_PROT_TLS1_2_CLIENT}else{0},
+        // SSL 2/3, TLS 1.0/1.1 are always disabled. TLS 1.3 recordless mode is QUIC-only.
+        disabled_protocols: 0x0000_02aa
+            | match mode {
+                TlsMode::Default => 0,
+                TlsMode::Tls13Only => SP_PROT_TLS1_2_CLIENT,
+                TlsMode::Tls12Only => SP_PROT_TLS1_3_CLIENT,
+            },
         disabled_count:0,disabled_crypto:null_mut(),flags:0,
     };
     let modern=SchCredentials{
@@ -427,7 +439,7 @@ fn credentials(tls13_only:bool)->io::Result<SecHandle>{
         status=unsafe{AcquireCredentialsHandleW(null(),package.as_ptr(),SECPKG_CRED_OUTBOUND,
             null(),data,null(),null(),&mut cred,&mut expiry)};
         if status==SEC_E_OK{return Ok(cred);}
-        if tls13_only{break;}
+        if mode == TlsMode::Tls13Only {break;}
     }
     Err(io::Error::other(format!("Schannel AcquireCredentialsHandleW failed: 0x{:08X}",status as u32)))
 }
@@ -451,12 +463,34 @@ impl SchannelStream {
         protocols: &[&[u8]],
         partition: &str,
     ) -> io::Result<Self> {
+        Self::connect_with_mode(host, tcp, protocols, partition, TlsMode::Default)
+    }
+
+    /// Connects with TLS 1.2 only (still enforcing strong ciphers >= 128-bit and
+    /// full OS certificate chain/revocation validation) for safe retry against
+    /// TLS 1.3-intolerant peers/middleboxes that reset connections during ClientHello.
+    pub fn connect_alpn_tls12_partitioned(
+        host: &str,
+        tcp: TcpStream,
+        protocols: &[&[u8]],
+        partition: &str,
+    ) -> io::Result<Self> {
+        Self::connect_with_mode(host, tcp, protocols, partition, TlsMode::Tls12Only)
+    }
+
+    fn connect_with_mode(
+        host: &str,
+        tcp: TcpStream,
+        protocols: &[&[u8]],
+        partition: &str,
+        mode: TlsMode,
+    ) -> io::Result<Self> {
         let mut offer = application_protocols(protocols)?;
         if host.is_empty() || host.contains('\0') {
             return Err(io::Error::new(io::ErrorKind::InvalidInput,"Invalid TLS host"));
         }
         let host_wide: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
-        let cred = shared_credentials(false, partition)?;
+        let cred = shared_credentials(mode, partition)?;
 
         let mut stream = Self {
             tcp,
@@ -975,12 +1009,17 @@ mod tests {
 
     #[test]
     fn shared_credentials_reuse_per_partition_and_isolate_across_partitions() {
-        let a1 = shared_credentials(false, "site-a.test").unwrap();
-        let a2 = shared_credentials(false, "site-a.test").unwrap();
-        let b = shared_credentials(false, "site-b.test").unwrap();
-        let unpart1 = shared_credentials(false, "").unwrap();
-        let unpart2 = shared_credentials(false, "").unwrap();
+        let a1 = shared_credentials(TlsMode::Default, "site-a.test").unwrap();
+        let a2 = shared_credentials(TlsMode::Default, "site-a.test").unwrap();
+        let a12 = shared_credentials(TlsMode::Tls12Only, "site-a.test").unwrap();
+        let b = shared_credentials(TlsMode::Default, "site-b.test").unwrap();
+        let unpart1 = shared_credentials(TlsMode::Default, "").unwrap();
+        let unpart2 = shared_credentials(TlsMode::Default, "").unwrap();
         assert!(Arc::ptr_eq(&a1, &a2), "same partition must reuse CredHandle");
+        assert!(
+            !Arc::ptr_eq(&a1, &a12),
+            "distinct TLS modes must not share CredHandle"
+        );
         assert!(
             !Arc::ptr_eq(&a1, &b),
             "different top-level partitions must not share TLS session cache"
@@ -991,9 +1030,9 @@ mod tests {
         );
         // Verify bounded LRU eviction in a private cache instance without leaking handles.
         let mut local = CredCache::default();
-        let first = local.get_or_acquire(false, "p0").unwrap();
+        let first = local.get_or_acquire(TlsMode::Default, "p0").unwrap();
         for i in 1..=(MAX_CACHED_CREDS + 8) {
-            let _ = local.get_or_acquire(false, &format!("p{i}")).unwrap();
+            let _ = local.get_or_acquire(TlsMode::Default, &format!("p{i}")).unwrap();
         }
         assert!(local.entries.len() <= MAX_CACHED_CREDS);
         // Existing live Arc remains valid until dropped.

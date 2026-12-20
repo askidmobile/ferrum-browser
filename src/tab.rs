@@ -10915,6 +10915,14 @@ impl Tab {
             });
         }
         if default_prevented || !self.selected_text.is_empty() {
+            if default_prevented
+                && self.selected_text.is_empty()
+                && let Some(open_url) = self.js.as_mut().and_then(|js| js.pending_open_url.take())
+                && matches!(open_url.scheme.as_str(), "http" | "https")
+                && self.url.allows_navigation_to(&open_url)
+            {
+                return TabAction::OpenNewTab(open_url);
+            }
             return TabAction::None;
         }
 
@@ -10963,6 +10971,18 @@ impl Tab {
                 && self.url.allows_navigation_to(&target_url)
             {
                 self.interaction.visited_hrefs.insert(href.clone());
+                let anchor_target = link_node
+                    .and_then(|id| self.doc()?.as_element(id))
+                    .and_then(|el| el.get_attr("target"))
+                    .map(str::trim)
+                    .unwrap_or("");
+                let opens_new_tab = !anchor_target.is_empty()
+                    && !anchor_target.eq_ignore_ascii_case("_self")
+                    && !anchor_target.eq_ignore_ascii_case("_top")
+                    && !anchor_target.eq_ignore_ascii_case("_parent");
+                if opens_new_tab && matches!(target_url.scheme.as_str(), "http" | "https") {
+                    return TabAction::OpenNewTab(target_url);
+                }
                 let mut request = HttpRequest::get(target_url);
                 request.initiator_url = Some(self.url.clone());
                 if let Some(anchor) = link_node.and_then(|id| self.doc()?.as_element(id)) {
@@ -10981,6 +11001,13 @@ impl Tab {
             if let Some(request) = self.js.as_mut().and_then(|js| js.pending_form.take()) {
                 self.send_request(request, true, storage);
                 return TabAction::TitleOrUrlChanged;
+            }
+
+            if let Some(open_url) = self.js.as_mut().and_then(|js| js.pending_open_url.take())
+                && matches!(open_url.scheme.as_str(), "http" | "https")
+                && self.url.allows_navigation_to(&open_url)
+            {
+                return TabAction::OpenNewTab(open_url);
             }
         }
 

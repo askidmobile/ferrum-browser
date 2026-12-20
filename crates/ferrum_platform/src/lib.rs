@@ -717,6 +717,31 @@ impl TlsStream {
         }
     }
 
+    /// Connects using TLS 1.2 only (still requiring strong ciphers >= 128-bit and
+    /// OS certificate validation) for safe retry when a TLS 1.3 handshake is reset.
+    pub fn connect_alpn_tls12_partitioned(
+        host: &str,
+        stream: TcpStream,
+        protocols: &[&[u8]],
+        partition: &str,
+    ) -> io::Result<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            let inner = schannel::SchannelStream::connect_alpn_tls12_partitioned(
+                host, stream, protocols, partition,
+            )?;
+            Ok(Self { inner })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (host, stream, protocols, partition);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Native TLS backend is not yet wired for this non-Windows platform",
+            ))
+        }
+    }
+
     pub fn negotiated_protocol(&self) -> &[u8] {
         #[cfg(target_os = "windows")]
         { self.inner.negotiated_protocol() }

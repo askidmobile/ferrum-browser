@@ -313,6 +313,24 @@ pub(crate) fn interleave_happy_eyeballs(addrs: Vec<SocketAddr>) -> Vec<SocketAdd
     out
 }
 
+fn is_tls_handshake_reset(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn deprioritize_addr(addrs: &mut [SocketAddr], avoid: SocketAddr) {
+    if addrs.len() > 1
+        && let Some(pos) = addrs.iter().position(|&a| a == avoid)
+    {
+        addrs[pos..].rotate_left(1);
+    }
+}
+
 impl HttpClient {
     /// No transport state is shared across origins or top-level sites,
     /// even when the two hostnames resolve to the same IP address.
@@ -333,6 +351,17 @@ impl HttpClient {
         clock: &crate::timing::Clock,
         cancelled: impl Fn() -> bool,
     ) -> Result<TcpStream, String> {
+        self.connect_tcp_observed_avoiding(url, key, clock, None, cancelled)
+    }
+
+    fn connect_tcp_observed_avoiding(
+        &self,
+        url: &Url,
+        key: &str,
+        clock: &crate::timing::Clock,
+        avoid: Option<SocketAddr>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<TcpStream, String> {
         if !matches!(url.scheme.as_str(), "http" | "https") {
             return Err("HTTP URL required".into());
         }
@@ -341,7 +370,7 @@ impl HttpClient {
         }
         let host = url.host.trim_matches(['[', ']']);
         let start = Instant::now();
-        let addrs = interleave_happy_eyeballs(self.resolver.resolve(
+        let mut addrs = interleave_happy_eyeballs(self.resolver.resolve(
             key,
             host,
             url.effective_port(),
@@ -349,6 +378,9 @@ impl HttpClient {
             clock,
             &cancelled,
         )?);
+        if let Some(prev) = avoid {
+            deprioritize_addr(&mut addrs, prev);
+        }
         let configure_tcp = |tcp: TcpStream| -> Result<TcpStream, String> {
             tcp.set_read_timeout(Some(self.read_timeout))
                 .map_err(|e| e.to_string())?;
@@ -753,35 +785,101 @@ impl HttpClient {
     }
 
     pub(crate) fn open_stream(&self, req: &HttpRequest, negotiate: bool) -> Result<Stream, String> {
-        let tcp = self.connect_tcp_observed(&req.url, &self.connection_key(req), &req.clock, || {
+        let conn_key = self.connection_key(req);
+        let tcp = self.connect_tcp_observed(&req.url, &conn_key, &req.clock, || {
             self.request_cancelled(req)
         })?;
         if self.request_cancelled(req) {
             return Err("Connection cancelled".into());
         }
-        if req.url.is_https() {
-            req.clock.stamp(|t, at| t.secure_start = Some(at));
+        if !req.url.is_https() {
+            req.clock.stamp(|t, at| t.connect_end = Some(at));
+            return Ok(Stream::Plain(tcp));
         }
+
+        req.clock.stamp(|t, at| t.secure_start = Some(at));
         let partition = self.cookies.for_request(req).partition_key(&req.url);
-        let stream = if req.url.is_https() && negotiate {
-            let protocols: &[&[u8]] = if self.force_version.is_some() {
-                &[b"h2"]
-            } else {
-                &[b"h2", b"http/1.1"]
-            };
-            let tls = TlsStream::connect_alpn_partitioned(
-                req.url.host.trim_matches(['[', ']']),
-                tcp,
-                protocols,
-                &partition,
-            )
-            .map_err(|e| format!("HTTPS/TLS error for '{}': {e}", req.url.host))?;
-            Stream::Secure(Box::new(tls))
+        let host = req.url.host.trim_matches(['[', ']']);
+        let protocols: &[&[u8]] = if !negotiate {
+            &[]
+        } else if self.force_version.is_some() {
+            &[b"h2"]
         } else {
-            Stream::connect_partitioned(&req.url, tcp, &partition)?
+            &[b"h2", b"http/1.1"]
+        };
+
+        let first_peer = tcp.peer_addr().ok();
+        let tls = match TlsStream::connect_alpn_partitioned(host, tcp, protocols, &partition) {
+            Ok(tls) => tls,
+            Err(first_err) if is_tls_handshake_reset(&first_err) => {
+                // Retry once on a fresh TCP connection with TLS 1.2 (still enforcing
+                // strong ciphers >= 128-bit and full OS certificate validation) when
+                // a peer/middlebox forcibly resets the initial TLS 1.3 handshake
+                // (e.g. WSAECONNRESET / os error 10054) before any HTTP bytes are sent.
+                if self.request_cancelled(req) {
+                    return Err("Connection cancelled".into());
+                }
+                let retry_tcp = self.connect_tcp_observed_avoiding(
+                    &req.url,
+                    &conn_key,
+                    &req.clock,
+                    first_peer,
+                    || self.request_cancelled(req),
+                )?;
+                if self.request_cancelled(req) {
+                    return Err("Connection cancelled".into());
+                }
+                let second_peer = retry_tcp.peer_addr().ok();
+                match TlsStream::connect_alpn_tls12_partitioned(
+                    host,
+                    retry_tcp,
+                    protocols,
+                    &partition,
+                ) {
+                    Ok(tls) => tls,
+                    Err(second_err)
+                        if is_tls_handshake_reset(&second_err)
+                            && negotiate
+                            && self.force_version.is_none()
+                            && protocols.len() > 1 =>
+                    {
+                        // Some legacy HTTP/1.1-only edge nodes also reset when `h2` ALPN
+                        // is advertised alongside TLS; try once more with `http/1.1` ALPN.
+                        if self.request_cancelled(req) {
+                            return Err("Connection cancelled".into());
+                        }
+                        let h1_tcp = self.connect_tcp_observed_avoiding(
+                            &req.url,
+                            &conn_key,
+                            &req.clock,
+                            second_peer.or(first_peer),
+                            || self.request_cancelled(req),
+                        )?;
+                        if self.request_cancelled(req) {
+                            return Err("Connection cancelled".into());
+                        }
+                        TlsStream::connect_alpn_tls12_partitioned(
+                            host,
+                            h1_tcp,
+                            &[b"http/1.1"],
+                            &partition,
+                        )
+                        .map_err(|e| format!("HTTPS/TLS error for '{}': {e}", req.url.host))?
+                    }
+                    Err(second_err) => {
+                        return Err(format!(
+                            "HTTPS/TLS error for '{}': {second_err}",
+                            req.url.host
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(format!("HTTPS/TLS error for '{}': {e}", req.url.host));
+            }
         };
         req.clock.stamp(|t, at| t.connect_end = Some(at));
-        Ok(stream)
+        Ok(Stream::Secure(Box::new(tls)))
     }
 
     pub(crate) fn send_uncached(
@@ -1260,5 +1358,89 @@ mod identity_and_metadata_tests {
         tcp.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"HE-OK");
         accept_thread.join().unwrap();
+    }
+
+    #[test]
+    fn tls_handshake_reset_predicate_and_addr_deprioritization_are_exact() {
+        assert!(is_tls_handshake_reset(&io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "os error 10054"
+        )));
+        assert!(is_tls_handshake_reset(&io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "aborted"
+        )));
+        assert!(is_tls_handshake_reset(&io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "broken"
+        )));
+        assert!(is_tls_handshake_reset(&io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "eof"
+        )));
+        // Certificate/trust/protocol errors and timeouts must never trigger TLS retry/downgrade.
+        assert!(!is_tls_handshake_reset(&io::Error::other(
+            "TLS handshake failed for host: SSPI status 0x80090325"
+        )));
+        assert!(!is_tls_handshake_reset(&io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out"
+        )));
+
+        let a: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let b: SocketAddr = "198.51.100.1:443".parse().unwrap();
+        let c: SocketAddr = "198.51.100.2:443".parse().unwrap();
+        let mut list = vec![a, b, c];
+        deprioritize_addr(&mut list, a);
+        assert_eq!(list, vec![b, c, a]);
+        deprioritize_addr(&mut list, c);
+        assert_eq!(list, vec![b, a, c]);
+        let mut single = vec![b];
+        deprioritize_addr(&mut single, b);
+        assert_eq!(single, vec![b]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn open_stream_retries_tls_handshake_on_peer_reset_with_tls12_and_h1_alpn() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_bg = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut ch = [0u8; 2048];
+                let n = sock.read(&mut ch).unwrap_or(0);
+                if n > 0 {
+                    seen_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                // Immediately drop the socket before completing TLS handshake to simulate
+                // peer EOF/reset (e.g., TLS 1.3-intolerant edge closing during ClientHello).
+                drop(sock);
+            }
+        });
+
+        let mut client = HttpClient::new();
+        client.connect_timeout = Duration::from_secs(3);
+        client.read_timeout = Duration::from_secs(3);
+        let url = Url::parse(&format!("https://reset.example.test:{}/img", addr.port())).unwrap();
+        let req = HttpRequest::get(url);
+        let key = client.connection_key(&req);
+        client.resolver.seed_for_test(&key, vec![addr]);
+
+        let err = client.open_stream(&req, true).err().expect("peer dropped all attempts");
+        assert!(
+            err.contains("HTTPS/TLS error for 'reset.example.test'"),
+            "unexpected error: {err}"
+        );
+        server.join().unwrap();
+        // Attempt 1 (Default TLS 1.2+1.3 [h2, http/1.1])
+        // -> Attempt 2 (TLS 1.2 [h2, http/1.1])
+        // -> Attempt 3 (TLS 1.2 [http/1.1])
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 }

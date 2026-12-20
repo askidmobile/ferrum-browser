@@ -4718,3 +4718,163 @@ fn coalesced_history_queue_preserves_push_before_ninety_nine_replaces_and_fragme
     assert_eq!(p.app.omnibox.text, format!("{base}/start"));
     assert_eq!(p.app.cur_tab().nav_generation, nav_gen);
 }
+
+#[test]
+fn pseudo_element_stretched_link_and_target_blank_open_product_card_in_new_tab() {
+    use ferrum_platform::MouseButton;
+
+    let mut p = Page::new(
+        r#"<!doctype html>
+        <style>
+          body { margin: 0; }
+          .card { position: relative; width: 220px; height: 260px; background: #eee; }
+          .photo { width: 220px; height: 180px; background: #ccc; }
+          .title a { display: inline-block; position: static; }
+          .title a::after { content: ""; position: absolute; inset: 0; z-index: 2; }
+          .disabled-card { position: relative; width: 220px; height: 80px; }
+          .disabled-card a::after { content: ""; position: absolute; inset: 0; pointer-events: none; }
+        </style>
+        <div class="card" id="card">
+          <div class="photo" id="photo"></div>
+          <div class="title"><a id="link" href="https://shop.example/product/42" target="_blank">Curtain</a></div>
+        </div>
+        <div class="disabled-card" id="dcard">
+          <div id="under" style="width:220px;height:80px"></div>
+          <a id="dlink" href="https://shop.example/ignored" target="_blank">x</a>
+        </div>"#,
+    );
+
+    // Clicking the photo area (covered by `a::after { position: absolute; inset: 0 }`)
+    // must hit-test to `#link` and open the `_blank` URL in a new active tab.
+    assert_eq!(
+        p.eval("document.elementFromPoint(100, 60)?.id"),
+        "link",
+        "a::after stretched overlay must resolve to its originating <a> element"
+    );
+    assert_eq!(
+        p.eval("document.elementFromPoint(100, 290)?.id"),
+        "under",
+        "a::after with pointer-events:none must let clicks pass through"
+    );
+
+    let tabs_before = p.app.tabs.len();
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let (x, y) = (vp.x + 100.0, vp.y + 60.0);
+    for ev in [
+        WindowEvent::MouseDown {
+            x,
+            y,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+        WindowEvent::MouseUp {
+            x,
+            y,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+    ] {
+        p.app.handle_event(ev, &mut p.window);
+    }
+    p.frame();
+
+    assert_eq!(
+        p.app.tabs.len(),
+        tabs_before + 1,
+        "clicking stretched a::after with target=_blank must open a new tab"
+    );
+    assert_eq!(
+        p.app.cur_tab().url.to_string(),
+        "https://shop.example/product/42"
+    );
+}
+
+#[test]
+fn window_open_and_programmatic_blank_anchor_respect_user_activation_and_noopener() {
+    use ferrum_platform::MouseButton;
+
+    let mut p = Page::new(
+        r#"<!doctype html>
+        <style>
+          body { margin: 0; }
+          button { display: block; width: 200px; height: 40px; }
+        </style>
+        <button id="btn-direct">Direct</button>
+        <button id="btn-deferred">Deferred</button>
+        <button id="btn-noopener">Noopener</button>
+        <a id="hidden-link" href="https://shop.example/card/99" target="_blank" style="display:block;height:20px"><span id="inner-span">Go</span></a>
+        <button id="btn-click-span">ClickSpan</button>
+        <script>
+          window.__blocked = window.open('https://shop.example/spam', '_blank');
+          document.getElementById('btn-direct').addEventListener('click', (e) => {
+            e.preventDefault();
+            const w = window.open('https://shop.example/card/1', '_blank');
+            window.__directOk = !!(w && w.closed === false && w.opener === window && w.location.href === 'https://shop.example/card/1');
+          });
+          document.getElementById('btn-deferred').addEventListener('click', () => {
+            const w = window.open('', '_blank');
+            w.location.href = 'https://shop.example/card/2';
+            window.__deferredOk = !!(w && w.location.href === 'https://shop.example/card/2');
+          });
+          document.getElementById('btn-noopener').addEventListener('click', () => {
+            const w = window.open('https://shop.example/card/3', '_blank', 'noopener,noreferrer');
+            window.__noopenerNull = (w === null);
+          });
+          document.getElementById('btn-click-span').addEventListener('click', () => {
+            document.getElementById('inner-span').click();
+          });
+        </script>"#,
+    );
+
+    // Unsolicited popup on load must be blocked.
+    assert_eq!(p.eval("String(window.__blocked)"), "null");
+    assert_eq!(p.app.tabs.len(), 1);
+
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        p.frame();
+    };
+
+    // 1. Direct window.open inside preventDefault() click opens active tab and returns handle.
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.cur_tab().url.to_string(), "https://shop.example/card/1");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(window.__directOk)"), "true");
+
+    // 2. Deferred window.open('', '_blank') + w.location.href = url opens new tab.
+    click_at(&mut p, 50.0, 60.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.cur_tab().url.to_string(), "https://shop.example/card/2");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(window.__deferredOk)"), "true");
+
+    // 3. window.open with noopener,noreferrer opens new tab and returns null.
+    click_at(&mut p, 50.0, 100.0);
+    assert_eq!(p.app.tabs.len(), 4);
+    assert_eq!(p.app.cur_tab().url.to_string(), "https://shop.example/card/3");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(window.__noopenerNull)"), "true");
+
+    // 4. Programmatic span.click() inside <a target="_blank"> during click opens new tab.
+    click_at(&mut p, 50.0, 160.0);
+    assert_eq!(p.app.tabs.len(), 5);
+    assert_eq!(p.app.cur_tab().url.to_string(), "https://shop.example/card/99");
+}

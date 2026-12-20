@@ -2,7 +2,7 @@
 //! supporting `<canvas>` 2D/WebGL surfaces, `<svg>`, `<img>`, and form controls)
 //! and accurate coordinate Hit-Testing.
 
-use crate::box_model::{ElementScroll, LayoutNode, LayoutTree, Rect, SearchMatch};
+use crate::box_model::{ElementScroll, LayoutNode, LayoutTree, PseudoOrigin, Rect, SearchMatch};
 use crate::stacking::{Phase, PlacedView, Placement, mapped};
 use ferrum_css::matrix::Affine;
 use ferrum_css::ComputedStyle;
@@ -1561,7 +1561,8 @@ pub fn hit_test_webpage_styled(
         world.inverse()?.point(x, y)
     };
     let mut hit = enrich_hit(doc, styles, nid, x - bb.x, y - bb.y);
-    if let Some(el) = doc.as_element(nid)
+    if placed.node(index).dom_node == Some(nid)
+        && let Some(el) = doc.as_element(nid)
         && matches!(el.tag_name.as_str(), "audio" | "video")
         && el.get_attr("controls").is_some()
     {
@@ -1617,6 +1618,10 @@ fn visit_hits(
     'step: for step in layout.plan.iter().rev() {
         let ln = placed.node(step.index);
         let sn = &layout.static_nodes[step.index];
+        // Generated `::before`/`::after` boxes have no own DOM node, but per CSS/DOM
+        // pointer hit-testing they target their originating element (e.g., stretched
+        // `a::after { position: absolute; inset: 0 }` card overlays).
+        let hit_dom_node = ln.dom_node.or_else(|| ln.pseudo_origin.map(PseudoOrigin::owner));
         let is_svg_replaced = ((sn.has_deferred_replaced && step.phase == Phase::Replaced)
             || (!sn.has_deferred_replaced && step.phase == Phase::Box))
             && ln.dom_node.is_some_and(|id| {
@@ -1627,7 +1632,7 @@ fn visit_hits(
             Phase::Box | Phase::Replaced => {
                 if ((ln.style.visibility_hidden || ln.style.pointer_events_none)
                     && !is_svg_replaced)
-                    || ln.dom_node.is_none()
+                    || hit_dom_node.is_none()
                 {
                     continue;
                 }
@@ -1771,7 +1776,7 @@ fn visit_hits(
             Phase::Box | Phase::Replaced
                 if inside(bb, ln.style.resolved_border_radius(bb.width, bb.height)) =>
             {
-                if let Some(id) = ln.dom_node {
+                if let Some(id) = hit_dom_node {
                     if is_svg_replaced
                         && let Some((_, inline_svg)) = svg.as_mut()
                     {

@@ -123,7 +123,7 @@ impl Handshake {
             return Err(io::Error::other("Invalid TLS target or QUIC parameters"));
         }
         let mut tls = Self {
-            cred: shared_credentials(true, "")?,
+            cred: shared_credentials(super::TlsMode::Tls13Only, "")?,
             ctx: SecHandle::default(),
             host: host.encode_utf16().chain([0]).collect(),
             initialized: false,
