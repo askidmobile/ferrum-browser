@@ -499,6 +499,7 @@ fn make_opened_window_handle(
         Ok(JsVal::Undefined)
     });
     rt.popup_handles.insert(popup_id, win);
+    rt.popup_realms.insert(popup_id, realm);
     win
 }
 
@@ -3209,7 +3210,21 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 let ref_pol = anchor_referrer_policy(&rt.doc, aid);
                 let node_base = rt.node_base_url(aid).clone();
                 let resolved_str = resolve_open_target_url(&node_base, &url);
+                let is_self_name = !target.is_empty()
+                    && !target.eq_ignore_ascii_case("_blank")
+                    && !target.eq_ignore_ascii_case("_top")
+                    && !target.eq_ignore_ascii_case("_parent")
+                    && crate::frames::window_name_for_realm(rt, target_realm).as_deref()
+                        == Some(target);
+                let is_top_name = !target.is_empty()
+                    && !is_self_name
+                    && !target.eq_ignore_ascii_case("_blank")
+                    && !target.eq_ignore_ascii_case("_self")
+                    && !target.eq_ignore_ascii_case("_parent")
+                    && crate::frames::window_name_for_realm(rt, 0).as_deref() == Some(target);
                 let is_named_iframe = !target.is_empty()
+                    && !is_self_name
+                    && !is_top_name
                     && !target.eq_ignore_ascii_case("_blank")
                     && !target.eq_ignore_ascii_case("_self")
                     && !target.eq_ignore_ascii_case("_top")
@@ -3259,11 +3274,14 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                             ref_pol,
                         );
                     } else {
-                        let nav_realm = if target.eq_ignore_ascii_case("_top") {
+                        let nav_realm = if target.eq_ignore_ascii_case("_top") || is_top_name {
                             Some(0)
                         } else if target.eq_ignore_ascii_case("_parent") {
                             rt.realms.meta(target_realm).and_then(|m| m.parent_realm)
-                        } else if target.is_empty() || target.eq_ignore_ascii_case("_self") {
+                        } else if target.is_empty()
+                            || target.eq_ignore_ascii_case("_self")
+                            || is_self_name
+                        {
                             Some(target_realm)
                         } else {
                             None

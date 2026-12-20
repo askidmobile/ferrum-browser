@@ -41,6 +41,7 @@ pub(super) fn start(
     http: HttpClient,
     store: BrowserStorage,
     view: View,
+    opener: Option<(u32, u64, u64)>,
 ) {
     let init = Init {
         tab,
@@ -51,6 +52,7 @@ pub(super) fn start(
         seed: Seed::default(),
         search_template: store.settings.search_template.clone(),
         user_activated: false,
+        opener,
         net_epoch_id: 0,
         net_clock_base_ms: 0,
     };

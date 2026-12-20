@@ -1009,6 +1009,7 @@ impl Tab {
             storage,
             viewport_w,
             viewport_h,
+            None,
         )
     }
 
@@ -1019,6 +1020,7 @@ impl Tab {
         storage: &mut BrowserStorage,
         viewport_w: f32,
         viewport_h: f32,
+        opener: Option<(u32, u64, u64)>,
     ) -> Self {
         let mut tab = Self::empty(
             id,
@@ -1028,6 +1030,7 @@ impl Tab {
             viewport_w,
             viewport_h,
         );
+        tab.opener = opener;
         tab.send_request(initial_request, true, storage);
         tab
     }
@@ -1272,6 +1275,9 @@ impl Tab {
         opener_nav_gen: u64,
         popup_id: u64,
     ) {
+        if self.opener == Some((opener_tab_id, opener_nav_gen, popup_id)) {
+            self.opener = None;
+        }
         if let Some(worker) = &self.worker {
             worker.post(worker::Command::OpenerClosed(
                 opener_tab_id,
@@ -3191,6 +3197,11 @@ impl Tab {
 
         let mut rt = JsRuntime::new_document(doc, final_url.clone(), self.http.clone(),
             self.cross_origin_isolated && self.frames.context.is_none());
+        if self.frames.context.is_none()
+            && let Some((opener_tab_id, opener_nav_gen, popup_id)) = self.opener
+        {
+            rt.set_window_opener(opener_tab_id, opener_nav_gen, popup_id);
+        }
         if let Some(waker) = &self.net_waker {
             rt.set_net_waker(Arc::clone(waker));
         }
@@ -11164,7 +11175,14 @@ impl Tab {
                     .and_then(|el| el.get_attr("target"))
                     .map(|s| s.trim().to_owned())
                     .unwrap_or_default();
+                let is_self_name = !anchor_target.is_empty()
+                    && !anchor_target.eq_ignore_ascii_case("_blank")
+                    && self
+                        .js
+                        .as_ref()
+                        .is_some_and(|js| js.window_name_matches(0, &anchor_target));
                 let is_named_target = !anchor_target.is_empty()
+                    && !is_self_name
                     && !anchor_target.eq_ignore_ascii_case("_blank")
                     && !anchor_target.eq_ignore_ascii_case("_self")
                     && !anchor_target.eq_ignore_ascii_case("_top")

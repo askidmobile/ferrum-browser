@@ -4914,8 +4914,12 @@ fn popup_handle_controls_real_tab_navigate_postmessage_focus_and_close() {
                 "Content-Type: text/html; charset=utf-8\r\n",
                 r#"<!doctype html><body><script>
                   window.__msgs = [];
+                  window.__openerInit = !!(window.opener && window.opener.closed === false);
+                  if (window.opener) {
+                    window.opener.postMessage({ reply: 'boot' }, '*');
+                  }
                   window.addEventListener('message', (e) => {
-                    window.__msgs.push((e.source !== null) + '|' + e.origin + '|' + e.data.text);
+                    window.__msgs.push((e.source === window.opener) + '|' + e.origin + '|' + e.data.text);
                     if (e.source) {
                       e.source.postMessage({ reply: 'pong:' + e.data.text }, e.origin);
                     }
@@ -4957,11 +4961,18 @@ fn popup_handle_controls_real_tab_navigate_postmessage_focus_and_close() {
         }
     };
 
-    // 1. Open named popup tab.
+    // 1. Open named popup tab; popup's inline script must already see live `window.opener`
+    // and be able to call `window.opener.postMessage(...)` before any message arrives from opener.
     click_at(&mut p, 50.0, 20.0);
     assert_eq!(p.app.tabs.len(), 2);
     assert_eq!(p.app.active_tab, 1);
     assert_eq!(p.app.tabs[1].url.path, "/popup1");
+    assert_eq!(p.eval("String(window.__openerInit)"), "true");
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("window.__replies.join(',')"),
+        format!("true|{base}|boot")
+    );
 
     // 2. postMessage() delivers real MessageEvent with a reply-capable event.source,
     // rejects unsupported MessagePort transfer with DataCloneError without detaching the port,
@@ -4997,7 +5008,7 @@ fn popup_handle_controls_real_tab_navigate_postmessage_focus_and_close() {
     p.app.active_tab = 0;
     assert_eq!(
         p.eval("window.__replies.join(',')"),
-        format!("true|{base}|pong:hello")
+        format!("true|{base}|boot,true|{base}|pong:hello")
     );
 
     // 3. focus() switches active tab back to the popup tab.
@@ -5428,4 +5439,105 @@ fn pseudo_element_hit_offsets_and_document_referrer_policy_on_target_blank() {
 
     drop(task_a);
     drop(task_b);
+}
+
+#[test]
+fn iframe_opened_popup_routes_replies_to_opening_realm_and_self_window_name_navigates_in_place() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(6, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/host" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="from-iframe" style="display:block;width:200px;height:40px">OpenFromIframe</button>
+                  <a id="self-named" href="/same-tab" target="mywin" style="display:block;width:200px;height:40px">SelfNamed</a>
+                  <iframe id="child"></iframe>
+                  <script>
+                    window.name = 'mywin';
+                    window.__outerMsgs = [];
+                    window.addEventListener('message', (e) => { window.__outerMsgs.push(e.data); });
+                    const cw = document.getElementById('child').contentWindow;
+                    cw.eval(`
+                      window.__childMsgs = [];
+                      window.addEventListener('message', (e) => {
+                        window.__childMsgs.push((e.source === window.__pw) + ':' + e.data);
+                      });
+                      window.openPop = () => { window.__pw = window.open('/child-pop', '_blank'); };
+                    `);
+                    document.getElementById('from-iframe').addEventListener('click', () => {
+                      cw.openPop();
+                    });
+                  </script>
+                </body>"#,
+            ),
+            "/child-pop" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><script>
+                  if (window.opener) window.opener.postMessage('to-iframe', '*');
+                </script>Pop</body>"#,
+            ),
+            "/same-tab" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><body>SameTab</body>",
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/host"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Popup opened by in-heap child iframe sends window.opener.postMessage() back to
+    // the opening iframe realm (not realm 0).
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("window.__outerMsgs.length"), "0");
+    assert_eq!(
+        p.eval("document.getElementById('child').contentWindow.__childMsgs.join(',')"),
+        "true:to-iframe"
+    );
+
+    // 2. Clicking <a target="mywin"> when window.name === "mywin" navigates in place (no new tab).
+    let tabs_before = p.app.tabs.len();
+    click_at(&mut p, 50.0, 60.0);
+    assert_eq!(p.app.tabs.len(), tabs_before);
+    assert_eq!(p.app.tabs[0].url.path, "/same-tab");
+
+    drop(task);
 }

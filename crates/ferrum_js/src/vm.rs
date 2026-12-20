@@ -323,6 +323,7 @@ pub struct JsRuntime {
     pub pending_open_tabs: VecDeque<crate::OpenTabRequest>,
     pub pending_popup_ops: VecDeque<crate::PopupOp>,
     pub(crate) popup_handles: HashMap<u64, ObjId>,
+    pub(crate) popup_realms: HashMap<u64, u16>,
     pub(crate) named_popups: HashMap<String, u64>,
     pub(crate) opener_reply_handles: HashMap<(u32, u64, u64), ObjId>,
     pub(crate) submitting: Vec<NodeId>,
@@ -674,6 +675,7 @@ impl JsRuntime {
             pending_open_tabs: VecDeque::new(),
             pending_popup_ops: VecDeque::new(),
             popup_handles: HashMap::new(),
+            popup_realms: HashMap::new(),
             named_popups: HashMap::new(),
             opener_reply_handles: HashMap::new(),
             submitting: Vec::new(),
@@ -1634,8 +1636,29 @@ impl JsRuntime {
         }
     }
 
+    /// Initializes `window.opener` on a newly created popup document before any
+    /// page scripts execute, binding it to the host-routed opener reply proxy.
+    pub fn set_window_opener(&mut self, opener_tab_id: u32, opener_nav_gen: u64, popup_id: u64) {
+        self.with_realm(0, |rt| {
+            let proxy = crate::web_apis::opener_reply_proxy(
+                rt,
+                opener_tab_id,
+                opener_nav_gen,
+                popup_id,
+            );
+            rt.set_global("opener", JsVal::Object(proxy));
+        });
+    }
+
+    /// Returns true if `realm`'s `window.name` equals `target`.
+    pub fn window_name_matches(&self, realm: u16, target: &str) -> bool {
+        !target.is_empty()
+            && crate::frames::window_name_for_realm(self, realm).as_deref() == Some(target)
+    }
+
     /// Delivers a host-routed cross-tab `postMessage` payload to this document's
-    /// top-level `window`, verifying `target_origin` before dispatching `MessageEvent`.
+    /// target window (`realm 0` for messages from opener, or the opening realm
+    /// for replies from a popup), verifying `target_origin` before dispatching.
     pub fn deliver_popup_message(
         &mut self,
         source: crate::PopupSource,
@@ -1648,7 +1671,17 @@ impl JsRuntime {
         else {
             return false;
         };
-        self.with_realm(0, |rt| {
+        let target_realm = match source {
+            crate::PopupSource::Opener(..) => 0,
+            crate::PopupSource::Popup(popup_id) => {
+                let realm = self.popup_realms.get(&popup_id).copied().unwrap_or(0);
+                if realm != 0 && !self.realms.is_active(realm) {
+                    return false;
+                }
+                realm
+            }
+        };
+        self.with_realm(target_realm, |rt| {
             let receiver_origin = crate::frames::origin_string(rt);
             let matches_origin = target_origin == "*"
                 || (!target_origin.is_empty()

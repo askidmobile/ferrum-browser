@@ -139,6 +139,7 @@ pub(super) struct Init {
     pub seed: process::Seed,
     pub search_template: String,
     pub user_activated: bool,
+    pub opener: Option<(u32, u64, u64)>,
     pub net_epoch_id: u32,
     pub net_clock_base_ms: u64,
 }
@@ -151,6 +152,7 @@ wire_fields!(Init {
     seed,
     search_template,
     user_activated,
+    opener,
     net_epoch_id,
     net_clock_base_ms
 });

@@ -2368,8 +2368,10 @@ impl Renderer {
         store: BrowserStorage,
         initial: View,
         user_activated: bool,
+        opener: Option<(u32, u64, u64)>,
     ) -> Self {
         let mut tab = Tab::empty(id, url, http, &store, initial.w as f32, initial.h as f32);
+        tab.opener = opener;
         tab.set_reduced_motion(initial.reduced_motion);
         tab.set_preserve_net_log(initial.preserve_net_log);
         tab.set_smooth_wheel_enabled(true);
@@ -2435,8 +2437,9 @@ impl Renderer {
         http: HttpClient,
         store: BrowserStorage,
         initial: View,
+        opener: Option<(u32, u64, u64)>,
     ) {
-        let mut page = Self::new(pipe.clone(), id, url, http, store, initial, false);
+        let mut page = Self::new(pipe.clone(), id, url, http, store, initial, false, opener);
         while let Some(work) = pipe.work() {
             pipe.interrupt.run(work.version, || page.render(work));
         }
@@ -3001,6 +3004,7 @@ impl Tab {
             height,
             visible,
             ui_wake,
+            None,
         )
     }
 
@@ -3014,9 +3018,11 @@ impl Tab {
         height: f32,
         visible: bool,
         ui_wake: Arc<OnceLock<ferrum_platform::WindowWaker>>,
+        opener: Option<(u32, u64, u64)>,
     ) -> Self {
         let url = initial_request.url.clone();
         let mut shell = Self::empty(id, url.clone(), http.clone(), store, width, height);
+        shell.opener = opener;
         let view = View {
             w: width.round().max(1.) as u32,
             h: height.round().max(1.) as u32,
@@ -3040,10 +3046,10 @@ impl Tab {
             .spawn(move || {
                 #[cfg(windows)]
                 if process::enabled() {
-                    process::start(endpoint, id, target, http, profile, view);
+                    process::start(endpoint, id, target, http, profile, view, opener);
                     return;
                 }
-                Renderer::start(endpoint, id, target, http, profile, view)
+                Renderer::start(endpoint, id, target, http, profile, view, opener)
             });
         // Keep a failed proxy attached. Otherwise later address-bar
         // navigation on this shell would accidentally run on the UI thread.
@@ -3513,6 +3519,7 @@ impl Tab {
                 self.viewport_h,
                 true,
                 ui_wake,
+                self.opener,
             );
             *self = restart;
             return;

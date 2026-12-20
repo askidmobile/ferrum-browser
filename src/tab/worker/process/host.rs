@@ -932,6 +932,7 @@ struct Session {
     history: session::Ledger,
     zoom: f32,
     user_activated: bool,
+    opener: Option<(u32, u64, u64)>,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -988,6 +989,7 @@ pub(super) fn launch(
         history: session::Ledger::default(),
         zoom: init.zoom,
         user_activated: init.user_activated,
+        opener: init.opener,
     };
     loop {
         if pipe.lock().closed {
@@ -998,6 +1000,7 @@ pub(super) fn launch(
         init.zoom = session.zoom;
         init.view = work.view;
         init.user_activated = session.user_activated;
+        init.opener = session.opener;
         init.net_epoch_id = next_child_net_epoch_id();
         init.net_clock_base_ms = crate::tab::net_now_ms();
         // Do not expose the previous URL, a form's body or the addresses
@@ -1068,6 +1071,7 @@ fn run_document(
     let main =
         matches!(resource.url.scheme.as_str(), "http" | "https" | "file").then_some(resource);
     let mut activated = session.user_activated;
+    let mut opener_closed = false;
     let shm_reg: Arc<Mutex<ShmRegistry>> = Arc::default();
     let mut host = Host {
         pipe: pipe.clone(),
@@ -1132,6 +1136,10 @@ fn run_document(
         write_packet(&writer, Packet::new(INIT, 0, init)?)?;
         ensure_frame_shm(&shm_reg, &job, &writer, first.view.w, first.view.h);
         activated |= work_activates_media(&first);
+        opener_closed |= first
+            .input
+            .iter()
+            .any(|i| matches!(i, Input::Task(Command::OpenerClosed(..))));
         lock(&gate).observe(&first);
         write_packet(&writer, Packet::new(WORK, 0, &first)?)?;
         while let Some(ev) = pipe.next_supervisor_event() {
@@ -1146,6 +1154,10 @@ fn run_document(
             }
             if let Some(mut work) = ev.work {
                 activated |= work_activates_media(&work);
+                opener_closed |= work
+                    .input
+                    .iter()
+                    .any(|i| matches!(i, Input::Task(Command::OpenerClosed(..))));
                 if let Some(Input::Task(Command::Navigate(req, push))) = work.input.front()
                     && !lock(&gate).retain_document(req, *push)
                 {
@@ -1172,6 +1184,9 @@ fn run_document(
     }
     let (mut session, read) = reader.join().map_err(|_| ipc::invalid())?;
     session.user_activated |= activated;
+    if opener_closed {
+        session.opener = None;
+    }
     let exit_code = job
         .wait(Duration::from_secs(1))
         .ok()

@@ -536,6 +536,9 @@ impl BrowserApp {
         let vp = self.chrome_layout.webpage_viewport;
         let width = vp.width + crate::ui::scrollbar_gutter(&self.cur_tab().url)
             - crate::ui::scrollbar_gutter(&http_req.url);
+        let tab_opener = opener
+            .zip(popup_id)
+            .map(|((opener_tab_id, opener_nav_gen), pid)| (opener_tab_id, opener_nav_gen, pid));
         let mut tab = if self.threaded {
             Tab::desktop_with_request(
                 id,
@@ -546,6 +549,7 @@ impl BrowserApp {
                 vp.height,
                 switch_to,
                 Arc::clone(&self.ui_wake),
+                tab_opener,
             )
         } else {
             Tab::new_with_request(
@@ -555,11 +559,9 @@ impl BrowserApp {
                 &mut self.storage,
                 width,
                 vp.height,
+                tab_opener,
             )
         };
-        tab.opener = opener
-            .zip(popup_id)
-            .map(|((opener_tab_id, opener_nav_gen), pid)| (opener_tab_id, opener_nav_gen, pid));
         tab.configure_gpu_video(self.gpu_video_overlay);
         self.tabs.push(tab);
         if switch_to {
