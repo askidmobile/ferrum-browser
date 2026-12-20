@@ -143,11 +143,101 @@ struct Document {
     alive: Arc<()>,
     visited: bool,
 }
+const MAX_ACTIVE_HOST_FETCHES: usize = 64;
+const MAX_QUEUED_HOST_FETCHES: usize = 1024;
+const MAX_HOST_FETCH_BYTES: usize = 128 * 1024 * 1024;
+
+struct QueuedFetch {
+    id: u64,
+    bytes: Vec<u8>,
+    network: Network,
+    live: std::sync::Weak<()>,
+    writer: Writer,
+    token: Option<Arc<()>>,
+}
+
 #[derive(Default)]
 struct Flights {
     // Cancelled jobs still consume a slot until their worker has exited.
     active: HashMap<u64, Option<Arc<()>>>,
+    queued: VecDeque<QueuedFetch>,
     bytes: usize,
+}
+
+fn spawn_host_fetch(
+    id: u64,
+    bytes: Vec<u8>,
+    network: Network,
+    live: std::sync::Weak<()>,
+    alive: std::sync::Weak<()>,
+    writer: Writer,
+    permits: Arc<Mutex<Flights>>,
+) {
+    let size = bytes.len();
+    let progress_writer = writer.clone();
+    let permits_after = Arc::clone(&permits);
+    ferrum_net::dispatch_http(
+        move || {
+            if live.upgrade().is_none() {
+                return Err("Navigation cancelled".into());
+            }
+            network
+                .with_request_lifetime(live.clone(), alive.clone())
+                .fetch_streaming(
+                    &bytes,
+                    Arc::new(move |part| {
+                        live.upgrade().is_some()
+                            && alive.upgrade().is_some()
+                            && Packet::new(PROGRESS, id, &part)
+                                .and_then(|packet| write_packet(&progress_writer, packet))
+                                .is_ok()
+                    }),
+                )
+        },
+        move |response| {
+            let payload = Packet::new(REPLY, id, &response).or_else(|_| {
+                let error =
+                    Err::<HttpResponse, _>(String::from("NetworkError: response too large"));
+                Packet::new(REPLY, id, &error)
+            });
+            if let Ok(packet) = payload {
+                let _ = write_packet(&writer, packet);
+            }
+            let mut to_launch = Vec::new();
+            {
+                let mut used = lock(&permits_after);
+                used.active.remove(&id);
+                used.bytes = used.bytes.saturating_sub(size);
+                while used.active.len() < MAX_ACTIVE_HOST_FETCHES {
+                    let Some(mut next) = used.queued.pop_front() else {
+                        break;
+                    };
+                    let Some(tok) = next.token.take() else {
+                        used.bytes = used.bytes.saturating_sub(next.bytes.len());
+                        continue;
+                    };
+                    if next.live.upgrade().is_none() {
+                        used.bytes = used.bytes.saturating_sub(next.bytes.len());
+                        continue;
+                    }
+                    let next_alive = Arc::downgrade(&tok);
+                    used.active.insert(next.id, Some(tok));
+                    to_launch.push((next, next_alive));
+                }
+            }
+            for (next, next_alive) in to_launch {
+                spawn_host_fetch(
+                    next.id,
+                    next.bytes,
+                    next.network,
+                    next.live,
+                    next_alive,
+                    next.writer,
+                    Arc::clone(&permits_after),
+                );
+            }
+        },
+    );
 }
 
 struct Host {
@@ -202,52 +292,36 @@ impl Host {
         let size = bytes.len();
         let alive = {
             let mut used = lock(&permits);
-            if used.active.contains_key(&id) {
+            if used.active.contains_key(&id) || used.queued.iter().any(|q| q.id == id) {
                 return Err(ipc::invalid());
             }
-            if used.active.len() >= 64 || used.bytes + size > 128 * 1024 * 1024 {
+            if used.bytes.saturating_add(size) > MAX_HOST_FETCH_BYTES
+                || used.queued.len() >= MAX_QUEUED_HOST_FETCHES
+            {
                 drop(used);
                 let error =
                     Err::<HttpResponse, _>(String::from("NetworkError: too many pending requests"));
                 return write_packet(&writer, Packet::new(REPLY, id, &error)?);
             }
             let token = Arc::new(());
+            if used.active.len() >= MAX_ACTIVE_HOST_FETCHES {
+                used.bytes += size;
+                used.queued.push_back(QueuedFetch {
+                    id,
+                    bytes,
+                    network,
+                    live,
+                    writer,
+                    token: Some(token),
+                });
+                return Ok(());
+            }
             let alive = Arc::downgrade(&token);
             used.active.insert(id, Some(token));
             used.bytes += size;
             alive
         };
-        let progress_writer = writer.clone();
-        ferrum_net::dispatch_http(
-            move || {
-                if live.upgrade().is_none() {
-                    return Err("Navigation cancelled".into());
-                }
-                network.with_request_lifetime(live.clone(), alive.clone()).fetch_streaming(
-                    &bytes,
-                    Arc::new(move |part| {
-                        live.upgrade().is_some()
-                            && alive.upgrade().is_some()
-                            && Packet::new(PROGRESS, id, &part)
-                                .and_then(|packet| write_packet(&progress_writer, packet))
-                                .is_ok()
-                    }),
-                )
-            },
-            move |response| {
-                let payload = Packet::new(REPLY, id, &response).or_else(|_| {
-                    let error =
-                        Err::<HttpResponse, _>(String::from("NetworkError: response too large"));
-                    Packet::new(REPLY, id, &error)
-                });
-                if let Ok(packet) = payload {
-                    let _ = write_packet(&writer, packet);
-                }
-                let mut used = lock(&permits);
-                used.active.remove(&id);
-                used.bytes -= size;
-            },
-        );
+        spawn_host_fetch(id, bytes, network, live, alive, writer, permits);
         Ok(())
     }
     fn service(&mut self, mut packet: Packet) -> io::Result<()> {
@@ -492,9 +566,27 @@ impl Host {
 
         // Materialize SHM leases immediately so any early return releases slots cleanly.
         let shm_frame = if let Some(fref) = frame_shm_ref {
+            let valid_spans = fref.dirty_spans.len() <= 8
+                && fref
+                    .dirty_spans
+                    .iter()
+                    .all(|&(y0, y1)| y0 <= y1 && y1 <= fref.h);
+            let (sx, sy, sw, sh) = fref.shift_rect;
+            let valid_shift = if fref.shift_dy == 0 {
+                true
+            } else {
+                sw > 0
+                    && sh > 0
+                    && sx.checked_add(sw).is_some_and(|x1| x1 <= fref.w)
+                    && sy.checked_add(sh).is_some_and(|y1| y1 <= fref.h)
+                    && fref.shift_dy.unsigned_abs() < sh
+            };
             if !lock(&self.gate).accepts_size(fref.w, fref.h)
                 || fref.dirty_y0 > fref.dirty_y1
                 || fref.dirty_y1 > fref.h
+                || !valid_spans
+                || !valid_shift
+                || (fref.partial_only && (fref.base_seq == 0 || fref.seq <= fref.base_seq))
             {
                 return Err(ipc::invalid());
             }
@@ -581,15 +673,37 @@ impl Host {
             }
         }
         if let Some((lease, fref)) = shm_frame {
-            self.surface_seq = self.surface_seq.wrapping_add(1).max(1);
-            other.frame = Some(Frame::from_shm(
+            self.surface_seq = if fref.seq > 0 {
+                fref.seq
+            } else {
+                self.surface_seq.wrapping_add(1).max(1)
+            };
+            let scroll_shift = (fref.shift_dy != 0).then(|| ferrum_platform::GpuScrollShift {
+                rect: ferrum_platform::PixelBox {
+                    x: fref.shift_rect.0,
+                    y: fref.shift_rect.1,
+                    width: fref.shift_rect.2,
+                    height: fref.shift_rect.3,
+                },
+                dy: fref.shift_dy,
+            });
+            let frame = Frame::from_shm_damage(
                 lease,
                 fref.w,
                 fref.h,
                 self.surface_seq,
+                fref.base_seq,
+                fref.partial_only,
+                scroll_shift,
+                fref.dirty_spans,
                 fref.dirty_y0,
                 fref.dirty_y1,
-            ));
+            );
+            if fref.partial_only {
+                other.deltas.push_back(frame);
+            } else {
+                other.frame = Some(frame);
+            }
         } else if let Some(delta) = &frame_delta {
             // Pipe fallback path: no window state lock is held during IPC or pixel copy.
             let (mut pixels, spare_meta) = {
@@ -621,7 +735,7 @@ impl Host {
 
         // Hold displaced SHM leases outside `self.pipe.lock()` so `ShmLease::drop`
         // never re-enters the same mutex!
-        let mut dropped_frame: Option<Frame> = None;
+        let mut dropped_frames: Vec<Frame> = Vec::new();
         let mut dropped_video: Option<Option<VideoLayer>> = None;
         let mut rejected_other: Option<Output> = None;
         let should_wake = {
@@ -639,6 +753,7 @@ impl Host {
                 return Err(ipc::invalid());
             } else {
                 let interesting = other.frame.is_some()
+                    || !other.deltas.is_empty()
                     || other.video.is_some()
                     || other.status.is_some()
                     || other.icon.is_some()
@@ -646,13 +761,13 @@ impl Host {
                     || other.context.is_some()
                     || other.inspector.is_some()
                     || !other.opened.is_empty();
-                let (old_frame, old_video) = state.output.merge(other);
-                dropped_frame = old_frame;
+                let (old_frames, old_video) = state.output.merge(other);
+                dropped_frames = old_frames;
                 dropped_video = old_video;
                 interesting
             }
         };
-        if let Some(old) = dropped_frame {
+        for old in dropped_frames {
             let (seq, w, h) = (old.seq, old.w, old.h);
             if let Some(pixels) = old.into_owned_pixels() {
                 let mut state = self.pipe.lock();
@@ -680,8 +795,13 @@ impl Host {
                 VIDEO_FRAME => self.direct_video(message)?,
                 CALL => self.service(message)?,
                 ABANDON if message.bytes.is_empty() => {
-                    if let Some(token) = lock(&self.inflight).active.get_mut(&message.id) {
+                    let mut used = lock(&self.inflight);
+                    if let Some(token) = used.active.get_mut(&message.id) {
                         *token = None;
+                    } else if let Some(pos) = used.queued.iter().position(|q| q.id == message.id)
+                        && let Some(removed) = used.queued.remove(pos)
+                    {
+                        used.bytes = used.bytes.saturating_sub(removed.bytes.len());
                     }
                 }
                 _ => return Err(ipc::invalid()),
@@ -820,6 +940,7 @@ pub(super) fn launch(
         work = Work {
             version,
             serial: state.serial,
+            force_full_paint: std::mem::take(&mut state.force_full_paint),
             view: state.view,
             input: std::mem::take(&mut state.input),
             video_gaps: Vec::new(),

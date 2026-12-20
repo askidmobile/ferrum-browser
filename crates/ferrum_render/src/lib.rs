@@ -7,7 +7,7 @@ pub mod text;
 pub mod ttf;
 mod woff;
 
-pub use canvas::{pack_bgra, ClipRect, Painter};
+pub use canvas::{pack_bgra, ClipRect, PaintDisplayList, Painter};
 pub use canvas2d::{Canvas2dContext, PaintStyle};
 pub use text::{FontSystem, GenericFamily};
 pub use ttf::{RasterizedGlyph, TrueTypeFont};

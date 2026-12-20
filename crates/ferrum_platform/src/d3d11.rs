@@ -17,7 +17,7 @@
 mod ffi;
 mod shaders;
 
-use crate::{GpuVideoOverlay, VideoRect};
+use crate::{GpuScrollShift, GpuVideoOverlay, PixelBox, VideoRect};
 use ffi::*;
 use shaders::{QuadConstants, YuvConstants, ps_nv12_bytecode, ps_ui_bytecode, vs_bytecode};
 use std::ffi::c_void;
@@ -125,8 +125,6 @@ pub struct D3d11Presenter {
     swap_width: u32,
     swap_height: u32,
     swap_flags: UINT,
-    allow_tearing: bool,
-    is_flip_model: bool,
 
     vs: Com,
     ps_ui: Com,
@@ -142,6 +140,7 @@ pub struct D3d11Presenter {
 
     ui_tex: Option<Com>,
     ui_srv: Option<Com>,
+    ui_scroll_tex: Option<Com>,
     ui_width: u32,
     ui_height: u32,
     has_ui_frame: bool,
@@ -173,7 +172,7 @@ impl D3d11Presenter {
         let w = width.max(1);
         let h = height.max(1);
 
-        let (swap_chain, swap_flags, allow_tearing, is_flip_model) =
+        let (swap_chain, swap_flags) =
             create_best_swap_chain(&factory2, &device, hwnd, w, h, tearing_supported)?;
 
         let backbuf = dxgi_swap_chain_get_buffer(&swap_chain, 0, &IID_ID3D11TEXTURE2D)?;
@@ -267,8 +266,6 @@ impl D3d11Presenter {
             swap_width: w,
             swap_height: h,
             swap_flags,
-            allow_tearing,
-            is_flip_model,
             vs,
             ps_ui,
             ps_nv12: None,
@@ -281,6 +278,7 @@ impl D3d11Presenter {
             sampler_linear,
             ui_tex: None,
             ui_srv: None,
+            ui_scroll_tex: None,
             ui_width: 0,
             ui_height: 0,
             has_ui_frame: false,
@@ -367,6 +365,34 @@ impl D3d11Presenter {
         y1: u32,
         video: Option<GpuVideoOverlay<'_>>,
     ) -> PresentStatus {
+        let cy0 = y0.min(height);
+        let cy1 = y1.min(height);
+        let boxes = if cy1 > cy0 {
+            [PixelBox {
+                x: 0,
+                y: cy0,
+                width,
+                height: cy1 - cy0,
+            }]
+        } else {
+            [PixelBox::default()]
+        };
+        let slice = if cy1 > cy0 { &boxes[..] } else { &[] };
+        self.present_damage(pixels_bgra, width, height, None, slice, video)
+    }
+
+    /// Shifts a cached GPU viewport sub-rectangle in VRAM (`CopySubresourceRegion`) when
+    /// `shift` is `Some`, uploads only `dirty_boxes` over PCIe (`UpdateSubresource`), and
+    /// composites optional NV12 video.
+    pub fn present_damage(
+        &mut self,
+        pixels_bgra: &[u32],
+        width: u32,
+        height: u32,
+        shift: Option<GpuScrollShift>,
+        dirty_boxes: &[PixelBox],
+        video: Option<GpuVideoOverlay<'_>>,
+    ) -> PresentStatus {
         self.submitted_video = None;
         let Some(count) = (width as usize).checked_mul(height as usize) else {
             return PresentStatus::Ok;
@@ -381,7 +407,8 @@ impl D3d11Presenter {
             }
         }
 
-        let recreated_ui = self.ui_tex.is_none() || self.ui_width != width || self.ui_height != height;
+        let recreated_ui =
+            self.ui_tex.is_none() || self.ui_width != width || self.ui_height != height;
         if recreated_ui {
             if self.allocate_ui_texture(width, height).is_err() {
                 return PresentStatus::DeviceLost;
@@ -389,37 +416,198 @@ impl D3d11Presenter {
             self.has_ui_frame = false;
         }
 
-        let (up_y0, up_y1) = if recreated_ui || !self.has_ui_frame {
-            (0, height)
-        } else {
-            (y0.min(height), y1.min(height))
-        };
-
-        if up_y1 > up_y0
-            && let Some(ui_tex) = &self.ui_tex
-        {
-            let row_pitch = width * 4;
-            let dst_box = D3D11_BOX {
-                left: 0,
-                top: up_y0,
-                front: 0,
-                right: width,
-                bottom: up_y1,
-                back: 1,
-            };
-            let start_px = (up_y0 as usize) * (width as usize);
-            // SAFETY: `start_px + (up_y1 - up_y0) * width <= count <= pixels_bgra.len()`.
-            unsafe {
-                ctx_update_subresource(
-                    &self.context,
-                    ui_tex,
-                    0,
-                    Some(&dst_box),
-                    pixels_bgra.as_ptr().add(start_px).cast(),
-                    row_pitch,
-                );
+        if recreated_ui || !self.has_ui_frame {
+            if let Some(ui_tex) = &self.ui_tex {
+                let dst_box = D3D11_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: width,
+                    bottom: height,
+                    back: 1,
+                };
+                // SAFETY: `pixels_bgra.len() >= width * height`.
+                unsafe {
+                    ctx_update_subresource(
+                        &self.context,
+                        ui_tex,
+                        0,
+                        Some(&dst_box),
+                        pixels_bgra.as_ptr().cast(),
+                        width * 4,
+                    );
+                }
+                self.has_ui_frame = true;
             }
-            self.has_ui_frame = true;
+        } else {
+            let mut shift_fallback_box = None;
+            if let Some(sh) = shift {
+                let rx = sh.rect.x.min(width);
+                let ry = sh.rect.y.min(height);
+                let rw = sh.rect.width.min(width - rx);
+                let rh = sh.rect.height.min(height - ry);
+                let s = sh.dy.unsigned_abs();
+                if rw > 0 && rh > 0 && sh.dy != 0 {
+                    if s < rh && self.ensure_scroll_texture(width, height) {
+                        if let (Some(ui_tex), Some(scr_tex)) = (&self.ui_tex, &self.ui_scroll_tex) {
+                            if sh.dy > 0 {
+                                let b1 = D3D11_BOX {
+                                    left: rx,
+                                    top: ry + s,
+                                    front: 0,
+                                    right: rx + rw,
+                                    bottom: ry + rh,
+                                    back: 1,
+                                };
+                                let b2 = D3D11_BOX {
+                                    left: rx,
+                                    top: ry,
+                                    front: 0,
+                                    right: rx + rw,
+                                    bottom: ry + rh - s,
+                                    back: 1,
+                                };
+                                // SAFETY: `ui_tex` and `scr_tex` are distinct `(width, height)` textures
+                                // and both boxes lie strictly inside `[0..width) x [0..height)`.
+                                unsafe {
+                                    ctx_copy_subresource_region(
+                                        &self.context,
+                                        scr_tex,
+                                        0,
+                                        rx,
+                                        ry,
+                                        0,
+                                        ui_tex,
+                                        0,
+                                        Some(&b1),
+                                    );
+                                    ctx_copy_subresource_region(
+                                        &self.context,
+                                        ui_tex,
+                                        0,
+                                        rx,
+                                        ry,
+                                        0,
+                                        scr_tex,
+                                        0,
+                                        Some(&b2),
+                                    );
+                                }
+                            } else {
+                                let b1 = D3D11_BOX {
+                                    left: rx,
+                                    top: ry,
+                                    front: 0,
+                                    right: rx + rw,
+                                    bottom: ry + rh - s,
+                                    back: 1,
+                                };
+                                let b2 = D3D11_BOX {
+                                    left: rx,
+                                    top: ry + s,
+                                    front: 0,
+                                    right: rx + rw,
+                                    bottom: ry + rh,
+                                    back: 1,
+                                };
+                                // SAFETY: `ui_tex` and `scr_tex` are distinct `(width, height)` textures.
+                                unsafe {
+                                    ctx_copy_subresource_region(
+                                        &self.context,
+                                        scr_tex,
+                                        0,
+                                        rx,
+                                        ry + s,
+                                        0,
+                                        ui_tex,
+                                        0,
+                                        Some(&b1),
+                                    );
+                                    ctx_copy_subresource_region(
+                                        &self.context,
+                                        ui_tex,
+                                        0,
+                                        rx,
+                                        ry + s,
+                                        0,
+                                        scr_tex,
+                                        0,
+                                        Some(&b2),
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        shift_fallback_box = Some(PixelBox {
+                            x: rx,
+                            y: ry,
+                            width: rw,
+                            height: rh,
+                        });
+                    }
+                }
+            }
+
+            if let Some(ui_tex) = &self.ui_tex {
+                for b in shift_fallback_box.iter().chain(dirty_boxes.iter()) {
+                    let x0 = b.x.min(width);
+                    let y0 = b.y.min(height);
+                    let x1 = b.x.saturating_add(b.width).min(width);
+                    let y1 = b.y.saturating_add(b.height).min(height);
+                    if x1 <= x0 || y1 <= y0 {
+                        continue;
+                    }
+                    // When `x0 > 0 && y1 == height`, upload `y0 .. y1 - 1` with `width * 4`
+                    // pitch and the bottom-most row `y1 - 1 .. y1` with tight `(x1 - x0) * 4`
+                    // pitch so even drivers that prefetch `SrcRowPitch` on the last row stay
+                    // strictly inside `pixels_bgra[..count]`.
+                    let split_last = x0 > 0 && y1 == height;
+                    let main_y1 = if split_last { y1 - 1 } else { y1 };
+                    if main_y1 > y0 {
+                        let dst_box = D3D11_BOX {
+                            left: x0,
+                            top: y0,
+                            front: 0,
+                            right: x1,
+                            bottom: main_y1,
+                            back: 1,
+                        };
+                        let start_px = (y0 as usize) * (width as usize) + (x0 as usize);
+                        unsafe {
+                            ctx_update_subresource(
+                                &self.context,
+                                ui_tex,
+                                0,
+                                Some(&dst_box),
+                                pixels_bgra.as_ptr().add(start_px).cast(),
+                                width * 4,
+                            );
+                        }
+                    }
+                    if split_last {
+                        let last_y = height - 1;
+                        let dst_box = D3D11_BOX {
+                            left: x0,
+                            top: last_y,
+                            front: 0,
+                            right: x1,
+                            bottom: height,
+                            back: 1,
+                        };
+                        let start_px = (last_y as usize) * (width as usize) + (x0 as usize);
+                        unsafe {
+                            ctx_update_subresource(
+                                &self.context,
+                                ui_tex,
+                                0,
+                                Some(&dst_box),
+                                pixels_bgra.as_ptr().add(start_px).cast(),
+                                (x1 - x0) * 4,
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         if let Some(v) = video {
@@ -482,9 +670,35 @@ impl D3d11Presenter {
         let srv = d3d11_create_srv(&self.device, &tex, &srv_desc)?;
         self.ui_tex = Some(tex);
         self.ui_srv = Some(srv);
+        self.ui_scroll_tex = None;
         self.ui_width = width;
         self.ui_height = height;
         Ok(())
+    }
+
+    fn ensure_scroll_texture(&mut self, width: u32, height: u32) -> bool {
+        if self.ui_scroll_tex.is_some() && self.ui_width == width && self.ui_height == height {
+            return true;
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        match d3d11_create_texture2d(&self.device, &desc, None) {
+            Ok(tex) => {
+                self.ui_scroll_tex = Some(tex);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     fn upload_video(&mut self, v: &GpuVideoOverlay<'_>) -> bool {
@@ -774,12 +988,11 @@ impl D3d11Presenter {
         // Unbind SRVs before flip to avoid runtime hazards on subsequent updates.
         ctx_ps_set_shader_resources(&self.context, 0, &[null_mut(), null_mut()]);
 
-        let present_flags = if self.allow_tearing && self.is_flip_model {
-            DXGI_PRESENT_ALLOW_TEARING
-        } else {
-            0
-        };
-        let hr = dxgi_swap_chain_present(&self.swap_chain, 0, present_flags);
+        // Under Windows 10/11 DWM windowed composition, `Present(0, 0)` on a
+        // 3-buffer `DXGI_SWAP_EFFECT_FLIP_DISCARD` swap chain is non-blocking on
+        // the CPU UI thread while DWM latches the latest completed backbuffer on
+        // VBlank cleanly without mid-scanout tearing (avoiding `ALLOW_TEARING`).
+        let hr = dxgi_swap_chain_present(&self.swap_chain, 0, 0);
         if hr == 0 {
             self.submitted_video = drawn_video;
         }
@@ -827,61 +1040,48 @@ fn create_best_swap_chain(
     hwnd: HWND,
     width: u32,
     height: u32,
-    tearing_supported: bool,
-) -> Result<(Com, UINT, bool, bool), String> {
+    _tearing_supported: bool,
+) -> Result<(Com, UINT), String> {
     let attempts = [
         (
             DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            3,
             DXGI_SCALING_NONE,
             DXGI_ALPHA_MODE_IGNORE,
-            if tearing_supported {
-                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
-            } else {
-                0
-            },
-            tearing_supported,
-            true,
+            0,
         ),
         (
             DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            3,
             DXGI_SCALING_STRETCH,
             DXGI_ALPHA_MODE_IGNORE,
-            if tearing_supported {
-                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
-            } else {
-                0
-            },
-            tearing_supported,
-            true,
+            0,
         ),
         (
             DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            2,
             DXGI_SCALING_STRETCH,
             DXGI_ALPHA_MODE_UNSPECIFIED,
             0,
-            false,
-            true,
         ),
         (
             DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            2,
             DXGI_SCALING_STRETCH,
             DXGI_ALPHA_MODE_UNSPECIFIED,
             0,
-            false,
-            true,
         ),
         (
             DXGI_SWAP_EFFECT_DISCARD,
+            2,
             DXGI_SCALING_STRETCH,
             DXGI_ALPHA_MODE_UNSPECIFIED,
             0,
-            false,
-            false,
         ),
     ];
 
     let mut last_hr = E_INVALIDARG;
-    for (swap_effect, scaling, alpha_mode, flags, allow_tearing, is_flip) in attempts {
+    for (swap_effect, buf_count, scaling, alpha_mode, flags) in attempts {
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
             Height: height,
@@ -889,14 +1089,14 @@ fn create_best_swap_chain(
             Stereo: 0,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
+            BufferCount: buf_count,
             Scaling: scaling,
             SwapEffect: swap_effect,
             AlphaMode: alpha_mode,
             Flags: flags,
         };
         match dxgi_factory2_create_swap_chain_for_hwnd(factory2, device, hwnd, &desc) {
-            Ok(sc) => return Ok((sc, flags, allow_tearing, is_flip)),
+            Ok(sc) => return Ok((sc, flags)),
             Err(hr) => last_hr = hr,
         }
     }

@@ -98,17 +98,24 @@ struct Frame {
     w: u32,
     h: u32,
     seq: u64,
+    base_seq: u64,
+    partial_only: bool,
+    scroll_shift: Option<ferrum_platform::GpuScrollShift>,
+    dirty_spans: Vec<(u32, u32)>,
     dirty_y0: u32,
     dirty_y1: u32,
 }
 impl Frame {
-    #[cfg(test)]
     pub(super) fn from_owned(w: u32, h: u32, pixels: Vec<u32>, seq: u64) -> Self {
         Self {
             pixels: FramePixels::Owned(pixels),
             w,
             h,
             seq,
+            base_seq: 0,
+            partial_only: false,
+            scroll_shift: None,
+            dirty_spans: vec![(0, h)],
             dirty_y0: 0,
             dirty_y1: h,
         }
@@ -121,21 +128,62 @@ impl Frame {
         dirty_y0: u32,
         dirty_y1: u32,
     ) -> Self {
+        let dy0 = dirty_y0.min(h);
+        let dy1 = dirty_y1.min(h);
         Self {
             pixels: FramePixels::Owned(pixels),
             w,
             h,
             seq,
-            dirty_y0: dirty_y0.min(h),
-            dirty_y1: dirty_y1.min(h),
+            base_seq: 0,
+            partial_only: false,
+            scroll_shift: None,
+            dirty_spans: if dy1 > dy0 { vec![(dy0, dy1)] } else { Vec::new() },
+            dirty_y0: dy0,
+            dirty_y1: dy1,
+        }
+    }
+    pub(super) fn from_owned_damage(
+        w: u32,
+        h: u32,
+        pixels: Vec<u32>,
+        seq: u64,
+        base_seq: u64,
+        scroll_shift: Option<ferrum_platform::GpuScrollShift>,
+        dirty_spans: Vec<(u32, u32)>,
+    ) -> Self {
+        let (dy0, dy1) = if dirty_spans.is_empty() {
+            (0, 0)
+        } else {
+            (
+                dirty_spans.first().unwrap().0.min(h),
+                dirty_spans.last().unwrap().1.min(h),
+            )
+        };
+        Self {
+            pixels: FramePixels::Owned(pixels),
+            w,
+            h,
+            seq,
+            base_seq,
+            partial_only: false,
+            scroll_shift,
+            dirty_spans,
+            dirty_y0: dy0,
+            dirty_y1: dy1,
         }
     }
     #[cfg(windows)]
-    pub(super) fn from_shm(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_shm_damage(
         lease: ShmLease,
         w: u32,
         h: u32,
         seq: u64,
+        base_seq: u64,
+        partial_only: bool,
+        scroll_shift: Option<ferrum_platform::GpuScrollShift>,
+        dirty_spans: Vec<(u32, u32)>,
         dirty_y0: u32,
         dirty_y1: u32,
     ) -> Self {
@@ -144,6 +192,10 @@ impl Frame {
             w,
             h,
             seq,
+            base_seq,
+            partial_only,
+            scroll_shift,
+            dirty_spans,
             dirty_y0: dirty_y0.min(h),
             dirty_y1: dirty_y1.min(h),
         }
@@ -248,6 +300,77 @@ impl Frame {
         }
         Some((y as u32, (y + h) as u32))
     }
+    /// Applies an incremental scroll-shift + dirty row spans from `self` (`(w, h) == (vp.w, vp.h)`)
+    /// directly onto `dst` at `vp`.
+    fn apply_incremental(&self, dst: &mut Painter, vp: Rect) -> bool {
+        let (x, y) = (vp.x.round() as usize, vp.y.round() as usize);
+        let (w, h) = (vp.width.round() as usize, vp.height.round() as usize);
+        let stride = dst.width as usize;
+        if (self.w as usize, self.h as usize) != (w, h)
+            || w == 0
+            || h == 0
+            || x.saturating_add(w) > stride
+            || y.saturating_add(h) > dst.height as usize
+        {
+            return false;
+        }
+        let src_pixels = self.pixels_slice();
+        if src_pixels.len() < w.saturating_mul(h) {
+            return false;
+        }
+        if let Some(sh) = self.scroll_shift {
+            let rx = (sh.rect.x as usize).min(w);
+            let ry = (sh.rect.y as usize).min(h);
+            let rw = (sh.rect.width as usize).min(w - rx);
+            let rh = (sh.rect.height as usize).min(h - ry);
+            if rw > 0 && rh > 0 && sh.dy != 0 {
+                dst.scroll_rect_y(x + rx, y + ry, rw, rh, sh.dy as isize);
+            }
+        }
+        for &(r0, r1) in &self.dirty_spans {
+            let row0 = (r0 as usize).min(h);
+            let row1 = (r1 as usize).min(h);
+            if row1 > row0 {
+                let dst_slice = &mut dst.pixels[(y + row0) * stride..(y + row1) * stride];
+                let src_slice = &src_pixels[row0 * w..row1 * w];
+                for (src, row) in src_slice
+                    .chunks_exact(w)
+                    .zip(dst_slice.chunks_exact_mut(stride))
+                {
+                    row[x..x + w].copy_from_slice(src);
+                }
+            }
+        }
+        true
+    }
+}
+
+pub(crate) struct ViewportDamageResult {
+    pub new_seq: Option<u64>,
+    pub gpu_shift: Option<ferrum_platform::GpuScrollShift>,
+    pub dirty_boxes: Vec<ferrum_platform::PixelBox>,
+}
+
+fn coalesce_row_spans(mut spans: Vec<(u32, u32)>, max_h: u32) -> Vec<(u32, u32)> {
+    spans.retain(|&(a, b)| b > a && a < max_h);
+    for s in &mut spans {
+        s.1 = s.1.min(max_h);
+    }
+    if spans.len() <= 1 {
+        return spans;
+    }
+    spans.sort_unstable_by_key(|s| s.0);
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+    for (y0, y1) in spans {
+        if let Some(last) = out.last_mut()
+            && y0 <= last.1.saturating_add(4)
+        {
+            last.1 = last.1.max(y1);
+        } else {
+            out.push((y0, y1));
+        }
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -507,11 +630,13 @@ struct Work {
     video_gaps: Vec<(u64, u64, u64)>,
     version: u64,
     serial: u64,
+    force_full_paint: bool,
 }
 #[derive(Default)]
 struct Output {
     status: Option<Status>,
     frame: Option<Frame>,
+    deltas: VecDeque<Frame>,
     video: Option<Option<VideoLayer>>,
     icon: Option<Option<RgbaImage>>,
     pointer: Option<Cursor>,
@@ -522,6 +647,7 @@ struct Output {
 }
 struct State {
     tick: bool,
+    force_full_paint: bool,
     closed: bool,
     failed: bool,
     #[cfg(windows)]
@@ -591,6 +717,7 @@ impl Pipe {
             ui_wake,
             state: Mutex::new(State {
                 tick: false,
+                force_full_paint: false,
                 closed: false,
                 failed: false,
                 #[cfg(windows)]
@@ -632,6 +759,7 @@ impl Pipe {
             return None;
         }
         state.tick = false;
+        let force_full_paint = std::mem::take(&mut state.force_full_paint);
         let input = std::mem::take(&mut state.input);
         self.interrupt.clear_yield();
         Some(Work {
@@ -640,6 +768,7 @@ impl Pipe {
             video_gaps: std::mem::take(&mut state.video_gaps),
             version: self.interrupt.version(),
             serial: state.serial,
+            force_full_paint,
         })
     }
     #[cfg(windows)]
@@ -664,6 +793,7 @@ impl Pipe {
         while !state.closed
             && state.next_document.is_none()
             && !state.tick
+            && !state.force_full_paint
             && state.input.is_empty()
             && state.shm_releases.is_empty()
             && state.request_video_shm_bytes == 0
@@ -675,7 +805,7 @@ impl Pipe {
         }
         let shm_releases = std::mem::take(&mut state.shm_releases);
         let request_video_shm_bytes = std::mem::take(&mut state.request_video_shm_bytes);
-        let work = if state.tick || !state.input.is_empty() {
+        let work = if state.tick || state.force_full_paint || !state.input.is_empty() {
             state.tick = false;
             Some(Work {
                 view: state.view,
@@ -683,6 +813,7 @@ impl Pipe {
                 video_gaps: std::mem::take(&mut state.video_gaps),
                 version: self.interrupt.version(),
                 serial: state.serial,
+                force_full_paint: std::mem::take(&mut state.force_full_paint),
             })
         } else {
             None
@@ -719,6 +850,8 @@ pub(super) struct Client {
     thread: Option<JoinHandle<()>>,
     retry_width: std::cell::Cell<f32>,
     frame: Option<Frame>,
+    pending_deltas: VecDeque<Frame>,
+    committed_seq: Option<u64>,
     video: Option<PresentedVideo>,
     video_dirty: bool,
     pending_dirty_rows: Option<(u32, u32)>,
@@ -735,12 +868,13 @@ pub(super) struct Client {
     pub(super) has_csp: bool,
     pub(super) selected: bool,
     pub(super) pointer_captured: bool,
-    busy: bool,
-    image_anim_deadline: Option<(Instant, bool)>,
+    busy: std::cell::Cell<bool>,
+    image_anim_deadline: std::cell::Cell<Option<(Instant, bool)>>,
     suppress_fullscreen: u64,
     suppress_console: u64,
+    pending_scroll_serial: std::cell::Cell<u64>,
     ack: u64,
-    last_tick: Instant,
+    last_tick: std::cell::Cell<Instant>,
     opened: VecDeque<(Url, bool)>,
 }
 impl Drop for Client {
@@ -755,11 +889,21 @@ impl Client {
         if state.closed {
             return;
         }
-        let urgent_scroll = matches!(input, Input::Wheel(..) | Input::Scroll(..));
+        let is_scroll_pos = matches!(input, Input::Scroll(..));
+        let urgent_scroll = is_scroll_pos || matches!(input, Input::Wheel(..));
         state.enqueue(input);
         state.serial = state.serial.wrapping_add(1);
+        if is_scroll_pos {
+            self.pending_scroll_serial.set(state.serial);
+        }
         if urgent_scroll {
+            let now = Instant::now();
             self.pipe.interrupt.request_yield();
+            self.busy.set(true);
+            self.image_anim_deadline.set(None);
+            self.last_tick
+                .set(now.checked_sub(Duration::from_secs(1)).unwrap_or(now));
+            state.tick = true;
         }
         self.pipe.wake.notify_one();
     }
@@ -786,10 +930,13 @@ impl Client {
         self.pointer = None;
         self.video = None;
         self.video_dirty = false;
+        self.pending_deltas.clear();
+        self.committed_seq = None;
         self.pending_dirty_rows = None;
         self.suppress_console = 0;
-        self.busy = true;
-        self.image_anim_deadline = None;
+        self.pending_scroll_serial.set(0);
+        self.busy.set(true);
+        self.image_anim_deadline.set(None);
     }
     pub(super) fn clear_console(&mut self) {
         self.inspector.console.clear();
@@ -825,8 +972,8 @@ impl Client {
             old_out
         };
         drop(old_output);
-        self.busy = true;
-        self.image_anim_deadline = None;
+        self.busy.set(true);
+        self.image_anim_deadline.set(None);
     }
     fn leave(&mut self) {
         let mut state = self.pipe.lock();
@@ -972,6 +1119,328 @@ impl Client {
             full_span
         }
     }
+    fn request_full_repaint(&self) {
+        let mut state = self.pipe.lock();
+        if !state.closed {
+            state.force_full_paint = true;
+            state.tick = true;
+            self.pipe.wake.notify_one();
+        }
+    }
+    fn recycle_frame(&self, frame: Frame) {
+        let (seq, w, h) = (frame.seq, frame.w, frame.h);
+        if let Some(pixels) = frame.into_owned_pixels() {
+            let mut state = self.pipe.lock();
+            state.spare_meta = (seq, w, h);
+            state.spare = pixels;
+        }
+    }
+    pub(super) fn preserve_presented_viewport(
+        &mut self,
+        painter: &Painter,
+        vp_px: (u32, u32, u32, u32),
+        seq: u64,
+    ) {
+        if self
+            .frame
+            .as_ref()
+            .is_some_and(|f| !f.partial_only && f.seq >= seq && (f.w, f.h) == (vp_px.2, vp_px.3))
+        {
+            self.committed_seq = Some(seq);
+            return;
+        }
+        let (vx, vy, vw, vh) = (
+            vp_px.0 as usize,
+            vp_px.1 as usize,
+            vp_px.2 as usize,
+            vp_px.3 as usize,
+        );
+        let stride = painter.width as usize;
+        if vw == 0
+            || vh == 0
+            || vx.saturating_add(vw) > stride
+            || vy.saturating_add(vh) > painter.height as usize
+        {
+            return;
+        }
+        let mut snap = Vec::with_capacity(vw * vh);
+        for row in vy..vy + vh {
+            let s = row * stride + vx;
+            snap.extend_from_slice(&painter.pixels[s..s + vw]);
+        }
+        if let Some(old) = self.frame.replace(Frame::from_owned(vp_px.2, vp_px.3, snap, seq)) {
+            self.recycle_frame(old);
+        }
+        self.committed_seq = Some(seq);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_viewport_damage(
+        &mut self,
+        dst: &mut Painter,
+        fonts: &mut FontSystem,
+        vp: Rect,
+        caret: bool,
+        dark: bool,
+        reduced_motion: bool,
+        lang: crate::i18n::Language,
+        cached_vp_seq: Option<u64>,
+    ) -> ViewportDamageResult {
+        let vp_x = vp.x.round().max(0.0) as u32;
+        let vp_y = vp.y.round().max(0.0) as u32;
+        let vp_w = vp.width.round().max(1.0) as u32;
+        let vp_h = vp.height.round().max(1.0) as u32;
+        let full_box = ferrum_platform::PixelBox {
+            x: vp_x,
+            y: vp_y,
+            width: vp_w,
+            height: vp_h,
+        };
+        if self.thread.is_none() {
+            self.committed_seq = None;
+            let _ = self.paint_dirty(dst, fonts, vp, caret, dark, reduced_motion, lang, None);
+            return ViewportDamageResult {
+                new_seq: None,
+                gpu_shift: None,
+                dirty_boxes: vec![full_box],
+            };
+        }
+        self.configure(|view| {
+            view.w = vp_w;
+            view.h = vp_h;
+            view.caret = caret;
+            view.dark = dark;
+            view.reduced_motion = reduced_motion;
+            view.lang = lang;
+        });
+
+        let mut cur_seq = cached_vp_seq.filter(|&s| self.committed_seq == Some(s));
+        // 1. If a newer full frame arrived (or we lack a cached viewport in `dst`),
+        //    present the full frame first.
+        let newer_full = self
+            .frame
+            .as_ref()
+            .is_some_and(|f| cur_seq.is_none_or(|s| f.seq > s));
+        let mut did_full = false;
+        if newer_full || cur_seq.is_none() {
+            if let Some(frame) = self.frame.as_ref() {
+                if cur_seq.is_some_and(|s| frame.base_seq == s && frame.seq > s)
+                    && (frame.w, frame.h) == (vp_w, vp_h)
+                    && frame.apply_incremental(dst, vp)
+                {
+                    let frame_seq = frame.seq;
+                    let shift_win = frame.scroll_shift.map(|mut sh| {
+                        sh.rect.x = sh.rect.x.saturating_add(vp_x);
+                        sh.rect.y = sh.rect.y.saturating_add(vp_y);
+                        sh
+                    });
+                    let mut boxes = Vec::with_capacity(frame.dirty_spans.len());
+                    for &(r0, r1) in &frame.dirty_spans {
+                        if r1 > r0 {
+                            boxes.push(ferrum_platform::PixelBox {
+                                x: vp_x,
+                                y: vp_y.saturating_add(r0),
+                                width: vp_w,
+                                height: r1 - r0,
+                            });
+                        }
+                    }
+                    if let Some(old) = self.frame.take() {
+                        self.recycle_frame(old);
+                    }
+                    cur_seq = Some(frame_seq);
+                    while self.pending_deltas.front().is_some_and(|d| d.seq <= frame_seq) {
+                        if let Some(old) = self.pending_deltas.pop_front() {
+                            self.recycle_frame(old);
+                        }
+                    }
+                    if self.pending_deltas.is_empty() {
+                        self.committed_seq = cur_seq;
+                        return ViewportDamageResult {
+                            new_seq: cur_seq,
+                            gpu_shift: shift_win,
+                            dirty_boxes: boxes,
+                        };
+                    }
+                    did_full = true;
+                } else if frame.present_dirty(dst, vp, None).is_some() {
+                    let exact_dims = (frame.w, frame.h) == (vp_w, vp_h);
+                    cur_seq = exact_dims.then_some(frame.seq);
+                    if exact_dims && let Some(old) = self.frame.take() {
+                        self.recycle_frame(old);
+                    }
+                    did_full = true;
+                }
+            }
+        }
+
+        // Discard any deltas older than or equal to `cur_seq`.
+        if let Some(s) = cur_seq {
+            while self.pending_deltas.front().is_some_and(|d| d.seq <= s) {
+                if let Some(old) = self.pending_deltas.pop_front() {
+                    self.recycle_frame(old);
+                }
+            }
+        }
+
+        // 2. Drain matching incremental delta chain `cur_seq -> d.seq`!
+        if let Some(mut s) = cur_seq {
+            if self.pending_deltas.is_empty() {
+                self.committed_seq = Some(s);
+                if !did_full {
+                    // Viewport pixels already match the latest committed frame!
+                    return ViewportDamageResult {
+                        new_seq: Some(s),
+                        gpu_shift: None,
+                        dirty_boxes: Vec::new(),
+                    };
+                }
+                return ViewportDamageResult {
+                    new_seq: Some(s),
+                    gpu_shift: None,
+                    dirty_boxes: vec![full_box],
+                };
+            }
+
+            let mut applied_any = false;
+            let mut combined_shift: Option<ferrum_platform::GpuScrollShift> = None;
+            let mut combined_spans: Vec<(u32, u32)> = Vec::new();
+            let mut collapse_full_upload = did_full;
+
+            while self
+                .pending_deltas
+                .front()
+                .is_some_and(|d| d.base_seq == s && (d.w, d.h) == (vp_w, vp_h))
+            {
+                let d = self.pending_deltas.pop_front().unwrap();
+                if !d.apply_incremental(dst, vp) {
+                    self.recycle_frame(d);
+                    collapse_full_upload = true;
+                    break;
+                }
+                let step_shift = d.scroll_shift.filter(|sh| sh.dy != 0).map(|mut sh| {
+                    sh.rect.x = sh.rect.x.saturating_add(vp_x);
+                    sh.rect.y = sh.rect.y.saturating_add(vp_y);
+                    sh
+                });
+                if !collapse_full_upload {
+                    if !applied_any {
+                        combined_shift = step_shift;
+                        combined_spans.extend_from_slice(&d.dirty_spans);
+                    } else {
+                        match (combined_shift, step_shift) {
+                            (_, None) => {
+                                combined_spans.extend_from_slice(&d.dirty_spans);
+                            }
+                            (Some(prev_sh), Some(cur_sh))
+                                if prev_sh.rect == cur_sh.rect
+                                    && (prev_sh.dy + cur_sh.dy).unsigned_abs()
+                                        < prev_sh.rect.height =>
+                            {
+                                // Shift prior dirty spans by `-cur_sh.dy` (`dy > 0` moves content UP).
+                                let mut shifted_prev = Vec::with_capacity(
+                                    combined_spans.len() + d.dirty_spans.len(),
+                                );
+                                for (r0, r1) in combined_spans.drain(..) {
+                                    let nr0 = (r0 as i32 - cur_sh.dy).clamp(0, vp_h as i32) as u32;
+                                    let nr1 = (r1 as i32 - cur_sh.dy).clamp(0, vp_h as i32) as u32;
+                                    if nr1 > nr0 {
+                                        shifted_prev.push((nr0, nr1));
+                                    }
+                                }
+                                shifted_prev.extend_from_slice(&d.dirty_spans);
+                                combined_spans = shifted_prev;
+                                combined_shift = Some(ferrum_platform::GpuScrollShift {
+                                    rect: prev_sh.rect,
+                                    dy: prev_sh.dy + cur_sh.dy,
+                                });
+                            }
+                            _ => {
+                                collapse_full_upload = true;
+                            }
+                        }
+                    }
+                }
+                s = d.seq;
+                applied_any = true;
+                self.recycle_frame(d);
+            }
+
+            // Release any superseded SHM base frame lease so all 3 SHM slots stay free!
+            if applied_any
+                && self
+                    .frame
+                    .as_ref()
+                    .is_some_and(|f| f.seq < s && matches!(f.pixels, FramePixels::Shm(_)))
+                && let Some(old) = self.frame.take()
+            {
+                self.recycle_frame(old);
+            }
+
+            // If remaining deltas have a broken sequence gap, clear them and ask for a fresh full frame.
+            if !self.pending_deltas.is_empty() {
+                while let Some(stale) = self.pending_deltas.pop_front() {
+                    self.recycle_frame(stale);
+                }
+                self.request_full_repaint();
+            }
+
+            if applied_any {
+                self.committed_seq = Some(s);
+                if collapse_full_upload {
+                    return ViewportDamageResult {
+                        new_seq: Some(s),
+                        gpu_shift: None,
+                        dirty_boxes: vec![full_box],
+                    };
+                }
+                let spans = coalesce_row_spans(combined_spans, vp_h);
+                let dirty_boxes = spans
+                    .into_iter()
+                    .map(|(r0, r1)| ferrum_platform::PixelBox {
+                        x: vp_x,
+                        y: vp_y.saturating_add(r0),
+                        width: vp_w,
+                        height: r1 - r0,
+                    })
+                    .collect();
+                return ViewportDamageResult {
+                    new_seq: Some(s),
+                    gpu_shift: combined_shift,
+                    dirty_boxes,
+                };
+            }
+        }
+
+        // 3. No cached viewport seq matched (e.g. initial load or resize while deltas were in-flight).
+        if !self.pending_deltas.is_empty() {
+            while let Some(stale) = self.pending_deltas.pop_front() {
+                self.recycle_frame(stale);
+            }
+            self.request_full_repaint();
+        }
+        if !did_full {
+            if self
+                .frame
+                .as_ref()
+                .and_then(|f| f.present_dirty(dst, vp, None))
+                .is_none()
+            {
+                dst.fill_rect(
+                    vp.x,
+                    vp.y,
+                    vp.width,
+                    vp.height,
+                    if dark { [16, 17, 20, 255] } else { [241, 242, 245, 255] },
+                );
+            }
+        }
+        self.committed_seq = cur_seq;
+        ViewportDamageResult {
+            new_seq: cur_seq,
+            gpu_shift: None,
+            dirty_boxes: vec![full_box],
+        }
+    }
     pub(super) fn pointer(&self, x: f32, y: f32) -> Option<CursorIcon> {
         self.pointer
             .as_ref()
@@ -1015,8 +1484,9 @@ impl Client {
             self.pipe.stop();
             let crashed = self.thread.take().unwrap().join().is_err() || self.pipe.lock().failed;
             tab.pending_requests = 0;
-            self.busy = false;
-            self.image_anim_deadline = None;
+            self.busy.set(false);
+            self.image_anim_deadline.set(None);
+            self.pending_scroll_serial.set(0);
             self.top_layer = None;
             if crashed {
                 let old_out = std::mem::take(&mut self.pipe.lock().output);
@@ -1039,6 +1509,8 @@ impl Client {
                 tab.favicon = None;
                 tab.hovered_link = None;
                 self.frame = None;
+                self.pending_deltas.clear();
+                self.committed_seq = None;
                 self.video = None;
                 self.video_dirty = false;
                 self.pending_dirty_rows = None;
@@ -1051,36 +1523,48 @@ impl Client {
         }
         let (mut out, video_visible) = {
             let mut state = self.pipe.lock();
+            let out = std::mem::take(&mut state.output);
+            let now = Instant::now();
+            if let Some(st) = out.status.as_ref() {
+                self.busy.set(st.busy);
+                self.image_anim_deadline.set(if st.busy {
+                    st.image_anim_delay_ms
+                        .map(|ms| (now + Duration::from_millis(ms as u64), false))
+                } else {
+                    None
+                });
+            }
             if !state.closed {
-                let now = Instant::now();
-                if !tab.is_loading()
+                let eff_loading = out.status.as_ref().map_or(tab.is_loading(), |s| s.loading);
+                if !eff_loading
                     && state.view.visible
-                    && self.busy
-                    && let Some((deadline, dispatched)) = &mut self.image_anim_deadline
+                    && self.busy.get()
+                    && let Some((deadline, mut dispatched)) = self.image_anim_deadline.get()
                 {
-                    if !*dispatched && now >= *deadline {
+                    if !dispatched && now >= deadline {
                         state.tick = true;
-                        self.last_tick = now;
-                        *dispatched = true;
+                        self.last_tick.set(now);
+                        dispatched = true;
+                        self.image_anim_deadline.set(Some((deadline, dispatched)));
                         self.pipe.wake.notify_one();
-                    } else if *dispatched
+                    } else if dispatched
                         && let Some(next) =
-                            advance_tick(self.last_tick, now, Duration::from_millis(100))
+                            advance_tick(self.last_tick.get(), now, Duration::from_millis(100))
                     {
                         state.tick = true;
-                        self.last_tick = next;
+                        self.last_tick.set(next);
                         self.pipe.wake.notify_one();
                     }
                 } else {
-                    let interval = tick_interval(tab.is_loading(), self.busy, state.view.visible);
-                    if let Some(next) = advance_tick(self.last_tick, now, interval) {
+                    let interval = tick_interval(eff_loading, self.busy.get(), state.view.visible);
+                    if let Some(next) = advance_tick(self.last_tick.get(), now, interval) {
                         state.tick = true;
-                        self.last_tick = next;
+                        self.last_tick.set(next);
                         self.pipe.wake.notify_one();
                     }
                 }
             }
-            (std::mem::take(&mut state.output), state.view.visible && state.view.gpu_video)
+            (out, state.view.visible && state.view.gpu_video)
         };
         self.ack = self.ack.max(out.ack);
         self.opened.append(&mut out.opened);
@@ -1104,10 +1588,17 @@ impl Client {
                 || tab.active_match != status.active_match;
             if navigated {
                 self.pointer = None;
-                self.frame = None;
+                if let Some(old) = self.frame.take() {
+                    self.recycle_frame(old);
+                }
+                while let Some(old) = self.pending_deltas.pop_front() {
+                    self.recycle_frame(old);
+                }
+                self.committed_seq = None;
                 self.video = None;
                 self.video_dirty = false;
                 self.pending_dirty_rows = None;
+                self.pending_scroll_serial.set(0);
                 tab.favicon = None;
                 self.inspector = Inspector::default();
             }
@@ -1121,18 +1612,14 @@ impl Client {
             tab.pending_requests = usize::from(status.loading);
             tab.interaction.focused = status.focused.map(NodeId);
             tab.hovered_link = status.link;
-            (tab.scroll_x, tab.scroll_y) = status.scroll;
+            if navigated || self.ack >= self.pending_scroll_serial.get() {
+                (tab.scroll_x, tab.scroll_y) = status.scroll;
+            } else {
+                tab.scroll_x = status.scroll.0;
+            }
             tab.zoom = status.zoom;
             tab.active_match = status.active_match;
             self.height = status.height;
-            self.busy = status.busy;
-            self.image_anim_deadline = if status.busy {
-                status
-                    .image_anim_delay_ms
-                    .map(|ms| (Instant::now() + Duration::from_millis(ms as u64), false))
-            } else {
-                None
-            };
             self.has_csp = status.has_csp;
             self.selected = status.selected;
             self.pointer_captured = status.pointer_captured;
@@ -1164,7 +1651,12 @@ impl Client {
             tab.needs_repaint = true;
         }
         if let Some(frame) = out.frame {
-            let new_dirty = (frame.dirty_y0, frame.dirty_y1);
+            let frame_seq = frame.seq;
+            let new_dirty = if frame.scroll_shift.is_some() {
+                (0, frame.h)
+            } else {
+                (frame.dirty_y0, frame.dirty_y1)
+            };
             let same_dims = self
                 .frame
                 .as_ref()
@@ -1178,12 +1670,42 @@ impl Client {
                 Some((0, frame.h))
             };
             if let Some(old) = self.frame.replace(frame) {
-                let (seq, w, h) = (old.seq, old.w, old.h);
-                if let Some(pixels) = old.into_owned_pixels() {
-                    let mut state = self.pipe.lock();
-                    state.spare_meta = (seq, w, h);
-                    state.spare = pixels;
+                self.recycle_frame(old);
+            }
+            while self.pending_deltas.front().is_some_and(|d| d.seq <= frame_seq) {
+                if let Some(old) = self.pending_deltas.pop_front() {
+                    self.recycle_frame(old);
                 }
+            }
+            for d in out.deltas.drain(..) {
+                if d.seq > frame_seq {
+                    if d.scroll_shift.is_some() {
+                        self.pending_dirty_rows = Some((0, d.h));
+                    } else {
+                        let dr = (d.dirty_y0, d.dirty_y1);
+                        self.pending_dirty_rows = match self.pending_dirty_rows {
+                            Some((a, b)) => Some((a.min(dr.0), b.max(dr.1))),
+                            None => Some(dr),
+                        };
+                    }
+                    self.pending_deltas.push_back(d);
+                } else {
+                    self.recycle_frame(d);
+                }
+            }
+            tab.needs_repaint = true;
+        } else if !out.deltas.is_empty() {
+            for d in out.deltas.drain(..) {
+                if d.scroll_shift.is_some() {
+                    self.pending_dirty_rows = Some((0, d.h));
+                } else {
+                    let dr = (d.dirty_y0, d.dirty_y1);
+                    self.pending_dirty_rows = match self.pending_dirty_rows {
+                        Some((a, b)) => Some((a.min(dr.0), b.max(dr.1))),
+                        None => Some(dr),
+                    };
+                }
+                self.pending_deltas.push_back(d);
             }
             tab.needs_repaint = true;
         }
@@ -1213,10 +1735,12 @@ impl Client {
     fn active(&self) -> bool {
         let state = self.pipe.lock();
         !state.closed
-            && (self.busy && state.view.visible
+            && (self.busy.get() && state.view.visible
                 || self.ack < state.serial
                 || self.video_dirty
+                || !self.pending_deltas.is_empty()
                 || state.output.frame.is_some()
+                || !state.output.deltas.is_empty()
                 || state.output.video.is_some()
                 || state.output.context.is_some()
                 || !state.output.opened.is_empty())
@@ -1264,7 +1788,7 @@ fn tick_interval(loading: bool, busy: bool, visible: bool) -> Duration {
     if loading {
         Duration::from_millis(12)
     } else if busy && visible {
-        Duration::from_nanos(1_000_000_000 / 60)
+        ferrum_platform::frame_interval()
     } else if busy || visible {
         Duration::from_millis(100)
     } else {
@@ -1363,6 +1887,8 @@ struct Renderer {
     #[cfg(windows)]
     video_target: Option<(u64, Rect, Rect)>,
     last_scroll_input: Option<Instant>,
+    next_frame_seq: u64,
+    last_committed_buf: Option<(usize, u64, u32, u32, u64)>,
 }
 impl Renderer {
     fn new(
@@ -1407,6 +1933,8 @@ impl Renderer {
             #[cfg(windows)]
             video_target: None,
             last_scroll_input: None,
+            next_frame_seq: 1,
+            last_committed_buf: None,
         }
     }
     fn attach_media_waker(&mut self) {
@@ -1447,11 +1975,28 @@ impl Renderer {
             video_gaps,
             version,
             serial,
+            force_full_paint,
         } = work;
+        if force_full_paint {
+            self.tab.retained_scroll_bufs.clear();
+            self.tab.needs_repaint = true;
+        }
         let mut has_scroll_input = input
             .iter()
             .any(|ev| matches!(ev, Input::Wheel(..) | Input::Scroll(..)));
-        let has_task_input = input.iter().any(|ev| matches!(ev, Input::Task(..)));
+        let has_non_scroll_task = input.iter().any(|ev| match ev {
+            Input::Task(Command::ScrollBy(..)) => false,
+            Input::Task(Command::KeyDown(
+                Key::Down | Key::Up | Key::PageDown | Key::PageUp | Key::Space | Key::Home | Key::End,
+                _,
+                _,
+                mods,
+                _,
+            )) if !mods.ctrl && !mods.alt => false,
+            Input::Task(..) => true,
+            _ => false,
+        });
+        let pre_scroll = (self.tab.scroll_x, self.tab.scroll_y);
         let changed = self.last.is_none_or(|prev| {
             let mut a = prev;
             let mut b = view;
@@ -1499,6 +2044,9 @@ impl Renderer {
                 tab.needs_repaint = true;
             }
         }
+        if has_scroll_input {
+            tab.note_active_scroll_gesture(Duration::from_millis(120));
+        }
         for command in input {
             if version != self.pipe.interrupt.version() {
                 return;
@@ -1542,7 +2090,10 @@ impl Renderer {
         if version != self.pipe.interrupt.version() {
             return;
         }
-        if !has_task_input && tab.advance_smooth_scroll(std::time::Instant::now()) {
+        if (tab.scroll_x, tab.scroll_y) != pre_scroll && !has_non_scroll_task {
+            has_scroll_input = true;
+        }
+        if !has_non_scroll_task && tab.advance_smooth_scroll(std::time::Instant::now()) {
             has_scroll_input = true;
         }
         if has_scroll_input {
@@ -1552,7 +2103,7 @@ impl Renderer {
         // (CSS/WAAPI animations, budgeted rAF, IntersectionObserver/ResizeObserver,
         // and playing media) while deferring heavy setTimeout/idle hydration work;
         // non-transient input commands (clicks, keys, navigation) still run the full tick.
-        let scroll_gesture = !has_task_input
+        let scroll_gesture = !has_non_scroll_task
             && (has_scroll_input
                 || self
                     .last_scroll_input
@@ -1714,23 +2265,47 @@ impl Renderer {
                         self.last_paint_sig = sig;
                         self.clean_bufs.push((final_ptr, None));
                     }
-                    let (dirty_y0, dirty_y1) = if did_partial
+                    let seq = self.next_frame_seq;
+                    self.next_frame_seq = self.next_frame_seq.wrapping_add(1).max(1);
+                    let is_inc = !force_full_paint
+                        && !did_partial
+                        && tab.last_paint_damage.incremental
+                        && spare_ptr == Some(final_ptr)
+                        && self.last_committed_buf.is_some_and(|(p, _, pw, ph, pgen)| {
+                            p == final_ptr
+                                && pw == view.w
+                                && ph == view.h
+                                && pgen == tab.nav_generation
+                        });
+                    let base_seq = if is_inc {
+                        self.last_committed_buf.map_or(0, |(_, prev_seq, ..)| prev_seq)
+                    } else {
+                        0
+                    };
+                    let (scroll_shift, dirty_spans) = if base_seq > 0 {
+                        (
+                            tab.last_paint_damage.scroll_shift,
+                            tab.last_paint_damage.dirty_spans.clone(),
+                        )
+                    } else if did_partial
                         && let Some(dr) = partial_dirty
                     {
-                        (
-                            (dr.y.floor().max(0.0) as u32).min(view.h),
-                            ((dr.y + dr.height).ceil().max(0.0) as u32).min(view.h),
-                        )
+                        let y0 = (dr.y.floor().max(0.0) as u32).min(view.h);
+                        let y1 = ((dr.y + dr.height).ceil().max(0.0) as u32).min(view.h);
+                        (None, vec![(y0, y1)])
                     } else {
-                        (0, view.h)
+                        (None, vec![(0, view.h)])
                     };
-                    frame = Some(Frame::from_owned_dirty(
+                    self.last_committed_buf =
+                        Some((final_ptr, seq, view.w, view.h, tab.nav_generation));
+                    frame = Some(Frame::from_owned_damage(
                         view.w,
                         view.h,
                         std::mem::take(&mut painter.pixels),
-                        0,
-                        dirty_y0,
-                        dirty_y1,
+                        seq,
+                        base_seq,
+                        scroll_shift,
+                        dirty_spans,
                     ));
 
                     // Re-query overlay after `paint_ex` (which runs `ensure_layout` on first paint).
@@ -1816,10 +2391,12 @@ impl Renderer {
             out.ack = serial;
             if old.0 != tab.nav_generation {
                 out.frame = None;
+                out.deltas.clear();
                 out.video = Some(None);
                 out.pointer = None;
                 out.context = None;
                 out.inspector = None;
+                self.last_committed_buf = None;
                 self.last_overlay_geom = None;
                 self.last_overlay_serial = None;
                 self.had_video_overlay = false;
@@ -1865,7 +2442,10 @@ impl Renderer {
                     state.spare = pixels;
                 }
             }
-            if tab.deferred_tick_work {
+            // Never self-wake in a 0 ms loop while `scroll_gesture` is active and
+            // `tick_input` deferred a timer: let the host's frame cadence drive
+            // smooth-scroll steps cleanly and drain due timers once scrolling settles.
+            if tab.deferred_tick_work && !scroll_gesture {
                 state.tick = true;
                 self.pipe.wake.notify_one();
             }
@@ -1928,6 +2508,8 @@ impl Tab {
             thread: task.ok(),
             retry_width: std::cell::Cell::new(171.),
             frame: None,
+            pending_deltas: VecDeque::new(),
+            committed_seq: None,
             video: None,
             video_dirty: false,
             pending_dirty_rows: None,
@@ -1944,12 +2526,13 @@ impl Tab {
             has_csp: false,
             selected: false,
             pointer_captured: false,
-            busy: started,
-            image_anim_deadline: None,
+            busy: std::cell::Cell::new(started),
+            image_anim_deadline: std::cell::Cell::new(None),
             ack: 0,
-            last_tick: Instant::now(),
+            last_tick: std::cell::Cell::new(Instant::now()),
             suppress_fullscreen: 0,
             suppress_console: 0,
+            pending_scroll_serial: std::cell::Cell::new(0),
             opened: VecDeque::new(),
         }));
         if started {
@@ -2005,18 +2588,28 @@ impl Tab {
             .as_mut()
             .and_then(|c| c.pending_dirty_rows.take())
     }
-    pub(crate) fn paint_viewport_dirty(
+    pub(crate) fn preserve_presented_viewport(
+        &mut self,
+        painter: &Painter,
+        vp_px: (u32, u32, u32, u32),
+        seq: u64,
+    ) {
+        if let Some(worker) = &mut self.worker {
+            worker.preserve_presented_viewport(painter, vp_px, seq);
+        }
+    }
+    pub(crate) fn paint_viewport_damage(
         &mut self,
         painter: &mut Painter,
         fonts: &mut FontSystem,
         vp: Rect,
         caret: bool,
-        dirty_rows: Option<(u32, u32)>,
-    ) -> (u32, u32) {
-        if let Some(worker) = &self.worker {
+        cached_vp_seq: Option<u64>,
+    ) -> ViewportDamageResult {
+        if let Some(worker) = &mut self.worker {
             self.viewport_w = vp.width;
             self.viewport_h = vp.height;
-            worker.paint_dirty(
+            worker.paint_viewport_damage(
                 painter,
                 fonts,
                 vp,
@@ -2024,14 +2617,54 @@ impl Tab {
                 self.dark_mode,
                 self.reduced_motion,
                 self.language,
-                dirty_rows,
+                cached_vp_seq,
             )
         } else {
+            let vp_x = vp.x.round().max(0.0) as u32;
+            let vp_y = vp.y.round().max(0.0) as u32;
+            let vp_w = vp.width.round().max(1.0) as u32;
+            let vp_h = vp.height.round().max(1.0) as u32;
+            if cached_vp_seq.is_none() {
+                self.retained_scroll_bufs.clear();
+            }
             self.paint(painter, fonts, vp, caret);
-            (
-                vp.y.round().max(0.0) as u32,
-                (vp.y + vp.height).round().max(0.0) as u32,
-            )
+            let next_seq = Some(cached_vp_seq.unwrap_or(0).wrapping_add(1).max(1));
+            if cached_vp_seq.is_some() && self.last_paint_damage.incremental {
+                let gpu_shift = self.last_paint_damage.scroll_shift.map(|mut sh| {
+                    sh.rect.x = sh.rect.x.saturating_add(vp_x);
+                    sh.rect.y = sh.rect.y.saturating_add(vp_y);
+                    sh
+                });
+                let dirty_boxes = self
+                    .last_paint_damage
+                    .dirty_spans
+                    .iter()
+                    .copied()
+                    .filter(|&(r0, r1)| r1 > r0)
+                    .map(|(r0, r1)| ferrum_platform::PixelBox {
+                        x: vp_x,
+                        y: vp_y.saturating_add(r0),
+                        width: vp_w,
+                        height: r1 - r0,
+                    })
+                    .collect();
+                ViewportDamageResult {
+                    new_seq: next_seq,
+                    gpu_shift,
+                    dirty_boxes,
+                }
+            } else {
+                ViewportDamageResult {
+                    new_seq: next_seq,
+                    gpu_shift: None,
+                    dirty_boxes: vec![ferrum_platform::PixelBox {
+                        x: vp_x,
+                        y: vp_y,
+                        width: vp_w,
+                        height: vp_h,
+                    }],
+                }
+            }
         }
     }
     pub(crate) fn prepare_panel(
@@ -2129,10 +2762,10 @@ impl Tab {
         }
         Some(next_tick_wait(
             self.is_loading(),
-            client.busy,
+            client.busy.get(),
             state.view.visible,
-            client.image_anim_deadline,
-            client.last_tick,
+            client.image_anim_deadline.get(),
+            client.last_tick.get(),
             now,
         ))
     }
@@ -2186,14 +2819,22 @@ impl Tab {
     }
     pub(crate) fn set_scroll_position(&mut self, y: f32) {
         self.smooth_scroll.cancel();
+        let max_sy = self.max_scroll_y();
+        let snapped = if max_sy > 0.0 && (y - max_sy).abs() <= 0.5 {
+            max_sy
+        } else if y <= 0.5 {
+            0.0
+        } else {
+            y.round()
+        };
         if let Some(c) = &self.worker {
-            c.send(Input::Scroll(y));
+            c.send(Input::Scroll(snapped));
         }
         let old_y = self.scroll_y;
-        self.scroll_y = y.clamp(0., self.max_scroll_y());
+        self.scroll_y = snapped.clamp(0., max_sy);
         let moved = (self.scroll_y - old_y).abs() > 0.1;
         if moved || self.worker.is_some() {
-            self.pointer.defer_retest(Duration::from_millis(120));
+            self.note_active_scroll_gesture(Duration::from_millis(120));
             self.video_only_nodes.clear();
             self.needs_repaint = true;
         }
@@ -2291,6 +2932,8 @@ impl Tab {
         // Never show a previous origin's frame or TLS badge under the
         // pending address. The new status and its pixels commit together.
         c.frame = None;
+        c.pending_deltas.clear();
+        c.committed_seq = None;
         c.video = None;
         c.video_dirty = false;
         c.pending_dirty_rows = None;
@@ -2344,10 +2987,10 @@ mod frame_present_tests {
     fn early_input_wakeups_do_not_miss_the_next_animation_deadline() {
         let start = Instant::now();
         let period = tick_interval(false, true, true);
-        let early = start + Duration::from_millis(14);
+        let early = start + period.mul_f64(0.84);
         assert_eq!(advance_tick(start, early, period), None);
         let remaining = period.saturating_sub(early.duration_since(start));
-        assert!(remaining > Duration::ZERO && remaining < Duration::from_millis(3));
+        assert!(remaining > Duration::ZERO && remaining < period);
         let late = start + period + Duration::from_micros(410);
         assert_eq!(advance_tick(start, late, period), Some(start + period));
         let stalled = start + Duration::from_millis(240);
@@ -2546,6 +3189,7 @@ mod frame_present_tests {
         let work = Work {
             version: 11,
             serial: 56,
+            force_full_paint: false,
             input: VecDeque::new(),
             video_gaps: vec![(7, (1 << 40) | 10, (1 << 40) | 13)],
             view: View {

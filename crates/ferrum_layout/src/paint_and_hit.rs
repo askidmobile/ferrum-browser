@@ -61,31 +61,54 @@ pub fn paint_with_sprites(
     sprites: Option<&ferrum_image::svg::SvgSprites>,
     painter: &mut Painter,
     fonts: &mut FontSystem,
-    mut params: PaintWebpageParams<'_>,
+    params: PaintWebpageParams<'_>,
     dirty_rect: Option<Rect>,
 ) {
+    match dirty_rect {
+        Some(dr) => paint_dirty_rects_with_sprites(sprites, painter, fonts, params, &[dr]),
+        None => {
+            let vp = params.viewport_rect;
+            paint_dirty_rects_with_sprites(sprites, painter, fonts, params, &[vp]);
+        }
+    }
+}
+
+/// Paints multiple disjoint/merged `dirty_rects` in a single `layout.placements(...)` pass,
+/// eliminating redundant per-rect layout placement tree walks during partial/scroll repaints.
+pub fn paint_dirty_rects_with_sprites(
+    sprites: Option<&ferrum_image::svg::SvgSprites>,
+    painter: &mut Painter,
+    fonts: &mut FontSystem,
+    mut params: PaintWebpageParams<'_>,
+    dirty_rects: &[Rect],
+) {
+    if dirty_rects.is_empty() {
+        return;
+    }
     let vp = params.viewport_rect;
-    let clip_vp = match dirty_rect {
-        Some(dr) => {
-            let x0 = vp.x.max(dr.x);
-            let y0 = vp.y.max(dr.y);
-            let x1 = (vp.x + vp.width).min(dr.x + dr.width);
-            let y1 = (vp.y + vp.height).min(dr.y + dr.height);
-            if x1 <= x0 || y1 <= y0 {
-                return;
-            }
-            Rect {
+    if vp.width <= 0.0 || vp.height <= 0.0 {
+        return;
+    }
+    let mut clips = Vec::with_capacity(dirty_rects.len());
+    for dr in dirty_rects {
+        let x0 = vp.x.max(dr.x);
+        let y0 = vp.y.max(dr.y);
+        let x1 = (vp.x + vp.width).min(dr.x + dr.width);
+        let y1 = (vp.y + vp.height).min(dr.y + dr.height);
+        if x1 > x0 && y1 > y0 {
+            clips.push(Rect {
                 x: x0,
                 y: y0,
                 width: x1 - x0,
                 height: y1 - y0,
-            }
+            });
         }
-        None => vp,
-    };
-    painter.push_clip(clip_vp.x, clip_vp.y, clip_vp.width, clip_vp.height);
+    }
+    if clips.is_empty() {
+        return;
+    }
 
-    // 1. Paint root `<html>` / `<body>` canvas background across clipped viewport
+    // 1. Resolve root `<html>` / `<body>` canvas background once across all dirty rects
     //    (CSS Backgrounds & Borders 3 §2.11.2: when `<html>` has no background,
     //    propagate `<body>`'s background to the root canvas so it sits behind
     //    negative `z-index` stacking contexts in the root!).
@@ -143,23 +166,23 @@ pub fn paint_with_sprites(
     if is_fullscreen_non_root {
         canvas_bg = [0, 0, 0, 255];
     }
-    painter.fill_rect(clip_vp.x, clip_vp.y, clip_vp.width, clip_vp.height, canvas_bg);
 
-    // 2. Paint normal, floated, inline, positioned & viewport-pinned fixed layers in CSS2.1 Appendix E stacking order
+    // 2. Compute `layout.placements(...)` ONCE for the entire frame across all dirty rects!
     let layout_ref = params.layout;
-    let mut svg = InlineSvg::new(params.doc, params.styles).with_sprites(sprites);
-
     let scale = params.zoom.max(0.1);
-    let placed = layout_ref.placements(params.scroll_x / scale, params.scroll_y / scale, params.elem_scroll_y);
-
-    // CSS Backgrounds & Borders 3 §2.11.2: if the canvas background (from
-    // `<html>` or propagated from `<body>`) includes a gradient or image, paint
-    // it onto the root canvas BEFORE the display list so `z-index: -1`
-    // descendants appear in front of it, while sizing/positioning against the
-    // root element's box geometry rather than the canvas bounds.
+    let placed = layout_ref.placements(
+        params.scroll_x / scale,
+        params.scroll_y / scale,
+        params.elem_scroll_y,
+    );
     let skip_body_bg = body_propagated_to_canvas && !is_fullscreen_non_root;
-    let skip_html_bg = !body_propagated_to_canvas && !is_fullscreen_non_root && canvas_source_st.is_some();
-    if !is_fullscreen_non_root
+    let skip_html_bg =
+        !body_propagated_to_canvas && !is_fullscreen_non_root && canvas_source_st.is_some();
+    let elem_scroll_empty = params
+        .elem_scroll_y
+        .is_none_or(|m| m.vertical().is_empty() && m.horizontal().is_none());
+
+    let canvas_bg_origin = if !is_fullscreen_non_root
         && let Some(cst) = canvas_source_st
         && (cst.background_image_url.is_some()
             || cst.background_gradient.is_some()
@@ -202,17 +225,67 @@ pub fn paint_with_sprites(
                 Default::default(),
             )
         };
-        background::paint_canvas(
+        Some((cst, origin_bounds, origin_edges))
+    } else {
+        None
+    };
+
+    for clip_vp in clips {
+        painter.push_clip(clip_vp.x, clip_vp.y, clip_vp.width, clip_vp.height);
+        painter.fill_rect(
+            clip_vp.x,
+            clip_vp.y,
+            clip_vp.width,
+            clip_vp.height,
+            canvas_bg,
+        );
+        if let Some((cst, origin_bounds, origin_edges)) = canvas_bg_origin {
+            background::paint_canvas(
+                painter,
+                &params,
+                origin_bounds,
+                origin_edges,
+                clip_vp,
+                1.0,
+                cst,
+            );
+        }
+
+        let mut svg = InlineSvg::new(params.doc, params.styles).with_sprites(sprites);
+        paint_placed_clip(
             painter,
-            &params,
-            origin_bounds,
-            origin_edges,
-            clip_vp,
-            1.0,
-            cst,
+            fonts,
+            &mut params,
+            &mut svg,
+            layout_ref,
+            &placed,
+            vp,
+            scale,
+            html_id,
+            body_id,
+            skip_body_bg,
+            skip_html_bg,
+            elem_scroll_empty,
         );
     }
-    let elem_scroll_empty = params.elem_scroll_y.is_none_or(|m| m.vertical().is_empty() && m.horizontal().is_none());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_placed_clip(
+    painter: &mut Painter,
+    fonts: &mut FontSystem,
+    params: &mut PaintWebpageParams<'_>,
+    svg: &mut InlineSvg<'_>,
+    layout_ref: &LayoutTree,
+    placed: &PlacedView<'_>,
+    vp: Rect,
+    scale: f32,
+    html_id: Option<NodeId>,
+    body_id: Option<NodeId>,
+    skip_body_bg: bool,
+    skip_html_bg: bool,
+    elem_scroll_empty: bool,
+) {
     let base_clip = painter.current_clip();
     let mut layers = crate::effects::Layers::default();
     let mut skip_until = 0;
@@ -475,8 +548,8 @@ pub fn paint_with_sprites(
         paint_node_pass(
             painter,
             fonts,
-            &mut params,
-            &mut svg,
+            params,
+            svg,
             &place,
             step.phase,
             image_transform,
@@ -691,7 +764,7 @@ fn paint_node_pass(
                 (img.height as f32) * z
             };
             if cw > 0.5 && ch > 0.5 {
-                painter.draw_image(cx, cy, cw, ch, radii, img.for_display(cw, ch), opacity);
+                painter.draw_image_resource(cx, cy, cw, ch, radii, img, opacity);
             }
         }
 
@@ -1024,7 +1097,7 @@ fn paint_replaced_element(
         "object" => {
             let data = el.get_attr("data").unwrap_or("");
             if let Some(img) = params.images.get(data) {
-                painter.draw_image(cx, cy, cw, ch, radii, img.for_display(cw, ch), opacity);
+                painter.draw_image_resource(cx, cy, cw, ch, radii, img, opacity);
             }
         }
         "img" => {
@@ -1035,7 +1108,7 @@ fn paint_replaced_element(
                 let dst = mapped(dst, image_transform);
                 let clip = mapped(content, image_transform);
                 painter.push_rounded_clip(clip.x,clip.y,clip.width,clip.height,radii);
-                painter.draw_image(dst.x,dst.y,dst.width,dst.height,[0.;4],img.for_display(dst.width,dst.height),opacity);
+                painter.draw_image_resource(dst.x,dst.y,dst.width,dst.height,[0.;4],img,opacity);
                 painter.pop_clip();
             } else if cw >= 16.0 && ch >= 14.0 {
                 painter.fill_rounded_rect(cx, cy, cw, ch, radii, [226, 232, 240, 120]);
@@ -1241,13 +1314,13 @@ fn paint_replaced_element(
                             clip.height,
                             radii,
                         );
-                        painter.draw_image(
+                        painter.draw_image_resource(
                             dst.x,
                             dst.y,
                             dst.width,
                             dst.height,
                             [0.0; 4],
-                            img.for_display(dst.width, dst.height),
+                            img,
                             opacity,
                         );
                         painter.pop_clip();

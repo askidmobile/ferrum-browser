@@ -4,12 +4,14 @@
 //! TrueType glyphs, SVG vector paths, and resampled RGBA images / WebGL surfaces.
 
 use crate::text::FontSystem;
+use crate::ttf::RasterizedGlyph;
 use ferrum_image::svg::parse_svg_path;
-use ferrum_image::RgbaImage;
+use ferrum_image::{ImageResource, RgbaImage};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::rc::Rc;
+use std::sync::Arc;
 mod gradient;
 
 type ParsedSvgPath = Rc<[(Vec<(f32, f32)>, bool)]>;
@@ -279,17 +281,495 @@ impl ClipShape {
     }
 }
 
+type CustomBandOp = Arc<dyn Fn(&mut Painter, i32, i32) + Send + Sync>;
+
+struct RecordedGlyph {
+    gx0: i32,
+    gy0: i32,
+    gx1: i32,
+    gy1: i32,
+    glyph: Arc<RasterizedGlyph>,
+}
+
+pub(crate) enum PaintOp {
+    Clear {
+        packed: u32,
+    },
+    PushClip {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
+    PushRoundedClip {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+    },
+    PushClipShape {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        shape: ClipShape,
+    },
+    PushViewportClip {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
+    PopClip,
+    PunchTransparent {
+        y0: i32,
+        y1: i32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+    },
+    FillRect {
+        y0: i32,
+        y1: i32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rgba: [u8; 4],
+    },
+    FillRoundedRect {
+        y0: i32,
+        y1: i32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+        rgba: [u8; 4],
+    },
+    ShadedRounded {
+        y0: i32,
+        y1: i32,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        radii: [f32; 4],
+        sample_x0: i32,
+        sample_y0: i32,
+        varies_x: bool,
+        varies_y: bool,
+        data_off: usize,
+        row_stride_bytes: usize,
+    },
+    BoxShadow {
+        y0: i32,
+        y1: i32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+        offset_x: f32,
+        offset_y: f32,
+        blur: f32,
+        spread: f32,
+        rgba: [u8; 4],
+    },
+    Border {
+        y0: i32,
+        y1: i32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+        widths: [f32; 4],
+        colors: [[u8; 4]; 4],
+    },
+    Line {
+        y0: i32,
+        y1: i32,
+        lx0: f32,
+        ly0: f32,
+        lx1: f32,
+        ly1: f32,
+        thickness: f32,
+        rgba: [u8; 4],
+    },
+    ImageResource {
+        y0: i32,
+        y1: i32,
+        x: f32,
+        y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        radii: [f32; 4],
+        resource: ImageResource,
+        opacity: f32,
+    },
+    RgbaBuffer {
+        y0: i32,
+        y1: i32,
+        x: f32,
+        y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        radii: [f32; 4],
+        data: Arc<[u8]>,
+        src_w: u32,
+        src_h: u32,
+        src_opaque: bool,
+        opacity: f32,
+    },
+    MaskedImage {
+        y0: i32,
+        y1: i32,
+        x: f32,
+        y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        data: Arc<[u8]>,
+        src_w: u32,
+        src_h: u32,
+        tint_rgba: [u8; 4],
+    },
+    GlyphRun {
+        y0: i32,
+        y1: i32,
+        start: usize,
+        len: usize,
+        rgba: [u8; 4],
+    },
+    Custom {
+        y0: i32,
+        y1: i32,
+        op: CustomBandOp,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct DisplayRecorder {
+    pub(crate) ops: Vec<PaintOp>,
+    pub(crate) shaded_arena: Vec<u8>,
+    glyph_arena: Vec<RecordedGlyph>,
+}
+
+/// Thread-safe (`Send + Sync`) recorded 2D display list that can be replayed across
+/// disjoint horizontal scanline bands in parallel on `TabPool` with 100% bit-exact output.
+pub struct PaintDisplayList {
+    ops: Vec<PaintOp>,
+    shaded_arena: Vec<u8>,
+    glyph_arena: Vec<RecordedGlyph>,
+}
+
+thread_local! {
+    static BAND_REPLAY_PAINTER: RefCell<Painter> = RefCell::new(Painter::new(1, 1));
+}
+
+impl PaintDisplayList {
+    #[inline]
+    pub fn op_count(&self) -> usize {
+        self.ops.len()
+    }
+
+    #[inline]
+    pub fn starts_with_clear(&self) -> bool {
+        matches!(self.ops.first(), Some(PaintOp::Clear { .. }))
+    }
+
+    /// Replays all recorded commands overlapping `[band_y0, band_y0 + band_h)` into `band_pixels`.
+    /// When `preserve_backdrop` is true and the display list does not begin with `clear()`,
+    /// existing pixels in `band_pixels` are preserved before compositing partial damage rects.
+    pub fn replay_band(
+        &self,
+        band_y0: i32,
+        band_pixels: &mut [u32],
+        width: u32,
+        preserve_backdrop: bool,
+    ) {
+        let stride = width as usize;
+        if stride == 0 || band_pixels.is_empty() {
+            return;
+        }
+        let band_h = (band_pixels.len() / stride) as i32;
+        if band_h <= 0 {
+            return;
+        }
+        let band_y1 = band_y0 + band_h;
+        let band_len = (band_h as usize) * stride;
+        let need_seed = preserve_backdrop && !self.starts_with_clear();
+
+        BAND_REPLAY_PAINTER.with(|cell| {
+            let mut p = cell.borrow_mut();
+            p.width = width;
+            p.height = band_y1.max(1) as u32;
+            p.base_y = band_y0;
+            p.recorder = None;
+            p.curves.clear();
+            p.curve_base = 0;
+            p.saved_bases.clear();
+            p.clip_stack.clear();
+            p.clip_stack.push(ClipRect {
+                x0: 0,
+                y0: band_y0,
+                x1: width as i32,
+                y1: band_y1,
+            });
+            if p.pixels.len() != band_len {
+                p.pixels.resize(band_len, 0);
+            }
+            if need_seed {
+                p.pixels.copy_from_slice(&band_pixels[..band_len]);
+            }
+
+            for op in &self.ops {
+                match op {
+                    PaintOp::Clear { packed } => {
+                        ferrum_platform::pixels::fill_solid(&mut p.pixels[..band_len], *packed);
+                    }
+                    PaintOp::PushClip { x, y, w, h } => {
+                        p.push_clip(*x, *y, *w, *h);
+                    }
+                    PaintOp::PushRoundedClip { x, y, w, h, radii } => {
+                        p.push_rounded_clip(*x, *y, *w, *h, *radii);
+                    }
+                    PaintOp::PushClipShape { x, y, w, h, shape } => {
+                        p.push_clip_shape(*x, *y, *w, *h, shape.clone());
+                    }
+                    PaintOp::PushViewportClip { x, y, w, h } => {
+                        p.push_viewport_clip(*x, *y, *w, *h);
+                    }
+                    PaintOp::PopClip => {
+                        p.pop_clip();
+                    }
+                    PaintOp::PunchTransparent {
+                        y0,
+                        y1,
+                        x,
+                        y,
+                        w,
+                        h,
+                        radii,
+                    } => {
+                        if *y1 > band_y0 && *y0 < band_y1 {
+                            p.punch_transparent_rounded_rect(*x, *y, *w, *h, *radii);
+                        }
+                    }
+                    PaintOp::FillRect {
+                        y0,
+                        y1,
+                        x,
+                        y,
+                        w,
+                        h,
+                        rgba,
+                    } => {
+                        if *y1 > band_y0 && *y0 < band_y1 {
+                            p.fill_rect(*x, *y, *w, *h, *rgba);
+                        }
+                    }
+                    PaintOp::FillRoundedRect {
+                        y0,
+                        y1,
+                        x,
+                        y,
+                        w,
+                        h,
+                        radii,
+                        rgba,
+                    } => {
+                        if *y1 > band_y0 && *y0 < band_y1 {
+                            p.fill_rounded_rect(*x, *y, *w, *h, *radii, *rgba);
+                        }
+                    }
+                    PaintOp::ShadedRounded {
+                        y0,
+                        y1,
+                        x,
+                        y,
+                        width,
+                        height,
+                        radii,
+                        sample_x0,
+                        sample_y0,
+                        varies_x,
+                        varies_y,
+                        data_off,
+                        row_stride_bytes,
+                    } => {
+                        if *y1 > band_y0 && *y0 < band_y1 {
+                            p.replay_shaded_rounded(
+                                *x,
+                                *y,
+                                *width,
+                                *height,
+                                *radii,
+                                *sample_x0,
+                                *sample_y0,
+                                *varies_x,
+                                *varies_y,
+                                &self.shaded_arena,
+                                *data_off,
+                                *row_stride_bytes,
+                            );
+                        }
+                    }
+                    PaintOp::BoxShadow {
+                        y0,
+                        y1,
+                        x,
+                        y,
+                        w,
+                        h,
+                        radii,
+                        offset_x,
+                        offset_y,
+                        blur,
+                        spread,
+                        rgba,
+                    } => {
+                        if *y1 > band_y0 && *y0 < band_y1 {
+                            p.draw_box_shadow(
+                                *x, *y, *w, *h, *radii, *offset_x, *offset_y, *blur, *spread,
+                                *rgba,
+                            );
+                        }
+                    }
+                    PaintOp::Border {
+                        y0,
+                        y1,
+                        x,
+                        y,
+                        w,
+                        h,
+                        radii,
+                        widths,
+                        colors,
+                    } => {
+                        if *y1 > band_y0 && *y0 < band_y1 {
+                            p.stroke_rounded_border(*x, *y, *w, *h, *radii, *widths, *colors);
+                        }
+                    }
+                    PaintOp::Line {
+                        y0,
+                        y1,
+                        lx0,
+                        ly0,
+                        lx1,
+                        ly1,
+                        thickness,
+                        rgba,
+                    } => {
+                        if *y1 > band_y0 && *y0 < band_y1 {
+                            p.draw_line(*lx0, *ly0, *lx1, *ly1, *thickness, *rgba);
+                        }
+                    }
+                    PaintOp::ImageResource {
+                        y0,
+                        y1,
+                        x,
+                        y,
+                        dst_w,
+                        dst_h,
+                        radii,
+                        resource,
+                        opacity,
+                    } => {
+                        if *y1 > band_y0 && *y0 < band_y1 {
+                            p.draw_image_resource(*x, *y, *dst_w, *dst_h, *radii, resource, *opacity);
+                        }
+                    }
+                    PaintOp::RgbaBuffer {
+                        y0,
+                        y1,
+                        x,
+                        y,
+                        dst_w,
+                        dst_h,
+                        radii,
+                        data,
+                        src_w,
+                        src_h,
+                        src_opaque,
+                        opacity,
+                    } => {
+                        if *y1 > band_y0 && *y0 < band_y1 {
+                            p.draw_rgba_buffer_with_opacity(
+                                *x,
+                                *y,
+                                *dst_w,
+                                *dst_h,
+                                *radii,
+                                data,
+                                *src_w,
+                                *src_h,
+                                *src_opaque,
+                                *opacity,
+                            );
+                        }
+                    }
+                    PaintOp::MaskedImage {
+                        y0,
+                        y1,
+                        x,
+                        y,
+                        dst_w,
+                        dst_h,
+                        data,
+                        src_w,
+                        src_h,
+                        tint_rgba,
+                    } => {
+                        if *y1 > band_y0 && *y0 < band_y1 {
+                            p.draw_masked_rgba_slice(
+                                *x, *y, *dst_w, *dst_h, data, *src_w, *src_h, *tint_rgba,
+                            );
+                        }
+                    }
+                    PaintOp::GlyphRun {
+                        y0,
+                        y1,
+                        start,
+                        len,
+                        rgba,
+                    } => {
+                        if *y1 > band_y0 && *y0 < band_y1 {
+                            p.replay_glyph_run(
+                                &self.glyph_arena[*start..*start + *len],
+                                *rgba,
+                            );
+                        }
+                    }
+                    PaintOp::Custom { y0, y1, op } => {
+                        if *y1 > band_y0 && *y0 < band_y1 {
+                            op(&mut p, band_y0, band_y1);
+                        }
+                    }
+                }
+            }
+
+            band_pixels[..band_len].copy_from_slice(&p.pixels[..band_len]);
+        });
+    }
+}
+
 pub struct Painter {
     pub width: u32,
     pub height: u32,
     /// Top-down premultiplied 32-bit `0xAARRGGBB` (Win32 BGRA in little-endian memory).
     pub pixels: Vec<u32>,
+    base_y: i32,
     clip_stack: Vec<ClipRect>,
     curves: Vec<(usize, ClipShape)>,
     curve_base: usize,
     saved_bases: Vec<(usize, usize)>,
     sample_buf: Vec<ferrum_platform::pixels::Sample>,
     row_buf: Vec<u8>,
+    pub(crate) recorder: Option<DisplayRecorder>,
 }
 
 impl Painter {
@@ -300,11 +780,13 @@ impl Painter {
             width: w,
             height: h,
             pixels: vec![0xFF_FF_FF_FF; (w as usize) * (h as usize)],
+            base_y: 0,
             curves: Vec::new(),
             curve_base: 0,
             saved_bases: Vec::new(),
             sample_buf: Vec::new(),
             row_buf: Vec::new(),
+            recorder: None,
             clip_stack: vec![ClipRect {
                 x0: 0,
                 y0: 0,
@@ -325,10 +807,50 @@ impl Painter {
         pixels.try_reserve_exact(len).ok()?;
         pixels.resize(len,0);
         Some(Self {
-            width, height, pixels, curves: Vec::new(), curve_base: 0, saved_bases: Vec::new(),
-            sample_buf: Vec::new(), row_buf: Vec::new(),
+            width, height, pixels, base_y: 0, curves: Vec::new(), curve_base: 0, saved_bases: Vec::new(),
+            sample_buf: Vec::new(), row_buf: Vec::new(), recorder: None,
             clip_stack: vec![ClipRect {x0:0,y0:0,x1:width as i32,y1:height as i32}],
         })
+    }
+
+    #[inline(always)]
+    pub fn row_offset(&self, py: i32) -> usize {
+        debug_assert!(py >= self.base_y, "py={} < base_y={}", py, self.base_y);
+        (py - self.base_y) as usize * (self.width as usize)
+    }
+
+    #[inline]
+    pub fn is_recording(&self) -> bool {
+        self.recorder.is_some()
+    }
+
+    pub fn begin_recording(&mut self) {
+        self.recorder = Some(DisplayRecorder::default());
+    }
+
+    pub fn finish_recording(&mut self) -> Option<PaintDisplayList> {
+        self.recorder.take().map(|rec| PaintDisplayList {
+            ops: rec.ops,
+            shaded_arena: rec.shaded_arena,
+            glyph_arena: rec.glyph_arena,
+        })
+    }
+
+    pub fn record_custom(
+        &mut self,
+        y0: i32,
+        y1: i32,
+        op: impl Fn(&mut Painter, i32, i32) + Send + Sync + 'static,
+    ) {
+        if y0 < y1
+            && let Some(rec) = &mut self.recorder
+        {
+            rec.ops.push(PaintOp::Custom {
+                y0,
+                y1,
+                op: Arc::new(op),
+            });
+        }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -339,6 +861,8 @@ impl Painter {
             self.height = h;
             self.pixels.resize((w as usize) * (h as usize), 0xFF_FF_FF_FF);
         }
+        self.base_y = 0;
+        self.recorder = None;
         self.curves.clear();
         self.curve_base = 0;
         self.saved_bases.clear();
@@ -356,7 +880,8 @@ impl Painter {
         *self.clip_stack.last().unwrap()
     }
 
-    pub fn push_clip(&mut self, x: f32, y: f32, w: f32, h: f32) {
+    #[inline]
+    fn push_clip_inner(&mut self, x: f32, y: f32, w: f32, h: f32) {
         let next = ClipRect {
             x0: x.floor() as i32,
             y0: y.floor() as i32,
@@ -367,18 +892,37 @@ impl Painter {
         self.clip_stack.push(merged);
     }
 
+    pub fn push_clip(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.push_clip_inner(x, y, w, h);
+        if let Some(rec) = &mut self.recorder {
+            rec.ops.push(PaintOp::PushClip { x, y, w, h });
+        }
+    }
+
     pub fn push_rounded_clip(&mut self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) {
-        self.push_clip(x, y, w, h);
+        self.push_clip_inner(x, y, w, h);
         if radii.iter().any(|&r| r > 0.25) && !self.current_clip().is_empty() {
             self.curves.push((
                 self.clip_stack.len(),
                 ClipShape::Rounded(RoundedClip::new(x, y, w, h, radii)),
             ));
         }
+        if let Some(rec) = &mut self.recorder {
+            rec.ops.push(PaintOp::PushRoundedClip { x, y, w, h, radii });
+        }
     }
 
     pub fn push_clip_shape(&mut self, x: f32, y: f32, w: f32, h: f32, shape: ClipShape) {
-        self.push_clip(x, y, w, h);
+        self.push_clip_inner(x, y, w, h);
+        if let Some(rec) = &mut self.recorder {
+            rec.ops.push(PaintOp::PushClipShape {
+                x,
+                y,
+                w,
+                h,
+                shape: shape.clone(),
+            });
+        }
         let needs_curve = match &shape {
             ClipShape::Rounded(rc) => rc.max_radius > 0.25,
             ClipShape::Circle { .. } | ClipShape::Polygon { .. } => true,
@@ -402,6 +946,9 @@ impl Painter {
         self.clip_stack.push(root_clip.intersect(next));
         self.saved_bases.push((self.clip_stack.len(), self.curve_base));
         self.curve_base = self.curves.len();
+        if let Some(rec) = &mut self.recorder {
+            rec.ops.push(PaintOp::PushViewportClip { x, y, w, h });
+        }
     }
 
     pub fn pop_clip(&mut self) {
@@ -415,11 +962,18 @@ impl Painter {
         if depth > 1 {
             self.clip_stack.pop();
         }
+        if let Some(rec) = &mut self.recorder {
+            rec.ops.push(PaintOp::PopClip);
+        }
     }
 
     pub fn clear(&mut self, rgba: [u8; 4]) {
         let lane = |v: u8| ((v as u32 * rgba[3] as u32 + 127) / 255) as u8;
         let packed = pack_bgra(lane(rgba[0]), lane(rgba[1]), lane(rgba[2]), rgba[3]);
+        if let Some(rec) = &mut self.recorder {
+            rec.ops.push(PaintOp::Clear { packed });
+            return;
+        }
         ferrum_platform::pixels::fill_solid(&mut self.pixels, packed);
     }
 
@@ -491,16 +1045,26 @@ impl Painter {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let stride = self.width as usize;
+        if let Some(rec) = &mut self.recorder {
+            rec.ops.push(PaintOp::PunchTransparent {
+                y0,
+                y1,
+                x,
+                y,
+                w,
+                h,
+                radii,
+            });
+            return;
+        }
         if !has_radius && self.curve_base == self.curves.len() {
             if x0 == 0 && x1 == self.width as i32 {
-                ferrum_platform::pixels::fill_solid(
-                    &mut self.pixels[y0 as usize * stride..y1 as usize * stride],
-                    0,
-                );
+                let start = self.row_offset(y0);
+                let end = self.row_offset(y1);
+                ferrum_platform::pixels::fill_solid(&mut self.pixels[start..end], 0);
             } else {
                 for py in y0..y1 {
-                    let row = py as usize * stride;
+                    let row = self.row_offset(py);
                     ferrum_platform::pixels::fill_solid(
                         &mut self.pixels[row + x0 as usize..row + x1 as usize],
                         0,
@@ -521,7 +1085,7 @@ impl Painter {
                 (x0, x1)
             };
             let (ib, ie) = self.inner_clip_span(rb, re, py);
-            let row = py as usize * stride;
+            let row = self.row_offset(py);
             if ib < ie {
                 ferrum_platform::pixels::fill_solid(
                     &mut self.pixels[row + ib as usize..row + ie as usize],
@@ -573,7 +1137,7 @@ impl Painter {
             }
             (a as f32 * mask + 0.5) as u8
         } else { a };
-        let idx = (y as usize) * (self.width as usize) + (x as usize);
+        let idx = self.row_offset(y) + (x as usize);
         if a == 255 {
             self.pixels[idx] = pack_bgra(r, g, b, 255);
             return;
@@ -603,18 +1167,28 @@ impl Painter {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
+        if let Some(rec) = &mut self.recorder {
+            rec.ops.push(PaintOp::FillRect {
+                y0,
+                y1,
+                x,
+                y,
+                w,
+                h,
+                rgba,
+            });
+            return;
+        }
 
         if rgba[3] == 255 && self.curve_base == self.curves.len() {
             let packed = pack_bgra(rgba[0], rgba[1], rgba[2], 255);
-            let stride = self.width as usize;
             if x0 == 0 && x1 == self.width as i32 {
-                ferrum_platform::pixels::fill_solid(
-                    &mut self.pixels[y0 as usize * stride..y1 as usize * stride],
-                    packed,
-                );
+                let start = self.row_offset(y0);
+                let end = self.row_offset(y1);
+                ferrum_platform::pixels::fill_solid(&mut self.pixels[start..end], packed);
             } else {
                 for py in y0..y1 {
-                    let row = py as usize * stride;
+                    let row = self.row_offset(py);
                     ferrum_platform::pixels::fill_solid(
                         &mut self.pixels[row + x0 as usize..row + x1 as usize],
                         packed,
@@ -663,7 +1237,7 @@ impl Painter {
         }
         let (ib, ie) = self.inner_clip_span(x0, x1, y);
         if ib < ie {
-            let start = y as usize * self.width as usize;
+            let start = self.row_offset(y);
             let dest = &mut self.pixels[start + ib as usize..start + ie as usize];
             if rgba[3] == 255 {
                 ferrum_platform::pixels::fill_solid(dest, pack_bgra(rgba[0], rgba[1], rgba[2], 255));
@@ -700,6 +1274,19 @@ impl Painter {
         let x1 = ((x + w).ceil() as i32).min(clip.x1);
         let y1 = ((y + h).ceil() as i32).min(clip.y1);
         if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        if let Some(rec) = &mut self.recorder {
+            rec.ops.push(PaintOp::FillRoundedRect {
+                y0,
+                y1,
+                x,
+                y,
+                w,
+                h,
+                radii,
+                rgba,
+            });
             return;
         }
 
@@ -789,6 +1376,23 @@ impl Painter {
         let x1 = ((sx + sw + pad).ceil() as i32).min(clip.x1);
         let y1 = ((sy + sh + pad).ceil() as i32).min(clip.y1);
         if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        if let Some(rec) = &mut self.recorder {
+            rec.ops.push(PaintOp::BoxShadow {
+                y0,
+                y1,
+                x,
+                y,
+                w,
+                h,
+                radii,
+                offset_x,
+                offset_y,
+                blur,
+                spread,
+                rgba,
+            });
             return;
         }
 
@@ -888,7 +1492,7 @@ impl Painter {
                     let stride = self.width as usize;
                     let ink = [rgba[0], rgba[1], rgba[2], 255];
                     if left_any {
-                        let base = my0 as usize * stride + x0 as usize;
+                        let base = self.row_offset(my0) + x0 as usize;
                         ferrum_platform::pixels::glyph_repeat_row(
                             &mut self.pixels[base..],
                             stride,
@@ -899,7 +1503,7 @@ impl Painter {
                         );
                     }
                     if right_any {
-                        let base = my0 as usize * stride + mid_skip_e as usize;
+                        let base = self.row_offset(my0) + mid_skip_e as usize;
                         ferrum_platform::pixels::glyph_repeat_row(
                             &mut self.pixels[base..],
                             stride,
@@ -993,6 +1597,27 @@ impl Painter {
                 .zip(colors.iter())
                 .all(|(&bw, c)| bw <= 0.05 || c[3] == 0)
         {
+            return;
+        }
+        if self.recorder.is_some() {
+            let clip = self.current_clip();
+            let x0 = (x.floor() as i32).max(clip.x0);
+            let y0 = (y.floor() as i32).max(clip.y0);
+            let x1 = ((x + w).ceil() as i32).min(clip.x1);
+            let y1 = ((y + h).ceil() as i32).min(clip.y1);
+            if x0 < x1 && y0 < y1 {
+                self.recorder.as_mut().unwrap().ops.push(PaintOp::Border {
+                    y0,
+                    y1,
+                    x,
+                    y,
+                    w,
+                    h,
+                    radii,
+                    widths,
+                    colors,
+                });
+            }
             return;
         }
 
@@ -1324,6 +1949,22 @@ impl Painter {
         let by0 = ((y0.min(y1) - pad).floor() as i32).max(clip.y0);
         let bx1 = ((x0.max(x1) + pad).ceil() as i32).min(clip.x1);
         let by1 = ((y0.max(y1) + pad).ceil() as i32).min(clip.y1);
+        if bx1 <= bx0 || by1 <= by0 {
+            return;
+        }
+        if let Some(rec) = &mut self.recorder {
+            rec.ops.push(PaintOp::Line {
+                y0: by0,
+                y1: by1,
+                lx0: x0,
+                ly0: y0,
+                lx1: x1,
+                ly1: y1,
+                thickness,
+                rgba,
+            });
+            return;
+        }
 
         let abx = x1 - x0;
         let aby = y1 - y0;
@@ -1391,10 +2032,32 @@ impl Painter {
         src_h: u32,
         opacity: f32,
     ) {
+        self.draw_rgba_buffer_with_opacity(
+            x, y, dst_w, dst_h, radii, src_rgba, src_w, src_h, false, opacity,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rgba_buffer_with_opacity(
+        &mut self,
+        x: f32,
+        y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        radii: [f32; 4],
+        src_rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        src_opaque: bool,
+        opacity: f32,
+    ) {
         if dst_w <= 0.5 || dst_h <= 0.5 || src_w == 0 || src_h == 0 || opacity <= 0.001 {
             return;
         }
-        if (src_w as usize).checked_mul(src_h as usize).is_none_or(|n| n > src_rgba.len()/4) {
+        let Some(px_count) = (src_w as usize).checked_mul(src_h as usize) else {
+            return;
+        };
+        if px_count > src_rgba.len() / 4 {
             return;
         }
 
@@ -1406,6 +2069,23 @@ impl Painter {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
+        if let Some(rec) = &mut self.recorder {
+            rec.ops.push(PaintOp::RgbaBuffer {
+                y0,
+                y1,
+                x,
+                y,
+                dst_w,
+                dst_h,
+                radii,
+                data: Arc::from(&src_rgba[..px_count * 4]),
+                src_w,
+                src_h,
+                src_opaque,
+                opacity,
+            });
+            return;
+        }
 
         let has_radius = radii.iter().any(|&r| r > 0.25);
         let r = clamp_radii(radii, dst_w, dst_h);
@@ -1413,6 +2093,7 @@ impl Painter {
         let cy = y + dst_h * 0.5;
         let hw = dst_w * 0.5;
         let hh = dst_h * 0.5;
+        let opaque_draw = src_opaque && opacity >= 0.999;
 
         let exact_1to1 = opacity >= 0.999
             && (dst_w - src_w as f32).abs() < 0.05
@@ -1436,11 +2117,18 @@ impl Painter {
                 let n = (end - begin).max(0) as usize;
                 let end = if n > 0 && begin >= ix && (sx as usize) + n <= src_w as usize {
                     let s = (sy * src_w as usize + sx as usize) * 4;
-                    let d = py as usize * self.width as usize + begin as usize;
-                    ferrum_platform::pixels::composite(
-                        &mut self.pixels[d..d + n],
-                        &src_rgba[s..s + n * 4],
-                    );
+                    let d = self.row_offset(py) + begin as usize;
+                    if opaque_draw {
+                        ferrum_platform::pixels::copy_opaque_rgba_to_bgra(
+                            &mut self.pixels[d..d + n],
+                            &src_rgba[s..s + n * 4],
+                        );
+                    } else {
+                        ferrum_platform::pixels::composite(
+                            &mut self.pixels[d..d + n],
+                            &src_rgba[s..s + n * 4],
+                        );
+                    }
                     end
                 } else {
                     begin
@@ -1488,7 +2176,9 @@ impl Painter {
             }
         }));
         let mut line = std::mem::take(&mut self.row_buf);
-        line.resize(samples.len() * 4, 0);
+        if !opaque_draw {
+            line.resize(samples.len() * 4, 0);
+        }
         let stride = src_w as usize * 4;
         let max_radius = r.into_iter().fold(0., f32::max);
 
@@ -1509,17 +2199,27 @@ impl Painter {
             if begin < end {
                 let i = (begin - x0) as usize;
                 let n = (end - begin) as usize;
-                let dst = py as usize * self.width as usize + begin as usize;
-                let row = &mut line[..n * 4];
-                ferrum_platform::pixels::resample(
-                    row,
-                    &src_rgba[sy0 * stride..(sy0 + 1) * stride],
-                    &src_rgba[sy1 * stride..(sy1 + 1) * stride],
-                    &samples[i..i + n],
-                    ty,
-                    opacity,
-                );
-                ferrum_platform::pixels::composite(&mut self.pixels[dst..dst + n], row);
+                let dst = self.row_offset(py) + begin as usize;
+                if opaque_draw {
+                    ferrum_platform::pixels::resample_opaque_to_bgra(
+                        &mut self.pixels[dst..dst + n],
+                        &src_rgba[sy0 * stride..(sy0 + 1) * stride],
+                        &src_rgba[sy1 * stride..(sy1 + 1) * stride],
+                        &samples[i..i + n],
+                        ty,
+                    );
+                } else {
+                    let row = &mut line[..n * 4];
+                    ferrum_platform::pixels::resample(
+                        row,
+                        &src_rgba[sy0 * stride..(sy0 + 1) * stride],
+                        &src_rgba[sy1 * stride..(sy1 + 1) * stride],
+                        &samples[i..i + n],
+                        ty,
+                        opacity,
+                    );
+                    ferrum_platform::pixels::composite(&mut self.pixels[dst..dst + n], row);
+                }
             }
             for px in (x0..begin).chain(end..x1) {
                 let px_f = px as f32 + 0.5;
@@ -1552,6 +2252,67 @@ impl Painter {
         }
         self.sample_buf = samples;
         self.row_buf = line;
+    }
+
+    pub fn draw_image_resource(
+        &mut self,
+        x: f32,
+        y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        radii: [f32; 4],
+        resource: &ImageResource,
+        opacity: f32,
+    ) {
+        if dst_w <= 0.5
+            || dst_h <= 0.5
+            || resource.width == 0
+            || resource.height == 0
+            || opacity <= 0.001
+        {
+            return;
+        }
+        let clip = self.current_clip();
+        let x0 = (x.floor() as i32).max(clip.x0);
+        let y0 = (y.floor() as i32).max(clip.y0);
+        let x1 = ((x + dst_w).ceil() as i32).min(clip.x1);
+        let y1 = ((y + dst_h).ceil() as i32).min(clip.y1);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        if self.recorder.is_some() {
+            // Ensure the mip pyramid OnceLock is initialized before concurrent worker replay.
+            let _ = resource.for_display_with_opacity(dst_w, dst_h);
+            self.recorder
+                .as_mut()
+                .unwrap()
+                .ops
+                .push(PaintOp::ImageResource {
+                    y0,
+                    y1,
+                    x,
+                    y,
+                    dst_w,
+                    dst_h,
+                    radii,
+                    resource: resource.clone(),
+                    opacity,
+                });
+            return;
+        }
+        let (img, is_opaque) = resource.for_display_with_opacity(dst_w, dst_h);
+        self.draw_rgba_buffer_with_opacity(
+            x,
+            y,
+            dst_w,
+            dst_h,
+            radii,
+            &img.data,
+            img.width,
+            img.height,
+            is_opaque,
+            opacity,
+        );
     }
 
     pub fn draw_image(
@@ -1589,7 +2350,37 @@ impl Painter {
         mask_img: &RgbaImage,
         tint_rgba: [u8; 4],
     ) {
-        if dst_w <= 0.5 || dst_h <= 0.5 || mask_img.width == 0 || mask_img.height == 0 || tint_rgba[3] == 0 {
+        self.draw_masked_rgba_slice(
+            x,
+            y,
+            dst_w,
+            dst_h,
+            &mask_img.data,
+            mask_img.width,
+            mask_img.height,
+            tint_rgba,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_masked_rgba_slice(
+        &mut self,
+        x: f32,
+        y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        mask_rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        tint_rgba: [u8; 4],
+    ) {
+        if dst_w <= 0.5 || dst_h <= 0.5 || src_w == 0 || src_h == 0 || tint_rgba[3] == 0 {
+            return;
+        }
+        let Some(px_count) = (src_w as usize).checked_mul(src_h as usize) else {
+            return;
+        };
+        if px_count > mask_rgba.len() / 4 {
             return;
         }
         let clip = self.current_clip();
@@ -1600,8 +2391,23 @@ impl Painter {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let sw = mask_img.width as usize;
-        let sh = mask_img.height as usize;
+        if let Some(rec) = &mut self.recorder {
+            rec.ops.push(PaintOp::MaskedImage {
+                y0,
+                y1,
+                x,
+                y,
+                dst_w,
+                dst_h,
+                data: Arc::from(&mask_rgba[..px_count * 4]),
+                src_w,
+                src_h,
+                tint_rgba,
+            });
+            return;
+        }
+        let sw = src_w as usize;
+        let sh = src_h as usize;
         let span_w = (x1 - x0) as usize;
         let mut samples = std::mem::take(&mut self.sample_buf);
         samples.clear();
@@ -1632,10 +2438,10 @@ impl Painter {
             let row1 = sy1 * sw;
             let mut any_nonzero = false;
             for (dst_cov, tap) in mask_row[..span_w].iter_mut().zip(&samples) {
-                let a00 = mask_img.data[(row0 + tap.left) * 4 + 3] as f32;
-                let a10 = mask_img.data[(row0 + tap.right) * 4 + 3] as f32;
-                let a01 = mask_img.data[(row1 + tap.left) * 4 + 3] as f32;
-                let a11 = mask_img.data[(row1 + tap.right) * 4 + 3] as f32;
+                let a00 = mask_rgba[(row0 + tap.left) * 4 + 3] as f32;
+                let a10 = mask_rgba[(row0 + tap.right) * 4 + 3] as f32;
+                let a01 = mask_rgba[(row1 + tap.left) * 4 + 3] as f32;
+                let a11 = mask_rgba[(row1 + tap.right) * 4 + 3] as f32;
                 let top = a00 + (a10 - a00) * tap.mix;
                 let bot = a01 + (a11 - a01) * tap.mix;
                 let cov = (top + (bot - top) * ty).round() as u8;
@@ -1646,7 +2452,7 @@ impl Painter {
                 continue;
             }
             if self.full_span(x0, x1, py) {
-                let base = py as usize * dst_stride + x0 as usize;
+                let base = self.row_offset(py) + x0 as usize;
                 ferrum_platform::pixels::glyph(
                     &mut self.pixels[base..],
                     dst_stride,
@@ -1721,6 +2527,60 @@ impl Painter {
         }
         let cull_x0 = clip.x0 as f32 - run.size * 2.0;
         let cull_x1 = clip.x1 as f32 + run.size * 2.0;
+        if self.recorder.is_some() {
+            let mut glyphs_start = 0usize;
+            let mut glyphs_count = 0usize;
+            let mut min_y = i32::MAX;
+            let mut max_y = i32::MIN;
+            let width = fonts.place(text, run, |store, place| {
+                if !place.visible {
+                    return;
+                }
+                let pen_x = x + place.x;
+                if pen_x + place.advance < cull_x0 || pen_x > cull_x1 {
+                    return;
+                }
+                let base_y_i = (baseline_y + place.y).round() as i32;
+                let g = place.raster_arc(store);
+                if g.width > 0 && g.height > 0 {
+                    let gx0 = (pen_x.round() as i32).saturating_add(g.xmin);
+                    let gy0 = base_y_i.saturating_add(g.ymin);
+                    let gx1 = gx0.saturating_add(g.width as i32);
+                    let gy1 = gy0.saturating_add(g.height as i32);
+                    let cx0 = gx0.max(clip.x0);
+                    let cy0 = gy0.max(clip.y0);
+                    let cx1 = gx1.min(clip.x1);
+                    let cy1 = gy1.min(clip.y1);
+                    if cx1 > cx0 && cy1 > cy0 {
+                        let rec = self.recorder.as_mut().unwrap();
+                        if glyphs_count == 0 {
+                            glyphs_start = rec.glyph_arena.len();
+                        }
+                        rec.glyph_arena.push(RecordedGlyph {
+                            gx0,
+                            gy0,
+                            gx1,
+                            gy1,
+                            glyph: g,
+                        });
+                        glyphs_count += 1;
+                        min_y = min_y.min(cy0);
+                        max_y = max_y.max(cy1);
+                    }
+                }
+            });
+            if glyphs_count > 0 {
+                let rec = self.recorder.as_mut().unwrap();
+                rec.ops.push(PaintOp::GlyphRun {
+                    y0: min_y,
+                    y1: max_y,
+                    start: glyphs_start,
+                    len: glyphs_count,
+                    rgba,
+                });
+            }
+            return width;
+        }
         let no_curves = self.curve_base == self.curves.len();
         fonts.place(text, run, |store, place| {
             if !place.visible {
@@ -1751,7 +2611,7 @@ impl Painter {
                             || (self.full_span(cx0, cx1, cy0) && self.full_span(cx0, cx1, cy1 - 1))
                         {
                             let stride = self.width as usize;
-                            let base = cy0 as usize * stride + cx0 as usize;
+                            let base = self.row_offset(cy0) + cx0 as usize;
                             let src = (cy0 - gy0) as usize * gw + (cx0 - gx0) as usize;
                             ferrum_platform::pixels::glyph(
                                 &mut self.pixels[base..],
@@ -1779,6 +2639,52 @@ impl Painter {
                 }
             });
         })
+    }
+
+    fn replay_glyph_run(&mut self, glyphs: &[RecordedGlyph], rgba: [u8; 4]) {
+        let clip = self.current_clip();
+        if clip.is_empty() || rgba[3] == 0 {
+            return;
+        }
+        let no_curves = self.curve_base == self.curves.len();
+        let stride = self.width as usize;
+        for rg in glyphs {
+            let cx0 = rg.gx0.max(clip.x0);
+            let cy0 = rg.gy0.max(clip.y0);
+            let cx1 = rg.gx1.min(clip.x1);
+            let cy1 = rg.gy1.min(clip.y1);
+            if cx1 > cx0 && cy1 > cy0 {
+                let g = &rg.glyph;
+                let gw = g.width as usize;
+                if no_curves
+                    || (self.full_span(cx0, cx1, cy0) && self.full_span(cx0, cx1, cy1 - 1))
+                {
+                    let base = self.row_offset(cy0) + cx0 as usize;
+                    let src = (cy0 - rg.gy0) as usize * gw + (cx0 - rg.gx0) as usize;
+                    ferrum_platform::pixels::glyph(
+                        &mut self.pixels[base..],
+                        stride,
+                        &g.bitmap[src..],
+                        gw,
+                        (cx1 - cx0) as usize,
+                        (cy1 - cy0) as usize,
+                        rgba,
+                    );
+                    continue;
+                }
+                for py in cy0..cy1 {
+                    let sy = (py - rg.gy0) as usize;
+                    for px in cx0..cx1 {
+                        let sx = (px - rg.gx0) as usize;
+                        let cov = g.bitmap[sy * gw + sx];
+                        if cov > 0 {
+                            let a = (((rgba[3] as u32) * (cov as u32) + 127) / 255) as u8;
+                            self.blend_px(px, py, rgba[0], rgba[1], rgba[2], a);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

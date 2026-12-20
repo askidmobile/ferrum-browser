@@ -27,6 +27,39 @@ impl Painter {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        if self.recorder.is_some() {
+            let cols = if varies_x { (x1 - x0) as usize } else { 1 };
+            let rows = if varies_y { (y1 - y0) as usize } else { 1 };
+            let row_stride_bytes = cols * 4;
+            let total_bytes = rows.saturating_mul(row_stride_bytes);
+            let rec = self.recorder.as_mut().unwrap();
+            let data_off = rec.shaded_arena.len();
+            rec.shaded_arena.reserve(total_bytes);
+            for ry in 0..rows {
+                let y_pixel = (y0 + ry as i32) as f32 + 0.5;
+                for rx in 0..cols {
+                    let fx = (x0 + rx as i32) as f32 + 0.5 - x;
+                    rec.shaded_arena
+                        .extend_from_slice(&sample(fx, y_pixel - y));
+                }
+            }
+            rec.ops.push(PaintOp::ShadedRounded {
+                y0,
+                y1,
+                x,
+                y,
+                width,
+                height,
+                radii,
+                sample_x0: x0,
+                sample_y0: y0,
+                varies_x,
+                varies_y,
+                data_off,
+                row_stride_bytes,
+            });
+            return;
+        }
         let r = clamp_radii(radii, width, height);
         let radius = r.into_iter().fold(0., f32::max);
         let (hw, hh) = (width * 0.5, height * 0.5);
@@ -49,7 +82,7 @@ impl Painter {
                 } else {
                     (begin, end) = self.inner_clip_span(begin, end, py);
                     if begin < end {
-                        let offset = py as usize * self.width as usize + begin as usize;
+                        let offset = self.row_offset(py) + begin as usize;
                         let count = (end - begin) as usize;
                         let start = (begin - x0) as usize * 4;
                         ferrum_platform::pixels::composite(
@@ -70,6 +103,69 @@ impl Painter {
             }
         }
         self.row_buf = row;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn replay_shaded_rounded(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        radii: [f32; 4],
+        sample_x0: i32,
+        sample_y0: i32,
+        varies_x: bool,
+        varies_y: bool,
+        arena: &[u8],
+        data_off: usize,
+        row_stride_bytes: usize,
+    ) {
+        let clip = self.current_clip();
+        let x0 = (x.floor() as i32).max(clip.x0).max(sample_x0);
+        let x1 = ((x + width).ceil() as i32).min(clip.x1);
+        let y0 = (y.floor() as i32).max(clip.y0).max(sample_y0);
+        let y1 = ((y + height).ceil() as i32).min(clip.y1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let r = clamp_radii(radii, width, height);
+        let radius = r.into_iter().fold(0., f32::max);
+        let (hw, hh) = (width * 0.5, height * 0.5);
+        let (cx, cy) = (x + hw, y + hh);
+        for py in y0..y1 {
+            let y_pixel = py as f32 + 0.5;
+            let fy = y_pixel - cy;
+            let row_idx = if varies_y { (py - sample_y0) as usize } else { 0 };
+            let row_start = data_off + row_idx * row_stride_bytes;
+            let row = &arena[row_start..row_start + row_stride_bytes];
+            let (mut begin, mut end) = interior_span(cx, hw, hh, fy, radius, x0, x1);
+            if begin < end {
+                if !varies_x {
+                    self.fill_span(begin, end, py, [row[0], row[1], row[2], row[3]]);
+                } else {
+                    (begin, end) = self.inner_clip_span(begin, end, py);
+                    if begin < end {
+                        let offset = self.row_offset(py) + begin as usize;
+                        let count = (end - begin) as usize;
+                        let start = (begin - sample_x0) as usize * 4;
+                        ferrum_platform::pixels::composite(
+                            &mut self.pixels[offset..offset + count],
+                            &row[start..start + count * 4],
+                        );
+                    }
+                }
+            }
+            for px in (x0..begin).chain(end..x1) {
+                let fx = px as f32 + 0.5 - cx;
+                let cov = (0.5 - sdf_rounded_box(fx, fy, hw, hh, r)).clamp(0., 1.);
+                if cov > 0.002 {
+                    let k = if varies_x { (px - sample_x0) as usize * 4 } else { 0 };
+                    let a = (row[k + 3] as f32 * cov).round() as u8;
+                    self.blend_px(px, py, row[k], row[k + 1], row[k + 2], a);
+                }
+            }
+        }
     }
 }
 

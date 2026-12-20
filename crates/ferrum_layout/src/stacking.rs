@@ -1211,6 +1211,21 @@ impl LayoutTree {
         scroll_y: f32,
         elem_scroll_y: Option<&dyn ElementScroll>,
     ) -> Option<Rect> {
+        self.node_viewport_rect_with_outset(node_id, scroll_x, scroll_y, elem_scroll_y, [4.0; 4])
+    }
+
+    /// Returns the viewport CSS-pixel bounding rect of `node_id` expanded by
+    /// `outset = [left, top, right, bottom]` (each at least 4 px) BEFORE clamping
+    /// to `[0..viewport_width] x [0..viewport_height]` so offscreen boxes casting
+    /// an outset `box-shadow` or `outline` into the viewport produce accurate dirty rects.
+    pub fn node_viewport_rect_with_outset(
+        &self,
+        node_id: NodeId,
+        scroll_x: f32,
+        scroll_y: f32,
+        elem_scroll_y: Option<&dyn ElementScroll>,
+        outset: [f32; 4],
+    ) -> Option<Rect> {
         let &index = self.dom_to_index.get(&node_id)?;
         // If any ancestor applies a CSS `filter`, blur/shadow halos can bleed outside the node box.
         let mut cur = Some(index);
@@ -1248,11 +1263,14 @@ impl LayoutTree {
         if r.width <= 0.0 || r.height <= 0.0 {
             return Some(Rect::default());
         }
-        let pad = 4.0f32;
-        let x0 = (r.x - pad).max(0.0);
-        let y0 = (r.y - pad).max(0.0);
-        let x1 = (r.x + r.width + pad).min(self.viewport_width);
-        let y1 = (r.y + r.height + pad).min(self.viewport_height);
+        let ml = outset[0].max(4.0);
+        let mt = outset[1].max(4.0);
+        let mr = outset[2].max(4.0);
+        let mb = outset[3].max(4.0);
+        let x0 = (r.x - ml).max(0.0);
+        let y0 = (r.y - mt).max(0.0);
+        let x1 = (r.x + r.width + mr).min(self.viewport_width);
+        let y1 = (r.y + r.height + mb).min(self.viewport_height);
         if x1 <= x0 || y1 <= y0 {
             return Some(Rect::default());
         }

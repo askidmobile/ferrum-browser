@@ -335,14 +335,32 @@ impl Layers {
             if let Some((bounds, gradients)) = group.mask {
                 apply_gradient_mask(&mut src, bounds, group.vp, z, &gradients);
             }
-            surface::composite(
-                painter,
-                &src,
-                group.dest,
-                group.inverse,
-                (group.opacity * 255.).round() as u32,
-                &group.curves,
-            );
+            let alpha_u32 = (group.opacity * 255.).round() as u32;
+            if painter.is_recording() {
+                let dest_rect = group.dest;
+                let inverse = group.inverse;
+                let curves = group.curves;
+                painter.record_custom(dest_rect.y0, dest_rect.y1, move |band, band_y0, band_y1| {
+                    let sub = ClipRect {
+                        x0: dest_rect.x0,
+                        x1: dest_rect.x1,
+                        y0: dest_rect.y0.max(band_y0),
+                        y1: dest_rect.y1.min(band_y1),
+                    };
+                    if !sub.is_empty() {
+                        surface::composite(band, &src, sub, inverse, alpha_u32, &curves);
+                    }
+                });
+            } else {
+                surface::composite(
+                    painter,
+                    &src,
+                    group.dest,
+                    group.inverse,
+                    alpha_u32,
+                    &group.curves,
+                );
+            }
         }
     }
 }

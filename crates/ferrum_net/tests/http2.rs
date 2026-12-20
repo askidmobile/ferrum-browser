@@ -1263,3 +1263,88 @@ fn bench_live_avatars_h2_and_disk_cache() {
         disk_runs[1]
     );
 }
+
+#[test]
+fn reused_pooled_h2_connection_retries_idempotent_get_when_dropped_before_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let peer = thread::spawn(move || {
+        // Connection 1: serve GET /first cleanly, then drop abruptly when GET /second arrives!
+        let mut c1 = handshake(&listener);
+        let (s1, _) = next_headers(&mut c1);
+        write_frame(&mut c1, 1, 4, s1, &[0x88]); // :status 200
+        write_frame(&mut c1, 0, 1, s1, b"first-ok");
+        let (_s2, _) = next_headers(&mut c1);
+        // Simulate NAT/idle dead-socket drop before any response headers are sent!
+        drop(c1);
+
+        // Connection 2: fresh connection automatically opened by Http2Pool retry!
+        let mut c2 = handshake(&listener);
+        let (s_retry, _) = next_headers(&mut c2);
+        write_frame(&mut c2, 1, 4, s_retry, &[0x88]); // :status 200
+        write_frame(&mut c2, 0, 1, s_retry, b"second-recovered");
+
+        // Now serve a POST on Connection 2 that drops before response headers — POST must NOT retry!
+        let (_s_post, _) = next_headers(&mut c2);
+        drop(c2);
+    });
+
+    let c = client();
+    let r1 = c
+        .send(HttpRequest::get(Url::parse(&format!("{base}/first")).unwrap()))
+        .unwrap();
+    assert_eq!((r1.status, r1.body.as_slice()), (200, b"first-ok".as_slice()));
+
+    let r2 = c
+        .send(HttpRequest::get(Url::parse(&format!("{base}/second")).unwrap()))
+        .expect("idempotent GET on dropped pooled H2 connection must retry once on fresh connection");
+    assert_eq!(
+        (r2.status, r2.body.as_slice()),
+        (200, b"second-recovered".as_slice())
+    );
+
+    let post_res = c.send(HttpRequest::post(
+        Url::parse(&format!("{base}/mutate")).unwrap(),
+        "text/plain",
+        b"payload".to_vec(),
+    ));
+    assert!(
+        post_res.is_err(),
+        "non-idempotent POST must never automatically retry after stream transmission"
+    );
+
+    peer.join().unwrap();
+}
+
+#[test]
+fn h2_pool_handles_96_concurrent_requests_without_queue_saturation() {
+    let (base, peer) = server(move |mut socket| {
+        let mut ids = Vec::with_capacity(96);
+        while ids.len() < 96 {
+            let (id, _) = next_headers(&mut socket);
+            write_frame(&mut socket, 1, 4, id, &[0x88]);
+            write_frame(&mut socket, 0, 1, id, b"ok");
+            ids.push(id);
+        }
+        finish_server_socket(socket);
+    });
+
+    let c = client();
+    thread::scope(|s| {
+        let mut handles = Vec::with_capacity(96);
+        for i in 0..96 {
+            let cl = c.clone();
+            let u = Url::parse(&format!("{base}/asset_{i}.js")).unwrap();
+            handles.push(s.spawn(move || cl.send(HttpRequest::get(u))));
+        }
+        for h in handles {
+            let resp = h
+                .join()
+                .unwrap()
+                .expect("96 concurrent H2 requests must not fail with connection saturated");
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, b"ok");
+        }
+    });
+    peer.join().unwrap();
+}

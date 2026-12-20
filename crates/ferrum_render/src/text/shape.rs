@@ -300,6 +300,11 @@ impl Placement {
     pub fn with_raster<R>(self, store: &mut GlyphStore, f: impl FnOnce(&RasterizedGlyph) -> R) -> R {
         store.raster_with(self.key, f)
     }
+
+    #[inline]
+    pub fn raster_arc(self, store: &mut GlyphStore) -> Arc<RasterizedGlyph> {
+        store.raster(self.key)
+    }
 }
 #[inline]
 fn is_thai_above_mark(ch: char) -> bool {

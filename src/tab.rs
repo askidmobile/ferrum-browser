@@ -34,11 +34,10 @@ use ferrum_html::{parse_html, Document, NodeId};
 use ferrum_image::{decode_image, decode_image_resource, ImageResource, RgbaImage};
 use ferrum_js::{dispatch_dom_event, ConsoleEntry, DomEventInit, JsRuntime, LogLevel};
 use ferrum_layout::{
-    build_layout_tree, hit_test_webpage_styled, paint_select_popup, range_hit_at_point,
-    select_popup_geometry, select_popup_geometry_for_anchor, select_popup_hit_item, ScrollAxes,
-    SelectPopup, SelectPopupGeometry,
-    paint_and_hit::paint_with_sprites, HitResult, LayoutContext, LayoutTree, PaintWebpageParams, Rect,
-    SearchMatch,
+    build_layout_tree, hit_test_webpage_styled, paint_dirty_rects_with_sprites, paint_select_popup,
+    range_hit_at_point, select_popup_geometry, select_popup_geometry_for_anchor,
+    select_popup_hit_item, HitResult, LayoutContext, LayoutTree, PaintWebpageParams, Rect,
+    ScrollAxes, SearchMatch, SelectPopup, SelectPopupGeometry,
 };
 use ferrum_net::{
     extract_attachment_filename, CspPolicy, HttpClient, HttpRequest, HttpResponse, Url,
@@ -589,6 +588,53 @@ struct PendingPassiveWheel {
     delta_y: f32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TabPaintDamage {
+    pub incremental: bool,
+    pub scroll_shift: Option<ferrum_platform::GpuScrollShift>,
+    pub dirty_spans: Vec<(u32, u32)>,
+}
+
+fn rects_to_viewport_row_spans(rects: &[Rect], vp_y: i32, vp_h: i32) -> Vec<(u32, u32)> {
+    let h = vp_h.max(0) as u32;
+    let mut spans: Vec<(u32, u32)> = rects
+        .iter()
+        .filter_map(|r| {
+            let y0 = ((r.y.floor() as i32) - vp_y).clamp(0, vp_h) as u32;
+            let y1 = ((r.bottom().ceil() as i32) - vp_y).clamp(0, vp_h) as u32;
+            (y1 > y0 && y1 <= h).then_some((y0, y1))
+        })
+        .collect();
+    if spans.is_empty() {
+        return spans;
+    }
+    spans.sort_unstable_by_key(|s| s.0);
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+    for (y0, y1) in spans {
+        if let Some(last) = merged.last_mut()
+            && y0 <= last.1.saturating_add(4)
+        {
+            last.1 = last.1.max(y1);
+        } else {
+            merged.push((y0, y1));
+        }
+    }
+    while merged.len() > 4 {
+        let mut best_idx = 0;
+        let mut best_gap = u32::MAX;
+        for i in 0..merged.len() - 1 {
+            let gap = merged[i + 1].0.saturating_sub(merged[i].1);
+            if gap < best_gap {
+                best_gap = gap;
+                best_idx = i;
+            }
+        }
+        merged[best_idx].1 = merged[best_idx + 1].1;
+        merged.remove(best_idx + 1);
+    }
+    merged
+}
+
 pub struct Tab {
     worker: Option<Box<worker::Client>>,
     page_visible: bool,
@@ -719,6 +765,7 @@ pub struct Tab {
     promoted_video_node: Option<NodeId>,
     paint_epoch: u64,
     retained_scroll_bufs: Vec<RetainedScrollBuf>,
+    pub(crate) last_paint_damage: TabPaintDamage,
     scroll_blit_hits: u64,
     last_full_layout_at: Option<std::time::Instant>,
     last_full_js_tick_at: Option<std::time::Instant>,
@@ -878,6 +925,7 @@ impl Tab {
             promoted_video_node: None,
             paint_epoch: 1,
             retained_scroll_bufs: Vec::new(),
+            last_paint_damage: TabPaintDamage::default(),
             scroll_blit_hits: 0,
             last_full_layout_at: None,
             last_full_js_tick_at: None,
@@ -1094,6 +1142,7 @@ impl Tab {
         const IMMINENT_TIMER_WINDOW: std::time::Duration = std::time::Duration::from_millis(120);
         self.is_loading()
             || self.pending_preload_requests > 0
+            || self.font_set.has_coalesced_ready()
             || !self.pending_passive_wheel.is_empty()
             || (self.page_visible && self.smooth_scroll.is_active())
             || !self.pending_link_events.is_empty()
@@ -2126,7 +2175,10 @@ impl Tab {
                                         std::panic::catch_unwind(|| decode_image_resource(&resp.body))
                                             .ok()
                                             .and_then(Result::ok)
-                                            .map(|image| image.with_origin_taint(resp.origin_tainted));
+                                            .map(|image| {
+                                                image.prewarm_mip_pyramid();
+                                                image.with_origin_taint(resp.origin_tainted)
+                                            });
                                 }
                                 NetResourceKind::Favicon if resp.status < 400 => {
                                     favicon = std::panic::catch_unwind(|| decode_image(&resp.body))
@@ -2211,7 +2263,10 @@ impl Tab {
                                             })
                                             .ok()
                                             .and_then(Result::ok)
-                                            .map(|image| image.with_origin_taint(resp.origin_tainted));
+                                            .map(|image| {
+                                                image.prewarm_mip_pyramid();
+                                                image.with_origin_taint(resp.origin_tainted)
+                                            });
                                         }
                                         PreloadAs::Font => {
                                             font = std::panic::catch_unwind(|| fonts::decode(resp))
@@ -2767,9 +2822,14 @@ impl Tab {
         }
         self.preserved_mirror_css.clear();
 
+        let pre_paint_script_deadline = self
+            .net_waker
+            .as_ref()
+            .map(|_| std::time::Instant::now() + std::time::Duration::from_millis(20));
         if self.js_enabled {
             rt.set_ready_state("loading");
             let mut has_blocking_ext = false;
+            let mut ran_sync_inline = false;
             let mut queued_through = 0;
             for (script_nid, ext_opt, inline_code, is_async, is_defer, style_order) in scripts {
                 let kind = rt.doc.get_attribute(script_nid, "type").unwrap_or_default();
@@ -2793,6 +2853,13 @@ impl Tab {
                         has_blocking_ext = true;
                     }
                     queued_through = through;
+                }
+                if !has_blocking_ext
+                    && ran_sync_inline
+                    && pre_paint_script_deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                {
+                    has_blocking_ext = true;
+                    self.deferred_tick_work = true;
                 }
                 if let Some(script_url) = ext_opt {
                     let request=rt.element_request(script_nid, script_url, ferrum_net::ResourceKind::Script, true);
@@ -2836,6 +2903,7 @@ impl Tab {
                     let _ = rt.eval_script(&inline_code);
                     rt.current_script = None;
                     rt.clear_write_cursor(script_nid);
+                    ran_sync_inline = true;
                     if !rt.written_scripts.is_empty() {
                         has_blocking_ext = true;
                         for ws in std::mem::take(&mut rt.written_scripts) {
@@ -2948,8 +3016,10 @@ impl Tab {
             js.focus_changed = true;
             let _ = self.sync_focus_from_js();
         }
+        let mut defer_after_install = self.deferred_tick_work;
         if self.js_enabled {
-            self.flush_ordered_scripts();
+            self.flush_ordered_scripts_budgeted(pre_paint_script_deadline);
+            defer_after_install |= self.deferred_tick_work || !self.ordered_scripts.is_empty();
             self.spawn_pending_dynamic_scripts();
         }
         if self.frames.context.is_none() {
@@ -2963,7 +3033,7 @@ impl Tab {
         self.pending_fragment = final_url.fragment.clone();
 
         self.video_only_nodes.clear();
-        self.deferred_tick_work = false;
+        self.deferred_tick_work = defer_after_install;
         self.layout_deferrable = false;
         self.needs_style_and_layout = true;
         self.needs_repaint = true;
@@ -3057,6 +3127,11 @@ impl Tab {
             Some(16)
         } else if self.layout.is_some() {
             Some(32)
+        } else if self.net_waker.is_some() {
+            // Cap pre-first-paint synchronous script/net drain in interactive desktop
+            // tabs so above-the-fold layout and first paint never stall behind long
+            // ordered script queues.
+            Some(20)
         } else {
             None
         };
@@ -3609,13 +3684,21 @@ impl Tab {
                         Ok(resp) => self.record_net_log(&msg.req_method, &resp),
                         Err(err) => self.record_failed_net_log(&msg.req_method, &msg.req_url, &err),
                     }
-                    if let Some(js) = &mut self.js {
-                        self.font_set.finish(&msg.req_url,msg.font,js);
+                    let allow_coalesce = self.net_waker.is_some();
+                    let flush_now = if let Some(js) = &mut self.js {
+                        self.font_set
+                            .finish(&msg.req_url, msg.font, js, allow_coalesce)
+                    } else {
+                        false
+                    };
+                    if flush_now {
                         self.layout_deferrable = false;
                         self.needs_style_and_layout = true;
                         self.video_only_nodes.clear();
                         self.bump_paint_epoch();
                         self.needs_repaint = true;
+                    } else if self.font_set.has_coalesced_ready() {
+                        self.deferred_tick_work = true;
                     }
                 }
                 (NetResourceKind::Favicon, Ok(resp)) => {
@@ -3651,6 +3734,13 @@ impl Tab {
     ) -> TabAction {
         if ferrum_js::Interrupt::requested() {
             return action;
+        }
+        if self.font_set.take_coalesced_flush(std::time::Instant::now()) {
+            self.layout_deferrable = false;
+            self.needs_style_and_layout = true;
+            self.video_only_nodes.clear();
+            self.bump_paint_epoch();
+            self.needs_repaint = true;
         }
         self.nearby_images();
         self.drain_pending_link_events();
@@ -3980,6 +4070,13 @@ impl Tab {
         );
         if ferrum_js::Interrupt::requested() {
             return action;
+        }
+        if self.font_set.take_coalesced_flush(std::time::Instant::now()) {
+            self.layout_deferrable = false;
+            self.needs_style_and_layout = true;
+            self.video_only_nodes.clear();
+            self.bump_paint_epoch();
+            self.needs_repaint = true;
         }
         self.nearby_images();
         if let Some(js) = &mut self.js {
@@ -4413,8 +4510,6 @@ impl Tab {
                 }
                 if old_st.filters.is_some()
                     || new_st.filters.is_some()
-                    || !old_st.box_shadows.is_empty()
-                    || !new_st.box_shadows.is_empty()
                 {
                     return false;
                 }
@@ -4494,8 +4589,14 @@ impl Tab {
                 let sy = entry.scroll_y / entry_scale;
                 let mut rects = Vec::new();
                 for &nid in &candidate_damage_nodes {
-                    match tree.node_viewport_rect(nid, sx, sy, Some(&offsets)) {
-                        Some(r) if r.width > 0.0 && r.height > 0.0 => rects.push(r),
+                    let outset = self
+                        .styles
+                        .get(&nid)
+                        .map_or([6.0; 4], style_ink_outset);
+                    match tree.node_viewport_rect_with_outset(nid, sx, sy, Some(&offsets), outset) {
+                        Some(r) if r.width > 0.0 && r.height > 0.0 => {
+                            rects.push(r);
+                        }
                         Some(_) => {}
                         None => {
                             all_ok = false;
@@ -4650,6 +4751,7 @@ impl Tab {
             || old.object_position != new.object_position
             || old.dark_color_scheme != new.dark_color_scheme
             || old.box_shadows != new.box_shadows
+            || old.transforms != new.transforms
             || old.background_gradient != new.background_gradient
             || old.background_layers != new.background_layers
             || old.mask_gradients != new.mask_gradients
@@ -4716,6 +4818,7 @@ impl Tab {
             Some(HashMap::new())
         };
 
+        let used_localized_delta = localized.is_some();
         let mut delta_styles = if let Some(delta) = localized {
             delta
         } else {
@@ -4733,9 +4836,8 @@ impl Tab {
             full
         };
 
-        let mut changed: HashMap<NodeId, ComputedStyle> = HashMap::new();
-        let mut svg_affected = false;
         let mut need_full = false;
+        let mut needs_motion_sync = false;
         for (&nid, new_st) in &mut delta_styles {
             let Some(old_st) = self.styles.get(&nid) else {
                 need_full = true;
@@ -4802,23 +4904,56 @@ impl Tab {
                 need_full = true;
                 break;
             }
-            if Self::paint_style_differs(old_st, new_st) {
-                if old_st.motion.is_some() || new_st.motion.is_some() {
-                    // Paint property changed on a motion-bearing node; run full
-                    // pass so `sample_animations` / `css::sync` creates transitions.
+            if old_st.motion.is_some()
+                || new_st.motion.is_some()
+                || old_st.before_block.as_deref().is_some_and(|p| p.motion.is_some())
+                || new_st.before_block.as_deref().is_some_and(|p| p.motion.is_some())
+                || old_st.after_block.as_deref().is_some_and(|p| p.motion.is_some())
+                || new_st.after_block.as_deref().is_some_and(|p| p.motion.is_some())
+            {
+                needs_motion_sync = true;
+            }
+        }
+
+        if !need_full
+            && used_localized_delta
+            && (needs_motion_sync || js.any_node_has_active_animation(&delta_styles))
+            && !js.sample_animations_for_nodes(&self.styles, &mut delta_styles, &combined_sheets)
+        {
+            need_full = true;
+        }
+
+        let mut changed: HashMap<NodeId, ComputedStyle> = HashMap::new();
+        let mut svg_affected = false;
+        let mut any_transform_changed = false;
+        if !need_full {
+            for (&nid, new_st) in &delta_styles {
+                let Some(old_st) = self.styles.get(&nid) else {
+                    need_full = true;
+                    break;
+                };
+                if std::ptr::eq(&**old_st, &**new_st) {
+                    continue;
+                }
+                if !ferrum_layout::is_paint_only_change(old_st, new_st) {
                     need_full = true;
                     break;
                 }
-                if old_st.color != new_st.color
-                    || old_st.fill != new_st.fill
-                    || old_st.stroke != new_st.stroke
-                    || old_st.vector != new_st.vector
-                    || old_st.opacity != new_st.opacity
-                    || old_st.dark_color_scheme != new_st.dark_color_scheme
-                {
-                    svg_affected = true;
+                if Self::paint_style_differs(old_st, new_st) {
+                    if old_st.transforms != new_st.transforms {
+                        any_transform_changed = true;
+                    }
+                    if old_st.color != new_st.color
+                        || old_st.fill != new_st.fill
+                        || old_st.stroke != new_st.stroke
+                        || old_st.vector != new_st.vector
+                        || old_st.opacity != new_st.opacity
+                        || old_st.dark_color_scheme != new_st.dark_color_scheme
+                    {
+                        svg_affected = true;
+                    }
+                    changed.insert(nid, new_st.clone());
                 }
-                changed.insert(nid, new_st.clone());
             }
         }
 
@@ -4862,14 +4997,14 @@ impl Tab {
                 false
             }));
         // Localized hover repaint eligibility: avoid clearing `retained_scroll_bufs`
-        // (and forcing a 220 ms full-page repaint on Wikipedia!) when only simple
-        // paint-only nodes (e.g. `a:hover` color/underline) changed.
-        let localized_hover_ok = !svg_changed
+        // (and forcing a full-page repaint!) when paint-only nodes (including cards
+        // with `:hover` `box-shadow`, `outline`, `text-shadow`, and transitions) changed.
+        let mut localized_hover_ok = !svg_changed
             && !self.retained_scroll_bufs.is_empty()
             && self
                 .retained_scroll_bufs
                 .iter()
-                .all(|e| e.pending_damage_nodes.len() + changed.len() <= 32)
+                .all(|e| e.pending_damage_nodes.len() + changed.len() <= 64)
             && changed.iter().all(|(&nid, new_st)| {
                 if js.doc.as_element(nid).is_some_and(|el| {
                     matches!(el.tag_name.as_str(), "html" | "body")
@@ -4879,18 +5014,8 @@ impl Tab {
                 let Some(old_st) = self.styles.get(&nid) else {
                     return false;
                 };
-                if old_st.transforms.active()
-                    || new_st.transforms.active()
-                    || old_st.filters.is_some()
+                if old_st.filters.is_some()
                     || new_st.filters.is_some()
-                    || old_st.text_shadow.is_some()
-                    || new_st.text_shadow.is_some()
-                    || !old_st.box_shadows.is_empty()
-                    || !new_st.box_shadows.is_empty()
-                    || (old_st.outline_visible
-                        && old_st.outline_width + old_st.outline_offset.max(0.0) > 4.0)
-                    || (new_st.outline_visible
-                        && new_st.outline_width + new_st.outline_offset.max(0.0) > 4.0)
                     || tree.node_paints_marker_or_overflowing_text(nid)
                 {
                     return false;
@@ -4923,7 +5048,9 @@ impl Tab {
                 ) {
                     return false;
                 }
-                let affects_descendants = old_st.opacity != new_st.opacity
+                let affects_descendants = old_st.transforms.active()
+                    || new_st.transforms.active()
+                    || old_st.opacity != new_st.opacity
                     || old_st.visibility_hidden != new_st.visibility_hidden
                     || old_st.clip_rect != new_st.clip_rect
                     || old_st.clip_path != new_st.clip_path
@@ -4944,26 +5071,81 @@ impl Tab {
         } else {
             Vec::new()
         };
+        let mut hover_old_rects: Vec<Vec<Rect>> = Vec::new();
+        if localized_hover_ok {
+            let cur_elem = elem_scroll_snapshot(&self.elem_scroll_x, &self.elem_scroll_y);
+            let offsets = ScrollAxes {
+                x: &self.elem_scroll_x,
+                y: &self.elem_scroll_y,
+            };
+            hover_old_rects.reserve(self.retained_scroll_bufs.len());
+            for entry in &self.retained_scroll_bufs {
+                if entry.elem_scroll != cur_elem {
+                    localized_hover_ok = false;
+                    hover_old_rects.clear();
+                    break;
+                }
+                let entry_scale = f32::from_bits(entry.zoom_bits).max(0.1);
+                let sx = f32::from_bits(entry.scroll_x_bits) / entry_scale;
+                let sy = entry.scroll_y / entry_scale;
+                let mut rects = Vec::with_capacity(changed_ids.len());
+                for &nid in &changed_ids {
+                    let outset = self
+                        .styles
+                        .get(&nid)
+                        .map_or([6.0; 4], style_ink_outset);
+                    match tree.node_viewport_rect_with_outset(nid, sx, sy, Some(&offsets), outset) {
+                        Some(r) if r.width > 0.0 && r.height > 0.0 => {
+                            rects.push(r);
+                        }
+                        Some(_) => {}
+                        None => {
+                            localized_hover_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !localized_hover_ok {
+                    hover_old_rects.clear();
+                    break;
+                }
+                hover_old_rects.push(rects);
+            }
+        }
 
         // Release script snapshots so `Rc::make_mut` patches in place with zero clone.
         js.view.layout = None;
         js.view.styles = Rc::default();
-        Rc::make_mut(tree).update_paint_styles(&changed);
+        let bounds_changed = if any_transform_changed {
+            Rc::make_mut(tree).update_layers(&changed)
+        } else {
+            Rc::make_mut(tree).update_paint_styles(&changed);
+            false
+        };
         Rc::make_mut(&mut self.styles).extend(changed);
         if svg_changed {
             self.svg_cache.clear();
             self.svg_cache_fingerprints.clear();
         }
         js.acknowledge_animation();
-        js.view.styles = Rc::clone(&self.styles);
+        if bounds_changed {
+            view::publish(js, tree, &self.styles, &mut self.elem_scroll_x, &mut self.elem_scroll_y);
+        } else {
+            js.view.styles = Rc::clone(&self.styles);
+        }
         js.view.layout = Some(Rc::clone(tree));
         self.video_only_nodes.clear();
         if localized_hover_ok {
             let new_styles_ptr = Rc::as_ptr(&self.styles) as usize;
             let new_layout_ptr = Rc::as_ptr(tree) as usize;
-            for entry in &mut self.retained_scroll_bufs {
+            for (entry, old_rects) in self
+                .retained_scroll_bufs
+                .iter_mut()
+                .zip(hover_old_rects.into_iter())
+            {
                 entry.styles_ptr = new_styles_ptr;
                 entry.layout_ptr = new_layout_ptr;
+                entry.pending_old_rects.extend(old_rects);
                 for &nid in &changed_ids {
                     if !entry.pending_damage_nodes.contains(&nid) {
                         entry.pending_damage_nodes.push(nid);
@@ -5198,14 +5380,22 @@ impl Tab {
         if !pending_inline_imgs.is_empty() {
             let decoded_inline = if pending_inline_imgs.len() >= 2 {
                 pool::TabPool::global().parallel_map(pending_inline_imgs, |(key, bytes, blob_url)| {
-                    let res = decode_image_resource(&bytes);
+                    let res = decode_image_resource(&bytes).map(|img| {
+                        img.prewarm_mip_pyramid();
+                        img
+                    });
                     (key, blob_url, res)
                 })
             } else {
                 pending_inline_imgs
                     .into_iter()
                     .map(|(key, bytes, blob_url)| {
-                        let res = decode_image_resource(&bytes);
+                        let res = decode_image_resource(&bytes).map(|img| {
+                            if img.width >= 256 || img.height >= 256 {
+                                img.prewarm_mip_pyramid();
+                            }
+                            img
+                        });
                         (key, blob_url, res)
                     })
                     .collect()
@@ -5468,6 +5658,7 @@ impl Tab {
         }
         self.select_images(image_nodes);
         self.last_img_scan_len = self.js.as_ref().map_or(0, |js| js.doc.nodes.len());
+        self.font_set.clear_coalesced();
         self.nearby_images();
         self.sync_rendered_image_animations(std::time::Instant::now());
         for (raw_src, img_url) in pending_img_fetches {
@@ -5636,10 +5827,6 @@ impl Tab {
     /// Executes ready parser-inserted blocking, deferred, and ordered dynamic `<script>` elements
     /// in strict HTML5 order, firing `script.onload` / `script.onerror` on each and
     /// `DOMContentLoaded` + `window.load` once drained.
-    fn flush_ordered_scripts(&mut self) {
-        self.flush_ordered_scripts_budgeted(None);
-    }
-
     fn flush_ordered_scripts_budgeted(&mut self, deadline: Option<std::time::Instant>) {
         if self.js.is_none() {
             return;
@@ -6411,6 +6598,28 @@ impl Tab {
         }
     }
 
+    pub(super) fn note_active_scroll_gesture(&mut self, delay: std::time::Duration) {
+        let deadline = std::time::Instant::now() + delay;
+        self.wheel_retest_after = Some(deadline);
+        self.pointer.schedule_retest_after(deadline);
+    }
+
+    #[inline]
+    fn is_scroll_hover_suppressed(&self, now: std::time::Instant) -> bool {
+        self.smooth_scroll.is_active()
+            || self.wheel_retest_after.is_some_and(|deadline| now < deadline)
+    }
+
+    fn cached_cursor_icon(&self) -> CursorIcon {
+        let Some(top) = self.pointer.last.as_ref().and_then(|_| self.pointer.top_node()) else {
+            return CursorIcon::Default;
+        };
+        if self.styles.get(&top).is_some_and(|s| s.cursor_pointer) {
+            return CursorIcon::Pointer;
+        }
+        CursorIcon::Default
+    }
+
     pub fn scroll_by(&mut self, dx: f32, dy: f32) {
         if let Some(w) = &self.worker {
             w.post(Command::ScrollBy(dx,dy));
@@ -6421,7 +6630,12 @@ impl Tab {
         if dx == 0. && dy == 0. { return; }
         let (old_x, old_y) = (self.scroll_x, self.scroll_y);
         self.scroll_x = (self.scroll_x + dx).max(0.0);
-        self.scroll_y += dy;
+        let next_y = self.scroll_y + dy;
+        self.scroll_y = if dy != 0.0 && (dy - dy.round()).abs() < 1e-3 {
+            next_y.round()
+        } else {
+            next_y
+        };
         self.clamp_scroll();
         if (self.scroll_y - old_y).abs() > 0.1 || (self.scroll_x - old_x).abs() > 0.1 {
             self.pointer.defer_retest(std::time::Duration::from_millis(200));
@@ -6616,6 +6830,11 @@ impl Tab {
             return false;
         }
         self.video_only_nodes.clear();
+        self.last_paint_damage = TabPaintDamage {
+            incremental: false,
+            scroll_shift: None,
+            dirty_spans: vec![(0, vp_rect.height.round().max(0.0) as u32)],
+        };
         let prev_layout_ptr = self.layout.as_ref().map(|l| Rc::as_ptr(l) as usize);
         self.set_viewport(vp_rect.width, vp_rect.height, self.dark_mode);
         self.ensure_layout(fonts);
@@ -6735,7 +6954,7 @@ impl Tab {
                 let cur_elem = elem_scroll_snapshot(&self.elem_scroll_x, &self.elem_scroll_y);
                 let elem_changed = cur_elem != self.retained_scroll_bufs[slot_idx].elem_scroll;
                 let dy = raw_dy.round() as i32;
-                let max_shift = (vp_h * 3) / 4;
+                let max_shift = (vp_h - 16).max(1);
                 // A GPU-promoted video punches a transparent hole into the CPU frame;
                 // the retained scroll blit is safe only while that hole translates by
                 // exactly the same device-pixel delta as the rest of the page.
@@ -6793,14 +7012,20 @@ impl Tab {
                         }
                     }
                     for &nid in &hover_dirty_nodes {
-                        if let Some(vr) = layout.node_viewport_rect(nid, sx, sy, Some(&offsets)) {
+                        let outset = self
+                            .styles
+                            .get(&nid)
+                            .map_or([6.0; 4], style_ink_outset);
+                        if let Some(vr) =
+                            layout.node_viewport_rect_with_outset(nid, sx, sy, Some(&offsets), outset)
+                        {
                             if vr.width > 0.0 && vr.height > 0.0 {
                                 push_clamped(
                                     &mut dirty_rects,
-                                    vp_rect.x + vr.x * scale - 6.0,
-                                    vp_rect.y + vr.y * scale - 6.0,
-                                    vp_rect.x + vr.right() * scale + 6.0,
-                                    vp_rect.y + vr.bottom() * scale + 6.0,
+                                    vp_rect.x + vr.x * scale - 2.0,
+                                    vp_rect.y + vr.y * scale - 2.0,
+                                    vp_rect.x + vr.right() * scale + 2.0,
+                                    vp_rect.y + vr.bottom() * scale + 2.0,
                                 );
                             }
                         } else {
@@ -6815,32 +7040,32 @@ impl Tab {
                             .map(|r| (r.width.ceil() as u64) * (r.height.ceil() as u64))
                             .sum();
                         if dirty_area * 4 <= vp_area * 3 {
-                            for dr in merged {
-                                paint_with_sprites(Some(&self.svg_sprites),
-                                    painter,
-                                    &mut js.fonts,
-                                    PaintWebpageParams {
-                                        doc: &js.doc,
-                                        layout,
-                                        styles: &self.styles,
-                                        images: &self.images,
-                                        svg_cache: &mut self.svg_cache,
-                                        frame_surfaces: Some(&self.frames.surfaces),
-                                        viewport_rect: vp_rect,
-                                        scroll_x: self.scroll_x,
-                                        scroll_y: self.scroll_y,
-                                        zoom: self.zoom,
-                                        focused_node: self.interaction.focused,
-                                        caret_visible: eff_caret,
-                                        search_matches: &self.search_matches,
-                                        active_match_idx: self.active_match,
-                                        selection_rects: &self.sel_rects,
-                                        inspected_node: self.inspected_node,
-                                        elem_scroll_y: Some(&offsets),
-                                    },
-                                    Some(dr),
-                                );
-                            }
+                            let dirty_spans = rects_to_viewport_row_spans(&merged, vp_y, vp_h);
+                            paint_webpage_rects_fast(
+                                Some(&self.svg_sprites),
+                                painter,
+                                &mut js.fonts,
+                                PaintWebpageParams {
+                                    doc: &js.doc,
+                                    layout,
+                                    styles: &self.styles,
+                                    images: &self.images,
+                                    svg_cache: &mut self.svg_cache,
+                                    frame_surfaces: Some(&self.frames.surfaces),
+                                    viewport_rect: vp_rect,
+                                    scroll_x: self.scroll_x,
+                                    scroll_y: self.scroll_y,
+                                    zoom: self.zoom,
+                                    focused_node: self.interaction.focused,
+                                    caret_visible: eff_caret,
+                                    search_matches: &self.search_matches,
+                                    active_match_idx: self.active_match,
+                                    selection_rects: &self.sel_rects,
+                                    inspected_node: self.inspected_node,
+                                    elem_scroll_y: Some(&offsets),
+                                },
+                                &merged,
+                            );
                             record_svg_fingerprints(
                                 &js.doc,
                                 &self.styles,
@@ -6849,6 +7074,11 @@ impl Tab {
                             );
                             js.record_paint();
                             self.scroll_blit_hits += 1;
+                            self.last_paint_damage = TabPaintDamage {
+                                incremental: true,
+                                scroll_shift: None,
+                                dirty_spans,
+                            };
                             return false;
                         }
                     }
@@ -7104,14 +7334,24 @@ impl Tab {
                                 }
                                 let mut inner_hover_ok = true;
                                 for &nid in &hover_dirty_nodes {
-                                    match layout.node_viewport_rect(nid, sx, sy, Some(&offsets)) {
+                                    let outset = self
+                                        .styles
+                                        .get(&nid)
+                                        .map_or([6.0; 4], style_ink_outset);
+                                    match layout.node_viewport_rect_with_outset(
+                                        nid,
+                                        sx,
+                                        sy,
+                                        Some(&offsets),
+                                        outset,
+                                    ) {
                                         Some(vr) if vr.width > 0.0 && vr.height > 0.0 => {
                                             push_clamped(
                                                 &mut inner_dirty,
-                                                vp_rect.x + vr.x * scale - 6.0,
-                                                vp_rect.y + vr.y * scale - 6.0,
-                                                vp_rect.x + vr.right() * scale + 6.0,
-                                                vp_rect.y + vr.bottom() * scale + 6.0,
+                                                vp_rect.x + vr.x * scale - 2.0,
+                                                vp_rect.y + vr.y * scale - 2.0,
+                                                vp_rect.x + vr.right() * scale + 2.0,
+                                                vp_rect.y + vr.bottom() * scale + 2.0,
                                             );
                                         }
                                         Some(_) => {}
@@ -7129,6 +7369,8 @@ impl Tab {
                                         .map(|r| (r.width.ceil() as u64) * (r.height.ceil() as u64))
                                         .sum();
                                     if !merged.is_empty() && dirty_area * 4 <= port_area * 3 {
+                                        let dirty_spans =
+                                            rects_to_viewport_row_spans(&merged, vp_y, vp_h);
                                         painter.scroll_rect_y(
                                             px0 as usize,
                                             sy0 as usize,
@@ -7136,33 +7378,31 @@ impl Tab {
                                             sh as usize,
                                             inner_dy as isize,
                                         );
-                                        for dr in merged {
-                                            paint_with_sprites(
-                                                Some(&self.svg_sprites),
-                                                painter,
-                                                &mut js.fonts,
-                                                PaintWebpageParams {
-                                                    doc: &js.doc,
-                                                    layout,
-                                                    styles: &self.styles,
-                                                    images: &self.images,
-                                                    svg_cache: &mut self.svg_cache,
-                                                    frame_surfaces: Some(&self.frames.surfaces),
-                                                    viewport_rect: vp_rect,
-                                                    scroll_x: self.scroll_x,
-                                                    scroll_y: self.scroll_y,
-                                                    zoom: self.zoom,
-                                                    focused_node: self.interaction.focused,
-                                                    caret_visible: eff_caret,
-                                                    search_matches: &self.search_matches,
-                                                    active_match_idx: self.active_match,
-                                                    selection_rects: &self.sel_rects,
-                                                    inspected_node: self.inspected_node,
-                                                    elem_scroll_y: Some(&offsets),
-                                                },
-                                                Some(dr),
-                                            );
-                                        }
+                                        paint_webpage_rects_fast(
+                                            Some(&self.svg_sprites),
+                                            painter,
+                                            &mut js.fonts,
+                                            PaintWebpageParams {
+                                                doc: &js.doc,
+                                                layout,
+                                                styles: &self.styles,
+                                                images: &self.images,
+                                                svg_cache: &mut self.svg_cache,
+                                                frame_surfaces: Some(&self.frames.surfaces),
+                                                viewport_rect: vp_rect,
+                                                scroll_x: self.scroll_x,
+                                                scroll_y: self.scroll_y,
+                                                zoom: self.zoom,
+                                                focused_node: self.interaction.focused,
+                                                caret_visible: eff_caret,
+                                                search_matches: &self.search_matches,
+                                                active_match_idx: self.active_match,
+                                                selection_rects: &self.sel_rects,
+                                                inspected_node: self.inspected_node,
+                                                elem_scroll_y: Some(&offsets),
+                                            },
+                                            &merged,
+                                        );
                                         self.retained_scroll_bufs[slot_idx].elem_scroll =
                                             cur_elem.clone();
                                         self.retained_scroll_bufs[slot_idx].scroll_subrect =
@@ -7177,6 +7417,19 @@ impl Tab {
                                         );
                                         js.record_paint();
                                         self.scroll_blit_hits += 1;
+                                        self.last_paint_damage = TabPaintDamage {
+                                            incremental: true,
+                                            scroll_shift: Some(ferrum_platform::GpuScrollShift {
+                                                rect: ferrum_platform::PixelBox {
+                                                    x: (px0 - vp_x).max(0) as u32,
+                                                    y: (sy0 - vp_y).max(0) as u32,
+                                                    width: sw.max(0) as u32,
+                                                    height: sh.max(0) as u32,
+                                                },
+                                                dy: inner_dy,
+                                            }),
+                                            dirty_spans,
+                                        };
                                         inner_blit_done = true;
                                     }
                                 }
@@ -7207,22 +7460,34 @@ impl Tab {
                             if or.width > 0.0 && or.height > 0.0 {
                                 push_clamped(
                                     &mut dirty_rects,
-                                    vp_rect.x + or.x * scale - 6.0,
-                                    vp_rect.y + or.y * scale - 6.0,
-                                    vp_rect.x + or.right() * scale + 6.0,
-                                    vp_rect.y + or.bottom() * scale + 6.0,
+                                    vp_rect.x + or.x * scale - 2.0,
+                                    vp_rect.y + or.y * scale - 2.0,
+                                    vp_rect.x + or.right() * scale + 2.0,
+                                    vp_rect.y + or.bottom() * scale + 2.0,
                                 );
                             }
                         }
                         for &nid in &hover_dirty_nodes {
-                            match layout.node_viewport_rect(nid, sx, sy, Some(&offsets)) {
-                                Some(vr) if vr.width > 0.0 && vr.height > 0.0 => push_clamped(
-                                    &mut dirty_rects,
-                                    vp_rect.x + vr.x * scale - 6.0,
-                                    vp_rect.y + vr.y * scale - 6.0,
-                                    vp_rect.x + vr.right() * scale + 6.0,
-                                    vp_rect.y + vr.bottom() * scale + 6.0,
-                                ),
+                            let outset = self
+                                .styles
+                                .get(&nid)
+                                .map_or([6.0; 4], style_ink_outset);
+                            match layout.node_viewport_rect_with_outset(
+                                nid,
+                                sx,
+                                sy,
+                                Some(&offsets),
+                                outset,
+                            ) {
+                                Some(vr) if vr.width > 0.0 && vr.height > 0.0 => {
+                                    push_clamped(
+                                        &mut dirty_rects,
+                                        vp_rect.x + vr.x * scale - 2.0,
+                                        vp_rect.y + vr.y * scale - 2.0,
+                                        vp_rect.x + vr.right() * scale + 2.0,
+                                        vp_rect.y + vr.bottom() * scale + 2.0,
+                                    );
+                                }
                                 Some(_) => {}
                                 None => {
                                     all_resolved = false;
@@ -7233,32 +7498,32 @@ impl Tab {
                     }
                     if all_resolved {
                         let merged = merge_dirty_rects(dirty_rects);
-                        for dr in merged {
-                            paint_with_sprites(Some(&self.svg_sprites),
-                                painter,
-                                &mut js.fonts,
-                                PaintWebpageParams {
-                                    doc: &js.doc,
-                                    layout,
-                                    styles: &self.styles,
-                                    images: &self.images,
-                                    svg_cache: &mut self.svg_cache,
-                                    frame_surfaces: Some(&self.frames.surfaces),
-                                    viewport_rect: vp_rect,
-                                    scroll_x: self.scroll_x,
-                                    scroll_y: self.scroll_y,
-                                    zoom: self.zoom,
-                                    focused_node: self.interaction.focused,
-                                    caret_visible: eff_caret,
-                                    search_matches: &self.search_matches,
-                                    active_match_idx: self.active_match,
-                                    selection_rects: &self.sel_rects,
-                                    inspected_node: self.inspected_node,
-                                    elem_scroll_y: Some(&offsets),
-                                },
-                                Some(dr),
-                            );
-                        }
+                        let dirty_spans = rects_to_viewport_row_spans(&merged, vp_y, vp_h);
+                        paint_webpage_rects_fast(
+                            Some(&self.svg_sprites),
+                            painter,
+                            &mut js.fonts,
+                            PaintWebpageParams {
+                                doc: &js.doc,
+                                layout,
+                                styles: &self.styles,
+                                images: &self.images,
+                                svg_cache: &mut self.svg_cache,
+                                frame_surfaces: Some(&self.frames.surfaces),
+                                viewport_rect: vp_rect,
+                                scroll_x: self.scroll_x,
+                                scroll_y: self.scroll_y,
+                                zoom: self.zoom,
+                                focused_node: self.interaction.focused,
+                                caret_visible: eff_caret,
+                                search_matches: &self.search_matches,
+                                active_match_idx: self.active_match,
+                                selection_rects: &self.sel_rects,
+                                inspected_node: self.inspected_node,
+                                elem_scroll_y: Some(&offsets),
+                            },
+                            &merged,
+                        );
                         self.retained_scroll_bufs[slot_idx].elem_scroll = cur_elem.clone();
                         if let Some(plan) = layout.scroll_blit_fixed_plan(
                             self.scroll_x / scale,
@@ -7276,6 +7541,11 @@ impl Tab {
                         );
                         js.record_paint();
                         self.scroll_blit_hits += 1;
+                        self.last_paint_damage = TabPaintDamage {
+                            incremental: true,
+                            scroll_shift: None,
+                            dirty_spans,
+                        };
                         return false;
                     }
                 } else if dy != 0
@@ -7322,7 +7592,7 @@ impl Tab {
                     };
                     let sub_w = sub_x1 - sub_x0;
                     let sub_h = sub_y1 - sub_y0;
-                    let sub_max_shift = (sub_h * 3) / 4;
+                    let sub_max_shift = (sub_h - 16).max(1);
                     if dy.abs() <= sub_max_shift {
                         let sub_x0_f = sub_x0 as f32;
                         let sub_y0_f = sub_y0 as f32;
@@ -7438,10 +7708,10 @@ impl Tab {
                             if or.width <= 0.0 || or.height <= 0.0 {
                                 return;
                             }
-                            let ox0 = vp_rect.x + or.x * scale - 6.0;
-                            let oy0 = vp_rect.y + or.y * scale - 6.0;
-                            let ox1 = vp_rect.x + or.right() * scale + 6.0;
-                            let oy1 = vp_rect.y + or.bottom() * scale + 6.0;
+                            let ox0 = vp_rect.x + or.x * scale - 2.0;
+                            let oy0 = vp_rect.y + or.y * scale - 2.0;
+                            let ox1 = vp_rect.x + or.right() * scale + 2.0;
+                            let oy1 = vp_rect.y + or.bottom() * scale + 2.0;
                             push_clamped_sub(
                                 list,
                                 ox0,
@@ -7467,18 +7737,34 @@ impl Tab {
                             let old_sy = old_scroll_y / scale;
                             let new_sy = self.scroll_y / scale;
                             for &nid in &hover_dirty_nodes {
+                                let outset = self
+                                    .styles
+                                    .get(&nid)
+                                    .map_or([6.0; 4], style_ink_outset);
                                 if let (Some(or), Some(nr)) = (
-                                    layout.node_viewport_rect(nid, sx, old_sy, Some(&offsets)),
-                                    layout.node_viewport_rect(nid, sx, new_sy, Some(&offsets)),
+                                    layout.node_viewport_rect_with_outset(
+                                        nid,
+                                        sx,
+                                        old_sy,
+                                        Some(&offsets),
+                                        outset,
+                                    ),
+                                    layout.node_viewport_rect_with_outset(
+                                        nid,
+                                        sx,
+                                        new_sy,
+                                        Some(&offsets),
+                                        outset,
+                                    ),
                                 ) {
                                     push_old_damage(&mut dirty_rects, or);
                                     if nr.width > 0.0 && nr.height > 0.0 {
                                         push_clamped(
                                             &mut dirty_rects,
-                                            vp_rect.x + nr.x * scale - 6.0,
-                                            vp_rect.y + nr.y * scale - 6.0,
-                                            vp_rect.x + nr.right() * scale + 6.0,
-                                            vp_rect.y + nr.bottom() * scale + 6.0,
+                                            vp_rect.x + nr.x * scale - 2.0,
+                                            vp_rect.y + nr.y * scale - 2.0,
+                                            vp_rect.x + nr.right() * scale + 2.0,
+                                            vp_rect.y + nr.bottom() * scale + 2.0,
                                         );
                                     }
                                 } else {
@@ -7493,7 +7779,9 @@ impl Tab {
                                 .iter()
                                 .map(|r| (r.width.ceil() as u64) * (r.height.ceil() as u64))
                                 .sum();
-                            if !merged.is_empty() && dirty_area * 4 <= vp_area * 3 {
+                            if !merged.is_empty() && dirty_area * 10 <= vp_area * 9 {
+                                let dirty_spans =
+                                    rects_to_viewport_row_spans(&merged, vp_y, vp_h);
                                 painter.scroll_rect_y(
                                     sub_x0 as usize,
                                     sub_y0 as usize,
@@ -7501,33 +7789,31 @@ impl Tab {
                                     sub_h as usize,
                                     dy as isize,
                                 );
-                                for dr in merged {
-                                    paint_with_sprites(
-                                        Some(&self.svg_sprites),
-                                        painter,
-                                        &mut js.fonts,
-                                        PaintWebpageParams {
-                                            doc: &js.doc,
-                                            layout,
-                                            styles: &self.styles,
-                                            images: &self.images,
-                                            svg_cache: &mut self.svg_cache,
-                                            frame_surfaces: Some(&self.frames.surfaces),
-                                            viewport_rect: vp_rect,
-                                            scroll_x: self.scroll_x,
-                                            scroll_y: self.scroll_y,
-                                            zoom: self.zoom,
-                                            focused_node: self.interaction.focused,
-                                            caret_visible: eff_caret,
-                                            search_matches: &self.search_matches,
-                                            active_match_idx: self.active_match,
-                                            selection_rects: &self.sel_rects,
-                                            inspected_node: self.inspected_node,
-                                            elem_scroll_y: Some(&offsets),
-                                        },
-                                        Some(dr),
-                                    );
-                                }
+                                paint_webpage_rects_fast(
+                                    Some(&self.svg_sprites),
+                                    painter,
+                                    &mut js.fonts,
+                                    PaintWebpageParams {
+                                        doc: &js.doc,
+                                        layout,
+                                        styles: &self.styles,
+                                        images: &self.images,
+                                        svg_cache: &mut self.svg_cache,
+                                        frame_surfaces: Some(&self.frames.surfaces),
+                                        viewport_rect: vp_rect,
+                                        scroll_x: self.scroll_x,
+                                        scroll_y: self.scroll_y,
+                                        zoom: self.zoom,
+                                        focused_node: self.interaction.focused,
+                                        caret_visible: eff_caret,
+                                        search_matches: &self.search_matches,
+                                        active_match_idx: self.active_match,
+                                        selection_rects: &self.sel_rects,
+                                        inspected_node: self.inspected_node,
+                                        elem_scroll_y: Some(&offsets),
+                                    },
+                                    &merged,
+                                );
                                 self.retained_scroll_bufs[slot_idx].scroll_y = self.scroll_y;
                                 self.retained_scroll_bufs[slot_idx].scroll_subrect =
                                     new_plan.scroll_subrect;
@@ -7541,6 +7827,19 @@ impl Tab {
                                 );
                                 js.record_paint();
                                 self.scroll_blit_hits += 1;
+                                self.last_paint_damage = TabPaintDamage {
+                                    incremental: true,
+                                    scroll_shift: Some(ferrum_platform::GpuScrollShift {
+                                        rect: ferrum_platform::PixelBox {
+                                            x: (sub_x0 - vp_x).max(0) as u32,
+                                            y: (sub_y0 - vp_y).max(0) as u32,
+                                            width: sub_w.max(0) as u32,
+                                            height: sub_h.max(0) as u32,
+                                        },
+                                        dy,
+                                    }),
+                                    dirty_spans,
+                                };
                                 return false;
                             }
                         }
@@ -7548,7 +7847,9 @@ impl Tab {
                 }
             }
 
-            paint_with_sprites(Some(&self.svg_sprites),
+            let paint_rect = effective_dirty.unwrap_or(vp_rect);
+            paint_webpage_rects_fast(
+                Some(&self.svg_sprites),
                 painter,
                 &mut js.fonts,
                 PaintWebpageParams {
@@ -7570,7 +7871,7 @@ impl Tab {
                     inspected_node: self.inspected_node,
                     elem_scroll_y: Some(&offsets),
                 },
-                effective_dirty,
+                &[paint_rect],
             );
             if let Some(popup) = &self.select_popup
                 && let Some(geom) = select_popup_geometry_for_parts(
@@ -7657,6 +7958,19 @@ impl Tab {
                 self.retained_scroll_bufs.retain(|e| e.buf_ptr != buf_ptr);
             }
 
+            if let Some(dr) = effective_dirty {
+                self.last_paint_damage = TabPaintDamage {
+                    incremental: true,
+                    scroll_shift: None,
+                    dirty_spans: rects_to_viewport_row_spans(&[dr], vp_y, vp_h),
+                };
+            } else {
+                self.last_paint_damage = TabPaintDamage {
+                    incremental: false,
+                    scroll_shift: None,
+                    dirty_spans: vec![(0, vp_h.max(0) as u32)],
+                };
+            }
             effective_dirty.is_some()
         } else {
             self.retained_scroll_bufs.clear();
@@ -8322,6 +8636,25 @@ impl Tab {
             }
             self.leave_pointer();
             return (CursorIcon::Default, None);
+        }
+        let now = std::time::Instant::now();
+        if self.select_popup.is_none()
+            && !has_capture
+            && range_drag.is_none()
+            && self.mouse_buttons_mask == 0
+            && !self.selecting_text
+            && !self.is_capturing_pointer()
+            && self.is_scroll_hover_suppressed(now)
+        {
+            self.pointer.last = Some(pointer::Location {
+                vp: vp_rect,
+                x: sx,
+                y: sy,
+                mods,
+            });
+            self.pointer
+                .schedule_retest_after(now + std::time::Duration::from_millis(120));
+            return (self.cached_cursor_icon(), None);
         }
         let loc = pointer::Location { vp: vp_rect, x: sx, y: sy, mods };
         let hit = self.hit_test(vp_rect, sx, sy);
@@ -9439,6 +9772,118 @@ impl Tab {
     }
 }
 
+/// Computes conservative CSS-pixel ink outsets `[left, top, right, bottom]` around
+/// an element's border box covering outer `box-shadow`s, `outline`, `text-shadow`,
+/// and anti-aliasing seams for localized partial repaints.
+fn style_ink_outset(st: &ComputedStyle) -> [f32; 4] {
+    let mut out = [6.0f32; 4];
+    if st.outline_visible && !st.outline_none {
+        let m = st.outline_width.max(0.0) + st.outline_offset.max(0.0) + 4.0;
+        for v in &mut out {
+            *v = (*v).max(m);
+        }
+    }
+    for sh in &st.box_shadows {
+        if sh.inset || sh.color.a == 0 {
+            continue;
+        }
+        let reach = sh.spread + sh.blur.max(0.5) * 1.6 + 4.0;
+        out[0] = out[0].max((-sh.offset_x + reach).max(0.0));
+        out[1] = out[1].max((-sh.offset_y + reach).max(0.0));
+        out[2] = out[2].max((sh.offset_x + reach).max(0.0));
+        out[3] = out[3].max((sh.offset_y + reach).max(0.0));
+    }
+    if let Some((ox, oy, col)) = st.text_shadow
+        && col.a > 0
+    {
+        out[0] = out[0].max((-ox + 6.0).max(0.0));
+        out[1] = out[1].max((-oy + 6.0).max(0.0));
+        out[2] = out[2].max((ox + 6.0).max(0.0));
+        out[3] = out[3].max((oy + 6.0).max(0.0));
+    }
+    out
+}
+
+/// Paints `dirty_rects` using a single `layout.placements(...)` pass, and when the total
+/// repainted pixel area exceeds `PARALLEL_BAND_MIN_PIXELS`, records a thread-safe
+/// `PaintDisplayList` and rasterizes disjoint horizontal bands in parallel across `TabPool`.
+fn paint_webpage_rects_fast(
+    sprites: Option<&ferrum_image::svg::SvgSprites>,
+    painter: &mut Painter,
+    fonts: &mut FontSystem,
+    params: PaintWebpageParams<'_>,
+    dirty_rects: &[Rect],
+) {
+    const PARALLEL_BAND_MIN_PIXELS: usize = 360_000;
+    let vp = params.viewport_rect;
+    let pw = painter.width as i32;
+    let ph = painter.height as i32;
+    let mut min_y0 = ph;
+    let mut max_y1 = 0i32;
+    let mut total_area = 0usize;
+    let mut full_width_exact = dirty_rects.len() == 1
+        && vp.x == 0.0
+        && vp.width == pw as f32
+        && vp.y.fract() == 0.0
+        && vp.height.fract() == 0.0;
+    for dr in dirty_rects {
+        let cx0 = vp.x.max(dr.x).max(0.0);
+        let cy0 = vp.y.max(dr.y).max(0.0);
+        let cx1 = (vp.x + vp.width).min(dr.x + dr.width).min(pw as f32);
+        let cy1 = (vp.y + vp.height).min(dr.y + dr.height).min(ph as f32);
+        if cx1 > cx0 && cy1 > cy0 {
+            let iy0 = (cy0.floor() as i32).clamp(0, ph);
+            let iy1 = (cy1.ceil() as i32).clamp(iy0, ph);
+            let ix0 = (cx0.floor() as i32).clamp(0, pw);
+            let ix1 = (cx1.ceil() as i32).clamp(ix0, pw);
+            min_y0 = min_y0.min(iy0);
+            max_y1 = max_y1.max(iy1);
+            total_area =
+                total_area.saturating_add(((ix1 - ix0) as usize) * ((iy1 - iy0) as usize));
+            if cx0 != 0.0 || cx1 != pw as f32 || cy0 != iy0 as f32 || cy1 != iy1 as f32 {
+                full_width_exact = false;
+            }
+        } else {
+            full_width_exact = false;
+        }
+    }
+
+    if total_area >= PARALLEL_BAND_MIN_PIXELS
+        && max_y1 - min_y0 >= 32
+        && pw > 0
+        && params.doc.nodes.len() >= 24
+    {
+        painter.begin_recording();
+        paint_dirty_rects_with_sprites(sprites, painter, fonts, params, dirty_rects);
+        if let Some(list) = painter.finish_recording() {
+            let stride = pw as usize;
+            let width = painter.width;
+            let preserve_backdrop = !full_width_exact;
+            let slice =
+                &mut painter.pixels[(min_y0 as usize) * stride..(max_y1 as usize) * stride];
+            if list.op_count() < 24 {
+                list.replay_band(min_y0, slice, width, preserve_backdrop);
+            } else {
+                pool::TabPool::raster().parallel_bands_mut(
+                    slice,
+                    stride,
+                    PARALLEL_BAND_MIN_PIXELS / 2,
+                    |row_off, band_pixels| {
+                        list.replay_band(
+                            min_y0 + row_off as i32,
+                            band_pixels,
+                            width,
+                            preserve_backdrop,
+                        );
+                    },
+                );
+            }
+        }
+    } else {
+        paint_dirty_rects_with_sprites(sprites, painter, fonts, params, dirty_rects);
+    }
+}
+
 /// Extracts a document-local `#id` fragment from an SVG attribute/CSS value
 /// (`#id`, `url(#id)`, `url('#id')`, or `url("#id")`).
 fn extract_svg_fragment(raw: &str) -> Option<&str> {
@@ -10287,11 +10732,13 @@ mod scroll_blit_tests {
     #[test]
     fn hover_on_transition_link_synchronizes_css_transition_while_unrelated_hover_stays_fast() {
         let html = r#"<!doctype html><html><head><style>
-            a { display: inline-block; color: rgb(0, 0, 255); }
+            a { display: inline-block; color: rgb(0, 0, 255); width: 40px; }
             #t { transition: color 1s linear; }
             #t:hover { color: rgb(255, 0, 0); }
+            #w { transition: width 1s linear; }
+            #w:hover { width: 80px; }
             #plain:hover { color: rgb(0, 128, 0); }
-        </style></head><body><a id="t">T</a><a id="plain">P</a></body></html>"#;
+        </style></head><body><a id="t">T</a><a id="w">W</a><a id="plain">P</a></body></html>"#;
         let mut storage = BrowserStorage::in_memory();
         let http = HttpClient::new();
         let url = Url::parse("https://example.test/transition-hover").unwrap();
@@ -10300,6 +10747,7 @@ mod scroll_blit_tests {
         tab.install_html_document(url, html.to_string(), None, None, &mut storage);
         tab.ensure_layout(&mut fonts);
         let t = tab.doc().unwrap().get_element_by_id("t").unwrap();
+        let w = tab.doc().unwrap().get_element_by_id("w").unwrap();
         let plain = tab.doc().unwrap().get_element_by_id("plain").unwrap();
 
         // 1. Hovering `#plain` does NOT touch `#t` -> stays on localized fast path (`needs_style_and_layout == false`).
@@ -10309,18 +10757,33 @@ mod scroll_blit_tests {
         tab.apply_hover_styles();
         assert!(!tab.needs_style_and_layout, "unrelated hover must not trigger full layout");
 
-        // 2. Hovering `#t` (which has `transition: color 1s linear` and changes color)
-        //    must fall back to full sync so `sample_animations` registers the transition.
+        // 2. Hovering `#t` (`transition: color 1s linear`, paint-only) registers the CSS
+        //    transition in-place via `sample_animations_for_nodes` WITHOUT full relayout!
         tab.interaction.hovered.clear();
         tab.interaction.hovered.insert(t);
         tab.hover_changed_nodes.extend([plain, t]);
         tab.hover_style_dirty = true;
         tab.apply_hover_styles();
-        assert!(tab.needs_style_and_layout, "changed paint property on transition node must sync animations");
+        assert!(
+            !tab.needs_style_and_layout,
+            "paint-only transition hover must stay on localized fast path without full layout"
+        );
+        {
+            let js = tab.js.as_mut().unwrap();
+            let count = js.eval_script("document.getAnimations().length").unwrap();
+            assert_eq!(js.val_to_string(&count), "1", "paint-only CSS transition must be registered immediately on hover");
+        }
+
+        // 3. Hovering `#w` (`transition: width 1s linear`, layout-affecting) falls back to full sync.
+        tab.interaction.hovered.insert(w);
+        tab.hover_changed_nodes.push(w);
+        tab.hover_style_dirty = true;
+        tab.apply_hover_styles();
+        assert!(tab.needs_style_and_layout, "layout-affecting transition hover must request full layout");
         tab.ensure_layout(&mut fonts);
         let js = tab.js.as_mut().unwrap();
         let count = js.eval_script("document.getAnimations().length").unwrap();
-        assert_eq!(js.val_to_string(&count), "1", "CSS transition must be registered on hover");
+        assert_eq!(js.val_to_string(&count), "2", "layout CSS transition must be registered on hover");
     }
     #[test]
     fn scroll_blit_with_filtered_fixed_header_matches_full_paint() {

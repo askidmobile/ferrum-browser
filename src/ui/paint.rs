@@ -334,6 +334,33 @@ fn hovered_control(
     None
 }
 
+pub fn is_hovering_top_tooltip_control(layout: &ChromeLayout, mouse_pos: (f32, f32)) -> bool {
+    let (mx, my) = mouse_pos;
+    let hits = |r: Rect| r.width > 0.0 && r.height > 0.0 && r.contains(mx, my);
+    [
+        layout.win_min_btn,
+        layout.win_max_btn,
+        layout.win_close_btn,
+        layout.new_tab_btn,
+        layout.reload_btn,
+        layout.back_btn,
+        layout.fwd_btn,
+        layout.home_btn,
+        layout.lock_btn,
+        layout.star_btn,
+        layout.zoom_out_btn,
+        layout.zoom_reset_btn,
+        layout.zoom_in_btn,
+        layout.find_btn,
+        layout.theme_btn,
+        layout.devtools_btn,
+        layout.menu_btn,
+    ]
+    .into_iter()
+    .any(hits)
+        || layout.tab_rects.iter().any(|&(_, _, cr)| cr.contains(mx, my))
+}
+
 /// Repaints ONLY the vertical scrollbar track & thumb, allowing scroll frames
 /// with clean top chrome to skip redrawing the tab bar, toolbar, omnibox, and bookmarks.
 pub fn paint_scrollbar(

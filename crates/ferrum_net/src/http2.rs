@@ -24,7 +24,7 @@ const MAX_POOLED: usize = 36;
 const MAX_CONNS_PER_ORIGIN: usize = 3;
 const LOW_STREAMS_THRESHOLD: usize = 16;
 const EXPAND_BACKOFF: Duration = Duration::from_secs(5);
-const MAX_WAITING: usize = 64;
+const MAX_WAITING: usize = 256;
 const MAX_ACTIVE: usize = 32;
 pub(super) const PEER_STREAMS_UNKNOWN: usize = usize::MAX;
 pub(super) const PEER_STREAMS_UNLIMITED: usize = usize::MAX - 1;
@@ -88,6 +88,7 @@ pub(crate) enum Negotiated {
 
 enum Failure {
     NotSent(String),
+    Retryable(String),
     Failed(String),
 }
 type Reply = Result<(Head, Vec<u8>), Failure>;
@@ -101,6 +102,9 @@ struct Job {
 impl Job {
     fn fail(self, why: &str) {
         self.tx.send(Err(Failure::Failed(why.to_string())));
+    }
+    fn retryable(self, why: &str) {
+        self.tx.send(Err(Failure::Retryable(why.to_string())));
     }
     fn not_sent(self, why: &str) {
         self.tx.send(Err(Failure::NotSent(why.to_string())));
@@ -355,11 +359,19 @@ impl Http2Pool {
                 Ok(response) => return Ok(Negotiated::Http2(response)),
                 Err(Failure::NotSent(_)) if retry => {
                     // The idle worker died with this job still in its queue.
-                    // Never retry a stream which might have been written.
                     retry = false;
                     lease.handle.open.store(false, Ordering::Release);
                 }
-                Err(Failure::Failed(e) | Failure::NotSent(e)) => return Err(e),
+                Err(Failure::Retryable(_)) if retry => {
+                    // RFC 9113 §8.7: an idempotent bodyless GET/HEAD sent on a reused
+                    // pooled session that died or refused the stream before delivering
+                    // any response headers is safe to retry once on a fresh connection.
+                    retry = false;
+                    lease.handle.open.store(false, Ordering::Release);
+                }
+                Err(Failure::Failed(e) | Failure::Retryable(e) | Failure::NotSent(e)) => {
+                    return Err(e);
+                }
             }
         }
     }

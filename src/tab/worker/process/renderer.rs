@@ -119,7 +119,9 @@ impl ShmPools {
 
     /// Writes `frame` into a free Frame SHM slot (waiting up to 4 ms if all 3 slots
     /// are temporarily leased to the broker), returning `Some(ShmFrameRef)` on success.
-    fn write_frame(&self, frame: &Frame, frame_gen: u64) -> Option<ShmFrameRef> {
+    /// For incremental scroll-blit / localized-damage frames (`frame.base_seq > 0`),
+    /// writes ONLY `frame.dirty_spans` instead of copying 100% of `frame.w * frame.h`.
+    fn write_frame(&self, frame: &Frame) -> Option<ShmFrameRef> {
         let byte_len = (frame.w as usize)
             .checked_mul(frame.h as usize)?
             .checked_mul(4)?;
@@ -142,38 +144,68 @@ impl ShmPools {
             }
         };
 
-        let synced = s.frames.slot_synced_gen[slot] == frame_gen.saturating_sub(1)
-            && s.frames.slot_dims[slot] == (frame.w, frame.h)
-            && frame_gen > 1
-            && frame.dirty_y1 > frame.dirty_y0
-            && (frame.dirty_y0 != 0 || frame.dirty_y1 != frame.h);
-        let (copy_y0, copy_y1) = if synced {
-            (frame.dirty_y0, frame.dirty_y1)
-        } else {
-            (0, frame.h)
-        };
+        let is_incremental = frame.base_seq > 0
+            && frame.seq > frame.base_seq
+            && (frame.scroll_shift.is_some()
+                || frame.dirty_spans.as_slice() != [(0, frame.h)]);
 
         let region = s.frames.region.as_mut()?;
-        if !region.write_bgra_rows(
+        if is_incremental {
+            if frame.dirty_spans.is_empty() {
+                if !region.write_bgra_rows(slot, frame.pixels_slice(), frame.w, frame.h, 0, 0) {
+                    return None;
+                }
+            } else {
+                for &(y0, y1) in &frame.dirty_spans {
+                    if !region.write_bgra_rows(
+                        slot,
+                        frame.pixels_slice(),
+                        frame.w,
+                        frame.h,
+                        y0,
+                        y1,
+                    ) {
+                        return None;
+                    }
+                }
+            }
+        } else if !region.write_bgra_rows(
             slot,
             frame.pixels_slice(),
             frame.w,
             frame.h,
-            copy_y0,
-            copy_y1,
+            0,
+            frame.h,
         ) {
             return None;
         }
         s.frames.leased_mask |= 1u8 << slot;
-        s.frames.slot_synced_gen[slot] = frame_gen;
+        s.frames.slot_synced_gen[slot] = frame.seq;
         s.frames.slot_dims[slot] = (frame.w, frame.h);
+        let (shift_rect, shift_dy) = match frame.scroll_shift {
+            Some(sh) if is_incremental && sh.dy != 0 => (
+                (sh.rect.x, sh.rect.y, sh.rect.width, sh.rect.height),
+                sh.dy,
+            ),
+            _ => ((0, 0, 0, 0), 0),
+        };
         Some(ShmFrameRef {
             shm_id: s.frames.shm_id,
             slot: slot as u8,
             w: frame.w,
             h: frame.h,
-            dirty_y0: frame.dirty_y0,
-            dirty_y1: frame.dirty_y1,
+            seq: frame.seq,
+            base_seq: if is_incremental { frame.base_seq } else { 0 },
+            partial_only: is_incremental,
+            shift_rect,
+            shift_dy,
+            dirty_spans: if is_incremental {
+                frame.dirty_spans.clone()
+            } else {
+                vec![(0, frame.h)]
+            },
+            dirty_y0: if is_incremental { frame.dirty_y0 } else { 0 },
+            dirty_y1: if is_incremental { frame.dirty_y1 } else { frame.h },
         })
     }
 
@@ -693,6 +725,7 @@ fn incoming(
                 }
                 state.view = work.view;
                 state.serial = work.serial;
+                state.force_full_paint |= work.force_full_paint;
                 state.tick = true;
                 let room = MAX_INPUT.saturating_sub(state.video_gaps.len());
                 state.video_gaps.extend(work.video_gaps.into_iter().take(room));
@@ -766,7 +799,6 @@ fn paint(
     let mut scratch = Vec::new();
     let mut last_ack = None;
     let mut reported = (0, 0);
-    let mut frame_gen = 0u64;
     while let Some(work) = pipe.work() {
         let version = work.version;
         let may_move_video = work.view.w != last_view.w
@@ -846,8 +878,7 @@ fn paint(
 
         let mut frame_shm = None;
         if let Some(frame) = out.frame.as_ref() {
-            frame_gen = frame_gen.wrapping_add(1).max(1);
-            frame_shm = shm.write_frame(frame, frame_gen);
+            frame_shm = shm.write_frame(frame);
         }
 
         let mut request_video_shm_bytes = 0u32;
