@@ -1213,7 +1213,11 @@ fn range_clone_or_extract(
         match rt.doc.nodes[original_start.0].kind.clone() {
             NodeKind::Text(t) => {
                 let sub = utf16_slice(&t, original_start_off, original_end_off);
-                let clone_t = rt.doc.create_text(&sub);
+                let clone_t = if rt.doc.is_cdata(original_start) {
+                    rt.doc.create_cdata_section(&sub)
+                } else {
+                    rt.doc.create_text(&sub)
+                };
                 rt.doc.nodes[clone_t.0].owner_doc = owner;
                 rt.doc.append_child(frag, clone_t);
                 if extract {
@@ -1232,7 +1236,12 @@ fn range_clone_or_extract(
             }
             NodeKind::Comment(c) => {
                 let sub = utf16_slice(&c, original_start_off, original_end_off);
-                let clone_c = rt.doc.create_comment(&sub);
+                let clone_c =
+                    if let Some(target) = rt.doc.pi_target(original_start).map(str::to_owned) {
+                        rt.doc.create_processing_instruction(&target, &sub)
+                    } else {
+                        rt.doc.create_comment(&sub)
+                    };
                 rt.doc.nodes[clone_c.0].owner_doc = owner;
                 rt.doc.append_child(frag, clone_c);
                 if extract {
@@ -1352,13 +1361,32 @@ fn range_clone_or_extract(
         match rt.doc.nodes[fp.0].kind.clone() {
             NodeKind::Text(t) => {
                 let sub = utf16_slice(&t, original_start_off, usize::MAX);
-                let ct = rt.doc.create_text(&sub);
+                let ct = if rt.doc.is_cdata(fp) {
+                    rt.doc.create_cdata_section(&sub)
+                } else {
+                    rt.doc.create_text(&sub)
+                };
                 rt.doc.nodes[ct.0].owner_doc = owner;
                 rt.doc.append_child(frag, ct);
                 if extract {
                     if let NodeKind::Text(dst) = &mut rt.doc.nodes[fp.0].kind {
                         *dst = utf16_slice(&t, 0, original_start_off);
                     }
+                }
+            }
+            NodeKind::Comment(c) => {
+                let sub = utf16_slice(&c, original_start_off, usize::MAX);
+                let cc = if let Some(target) = rt.doc.pi_target(fp).map(str::to_owned) {
+                    rt.doc.create_processing_instruction(&target, &sub)
+                } else {
+                    rt.doc.create_comment(&sub)
+                };
+                rt.doc.nodes[cc.0].owner_doc = owner;
+                rt.doc.append_child(frag, cc);
+                if extract
+                    && let NodeKind::Comment(dst) = &mut rt.doc.nodes[fp.0].kind
+                {
+                    *dst = utf16_slice(&c, 0, original_start_off);
                 }
             }
             _ => {
@@ -1396,13 +1424,32 @@ fn range_clone_or_extract(
         match rt.doc.nodes[lp.0].kind.clone() {
             NodeKind::Text(t) => {
                 let sub = utf16_slice(&t, 0, original_end_off);
-                let ct = rt.doc.create_text(&sub);
+                let ct = if rt.doc.is_cdata(lp) {
+                    rt.doc.create_cdata_section(&sub)
+                } else {
+                    rt.doc.create_text(&sub)
+                };
                 rt.doc.nodes[ct.0].owner_doc = owner;
                 rt.doc.append_child(frag, ct);
                 if extract {
                     if let NodeKind::Text(dst) = &mut rt.doc.nodes[lp.0].kind {
                         *dst = utf16_slice(&t, original_end_off, usize::MAX);
                     }
+                }
+            }
+            NodeKind::Comment(c) => {
+                let sub = utf16_slice(&c, 0, original_end_off);
+                let cc = if let Some(target) = rt.doc.pi_target(lp).map(str::to_owned) {
+                    rt.doc.create_processing_instruction(&target, &sub)
+                } else {
+                    rt.doc.create_comment(&sub)
+                };
+                rt.doc.nodes[cc.0].owner_doc = owner;
+                rt.doc.append_child(frag, cc);
+                if extract
+                    && let NodeKind::Comment(dst) = &mut rt.doc.nodes[lp.0].kind
+                {
+                    *dst = utf16_slice(&c, original_end_off, usize::MAX);
                 }
             }
             _ => {

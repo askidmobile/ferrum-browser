@@ -177,14 +177,14 @@ fn insert(
             crate::attributes::adopt_subtree_attrs(rt, id, owner);
         }
         rt.doc.insert_before(parent, id, before);
-        if rt.frames.has_mirror(owner) {
-            crate::frames::live::insert_into_mirror(rt, parent, id, before);
-        }
         notify_dom_post_insert(rt, parent, index);
         index += 1;
         rt.dom_mutated = true;
     }
     rt.doc.end_children(parent);
+    if rt.frames.has_mirror(owner) {
+        crate::frames::live::insert_batch_into_mirror(rt, parent, &nodes, before);
+    }
     // Fragment children are now siblings in the target. Only run connection
     // steps once the entire list is present.
     for id in nodes {

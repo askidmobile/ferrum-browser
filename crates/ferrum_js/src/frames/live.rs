@@ -1412,68 +1412,122 @@ pub(crate) fn insert_into_mirror(
     node_local: NodeId,
     before_local: Option<NodeId>,
 ) {
+    insert_batch_into_mirror(rt, parent_local, &[node_local], before_local);
+}
+
+enum MirrorBatchItem {
+    Existing(NodeId),
+    Imported {
+        snap_root: NodeId,
+        snap_to_local: HashMap<NodeId, NodeId>,
+        unstarted_snap: HashSet<NodeId>,
+        force_async_snap: HashSet<NodeId>,
+    },
+}
+
+/// Propagates a multi-node insertion batch (e.g. `append(script, marker)` or `DocumentFragment`
+/// children) into a mirrored child-`Tab` document `sub`, inserting the entire batch into
+/// `dest_child.doc` BEFORE running `process_connected_nodes` on each inserted node.
+pub(crate) fn insert_batch_into_mirror(
+    rt: &mut JsRuntime,
+    parent_local: NodeId,
+    nodes_local: &[NodeId],
+    before_local: Option<NodeId>,
+) {
+    if nodes_local.is_empty() {
+        return;
+    }
     let sub = rt.doc.nodes[parent_local.0].owner_doc;
-    let Some((existing_remote, remote_before)) = rt.frames.mirrors.get(&sub).and_then(|m| {
+    let Some(remote_before) = rt.frames.mirrors.get(&sub).and_then(|m| {
         if !m.remote.contains_key(&parent_local) {
             return None;
         }
-        let er = m.remote.get(&node_local).copied();
-        let rb = before_local.and_then(|b| m.remote.get(&b).copied());
-        Some((er, rb))
+        Some(before_local.and_then(|b| m.remote.get(&b).copied()))
     }) else {
         return;
     };
-    if let Some(rem_node) = existing_remote {
-        let _ = invoke(rt, parent_local, |dest_child, remote_parent| {
-            dest_child
-                .doc
-                .insert_before(remote_parent, rem_node, remote_before);
-            dest_child.dom_mutated = true;
-        });
-        return;
-    }
 
     let mut snap = Document::new();
-    let mut snap_to_local = HashMap::new();
-    let snap_root = snap.import_mirror_subtree(&rt.doc, node_local, &mut snap_to_local);
-    let mut unstarted_snap = HashSet::new();
-    let mut force_async_snap = HashSet::new();
-    for (&s_id, &l_id) in &snap_to_local {
-        if rt.created_scripts.remove(&l_id) {
-            unstarted_snap.insert(s_id);
-        }
-        if rt.force_async_scripts.contains(&l_id) {
-            force_async_snap.insert(s_id);
+    let mut batch = Vec::with_capacity(nodes_local.len());
+    let mut any_imported = false;
+    for &node_local in nodes_local {
+        let existing_remote = rt
+            .frames
+            .mirrors
+            .get(&sub)
+            .and_then(|m| m.remote.get(&node_local).copied());
+        if let Some(rem_node) = existing_remote {
+            batch.push(MirrorBatchItem::Existing(rem_node));
+        } else {
+            any_imported = true;
+            let mut snap_to_local = HashMap::new();
+            let snap_root = snap.import_mirror_subtree(&rt.doc, node_local, &mut snap_to_local);
+            let mut unstarted_snap = HashSet::new();
+            let mut force_async_snap = HashSet::new();
+            for (&s_id, &l_id) in &snap_to_local {
+                if rt.created_scripts.remove(&l_id) {
+                    unstarted_snap.insert(s_id);
+                }
+                if rt.force_async_scripts.contains(&l_id) {
+                    force_async_snap.insert(s_id);
+                }
+            }
+            batch.push(MirrorBatchItem::Imported {
+                snap_root,
+                snap_to_local,
+                unstarted_snap,
+                force_async_snap,
+            });
         }
     }
 
     let mapped_pairs = invoke(rt, parent_local, |dest_child, remote_parent| {
-        let mut child_to_snap = HashMap::new();
-        let imported_root =
-            dest_child
-                .doc
-                .import_mirror_subtree(&snap, snap_root, &mut child_to_snap);
         let child_doc_root = dest_child.doc.root();
-        dest_child
-            .doc
-            .set_subtree_owner_doc(imported_root, child_doc_root);
-        let mut pairs = Vec::with_capacity(child_to_snap.len());
-        for (&child_id, &s_id) in &child_to_snap {
-            if let Some(&local_id) = snap_to_local.get(&s_id) {
-                pairs.push((child_id, local_id));
-            }
-            if unstarted_snap.contains(&s_id) {
-                dest_child.created_scripts.insert(child_id);
-                if force_async_snap.contains(&s_id) {
-                    dest_child.force_async_scripts.insert(child_id);
+        let mut pairs = Vec::new();
+        let mut imported_roots = Vec::new();
+        for item in batch {
+            match item {
+                MirrorBatchItem::Existing(rem_node) => {
+                    dest_child
+                        .doc
+                        .insert_before(remote_parent, rem_node, remote_before);
+                }
+                MirrorBatchItem::Imported {
+                    snap_root,
+                    snap_to_local,
+                    unstarted_snap,
+                    force_async_snap,
+                } => {
+                    let mut child_to_snap = HashMap::new();
+                    let imported_root =
+                        dest_child
+                            .doc
+                            .import_mirror_subtree(&snap, snap_root, &mut child_to_snap);
+                    dest_child
+                        .doc
+                        .set_subtree_owner_doc(imported_root, child_doc_root);
+                    for (&child_id, &s_id) in &child_to_snap {
+                        if let Some(&local_id) = snap_to_local.get(&s_id) {
+                            pairs.push((child_id, local_id));
+                        }
+                        if unstarted_snap.contains(&s_id) {
+                            dest_child.created_scripts.insert(child_id);
+                            if force_async_snap.contains(&s_id) {
+                                dest_child.force_async_scripts.insert(child_id);
+                            }
+                        }
+                    }
+                    dest_child
+                        .doc
+                        .insert_before(remote_parent, imported_root, remote_before);
+                    imported_roots.push(imported_root);
                 }
             }
         }
-        dest_child
-            .doc
-            .insert_before(remote_parent, imported_root, remote_before);
         dest_child.dom_mutated = true;
-        crate::web_apis::process_connected_nodes(dest_child, imported_root);
+        for imported_root in imported_roots {
+            crate::web_apis::process_connected_nodes(dest_child, imported_root);
+        }
         pairs
     });
 
@@ -1483,11 +1537,13 @@ pub(crate) fn insert_into_mirror(
         for (child_id, local_id) in pairs {
             mirror.remember(child_id, local_id);
         }
-        mirror.generation = None;
-        if let Some(cell) = mirror.child.upgrade()
-            && let Ok(c) = cell.try_borrow()
-        {
-            mirror.sync(&mut rt.doc, &c.doc, sub);
+        if any_imported {
+            mirror.generation = None;
+            if let Some(cell) = mirror.child.upgrade()
+                && let Ok(c) = cell.try_borrow()
+            {
+                mirror.sync(&mut rt.doc, &c.doc, sub);
+            }
         }
     }
 }

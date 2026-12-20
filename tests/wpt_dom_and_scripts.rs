@@ -919,6 +919,49 @@ fn codex_round1_live_attr_clone_adopt_mirror_script_reconcile_and_xpath_pi() {
                     return "bad-qname-mutation-records:" + JSON.stringify(recs.map(r => [r.attributeName, r.attributeNamespace, r.oldValue]));
                 }
 
+                // 6. Codex Round 3a: Parsed SVG foreign attributes (xlink:href) update in place via setAttributeNS
+                const svgWrap = document.createElement("div");
+                svgWrap.innerHTML = "<svg><use xlink:href='#old'></use></svg>";
+                const useEl = svgWrap.querySelector("use");
+                useEl.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", "#new");
+                if (
+                    useEl.attributes.length !== 1 ||
+                    useEl.getAttribute("xlink:href") !== "#new" ||
+                    useEl.getAttributeNS("http://www.w3.org/1999/xlink", "href") !== "#new"
+                ) {
+                    return "svg-xlink-dup:" + useEl.attributes.length + ":" + useEl.getAttribute("xlink:href");
+                }
+
+                // 7. Codex Round 3b: Range cloneContents/extractContents preserve CDATASection & ProcessingInstruction
+                const cdNode = xmlDoc.createCDATASection("abcdef");
+                const piNode = xmlDoc.createProcessingInstruction("proc", "12345");
+                xmlDoc.documentElement.appendChild(cdNode);
+                xmlDoc.documentElement.appendChild(piNode);
+                const rCd = xmlDoc.createRange();
+                rCd.setStart(cdNode, 1);
+                rCd.setEnd(cdNode, 4);
+                const cdFrag = rCd.cloneContents();
+                if (cdFrag.firstChild.nodeType !== 4 || cdFrag.firstChild.data !== "bcd") {
+                    return "range-cdata-lost:" + cdFrag.firstChild.nodeType + ":" + cdFrag.firstChild.data;
+                }
+                const rPi = xmlDoc.createRange();
+                rPi.setStart(piNode, 0);
+                rPi.setEnd(piNode, 3);
+                const piFrag = rPi.extractContents();
+                if (piFrag.firstChild.nodeType !== 7 || piFrag.firstChild.target !== "proc" || piFrag.firstChild.data !== "123" || piNode.data !== "45") {
+                    return "range-pi-lost:" + piFrag.firstChild.nodeType;
+                }
+
+                // 8. Codex Round 3c: Multi-node append(script, marker) into mirrored child inserts entire batch before script runs
+                const batchSc = childDoc.createElement("script");
+                batchSc.textContent = "window.__sawBatchMarker = document.getElementById('batch-marker') !== null;";
+                const batchMarker = childDoc.createElement("div");
+                batchMarker.id = "batch-marker";
+                childDoc.body.append(batchSc, batchMarker);
+                if (document.getElementById("child").contentWindow.__sawBatchMarker !== true) {
+                    return "mirror-batch-order-broken";
+                }
+
                 return "ok";
             })();
         }, 0);

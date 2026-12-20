@@ -99,13 +99,69 @@ pub struct ElementFields {
     pub has_prefix: bool,
 }
 
+fn adjust_foreign_attr_ns(name: &str) -> Option<(&'static str, &'static str)> {
+    // WHATWG HTML §13.2.6.1 "adjust foreign attributes"
+    if name.eq_ignore_ascii_case("xlink:actuate") {
+        Some(("xlink:actuate", "http://www.w3.org/1999/xlink"))
+    } else if name.eq_ignore_ascii_case("xlink:arcrole") {
+        Some(("xlink:arcrole", "http://www.w3.org/1999/xlink"))
+    } else if name.eq_ignore_ascii_case("xlink:href") {
+        Some(("xlink:href", "http://www.w3.org/1999/xlink"))
+    } else if name.eq_ignore_ascii_case("xlink:role") {
+        Some(("xlink:role", "http://www.w3.org/1999/xlink"))
+    } else if name.eq_ignore_ascii_case("xlink:show") {
+        Some(("xlink:show", "http://www.w3.org/1999/xlink"))
+    } else if name.eq_ignore_ascii_case("xlink:title") {
+        Some(("xlink:title", "http://www.w3.org/1999/xlink"))
+    } else if name.eq_ignore_ascii_case("xlink:type") {
+        Some(("xlink:type", "http://www.w3.org/1999/xlink"))
+    } else if name.eq_ignore_ascii_case("xml:lang") {
+        Some(("xml:lang", "http://www.w3.org/XML/1998/namespace"))
+    } else if name.eq_ignore_ascii_case("xml:space") {
+        Some(("xml:space", "http://www.w3.org/XML/1998/namespace"))
+    } else if name.eq_ignore_ascii_case("xmlns") {
+        Some(("xmlns", "http://www.w3.org/2000/xmlns/"))
+    } else if name.eq_ignore_ascii_case("xmlns:xlink") {
+        Some(("xmlns:xlink", "http://www.w3.org/2000/xmlns/"))
+    } else {
+        None
+    }
+}
+
 impl ElementData {
-    pub fn new(tag_name: &str, namespace: Namespace, attributes: Vec<(String, String)>) -> Self {
+    pub fn new(
+        tag_name: &str,
+        namespace: Namespace,
+        mut attributes: Vec<(String, String)>,
+    ) -> Self {
         let ns_uri = match namespace {
             Namespace::Html => Some(String::from("http://www.w3.org/1999/xhtml")),
             Namespace::Svg => Some(String::from("http://www.w3.org/2000/svg")),
         };
-        Self::new_local(tag_name, namespace, ns_uri, attributes)
+        let mut attr_ns = Vec::new();
+        if namespace == Namespace::Svg && !attributes.is_empty() {
+            let mut any_ns = false;
+            let mut computed = Vec::with_capacity(attributes.len());
+            for (k, _) in &mut attributes {
+                if let Some((canon_qname, uri)) = adjust_foreign_attr_ns(k) {
+                    if k != canon_qname {
+                        *k = String::from(canon_qname);
+                    }
+                    any_ns = true;
+                    computed.push(Some(String::from(uri)));
+                } else {
+                    computed.push(None);
+                }
+            }
+            if any_ns {
+                attr_ns = computed;
+            }
+        }
+        let mut el = Self::new_local(tag_name, namespace, ns_uri, attributes);
+        if !attr_ns.is_empty() {
+            Arc::make_mut(&mut el.0).attr_ns = attr_ns;
+        }
+        el
     }
 
     pub fn new_local(
