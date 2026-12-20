@@ -5,7 +5,6 @@ use ferrum_net::broker::{Network, Sockets};
 use ferrum_platform::shm::{MAX_SHM_TOTAL_BYTES, ShmBrokerRegion, align_up};
 use std::fs::File;
 
-const MEMORY_LIMIT: usize = 3 * 1024 * 1024 * 1024;
 const SHM_SLOTS: usize = 3;
 const MAX_VIDEO_SHM_SLOT: usize = 48 * 1024 * 1024;
 type Writer = Arc<Mutex<File>>;
@@ -1112,7 +1111,8 @@ fn run_document(
     request: HttpRequest,
     first: Work,
 ) -> io::Result<Option<Session>> {
-    let child = sandbox::spawn(MEMORY_LIMIT)?;
+    let memory_limit = usize::try_from(crate::tab::tab_memory_limit_bytes()).unwrap_or(usize::MAX);
+    let child = sandbox::spawn(memory_limit)?;
     let pid = child.process.id();
     let job = Arc::new(child.process);
     let inflight_count = Arc::new(std::sync::atomic::AtomicU16::new(0));

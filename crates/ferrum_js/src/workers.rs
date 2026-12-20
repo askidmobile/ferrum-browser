@@ -412,14 +412,14 @@ fn deliver(rt: &mut JsRuntime, id: ObjId, task: Task) {
             rt.set_prop_raw(ev, "error", JsVal::Null);
             rt.set_prop_raw(ev, "cancelable", JsVal::Bool(true));
             if !events::dispatch(rt, id, ev) {
-                rt.console.push(ConsoleEntry {
+                rt.push_console_entry(ConsoleEntry {
                     level: LogLevel::Error,
                     text: format!("Worker: {message}"),
                 });
             }
             rt.drain_microtasks();
         }
-        Task::Log(entry) => rt.console.push(entry),
+        Task::Log(entry) => rt.push_console_entry(entry),
         Task::Transfers(items) => {
             rt.transfers.extend(items);
             rt.workers.local_activity_gen = rt.workers.local_activity_gen.wrapping_add(1);

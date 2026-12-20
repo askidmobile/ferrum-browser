@@ -158,7 +158,7 @@ pub(crate) fn notify(rt: &mut JsRuntime) {
             }
             if let Err(e) = rt.call_function(callback, observer.clone(), &[records, observer]) {
                 let text = rt.format_console_val(&e, 0);
-                rt.console.push(ConsoleEntry {
+                rt.push_console_entry(ConsoleEntry {
                     level: LogLevel::Error,
                     text: format!("MutationObserver: {text}"),
                 });

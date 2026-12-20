@@ -1325,7 +1325,7 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
                 let parts: Vec<String> = tail.iter().map(|v| rt.format_console_val(v, 0)).collect();
                 format!("Assertion failed: {}", parts.join(" "))
             };
-            rt.console.push(ConsoleEntry {
+            rt.push_console_entry(ConsoleEntry {
                 level: LogLevel::Error,
                 text,
             });
@@ -1354,10 +1354,16 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
             None | Some(JsVal::Undefined) => String::from("default"),
             Some(v) => rt.val_to_string(v),
         };
-        let n = rt.console_counts.entry(label.clone()).or_insert(0);
-        *n += 1;
-        let count = *n;
-        rt.console.push(ConsoleEntry {
+        let count = if let Some(n) = rt.console_counts.get_mut(&label) {
+            *n += 1;
+            *n
+        } else if rt.console_counts.len() < crate::vm::MAX_CONSOLE_ENTRIES {
+            rt.console_counts.insert(label.clone(), 1);
+            1
+        } else {
+            1
+        };
+        rt.push_console_entry(ConsoleEntry {
             level: LogLevel::Log,
             text: format!("{label}: {count}"),
         });
@@ -1377,7 +1383,11 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
             Some(v) => rt.val_to_string(v),
         };
         let now = rt.now_ms();
-        rt.console_timers.entry(label).or_insert(now);
+        if rt.console_timers.contains_key(&label)
+            || rt.console_timers.len() < crate::vm::MAX_CONSOLE_ENTRIES
+        {
+            rt.console_timers.entry(label).or_insert(now);
+        }
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(console, "timeLog", |rt, _, args| {
@@ -1394,7 +1404,7 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
                 let parts: Vec<String> = tail.iter().map(|v| rt.format_console_val(v, 0)).collect();
                 format!("{label}: {elapsed:.2}ms {}", parts.join(" "))
             };
-            rt.console.push(ConsoleEntry {
+            rt.push_console_entry(ConsoleEntry {
                 level: LogLevel::Log,
                 text,
             });
@@ -1408,7 +1418,7 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
         };
         if let Some(start) = rt.console_timers.remove(&label) {
             let elapsed = (rt.now_ms() - start).max(0.0);
-            rt.console.push(ConsoleEntry {
+            rt.push_console_entry(ConsoleEntry {
                 level: LogLevel::Log,
                 text: format!("{label}: {elapsed:.2}ms"),
             });
@@ -1551,7 +1561,7 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
 
 fn push_console(rt: &mut JsRuntime, level: LogLevel, args: &[JsVal]) {
     let parts: Vec<String> = args.iter().map(|v| rt.format_console_val(v, 0)).collect();
-    rt.console.push(ConsoleEntry {
+    rt.push_console_entry(ConsoleEntry {
         level,
         text: parts.join(" "),
     });
@@ -2743,7 +2753,7 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
     rt.set_global_fn("alert", |rt, _, args| {
         let msg = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         rt.alerts.push(msg.clone());
-        rt.console.push(ConsoleEntry {
+        rt.push_console_entry(ConsoleEntry {
             level: LogLevel::Info,
             text: format!("[alert] {msg}"),
         });
@@ -4953,11 +4963,13 @@ fn create_dom_implementation(rt: &mut JsRuntime, assoc_doc: NodeId) -> ObjId {
         if !is_valid_doctype_name(&qname) {
             return Err(throw_dom_exception(rt, 5, "INVALID_CHARACTER_ERR"));
         }
-        let nid = rt.doc.alloc_node(NodeKind::Doctype {
-            name: qname,
-            public_id,
-            system_id,
-        });
+        let nid = rt.doc.alloc_node(NodeKind::Doctype(Box::new(
+            ferrum_html::DoctypeData {
+                name: qname,
+                public_id,
+                system_id,
+            },
+        )));
         rt.doc.nodes[nid.0].owner_doc = owner_doc;
         Ok(wrap_dom_node(rt, nid))
     });
@@ -4979,7 +4991,7 @@ fn create_dom_implementation(rt: &mut JsRuntime, assoc_doc: NodeId) -> ObjId {
         let dt_nid = match args.get(2) {
             None | Some(JsVal::Null) | Some(JsVal::Undefined) => None,
             Some(dt_val) => match unwrap_dom_node(rt, dt_val) {
-                Some(id) if matches!(rt.doc.nodes[id.0].kind, NodeKind::Doctype { .. }) => Some(id),
+                Some(id) if matches!(rt.doc.nodes[id.0].kind, NodeKind::Doctype(_)) => Some(id),
                 _ => return Err(rt.throw_str("TypeError: parameter 3 is not of type 'DocumentType'")),
             },
         };
@@ -5034,11 +5046,13 @@ fn create_html_implementation_doc(rt: &mut JsRuntime, title: Option<&str>) -> No
         true,
         ferrum_html::DocWrapperKind::HtmlDocument,
     );
-    let dt = rt.doc.alloc_node(NodeKind::Doctype {
-        name: String::from("html"),
-        public_id: String::new(),
-        system_id: String::new(),
-    });
+    let dt = rt.doc.alloc_node(NodeKind::Doctype(Box::new(
+        ferrum_html::DoctypeData {
+            name: String::from("html"),
+            public_id: String::new(),
+            system_id: String::new(),
+        },
+    )));
     let html = rt.doc.create_element("html", Namespace::Html, Vec::new());
     let head = rt.doc.create_element("head", Namespace::Html, Vec::new());
     if let Some(t) = title {
@@ -6469,13 +6483,12 @@ pub(crate) fn document_compat_mode(
         return "CSS1Compat";
     }
     let Some((name, public_id, system_id)) = children.iter().find_map(|&c| {
-        if let NodeKind::Doctype {
-            name,
-            public_id,
-            system_id,
-        } = &doc.nodes[c.0].kind
-        {
-            Some((name.as_str(), public_id.as_str(), system_id.as_str()))
+        if let NodeKind::Doctype(dt) = &doc.nodes[c.0].kind {
+            Some((
+                dt.name.as_str(),
+                dt.public_id.as_str(),
+                dt.system_id.as_str(),
+            ))
         } else {
             None
         }
@@ -6707,7 +6720,7 @@ pub(crate) fn has_dom_node_prop(rt: &JsRuntime, nid: NodeId, key: &str) -> bool 
             }
         }
         NodeKind::Text(_) | NodeKind::Comment(_) => matches!(key, "data" | "length"),
-        NodeKind::Doctype { .. } => matches!(key, "name" | "publicId" | "systemId" | "internalSubset"),
+        NodeKind::Doctype(_) => matches!(key, "name" | "publicId" | "systemId" | "internalSubset"),
         NodeKind::DocumentFragment => false,
     }
 }
@@ -6736,7 +6749,7 @@ pub fn get_dom_node_prop(
             }
             NodeKind::Document => 9.,
             NodeKind::DocumentFragment => 11.,
-            NodeKind::Doctype { .. } => 10.,
+            NodeKind::Doctype(_) => 10.,
         };
         return Some(Ok(JsVal::Number(kind)));
     }
@@ -6814,7 +6827,7 @@ pub fn get_dom_node_prop(
                 let dt = rt
                     .doc
                     .child_ids(nid)
-                    .find(|&c| matches!(rt.doc.nodes[c.0].kind, NodeKind::Doctype { .. }));
+                    .find(|&c| matches!(rt.doc.nodes[c.0].kind, NodeKind::Doctype(_)));
                 return Some(Ok(dt.map(|id| wrap_dom_node(rt, id)).unwrap_or(JsVal::Null)));
             }
             "rootElement" => {
@@ -7062,7 +7075,7 @@ pub fn get_dom_node_prop(
                 }
                 NodeKind::Document => String::from("#document"),
                 NodeKind::DocumentFragment => String::from("#document-fragment"),
-                NodeKind::Doctype { name, .. } => name.clone(),
+                NodeKind::Doctype(dt) => dt.name.clone(),
             };
             Some(Ok(JsVal::str(name)))
         }
@@ -7083,21 +7096,21 @@ pub fn get_dom_node_prop(
         "namespaceURI" => match &rt.doc.nodes[nid.0].kind {
             NodeKind::Element(el) => Some(Ok(el
                 .namespace_uri
-                .as_ref()
+                .as_deref()
                 .map(JsVal::str)
                 .unwrap_or(JsVal::Null))),
             _ => Some(Ok(JsVal::Null)),
         },
         "publicId" => match &rt.doc.nodes[nid.0].kind {
-            NodeKind::Doctype { public_id, .. } => Some(Ok(JsVal::str(public_id.clone()))),
+            NodeKind::Doctype(dt) => Some(Ok(JsVal::str(dt.public_id.clone()))),
             _ => None,
         },
         "systemId" => match &rt.doc.nodes[nid.0].kind {
-            NodeKind::Doctype { system_id, .. } => Some(Ok(JsVal::str(system_id.clone()))),
+            NodeKind::Doctype(dt) => Some(Ok(JsVal::str(dt.system_id.clone()))),
             _ => None,
         },
         "internalSubset" => match &rt.doc.nodes[nid.0].kind {
-            NodeKind::Doctype { .. } => Some(Ok(JsVal::Null)),
+            NodeKind::Doctype(_) => Some(Ok(JsVal::Null)),
             _ => None,
         },
         "id" => Some(Ok(JsVal::str(
@@ -7134,7 +7147,7 @@ pub fn get_dom_node_prop(
             if key == "textContent"
                 && matches!(
                     rt.doc.nodes[nid.0].kind,
-                    NodeKind::Document | NodeKind::Doctype { .. }
+                    NodeKind::Document | NodeKind::Doctype(_)
                 )
             {
                 return Some(Ok(JsVal::Null));
@@ -7405,7 +7418,7 @@ pub fn get_dom_node_prop(
             rt.doc.get_attribute(nid, "http-equiv").unwrap_or_default(),
         ))),
         "name" => match &rt.doc.nodes[nid.0].kind {
-            NodeKind::Doctype { name, .. } => Some(Ok(JsVal::str(name.clone()))),
+            NodeKind::Doctype(dt) => Some(Ok(JsVal::str(dt.name.clone()))),
             _ => Some(Ok(JsVal::str(
                 rt.doc.get_attribute(nid, "name").unwrap_or_default(),
             ))),
@@ -7742,7 +7755,7 @@ pub fn set_dom_node_prop(
             if key == "textContent"
                 && matches!(
                     rt.doc.nodes[nid.0].kind,
-                    NodeKind::Document | NodeKind::Doctype { .. }
+                    NodeKind::Document | NodeKind::Doctype(_)
                 )
             {
                 return Ok(true);

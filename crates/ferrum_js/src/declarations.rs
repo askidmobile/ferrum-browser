@@ -646,7 +646,7 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         }
         "clip-path" | "-webkit-clip-path" | "webkit-clip-path" => s
             .clip_path
-            .as_ref()
+            .as_deref()
             .map(|cp| cp.css_text())
             .unwrap_or_else(|| "none".into()),
         "text-align" => keyword(s.text_align),

@@ -857,7 +857,7 @@ fn complete(rt: &mut JsRuntime, sb: ObjId, serial: u64) {
         if let Some(n) = node {
             fail(rt, n, 3, &msg);
         } else {
-            rt.console.push(crate::value::ConsoleEntry {
+            rt.push_console_entry(crate::value::ConsoleEntry {
                 level: crate::value::LogLevel::Warn,
                 text: format!("MSE {cause}: {msg}"),
             });

@@ -170,7 +170,9 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "transform" | "-webkit-transform" | "translate" | "rotate" | "scale" => {
             st.transforms.set(name, from.transforms.get(name).clone());
         }
-        "transform-origin" | "-webkit-transform-origin" => st.transforms.origin = from.transforms.origin.clone(),
+        "transform-origin" | "-webkit-transform-origin" => {
+            st.transforms.copy_origin_from(&from.transforms);
+        }
         prop if {
             let p = prop.strip_prefix("-webkit-").unwrap_or(prop);
             p == "animation"

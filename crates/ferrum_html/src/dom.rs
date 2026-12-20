@@ -1,6 +1,7 @@
 //! Arena-allocated live DOM representation (`Document`, `NodeId`, `Node`, `ElementData`)
 //! with form control states, `<canvas>` RGBA surfaces, and HTML serialization.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
@@ -56,6 +57,13 @@ impl CanvasSurface {
 #[derive(Debug, Clone)]
 pub struct ElementData(Arc<ElementFields>);
 
+impl ElementData {
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 impl std::ops::Deref for ElementData {
     type Target = ElementFields;
 
@@ -78,7 +86,7 @@ pub struct ElementFields {
     pub qualified_name: String,
     pub attribute_generation: u64,
     pub namespace: Namespace,
-    pub namespace_uri: Option<String>,
+    pub namespace_uri: Option<Cow<'static, str>>,
     pub attributes: Vec<(String, String)>,
     /// Parallel per-attribute namespace URIs; empty when all attributes have `None` namespace.
     pub attr_ns: Vec<Option<String>>,
@@ -172,6 +180,29 @@ fn canonical_svg_attr(attr: &str) -> Option<&'static str> {
     SVG_MIXED_ATTRS.iter().copied().find(|s| s.eq_ignore_ascii_case(attr))
 }
 
+pub const HTML_NAMESPACE_URI: &str = "http://www.w3.org/1999/xhtml";
+pub const SVG_NAMESPACE_URI: &str = "http://www.w3.org/2000/svg";
+pub const MATHML_NAMESPACE_URI: &str = "http://www.w3.org/1998/Math/MathML";
+pub const XML_NAMESPACE_URI: &str = "http://www.w3.org/XML/1998/namespace";
+pub const XMLNS_NAMESPACE_URI: &str = "http://www.w3.org/2000/xmlns/";
+pub const XLINK_NAMESPACE_URI: &str = "http://www.w3.org/1999/xlink";
+
+/// Interns standard DOM/SVG/XML namespace URIs as static borrowed strings so
+/// common elements do not allocate a heap `String` per element.
+#[inline]
+pub fn intern_namespace_uri(ns: Option<&str>) -> Option<Cow<'static, str>> {
+    match ns {
+        None => None,
+        Some(HTML_NAMESPACE_URI) => Some(Cow::Borrowed(HTML_NAMESPACE_URI)),
+        Some(SVG_NAMESPACE_URI) => Some(Cow::Borrowed(SVG_NAMESPACE_URI)),
+        Some(MATHML_NAMESPACE_URI) => Some(Cow::Borrowed(MATHML_NAMESPACE_URI)),
+        Some(XML_NAMESPACE_URI) => Some(Cow::Borrowed(XML_NAMESPACE_URI)),
+        Some(XMLNS_NAMESPACE_URI) => Some(Cow::Borrowed(XMLNS_NAMESPACE_URI)),
+        Some(XLINK_NAMESPACE_URI) => Some(Cow::Borrowed(XLINK_NAMESPACE_URI)),
+        Some(other) => Some(Cow::Owned(other.to_owned())),
+    }
+}
+
 impl ElementData {
     pub fn new(
         tag_name: &str,
@@ -179,8 +210,8 @@ impl ElementData {
         mut attributes: Vec<(String, String)>,
     ) -> Self {
         let ns_uri = match namespace {
-            Namespace::Html => Some(String::from("http://www.w3.org/1999/xhtml")),
-            Namespace::Svg => Some(String::from("http://www.w3.org/2000/svg")),
+            Namespace::Html => Some(Cow::Borrowed(HTML_NAMESPACE_URI)),
+            Namespace::Svg => Some(Cow::Borrowed(SVG_NAMESPACE_URI)),
         };
         let canon_tag = if namespace == Namespace::Svg {
             canonical_svg_tag(tag_name)
@@ -227,7 +258,7 @@ impl ElementData {
     pub fn new_local(
         local_name: &str,
         namespace: Namespace,
-        namespace_uri: Option<String>,
+        namespace_uri: Option<Cow<'static, str>>,
         attributes: Vec<(String, String)>,
     ) -> Self {
         let mut elem = Self(Arc::new(ElementFields {
@@ -261,7 +292,7 @@ impl ElementData {
     pub fn new_with_ns(
         qualified_name: &str,
         namespace: Namespace,
-        namespace_uri: Option<String>,
+        namespace_uri: Option<Cow<'static, str>>,
         attributes: Vec<(String, String)>,
     ) -> Self {
         let (has_prefix, local_lower) = if let Some((_, l)) = qualified_name.split_once(':') {
@@ -497,15 +528,18 @@ impl ParsedElements {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctypeData {
+    pub name: String,
+    pub public_id: String,
+    pub system_id: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum NodeKind {
     Document,
     DocumentFragment,
-    Doctype {
-        name: String,
-        public_id: String,
-        system_id: String,
-    },
+    Doctype(Box<DoctypeData>),
     Element(ElementData),
     Text(String),
     Comment(String),
@@ -963,7 +997,7 @@ impl Document {
         } else {
             Namespace::Html
         };
-        let el = ElementData::new_with_ns(qualified_name, ns, ns_uri.map(str::to_owned), attrs);
+        let el = ElementData::new_with_ns(qualified_name, ns, intern_namespace_uri(ns_uri), attrs);
         self.alloc_element(el)
     }
 
@@ -978,7 +1012,7 @@ impl Document {
         } else {
             Namespace::Html
         };
-        let el = ElementData::new_local(local_name, ns, ns_uri.map(str::to_owned), attrs);
+        let el = ElementData::new_local(local_name, ns, intern_namespace_uri(ns_uri), attrs);
         self.alloc_element(el)
     }
 
@@ -1769,15 +1803,7 @@ impl Document {
                     self.create_comment(c)
                 }
             }
-            NodeKind::Doctype {
-                name,
-                public_id,
-                system_id,
-            } => self.alloc_node(NodeKind::Doctype {
-                name: name.clone(),
-                public_id: public_id.clone(),
-                system_id: system_id.clone(),
-            }),
+            NodeKind::Doctype(dt) => self.alloc_node(NodeKind::Doctype(dt.clone())),
             NodeKind::Document | NodeKind::DocumentFragment => self.create_fragment(),
         }
     }
@@ -1996,18 +2022,7 @@ impl Document {
                 (NodeKind::DocumentFragment, NodeKind::DocumentFragment) => {
                     self.shadow(na).is_some() == self.shadow(nb).is_some()
                 }
-                (
-                    NodeKind::Doctype {
-                        name: n1,
-                        public_id: p1,
-                        system_id: s1,
-                    },
-                    NodeKind::Doctype {
-                        name: n2,
-                        public_id: p2,
-                        system_id: s2,
-                    },
-                ) => n1 == n2 && p1 == p2 && s1 == s2,
+                (NodeKind::Doctype(d1), NodeKind::Doctype(d2)) => d1 == d2,
                 (NodeKind::Text(t1), NodeKind::Text(t2)) => {
                     self.is_cdata(na) == self.is_cdata(nb) && t1 == t2
                 }
@@ -2067,15 +2082,7 @@ impl Document {
                     self.create_comment(&c)
                 }
             }
-            NodeKind::Doctype {
-                name,
-                public_id,
-                system_id,
-            } => self.alloc_node(NodeKind::Doctype {
-                name,
-                public_id,
-                system_id,
-            }),
+            NodeKind::Doctype(dt) => self.alloc_node(NodeKind::Doctype(dt)),
             NodeKind::Document => {
                 let d = self.alloc_node(NodeKind::Document);
                 if let Some(meta) = doc_meta {
@@ -2122,9 +2129,9 @@ impl Document {
             NodeKind::Document | NodeKind::DocumentFragment => {
                 self.serialize_children(node,out,depth,serializable,roots);
             }
-            NodeKind::Doctype { name, .. } => {
+            NodeKind::Doctype(dt) => {
                 out.push_str("<!DOCTYPE ");
-                out.push_str(name);
+                out.push_str(&dt.name);
                 out.push('>');
             }
             NodeKind::Comment(c) => {

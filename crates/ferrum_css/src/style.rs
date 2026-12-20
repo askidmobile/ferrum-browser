@@ -657,9 +657,9 @@ pub struct StyleData {
     pub isolate: bool,
     pub has_backdrop_filter: bool,
     pub has_clip_path: bool,
-    pub clip_rect: Option<[LengthVal; 4]>,
-    pub clip_inset: Option<[LengthVal; 4]>,
-    pub clip_path: Option<ClipPath>,
+    pub clip_rect: Option<Box<[LengthVal; 4]>>,
+    pub clip_inset: Option<Box<[LengthVal; 4]>>,
+    pub clip_path: Option<Box<ClipPath>>,
     pub mix_blend_mode_non_normal: bool,
     pub has_perspective: bool,
     pub preserve_3d: bool,
@@ -3325,7 +3325,7 @@ fn apply_declaration(
                     if let Some(vals) = parsed
                         && let Ok(arr) = <[LengthVal; 4]>::try_from(vals)
                     {
-                        st.clip_rect = Some(arr);
+                        st.clip_rect = Some(Box::new(arr));
                     }
                 }
             }
@@ -3338,8 +3338,8 @@ fn apply_declaration(
                 st.clip_path = None;
             } else if let Some(cp) = parse_clip_path(&low, ctx) {
                 st.has_clip_path = true;
-                st.clip_inset = cp.as_inset();
-                st.clip_path = Some(cp);
+                st.clip_inset = cp.as_inset().map(Box::new);
+                st.clip_path = Some(Box::new(cp));
             } else if extract_css_url(val).is_some()
                 || split_top_level_spaces(&low).iter().any(|t| {
                     matches!(

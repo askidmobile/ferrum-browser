@@ -489,7 +489,7 @@ impl Value {
             }
             "box-shadow" => Self::BoxShadows(s.box_shadows.clone()),
             "filter" => Self::Filter(s.filters.clone()),
-            "clip-path" => Self::ClipPath(s.clip_path.clone()),
+            "clip-path" => Self::ClipPath(s.clip_path.as_deref().cloned()),
             "visibility" => Self::Hidden(s.visibility_hidden),
             "display" => Self::Display(s.display),
             "transform" | "translate" | "rotate" | "scale" => {
@@ -834,8 +834,8 @@ impl Value {
             ("clip-path", Self::ClipPath(cp)) => match cp {
                 Some(shape) => {
                     s.has_clip_path = true;
-                    s.clip_inset = shape.as_inset();
-                    s.clip_path = Some(shape);
+                    s.clip_inset = shape.as_inset().map(Box::new);
+                    s.clip_path = Some(Box::new(shape));
                 }
                 None => {
                     s.has_clip_path = false;
@@ -1565,7 +1565,7 @@ mod tests {
         let cp_b = Value::parse("clip-path", "inset(0% 0% 0% 0%)", &st, ctx).unwrap();
         cp_a.interpolate(cp_b, 0.5).apply("clip-path", &mut st);
         assert_eq!(
-            st.clip_path.as_ref().map(ClipPath::css_text).as_deref(),
+            st.clip_path.as_deref().map(ClipPath::css_text).as_deref(),
             Some("inset(0px 50% 0px 0px)")
         );
 

@@ -1254,7 +1254,7 @@ impl<'a> EvalContext<'a> {
             XPathNode::Dom(id) => self
                 .doc
                 .as_element(*id)
-                .and_then(|el| el.namespace_uri.clone())
+                .and_then(|el| el.namespace_uri.as_deref().map(str::to_owned))
                 .unwrap_or_default(),
             XPathNode::Attr(owner, name) => {
                 attr_namespace_uri(self.doc, *owner, name).unwrap_or_default()
@@ -1338,7 +1338,7 @@ fn text_run_is_empty(doc: &Document, head: NodeId) -> bool {
 /// and all-empty text runs (XPath 1.0 §5.7 / DOM Level 3 XPath §1.3).
 fn is_skipped_dom_node(doc: &Document, id: NodeId) -> bool {
     match doc.nodes.get(id.0).map(|n| &n.kind) {
-        Some(NodeKind::Doctype { .. }) => true,
+        Some(NodeKind::Doctype(_)) => true,
         Some(NodeKind::Text(_)) => {
             doc.nodes[id.0]
                 .prev_sibling

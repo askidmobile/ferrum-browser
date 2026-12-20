@@ -433,7 +433,7 @@ fn tick_current(rt: &mut JsRuntime) -> bool {
         rt.step_budget = rt.task_budget();
         if let Err(err) = rt.call_function(callback, this.clone(), &[JsVal::Object(list), this]) {
             let message = rt.format_console_val(&err, 0);
-            rt.console.push(ConsoleEntry {
+            rt.push_console_entry(ConsoleEntry {
                 level: LogLevel::Error,
                 text: format!("PerformanceObserver: {message}"),
             });

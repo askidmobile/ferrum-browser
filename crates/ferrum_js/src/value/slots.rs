@@ -125,6 +125,19 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
         matches!(self.0, Store::Small(..))
     }
 
+    /// Clears all entries, retaining a small backing buffer (`cap <= max_small_cap`)
+    /// only when `retain_small` is true; otherwise drops any heap storage.
+    #[inline]
+    pub fn reset_for_pool(&mut self, retain_small: bool, max_small_cap: usize) {
+        if retain_small && self.is_small() && self.capacity() <= max_small_cap {
+            if !self.is_empty() {
+                self.clear();
+            }
+        } else if !self.is_small() || self.capacity() > 0 {
+            *self = Self::default();
+        }
+    }
+
     #[inline]
     pub(crate) fn shape(&self) -> u32 {
         match &self.0 {

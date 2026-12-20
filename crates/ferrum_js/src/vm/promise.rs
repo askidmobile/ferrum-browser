@@ -168,7 +168,7 @@ impl JsRuntime {
             ferrum_media::trace(format_args!("event=js_job_error js_ms={:.3}", self.now_ms()));
         }
         let text = format!("Uncaught {}", self.format_console_val(&e, 0));
-        self.console.push(ConsoleEntry {
+        self.push_console_entry(ConsoleEntry {
             level: LogLevel::Error,
             text,
         });

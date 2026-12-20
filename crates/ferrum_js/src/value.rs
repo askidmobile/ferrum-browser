@@ -890,12 +890,8 @@ impl JsObject {
         }
     }
 
-    pub fn recycle(&mut self) {
-        if self.props.is_small() && self.props.capacity() <= 8 {
-            self.props.clear();
-        } else {
-            self.props = Slots::default();
-        }
+    pub fn recycle(&mut self, retain_small_props: bool) {
+        self.props.reset_for_pool(retain_small_props, 8);
         self.proto = None;
         self.kind = ObjectKind::Ordinary;
         self.sparse = None;

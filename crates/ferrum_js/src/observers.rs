@@ -711,7 +711,7 @@ fn broadcast(
                     rt.step_budget = rt.task_budget();
                     if let Err(err) = rt.call_function(callback, this.clone(), &[events, this]) {
                         let msg = rt.format_console_val(&err, 0);
-                        rt.console.push(ConsoleEntry {
+                        rt.push_console_entry(ConsoleEntry {
                             level: LogLevel::Error,
                             text: format!("Observer: {msg}"),
                         });
@@ -820,7 +820,7 @@ pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bo
                 rt.set_prop_raw(ev, "message", JsVal::str(message));
                 rt.set_prop_raw(ev, "cancelable", JsVal::Bool(true));
                 if !crate::events::dispatch_dom(rt, None, ev) {
-                    rt.console.push(ConsoleEntry {
+                    rt.push_console_entry(ConsoleEntry {
                         level: LogLevel::Error,
                         text: message.into(),
                     });
