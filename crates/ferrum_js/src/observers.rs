@@ -526,7 +526,7 @@ fn broadcast(
     let mut child_nodes: HashMap<u16, Vec<NodeId>> = HashMap::new();
     for &id in &rt.view.observers.active {
         let obs_realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
-        if obs_realm != 0 && !rt.realms.is_active(obs_realm) {
+        if !rt.is_live_context_realm(obs_realm) {
             continue;
         }
         if let ObjectKind::LayoutObserver(o) = &rt.heap[id.0].kind
@@ -612,7 +612,7 @@ fn broadcast(
     let mut callbacks = Vec::new();
     for &id in &rt.view.observers.active {
         let obs_realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
-        if obs_realm != 0 && !rt.realms.is_active(obs_realm) {
+        if !rt.is_live_context_realm(obs_realm) {
             continue;
         }
         let vp_realm = if let ObjectKind::LayoutObserver(o) = &rt.heap[id.0].kind {
@@ -668,7 +668,7 @@ fn broadcast(
             deferred = true;
             break;
         }
-        if obs_realm != 0 && !rt.realms.is_active(obs_realm) {
+        if !rt.is_live_context_realm(obs_realm) {
             continue;
         }
         if !matches!(&rt.heap[id.0].kind, ObjectKind::LayoutObserver(o) if !o.pending.is_empty()) {

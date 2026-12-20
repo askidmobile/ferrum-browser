@@ -647,7 +647,7 @@ fn tick_inner(rt: &mut JsRuntime, deadline: f64, max_jobs: usize, respect_yield:
             Job::OpenResult(req, _) => *req,
         };
         let realm = rt.heap.get(owner_obj.0).map_or(0, |o| o.realm);
-        if realm != 0 && !rt.realms.is_active(realm) {
+        if !rt.is_live_context_realm(realm) {
             if let Job::Open { name, ticket, .. } = job
                 && let Some(client) = &rt.indexed.client
             {

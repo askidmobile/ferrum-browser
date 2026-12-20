@@ -4,7 +4,7 @@ use super::*;
 use crate::web_apis::wrap_dom_node;
 
 pub(super) struct Mirror {
-    frame: NodeId,
+    pub(super) frame: NodeId,
     child: Parent,
     pub(super) realm: Option<u16>,
     pub(super) url: Url,

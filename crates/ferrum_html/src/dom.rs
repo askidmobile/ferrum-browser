@@ -1588,10 +1588,12 @@ impl Document {
         self.mark_tree_mutated(node);
     }
 
-    pub fn import_subtree(&mut self, other: &Document, other_id: NodeId) -> NodeId {
+    fn alloc_imported_shallow(&mut self, other: &Document, other_id: NodeId, mirror: bool) -> NodeId {
         let node = &other.nodes[other_id.0];
-        let new_id = match &node.kind {
-            NodeKind::Element(el) => self.alloc_element(el.for_clone()),
+        match &node.kind {
+            NodeKind::Element(el) => {
+                self.alloc_element(if mirror { el.clone() } else { el.for_clone() })
+            }
             NodeKind::Text(t) => {
                 if other.is_cdata(other_id) {
                     self.create_cdata_section(t)
@@ -1616,19 +1618,44 @@ impl Document {
                 system_id: system_id.clone(),
             }),
             NodeKind::Document | NodeKind::DocumentFragment => self.create_fragment(),
-        };
-        if let Some(root)=other.shadow_root(other_id) && let Some(config)=other.shadow(root)
-            && let Some(target)=self.attach_shadow(crate::ShadowRoot{host:new_id,..*config}) {
-            for c in other.children(root) {
-                let imported=self.import_subtree(other,c);
-                self.append_child(target,imported);
+        }
+    }
+
+    pub fn import_subtree(&mut self, other: &Document, other_id: NodeId) -> NodeId {
+        let root_new = self.alloc_imported_shallow(other, other_id, false);
+        let mut stack: Vec<(NodeId, NodeId, bool)> = vec![(other_id, root_new, false)];
+        while let Some((src_id, dst_id, is_shadow)) = stack.pop() {
+            let content_src = if is_shadow {
+                src_id
+            } else {
+                other.content_target(src_id)
+            };
+            let children = other.children(content_src);
+            let mut child_pairs = Vec::with_capacity(children.len());
+            for c in children {
+                let ic = self.alloc_imported_shallow(other, c, false);
+                if is_shadow {
+                    self.append_child(dst_id, ic);
+                } else {
+                    self.append_from_parser(dst_id, ic);
+                }
+                child_pairs.push((c, ic, false));
+            }
+            for pair in child_pairs.into_iter().rev() {
+                stack.push(pair);
+            }
+            if !is_shadow
+                && let Some(root) = other.shadow_root(src_id)
+                && let Some(config) = other.shadow(root)
+                && let Some(target) = self.attach_shadow(crate::ShadowRoot {
+                    host: dst_id,
+                    ..*config
+                })
+            {
+                stack.push((root, target, true));
             }
         }
-        for c in other.children(other.content_target(other_id)) {
-            let ic = self.import_subtree(other, c);
-            self.append_from_parser(new_id, ic);
-        }
-        new_id
+        root_new
     }
 
     /// Copies adopted constructable stylesheets from `src_root` in `other` onto
@@ -1653,45 +1680,15 @@ impl Document {
         self.set_adopted_stylesheets(dst_root, dst_sheets);
     }
 
-    /// Deep-copies `other_id` into `self` for live visual mirroring, preserving
-    /// live form-control state (`input_value`, `checked`, `selected`, `selection`),
-    /// copying `canvas_surfaces` and `adopted_sheets`, and recording
-    /// `mirror_node -> live_node` in `map`.
-    pub fn import_mirror_subtree(
+    fn alloc_mirror_shallow(
         &mut self,
         other: &Document,
         other_id: NodeId,
         map: &mut HashMap<NodeId, NodeId>,
     ) -> NodeId {
-        let node = &other.nodes[other_id.0];
-        let new_id = match &node.kind {
-            NodeKind::Element(el) => self.alloc_element(el.clone()),
-            NodeKind::Text(t) => {
-                if other.is_cdata(other_id) {
-                    self.create_cdata_section(t)
-                } else {
-                    self.create_text(t)
-                }
-            }
-            NodeKind::Comment(c) => {
-                if let Some(target) = other.pi_target(other_id) {
-                    self.create_processing_instruction(target, c)
-                } else {
-                    self.create_comment(c)
-                }
-            }
-            NodeKind::Doctype {
-                name,
-                public_id,
-                system_id,
-            } => self.alloc_node(NodeKind::Doctype {
-                name: name.clone(),
-                public_id: public_id.clone(),
-                system_id: system_id.clone(),
-            }),
-            NodeKind::Document | NodeKind::DocumentFragment => self.create_fragment(),
-        };
+        let new_id = self.alloc_imported_shallow(other, other_id, true);
         map.insert(new_id, other_id);
+        let node = &other.nodes[other_id.0];
         if let NodeKind::Element(el) = &node.kind
             && el.namespace == Namespace::Html
             && crate::valid_custom_element_name(&el.tag_name)
@@ -1707,49 +1704,80 @@ impl Document {
             copy.gpu_overlay = false;
             self.media_surfaces.insert(new_id, copy);
         }
-        let manual_shadow = other
-            .shadow_root(other_id)
-            .filter(|&root| other.shadow(root).is_some_and(|s| s.manual));
-        if let Some(root) = other.shadow_root(other_id)
-            && let Some(config) = other.shadow(root)
-            && let Some(target) = self.attach_shadow(crate::ShadowRoot {
-                host: new_id,
-                ..*config
-            })
-        {
-            map.insert(target, root);
-            self.import_adopted_stylesheets(other, root, target);
-            for c in other.children(root) {
-                let imported = self.import_mirror_subtree(other, c, map);
-                self.append_child(target, imported);
+        new_id
+    }
+
+    /// Deep-copies `other_id` into `self` for live visual mirroring, preserving
+    /// live form-control state (`input_value`, `checked`, `selected`, `selection`),
+    /// copying `canvas_surfaces` and `adopted_sheets`, and recording
+    /// `mirror_node -> live_node` in `map`.
+    pub fn import_mirror_subtree(
+        &mut self,
+        other: &Document,
+        other_id: NodeId,
+        map: &mut HashMap<NodeId, NodeId>,
+    ) -> NodeId {
+        let root_new = self.alloc_mirror_shallow(other, other_id, map);
+        let mut stack: Vec<(NodeId, NodeId, bool)> = vec![(other_id, root_new, false)];
+        let mut manual_shadows: Vec<NodeId> = Vec::new();
+        while let Some((src_id, dst_id, is_shadow)) = stack.pop() {
+            let content_src = if is_shadow {
+                src_id
+            } else {
+                other.content_target(src_id)
+            };
+            let children = other.children(content_src);
+            let mut child_pairs = Vec::with_capacity(children.len());
+            for c in children {
+                let ic = self.alloc_mirror_shallow(other, c, map);
+                if is_shadow {
+                    self.append_child(dst_id, ic);
+                } else {
+                    self.append_from_parser(dst_id, ic);
+                }
+                child_pairs.push((c, ic, false));
+            }
+            for pair in child_pairs.into_iter().rev() {
+                stack.push(pair);
+            }
+            if !is_shadow
+                && let Some(root) = other.shadow_root(src_id)
+                && let Some(config) = other.shadow(root)
+                && let Some(target) = self.attach_shadow(crate::ShadowRoot {
+                    host: dst_id,
+                    ..*config
+                })
+            {
+                if config.manual {
+                    manual_shadows.push(root);
+                }
+                map.insert(target, root);
+                self.import_adopted_stylesheets(other, root, target);
+                stack.push((root, target, true));
             }
         }
-        for c in other.children(other.content_target(other_id)) {
-            let ic = self.import_mirror_subtree(other, c, map);
-            self.append_from_parser(new_id, ic);
-        }
-        if let Some(src_root) = manual_shadow
-            && !other.components.manual.is_empty()
-        {
-            let mut live_to_mirror: HashMap<NodeId, NodeId> = HashMap::new();
+        if !manual_shadows.is_empty() && !other.components.manual.is_empty() {
+            let mut live_to_mirror: HashMap<NodeId, NodeId> = HashMap::with_capacity(map.len());
             for (&m, &l) in map.iter() {
                 live_to_mirror.insert(l, m);
             }
-            for src_slot in other.descendants(src_root) {
-                if let Some(src_items) = other.components.manual.get(&src_slot)
-                    && let Some(&dst_slot) = live_to_mirror.get(&src_slot)
-                {
-                    let dst_items: Vec<NodeId> = src_items
-                        .iter()
-                        .filter_map(|l| live_to_mirror.get(l).copied())
-                        .collect();
-                    if !dst_items.is_empty() {
-                        self.components.manual.insert(dst_slot, dst_items);
+            for src_root in manual_shadows {
+                for src_slot in other.descendants(src_root) {
+                    if let Some(src_items) = other.components.manual.get(&src_slot)
+                        && let Some(&dst_slot) = live_to_mirror.get(&src_slot)
+                    {
+                        let dst_items: Vec<NodeId> = src_items
+                            .iter()
+                            .filter_map(|l| live_to_mirror.get(l).copied())
+                            .collect();
+                        if !dst_items.is_empty() {
+                            self.components.manual.insert(dst_slot, dst_items);
+                        }
                     }
                 }
             }
         }
-        new_id
+        root_new
     }
 
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {

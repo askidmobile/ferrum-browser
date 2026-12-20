@@ -1046,6 +1046,18 @@ fn range_insert_node(rt: &mut JsRuntime, idx: usize, node: NodeId) -> Result<(),
         return Err(throw_dom_exception(rt, 3, "HIERARCHY_REQUEST_ERR"));
     }
 
+    let target_doc = if matches!(rt.doc.nodes[target_parent.0].kind, NodeKind::Document) {
+        target_parent
+    } else {
+        rt.doc.nodes[target_parent.0].owner_doc
+    };
+    let prev_doc = rt.doc.nodes[node.0].owner_doc;
+    if prev_doc != target_doc {
+        crate::frames::live::adopt_out_of_mirror(rt, node, target_doc);
+    } else {
+        crate::frames::live::detach_in_mirror(rt, node);
+    }
+
     // Detach `node` from old position (updating live iterators/ranges first)
     notify_dom_pre_remove(rt, node);
 
@@ -1068,7 +1080,17 @@ fn range_insert_node(rt: &mut JsRuntime, idx: usize, node: NodeId) -> Result<(),
         // immediately before `right_node`. This handles the case where `node` WAS
         // `start_container.next_sibling` (Acid3 test 12).
         rt.doc.insert_before(parent, right_node, after_ref);
+        rt.doc.set_subtree_owner_doc(node, owner);
         rt.doc.insert_before(parent, node, Some(right_node));
+        if prev_doc != owner {
+            crate::attributes::adopt_subtree_attrs(rt, node, owner);
+        }
+        crate::frames::live::insert_into_mirror(
+            rt,
+            parent,
+            node,
+            rt.doc.nodes[node.0].next_sibling,
+        );
         crate::web_apis::process_connected_nodes(rt, node);
 
         let (_, node_ci) = child_index_in_parent(&rt.doc, node).unwrap();
@@ -1093,6 +1115,15 @@ fn range_insert_node(rt: &mut JsRuntime, idx: usize, node: NodeId) -> Result<(),
     };
     rt.doc.set_subtree_owner_doc(node, owner);
     rt.doc.insert_before(r.start_container, node, ref_child);
+    if prev_doc != owner {
+        crate::attributes::adopt_subtree_attrs(rt, node, owner);
+    }
+    crate::frames::live::insert_into_mirror(
+        rt,
+        r.start_container,
+        node,
+        rt.doc.nodes[node.0].next_sibling,
+    );
     crate::web_apis::process_connected_nodes(rt, node);
     rt.dom_mutated = true;
     Ok(())

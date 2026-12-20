@@ -2437,17 +2437,19 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let Some(nid) = unwrap_dom_node(rt, &this) else {
             return Ok(JsVal::Null);
         };
-        if let Some(&sub_id) = rt.iframe_docs.get(&nid) {
-            let is_svg = rt.doc.element_children(sub_id).into_iter().any(|c| {
-                rt.doc.as_element(c).is_some_and(|e| {
-                    e.tag_name == "svg"
-                        || e.namespace == Namespace::Svg
-                        || e.namespace_uri.as_deref() == Some("http://www.w3.org/2000/svg")
-                })
-            });
-            if is_svg {
-                return Ok(wrap_sub_document(rt, sub_id));
-            }
+        let doc_val = iframe_content_document(rt, nid);
+        let Some(sub_id) = unwrap_dom_node(rt, &doc_val) else {
+            return Ok(JsVal::Null);
+        };
+        let is_svg = rt.doc.element_children(sub_id).into_iter().any(|c| {
+            rt.doc.as_element(c).is_some_and(|e| {
+                e.tag_name == "svg"
+                    || e.namespace == Namespace::Svg
+                    || e.namespace_uri.as_deref() == Some("http://www.w3.org/2000/svg")
+            })
+        });
+        if is_svg {
+            return Ok(doc_val);
         }
         Ok(JsVal::Null)
     });
@@ -4763,7 +4765,7 @@ fn iframe_content_document(rt: &mut JsRuntime, nid: NodeId) -> JsVal {
             }
         }
     }
-    if tag == Some("object")
+    if matches!(tag, Some("object" | "embed"))
         && parent_realm == 0
         && !rt.frames.restricted.contains(&nid)
         && let Some(&sub_id) = rt.iframe_docs.get(&nid)
@@ -5940,6 +5942,10 @@ pub fn set_dom_node_prop(
         } else {
             crate::frames::live::detach_in_mirror(rt, new_body);
         }
+        if rt.doc.nodes[new_body.0].parent.is_some() {
+            crate::dom_traversal_range::notify_dom_pre_remove(rt, new_body);
+            rt.doc.detach(new_body);
+        }
         if let Some(old_body) = existing_body {
             crate::frames::live::detach_in_mirror(rt, old_body);
             crate::dom_traversal_range::notify_dom_pre_remove(rt, old_body);
@@ -5954,6 +5960,7 @@ pub fn set_dom_node_prop(
             crate::attributes::adopt_subtree_attrs(rt, new_body, nid);
         }
         crate::frames::live::insert_into_mirror(rt, root_el, new_body, rt.doc.nodes[new_body.0].next_sibling);
+        process_connected_nodes(rt, new_body);
         rt.dom_mutated = true;
         return Ok(true);
     }

@@ -155,7 +155,7 @@ pub(crate) fn by_ns(
     wrap_attr_at(rt, node, idx).map(JsVal::Object)
 }
 
-fn by_index(rt: &mut JsRuntime, node: NodeId, i: usize) -> Option<JsVal> {
+pub(crate) fn by_index(rt: &mut JsRuntime, node: NodeId, i: usize) -> Option<JsVal> {
     wrap_attr_at(rt, node, i).map(JsVal::Object)
 }
 
@@ -300,17 +300,30 @@ fn remove_node(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal,
     if data.owner_element != Some(node) || rt.attributes.get(&map_key) != Some(&attr) {
         return Err(throw_dom_exception(rt, 8, "NotFoundError"));
     }
-    if data.namespace_uri.is_some() {
-        remove_ns(rt, node, data.namespace_uri.as_deref(), &local);
+    if data.namespace_uri.is_none() {
+        if let Some(result) = crate::frames::live::method(
+            rt,
+            node,
+            "removeAttributeNS",
+            &[JsVal::Null, JsVal::str(&local)],
+        ) {
+            result?;
+        }
+        remove_ns(rt, node, None, &local);
+        rt.image_attr_changed(node, &data.name);
+        crate::media::attr_changed(rt, node, &data.name);
     } else {
-        if let Some(result) =
-            crate::frames::live::method(rt, node, "removeAttribute", &[JsVal::str(&data.name)])
+        if let Some(ns) = data.namespace_uri.as_deref()
+            && let Some(result) = crate::frames::live::method(
+                rt,
+                node,
+                "removeAttributeNS",
+                &[JsVal::str(ns), JsVal::str(&local)],
+            )
         {
             result?;
         }
-        remove(rt, node, &data.name);
-        rt.image_attr_changed(node, &data.name);
-        crate::media::attr_changed(rt, node, &data.name);
+        remove_ns(rt, node, data.namespace_uri.as_deref(), &local);
     }
     Ok(JsVal::Object(attr))
 }
@@ -319,7 +332,7 @@ fn set_attr_node_impl(
     rt: &mut JsRuntime,
     this: JsVal,
     args: &[JsVal],
-    ns_aware: bool,
+    _ns_aware: bool,
 ) -> Result<JsVal, JsVal> {
     let Some(n) = owner(rt, &this) else {
         return Err(rt.throw_str("TypeError: expected Element or NamedNodeMap"));
@@ -343,27 +356,14 @@ fn set_attr_node_impl(
         return Err(throw_dom_exception(rt, 10, "INUSE_ATTRIBUTE_ERR"));
     }
     let owner_doc = rt.doc.nodes[n.0].owner_doc;
-    let old = if ns_aware || data.namespace_uri.is_some() {
-        let prev = by_ns(rt, n, data.namespace_uri.as_deref(), &local);
-        if prev.is_some() {
-            remove_ns(rt, n, data.namespace_uri.as_deref(), &local);
-        }
-        rt.doc
-            .set_attribute_ns(n, data.namespace_uri.as_deref(), &data.name, &value);
-        rt.attributes
-            .insert((n, data.namespace_uri.clone(), local), o);
-        prev
-    } else {
-        let canon = canonical(rt, n, &data.name);
-        let prev = by_name(rt, n, &canon);
-        if prev.is_some() {
-            remove(rt, n, &canon);
-        }
-        rt.doc.set_attribute(n, &canon, &value);
-        data.name = canon.clone();
-        rt.attributes.insert((n, None, canon), o);
-        prev
-    };
+    let old = by_ns(rt, n, data.namespace_uri.as_deref(), &local);
+    if old.is_some() {
+        remove_ns(rt, n, data.namespace_uri.as_deref(), &local);
+    }
+    rt.doc
+        .set_attribute_ns(n, data.namespace_uri.as_deref(), &data.name, &value);
+    rt.attributes
+        .insert((n, data.namespace_uri.clone(), local), o);
     data.owner_element = Some(n);
     data.owner_doc = owner_doc;
     data.value = value;

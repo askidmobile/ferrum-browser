@@ -387,7 +387,7 @@ fn tick_inner(rt: &mut JsRuntime, deadline: f64, max_events: usize, interleaved:
     // endpoints first so a noisy socket can never block a peer from connecting.
     for &id in &ids {
         let realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
-        if realm != 0 && !rt.realms.is_active(realm) {
+        if !rt.is_live_context_realm(realm) {
             if let Some(ep) = rt.realtime.0.get_mut(&id) {
                 ep.state = if ep.socket { 3 } else { 2 };
                 ep.pending = None;
@@ -419,7 +419,7 @@ fn tick_inner(rt: &mut JsRuntime, deadline: f64, max_events: usize, interleaved:
             let id = ids[cursor];
             cursor = (cursor + 1) % len;
             let realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
-            if realm != 0 && !rt.realms.is_active(realm) {
+            if !rt.is_live_context_realm(realm) {
                 idle_streak += 1;
                 continue;
             }
@@ -457,7 +457,7 @@ fn tick_inner(rt: &mut JsRuntime, deadline: f64, max_events: usize, interleaved:
             if rt.agent_checkpoint_pending() || crate::interrupt::requested() {
                 return ran;
             }
-            if realm != 0 && !rt.realms.is_active(realm) {
+            if !rt.is_live_context_realm(realm) {
                 break;
             }
             let Some(ep) = rt.realtime.0.get(&id) else {

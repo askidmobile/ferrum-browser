@@ -551,3 +551,254 @@ fn cross_frame_constructors_callbacks_mirror_adoption_and_moving_scripts_abort_c
     assert_eq!(page.eval("window.__finalState"), "false|false|ping:p");
     server.join().unwrap();
 }
+
+#[test]
+fn xml_depth_cap_well_formedness_namednodemap_proxy_and_body_setter_activation() {
+    let deep_600 = format!("{}x{}", "<a>".repeat(600), "</a>".repeat(600));
+    let html = r#"<!doctype html><html><head></head><body><div id="seed" data-a="1"><span>hi</span></div></body></html>"#;
+
+    let (base, server) = common::server(3, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html),
+            "/favicon.ico" => common::response("404 Not Found", "", ""),
+            "/deep600.xml" => common::response(
+                "200 OK",
+                "Content-Type: application/xml\r\n",
+                &deep_600,
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    page.wait_until("document.readyState", "complete", Duration::from_secs(5));
+
+    let sync_res = page.eval(
+        r##"
+        (() => {
+            const parser = new DOMParser();
+
+            // P0-1: 500-level XML succeeds iteratively; 600-level XML returns parsererror cleanly
+            const okXml = "<a>".repeat(500) + "leaf" + "</a>".repeat(500);
+            const okDoc = parser.parseFromString(okXml, "application/xml");
+            if (okDoc.getElementsByTagName("parsererror").length !== 0) return "depth-500-failed";
+            if (okDoc.documentElement.textContent !== "leaf") return "depth-500-text";
+
+            const deepXml = "<a>".repeat(600) + "leaf" + "</a>".repeat(600);
+            const deepDoc = parser.parseFromString(deepXml, "application/xml");
+            if (deepDoc.getElementsByTagName("parsererror").length === 0) return "depth-600-not-rejected";
+
+            // P2-6: Illegal numeric char refs, `--->` comment ending, and uppercase `<?XML`
+            const badXmlCases = [
+                "<r>&#0;</r>",
+                "<r>&#x01;</r>",
+                "<r>&#xFFFE;</r>",
+                "<r>&#xFFFF;</r>",
+                "<r><!---></r>",
+                "<r><!-- trailing ---></r>",
+                "<?XML version='1.0'?><r/>",
+                "<r><?xml version='1.0'?></r>",
+            ];
+            for (let i = 0; i < badXmlCases.length; i++) {
+                const d = parser.parseFromString(badXmlCases[i], "application/xml");
+                if (d.getElementsByTagName("parsererror").length === 0) {
+                    return "bad-xml-accepted-" + i;
+                }
+            }
+
+            // P1-4: NamedNodeMap & NodeCollection own indexed descriptors & ES Proxy invariants
+            const fresh = document.createElement("div");
+            fresh.setAttribute("alpha", "1");
+            const desc0 = Object.getOwnPropertyDescriptor(fresh.attributes, 0);
+            if (!desc0 || !(desc0.value instanceof Attr) || desc0.writable !== false || !desc0.enumerable || !desc0.configurable) {
+                return "bad-attr-desc0";
+            }
+            if (!Object.hasOwn(fresh.attributes, 0) || Object.hasOwn(fresh.attributes, 1)) {
+                return "bad-attr-hasown";
+            }
+            const proxyAttrs = new Proxy(fresh.attributes, {});
+            const attrKeys = Reflect.ownKeys(proxyAttrs);
+            if (!attrKeys.includes("0")) return "bad-proxy-attr-keys";
+            const fresh2 = document.createElement("p");
+            fresh2.setAttribute("beta", "2");
+            const proxyDesc = Object.getOwnPropertyDescriptor(new Proxy(fresh2.attributes, {}), 0);
+            if (!proxyDesc || !(proxyDesc.value instanceof Attr) || proxyDesc.value.value !== "2") {
+                return "bad-proxy-attr-desc";
+            }
+            const holder = document.createElement("section");
+            holder.appendChild(document.createElement("em"));
+            const proxyNodeDesc = Object.getOwnPropertyDescriptor(new Proxy(holder.childNodes, {}), 0);
+            if (!proxyNodeDesc || !(proxyNodeDesc.value instanceof Element) || proxyNodeDesc.value.localName !== "em") {
+                return "bad-proxy-nodelist-desc";
+            }
+
+            // P2-5a: setAttributeNode & Attr.value match strictly by (namespace, localName)
+            const xmlDoc = new Document();
+            const host = document.createElement("div");
+            host.setAttributeNS("urn:ns", "foo", "from-ns");
+            const plainAttr = xmlDoc.createAttribute("foo");
+            plainAttr.value = "from-null-ns";
+            const prev = host.setAttributeNode(plainAttr);
+            if (prev !== null) return "clobbered-ns-attr";
+            if (host.getAttributeNS("urn:ns", "foo") !== "from-ns") return "lost-ns-attr";
+            if (host.getAttributeNodeNS(null, "foo") !== plainAttr) return "missing-null-ns-attr";
+            plainAttr.value = "updated-null-ns";
+            if (host.getAttributeNS("urn:ns", "foo") !== "from-ns" || host.getAttributeNS(null, "foo") !== "updated-null-ns") {
+                return "attr-value-clobbered-ns";
+            }
+
+            // P2-5b: Document.prototype.body setter runs process_connected_nodes & Range pre-remove
+            const newBody = document.createElement("body");
+            const sc = document.createElement("script");
+            sc.textContent = "window.__bodySetterScriptRan = (window.__bodySetterScriptRan || 0) + 1;";
+            newBody.appendChild(sc);
+            document.body = newBody;
+            if (window.__bodySetterScriptRan !== 1) {
+                return "body-setter-script:" + window.__bodySetterScriptRan;
+            }
+
+            window.__xhrDeep600 = "pending";
+            const xhr = new XMLHttpRequest();
+            xhr.open("GET", "/deep600.xml");
+            xhr.onload = () => {
+                window.__xhrDeep600 = xhr.responseXML === null ? "null-ok" : "unexpected-doc";
+            };
+            xhr.send();
+            return "ok";
+        })()
+        "##,
+    );
+    assert_eq!(sync_res, "ok");
+    page.wait_until(
+        "window.__xhrDeep600 !== 'pending' ? 'done' : 'wait'",
+        "done",
+        Duration::from_secs(5),
+    );
+    assert_eq!(page.eval("window.__xhrDeep600"), "null-ok");
+    server.join().unwrap();
+}
+
+#[test]
+fn sop_opaque_same_origin_fetch_get_svg_document_and_live_mirror_realm_tasks() {
+    let main_html = r#"<!doctype html><html><body>
+        <iframe id="sbSvg" sandbox="allow-scripts" src="/secret.svg"></iframe>
+        <iframe id="okSvg" src="/secret.svg"></iframe>
+        <iframe id="sbProbe" sandbox="allow-scripts" src="/sandbox_probe.html"></iframe>
+        <iframe id="okChild" src="/child.html"></iframe>
+        <script>
+            window.__sbMsg = "pending";
+            window.addEventListener("message", (ev) => {
+                if (typeof ev.data === "string" && ev.data.startsWith("sb:")) {
+                    window.__sbMsg = ev.data;
+                }
+            });
+        </script>
+    </body></html>"#;
+
+    let svg_body = r#"<svg xmlns="http://www.w3.org/2000/svg" id="rootSvg"><rect width="10" height="10"/></svg>"#;
+
+    let sandbox_probe_html = r#"<!doctype html><html><body><script>
+        (async () => {
+            let sameOriginRejected = false;
+            try {
+                await fetch("/secret.svg", { mode: "same-origin" });
+            } catch (e) {
+                sameOriginRejected = (e instanceof TypeError);
+            }
+            const dataRes = await fetch("data:text/plain,opaque-data-ok", { mode: "same-origin" });
+            const dataTxt = await dataRes.text();
+            parent.postMessage(`sb:${sameOriginRejected}:${dataTxt}`, "*");
+        })();
+    </script></body></html>"#;
+
+    let child_html = r#"<!doctype html><html><body><div id="c">ready</div></body></html>"#;
+
+    let (base, server) = common::server(7, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", main_html),
+            "/favicon.ico" => common::response("404 Not Found", "", ""),
+            "/secret.svg" => common::response(
+                "200 OK",
+                "Content-Type: image/svg+xml\r\nCache-Control: no-store\r\n",
+                svg_body,
+            ),
+            "/sandbox_probe.html" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                sandbox_probe_html,
+            ),
+            "/child.html" => common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", child_html),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    page.wait_until(
+        "window.__sbMsg !== 'pending' && Boolean(document.getElementById('okSvg').contentDocument) && Boolean(document.getElementById('okChild').contentDocument && document.getElementById('okChild').contentDocument.getElementById('c')) ? 'ready' : 'wait'",
+        "ready",
+        Duration::from_secs(6),
+    );
+    assert_eq!(page.eval("window.__sbMsg"), "sb:true:opaque-data-ok");
+
+    // Verify getSVGDocument() SOP enforcement and P1-3 live mirror_realm tasks/observers/XHR/channels
+    page.eval(
+        r#"
+        window.__mirrorChecks = {
+            svgSop: "pending",
+            timer: false,
+            raf: false,
+            mo: false,
+            mc: false,
+            xhr: "",
+        };
+        setTimeout(() => {
+            const sbSvg = document.getElementById("sbSvg");
+            const okSvg = document.getElementById("okSvg");
+            const sbDoc = sbSvg.getSVGDocument();
+            const okDoc = okSvg.getSVGDocument();
+            window.__mirrorChecks.svgSop = `${sbDoc === null}:${Boolean(okDoc && okDoc.documentElement && okDoc.documentElement.localName === "svg")}`;
+
+            const win = document.getElementById("okChild").contentWindow;
+            win.setTimeout(() => { window.__mirrorChecks.timer = true; }, 0);
+            win.requestAnimationFrame(() => { window.__mirrorChecks.raf = true; });
+
+            const d = new win.Document();
+            const root = d.createElement("r");
+            d.appendChild(root);
+            const mo = new win.MutationObserver((records) => {
+                if (records.length > 0) window.__mirrorChecks.mo = true;
+            });
+            mo.observe(root, { attributes: true });
+            root.setAttribute("k", "v");
+
+            const ch = new win.MessageChannel();
+            ch.port1.onmessage = (e) => {
+                if (e.data === "pong") window.__mirrorChecks.mc = true;
+            };
+            ch.port2.postMessage("pong");
+
+            const xhr = new win.XMLHttpRequest();
+            xhr.open("GET", "/secret.svg");
+            xhr.onload = () => {
+                window.__mirrorChecks.xhr = xhr.responseXML && xhr.responseXML.documentElement
+                    ? xhr.responseXML.documentElement.localName
+                    : "bad-xml";
+            };
+            xhr.send();
+        }, 0);
+        "#,
+    );
+
+    page.wait_until(
+        "(() => { const c = window.__mirrorChecks; return (c.svgSop !== 'pending' && c.timer && c.raf && c.mo && c.mc && c.xhr !== '') ? 'done' : 'wait'; })()",
+        "done",
+        Duration::from_secs(6),
+    );
+    assert_eq!(
+        page.eval("(() => { const c = window.__mirrorChecks; return `${c.svgSop}|${c.timer}|${c.raf}|${c.mo}|${c.mc}|${c.xhr}`; })()"),
+        "true:true|true|true|true|true|svg"
+    );
+    server.join().unwrap();
+}

@@ -162,6 +162,22 @@ impl JsRuntime {
                 slot.configurable=false;
                 return Ok(Some(slot));
             }
+            match &self.heap[id.0].kind {
+                ObjectKind::NodeCollection(c) => {
+                    if let Some(i) = array::index(key)
+                        && let Some(nid) = c.node_at(&self.doc, i)
+                    {
+                        let _ = crate::web_apis::wrap_dom_node(self, nid);
+                    }
+                }
+                ObjectKind::NamedNodeMap(n) => {
+                    let n = *n;
+                    if let Some(i) = array::index(key) {
+                        let _ = crate::attributes::by_index(self, n, i);
+                    }
+                }
+                _ => {}
+            }
             return Ok(self.own_slot(id, key));
         };
         let Some(f) = self.trap(handler, "getOwnPropertyDescriptor")? else {

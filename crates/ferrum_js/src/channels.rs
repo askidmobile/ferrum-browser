@@ -760,7 +760,7 @@ pub(crate) fn tick(rt: &mut JsRuntime, frame_deadline: f64) -> bool {
         if take_port && let Some((_, pid, pair, side)) = next_port {
             if let Some(msg) = pair.pop(side) {
                 let realm = rt.heap.get(pid.0).map_or(0, |o| o.realm);
-                if (realm == 0 || rt.realms.is_active(realm))
+                if rt.is_live_context_realm(realm)
                     && matches!(
                         rt.heap.get(pid.0).map(|o| &o.kind),
                         Some(ObjectKind::MessagePort(PortState::Entangled(_)))
@@ -799,7 +799,7 @@ pub(crate) fn tick(rt: &mut JsRuntime, frame_deadline: f64) -> bool {
             continue;
         }
         let realm = rt.heap.get(m.receiver.0).map_or(0, |o| o.realm);
-        if realm != 0 && !rt.realms.is_active(realm) {
+        if !rt.is_live_context_realm(realm) {
             continue;
         }
         rt.step_budget = rt.task_budget();

@@ -144,7 +144,7 @@ pub(crate) fn notify(rt: &mut JsRuntime) {
             continue;
         };
         let obs_realm = rt.heap.get(index).map_or(0, |o| o.realm);
-        if obs_realm != 0 && !rt.realms.is_active(obs_realm) {
+        if !rt.is_live_context_realm(obs_realm) {
             let _ = rt.doc.mutations.take(index);
             continue;
         }

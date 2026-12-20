@@ -606,7 +606,7 @@ impl JsRuntime {
                 self.events.pending_scroll = rest;
                 break;
             }
-            if realm != 0 && !self.realms.is_active(realm) {
+            if !self.is_live_context_realm(realm) {
                 continue;
             }
             self.with_realm(realm, |rt| {
@@ -2151,7 +2151,7 @@ pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
     let mut fired = false;
     for &id in &due {
         let realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
-        if realm != 0 && !rt.realms.is_active(realm) {
+        if !rt.is_live_context_realm(realm) {
             if let Some(s) = rt.events.signals.get_mut(&id) {
                 s.deadline = None;
             }

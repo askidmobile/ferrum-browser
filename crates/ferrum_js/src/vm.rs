@@ -1184,6 +1184,15 @@ impl JsRuntime {
         crate::realms::connected_active_realm(self, frame).is_some()
     }
 
+    /// Returns `true` if `realm` is the main document (`0`), an active in-heap
+    /// child realm, or a live connected same-origin mirror realm.
+    #[inline]
+    pub(crate) fn is_live_context_realm(&self, realm: u16) -> bool {
+        realm == 0
+            || self.realms.is_active(realm)
+            || self.frames.is_live_mirror_realm(self, realm)
+    }
+
     /// Enters `realm` if active (returning the previous realm ID for `leave_realm`).
     pub fn enter_active_realm(&mut self, realm: u16) -> Option<u16> {
         if realm != 0 && !self.realms.is_active(realm) {
@@ -5219,11 +5228,12 @@ impl JsRuntime {
                     return Err(self.throw_str("TypeError: attribute owner changed"));
                 }
                 if let Some(node) = data.owner_element {
-                    if let Some(ref ns) = data.namespace_uri {
-                        self.doc.set_attribute_ns(node, Some(ns), &data.name, &value);
-                    } else {
-                        self.doc.set_attribute(node, &data.name, &value);
-                    }
+                    self.doc.set_attribute_ns(
+                        node,
+                        data.namespace_uri.as_deref(),
+                        &data.name,
+                        &value,
+                    );
                     self.reset_canvas_buffers();
                     self.dom_mutated = true;
                 }

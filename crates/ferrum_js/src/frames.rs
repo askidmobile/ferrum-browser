@@ -200,6 +200,17 @@ impl FrameState {
             .filter_map(|m| m.realm)
             .collect()
     }
+
+    pub(crate) fn is_live_mirror_realm(&self, rt: &JsRuntime, realm: u16) -> bool {
+        realm != 0
+            && self.mirrors.iter().any(|(&sub, m)| {
+                m.realm == Some(realm)
+                    && rt.iframe_docs.get(&m.frame) == Some(&sub)
+                    && !self.restricted.contains(&m.frame)
+                    && !crate::realms::is_restricted_iframe(rt, m.frame)
+                    && crate::realms::connected_active_realm(rt, m.frame).is_some()
+            })
+    }
 }
 
 enum Data {
@@ -3349,8 +3360,11 @@ pub fn detach(rt: &mut JsRuntime, id: NodeId) {
     rt.frames.child_frame_entries.remove(&id);
     rt.frames.child_frame_names.remove(&id);
     rt.frames.name_updates.remove(&id);
-    if let Some(sub) = rt.iframe_docs.remove(&id) {
-        rt.frames.mirrors.remove(&sub);
+    if let Some(sub) = rt.iframe_docs.remove(&id)
+        && let Some(old_mirror) = rt.frames.mirrors.remove(&sub)
+        && let Some(mirror_realm) = old_mirror.realm
+    {
+        rt.discard_realm_tasks(mirror_realm);
     }
     rt.frames.pending_child_ops.retain(|(n, _)| *n != id);
     rt.frames.restricted.remove(&id);
@@ -3365,8 +3379,11 @@ pub fn sync_mirror_url(rt: &mut JsRuntime, id: NodeId, url: &Url) {
 }
 
 pub fn set_document(rt: &mut JsRuntime, id: NodeId, doc: Option<(&Document, &Url)>) {
-    if let Some(sub) = rt.iframe_docs.remove(&id) {
-        rt.frames.mirrors.remove(&sub);
+    if let Some(sub) = rt.iframe_docs.remove(&id)
+        && let Some(old_mirror) = rt.frames.mirrors.remove(&sub)
+        && let Some(mirror_realm) = old_mirror.realm
+    {
+        rt.discard_realm_tasks(mirror_realm);
     }
     if let Some(&win) = rt.frames.proxies.get(&Endpoint::Child(id)) {
         clear_child_proxy_target(rt, win);

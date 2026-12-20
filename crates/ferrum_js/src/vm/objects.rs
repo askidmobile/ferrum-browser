@@ -121,6 +121,23 @@ impl JsRuntime {
                 slot.writable = false;
                 Some(slot)
             }
+            ObjectKind::NamedNodeMap(n) => {
+                let i = array::index(k)?;
+                let el = self.doc.as_element(*n)?;
+                if i >= el.attributes.len() {
+                    return None;
+                }
+                let ns = el.attr_namespace(i).map(str::to_owned);
+                let local = el.attr_local_name(i)?.to_owned();
+                let mut slot = PropSlot::data(
+                    self.attributes
+                        .get(&(*n, ns, local))
+                        .copied()
+                        .map_or(JsVal::Undefined, JsVal::Object),
+                );
+                slot.writable = false;
+                Some(slot)
+            }
             ObjectKind::Storage { persistent } => self
                 .named_storage_item(id, *persistent, k).map(PropSlot::data),
             ObjectKind::TypedArray { .. } => {
@@ -474,13 +491,6 @@ impl JsRuntime {
             && crate::events::is_internal_event_field(self, *o, k)
         {
             return Ok(JsVal::Undefined);
-        }
-        if let JsVal::Object(o) = v
-            && let ObjectKind::NodeCollection(c) = &self.heap[o.0].kind
-            && let Some(i) = array::index(k)
-            && let Some(nid) = c.node_at(&self.doc, i)
-        {
-            let _ = crate::web_apis::wrap_dom_node(self, nid);
         }
         let slot = match v {
             JsVal::Object(o) => self.checked_slot(*o, k)?,

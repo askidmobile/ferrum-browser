@@ -477,7 +477,7 @@ fn complete(rt: &mut JsRuntime, id: u64, result: Response, timed_out: bool, reas
             );
         }
         if p.xhr {
-            if realm == 0 || rt.realms.is_active(realm) {
+            if rt.is_live_context_realm(realm) {
                 crate::xhr::finish(rt, p.owner, id, result, timed_out);
             }
         } else if let Some(stream) = p.stream {
@@ -767,9 +767,39 @@ pub(crate) fn prepare_fetch(
     }
     Ok((req, credentials, signal, supplied))
 }
+fn validate_same_origin_mode(
+    rt: &mut JsRuntime,
+    req: &mut HttpRequest,
+    snapshot_origin: Option<&ferrum_net::Url>,
+) -> Result<(), JsVal> {
+    if !req.same_origin_only {
+        return Ok(());
+    }
+    if matches!(req.url.scheme.as_str(), "blob" | "data") {
+        req.same_origin_only = false;
+        return Ok(());
+    }
+    let opaque = rt.frames.opaque
+        || (rt.realms.current != 0
+            && !crate::realms::sandbox_allows_chain(rt, rt.realms.current, "allow-same-origin"));
+    let origin = snapshot_origin
+        .cloned()
+        .unwrap_or_else(|| realm_origin_url(rt, rt.realms.current));
+    if opaque
+        || !matches!(origin.scheme.as_str(), "http" | "https")
+        || !origin.same_origin(&req.url)
+    {
+        return Err(rt.throw_str("TypeError: Cross-origin request"));
+    }
+    Ok(())
+}
+
 pub(crate) fn fetch(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     let parsed = match prepare_fetch(rt, args, false) {
-        Ok((req, credentials, signal, Some(stream))) => {
+        Ok((mut req, credentials, signal, Some(stream))) => {
+            if let Err(e) = validate_same_origin_mode(rt, &mut req, None) {
+                return crate::blob::promise(rt, Err(e));
+            }
             let realm = rt.realms.current;
             let origin = realm_origin_url(rt, realm);
             let csp = rt.realms.csp_for(realm, &rt.csp).cloned();
@@ -802,13 +832,7 @@ pub(crate) fn submit_with_snapshot(
         if let Some(reason) = signal.and_then(|s| aborted(rt, s)) {
             return Err(reason);
         }
-        if req.same_origin_only {
-            if matches!(req.url.scheme.as_str(), "blob" | "data") {
-                req.same_origin_only = false;
-            } else if !rt.base_url.same_origin(&req.url) {
-                return Err(rt.throw_str("TypeError: Cross-origin request"));
-            }
-        }
+        validate_same_origin_mode(rt, &mut req, snapshot.as_ref().map(|(u, _)| u))?;
         enqueue_with_snapshot(rt, id, p, req, credentials, None, signal, snapshot)
             .map_err(|e| rt.throw_str(e))
     });
