@@ -747,8 +747,11 @@ fn parse_rules_into(
                 i += 1;
             }
             let header = trim_unescaped_ws(&src[header_start..i]);
-            if i < bytes.len() && bytes[i] == b';' {
-                i += 1;
+            // CSS Syntax: EOF also terminates an at-rule without a block.
+            if i == bytes.len() || bytes[i] == b';' {
+                if i < bytes.len() {
+                    i += 1;
+                }
                 let low_hdr = header.to_ascii_lowercase();
                 if low_hdr.starts_with("@charset") || low_hdr.starts_with("@layer") {
                     continue;

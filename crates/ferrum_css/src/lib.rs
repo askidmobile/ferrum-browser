@@ -43,6 +43,22 @@ mod tests {
     use ferrum_html::parse_html;
 
     #[test]
+    fn import_at_eof_uses_the_same_rules_as_a_semicolon() {
+        for css in [
+            r#"@import url("theme.css")"#,
+            "\n@import 'first.css'; @import 'theme.css' layer(theme) screen\n",
+            "@import 'theme.css' supports(display: unsupported)",
+            "body {} @import 'late.css'",
+            "@import url(",
+        ] {
+            let sheet = parse_stylesheet(css);
+            let terminated = parse_stylesheet(&format!("{css};"));
+            assert_eq!(sheet.imports, terminated.imports, "{css}");
+            assert_eq!(sheet.import_rules, terminated.import_rules, "{css}");
+        }
+    }
+
+    #[test]
     fn test_css_vars_calc_media_and_query_selector() {
         let html = r#"
         <html><body>
