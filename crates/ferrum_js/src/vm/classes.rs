@@ -406,6 +406,13 @@ impl JsRuntime {
         Ok(())
     }
 
+    fn initialize_private_methods(&mut self, plan: &Elements, id: ObjId) -> Result<(), JsVal> {
+        for (brand, value) in &plan.methods {
+            self.private_add(id, *brand, value.clone())?;
+        }
+        Ok(())
+    }
+
     fn initialize_elements(
         &mut self,
         plan: &Elements,
@@ -469,9 +476,7 @@ impl JsRuntime {
             && let Some(home) = extra.home
         {
             let scope = *closure;
-            for (brand, value) in &plan.methods {
-                self.private_add(*id, *brand, value.clone())?;
-            }
+            self.initialize_private_methods(&plan, *id)?;
             self.initialize_elements(&plan, scope, home, *id)?;
         }
         Ok(())
@@ -658,10 +663,14 @@ impl JsRuntime {
         if !instance.fields.is_empty() || !instance.methods.is_empty() || !instance.before_fields.is_empty() {
             self.classes.instances.insert(ctor, Rc::new(instance));
         }
-        for (brand, value) in &statics.methods {
-            self.private_add(ctor, *brand, value.clone())?;
-        }
+        // The decorator can invoke a static method on its input. If it
+        // replaces the class, the new receiver also needs the private
+        // methods/accessors before any static initializers execute.
+        self.initialize_private_methods(&statics, ctor)?;
         let (result, extra) = self.decorate_class(ctor, name.or(inferred).unwrap_or(""), decorators)?;
+        if result != ctor {
+            self.initialize_private_methods(&statics, result)?;
+        }
         let value = JsVal::Object(result);
         if let Some(n) = name {
             self.define_var(scope, n, value.clone(), VarKind::Const);

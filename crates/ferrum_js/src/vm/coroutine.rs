@@ -30,6 +30,7 @@ enum Op {
     Pattern(Box<pattern::Pattern>),
     Lexical(BindingPattern),
     Store(String, JsExpr),
+    StoreCallee(String, String, JsExpr),
     Pause(Pause, String, JsExpr),
     Jump(usize),
     Branch(Test, JsExpr, usize),
@@ -98,9 +99,19 @@ impl Compiler {
     fn capture_decorators(&mut self, decorators: &mut [Decorator]) {
         for decorator in decorators {
             let expr = std::mem::replace(&mut decorator.expr, JsExpr::Undefined);
-            let (value, receiver) = self.reference(expr);
-            decorator.expr = self.store(value);
-            decorator.receiver = Some(receiver);
+            if suspends(&expr) {
+                let (value, receiver) = self.reference(expr);
+                decorator.expr = self.store(value);
+                decorator.receiver = Some(receiver);
+            } else {
+                // Resolving an identifier through a with environment may
+                // produce a receiver. Save both parts in a single lookup.
+                let value = self.temp();
+                let receiver = self.temp();
+                self.emit(Op::StoreCallee(value.clone(), receiver.clone(), expr));
+                decorator.expr = JsExpr::Ident(value.into());
+                decorator.receiver = Some(JsExpr::Ident(receiver.into()));
+            }
         }
     }
     fn args(&mut self, args: Vec<ArrayElem>) -> Vec<ArrayElem> {
@@ -1249,6 +1260,12 @@ impl Execution {
             Op::Store(key, expr) => {
                 let val = rt.eval_expr(expr, self.env, &self.this)?;
                 rt.define_var(self.root, key, val, VarKind::Let);
+            }
+            Op::StoreCallee(value_key, receiver_key, expr) => {
+                let (value, receiver) = rt.callee(expr, self.env, &self.this)?
+                    .unwrap_or((JsVal::Undefined, JsVal::Undefined));
+                rt.define_var(self.root, value_key, value, VarKind::Let);
+                rt.define_var(self.root, receiver_key, receiver, VarKind::Let);
             }
             Op::Invoke(key, callee, receiver, args, pos) => {
                 let f = rt.eval_expr(callee, self.env, &self.this)?;

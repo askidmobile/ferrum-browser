@@ -555,6 +555,59 @@ fn decorator_evaluation_keeps_receiver_across_generator_suspension() {
 }
 
 #[test]
+fn replacement_class_has_the_static_private_brand_before_initialization() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(&mut rt, r#"
+            let during, initialized;
+            function replace(C, ctx) {
+                during = C.check();
+                ctx.addInitializer(function(){ initialized = this; });
+                return class extends C {};
+            }
+            @replace class C {
+                static #read(){return 1}
+                static check(){return this.#read()}
+                static #value = this.#read();
+                static get #doubled(){return this.#value * 2}
+                static value = this.#doubled;
+                static { this.total = this.#value + this.value; }
+            }
+            [during, C.check(), C.value, C.total, initialized===C, Object.hasOwn(C,'total')].join()
+        "#),
+        "1,1,2,3,true,true"
+    );
+}
+
+#[test]
+fn generator_decorator_captures_with_binding_and_receiver_before_yield() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(&mut rt, r#"
+            let make, reads = 0, seen = [];
+            const ns = {
+                tag: 'scope',
+                get decorate() {
+                    reads++;
+                    return function(v,c) {seen.push(this.tag, c.name)}
+                }
+            };
+            with (ns) {
+                make = function* () {
+                    @decorate class C { @decorate [yield "key"]() {} }
+                    return C;
+                }
+            }
+            const it=make(), first=it.next().value;
+            delete ns.decorate;
+            it.next('method');
+            [first,reads,...seen].join()
+        "#),
+        "key,2,scope,method,scope,C"
+    );
+}
+
+#[test]
 fn decorators_can_precede_or_follow_a_module_export() {
     for source in [
         "@d export class C {}", "export @d class C {}", "@d export default class {}",
