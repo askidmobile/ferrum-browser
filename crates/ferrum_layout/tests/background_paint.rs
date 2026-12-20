@@ -246,3 +246,268 @@ fn root_background_preserves_positioning_area_while_extending_paint_to_canvas() 
     assert_eq!(rep(5, 15), 0xff0000ff, "tiled left of root margin should repeat seamlessly");
     assert_eq!(rep(15, 100), RED, "tiled below root box height should cover canvas");
 }
+
+#[test]
+fn google_notched_input_outline_has_no_vertical_seam_or_bottom_step() {
+    let html = r#"<!doctype html><html><body>
+      <div class="pad"></div>
+      <div class="field">
+        <label class="lbl">
+          <input id="id" class="inp" type="text">
+          <div class="outline">
+            <div class="lead"></div>
+            <div class="notch">Телефон или электронный адрес</div>
+            <div class="trail"></div>
+          </div>
+        </label>
+      </div>
+    </body></html>"#;
+    let css = r#"
+      html { box-sizing: border-box; }
+      *, :before, :after { box-sizing: inherit; }
+      body { margin: 0; background: #fff; font-family: Arial, sans-serif; line-height: 1.4286; }
+      .pad { height: 20.5px; }
+      .field { position: relative; width: 370px; margin: 0 20px; }
+      .lbl { display: flex; align-items: center; overflow: hidden; width: 100%; }
+      .inp { width: 100%; height: 56px; border: none; outline: none; background: transparent; padding: 0 14px; font-size: 16px; }
+      .outline { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: flex; align-items: stretch; pointer-events: none; }
+      .lead, .notch, .trail { border: 1px solid rgb(218,220,224); }
+      .lead { width: 8px; border-right: none; border-top-left-radius: 4px; border-bottom-left-radius: 4px; }
+      .notch { border-top: none; border-left: none; border-right: none; font-size: 12px; margin: -6px 0 0; padding: 0 6px; white-space: nowrap; }
+      .trail { flex-grow: 1; border-left: none; border-top-right-radius: 4px; border-bottom-right-radius: 4px; }
+      .inp:focus + .outline .lead,
+      .inp:focus + .outline .notch,
+      .inp:focus + .outline .trail { border-color: rgb(26,115,232); border-width: 2px; }
+    "#;
+    let doc = parse_html(html);
+    let inp_id = doc.get_element_by_id("id").unwrap();
+    let styles = compute_styles(
+        &doc,
+        &[parse_stylesheet(css)],
+        MediaViewport { width: 420., height: 120., ..Default::default() },
+        &InteractionState { focused: Some(inp_id), ..Default::default() },
+    );
+    let images = HashMap::new();
+    let mut fonts = FontSystem::new();
+    let layout = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        images: &images,
+        fonts: &mut fonts,
+        viewport_w: 420.,
+        viewport_h: 120.,
+    });
+    let mut painter = Painter::new(420, 120);
+    paint_webpage(
+        &mut painter,
+        &mut fonts,
+        PaintWebpageParams {
+            doc: &doc,
+            layout: &layout,
+            styles: &styles,
+            images: &images,
+            frame_surfaces: None,
+            svg_cache: &mut HashMap::new(),
+            viewport_rect: Rect { x: 0., y: 0., width: 420., height: 120. },
+            scroll_x: 0.,
+            scroll_y: 0.,
+            zoom: 1.,
+            focused_node: Some(inp_id),
+            caret_visible: false,
+            search_matches: &[],
+            active_match_idx: None,
+            selection_rects: &[],
+            inspected_node: None,
+            elem_scroll_y: None,
+        },
+    );
+    let px = |x: usize, y: usize| painter.pixels[y * 420 + x];
+
+    // Interior between left border (x=20..22) and right border (x=388..390) at mid-height (y=48)
+    // must be completely white with zero phantom vertical seam between `.notch` and `.trail`.
+    for x in 24..386 {
+        assert_eq!(px(x, 48), WHITE, "unexpected interior seam pixel at x={x}, y=48");
+    }
+
+    // Bottom border rows around y=74..79 must match across leading (x=25), notch (x=80), trailing (x=320).
+    let mut saw_blue = false;
+    for y in 72..80 {
+        let a = px(25, y);
+        let b = px(80, y);
+        let c = px(320, y);
+        if a != WHITE {
+            saw_blue = true;
+        }
+        assert_eq!(a, b, "leading vs notch bottom border mismatch at y={y}");
+        assert_eq!(b, c, "notch vs trailing bottom border mismatch at y={y}");
+    }
+    assert!(saw_blue, "expected focused blue bottom border around y=74..78");
+}
+
+#[test]
+fn select_respects_appearance_none_and_measures_widest_option_not_concatenation() {
+    let options: String = [
+        "беларуская",
+        "български",
+        "кыргызча",
+        "қазақ тілі",
+        "македонски",
+        "Русский",
+        "English (United Kingdom)",
+        "Español (Latinoamérica)",
+        "Português (Brasil)",
+        "Deutsch",
+        "Français",
+        "Italiano",
+    ]
+    .iter()
+    .map(|l| {
+        if *l == "Русский" {
+            format!("<option selected>{l}</option>")
+        } else {
+            format!("<option>{l}</option>")
+        }
+    })
+    .collect();
+    let html = format!(
+        r#"<!doctype html><html><body>
+          <div class="row">
+            <select id="custom" class="custom">{options}<option style="display:none">Very Long Hidden Option That Must Not Bloat Width At All</option></select>
+            <select id="native" class="native"><option selected>OK</option><option>Longer</option></select>
+          </div>
+          <footer class="footer">
+            <div class="lang"><select id="lang" class="custom">{options}</select></div>
+            <ul class="links"><li><a class="lnk">Справка</a></li><li><a class="lnk">Конфиденциальность</a></li><li><a class="lnk">Условия</a></li></ul>
+          </footer>
+        </body></html>"#
+    );
+    let css = r#"
+      html { box-sizing: border-box; }
+      *, :before, :after { box-sizing: inherit; }
+      body { margin: 0; background: #fff; font-family: Arial, sans-serif; }
+      .custom {
+        appearance: none;
+        background-color: transparent;
+        border: none;
+        color: rgb(95,99,104);
+        font-size: 12px;
+        line-height: 16px;
+        padding: 16px 24px 16px 16px;
+      }
+      .native {
+        color: rgb(20,20,20);
+        background-color: #fff;
+        border: none;
+        font-size: 12px;
+        line-height: 16px;
+        width: 100px;
+        height: 28px;
+      }
+      .footer { display: flex; flex-wrap: wrap; justify-content: space-between; width: 450px; font-size: 12px; }
+      .lang { margin-left: -16px; margin-right: 16px; }
+      .links { list-style: none; margin: 0 -16px; padding: 0; }
+      .links li { display: inline-block; }
+      .lnk { display: inline-block; line-height: 16px; padding: 16px; }
+    "#;
+    let doc = parse_html(&html);
+    let custom_id = doc.get_element_by_id("custom").unwrap();
+    let native_id = doc.get_element_by_id("native").unwrap();
+    let lang_id = doc.get_element_by_id("lang").unwrap();
+    let styles = compute_styles(
+        &doc,
+        &[parse_stylesheet(css)],
+        MediaViewport { width: 500., height: 220., ..Default::default() },
+        &InteractionState::default(),
+    );
+    let images = HashMap::new();
+    let mut fonts = FontSystem::new();
+    let layout = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        images: &images,
+        fonts: &mut fonts,
+        viewport_w: 500.,
+        viewport_h: 220.,
+    });
+    let custom_rect = layout.node_bounds[&custom_id];
+    let native_rect = layout.node_bounds[&native_id];
+    let lang_rect = layout.node_bounds[&lang_id];
+
+    // Widest visible option (~135px) + 40px padding must be well below the old 268px clamped concatenation,
+    // and must NOT be bloated by the hidden `<option style="display:none">`.
+    assert!(
+        custom_rect.width > 120.0 && custom_rect.width < 220.0,
+        "appearance:none select width should track widest visible option + padding, got {:?}",
+        custom_rect
+    );
+    // Content height = 16px (line-height) + 32px vertical padding = 48px.
+    assert!(
+        (custom_rect.height - 48.0).abs() < 1.0,
+        "select with padding:16px and line-height:16px must be 48px tall, got {:?}",
+        custom_rect
+    );
+    assert!(
+        (lang_rect.width - custom_rect.width).abs() < 0.5,
+        "footer language select should match custom select width"
+    );
+
+    let mut painter = Painter::new(500, 220);
+    paint_webpage(
+        &mut painter,
+        &mut fonts,
+        PaintWebpageParams {
+            doc: &doc,
+            layout: &layout,
+            styles: &styles,
+            images: &images,
+            frame_surfaces: None,
+            svg_cache: &mut HashMap::new(),
+            viewport_rect: Rect { x: 0., y: 0., width: 500., height: 220. },
+            scroll_x: 0.,
+            scroll_y: 0.,
+            zoom: 1.,
+            focused_node: None,
+            caret_visible: false,
+            search_matches: &[],
+            active_match_idx: None,
+            selection_rects: &[],
+            inspected_node: None,
+            elem_scroll_y: None,
+        },
+    );
+    let px = |x: usize, y: usize| painter.pixels[y * 500 + x];
+
+    // On `appearance: none` select (no background-image), the right half (where the native chevron
+    // used to be painted) must remain completely white.
+    let cx0 = (custom_rect.x + custom_rect.width * 0.65) as usize;
+    let cx1 = (custom_rect.x + custom_rect.width) as usize;
+    let cy0 = custom_rect.y as usize;
+    let cy1 = (custom_rect.y + custom_rect.height) as usize;
+    for y in cy0..cy1 {
+        for x in cx0..cx1 {
+            assert_eq!(
+                px(x, y),
+                WHITE,
+                "appearance:none select must not paint native dropdown arrow at ({x}, {y})"
+            );
+        }
+    }
+
+    // On default-appearance select, the native chevron MUST be painted on the right side.
+    let nx0 = (native_rect.x + native_rect.width - 20.0) as usize;
+    let nx1 = (native_rect.x + native_rect.width) as usize;
+    let ny0 = native_rect.y as usize;
+    let ny1 = (native_rect.y + native_rect.height) as usize;
+    let mut chevron_pixels = 0usize;
+    for y in ny0..ny1 {
+        for x in nx0..nx1 {
+            if px(x, y) != WHITE {
+                chevron_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        chevron_pixels > 5,
+        "native select must still paint dropdown chevron (found {chevron_pixels} pixels)"
+    );
+}

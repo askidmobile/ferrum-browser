@@ -205,6 +205,7 @@ input[type="range"] {
     cursor: pointer;
 }
 select {
+    padding: 0;
     cursor: pointer;
 }
 "#;

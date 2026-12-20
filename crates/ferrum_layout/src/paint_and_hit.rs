@@ -1313,31 +1313,75 @@ fn paint_replaced_element(
         "textarea" => crate::controls::paint(painter, fonts, params, dom_id, ln,
             Rect { x: cx, y: cy, width: cw, height: ch }, opacity),
         "select" => {
-            painter.push_clip(cx, cy, cw, ch);
             let fs = ln.style.font_size * z;
-            let (asc, _) = fonts.font_vertical_metrics(&ln.style.font_family, fs, 400, false);
-            let txt = crate::controls::select_display_label(params.doc, params.styles, dom_id, el);
-            painter.draw_text(
-                fonts,
-                cx + 2.0,
-                cy + ((ch - fs) * 0.5).max(0.0) + asc,
-                &txt,
+            let (asc, desc) = fonts.font_vertical_metrics(
                 &ln.style.font_family,
                 fs,
-                400,
-                false,
-                0.0,
-                ln.style.color.with_opacity(opacity).to_rgba_array(),
+                ln.style.font_weight,
+                ln.style.italic,
             );
-            painter.stroke_svg_icon(
-                "M 6 9 L 12 15 L 18 9",
-                cx + cw - 16.0,
-                cy + (ch - 14.0) * 0.5,
-                14.0,
-                24.0,
-                1.6,
-                ln.style.color.to_rgba_array(),
-            );
+            let glyph_h = (asc - desc).max(fs);
+            let pad = (ch - glyph_h) * 0.5;
+            let top_bleed = (-pad).clamp(0.0, ln.dims.padding.top.max(0.0) * z);
+            let bot_bleed = (-pad).clamp(0.0, ln.dims.padding.bottom.max(0.0) * z);
+            let clip_y = cy - top_bleed;
+            let clip_h = ch + top_bleed + bot_bleed;
+            painter.push_clip(cx, clip_y, cw, clip_h);
+            let txt = crate::controls::select_display_label(params.doc, params.styles, dom_id, el);
+            let col = ln.style.color.with_opacity(opacity).to_rgba_array();
+            let rtl = ln.style.direction_rtl;
+            let native = !ln.style.appearance_none;
+            let arrow_reserve = if native { (20.0 * z).min(cw) } else { 0.0 };
+            let pad_start = if rtl {
+                ln.dims.padding.right
+            } else {
+                ln.dims.padding.left
+            };
+            let start_inset = if native && pad_start < 1.0 { 4.0 * z } else { 0.0 };
+            let text_clip_x = if rtl { cx + arrow_reserve } else { cx };
+            let text_clip_w = (cw - arrow_reserve).max(0.0);
+            if text_clip_w > 0.0 && !txt.is_empty() {
+                let text_w = fonts.measure_style(&txt, &ln.style) * z;
+                let avail_w = (text_clip_w - start_inset).max(0.0);
+                let align_dx = match ln.style.text_align.physical(rtl) {
+                    ferrum_css::TextAlign::Center => (avail_w - text_w).max(0.0) * 0.5,
+                    ferrum_css::TextAlign::Right => (avail_w - text_w).max(0.0),
+                    _ => 0.0,
+                };
+                let text_x = if rtl {
+                    text_clip_x + align_dx
+                } else {
+                    text_clip_x + start_inset + align_dx
+                };
+                painter.push_clip(text_clip_x, clip_y, text_clip_w, clip_h);
+                painter.draw_styled_text(
+                    fonts,
+                    text_x,
+                    cy + pad + asc,
+                    &txt,
+                    &ln.style,
+                    z,
+                    col,
+                );
+                painter.pop_clip();
+            }
+            if native && cw >= 8.0 * z {
+                let icon_sz = (14.0 * z).min(cw);
+                let icon_x = if rtl {
+                    cx + 2.0 * z
+                } else {
+                    cx + (cw - icon_sz - 2.0 * z).max(0.0)
+                };
+                painter.stroke_svg_icon(
+                    "M 6 9 L 12 15 L 18 9",
+                    icon_x,
+                    cy + (ch - icon_sz) * 0.5,
+                    icon_sz,
+                    24.0,
+                    (1.6 * z).max(1.0),
+                    col,
+                );
+            }
             painter.pop_clip();
         }
         _ => {}

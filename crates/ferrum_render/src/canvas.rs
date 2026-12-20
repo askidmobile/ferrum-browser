@@ -996,6 +996,7 @@ impl Painter {
             return;
         }
 
+        let widths = widths.map(|bw| if bw > 0.05 { bw } else { 0.0 });
         let uniform_c = colors[0] == colors[1] && colors[0] == colors[2] && colors[0] == colors[3];
 
         if radii.iter().all(|&r| r <= 0.25) {
@@ -1010,9 +1011,18 @@ impl Painter {
                 && (bb_e == 0.0 || bb >= 0.99)
                 && (bl_e == 0.0 || bl >= 0.99);
             let no_color_miter = uniform_c
-                || ((bt_e == 0.0 || (bl_e == 0.0 && br_e == 0.0))
-                    && (bb_e == 0.0 || (bl_e == 0.0 && br_e == 0.0)));
-            if active_ge_one && no_color_miter {
+                || ((bt <= 0.05 || (bl <= 0.05 && br <= 0.05))
+                    && (bb <= 0.05 || (bl <= 0.05 && br <= 0.05)));
+            let is_int = |v: f32| (v - v.round()).abs() <= 1e-3;
+            let pixel_aligned = is_int(x)
+                && is_int(y)
+                && is_int(x + w)
+                && is_int(y + h)
+                && is_int(bt_e)
+                && is_int(br_e)
+                && is_int(bb_e)
+                && is_int(bl_e);
+            if active_ge_one && no_color_miter && pixel_aligned {
                 let mid_y = y + bt_e;
                 let mid_h = (h - bt_e - bb_e).max(0.0);
                 if bt_e > 0.0 {
@@ -1032,50 +1042,93 @@ impl Painter {
                 return;
             }
 
-            // Sharp CSS2.1 mitered borders (supports CSS triangles/diamonds & multi-color borders),
-            // skipping the hollow interior and using `fill_span` on straight runs.
-            let clip = self.current_clip();
-            let x0 = (x.floor() as i32).max(clip.x0);
-            let y0 = (y.floor() as i32).max(clip.y0);
-            let x1 = ((x + w).ceil() as i32).min(clip.x1);
-            let y1 = ((y + h).ceil() as i32).min(clip.y1);
-            if x1 <= x0 || y1 <= y0 {
-                return;
-            }
-            let left_end = if bl > 0.05 {
-                ((x + bl - 0.5).ceil() as i32).clamp(x0, x1)
-            } else {
-                x0
-            };
-            let right_start = if br > 0.05 {
-                ((x + w - br - 0.5).floor() as i32 + 1).clamp(left_end, x1)
-            } else {
-                x1
-            };
-            for py in y0..y1 {
-                let ty = py as f32 + 0.5 - y;
-                let by = (y + h) - (py as f32 + 0.5);
-                let in_top = bt > 0.05 && ty < bt;
-                let in_bot = bb > 0.05 && by < bb;
-                if !in_top && !in_bot {
-                    if left_end > x0 && colors[3][3] > 0 {
-                        self.fill_span(x0, left_end, py, colors[3]);
-                    }
-                    if x1 > right_start && colors[1][3] > 0 {
-                        self.fill_span(right_start, x1, py, colors[1]);
-                    }
-                    continue;
+            if !no_color_miter {
+                // Sharp CSS2.1 mitered borders (supports CSS triangles/diamonds & multi-color borders),
+                // skipping the hollow interior and using `fill_span` on straight runs.
+                let clip = self.current_clip();
+                let x0 = (x.floor() as i32).max(clip.x0);
+                let y0 = (y.floor() as i32).max(clip.y0);
+                let x1 = ((x + w).ceil() as i32).min(clip.x1);
+                let y1 = ((y + h).ceil() as i32).min(clip.y1);
+                if x1 <= x0 || y1 <= y0 {
+                    return;
                 }
-                if left_end < right_start && in_top != in_bot {
-                    let mid_col = if in_top { colors[0] } else { colors[2] };
-                    if mid_col[3] > 0 {
-                        self.fill_span(left_end, right_start, py, mid_col);
+                let bx0 = ((x - 0.5).ceil() as i32).clamp(x0, x1);
+                let bx1 = ((x + w - 0.5).ceil() as i32).clamp(bx0, x1);
+                if bx1 <= bx0 {
+                    return;
+                }
+                let left_end = if bl > 0.05 {
+                    ((x + bl - 0.5).ceil() as i32).clamp(bx0, bx1)
+                } else {
+                    bx0
+                };
+                let right_start = if br > 0.05 {
+                    ((x + w - br - 0.5).floor() as i32 + 1).clamp(left_end, bx1)
+                } else {
+                    bx1
+                };
+                for py in y0..y1 {
+                    let ty = py as f32 + 0.5 - y;
+                    let by = (y + h) - (py as f32 + 0.5);
+                    if ty < 0.0 || by <= 0.0 {
+                        continue;
                     }
-                    for px in (x0..left_end).chain(right_start..x1) {
+                    let in_top = bt > 0.05 && ty < bt;
+                    let in_bot = bb > 0.05 && by < bb;
+                    if !in_top && !in_bot {
+                        if left_end > bx0 && colors[3][3] > 0 {
+                            self.fill_span(bx0, left_end, py, colors[3]);
+                        }
+                        if bx1 > right_start && colors[1][3] > 0 {
+                            self.fill_span(right_start, bx1, py, colors[1]);
+                        }
+                        continue;
+                    }
+                    if left_end < right_start && in_top != in_bot {
+                        let mid_col = if in_top { colors[0] } else { colors[2] };
+                        if mid_col[3] > 0 {
+                            self.fill_span(left_end, right_start, py, mid_col);
+                        }
+                        for px in (bx0..left_end).chain(right_start..bx1) {
+                            let lx = px as f32 + 0.5 - x;
+                            let rx = (x + w) - (px as f32 + 0.5);
+                            let in_left = bl > 0.05 && lx < bl;
+                            let in_right = br > 0.05 && rx < br;
+                            let col = if in_top
+                                && (!in_left || ty * bl <= lx * bt)
+                                && (!in_right || ty * br <= rx * bt)
+                            {
+                                colors[0]
+                            } else if in_bot
+                                && (!in_left || by * bl <= lx * bb)
+                                && (!in_right || by * br <= rx * bb)
+                            {
+                                colors[2]
+                            } else if in_left
+                                && (!in_top || lx * bt < ty * bl)
+                                && (!in_bot || lx * bb < by * bl)
+                            {
+                                colors[3]
+                            } else if in_right {
+                                colors[1]
+                            } else {
+                                continue;
+                            };
+                            if col[3] > 0 {
+                                self.blend_px(px, py, col[0], col[1], col[2], col[3]);
+                            }
+                        }
+                        continue;
+                    }
+                    for px in bx0..bx1 {
                         let lx = px as f32 + 0.5 - x;
                         let rx = (x + w) - (px as f32 + 0.5);
                         let in_left = bl > 0.05 && lx < bl;
                         let in_right = br > 0.05 && rx < br;
+                        if !in_top && !in_bot && !in_left && !in_right {
+                            continue;
+                        }
                         let col = if in_top
                             && (!in_left || ty * bl <= lx * bt)
                             && (!in_right || ty * br <= rx * bt)
@@ -1100,42 +1153,9 @@ impl Painter {
                             self.blend_px(px, py, col[0], col[1], col[2], col[3]);
                         }
                     }
-                    continue;
                 }
-                for px in x0..x1 {
-                    let lx = px as f32 + 0.5 - x;
-                    let rx = (x + w) - (px as f32 + 0.5);
-                    let in_left = bl > 0.05 && lx < bl;
-                    let in_right = br > 0.05 && rx < br;
-                    if !in_top && !in_bot && !in_left && !in_right {
-                        continue;
-                    }
-                    let col = if in_top
-                        && (!in_left || ty * bl <= lx * bt)
-                        && (!in_right || ty * br <= rx * bt)
-                    {
-                        colors[0]
-                    } else if in_bot
-                        && (!in_left || by * bl <= lx * bb)
-                        && (!in_right || by * br <= rx * bb)
-                    {
-                        colors[2]
-                    } else if in_left
-                        && (!in_top || lx * bt < ty * bl)
-                        && (!in_bot || lx * bb < by * bl)
-                    {
-                        colors[3]
-                    } else if in_right {
-                        colors[1]
-                    } else {
-                        continue;
-                    };
-                    if col[3] > 0 {
-                        self.blend_px(px, py, col[0], col[1], col[2], col[3]);
-                    }
-                }
+                return;
             }
-            return;
         }
 
         let r = clamp_radii(radii, w, h);
@@ -1157,6 +1177,7 @@ impl Painter {
         let iy = y + widths[0];
         let iw = (w - widths[3] - widths[1]).max(0.0);
         let ih = (h - widths[0] - widths[2]).max(0.0);
+        let has_hole = iw > 0.0 && ih > 0.0;
         let icx = ix + iw * 0.5;
         let icy = iy + ih * 0.5;
         let ihw = iw * 0.5;
@@ -1179,6 +1200,16 @@ impl Painter {
         let can_flat = flat_b < flat_e
             && widths[0] + widths[2] + 4.0 < h
             && widths[3] + widths[1] + 4.0 < w;
+        // Nested set difference (`outer \ inner`): identically 0 along any zero-width side
+        // even at fractional coordinates, avoiding the phantom `(0.5 - d)*(0.5 + d)` seam.
+        let border_cov = |d_out: f32, d_in: f32| -> f32 {
+            let cov_out = (0.5 - d_out).clamp(0.0, 1.0);
+            if !has_hole {
+                return cov_out;
+            }
+            let cov_inside = (0.5 - d_in).clamp(0.0, 1.0);
+            (cov_out - cov_inside).max(0.0)
+        };
 
         let pick_color = |px_f: f32, py_f: f32| -> [u8; 4] {
             if uniform_c {
@@ -1244,7 +1275,7 @@ impl Painter {
                 if d_out < 0.5 {
                     let d_in = sdf_rounded_box(probe_x - icx, py_f - icy, ihw, ihh, ir);
                     if d_in > -0.5 {
-                        let cov = (0.5 - d_out).clamp(0.0, 1.0) * (0.5 + d_in).clamp(0.0, 1.0);
+                        let cov = border_cov(d_out, d_in);
                         if cov > 0.002 {
                             let col = if uniform_c {
                                 colors[0]
@@ -1270,7 +1301,7 @@ impl Painter {
                     if d_in <= -0.5 {
                         continue;
                     }
-                    let cov = (0.5 - d_out).clamp(0.0, 1.0) * (0.5 + d_in).clamp(0.0, 1.0);
+                    let cov = border_cov(d_out, d_in);
                     if cov <= 0.002 {
                         continue;
                     }
@@ -1287,13 +1318,16 @@ impl Painter {
                 if d_out >= 0.5 {
                     continue;
                 }
-                let d_in = sdf_rounded_box(px_f - icx, py_f - icy, ihw, ihh, ir);
-                if d_in <= -0.5 {
-                    continue;
-                }
-                let cov_out = (0.5 - d_out).clamp(0.0, 1.0);
-                let cov_in = (0.5 + d_in).clamp(0.0, 1.0);
-                let cov = cov_out * cov_in;
+                let d_in = if has_hole {
+                    let d = sdf_rounded_box(px_f - icx, py_f - icy, ihw, ihh, ir);
+                    if d <= -0.5 {
+                        continue;
+                    }
+                    d
+                } else {
+                    f32::INFINITY
+                };
+                let cov = border_cov(d_out, d_in);
                 if cov <= 0.002 {
                     continue;
                 }
@@ -1949,7 +1983,7 @@ mod tests {
                     if d_out >= 0.5 { continue; }
                     let d_in = sdf_rounded_box(px_f - (ix + iw * 0.5), py_f - (iy + ih * 0.5), iw * 0.5, ih * 0.5, ir);
                     if d_in <= -0.5 { continue; }
-                    let cov = (0.5 - d_out).clamp(0.0, 1.0) * (0.5 + d_in).clamp(0.0, 1.0);
+                    let cov = ((0.5 - d_out).clamp(0.0, 1.0) - (0.5 - d_in).clamp(0.0, 1.0)).max(0.0);
                     if cov <= 0.002 { continue; }
                     let mut best = f32::INFINITY;
                     let mut col = [0u8; 4];
@@ -1983,6 +2017,177 @@ mod tests {
         assert_eq!(p.pixels[20 * 60 + 11], border);
         assert_eq!(p.pixels[20 * 60 + 12], white);
         assert_eq!(p.pixels[31 * 60 + 49], border);
+    }
+
+    #[test]
+    fn rounded_border_zero_width_sides_have_no_phantom_seam_at_fractional_coords() {
+        let white = pack_bgra(255, 255, 255, 255);
+        let blue = [26, 115, 232, 255];
+
+        // Open left side (like Material notched-outline trailing segment `.tNASEf`) at fractional x.
+        let mut p = Painter::new(120, 80);
+        p.clear([255, 255, 255, 255]);
+        p.stroke_rounded_border(
+            30.35,
+            12.45,
+            60.0,
+            50.0,
+            [0.0, 4.0, 4.0, 0.0],
+            [2.0, 2.0, 2.0, 0.0],
+            [blue; 4],
+        );
+        for py in 16..58 {
+            for px in 28..35 {
+                assert_eq!(
+                    p.pixels[py * 120 + px],
+                    white,
+                    "zero-width left side must not paint phantom hairline at ({px}, {py})"
+                );
+            }
+        }
+
+        // Open right side (`.YhhY8`) at fractional x + w.
+        let mut p = Painter::new(120, 80);
+        p.clear([255, 255, 255, 255]);
+        p.stroke_rounded_border(
+            20.35,
+            12.45,
+            12.0,
+            50.0,
+            [4.0, 0.0, 0.0, 4.0],
+            [2.0, 0.0, 2.0, 2.0],
+            [blue; 4],
+        );
+        for py in 16..58 {
+            for px in 30..36 {
+                assert_eq!(
+                    p.pixels[py * 120 + px],
+                    white,
+                    "zero-width right side must not paint phantom hairline at ({px}, {py})"
+                );
+            }
+        }
+
+        // Open top and bottom sides (hits `can_flat` span fast path) at fractional y.
+        let mut p = Painter::new(120, 80);
+        p.clear([255, 255, 255, 255]);
+        p.stroke_rounded_border(
+            10.25,
+            14.35,
+            90.0,
+            40.0,
+            [0.0, 0.0, 4.0, 4.0],
+            [0.0, 2.0, 2.0, 2.0],
+            [blue; 4],
+        );
+        for py in 12..18 {
+            for px in 20..90 {
+                assert_eq!(
+                    p.pixels[py * 120 + px],
+                    white,
+                    "zero-width top side must not paint phantom horizontal line at ({px}, {py})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn notched_outline_segments_align_bottom_border_at_fractional_y_and_zoom() {
+        let white = pack_bgra(255, 255, 255, 255);
+        let blue = [26, 115, 232, 255];
+
+        for bw in [2.0f32, 2.5f32] {
+            let mut p = Painter::new(220, 100);
+            p.clear([255, 255, 255, 255]);
+            let y = 20.5f32;
+            let h = 56.0f32;
+            let seam_l = 30.0f32;
+            let seam_r = 120.35f32;
+            // Leading (rounded left, open right)
+            p.stroke_rounded_border(
+                10.0,
+                y,
+                seam_l - 10.0,
+                h,
+                [4.0, 0.0, 0.0, 4.0],
+                [bw, 0.0, bw, bw],
+                [blue; 4],
+            );
+            // Notch (square, bottom-only, shifted up via negative margin-top)
+            p.stroke_rounded_border(
+                seam_l,
+                y - 6.0,
+                seam_r - seam_l,
+                h + 6.0,
+                [0.0; 4],
+                [0.0, 0.0, bw, 0.0],
+                [blue; 4],
+            );
+            // Trailing (rounded right, open left)
+            p.stroke_rounded_border(
+                seam_r,
+                y,
+                200.0 - seam_r,
+                h,
+                [0.0, 4.0, 4.0, 0.0],
+                [bw, bw, bw, 0.0],
+                [blue; 4],
+            );
+
+            // Interior along the fractional seam must remain pure white.
+            for py in 26..70 {
+                for px in 118..123 {
+                    assert_eq!(
+                        p.pixels[py * 220 + px],
+                        white,
+                        "bw={bw}: unexpected interior seam pixel at ({px}, {py})"
+                    );
+                }
+            }
+            // Bottom border rows must match bit-for-bit across all 3 segments (no 0.5px step).
+            for py in 72..80 {
+                let lead_px = p.pixels[py * 220 + 20];
+                let notch_px = p.pixels[py * 220 + 75];
+                let trail_px = p.pixels[py * 220 + 160];
+                assert_eq!(
+                    lead_px, notch_px,
+                    "bw={bw}: leading vs notch bottom border mismatch at row y={py}"
+                );
+                assert_eq!(
+                    notch_px, trail_px,
+                    "bw={bw}: notch vs trailing bottom border mismatch at row y={py}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn solid_rounded_border_without_hole_and_transparent_css_triangle() {
+        let white = pack_bgra(255, 255, 255, 255);
+        let red = [255, 0, 0, 255];
+        let transparent = [0, 0, 0, 0];
+
+        // Border covering the entire box (no inner hole) must not carve a 50% dimple at the center.
+        let mut p = Painter::new(40, 40);
+        p.clear([255, 255, 255, 255]);
+        p.stroke_rounded_border(10.0, 10.0, 10.0, 10.0, [2.0; 4], [5.0; 4], [red; 4]);
+        assert_eq!(p.pixels[15 * 40 + 15], pack_bgra(255, 0, 0, 255));
+
+        // CSS triangle: border-left/right transparent, border-bottom red -> must miter diagonally.
+        let mut t = Painter::new(40, 40);
+        t.clear([255, 255, 255, 255]);
+        t.stroke_rounded_border(
+            10.0,
+            10.0,
+            20.0,
+            10.0,
+            [0.0; 4],
+            [0.0, 10.0, 10.0, 10.0],
+            [transparent, transparent, red, transparent],
+        );
+        assert_eq!(t.pixels[10 * 40 + 10], white, "top-left corner of CSS triangle must stay transparent");
+        assert_eq!(t.pixels[10 * 40 + 29], white, "top-right corner of CSS triangle must stay transparent");
+        assert_eq!(t.pixels[19 * 40 + 20], pack_bgra(255, 0, 0, 255), "bottom center of CSS triangle must be red");
     }
 
     #[test]
