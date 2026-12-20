@@ -1625,7 +1625,18 @@ impl JsRuntime {
         {
             self.set_hidden(win, "@@opened_closed", JsVal::Bool(true));
         }
-        self.named_popups.retain(|_, id| *id != popup_id);
+        let mut closed_names = Vec::new();
+        self.named_popups.retain(|name, id| {
+            if *id == popup_id {
+                closed_names.push(name.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for name in closed_names {
+            self.host_named_windows.remove(&name);
+        }
         self.popup_realms.remove(&popup_id);
     }
 

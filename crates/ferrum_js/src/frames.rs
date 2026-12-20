@@ -160,6 +160,9 @@ pub struct FrameState {
     pub nav_outbox: VecDeque<RemoteNav>,
     pub focus_outbox: VecDeque<RemoteFocus>,
     pub opaque: bool,
+    /// Inherited web origin for an unsandboxed initial `about:blank` document
+    /// created by an HTTP(S) opener (WHATWG HTML §7.5.1).
+    pub inherited_origin: Option<String>,
     pub forms_disabled: bool,
     pub host_managed: bool,
     pub waiting: usize,
@@ -333,10 +336,17 @@ fn restore(rt: &mut JsRuntime, data: Data) -> JsVal {
     }
 }
 fn origin(rt: &JsRuntime) -> String {
-    if rt.frames.opaque || !matches!(rt.base_url.scheme.as_str(), "http" | "https") {
+    if rt.frames.opaque {
         "null".into()
-    } else {
+    } else if matches!(rt.base_url.scheme.as_str(), "http" | "https") {
         rt.base_url.origin()
+    } else if rt.base_url.scheme == "about"
+        && rt.base_url.opaque.as_deref() == Some("blank")
+        && let Some(ref inherited) = rt.frames.inherited_origin
+    {
+        inherited.clone()
+    } else {
+        "null".into()
     }
 }
 pub(crate) fn origin_string(rt: &JsRuntime) -> String {

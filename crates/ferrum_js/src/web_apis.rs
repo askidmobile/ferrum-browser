@@ -194,11 +194,16 @@ fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str, replac
         return;
     }
     let base = rt.document_base_url.clone();
-    if let Ok(url) = base.join(trimmed)
-        && matches!(url.scheme.as_str(), "http" | "https")
-        && base.allows_navigation_to(&url)
-        && rt.base_url.allows_navigation_to(&url)
-    {
+    let resolved = if trimmed.eq_ignore_ascii_case("about:blank") {
+        Some(ferrum_net::Url::parse("about:blank").expect("about:blank is valid"))
+    } else {
+        base.join(trimmed).ok().filter(|url| {
+            matches!(url.scheme.as_str(), "http" | "https")
+                && base.allows_navigation_to(url)
+                && rt.base_url.allows_navigation_to(url)
+        })
+    };
+    if let Some(url) = resolved {
         let initiator_url = matches!(rt.base_url.scheme.as_str(), "http" | "https")
             .then(|| rt.base_url.clone());
         rt.set_hidden(loc_id, "@@opened_href", JsVal::str(url.to_string()));
@@ -740,22 +745,29 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                 .as_bytes()
                 .get(..11)
                 .is_some_and(|p| p.eq_ignore_ascii_case(b"javascript:"))
-            && let Ok(resolved) = base_url.join(trimmed)
-            && matches!(resolved.scheme.as_str(), "http" | "https")
-            && base_url.allows_navigation_to(&resolved)
-            && rt.base_url.allows_navigation_to(&resolved)
         {
-            if let Some(JsVal::Object(loc_id)) = rt.get_hidden(existing_win, "@@opened_loc") {
-                rt.set_hidden(loc_id, "@@opened_href", JsVal::str(resolved.to_string()));
-            }
-            if rt.pending_popup_ops.len() < 64 {
-                rt.pending_popup_ops.push_back(crate::PopupOp::Navigate(
-                    existing_id,
-                    resolved,
-                    false,
-                    initiator_url,
-                    referrer_policy,
-                ));
+            let resolved = if trimmed.eq_ignore_ascii_case("about:blank") {
+                Some(ferrum_net::Url::parse("about:blank").expect("about:blank is valid"))
+            } else {
+                base_url.join(trimmed).ok().filter(|u| {
+                    matches!(u.scheme.as_str(), "http" | "https")
+                        && base_url.allows_navigation_to(u)
+                        && rt.base_url.allows_navigation_to(u)
+                })
+            };
+            if let Some(resolved) = resolved {
+                if let Some(JsVal::Object(loc_id)) = rt.get_hidden(existing_win, "@@opened_loc") {
+                    rt.set_hidden(loc_id, "@@opened_href", JsVal::str(resolved.to_string()));
+                }
+                if rt.pending_popup_ops.len() < 64 {
+                    rt.pending_popup_ops.push_back(crate::PopupOp::Navigate(
+                        existing_id,
+                        resolved,
+                        false,
+                        initiator_url,
+                        referrer_policy,
+                    ));
+                }
             }
         }
         return Ok(if noopener {

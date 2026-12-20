@@ -1034,6 +1034,11 @@ pub(super) fn launch(
         init.zoom = session.zoom;
         init.view = work.view;
         init.user_activated = session.user_activated;
+        if !(next.request.url.scheme == "about"
+            && next.request.url.opaque.as_deref() == Some("blank"))
+        {
+            session.popup.creator_base_url = None;
+        }
         init.popup = session.popup.clone();
         init.net_epoch_id = next_child_net_epoch_id();
         init.net_clock_base_ms = crate::tab::net_now_ms();
@@ -1091,7 +1096,7 @@ fn run_document(
         state.broker_inflight = Some(Arc::clone(&inflight_count));
         state.starting = Some(Instant::now());
     }
-    let gate: Gate = Arc::new(Mutex::new(Permissions::with_sandbox(init.popup.sandbox)));
+    let gate: Gate = Arc::new(Mutex::new(Permissions::with_popup(&init.popup)));
     let writer = Arc::new(Mutex::new(child.send));
     let resource = if request.url.scheme == "view-source" {
         HttpRequest::get(Url::from_user_input(

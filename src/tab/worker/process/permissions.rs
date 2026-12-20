@@ -15,12 +15,30 @@ pub(super) struct Permissions {
     menu_release: Option<(u64, u64, f32, f32, Instant)>,
     fullscreen: bool,
     sandbox: Option<ferrum_js::PopupSandbox>,
+    creator_origin: Option<String>,
     viewports: VecDeque<(u32, u32)>,
 }
 impl Permissions {
+    #[cfg(test)]
     pub fn with_sandbox(sandbox: Option<ferrum_js::PopupSandbox>) -> Self {
         Self {
             sandbox,
+            ..Self::default()
+        }
+    }
+    pub fn with_popup(popup: &crate::tab::TabPopupInit) -> Self {
+        let creator_origin = if popup.sandbox.is_none_or(|sb| sb.allow_same_origin) {
+            popup
+                .creator_base_url
+                .as_ref()
+                .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+                .map(Url::web_origin)
+        } else {
+            None
+        };
+        Self {
+            sandbox: popup.sandbox,
+            creator_origin,
             ..Self::default()
         }
     }
@@ -305,11 +323,21 @@ impl Permissions {
             true
         });
         update.opened.truncate(8);
-        let top_origin = if !opaque_tab && matches!(url.scheme.as_str(), "http" | "https") {
+        let is_about_blank = url.scheme == "about" && url.opaque.as_deref() == Some("blank");
+        let top_origin = if opaque_tab {
+            String::from("null")
+        } else if matches!(url.scheme.as_str(), "http" | "https") {
             url.web_origin()
+        } else if is_about_blank
+            && let Some(ref co) = self.creator_origin
+        {
+            co.clone()
         } else {
             String::from("null")
         };
+        let blank_creator_origin = (!opaque_tab && is_about_blank)
+            .then(|| self.creator_origin.as_deref())
+            .flatten();
         update.popup_ops.retain_mut(|op| match op {
             ferrum_js::PopupOp::Navigate(_, target, _, initiator, _) => {
                 if !content_target(&url, target) {
@@ -327,7 +355,10 @@ impl Permissions {
                 }
                 if opaque_tab {
                     *source_origin = String::from("null");
-                } else if source_origin != "null" && !net.permits_origin(source_origin) {
+                } else if source_origin != "null"
+                    && !net.permits_origin(source_origin)
+                    && blank_creator_origin != Some(source_origin.as_str())
+                {
                     return false;
                 }
                 true
@@ -492,6 +523,7 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
         window_name: Some(String::from("sibA")),
         sandbox: Some(opaque_sb),
         host_named_windows: vec![String::from("sibB")],
+        creator_base_url: Some(Url::parse("https://creator.example/dir/").unwrap()),
     };
     let decoded_init = crate::tab::TabPopupInit::decode(&init.encode().expect("encode TabPopupInit"))
         .expect("decode TabPopupInit");

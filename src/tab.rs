@@ -517,13 +517,16 @@ pub(crate) struct TabPopupInit {
     pub window_name: Option<String>,
     pub sandbox: Option<ferrum_js::PopupSandbox>,
     pub host_named_windows: Vec<String>,
+    /// Creator document base URL inherited by an unsandboxed initial `about:blank` popup.
+    pub creator_base_url: Option<Url>,
 }
 
 ferrum_platform::wire_fields!(TabPopupInit {
     opener,
     window_name,
     sandbox,
-    host_named_windows
+    host_named_windows,
+    creator_base_url
 });
 
 /// One answer to a browser-issued right-button release. Menu placement
@@ -1024,6 +1027,8 @@ pub struct Tab {
     pub(crate) last_synced_host_gen: u64,
     /// Inherited sandbox restrictions active on this tab or host-managed iframe.
     pub(crate) popup_sandbox: Option<ferrum_js::PopupSandbox>,
+    /// Creator document base URL inherited by an unsandboxed initial `about:blank` popup.
+    pub(crate) creator_base_url: Option<Url>,
     pending_open_tabs: VecDeque<(ferrum_js::OpenTabRequest, bool)>,
     pending_popup_ops: VecDeque<ferrum_js::PopupOp>,
     pending_popup_messages: VecDeque<(ferrum_js::PopupSource, Vec<u8>, String, String)>,
@@ -1076,6 +1081,7 @@ impl Tab {
         self.last_reported_window_name = popup.window_name.clone();
         self.window_name = popup.window_name;
         self.popup_sandbox = popup.sandbox;
+        self.creator_base_url = popup.creator_base_url;
         self.host_named_windows = popup.host_named_windows;
         if let Some(sb) = popup.sandbox {
             self.js_enabled &= sb.allow_scripts;
@@ -1256,6 +1262,7 @@ impl Tab {
             last_synced_host_names: Vec::new(),
             last_synced_host_gen: u64::MAX,
             popup_sandbox: None,
+            creator_base_url: None,
             pending_open_tabs: VecDeque::new(),
             pending_popup_ops: VecDeque::new(),
             pending_popup_messages: VecDeque::new(),
@@ -2223,7 +2230,19 @@ impl Tab {
         self.active_match = None;
         self.pending_fragment = None;
         self.url = url.clone();
-        self.resolve_base_url = url.clone();
+        if !is_about_blank {
+            self.creator_base_url = None;
+        }
+        self.resolve_base_url = if is_about_blank
+            && self.frames.context.is_none()
+            && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin)
+            && let Some(ref creator) = self.creator_base_url
+            && matches!(creator.scheme.as_str(), "http" | "https")
+        {
+            creator.clone()
+        } else {
+            url.clone()
+        };
 
         self.navigation_started = std::time::Instant::now();
         self.navigation_network = None;
@@ -3118,12 +3137,23 @@ impl Tab {
                 self.http.referrer_policy = policy;
             }
         }
+        let fallback_base = if final_url.scheme == "about"
+            && final_url.opaque.as_deref() == Some("blank")
+            && self.frames.context.is_none()
+            && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin)
+            && let Some(ref creator) = self.creator_base_url
+            && matches!(creator.scheme.as_str(), "http" | "https")
+        {
+            creator.clone()
+        } else {
+            final_url.clone()
+        };
         let resolve_base = doc
             .base_href()
-            .and_then(|bh| final_url.join(&bh).ok())
-            .filter(|url| final_url.allows_navigation_to(url)
+            .and_then(|bh| fallback_base.join(&bh).ok())
+            .filter(|url| fallback_base.allows_navigation_to(url)
                 && csp.as_ref().is_none_or(|p| p.allows_url("base-uri", &final_url, url)))
-            .unwrap_or_else(|| final_url.clone());
+            .unwrap_or(fallback_base);
         self.resolve_base_url = resolve_base.clone();
 
         let mut inline_sheets = HashMap::new();
@@ -3451,6 +3481,16 @@ impl Tab {
                     rt.frames.opaque = true;
                     rt.set_global("origin", ferrum_js::value::JsVal::str("null"));
                 }
+            }
+            if final_url.scheme == "about"
+                && final_url.opaque.as_deref() == Some("blank")
+                && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin)
+                && let Some(ref creator) = self.creator_base_url
+                && matches!(creator.scheme.as_str(), "http" | "https")
+            {
+                let creator_origin = creator.web_origin();
+                rt.frames.inherited_origin = Some(creator_origin.clone());
+                rt.set_global("origin", ferrum_js::value::JsVal::str(creator_origin));
             }
             if let Some(ref name) = self.window_name
                 && !name.is_empty()

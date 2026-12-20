@@ -602,11 +602,25 @@ impl BrowserApp {
             .zip(popup_id)
             .map(|((opener_tab_id, opener_nav_gen), pid)| (opener_tab_id, opener_nav_gen, pid));
         let has_named_link = tab_opener.is_some() || window_name.is_some();
+        let creator_base_url = if tab_opener.is_some()
+            && sandbox.is_none_or(|sb| sb.allow_same_origin)
+            && http_req.url.scheme == "about"
+            && http_req.url.opaque.as_deref() == Some("blank")
+        {
+            http_req
+                .initiator_url
+                .as_ref()
+                .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+                .cloned()
+        } else {
+            None
+        };
         let popup_init = crate::tab::TabPopupInit {
             opener: tab_opener,
             window_name,
             sandbox,
             host_named_windows: Vec::new(),
+            creator_base_url,
         };
         let mut client = self.http.clone();
         if sandbox.is_some_and(|sb| !sb.allow_same_origin) {
@@ -706,6 +720,33 @@ impl BrowserApp {
                 self.tabs[idx].last_synced_host_gen = tab_gen;
                 self.tabs[idx].notify_host_named_windows(reachable);
             }
+        }
+    }
+
+    fn apply_popup_batch(
+        &mut self,
+        new_tabs: Vec<((u32, u64), ferrum_js::OpenTabRequest, bool)>,
+        popup_ops: Vec<((u32, u64), ferrum_js::PopupOp)>,
+    ) {
+        let created_ids: std::collections::HashSet<u64> = new_tabs
+            .iter()
+            .filter_map(|(_, req, _)| req.popup_id)
+            .collect();
+        let mut deferred_ops = Vec::with_capacity(popup_ops.len());
+        for ((opener_id, opener_nav_gen), op) in popup_ops {
+            if let ferrum_js::PopupOp::Close(pid) = op
+                && !created_ids.contains(&pid)
+            {
+                self.apply_popup_op(opener_id, opener_nav_gen, op);
+            } else {
+                deferred_ops.push(((opener_id, opener_nav_gen), op));
+            }
+        }
+        for (opener_key, req, active) in new_tabs {
+            self.open_new_tab_request(req, active, Some(opener_key));
+        }
+        for ((opener_id, opener_nav_gen), op) in deferred_ops {
+            self.apply_popup_op(opener_id, opener_nav_gen, op);
         }
     }
 
@@ -1315,12 +1356,7 @@ impl BrowserApp {
         if preferences && !self.is_fullscreen() && self.context_menu.is_none() {
             self.open_menu(crate::ui::MenuPage::Preferences, Some(1));
         }
-        for (opener_key, req, active) in new_tabs {
-            self.open_new_tab_request(req, active, Some(opener_key));
-        }
-        for ((opener_id, opener_nav_gen), op) in popup_ops {
-            self.apply_popup_op(opener_id, opener_nav_gen, op);
-        }
+        self.apply_popup_batch(new_tabs, popup_ops);
         self.sync_popup_window_names();
         let (x, y) = self.mouse_pos;
         if self.has_console_edge_autoscroll() {
@@ -1644,9 +1680,10 @@ impl BrowserApp {
                     );
                     let extra_opened = self.tabs[self.active_tab].opened_by_page();
                     let extra_ops = self.tabs[self.active_tab].take_popup_ops();
+                    let mut batch_opens = Vec::with_capacity(extra_opened.len() + 1);
                     match action {
                         TabAction::OpenNewTab(req) => {
-                            self.open_new_tab_request(req, true, Some(opener_key));
+                            batch_opens.push((opener_key, req, true));
                         }
                         TabAction::TitleOrUrlChanged => {
                             self.sync_omnibox_from_active_tab();
@@ -1655,11 +1692,11 @@ impl BrowserApp {
                         TabAction::None => {}
                     }
                     for (req, focus) in extra_opened {
-                        self.open_new_tab_request(req, focus, Some(opener_key));
+                        batch_opens.push((opener_key, req, focus));
                     }
-                    for op in extra_ops {
-                        self.apply_popup_op(opener_key.0, opener_key.1, op);
-                    }
+                    let batch_ops = extra_ops.into_iter().map(|op| (opener_key, op)).collect();
+                    self.apply_popup_batch(batch_opens, batch_ops);
+                    self.sync_popup_window_names();
                     self.finish_page_menu();
                     self.needs_redraw = true;
                 } else {

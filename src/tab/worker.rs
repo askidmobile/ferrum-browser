@@ -3538,6 +3538,7 @@ impl Tab {
                     window_name: self.window_name.clone(),
                     sandbox: self.popup_sandbox,
                     host_named_windows: self.last_synced_host_names.clone(),
+                    creator_base_url: self.creator_base_url.clone(),
                 },
             );
             restart.popup_aliases = self.popup_aliases.clone();

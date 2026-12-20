@@ -6374,3 +6374,132 @@ fn blank_popup_initializes_runtime_and_named_link_preserves_opener() {
 
     drop(task);
 }
+
+#[test]
+fn close_then_reopen_same_name_explicit_blank_reuse_and_blank_creator_origin() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(24, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/dir/host" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="open-p" style="display:block;width:200px;height:30px"
+                          onclick="window.__w = window.open('/dir/first', 'preview')">Open</button>
+                  <button id="reopen-p" style="display:block;width:200px;height:30px"
+                          onclick="window.__w.close(); window.__w = window.open('/dir/second', 'preview')">Reopen</button>
+                  <button id="open-blank" style="display:block;width:200px;height:30px"
+                          onclick="window.__b = window.open('', 'blankOrig')">Blank</button>
+                  <script>
+                    window.__hostMsgs = [];
+                    window.addEventListener('message', (e) => { window.__hostMsgs.push(e.origin + '|' + e.data); });
+                  </script>
+                </body>"#,
+            ),
+            "/dir/first" | "/dir/second" | "/dir/rel" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!("<!doctype html><body>{path}</body>"),
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/dir/host"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Open `'preview'`, then in one click `w.close(); w = window.open('/dir/second', 'preview')`:
+    // replacement tab must stay open at `/dir/second` and handle must remain open!
+    click_at(&mut p, 50.0, 15.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/dir/first");
+
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 45.0);
+    assert_eq!(p.app.tabs.len(), 2, "close()+reopen same name must leave replacement tab open");
+    assert_eq!(p.app.tabs[1].url.path, "/dir/second");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(window.__w !== null && !window.__w.closed)"), "true");
+
+    // 2. Explicit `window.open('about:blank', 'preview')` navigates the reused popup to `about:blank`.
+    assert_eq!(p.eval("String(window.open('about:blank', 'preview') === window.__w)"), "true");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.to_string(), "about:blank");
+
+    // 3. Initial unsandboxed `about:blank` popup inherits creator origin and fallback base URL.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 75.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.to_string(), "about:blank");
+    assert_eq!(p.eval("location.href"), "about:blank");
+    assert_eq!(p.eval("window.origin"), base);
+    p.eval(&format!(
+        "window.__bInbox = []; window.addEventListener('message', (e) => {{ window.__bInbox.push(e.origin + '|' + e.data); }}); window.opener.postMessage('hi-from-blank', '{base}');"
+    ));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("window.__hostMsgs.join(',')"),
+        format!("{base}|hi-from-blank"),
+        "blank popup messages must carry inherited creator origin"
+    );
+    p.eval(&format!("window.__b.postMessage('hi-to-blank', '{base}');"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 2;
+    assert_eq!(
+        p.eval("window.__bInbox.join(',')"),
+        format!("{base}|hi-to-blank"),
+        "blank popup must accept messages addressed to creator origin"
+    );
+    // Relative navigation from blank popup resolves against creator fallback base `/dir/host`.
+    p.eval("location.href = 'rel';");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[2].url.path, "/dir/rel");
+
+    drop(task);
+}
