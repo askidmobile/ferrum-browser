@@ -394,8 +394,9 @@ pub(super) fn rows(
     for ((p, mut child), was_indef) in cells.iter().zip(boxes).zip(indefinite) {
         align_child(
             ctx,
+            ln,
+            &items[p.item],
             &mut child,
-            s,
             rows.span(p.r0, p.r1),
             rows.lines[p.r0] - cy,
             pos_cb,

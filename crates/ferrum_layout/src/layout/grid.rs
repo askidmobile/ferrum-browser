@@ -218,12 +218,72 @@ pub(super) fn layout_grid_child(
             tbox
         }
         FlexChild::Pseudo { .. } => {
-            let (pst, _) = child.generated(ctx.styles, s).unwrap();
+            let (pst, txt) = child.generated(ctx.styles, s).unwrap();
             let justify = pst.justify_self.unwrap_or(s.justify_items);
             let outer = (justify == AlignItems::Stretch
                 && pst.width.is_auto()
-                && !pst.width_intrinsic.is_intrinsic())
-            .then_some(width);
+                && !pst.width_intrinsic.is_intrinsic()
+                && !pst.margin_left.is_auto()
+                && !pst.margin_right.is_auto())
+            .then(|| {
+                let (pad, bdr, mar) = resolve_edges(pst, width);
+                let h_pb = pad.horizontal() + bdr.horizontal();
+                let edges = h_pb + mar.horizontal();
+                let mut content_w = (width - edges).max(0.0);
+                let to_content = |px: f32| {
+                    if pst.box_sizing == BoxSizing::BorderBox {
+                        (px - h_pb).max(0.0)
+                    } else {
+                        px.max(0.0)
+                    }
+                };
+                let vis = apply_text_transform(txt, pst.text_transform);
+                let raw_min = min_content_text_width(ctx.fonts, &vis, pst);
+                let raw_max = ctx.fonts.measure_style(&vis, pst);
+                if let Some(xw) = pst.max_width.resolve(width) {
+                    content_w = content_w.min(to_content(xw));
+                } else {
+                    match pst.max_width_intrinsic {
+                        IntrinsicSize::MinContent => content_w = content_w.min(raw_min),
+                        IntrinsicSize::MaxContent | IntrinsicSize::Content => {
+                            content_w = content_w.min(raw_max);
+                        }
+                        IntrinsicSize::FitContent => {
+                            content_w = content_w.min(raw_max.min(content_w.max(raw_min)));
+                        }
+                        IntrinsicSize::FitContentFn => {
+                            let cap = pst
+                                .get_sizing_fn("max-width")
+                                .and_then(|l| l.resolve(width))
+                                .map_or(raw_max, |arg| raw_max.min(to_content(arg).max(raw_min)));
+                            content_w = content_w.min(cap);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(mw) = pst.min_width.resolve(width) {
+                    content_w = content_w.max(to_content(mw));
+                } else {
+                    match pst.min_width_intrinsic {
+                        IntrinsicSize::MinContent => content_w = content_w.max(raw_min),
+                        IntrinsicSize::MaxContent | IntrinsicSize::Content => {
+                            content_w = content_w.max(raw_max);
+                        }
+                        IntrinsicSize::FitContent => {
+                            content_w = content_w.max(raw_max.min(content_w.max(raw_min)));
+                        }
+                        IntrinsicSize::FitContentFn => {
+                            let floor = pst
+                                .get_sizing_fn("min-width")
+                                .and_then(|l| l.resolve(width))
+                                .map_or(raw_min, |arg| raw_max.min(to_content(arg).max(raw_min)));
+                            content_w = content_w.max(floor);
+                        }
+                        _ => {}
+                    }
+                }
+                content_w + edges
+            });
             let mut pbox =
                 generated::flex_box_in_area(ctx, parent_ln, child, width, outer, height.unwrap_or(0.));
             let mb = pbox.dims.margin_box();
@@ -504,19 +564,19 @@ pub(super) fn layout_grid_children(
                 h = h.max(child.dims.margin_box().height);
                 row.push(child);
             }
-            let parent_style = ln.style.clone();
             for (i, mut child) in row.into_iter().enumerate() {
                 align_child(
                     ctx,
+                    ln,
+                    &group[i],
                     &mut child,
-                    &parent_style,
                     h,
                     0.,
                     pos_cb,
                     axis.lines[i],
                     y,
                     widths[i],
-                    pos_cb.height <= 0.0,
+                    true,
                 );
                 ln.children.push(child);
             }
@@ -546,8 +606,9 @@ pub(super) fn layout_grid_children(
 #[allow(clippy::too_many_arguments)]
 fn align_child(
     ctx: &mut LayoutSession<'_, '_>,
+    parent_ln: &LayoutNode,
+    item: &FlexChild,
     child: &mut LayoutNode,
-    parent: &ComputedStyle,
     available: f32,
     dy: f32,
     pos_cb: Rect,
@@ -556,25 +617,35 @@ fn align_child(
     width: f32,
     had_indefinite_cb: bool,
 ) {
-    let pct_height = matches!(
-        child.style.height,
-        LengthVal::Percent(_) | LengthVal::Math(_)
-    ) || matches!(
-        child.style.height,
-        LengthVal::Calc { percent, .. } if percent.abs() > 1e-6
-    );
-    if had_indefinite_cb
-        && pct_height
-        && available > 0.01
-        && let Some(cid) = child.dom_node
-    {
-        let mut relaid = LayoutNode::new(Some(cid), ctx.styles[&cid].clone());
-        let cb = Rect {
-            height: available,
-            ..pos_cb
-        };
-        layout_grid_item(ctx, parent, &mut relaid, x, base_y, width, cb);
-        *child = relaid;
+    let parent = &parent_ln.style;
+    let is_pct = |l: &LengthVal| {
+        matches!(l, LengthVal::Percent(_) | LengthVal::Math(_))
+            || matches!(l, LengthVal::Calc { percent, .. } if percent.abs() > 1e-6)
+    };
+    let pct_height = is_pct(&child.style.height)
+        || is_pct(&child.style.min_height)
+        || is_pct(&child.style.max_height);
+    if had_indefinite_cb && pct_height && available > 0.01 {
+        if let Some(cid) = child.dom_node {
+            let mut relaid = LayoutNode::new(Some(cid), ctx.styles[&cid].clone());
+            let cb = Rect {
+                height: available,
+                ..pos_cb
+            };
+            layout_grid_item(ctx, parent, &mut relaid, x, base_y, width, cb);
+            *child = relaid;
+        } else if matches!(item, FlexChild::Pseudo { .. }) {
+            *child = layout_grid_child(
+                ctx,
+                parent_ln,
+                item,
+                x,
+                base_y,
+                width,
+                Some(available),
+                pos_cb,
+            );
+        }
     }
     let before = child.style.margin_top.is_auto();
     let after = child.style.margin_bottom.is_auto();

@@ -764,3 +764,81 @@ fn inline_grid_pseudo_definite_width_and_rtl_override_find_in_page() {
     assert_eq!(logical_hits.len(), 1, "expected 1 find-in-page match for logical 'hello'");
     assert!(reversed_hits.is_empty(), "visual reversal 'olleh' must not match find-in-page");
 }
+
+#[test]
+fn intrinsic_flex_basis_grid_pseudo_constraints_pct_height_and_inline_replaced_pct_max() {
+    let html = r#"
+    <body style="margin:0">
+      <div style="display:flex;width:400px">
+        <div id="fb_row" style="width:200px;flex:0 0 content"><div style="width:60px;height:10px"></div></div>
+      </div>
+      <div style="display:flex;flex-direction:column;height:400px">
+        <div id="fb_col" style="height:200px;flex:0 0 content"><div style="width:20px;height:60px"></div></div>
+      </div>
+      <div id="g_min"></div>
+      <div id="g_max"></div>
+      <div id="g_pct"><div style="grid-area:1/1;width:80px;height:100px"></div></div>
+      <div style="width:400px"><canvas id="cv" width="100" height="100" style="max-width:50%"></canvas></div>
+    </body>
+    "#;
+    let css = parse_stylesheet(
+        r#"
+        #g_min { display: grid; grid-template-columns: 100px; }
+        #g_min::before { content: ""; min-width: 200px; height: 10px; }
+        #g_max { display: grid; grid-template-columns: 100px; }
+        #g_max::before { content: ""; max-width: 40px; height: 10px; }
+        #g_pct { display: grid; }
+        #g_pct::before { content: ""; grid-area: 1 / 1; height: 50%; align-self: start; }
+        "#,
+    );
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[css],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut FontSystem::new(),
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    assert!(
+        (tree.node_bounds[&doc.get_element_by_id("fb_row").unwrap()].width - 60.0).abs() < 0.1,
+        "expected flex:0 0 content row item width 60, got {:?}",
+        tree.node_bounds[&doc.get_element_by_id("fb_row").unwrap()]
+    );
+    assert!(
+        (tree.node_bounds[&doc.get_element_by_id("fb_col").unwrap()].height - 60.0).abs() < 0.1,
+        "expected flex:0 0 content column item height 60, got {:?}",
+        tree.node_bounds[&doc.get_element_by_id("fb_col").unwrap()]
+    );
+    fn find_node(n: &LayoutNode, target: NodeId) -> Option<&LayoutNode> {
+        if n.dom_node == Some(target) {
+            return Some(n);
+        }
+        n.children.iter().find_map(|c| find_node(c, target))
+    }
+    let gmin_before = &find_node(&tree.root, doc.get_element_by_id("g_min").unwrap()).unwrap().children[0];
+    let gmax_before = &find_node(&tree.root, doc.get_element_by_id("g_max").unwrap()).unwrap().children[0];
+    let gpct_before = &find_node(&tree.root, doc.get_element_by_id("g_pct").unwrap()).unwrap().children[0];
+    assert!((gmin_before.dims.border_box().width - 200.0).abs() < 0.1);
+    assert!((gmax_before.dims.border_box().width - 40.0).abs() < 0.1);
+    assert!(
+        (gpct_before.dims.border_box().height - 50.0).abs() < 0.1,
+        "expected ::before height:50% of 100px row == 50, got {:?}",
+        gpct_before.dims
+    );
+    let cv = tree.node_bounds[&doc.get_element_by_id("cv").unwrap()];
+    assert!(
+        (cv.width - 100.0).abs() < 0.1 && (cv.height - 100.0).abs() < 0.1,
+        "expected inline 100x100 canvas with max-width:50% in 400px block to stay 100x100, got {cv:?}"
+    );
+}

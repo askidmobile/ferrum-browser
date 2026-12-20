@@ -3928,11 +3928,13 @@ pub(crate) fn stylesheet_insert_rule(
         .is_some_and(|p| p.eq_ignore_ascii_case("@import"))
     {
         let valid_prefix = blocks[..idx].iter().all(|prev| {
-            let p = prev.trim().to_ascii_lowercase();
-            p.ends_with(';')
-                && (p.starts_with("@charset")
-                    || p.starts_with("@import")
-                    || p.starts_with("@layer"))
+            let stripped = ferrum_css::parser::strip_css_comments(prev);
+            let p = stripped.trim().to_ascii_lowercase();
+            p.is_empty()
+                || (p.ends_with(';')
+                    && (p.starts_with("@charset")
+                        || p.starts_with("@import")
+                        || p.starts_with("@layer")))
         });
         if !valid_prefix {
             return Err(throw_dom_exception(rt, 3, "HierarchyRequestError"));

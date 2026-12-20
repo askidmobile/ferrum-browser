@@ -2453,6 +2453,17 @@ fn intrinsic_replaced_size(
     containing_w: f32,
     containing_h: f32,
 ) -> Option<(f32, f32)> {
+    intrinsic_replaced_size_ex(ctx, node_id, style, containing_w, containing_h, None)
+}
+
+fn intrinsic_replaced_size_ex(
+    ctx: &mut LayoutContext<'_>,
+    node_id: NodeId,
+    style: &ComputedStyle,
+    containing_w: f32,
+    containing_h: f32,
+    fill_w: Option<f32>,
+) -> Option<(f32, f32)> {
     let el = ctx.doc.as_element(node_id)?;
     let tag = el.tag_name.as_str();
 
@@ -2675,13 +2686,14 @@ fn intrinsic_replaced_size(
                 // SVG with `viewBox` only (intrinsic aspect ratio, no intrinsic width or height):
                 // per CSS Sizing 3 §5.1 & CSS 2.1 §10.3.2, min-content contribution (`containing_w <= 0`)
                 // is `0px`, inline default object width is `300px`, and block/flex/grid fill-available
-                // uses the available content width.
-                let used_w = if containing_w <= 0.0 {
+                // uses the available content width (`fill_w` when shrink-to-fit constrained, else `containing_w`).
+                let avail_w = fill_w.unwrap_or(containing_w);
+                let used_w = if avail_w <= 0.0 && containing_w <= 0.0 {
                     0.0
-                } else if style.display.is_block_outside() {
+                } else if style.display.is_block_outside() || fill_w.is_some() {
                     let mh = style.margin_left.resolve_or(containing_w, 0.0)
                         + style.margin_right.resolve_or(containing_w, 0.0);
-                    (containing_w - horiz_pb - mh).max(0.0)
+                    (avail_w - horiz_pb - mh).max(0.0)
                 } else {
                     300.0
                 };
@@ -3658,10 +3670,14 @@ fn layout_normal_flow(
 
     // Check if this is a replaced element (`<img>`, `<canvas>`, `<svg>`, `<input>`, etc.)
     if let Some(dom_id) = ln.dom_node {
-        let replaced_cb_w = shrink_to_fit.unwrap_or(containing_w);
-        if let Some((rw, rh)) =
-            intrinsic_replaced_size(ctx, dom_id, &ln.style, replaced_cb_w, pos_cb.height)
-        {
+        if let Some((rw, rh)) = intrinsic_replaced_size_ex(
+            ctx,
+            dom_id,
+            &ln.style,
+            containing_w,
+            pos_cb.height,
+            shrink_to_fit,
+        ) {
             ctx.consumed_first_line = true;
             // Apply horizontal `margin: auto` centering for block-level replaced elements (`svg { display: block; margin: auto; }`)
             if ln.style.display.is_block_outside() && shrink_to_fit.is_none() {

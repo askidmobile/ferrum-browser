@@ -332,6 +332,7 @@ fn review_regressions_important_all_var_shorthand_computed_spacing_oof_grid_and_
           }
           #pending_rm { display: grid; row-gap: 6px; column-gap: 8px; }
         </style>
+        <style id="comment_imp">/* license banner */ @import "a.css";</style>
         <body>
           <div id="imp_attr" style="margin-top: 10px !important; margin: 5px"></div>
           <div id="all_box"></div>
@@ -470,6 +471,11 @@ fn review_regressions_important_all_var_shorthand_computed_spacing_oof_grid_and_
         const prs = getComputedStyle(pr);
         out.push(pr.style.length, prs.rowGap, prs.columnGap);
 
+        // Round-4 Codex P2: leading CSS comment before `@import` must not block subsequent `@import` in `insertRule`.
+        const csheet = document.getElementById('comment_imp').sheet;
+        csheet.insertRule('@import "b.css";', 1);
+        out.push(csheet.cssRules[1].href);
+
         out.join('|')
         "#,
     );
@@ -549,6 +555,7 @@ fn review_regressions_important_all_var_shorthand_computed_spacing_oof_grid_and_
             "2",
             "6px",
             "24px",
+            "b.css",
         ]
         .join("|")
     );

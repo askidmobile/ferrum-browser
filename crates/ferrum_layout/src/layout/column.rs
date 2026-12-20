@@ -18,19 +18,47 @@ fn measure(item: &LayoutNode, main: f32) -> Size {
     };
     let limit = |val: &LengthVal| resolve_height_len(val, main).map(outer);
     let measured = item.dims.margin_box().height;
+    let natural_outer = item.natural_height.map_or(measured, |height| height + edges);
     let preferred = limit(&s.height);
     let max = limit(&s.max_height).unwrap_or(f32::INFINITY);
     let min = limit(&s.min_height).unwrap_or_else(|| {
         if !matches!(s.overflow_y, Overflow::Visible | Overflow::Clip) {
             return edges;
         }
-        let content = item
-            .natural_height
-            .map_or(measured, |height| height + edges);
-        content.min(preferred.unwrap_or(f32::INFINITY)).min(max)
+        natural_outer.min(preferred.unwrap_or(f32::INFINITY)).min(max)
     });
+    let intrinsic_basis = (s.flex_basis.is_auto() && s.flex_basis_intrinsic.is_intrinsic()).then(
+        || match s.flex_basis_intrinsic {
+            IntrinsicSize::FitContent => {
+                if main > 0.0 {
+                    natural_outer.min(main.max(natural_outer))
+                } else {
+                    natural_outer
+                }
+            }
+            IntrinsicSize::FitContentFn => s
+                .get_sizing_fn("flex-basis")
+                .and_then(limit)
+                .map_or(natural_outer, |arg| natural_outer.min(arg.max(edges))),
+            IntrinsicSize::Stretch => {
+                if main > 0.0 {
+                    main.max(edges)
+                } else {
+                    natural_outer
+                }
+            }
+            IntrinsicSize::StretchFn => s
+                .get_sizing_fn("flex-basis")
+                .and_then(limit)
+                .unwrap_or(natural_outer),
+            _ => natural_outer,
+        },
+    );
     Size {
-        base: limit(&s.flex_basis).or(preferred).unwrap_or(measured),
+        base: limit(&s.flex_basis)
+            .or(intrinsic_basis)
+            .or(preferred)
+            .unwrap_or(measured),
         edges,
         min,
         max,
