@@ -1162,10 +1162,36 @@ fn lexer_source_url_pragma_error_stack_edge_cases_and_observer_root_bounds() {
         const genStack = recGen(2).next().value;
         const genCount = genStack.split('at recGen ').length - 1;
 
-        [frozenThrew, ncOk, proxyOk, selfSkipOk, subOk, noGetterOk, setNonStrThrew, setStrOk, genCount].join('|')
+        const ownErr = new Error('own');
+        Error.captureStackTrace(ownErr);
+        const ownErrDesc = Object.getOwnPropertyDescriptor(ownErr, 'stack');
+        const ownErrOk = Boolean(
+            ownErrDesc &&
+            typeof ownErrDesc.value === 'string' &&
+            ownErrDesc.value.startsWith('Error: own\n') &&
+            ownErrDesc.writable &&
+            !ownErrDesc.enumerable &&
+            ownErrDesc.configurable
+        );
+
+        const nullProto1 = new Error('np1');
+        Object.setPrototypeOf(nullProto1, null);
+        Object.defineProperty(nullProto1, 'stack', { value: 'stale', configurable: true, writable: true });
+        Error.captureStackTrace(nullProto1);
+        const nullProto2 = new Error('np2');
+        Object.setPrototypeOf(nullProto2, null);
+        Error.captureStackTrace(nullProto2);
+        const nullProtoOk = (
+            typeof nullProto1.stack === 'string' &&
+            nullProto1.stack.startsWith('Error: np1\n') &&
+            typeof nullProto2.stack === 'string' &&
+            nullProto2.stack.startsWith('Error: np2\n')
+        );
+
+        [frozenThrew, ncOk, proxyOk, selfSkipOk, subOk, noGetterOk, setNonStrThrew, setStrOk, genCount, ownErrOk, nullProtoOk].join('|')
         "#,
     );
-    assert_eq!(stack_edges, "true|true|true|true|true|true|true|true|3");
+    assert_eq!(stack_edges, "true|true|true|true|true|true|true|true|3|true|true");
 
     let tpl_src = "const x = `\n  ${(() => new Error('tpl').stack)()}\n`;\nx;";
     let tpl_val = rt
@@ -1175,6 +1201,45 @@ fn lexer_source_url_pragma_error_stack_edge_cases_and_observer_root_bounds() {
     assert!(
         tpl_stack.contains("https://edge.conformance.test/tpl.js:2:12"),
         "arrow closure inside template interpolation must report exact 1-based line:col (2:12), got:\n{tpl_stack}"
+    );
+
+    // Unicode LineTerminators U+2028 (LS) and U+2029 (PS) in ScriptOrigin line table.
+    let ls_ps_src = "function uLine() {\u{2028}return new Error('ls').stack;\u{2029}}\nuLine();";
+    let ls_ps_val = rt
+        .eval_script_with_url(ls_ps_src, Some("https://edge.conformance.test/unicode_lines.js"))
+        .expect("unicode line terminators eval");
+    let ls_ps_stack = rt.val_to_string(&ls_ps_val);
+    assert!(
+        ls_ps_stack.contains("at uLine (https://edge.conformance.test/unicode_lines.js:2:8)")
+            && ls_ps_stack.contains("https://edge.conformance.test/unicode_lines.js:4:6"),
+        "U+2028 and U+2029 must advance line numbers and reset UTF-16 columns, got:\n{ls_ps_stack}"
+    );
+
+    // Long single-line non-ASCII prefix followed by many `${...}` substitutions must parse in O(N)
+    // without quadratic prefix rescanning and still compute exact UTF-16 columns when queried.
+    let mut big_line = String::with_capacity(420_000);
+    big_line.push_str("/* — */ const pad = '");
+    big_line.push_str(&"a".repeat(250_000));
+    big_line.push_str("'; const many = `");
+    for _ in 0..4_000 {
+        big_line.push_str("${1}");
+    }
+    big_line.push_str("${(() => new Error('big').stack)()}`; many;");
+    let parse_start = Instant::now();
+    let big_val = rt
+        .eval_script_with_url(&big_line, Some("https://edge.conformance.test/big_single_line.js"))
+        .expect("big single-line template eval");
+    let elapsed = parse_start.elapsed();
+    let big_stack = rt.val_to_string(&big_val);
+    // Prefix UTF-16 length before `new Error('big')`:
+    // "/* — */ const pad = '" (21 UTF-16 units) + 250_000 + "'; const many = `" (17) + 4000*4 (16_000) + "${(() => " (9) = 266_047 => 1-based col 266_048!
+    assert!(
+        big_stack.contains("https://edge.conformance.test/big_single_line.js:1:266048"),
+        "expected exact 1-based UTF-16 column 1:266048 on large single-line non-ASCII script, got:\n{big_stack}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "single-line multi-interpolation parse+eval should stay linear/fast, took {elapsed:?}"
     );
 
     // 3. P2-7: IntersectionObserverEntry.rootBounds === null when explicit `root` is detached

@@ -34,13 +34,7 @@ impl Parser<'_> {
     pub(super) fn interpolation(&mut self, source: &str, outer_pos: u32) -> Result<JsExpr, String> {
         let parent_origin = self.script_origin();
         let mapped_pos = self.node_pos(outer_pos);
-        let (outer_line, outer_col) = parent_origin.line_col(mapped_pos);
-        let sub_origin = ScriptOrigin::new_subslice(
-            Arc::from(source),
-            parent_origin,
-            outer_line.saturating_sub(1),
-            outer_col.saturating_sub(1),
-        );
+        let sub_origin = ScriptOrigin::new_subslice(Arc::from(source), parent_origin, mapped_pos);
         let mut p = Parser {
             origin: Some(sub_origin),
             source_url: None,

@@ -338,55 +338,22 @@ fn capture_stack_trace(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<J
     };
     let trace = capture_trace(rt, skip_until);
     if matches!(rt.heap[target_id.0].kind, ObjectKind::Error(_)) {
+        let formatted = format_error_object_stack(rt, target_id, &trace);
         let existing = rt.heap[target_id.0]
             .props
             .get("stack")
             .map(|s| (s.configurable, s.accessor, s.writable));
-        match existing {
-            Some((false, true, _)) | Some((false, false, false)) => {
-                return Err(rt.throw_str("TypeError: Cannot redefine property: stack"));
+        if matches!(existing, Some((false, false, true))) {
+            if let Some(slot) = rt.heap[target_id.0].props.get_mut("stack") {
+                slot.value = formatted;
             }
-            Some((false, false, true)) => {
-                if let ObjectKind::Error(err_data) = &mut rt.heap[target_id.0].kind {
-                    err_data.trace = trace;
-                }
-                let formatted = get_stack(rt, JsVal::Object(target_id), &[])?;
-                if let Some(slot) = rt.heap[target_id.0].props.get_mut("stack") {
-                    slot.value = formatted;
-                }
-                return Ok(JsVal::Undefined);
-            }
-            Some((true, _, _)) => {
-                if rt.heap[target_id.0].extensible {
-                    rt.heap[target_id.0].props.remove("stack");
-                    if let ObjectKind::Error(err_data) = &mut rt.heap[target_id.0].kind {
-                        err_data.trace = trace;
-                    }
-                } else {
-                    if let ObjectKind::Error(err_data) = &mut rt.heap[target_id.0].kind {
-                        err_data.trace = trace;
-                    }
-                    let formatted = get_stack(rt, JsVal::Object(target_id), &[])?;
-                    let mut slot = crate::value::PropSlot::data(formatted);
-                    slot.enumerable = false;
-                    slot.writable = true;
-                    slot.configurable = true;
-                    rt.heap[target_id.0].put("stack", slot);
-                }
-                return Ok(JsVal::Undefined);
-            }
-            None => {
-                if !rt.heap[target_id.0].extensible {
-                    return Err(rt.throw_str(
-                        "TypeError: Cannot add property stack, object is not extensible",
-                    ));
-                }
-                if let ObjectKind::Error(err_data) = &mut rt.heap[target_id.0].kind {
-                    err_data.trace = trace;
-                }
-                return Ok(JsVal::Undefined);
-            }
+        } else {
+            rt.define_captured_stack(target_id, formatted)?;
         }
+        if let ObjectKind::Error(err_data) = &mut rt.heap[target_id.0].kind {
+            err_data.trace = trace;
+        }
+        return Ok(JsVal::Undefined);
     }
     let header_val = stringify(rt, JsVal::Object(target_id), &[])?;
     let header = rt.val_to_string(&header_val);
@@ -488,16 +455,15 @@ fn stringify(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVa
         format!("{name}: {message}")
     }))
 }
-fn get_stack(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
-    let JsVal::Object(id) = this else {
-        return Err(rt.throw_str("TypeError: invalid stack receiver"));
-    };
+fn format_error_object_stack(rt: &JsRuntime, id: ObjId, trace: &str) -> JsVal {
     let err = &rt.heap[id.0];
     let ObjectKind::Error(err_data) = &err.kind else {
-        return Ok(JsVal::Undefined);
+        return JsVal::Undefined;
     };
-    let ErrorData { label, trace, dom } = &**err_data;
-    if let Some(detail)=dom{return Ok(JsVal::str(format!("{}{}",detail.text(),trace)))}
+    let ErrorData { label, dom, .. } = &**err_data;
+    if let Some(detail) = dom {
+        return JsVal::str(format!("{}{}", detail.text(), trace));
+    }
     // Reading a trace must not recurse into user-defined accessors; walk the
     // bounded prototype chain for plain string data slots (e.g. `SubError.prototype.name`).
     let lookup_str = |key: &str| -> Option<&str> {
@@ -525,7 +491,18 @@ fn get_stack(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVa
         result.push_str(message);
     }
     result.push_str(trace);
-    Ok(JsVal::str(result))
+    JsVal::str(result)
+}
+
+fn get_stack(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let JsVal::Object(id) = this else {
+        return Err(rt.throw_str("TypeError: invalid stack receiver"));
+    };
+    let ObjectKind::Error(err_data) = &rt.heap[id.0].kind else {
+        return Ok(JsVal::Undefined);
+    };
+    let trace = err_data.trace.clone();
+    Ok(format_error_object_stack(rt, id, &trace))
 }
 fn set_stack(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     let (JsVal::Object(id), Some(value @ JsVal::Str(_))) = (this, args.first()) else {

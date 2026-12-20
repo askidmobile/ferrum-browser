@@ -281,14 +281,20 @@ pub const NO_POS: u32 = u32::MAX;
 /// A `//# sourceURL=` pragma is recorded by the lexer from real comments only and bound via
 /// [`ScriptOrigin::set_pragma_url`] once parsing completes; it takes priority over the
 /// explicit/default URL.
+struct LineTable {
+    all_ascii: bool,
+    starts: Box<[u32]>,
+    utf16_ckpts: Box<[(u32, u32)]>,
+}
+
 pub struct ScriptOrigin {
     pub text: Arc<str>,
     pub url: std::sync::OnceLock<Arc<str>>,
     pragma: std::sync::OnceLock<Arc<str>>,
     pub url_parent: Option<Arc<ScriptOrigin>>,
-    pub line_offset: u32,
-    pub col_offset: u32,
-    line_starts: std::sync::OnceLock<Box<[u32]>>,
+    parent_byte_offset: u32,
+    resolved_base: std::sync::OnceLock<(u32, u32)>,
+    line_table: std::sync::OnceLock<LineTable>,
 }
 
 impl ScriptOrigin {
@@ -302,26 +308,25 @@ impl ScriptOrigin {
             url: url_lock,
             pragma: std::sync::OnceLock::new(),
             url_parent: None,
-            line_offset: 0,
-            col_offset: 0,
-            line_starts: std::sync::OnceLock::new(),
+            parent_byte_offset: 0,
+            resolved_base: std::sync::OnceLock::new(),
+            line_table: std::sync::OnceLock::new(),
         })
     }
 
     pub fn new_subslice(
         text: Arc<str>,
         parent: Arc<ScriptOrigin>,
-        line_offset: u32,
-        col_offset: u32,
+        parent_byte_offset: u32,
     ) -> Arc<Self> {
         Arc::new(Self {
             text,
             url: std::sync::OnceLock::new(),
             pragma: std::sync::OnceLock::new(),
             url_parent: Some(parent),
-            line_offset,
-            col_offset,
-            line_starts: std::sync::OnceLock::new(),
+            parent_byte_offset,
+            resolved_base: std::sync::OnceLock::new(),
+            line_table: std::sync::OnceLock::new(),
         })
     }
 
@@ -351,7 +356,9 @@ impl ScriptOrigin {
         self.url_parent.as_deref().and_then(Self::resolved_url)
     }
 
-    /// Computes 1-based `(line, utf16_column)` for a UTF-8 byte offset in `self.text`.
+    /// Computes 1-based `(line, utf16_column)` for a UTF-8 byte offset in `self.text`,
+    /// recognizing all ECMAScript `LineTerminator`s (`\n`, `\r`, `\r\n`, `U+2028`, `U+2029`)
+    /// and lazily resolving parent template-interpolation offsets only when queried.
     pub fn line_col(&self, byte_pos: u32) -> (u32, u32) {
         let text = &*self.text;
         let mut pos = if byte_pos == NO_POS {
@@ -362,35 +369,79 @@ impl ScriptOrigin {
         while pos > 0 && !text.is_char_boundary(pos) {
             pos -= 1;
         }
-        let starts = self.line_starts.get_or_init(|| {
+        let table = self.line_table.get_or_init(|| {
             let bytes = text.as_bytes();
-            let mut out = Vec::with_capacity(64);
-            out.push(0u32);
-            let mut i = 0usize;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b == b'\n' {
-                    out.push((i + 1) as u32);
-                } else if b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
-                    out.push((i + 1) as u32);
+            let mut starts = Vec::with_capacity(64);
+            starts.push(0u32);
+            let mut utf16_ckpts = Vec::new();
+            let mut all_ascii = true;
+            let mut line_non_ascii = false;
+            let mut line_utf16 = 0u32;
+            let mut last_ckpt = 0usize;
+            for (idx, ch) in text.char_indices() {
+                if ch == '\r' && bytes.get(idx + 1) == Some(&b'\n') {
+                    continue;
                 }
-                i += 1;
+                if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                    let next = idx + ch.len_utf8();
+                    starts.push(next as u32);
+                    line_non_ascii = false;
+                    line_utf16 = 0;
+                    last_ckpt = next;
+                    continue;
+                }
+                if !ch.is_ascii() {
+                    all_ascii = false;
+                    line_non_ascii = true;
+                }
+                line_utf16 += ch.len_utf16() as u32;
+                let after = idx + ch.len_utf8();
+                if line_non_ascii && after - last_ckpt >= 4096 {
+                    utf16_ckpts.push((after as u32, line_utf16));
+                    last_ckpt = after;
+                }
             }
-            out.into_boxed_slice()
+            LineTable {
+                all_ascii,
+                starts: starts.into_boxed_slice(),
+                utf16_ckpts: utf16_ckpts.into_boxed_slice(),
+            }
         });
-        let line_idx = starts
+        let line_idx = table
+            .starts
             .partition_point(|&s| (s as usize) <= pos)
             .saturating_sub(1);
-        let line_start = starts[line_idx] as usize;
-        let prefix = &text[line_start..pos];
-        let raw_col = if prefix.is_ascii() {
-            prefix.len() as u32 + 1
+        let line_start = table.starts[line_idx] as usize;
+        let raw_col = if table.all_ascii {
+            (pos - line_start) as u32 + 1
         } else {
-            crate::value::JsString::utf16_len_str(prefix) as u32 + 1
+            let ckpt_idx = table
+                .utf16_ckpts
+                .partition_point(|&(b, _)| (b as usize) <= pos);
+            let (scan_from, base_utf16) = ckpt_idx
+                .checked_sub(1)
+                .map(|i| table.utf16_ckpts[i])
+                .filter(|&(b, _)| (b as usize) >= line_start)
+                .map_or((line_start, 0u32), |(b, u)| (b as usize, u));
+            let tail = &text[scan_from..pos];
+            let tail_utf16 = if tail.is_ascii() {
+                tail.len() as u32
+            } else {
+                crate::value::JsString::utf16_len_str(tail) as u32
+            };
+            base_utf16 + tail_utf16 + 1
         };
-        let line = (line_idx as u32 + 1).saturating_add(self.line_offset);
+        let (line_offset, col_offset) = *self.resolved_base.get_or_init(|| {
+            if let Some(parent) = &self.url_parent {
+                let (pl, pc) = parent.line_col(self.parent_byte_offset);
+                (pl.saturating_sub(1), pc.saturating_sub(1))
+            } else {
+                (0, 0)
+            }
+        });
+        let line = (line_idx as u32 + 1).saturating_add(line_offset);
         let col = if line_idx == 0 {
-            raw_col.saturating_add(self.col_offset)
+            raw_col.saturating_add(col_offset)
         } else {
             raw_col
         };
