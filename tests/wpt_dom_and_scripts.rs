@@ -998,6 +998,27 @@ fn codex_round1_live_attr_clone_adopt_mirror_script_reconcile_and_xpath_pi() {
                     return "ce-ns-callback:" + ceLog.join(";");
                 }
 
+                // 12. Codex Round 5: Case-sensitive & null-namespace fast-field extraction (`ID` vs `id`, `CLASS` vs `class`)
+                const csDoc = new Document();
+                const csRoot = csDoc.createElement("root");
+                const csChild = csDoc.createElement("item");
+                csChild.setAttributeNS("urn:ns", "id", "namespaced-id");
+                csChild.setAttribute("ID", "upper");
+                csChild.setAttributeNS(null, "id", "lower");
+                csChild.setAttribute("CLASS", "UPPER_CLS");
+                csChild.setAttribute("class", "lower_cls");
+                csRoot.appendChild(csChild);
+                csDoc.appendChild(csRoot);
+                if (
+                    csDoc.getElementById("lower") !== csChild ||
+                    csDoc.getElementById("upper") !== null ||
+                    csDoc.getElementById("namespaced-id") !== null ||
+                    csDoc.querySelector(".lower_cls") !== csChild ||
+                    csDoc.querySelector(".UPPER_CLS") !== null
+                ) {
+                    return "fast-fields-case-collision";
+                }
+
                 return "ok";
             })();
         }, 0);

@@ -139,10 +139,17 @@ impl ElementData {
             Namespace::Svg => Some(String::from("http://www.w3.org/2000/svg")),
         };
         let mut attr_ns = Vec::new();
-        if namespace == Namespace::Svg && !attributes.is_empty() {
+        if namespace == Namespace::Html {
+            for (k, _) in &mut attributes {
+                k.make_ascii_lowercase();
+            }
+        } else if namespace == Namespace::Svg && !attributes.is_empty() {
             let mut any_ns = false;
             let mut computed = Vec::with_capacity(attributes.len());
             for (k, _) in &mut attributes {
+                if k.eq_ignore_ascii_case("id") || k.eq_ignore_ascii_case("class") {
+                    k.make_ascii_lowercase();
+                }
                 if let Some((canon_qname, uri)) = adjust_foreign_attr_ns(k) {
                     if k != canon_qname {
                         *k = String::from(canon_qname);
@@ -327,9 +334,16 @@ impl ElementData {
 
     pub fn sync_fast_fields(&mut self, update_form_defaults: bool) {
         let fields = Arc::make_mut(&mut self.0);
-        let attr = |name: &str| fields.attributes.iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str());
+        let attr = |name: &str| {
+            fields
+                .attributes
+                .iter()
+                .enumerate()
+                .find(|(i, (key, _))| {
+                    fields.attr_ns.get(*i).and_then(|ns| ns.as_deref()).is_none() && key == name
+                })
+                .map(|(_, (_, value))| value.as_str())
+        };
         fields.id = attr("id").filter(|s| !s.is_empty()).map(str::to_owned);
         fields.classes = attr("class")
             .map(|c| {
