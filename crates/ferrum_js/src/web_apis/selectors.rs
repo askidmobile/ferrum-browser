@@ -182,6 +182,18 @@ fn run(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], method: Method) -> Resul
     let Some(root) = unwrap_dom_node(rt, &this) else {
         return Err(rt.throw_str("TypeError: Illegal invocation"));
     };
+    let valid_receiver = match method {
+        Method::First | Method::All => matches!(
+            rt.doc.nodes[root.0].kind,
+            NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Element(_)
+        ),
+        Method::Matches | Method::Closest => {
+            matches!(rt.doc.nodes[root.0].kind, NodeKind::Element(_))
+        }
+    };
+    if !valid_receiver {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    }
     // ToString may invoke script and mutate the document. Resolve the
     // selector and consult the generation only after conversion returns.
     let text = argument(rt, args)?;
@@ -227,13 +239,32 @@ fn run(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], method: Method) -> Resul
     Ok(node.map_or(JsVal::Null, |id| wrap_dom_node(rt, id)))
 }
 
-pub(super) fn install(rt: &mut JsRuntime, proto: ObjId) {
-    rt.set_native_method(proto, "querySelector", |rt, t, a| {
-        run(rt, t, a, Method::First)
+pub(crate) fn install_interfaces(rt: &mut JsRuntime) {
+    let el = rt.dom_interfaces["Element"];
+    let doc = rt.dom_interfaces["Document"];
+    let frag = rt.dom_interfaces["DocumentFragment"];
+    let qs = rt.alloc_native_fn("querySelector", |rt, t, a| run(rt, t, a, Method::First));
+    rt.heap[qs.0].constructible = false;
+    rt.heap[qs.0].native_length = 1;
+    let qsa = rt.alloc_native_fn("querySelectorAll", |rt, t, a| run(rt, t, a, Method::All));
+    rt.heap[qsa.0].constructible = false;
+    rt.heap[qsa.0].native_length = 1;
+    for target in [el, doc, frag] {
+        rt.set_hidden(target, "querySelector", JsVal::Object(qs));
+        rt.set_hidden(target, "querySelectorAll", JsVal::Object(qsa));
+    }
+    let matches_fn = rt.alloc_native_fn("matches", |rt, t, a| run(rt, t, a, Method::Matches));
+    rt.heap[matches_fn.0].constructible = false;
+    rt.heap[matches_fn.0].native_length = 1;
+    let webkit_matches_fn = rt.alloc_native_fn("webkitMatchesSelector", |rt, t, a| {
+        run(rt, t, a, Method::Matches)
     });
-    rt.set_native_method(proto, "querySelectorAll", |rt, t, a| {
-        run(rt, t, a, Method::All)
-    });
-    rt.set_native_method(proto, "matches", |rt, t, a| run(rt, t, a, Method::Matches));
-    rt.set_native_method(proto, "closest", |rt, t, a| run(rt, t, a, Method::Closest));
+    rt.heap[webkit_matches_fn.0].constructible = false;
+    rt.heap[webkit_matches_fn.0].native_length = 1;
+    let closest_fn = rt.alloc_native_fn("closest", |rt, t, a| run(rt, t, a, Method::Closest));
+    rt.heap[closest_fn.0].constructible = false;
+    rt.heap[closest_fn.0].native_length = 1;
+    rt.set_hidden(el, "matches", JsVal::Object(matches_fn));
+    rt.set_hidden(el, "webkitMatchesSelector", JsVal::Object(webkit_matches_fn));
+    rt.set_hidden(el, "closest", JsVal::Object(closest_fn));
 }

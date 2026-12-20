@@ -100,16 +100,7 @@ fn wrap_xpath_node(rt: &mut JsRuntime, node: &XPathNode) -> JsVal {
             }
         }
         XPathNode::Attr(owner, name) => {
-            if let Some(&o) = rt.attributes.get(&(*owner, name.clone())) {
-                return JsVal::Object(o);
-            }
-            let val = rt.doc.get_attribute(*owner, name).unwrap_or_default();
-            let o = rt.alloc_obj(
-                Some(rt.dom_interfaces["Attr"]),
-                ObjectKind::Attribute(Box::new((Some(*owner), name.clone(), val))),
-            );
-            rt.attributes.insert((*owner, name.clone()), o);
-            JsVal::Object(o)
+            crate::attributes::by_name_or_default(rt, *owner, name)
         }
     }
 }
@@ -120,9 +111,9 @@ fn unwrap_context_node(rt: &mut JsRuntime, val: &JsVal) -> Result<XPathNode, JsV
     }
     if let JsVal::Object(oid) = val
         && let ObjectKind::Attribute(attr_data) = &rt.heap[oid.0].kind
-        && let Some(owner) = attr_data.0
+        && let Some(owner) = attr_data.owner_element
     {
-        return Ok(XPathNode::Attr(owner, attr_data.1.clone()));
+        return Ok(XPathNode::Attr(owner, attr_data.name.clone()));
     }
     Err(rt.throw_str("TypeError: contextNode is not a Node"))
 }
@@ -309,9 +300,7 @@ fn context_is_html_document(rt: &JsRuntime, context_node: &XPathNode) -> bool {
     {
         return ct.eq_ignore_ascii_case("text/html");
     }
-    // Main documents and HTML iframe subdocuments default to HTML unless explicitly
-    // marked with an XML `contentType` (via `createDocument` or `DOMParser`).
-    true
+    rt.doc.is_html_doc(doc_id)
 }
 
 fn eval_compiled(

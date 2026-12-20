@@ -70,7 +70,10 @@ pub use parser::{pre_parse_script, pre_parse_script_with_url, PreParsedScript};
 pub use realms::{InHeapRemoteFrame, MirrorDoc};
 pub use value::{ConsoleEntry, JsVal, LogLevel, ObjId};
 pub use vm::{JsRuntime, uses_native_vm};
-pub use web_apis::{dispatch_dom_event, wrap_dom_node, DomEventInit};
+pub use web_apis::{
+    DomEventInit, ScriptBlockKind, classify_script_element, dispatch_dom_event,
+    is_js_mime_essence_exact, script_source_attr, wrap_dom_node,
+};
 
 /// Active execution backend for compiled numeric-loop bytecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -345,7 +345,7 @@ pub(crate) fn tick_budgeted(rt: &mut JsRuntime, deadline: f64, max_msgs: usize) 
             }
             let idx = (start + step) % len;
             let (id, realm, ref out) = handles[idx];
-            if realm != 0 && !rt.realms.is_active(realm) {
+            if !rt.is_live_context_realm(realm) {
                 rt.workers.children.insert(id, None);
                 continue;
             }

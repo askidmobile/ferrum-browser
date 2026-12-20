@@ -13,6 +13,7 @@ pub(crate) enum Source {
     Children,
     ChildNodes,
     Tag(String),
+    TagNs(Option<String>, String),
     Class(String),
     Name(String),
     Options,
@@ -80,6 +81,7 @@ impl Collection {
             Source::Children => doc.element_children(root),
             Source::ChildNodes => doc.children(root),
             Source::Tag(s) => doc.get_elements_by_tag_name(root, s),
+            Source::TagNs(ns, local) => doc.get_elements_by_tag_name_ns(root, ns.as_deref(), local),
             Source::Class(s) => doc.get_elements_by_class_name(root, s),
             Source::Name(s) => doc
                 .descendants(root)

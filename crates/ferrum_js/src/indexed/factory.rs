@@ -9,7 +9,7 @@ fn ensure(rt: &mut JsRuntime, this: JsVal) -> Result<u64, JsVal> {
     };
     if let JsVal::Object(o) = this {
         let r = rt.heap.get(o.0).map_or(0, |obj| obj.realm);
-        if r != 0 && !rt.realms.is_active(r) {
+        if !rt.is_live_context_realm(r) {
             return Err(error(rt, "InvalidStateError"));
         }
     }
@@ -20,7 +20,7 @@ pub(super) fn attach(rt: &mut JsRuntime) -> Result<(), JsVal> {
     if rt.frames.opaque || !matches!(rt.base_url.scheme.as_str(), "http" | "https") {
         return Err(error(rt, "SecurityError"));
     }
-    if rt.realms.current != 0 && !rt.realms.is_active(rt.realms.current) {
+    if !rt.is_live_context_realm(rt.realms.current) {
         return Err(error(rt, "InvalidStateError"));
     }
     if rt.indexed.client.is_none() {
@@ -301,7 +301,7 @@ pub(super) fn poll(rt: &mut JsRuntime) -> bool {
         if c.closed {
             continue;
         }
-        if realm != 0 && !rt.realms.is_active(realm) {
+        if !rt.is_live_context_realm(realm) {
             if let Some(c) = rt.indexed.connections.get_mut(&db) {
                 c.closing = true;
                 c.closed = true;
