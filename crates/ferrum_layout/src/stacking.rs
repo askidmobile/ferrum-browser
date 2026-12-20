@@ -1211,13 +1211,14 @@ impl LayoutTree {
         scroll_y: f32,
         elem_scroll_y: Option<&dyn ElementScroll>,
     ) -> Option<Rect> {
-        self.node_viewport_rect_with_outset(node_id, scroll_x, scroll_y, elem_scroll_y, [4.0; 4])
+        self.node_viewport_rect_with_outset(node_id, scroll_x, scroll_y, elem_scroll_y, [0.0; 4])
     }
 
-    /// Returns the viewport CSS-pixel bounding rect of `node_id` expanded by
-    /// `outset = [left, top, right, bottom]` (each at least 4 px) BEFORE clamping
-    /// to `[0..viewport_width] x [0..viewport_height]` so offscreen boxes casting
-    /// an outset `box-shadow` or `outline` into the viewport produce accurate dirty rects.
+    /// Returns the viewport CSS-pixel bounding rect of `node_id` expanded in local
+    /// element coordinates by `outset = [left, top, right, bottom]` BEFORE projecting
+    /// through `it.world` (plus 4 px of viewport AA padding) and clamping to
+    /// `[0..viewport_width] x [0..viewport_height]`, so scaled/rotated or offscreen boxes
+    /// casting an outset `box-shadow` or `outline` produce exact viewport dirty rects.
     pub fn node_viewport_rect_with_outset(
         &self,
         node_id: NodeId,
@@ -1257,20 +1258,30 @@ impl LayoutTree {
             None => self.placements(scroll_x, scroll_y, elem_scroll_y).item(index),
         };
         let mut border = self.static_nodes[index].border_box;
+        if border.width <= 0.0 || border.height <= 0.0 {
+            return Some(Rect::default());
+        }
         border.x -= it.x_scroll;
         border.y -= it.y_scroll;
-        let r = mapped(border, it.world);
+        let ol = outset[0].max(0.0);
+        let ot = outset[1].max(0.0);
+        let or = outset[2].max(0.0);
+        let ob = outset[3].max(0.0);
+        let expanded = Rect {
+            x: border.x - ol,
+            y: border.y - ot,
+            width: border.width + ol + or,
+            height: border.height + ot + ob,
+        };
+        let r = mapped(expanded, it.world);
         if r.width <= 0.0 || r.height <= 0.0 {
             return Some(Rect::default());
         }
-        let ml = outset[0].max(4.0);
-        let mt = outset[1].max(4.0);
-        let mr = outset[2].max(4.0);
-        let mb = outset[3].max(4.0);
-        let x0 = (r.x - ml).max(0.0);
-        let y0 = (r.y - mt).max(0.0);
-        let x1 = (r.x + r.width + mr).min(self.viewport_width);
-        let y1 = (r.y + r.height + mb).min(self.viewport_height);
+        let pad = 4.0f32;
+        let x0 = (r.x - pad).max(0.0);
+        let y0 = (r.y - pad).max(0.0);
+        let x1 = (r.x + r.width + pad).min(self.viewport_width);
+        let y1 = (r.y + r.height + pad).min(self.viewport_height);
         if x1 <= x0 || y1 <= y0 {
             return Some(Rect::default());
         }

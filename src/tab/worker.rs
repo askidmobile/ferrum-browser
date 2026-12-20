@@ -1445,31 +1445,36 @@ impl Client {
                 self.request_full_repaint();
             }
 
-            if applied_any {
-                self.committed_seq = Some(s);
-                if collapse_full_upload {
-                    return ViewportDamageResult {
-                        new_seq: Some(s),
-                        gpu_shift: None,
-                        dirty_boxes: vec![full_box],
-                    };
-                }
-                let spans = coalesce_row_spans(combined_spans, vp_h);
-                let dirty_boxes = spans
-                    .into_iter()
-                    .map(|(r0, r1)| ferrum_platform::PixelBox {
-                        x: vp_x,
-                        y: vp_y.saturating_add(r0),
-                        width: vp_w,
-                        height: r1 - r0,
-                    })
-                    .collect();
+            self.committed_seq = Some(s);
+            if !applied_any {
                 return ViewportDamageResult {
                     new_seq: Some(s),
-                    gpu_shift: combined_shift,
-                    dirty_boxes,
+                    gpu_shift: None,
+                    dirty_boxes: if did_full { vec![full_box] } else { Vec::new() },
                 };
             }
+            if collapse_full_upload {
+                return ViewportDamageResult {
+                    new_seq: Some(s),
+                    gpu_shift: None,
+                    dirty_boxes: vec![full_box],
+                };
+            }
+            let spans = coalesce_row_spans(combined_spans, vp_h);
+            let dirty_boxes = spans
+                .into_iter()
+                .map(|(r0, r1)| ferrum_platform::PixelBox {
+                    x: vp_x,
+                    y: vp_y.saturating_add(r0),
+                    width: vp_w,
+                    height: r1 - r0,
+                })
+                .collect();
+            return ViewportDamageResult {
+                new_seq: Some(s),
+                gpu_shift: combined_shift,
+                dirty_boxes,
+            };
         }
 
         // 3. No cached viewport seq matched (e.g. initial load or resize while deltas were in-flight).
@@ -3707,6 +3712,38 @@ mod frame_present_tests {
         assert_eq!(
             hw.framebuffer, dst.pixels,
             "full_w (fixed topbar + footer) multi-delta coalescing must keep GPU backbuffer 100% identical to CPU painter"
+        );
+
+        // --- Sub-case C: Delta sequence gap (`cached seq 6` + gapped delta `8 -> 9`) ---
+        // Must request a fresh full repaint while preserving valid cached viewport pixels
+        // (`self.frame == None`, `did_full == false`) without flashing a solid placeholder!
+        let snapshot_before_gap = dst.pixels.clone();
+        let gapped = make_partial_delta(9, 8, None, &[(10, 30)], &|x, r| 0xFF99_0000 | (r << 8) | x);
+        {
+            let client = tab.worker.as_mut().expect("worker client");
+            assert!(client.frame.is_none());
+            client.pending_deltas.push_back(gapped);
+            let res = client.paint_viewport_damage(
+                &mut dst,
+                &mut fonts,
+                vp,
+                false,
+                true,
+                false,
+                crate::i18n::Language::En,
+                Some(6),
+            );
+            assert_eq!(res.new_seq, Some(6));
+            assert!(res.gpu_shift.is_none());
+            assert!(
+                res.dirty_boxes.is_empty(),
+                "delta gap recovery must keep valid cached viewport without uploading placeholder damage"
+            );
+            assert!(client.pending_deltas.is_empty());
+        }
+        assert_eq!(
+            dst.pixels, snapshot_before_gap,
+            "delta gap recovery must preserve valid cached viewport pixels without blanking"
         );
     }
 }

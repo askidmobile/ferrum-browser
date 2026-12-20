@@ -650,6 +650,54 @@ fn active_scroll_suppresses_hover_cascade_and_localizes_settled_hover_transition
         &mut win,
         "after settled :hover box-shadow + outline CSS transition",
     );
+
+    // 3. Scaled/transformed element (`transform: scale(3)`) gaining a wide `box-shadow` and
+    //    `outline` on `:hover` must transform its local ink outsets into viewport space so
+    //    localized `:hover` repaint matches a full repaint bit-for-bit across the entire shadow!
+    let scaled_html = r#"<!doctype html><html><head><meta charset="utf-8"><style>
+        body { margin: 0; background: #0f172a; }
+        #scaled {
+            position: absolute; left: 160px; top: 150px;
+            width: 50px; height: 40px;
+            background: rgb(59, 130, 246);
+            transform: scale(3);
+            transform-origin: top left;
+        }
+        #scaled:hover {
+            box-shadow: 40px 18px 0 rgb(132, 204, 22);
+            outline: 4px solid rgb(250, 204, 21);
+            outline-offset: 3px;
+        }
+    </style></head><body><div id="scaled"></div></body></html>"#;
+    let mut scaled_win = PlatformWindow::new_headless(WindowConfig {
+        width: 700,
+        height: 480,
+        ..Default::default()
+    });
+    let mut scaled_app = BrowserApp::new_isolated(700, 480, Some(&data_url(scaled_html)));
+    wait_ready(&mut scaled_app, &mut scaled_win);
+    let svp = scaled_app.chrome_layout.webpage_viewport;
+    let scaled_epoch_before = scaled_app.cur_tab().paint_epoch();
+    scaled_app.handle_event(
+        WindowEvent::MouseMove {
+            x: svp.x + 180.0,
+            y: svp.y + 170.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut scaled_win,
+    );
+    scaled_app.tick(&mut scaled_win);
+    scaled_app.render_and_present(&mut scaled_win);
+    assert_eq!(
+        scaled_app.cur_tab().paint_epoch(),
+        scaled_epoch_before,
+        "scaled :hover box-shadow + outline must use localized damage without bumping paint_epoch"
+    );
+    assert_matches_full_repaint_reference(
+        &mut scaled_app,
+        &mut scaled_win,
+        "after transform: scale(3) :hover box-shadow + outline localized repaint",
+    );
 }
 
 #[test]
