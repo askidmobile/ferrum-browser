@@ -25,7 +25,7 @@ impl Compiler {
         for i in exits {
             self.patch(i);
         }
-        (Ident(result), Ident(receiver))
+        (Ident(result.into()), Ident(receiver.into()))
     }
 
     fn chain_segment(&mut self, mut expr: JsExpr, exits: &mut Vec<usize>) -> (JsExpr, JsExpr) {
@@ -39,12 +39,14 @@ impl Compiler {
                 let obj = std::mem::replace(&mut m.object, Undefined);
                 let prop = std::mem::take(&mut m.prop);
                 let optional = m.optional;
+                let pos = m.pos;
                 let (base, receiver) = self.chain_base(obj, optional, exits);
                 (
                     Member(Box::new(MemberExpr {
                         object: base,
                         prop,
                         optional: false,
+                        pos,
                         ic: MemberIc::new(),
                     })),
                     receiver,
@@ -54,10 +56,12 @@ impl Compiler {
                 object,
                 index,
                 optional,
+                pos,
             } => {
                 let obj = std::mem::replace(&mut **object, Undefined);
                 let idx = std::mem::replace(&mut **index, Undefined);
                 let optional = *optional;
+                let pos = *pos;
                 let (base, receiver) = self.chain_base(obj, optional, exits);
                 let index = Box::new(self.capture(idx));
                 (
@@ -65,6 +69,7 @@ impl Compiler {
                         object: Box::new(base),
                         index,
                         optional: false,
+                        pos,
                     },
                     receiver,
                 )
@@ -73,6 +78,7 @@ impl Compiler {
                 let callee = std::mem::replace(&mut call.callee, Undefined);
                 let args = std::mem::take(&mut call.args);
                 let optional = call.optional;
+                let pos = call.pos;
                 let (target, receiver) = self.chain_segment(callee, exits);
                 let target = self.store(target);
                 if optional {
@@ -80,8 +86,8 @@ impl Compiler {
                 }
                 let args = self.args(args.into_vec());
                 let result = self.temp();
-                self.emit(Op::Invoke(result.clone(), target, receiver, args));
-                (Ident(result), Undefined)
+                self.emit(Op::Invoke(result.clone(), target, receiver, args, pos));
+                (Ident(result.into()), Undefined)
             }
             OptionalChain(inner) => {
                 let inner = std::mem::replace(&mut **inner, Undefined);

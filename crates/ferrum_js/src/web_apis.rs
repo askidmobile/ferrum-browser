@@ -725,41 +725,6 @@ fn event_target_stub(rt: &mut JsRuntime, obj: ObjId) {
     rt.set_native_method(obj, "dispatchEvent", |_, _, _| Ok(JsVal::Bool(true)));
 }
 
-fn collection_length(rt: &mut JsRuntime, this: &JsVal) -> u32 {
-    rt.get_prop(this, "length").map(|v| v.to_u32()).unwrap_or(0)
-}
-
-fn collection_item(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
-    let idx = args.first().map(JsVal::to_u32).unwrap_or(0);
-    let len = collection_length(rt, this);
-    if idx >= len {
-        return Ok(JsVal::Null);
-    }
-    rt.get_prop(this, &idx.to_string())
-}
-
-fn collection_named_item(
-    rt: &mut JsRuntime,
-    this: &JsVal,
-    args: &[JsVal],
-    field: &str,
-) -> Result<JsVal, JsVal> {
-    let name = args
-        .first()
-        .map(|v| rt.val_to_string(v))
-        .unwrap_or_default();
-    let len = collection_length(rt, this);
-    for i in 0..len {
-        let item = rt.get_prop(this, &i.to_string())?;
-        if let Ok(v) = rt.get_prop(&item, field)
-            && rt.val_to_string(&v) == name
-        {
-            return Ok(item);
-        }
-    }
-    Ok(JsVal::Null)
-}
-
 fn resolved(rt: &mut JsRuntime, value: JsVal) -> JsVal {
     JsVal::Object(rt.create_promise(PromiseState::Fulfilled(value)))
 }
@@ -780,8 +745,61 @@ fn ua_brands_array(rt: &mut JsRuntime) -> ObjId {
     rt.alloc_array(vec![b1, b2])
 }
 
+pub(crate) fn uadata_realm(rt: &JsRuntime, this: &JsVal) -> Option<u16> {
+    let JsVal::Object(id) = *this else {
+        return None;
+    };
+    let realm = rt.heap.get(id.0)?.realm;
+    (rt.dom_interface_in_realm(realm, "@nav.userAgentData") == Some(id)).then_some(realm)
+}
+
 fn uadata_brand(rt: &JsRuntime, this: &JsVal) -> bool {
-    matches!(this, JsVal::Object(id) if rt.dom_interfaces.get("@nav.userAgentData") == Some(id))
+    uadata_realm(rt, this).is_some()
+}
+
+/// Navigator-owned platform singletons (`Navigator`, `PluginArray`,
+/// `MimeTypeArray`, `Permissions`, ...) registered in their owning realm.
+/// None of them is `[Serializable]` (HTML §2.7.3), so the structured clone
+/// algorithm must reject them with `DataCloneError` even though they expose
+/// no own enumerable properties.
+const NAVIGATOR_PLATFORM_KEYS: [&str; 18] = [
+    "@nav.navigator",
+    "@nav.userAgentData",
+    "@nav.plugins",
+    "@nav.mimeTypes",
+    "@nav.permissions",
+    "@nav.userActivation",
+    "@nav.mediaCapabilities",
+    "@nav.mediaSession",
+    "@nav.connection",
+    "@nav.locks",
+    "@nav.usb",
+    "@nav.geolocation",
+    "@nav.keyboard",
+    "@nav.bluetooth",
+    "@nav.credentials",
+    "@nav.clipboard",
+    "@nav.xr",
+    "@nav.wakeLock",
+];
+
+pub(crate) fn is_navigator_platform_object(rt: &JsRuntime, id: ObjId) -> bool {
+    let Some(obj) = rt.heap.get(id.0) else {
+        return false;
+    };
+    if !matches!(obj.kind, ObjectKind::Ordinary) {
+        return false;
+    }
+    let realm = obj.realm;
+    if NAVIGATOR_PLATFORM_KEYS
+        .iter()
+        .any(|key| rt.dom_interface_in_realm(realm, key) == Some(id))
+    {
+        return true;
+    }
+    rt.realms
+        .indexed_buckets_for(realm, rt.indexed.bucket_handles())
+        .is_some_and(|handles| handles[1] == Some(id) || handles[2] == Some(id))
 }
 
 fn uadata_high_entropy(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
@@ -847,8 +865,46 @@ fn uadata_high_entropy(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Resu
     Ok(JsVal::Object(o))
 }
 
+pub(crate) fn navigator_realm(rt: &JsRuntime, this: &JsVal) -> Option<u16> {
+    let JsVal::Object(id) = *this else {
+        return None;
+    };
+    let realm = rt.heap.get(id.0)?.realm;
+    (rt.dom_interface_in_realm(realm, "@nav.navigator") == Some(id)).then_some(realm)
+}
+
 fn navigator_brand(rt: &JsRuntime, this: &JsVal) -> bool {
-    matches!(this, JsVal::Object(id) if rt.dom_interfaces.get("@nav.navigator") == Some(id))
+    navigator_realm(rt, this).is_some()
+}
+
+fn plugin_array_realm(rt: &JsRuntime, this: &JsVal) -> Option<u16> {
+    let JsVal::Object(id) = *this else {
+        return None;
+    };
+    let realm = rt.heap.get(id.0)?.realm;
+    (rt.dom_interface_in_realm(realm, "@nav.plugins") == Some(id)).then_some(realm)
+}
+
+fn mime_type_array_realm(rt: &JsRuntime, this: &JsVal) -> Option<u16> {
+    let JsVal::Object(id) = *this else {
+        return None;
+    };
+    let realm = rt.heap.get(id.0)?.realm;
+    (rt.dom_interface_in_realm(realm, "@nav.mimeTypes") == Some(id)).then_some(realm)
+}
+
+macro_rules! navigator_slot_getter {
+    ($rt:expr, $proto:expr, $prop:literal, $getter_name:literal, $slot_key:literal) => {
+        native_getter_enum($rt, $proto, $prop, $getter_name, |rt, this, _| {
+            let Some(recv_realm) = navigator_realm(rt, &this) else {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            };
+            match rt.dom_interface_in_realm(recv_realm, $slot_key) {
+                Some(id) => Ok(JsVal::Object(id)),
+                None => Err(rt.throw_str("TypeError: Illegal invocation")),
+            }
+        });
+    };
 }
 
 fn navigator_languages_array(rt: &mut JsRuntime) -> ObjId {
@@ -907,7 +963,12 @@ fn install_navigator(rt: &mut JsRuntime) {
     });
     let nav = rt.alloc_obj(Some(proto), ObjectKind::Ordinary);
     rt.dom_interfaces.insert("@nav.navigator", nav);
-    rt.set_prop_raw(nav, "userAgent", JsVal::str(&rt.http_client.user_agent.clone()));
+    native_getter_enum(rt, proto, "userAgent", "get userAgent", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(JsVal::str(&rt.http_client.user_agent.clone()))
+    });
     native_getter_enum(rt, proto, "language", "get language", |rt, this, _| {
         if !navigator_brand(rt, &this) {
             return Err(rt.throw_str("TypeError: Illegal invocation"));
@@ -915,33 +976,170 @@ fn install_navigator(rt: &mut JsRuntime) {
         Ok(JsVal::str(rt.default_locale()))
     });
     native_getter_enum(rt, proto, "languages", "get languages", |rt, this, _| {
+        let Some(recv_realm) = navigator_realm(rt, &this) else {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        };
+        let arr = rt.with_realm(recv_realm, navigator_languages_array);
+        Ok(JsVal::Object(arr))
+    });
+    native_getter_enum(rt, proto, "platform", "get platform", |rt, this, _| {
         if !navigator_brand(rt, &this) {
             return Err(rt.throw_str("TypeError: Illegal invocation"));
         }
-        Ok(JsVal::Object(navigator_languages_array(rt)))
+        Ok(JsVal::str("Win32"))
     });
-    rt.set_prop_raw(nav, "platform", JsVal::str("Win32"));
-    rt.set_prop_raw(nav, "vendor", JsVal::str(""));
-    rt.set_prop_raw(nav, "vendorSub", JsVal::str(""));
-    rt.set_prop_raw(nav, "appName", JsVal::str("Netscape"));
-    rt.set_prop_raw(nav, "appVersion", JsVal::str(rt.http_client.user_agent.strip_prefix("Mozilla/").unwrap_or(&rt.http_client.user_agent)));
-    rt.set_prop_raw(nav, "product", JsVal::str("Gecko"));
-    rt.set_prop_raw(nav, "maxTouchPoints", JsVal::Number(0.0));
-    rt.set_prop_raw(nav, "deviceMemory", JsVal::Number(32.0));
-    rt.set_prop_raw(nav, "hardwareConcurrency", JsVal::Number(std::thread::available_parallelism().map_or(1,usize::from).min(16) as f64));
-    rt.set_prop_raw(nav, "cookieEnabled", JsVal::Bool(true));
-    rt.set_prop_raw(nav, "onLine", JsVal::Bool(true));
-    rt.set_prop_raw(nav, "appCodeName", JsVal::str("Mozilla"));
-    rt.set_prop_raw(nav, "productSub", JsVal::str("20030107"));
+    native_getter_enum(rt, proto, "vendor", "get vendor", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(JsVal::str(""))
+    });
+    native_getter_enum(rt, proto, "vendorSub", "get vendorSub", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(JsVal::str(""))
+    });
+    native_getter_enum(rt, proto, "appName", "get appName", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(JsVal::str("Netscape"))
+    });
+    native_getter_enum(rt, proto, "appVersion", "get appVersion", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        let ver = rt
+            .http_client
+            .user_agent
+            .strip_prefix("Mozilla/")
+            .unwrap_or(&rt.http_client.user_agent)
+            .to_owned();
+        Ok(JsVal::str(&ver))
+    });
+    native_getter_enum(rt, proto, "product", "get product", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(JsVal::str("Gecko"))
+    });
+    native_getter_enum(
+        rt,
+        proto,
+        "maxTouchPoints",
+        "get maxTouchPoints",
+        |rt, this, _| {
+            if !navigator_brand(rt, &this) {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            Ok(JsVal::Number(0.0))
+        },
+    );
+    // Device Memory: `[SecureContext]` on both Navigator and WorkerNavigator.
+    let secure = crate::webcrypto::is_secure_context(rt);
+    let window = !rt.workers.dedicated();
+    if secure {
+        native_getter_enum(
+            rt,
+            proto,
+            "deviceMemory",
+            "get deviceMemory",
+            |rt, this, _| {
+                if !navigator_brand(rt, &this) {
+                    return Err(rt.throw_str("TypeError: Illegal invocation"));
+                }
+                Ok(JsVal::Number(32.0))
+            },
+        );
+    }
+    native_getter_enum(
+        rt,
+        proto,
+        "hardwareConcurrency",
+        "get hardwareConcurrency",
+        |rt, this, _| {
+            if !navigator_brand(rt, &this) {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            let cores = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(16) as f64;
+            Ok(JsVal::Number(cores))
+        },
+    );
+    native_getter_enum(
+        rt,
+        proto,
+        "cookieEnabled",
+        "get cookieEnabled",
+        |rt, this, _| {
+            if !navigator_brand(rt, &this) {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            Ok(JsVal::Bool(true))
+        },
+    );
+    native_getter_enum(rt, proto, "onLine", "get onLine", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(JsVal::Bool(true))
+    });
+    native_getter_enum(
+        rt,
+        proto,
+        "appCodeName",
+        "get appCodeName",
+        |rt, this, _| {
+            if !navigator_brand(rt, &this) {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            Ok(JsVal::str("Mozilla"))
+        },
+    );
+    native_getter_enum(rt, proto, "productSub", "get productSub", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(JsVal::str("20030107"))
+    });
     native_getter_enum(rt, proto, "webdriver", "get webdriver", |rt, this, _| {
         if !navigator_brand(rt, &this) {
             return Err(rt.throw_str("TypeError: Illegal invocation"));
         }
         Ok(JsVal::Bool(false))
     });
-    rt.set_prop_raw(nav, "doNotTrack", JsVal::Null);
-    rt.set_prop_raw(nav, "pdfViewerEnabled", JsVal::Bool(false));
-    rt.set_prop_raw(nav, "globalPrivacyControl", JsVal::Bool(false));
+    native_getter_enum(rt, proto, "doNotTrack", "get doNotTrack", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(JsVal::Null)
+    });
+    native_getter_enum(
+        rt,
+        proto,
+        "pdfViewerEnabled",
+        "get pdfViewerEnabled",
+        |rt, this, _| {
+            if !navigator_brand(rt, &this) {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            Ok(JsVal::Bool(false))
+        },
+    );
+    native_getter_enum(
+        rt,
+        proto,
+        "globalPrivacyControl",
+        "get globalPrivacyControl",
+        |rt, this, _| {
+            if !navigator_brand(rt, &this) {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            Ok(JsVal::Bool(false))
+        },
+    );
     if crate::webcrypto::is_secure_context(rt) {
         let (_, uad_proto) = crate::channels::interface(
             rt,
@@ -961,10 +1159,10 @@ fn install_navigator(rt: &mut JsRuntime) {
         }
         rt.dom_interfaces.insert("@nav.uaBrands", brands);
         native_getter_enum(rt, uad_proto, "brands", "get brands", |rt, this, _| {
-            if !uadata_brand(rt, &this) {
+            let Some(recv_realm) = uadata_realm(rt, &this) else {
                 return Err(rt.throw_str("TypeError: Illegal invocation"));
-            }
-            match rt.dom_interfaces.get("@nav.uaBrands").copied() {
+            };
+            match rt.dom_interface_in_realm(recv_realm, "@nav.uaBrands") {
                 Some(id) => Ok(JsVal::Object(id)),
                 None => Err(rt.throw_str("TypeError: Illegal invocation")),
             }
@@ -999,51 +1197,108 @@ fn install_navigator(rt: &mut JsRuntime) {
             Ok(JsVal::Object(o))
         });
         idl::finish(rt, "NavigatorUAData", None, 0, "getHighEntropyValues", "");
-        native_getter_enum(
-            rt,
-            proto,
-            "userAgentData",
-            "get userAgentData",
-            |rt, this, _| {
-                if !navigator_brand(rt, &this) {
-                    return Err(rt.throw_str("TypeError: Illegal invocation"));
-                }
-                match rt.dom_interfaces.get("@nav.userAgentData").copied() {
-                    Some(id) => Ok(JsVal::Object(id)),
-                    None => Err(rt.throw_str("TypeError: Illegal invocation")),
-                }
-            },
-        );
+        navigator_slot_getter!(rt, proto, "userAgentData", "get userAgentData", "@nav.userAgentData");
     }
-    let mime_arr = rt.alloc_plain_obj();
-    rt.set_prop_raw(mime_arr, "length", JsVal::Number(0.0));
-    rt.set_native_method(mime_arr, "item", |rt, this, args| collection_item(rt, &this, args));
-    rt.set_native_method(mime_arr, "namedItem", |rt, this, args| collection_named_item(rt, &this, args, "type"));
-    rt.dom_interfaces.insert("@nav.mimeTypes", mime_arr);
-    native_getter_enum(rt, proto, "mimeTypes", "get mimeTypes", |rt, this, _| {
-        if !navigator_brand(rt, &this) {
-            return Err(rt.throw_str("TypeError: Illegal invocation"));
+    if !rt.workers.dedicated() {
+        for empty_iface in ["Plugin", "MimeType"] {
+            crate::channels::interface(
+                rt,
+                empty_iface,
+                |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor")),
+                false,
+            );
+            idl::finish(rt, empty_iface, None, 0, "", "");
         }
-        match rt.dom_interfaces.get("@nav.mimeTypes").copied() {
-            Some(id) => Ok(JsVal::Object(id)),
-            None => Err(rt.throw_str("TypeError: Illegal invocation")),
-        }
-    });
-    let plug_arr = rt.alloc_plain_obj();
-    rt.set_prop_raw(plug_arr, "length", JsVal::Number(0.0));
-    rt.set_native_method(plug_arr, "item", |rt, this, args| collection_item(rt, &this, args));
-    rt.set_native_method(plug_arr, "namedItem", |rt, this, args| collection_named_item(rt, &this, args, "name"));
-    rt.set_native_method(plug_arr, "refresh", |_, _, _| Ok(JsVal::Undefined));
-    rt.dom_interfaces.insert("@nav.plugins", plug_arr);
-    native_getter_enum(rt, proto, "plugins", "get plugins", |rt, this, _| {
-        if !navigator_brand(rt, &this) {
-            return Err(rt.throw_str("TypeError: Illegal invocation"));
-        }
-        match rt.dom_interfaces.get("@nav.plugins").copied() {
-            Some(id) => Ok(JsVal::Object(id)),
-            None => Err(rt.throw_str("TypeError: Illegal invocation")),
-        }
-    });
+        let (_, mime_proto) = crate::channels::interface(
+            rt,
+            "MimeTypeArray",
+            |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor")),
+            false,
+        );
+        native_getter_enum(rt, mime_proto, "length", "get length", |rt, this, _| {
+            if mime_type_array_realm(rt, &this).is_none() {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            Ok(JsVal::Number(0.0))
+        });
+        rt.set_native_method(mime_proto, "item", |rt, this, args| {
+            if mime_type_array_realm(rt, &this).is_none() {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            let Some(arg0) = args.first() else {
+                return Err(rt.throw_str(
+                    "TypeError: Failed to execute 'item' on 'MimeTypeArray': 1 argument required, but only 0 present.",
+                ));
+            };
+            let _ = rt.number_checked(arg0)?;
+            Ok(JsVal::Null)
+        });
+        rt.set_native_method(mime_proto, "namedItem", |rt, this, args| {
+            if mime_type_array_realm(rt, &this).is_none() {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            let Some(arg0) = args.first() else {
+                return Err(rt.throw_str(
+                    "TypeError: Failed to execute 'namedItem' on 'MimeTypeArray': 1 argument required, but only 0 present.",
+                ));
+            };
+            let _ = rt.checked_text(arg0)?;
+            Ok(JsVal::Null)
+        });
+        rt.set_hidden(mime_proto, "@@iterator", JsVal::Object(rt.array_values));
+        idl::finish(rt, "MimeTypeArray", None, 0, "item namedItem", "");
+        let mime_arr = rt.alloc_obj(Some(mime_proto), ObjectKind::Ordinary);
+        rt.dom_interfaces.insert("@nav.mimeTypes", mime_arr);
+        navigator_slot_getter!(rt, proto, "mimeTypes", "get mimeTypes", "@nav.mimeTypes");
+
+        let (_, plug_proto) = crate::channels::interface(
+            rt,
+            "PluginArray",
+            |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor")),
+            false,
+        );
+        native_getter_enum(rt, plug_proto, "length", "get length", |rt, this, _| {
+            if plugin_array_realm(rt, &this).is_none() {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            Ok(JsVal::Number(0.0))
+        });
+        rt.set_native_method(plug_proto, "item", |rt, this, args| {
+            if plugin_array_realm(rt, &this).is_none() {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            let Some(arg0) = args.first() else {
+                return Err(rt.throw_str(
+                    "TypeError: Failed to execute 'item' on 'PluginArray': 1 argument required, but only 0 present.",
+                ));
+            };
+            let _ = rt.number_checked(arg0)?;
+            Ok(JsVal::Null)
+        });
+        rt.set_native_method(plug_proto, "namedItem", |rt, this, args| {
+            if plugin_array_realm(rt, &this).is_none() {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            let Some(arg0) = args.first() else {
+                return Err(rt.throw_str(
+                    "TypeError: Failed to execute 'namedItem' on 'PluginArray': 1 argument required, but only 0 present.",
+                ));
+            };
+            let _ = rt.checked_text(arg0)?;
+            Ok(JsVal::Null)
+        });
+        rt.set_native_method(plug_proto, "refresh", |rt, this, _| {
+            if plugin_array_realm(rt, &this).is_none() {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            Ok(JsVal::Undefined)
+        });
+        rt.set_hidden(plug_proto, "@@iterator", JsVal::Object(rt.array_values));
+        idl::finish(rt, "PluginArray", None, 0, "item namedItem", "");
+        let plug_arr = rt.alloc_obj(Some(plug_proto), ObjectKind::Ordinary);
+        rt.dom_interfaces.insert("@nav.plugins", plug_arr);
+        navigator_slot_getter!(rt, proto, "plugins", "get plugins", "@nav.plugins");
+    }
     let conn = rt.alloc_plain_obj();
     rt.set_prop_raw(conn, "effectiveType", JsVal::str("4g"));
     rt.set_prop_raw(conn, "rtt", JsVal::Number(100.0));
@@ -1051,11 +1306,45 @@ fn install_navigator(rt: &mut JsRuntime) {
     rt.set_prop_raw(conn, "saveData", JsVal::Bool(false));
     rt.set_prop_raw(conn, "type", JsVal::str("wifi"));
     event_target_stub(rt, conn);
-    rt.set_prop_raw(nav, "connection", JsVal::Object(conn));
+    rt.dom_interfaces.insert("@nav.connection", conn);
+    navigator_slot_getter!(rt, proto, "connection", "get connection", "@nav.connection");
     media_session::install_media_capabilities(rt, proto);
     if !rt.workers.dedicated() {
         media_session::install_media_session(rt, proto);
     }
+    navigator_slot_getter!(rt, proto, "permissions", "get permissions", "@nav.permissions");
+    // Web Locks and WebUSB are `[SecureContext]` (Window + Worker).
+    if secure {
+        install_navigator_secure_members(rt, proto);
+    }
+    // `[Exposed=Window]` only.
+    if window {
+        install_navigator_window_members(rt, proto, secure);
+        rt.set_native_method(proto, "sendBeacon", |rt, this, args| {
+            if !navigator_brand(rt, &this) {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            crate::requests::beacon(rt, this, args)
+        });
+        rt.set_native_method(proto, "javaEnabled", |rt, this, _| {
+            if !navigator_brand(rt, &this) {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            Ok(JsVal::Bool(false))
+        });
+        crate::fullscreen::activation(rt, proto);
+        idl::finish(rt, class, None, 0, "sendBeacon vibrate", "");
+    } else {
+        idl::finish(rt, class, None, 0, "", "");
+    }
+    rt.set_global("navigator", JsVal::Object(nav));
+    if window {
+        rt.set_global("clientInformation", JsVal::Object(nav));
+    }
+}
+
+/// `[SecureContext]` members shared by `Navigator` and `WorkerNavigator`.
+fn install_navigator_secure_members(rt: &mut JsRuntime, proto: ObjId) {
     let locks = rt.alloc_plain_obj();
     rt.set_native_method(locks, "request", |rt, _, args| {
         let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
@@ -1078,48 +1367,67 @@ fn install_navigator(rt: &mut JsRuntime) {
         rt.set_prop_raw(o, "pending", JsVal::Object(pending));
         Ok(resolved(rt, JsVal::Object(o)))
     });
-    rt.set_prop_raw(nav, "locks", JsVal::Object(locks));
+    rt.dom_interfaces.insert("@nav.locks", locks);
+    navigator_slot_getter!(rt, proto, "locks", "get locks", "@nav.locks");
+    let usb = rt.alloc_plain_obj();
+    rt.set_native_method(usb, "getDevices", |rt, _, _| { let arr = rt.alloc_array(vec![]); Ok(resolved(rt, JsVal::Object(arr))) });
+    rt.dom_interfaces.insert("@nav.usb", usb);
+    navigator_slot_getter!(rt, proto, "usb", "get usb", "@nav.usb");
+}
+
+/// `[Exposed=Window]` members; those also marked `[SecureContext]` are only
+/// installed in secure contexts.
+fn install_navigator_window_members(rt: &mut JsRuntime, proto: ObjId, secure: bool) {
+    let geo = rt.alloc_plain_obj();
+    rt.set_native_method(geo, "getCurrentPosition", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(geo, "watchPosition", |_, _, _| Ok(JsVal::Number(0.0)));
+    rt.set_native_method(geo, "clearWatch", |_, _, _| Ok(JsVal::Undefined));
+    rt.dom_interfaces.insert("@nav.geolocation", geo);
+    navigator_slot_getter!(rt, proto, "geolocation", "get geolocation", "@nav.geolocation");
+    rt.set_native_method(proto, "vibrate", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(JsVal::Bool(false))
+    });
+    rt.set_native_method(proto, "getGamepads", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(JsVal::Object(rt.alloc_array(vec![])))
+    });
+    if !secure {
+        return;
+    }
     let keyboard = rt.alloc_plain_obj();
     rt.set_native_method(keyboard, "getLayoutMap", |rt, _, _| { let obj = rt.alloc_plain_obj(); Ok(resolved(rt, JsVal::Object(obj))) });
     rt.set_native_method(keyboard, "lock", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
     rt.set_native_method(keyboard, "unlock", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_prop_raw(nav, "keyboard", JsVal::Object(keyboard));
+    rt.dom_interfaces.insert("@nav.keyboard", keyboard);
+    navigator_slot_getter!(rt, proto, "keyboard", "get keyboard", "@nav.keyboard");
     let bluetooth = rt.alloc_plain_obj();
     rt.set_native_method(bluetooth, "getAvailability", |rt, _, _| Ok(resolved(rt, JsVal::Bool(false))));
     rt.set_native_method(bluetooth, "requestDevice", |rt, _, _| { let obj = rt.alloc_plain_obj(); Ok(resolved(rt, JsVal::Object(obj))) });
-    rt.set_prop_raw(nav, "bluetooth", JsVal::Object(bluetooth));
+    rt.dom_interfaces.insert("@nav.bluetooth", bluetooth);
+    navigator_slot_getter!(rt, proto, "bluetooth", "get bluetooth", "@nav.bluetooth");
     let creds = rt.alloc_plain_obj();
     rt.set_native_method(creds, "get", |rt, _, _| Ok(resolved(rt, JsVal::Null)));
     rt.set_native_method(creds, "store", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
     rt.set_native_method(creds, "create", |rt, _, _| Ok(resolved(rt, JsVal::Null)));
     rt.set_native_method(creds, "preventSilentAccess", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
-    rt.set_prop_raw(nav, "credentials", JsVal::Object(creds));
-    native_getter_enum(rt, proto, "permissions", "get permissions", |rt, this, _| {
-        if !navigator_brand(rt, &this) {
-            return Err(rt.throw_str("TypeError: Illegal invocation"));
-        }
-        match rt.dom_interfaces.get("@nav.permissions").copied() {
-            Some(id) => Ok(JsVal::Object(id)),
-            None => Err(rt.throw_str("TypeError: Illegal invocation")),
-        }
-    });
+    rt.dom_interfaces.insert("@nav.credentials", creds);
+    navigator_slot_getter!(rt, proto, "credentials", "get credentials", "@nav.credentials");
     let clipboard = rt.alloc_plain_obj();
     rt.set_native_method(clipboard, "readText", |rt, _, _| Ok(resolved(rt, JsVal::str(""))));
     rt.set_native_method(clipboard, "writeText", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
     rt.set_native_method(clipboard, "read", |rt, _, _| { let arr = rt.alloc_array(vec![]); Ok(resolved(rt, JsVal::Object(arr))) });
     rt.set_native_method(clipboard, "write", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
-    rt.set_prop_raw(nav, "clipboard", JsVal::Object(clipboard));
-    let geo = rt.alloc_plain_obj();
-    rt.set_native_method(geo, "getCurrentPosition", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(geo, "watchPosition", |_, _, _| Ok(JsVal::Number(0.0)));
-    rt.set_native_method(geo, "clearWatch", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_prop_raw(nav, "geolocation", JsVal::Object(geo));
-    let usb = rt.alloc_plain_obj();
-    rt.set_native_method(usb, "getDevices", |rt, _, _| { let arr = rt.alloc_array(vec![]); Ok(resolved(rt, JsVal::Object(arr))) });
-    rt.set_prop_raw(nav, "usb", JsVal::Object(usb));
+    rt.dom_interfaces.insert("@nav.clipboard", clipboard);
+    navigator_slot_getter!(rt, proto, "clipboard", "get clipboard", "@nav.clipboard");
     let xr = rt.alloc_plain_obj();
     rt.set_native_method(xr, "isSessionSupported", |rt, _, _| Ok(resolved(rt, JsVal::Bool(false))));
-    rt.set_prop_raw(nav, "xr", JsVal::Object(xr));
+    rt.dom_interfaces.insert("@nav.xr", xr);
+    navigator_slot_getter!(rt, proto, "xr", "get xr", "@nav.xr");
     let wake = rt.alloc_plain_obj();
     rt.set_native_method(wake, "request", |rt, _, _| {
         let lock = rt.alloc_plain_obj();
@@ -1127,12 +1435,26 @@ fn install_navigator(rt: &mut JsRuntime) {
         rt.set_prop_raw(lock, "release", JsVal::Object(f));
         Ok(resolved(rt, JsVal::Object(lock)))
     });
-    rt.set_prop_raw(nav, "wakeLock", JsVal::Object(wake));
-    rt.set_native_method(nav, "share", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
-    rt.set_native_method(nav, "canShare", |_, _, _| Ok(JsVal::Bool(false)));
-    rt.set_native_method(nav, "vibrate", |_, _, _| Ok(JsVal::Bool(false)));
-    rt.set_native_method(nav, "getGamepads", |rt, _, _| Ok(JsVal::Object(rt.alloc_array(vec![]))));
-    rt.set_native_method(nav, "getBattery", |rt, _, _| {
+    rt.dom_interfaces.insert("@nav.wakeLock", wake);
+    navigator_slot_getter!(rt, proto, "wakeLock", "get wakeLock", "@nav.wakeLock");
+    rt.set_native_method(proto, "share", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            let err = rt.throw_str("TypeError: Illegal invocation");
+            return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
+        }
+        Ok(resolved(rt, JsVal::Undefined))
+    });
+    rt.set_native_method(proto, "canShare", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(JsVal::Bool(false))
+    });
+    rt.set_native_method(proto, "getBattery", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            let err = rt.throw_str("TypeError: Illegal invocation");
+            return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
+        }
         let b = rt.alloc_plain_obj();
         rt.set_prop_raw(b, "charging", JsVal::Bool(true));
         rt.set_prop_raw(b, "chargingTime", JsVal::Number(0.0));
@@ -1141,16 +1463,6 @@ fn install_navigator(rt: &mut JsRuntime) {
         event_target_stub(rt, b);
         Ok(resolved(rt, JsVal::Object(b)))
     });
-    if !rt.workers.dedicated() {
-        rt.set_native_method(proto, "sendBeacon", crate::requests::beacon);
-        rt.set_native_method(proto, "javaEnabled", |_,_,_| Ok(JsVal::Bool(false)));
-        crate::fullscreen::activation(rt,nav);
-    }
-    idl::finish(rt, class, None, 0, "sendBeacon", "");
-    rt.set_global("navigator", JsVal::Object(nav));
-    if !rt.workers.dedicated() {
-        rt.set_global("clientInformation", JsVal::Object(nav));
-    }
 }
 
 fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {

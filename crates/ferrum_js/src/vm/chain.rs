@@ -56,6 +56,7 @@ impl JsRuntime {
                 (self.eval_expr(base, env, this)?, JsVal::Undefined)
             }
             JsExpr::Ident(name) => {
+                self.set_frame_pos(name.pos);
                 let mut base_obj = None;
                 let value = self.lookup_receiver(env, name, &mut base_obj, false)?;
                 (value, base_obj.map_or(JsVal::Undefined, JsVal::Object))
@@ -79,6 +80,7 @@ impl JsRuntime {
                     if m.optional && val.is_nullish() {
                         return Ok(None);
                     }
+                    self.set_frame_pos(m.pos);
                     if m.prop.starts_with('#') {
                         let next = self.private_get(env, &m.prop, &val)?;
                         receiver = val;
@@ -96,12 +98,16 @@ impl JsRuntime {
                     val = next;
                 }
                 JsExpr::Index {
-                    index, optional, ..
+                    index,
+                    optional,
+                    pos,
+                    ..
                 } => {
                     if *optional && val.is_nullish() {
                         return Ok(None);
                     }
                     let idx_val = self.eval_expr(index, env, this)?;
+                    self.set_frame_pos(*pos);
                     if val.is_nullish() && delete && is_last {
                         return Err(self.throw_str("TypeError: Cannot convert undefined or null to object"));
                     }
@@ -121,6 +127,7 @@ impl JsRuntime {
                         return Ok(None);
                     }
                     let arg_vals = self.eval_arg_list(&call.args, env, this)?;
+                    self.set_frame_pos(call.pos);
                     let JsVal::Object(id) = val else {
                         self.recycle_args(arg_vals);
                         return Err(self.throw_str("TypeError: not a function"));

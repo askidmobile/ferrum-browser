@@ -270,11 +270,196 @@ pub enum ClassElement {
     StaticBlock(Vec<JsStmt>),
 }
 
+/// Sentinel byte offset meaning an AST node is compiler-synthesized (no source location).
+pub const NO_POS: u32 = u32::MAX;
+
+/// Shared script/module/eval source metadata across a parsed program and all nested closures.
+/// Keeps a single `Arc<str>` for source text, lazy URL binding (`OnceLock`) so background
+/// pre-parsed scripts inherit the document/script URL on handoff in O(1), and a lazy line-start
+/// table computed only when an `Error` stack trace actually queries `:line:column`.
+///
+/// A `//# sourceURL=` pragma is recorded by the lexer from real comments only and bound via
+/// [`ScriptOrigin::set_pragma_url`] once parsing completes; it takes priority over the
+/// explicit/default URL.
+struct LineTable {
+    all_ascii: bool,
+    starts: Box<[u32]>,
+    utf16_ckpts: Box<[(u32, u32)]>,
+}
+
+pub struct ScriptOrigin {
+    pub text: Arc<str>,
+    pub url: std::sync::OnceLock<Arc<str>>,
+    pragma: std::sync::OnceLock<Arc<str>>,
+    pub url_parent: Option<Arc<ScriptOrigin>>,
+    parent_byte_offset: u32,
+    resolved_base: std::sync::OnceLock<(u32, u32)>,
+    line_table: std::sync::OnceLock<LineTable>,
+}
+
+impl ScriptOrigin {
+    pub fn new(text: Arc<str>, explicit_url: Option<&str>) -> Arc<Self> {
+        let url_lock = std::sync::OnceLock::new();
+        if let Some(u) = explicit_url.filter(|s| !s.is_empty()) {
+            let _ = url_lock.set(Arc::from(u));
+        }
+        Arc::new(Self {
+            text,
+            url: url_lock,
+            pragma: std::sync::OnceLock::new(),
+            url_parent: None,
+            parent_byte_offset: 0,
+            resolved_base: std::sync::OnceLock::new(),
+            line_table: std::sync::OnceLock::new(),
+        })
+    }
+
+    pub fn new_subslice(
+        text: Arc<str>,
+        parent: Arc<ScriptOrigin>,
+        parent_byte_offset: u32,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            text,
+            url: std::sync::OnceLock::new(),
+            pragma: std::sync::OnceLock::new(),
+            url_parent: Some(parent),
+            parent_byte_offset,
+            resolved_base: std::sync::OnceLock::new(),
+            line_table: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Binds a lexer-recorded `sourceURL` pragma (bounded, control characters removed).
+    pub fn set_pragma_url(&self, raw: &str) {
+        if self.url_parent.is_some() {
+            return;
+        }
+        let url: String = raw.chars().filter(|c| !c.is_control()).take(512).collect();
+        if !url.is_empty() {
+            let _ = self.pragma.set(Arc::from(url));
+        }
+    }
+
+    #[inline]
+    pub fn set_default_url(&self, default_url: &str) {
+        if !default_url.is_empty() && self.url.get().is_none() && self.url_parent.is_none() {
+            let _ = self.url.set(Arc::from(default_url));
+        }
+    }
+
+    #[inline]
+    pub fn resolved_url(&self) -> Option<&str> {
+        if let Some(u) = self.pragma.get().or_else(|| self.url.get()) {
+            return Some(u.as_ref());
+        }
+        self.url_parent.as_deref().and_then(Self::resolved_url)
+    }
+
+    /// Computes 1-based `(line, utf16_column)` for a UTF-8 byte offset in `self.text`,
+    /// recognizing all ECMAScript `LineTerminator`s (`\n`, `\r`, `\r\n`, `U+2028`, `U+2029`)
+    /// and lazily resolving parent template-interpolation offsets only when queried.
+    pub fn line_col(&self, byte_pos: u32) -> (u32, u32) {
+        let text = &*self.text;
+        let mut pos = if byte_pos == NO_POS {
+            0
+        } else {
+            (byte_pos as usize).min(text.len())
+        };
+        while pos > 0 && !text.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        let table = self.line_table.get_or_init(|| {
+            let bytes = text.as_bytes();
+            let mut starts = Vec::with_capacity(64);
+            starts.push(0u32);
+            let mut utf16_ckpts = Vec::new();
+            let mut all_ascii = true;
+            let mut line_non_ascii = false;
+            let mut line_utf16 = 0u32;
+            let mut last_ckpt = 0usize;
+            for (idx, ch) in text.char_indices() {
+                if ch == '\r' && bytes.get(idx + 1) == Some(&b'\n') {
+                    continue;
+                }
+                if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                    let next = idx + ch.len_utf8();
+                    starts.push(next as u32);
+                    line_non_ascii = false;
+                    line_utf16 = 0;
+                    last_ckpt = next;
+                    continue;
+                }
+                if !ch.is_ascii() {
+                    all_ascii = false;
+                    line_non_ascii = true;
+                }
+                line_utf16 += ch.len_utf16() as u32;
+                let after = idx + ch.len_utf8();
+                if line_non_ascii && after - last_ckpt >= 4096 {
+                    utf16_ckpts.push((after as u32, line_utf16));
+                    last_ckpt = after;
+                }
+            }
+            LineTable {
+                all_ascii,
+                starts: starts.into_boxed_slice(),
+                utf16_ckpts: utf16_ckpts.into_boxed_slice(),
+            }
+        });
+        let line_idx = table
+            .starts
+            .partition_point(|&s| (s as usize) <= pos)
+            .saturating_sub(1);
+        let line_start = table.starts[line_idx] as usize;
+        let raw_col = if table.all_ascii {
+            (pos - line_start) as u32 + 1
+        } else {
+            let ckpt_idx = table
+                .utf16_ckpts
+                .partition_point(|&(b, _)| (b as usize) <= pos);
+            let (scan_from, base_utf16) = ckpt_idx
+                .checked_sub(1)
+                .map(|i| table.utf16_ckpts[i])
+                .filter(|&(b, _)| (b as usize) >= line_start)
+                .map_or((line_start, 0u32), |(b, u)| (b as usize, u));
+            let tail = &text[scan_from..pos];
+            let tail_utf16 = if tail.is_ascii() {
+                tail.len() as u32
+            } else {
+                crate::value::JsString::utf16_len_str(tail) as u32
+            };
+            base_utf16 + tail_utf16 + 1
+        };
+        let (line_offset, col_offset) = *self.resolved_base.get_or_init(|| {
+            if let Some(parent) = &self.url_parent {
+                let (pl, pc) = parent.line_col(self.parent_byte_offset);
+                (pl.saturating_sub(1), pc.saturating_sub(1))
+            } else {
+                (0, 0)
+            }
+        });
+        let line = (line_idx as u32 + 1).saturating_add(line_offset);
+        let col = if line_idx == 0 {
+            raw_col.saturating_add(col_offset)
+        } else {
+            raw_col
+        };
+        (line, col)
+    }
+}
+
+impl std::fmt::Debug for ScriptOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ScriptOrigin({:?})", self.resolved_url())
+    }
+}
+
 /// Functions share the original source, even across nested declarations.
 /// Keeping spans avoids copying whole subtrees of source for every closure.
 #[derive(Clone)]
 pub struct FunctionSource {
-    pub text: Arc<str>,
+    pub origin: Arc<ScriptOrigin>,
     /// Conservative lexical test performed once at parse time.
     pub needs_arguments: bool,
     pub needs_target: bool,
@@ -284,7 +469,7 @@ pub struct FunctionSource {
 }
 impl FunctionSource {
     pub fn as_str(&self) -> &str {
-        &self.text[self.start as usize..self.end as usize]
+        &self.origin.text[self.start as usize..self.end as usize]
     }
 }
 impl std::fmt::Debug for FunctionSource {
@@ -544,11 +729,132 @@ pub struct TemplateParts {
     pub raw: Vec<String>,
 }
 
+/// Compact identifier reference carrying its UTF-8 byte offset (`pos`) in 24 bytes
+/// (identical inline footprint to `String`, preserving `size_of::<JsExpr>() <= 32`).
+#[derive(Clone)]
+pub struct IdentExpr {
+    pub name: Box<str>,
+    pub pos: u32,
+}
+
+impl IdentExpr {
+    #[inline]
+    pub fn new(name: impl Into<Box<str>>, pos: u32) -> Self {
+        Self {
+            name: name.into(),
+            pos,
+        }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+}
+
+impl std::ops::Deref for IdentExpr {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
+impl AsRef<str> for IdentExpr {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.name
+    }
+}
+
+impl std::borrow::Borrow<str> for IdentExpr {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.name
+    }
+}
+
+impl PartialEq for IdentExpr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+impl Eq for IdentExpr {}
+
+impl PartialEq<str> for IdentExpr {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        &*self.name == other
+    }
+}
+
+impl PartialEq<&str> for IdentExpr {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        &*self.name == *other
+    }
+}
+
+impl PartialEq<String> for IdentExpr {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        &*self.name == other.as_str()
+    }
+}
+
+impl PartialEq<IdentExpr> for str {
+    #[inline]
+    fn eq(&self, other: &IdentExpr) -> bool {
+        self == &*other.name
+    }
+}
+
+impl PartialEq<IdentExpr> for &str {
+    #[inline]
+    fn eq(&self, other: &IdentExpr) -> bool {
+        *self == &*other.name
+    }
+}
+
+impl From<String> for IdentExpr {
+    #[inline]
+    fn from(s: String) -> Self {
+        Self {
+            name: s.into_boxed_str(),
+            pos: NO_POS,
+        }
+    }
+}
+
+impl From<&str> for IdentExpr {
+    #[inline]
+    fn from(s: &str) -> Self {
+        Self {
+            name: s.into(),
+            pos: NO_POS,
+        }
+    }
+}
+
+impl std::fmt::Display for IdentExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+impl std::fmt::Debug for IdentExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}@{}", self.name, self.pos)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MemberExpr {
     pub object: JsExpr,
     pub prop: String,
     pub optional: bool,
+    pub pos: u32,
     pub ic: MemberIc,
 }
 
@@ -557,12 +863,14 @@ pub struct CallExpr {
     pub callee: JsExpr,
     pub args: Box<[ArrayElem]>,
     pub optional: bool,
+    pub pos: u32,
 }
 
 #[derive(Debug, Clone)]
 pub struct NewExpr {
     pub callee: JsExpr,
     pub args: Box<[ArrayElem]>,
+    pub pos: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -576,6 +884,7 @@ pub struct TaggedTemplateExpr {
     pub tag: JsExpr,
     pub parts: Arc<TemplateParts>,
     pub exprs: Box<[JsExpr]>,
+    pub pos: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -591,7 +900,7 @@ pub enum JsExpr {
     NewTarget,
     Super,
     PrivateIn(Box<(String, JsExpr)>),
-    Ident(String),
+    Ident(IdentExpr),
     Template(Box<TemplateExpr>),
     TaggedTemplate(Box<TaggedTemplateExpr>),
     Array(Vec<ArrayElem>),
@@ -603,6 +912,7 @@ pub enum JsExpr {
         object: Box<JsExpr>,
         index: Box<JsExpr>,
         optional: bool,
+        pos: u32,
     },
     Call(Box<CallExpr>),
     New(Box<NewExpr>),
@@ -621,6 +931,7 @@ pub enum JsExpr {
     Assign {
         op: JsAssignOp,
         infer_name: bool,
+        pos: u32,
         target: Box<JsExpr>,
         value: Box<JsExpr>,
     },
