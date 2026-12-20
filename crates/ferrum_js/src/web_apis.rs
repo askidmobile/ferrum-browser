@@ -184,7 +184,7 @@ fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str, replac
         Some(JsVal::Number(n)) => n as u16,
         _ => 0,
     };
-    if realm != 0 && !crate::realms::sandbox_allows_chain(rt, realm, "allow-popups") {
+    if !crate::realms::sandbox_allows_popup(rt, realm) {
         return;
     }
     let base_str = match rt.get_hidden(loc_id, "@@opened_base") {
@@ -762,7 +762,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
 
     // `_blank` or unmatched named auxiliary browsing context: opens a new tab
     // subject to sandbox `allow-popups` and transient user activation.
-    if caller_realm != 0 && !crate::realms::sandbox_allows_chain(rt, caller_realm, "allow-popups") {
+    if !crate::realms::sandbox_allows_popup(rt, caller_realm) {
         return Ok(JsVal::Null);
     }
     if !user_activation {
@@ -796,11 +796,15 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
     } else {
         Some(crate::popup::alloc_popup_id())
     };
+    let window_name = (!target.eq_ignore_ascii_case("_blank")).then(|| target.to_owned());
+    let sandbox = crate::realms::inherited_sandbox_for_popup(rt, caller_realm);
     rt.pending_open_tabs.push_back(crate::OpenTabRequest {
         url: resolved.clone(),
         initiator_url,
         referrer_policy,
         popup_id,
+        window_name,
+        sandbox,
     });
     match popup_id {
         None => Ok(JsVal::Null),
@@ -3246,9 +3250,13 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                     let opens_new_tab = target.eq_ignore_ascii_case("_blank")
                         || (target_realm == 0 && is_named_iframe);
                     if opens_new_tab {
-                        let allowed_sandbox = target_realm == 0
-                            || crate::realms::sandbox_allows_chain(rt, target_realm, "allow-popups");
-                        if allowed_sandbox
+                        let has_noopener = rt.doc.get_attribute(aid, "rel").is_some_and(|v| {
+                            v.split_ascii_whitespace().any(|tok| {
+                                tok.eq_ignore_ascii_case("noopener")
+                                    || tok.eq_ignore_ascii_case("noreferrer")
+                            })
+                        });
+                        if crate::realms::sandbox_allows_popup(rt, target_realm)
                             && rt.fullscreen.transient()
                             && let Ok(resolved) = node_base.join(url.trim())
                             && matches!(resolved.scheme.as_str(), "http" | "https")
@@ -3257,11 +3265,17 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                         {
                             let initiator_url = matches!(rt.base_url.scheme.as_str(), "http" | "https")
                                 .then(|| rt.base_url.clone());
+                            let window_name = (is_named_iframe && !has_noopener)
+                                .then(|| target.to_owned());
+                            let sandbox =
+                                crate::realms::inherited_sandbox_for_popup(rt, target_realm);
                             rt.pending_open_tabs.push_back(crate::OpenTabRequest {
                                 url: resolved,
                                 initiator_url,
                                 referrer_policy: ref_pol,
                                 popup_id: None,
+                                window_name,
+                                sandbox,
                             });
                         }
                     } else if target_realm == 0 {

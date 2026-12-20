@@ -5541,3 +5541,169 @@ fn iframe_opened_popup_routes_replies_to_opening_realm_and_self_window_name_navi
 
     drop(task);
 }
+
+#[test]
+fn popup_inherits_sandbox_initializes_window_name_and_forwards_from_http_iframe() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(12, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/host" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <iframe id="sb-locked" sandbox="allow-scripts allow-popups" src="/child-sb"
+                          style="display:block;border:0;width:200px;height:40px"></iframe>
+                  <iframe id="sb-escape" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox" src="/child-esc"
+                          style="display:block;border:0;width:200px;height:40px"></iframe>
+                  <iframe id="http-child" src="/child-http"
+                          style="display:block;border:0;width:200px;height:40px"></iframe>
+                </body>"#,
+            ),
+            "/child-sb" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="b" style="width:200px;height:40px" onclick="window.open('/sb-pop', 'sbWin')">OpenSB</button>
+                </body>"#,
+            ),
+            "/child-esc" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="b" style="width:200px;height:40px" onclick="window.open('/sb-pop', 'escWin')">OpenEsc</button>
+                </body>"#,
+            ),
+            "/sb-pop" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <a id="self-link" href="/sb-pop-next" target="escWin" style="display:block;width:200px;height:40px">SelfLink</a>
+                  <form id="f" action="/form-submitted"><button type="submit">Go</button></form>
+                  <script>
+                    window.__initName = window.name;
+                    window.__initOrigin = window.origin;
+                  </script>
+                </body>"#,
+            ),
+            "/sb-pop-next" | "/form-submitted" | "/http-pop-2" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!("<!doctype html><body>{path}</body>"),
+            ),
+            "/child-http" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="b" style="width:200px;height:40px">OpenHttp</button>
+                  <script>
+                    window.__childReplies = [];
+                    window.addEventListener('message', (e) => { window.__childReplies.push(e.data); });
+                    document.getElementById('b').addEventListener('click', () => {
+                      window.__hp = window.open('/http-pop-1', 'httpPop');
+                    });
+                    window.addEventListener('message', (e) => {
+                      if (e.data === 'nav') window.__hp.location.href = '/http-pop-2';
+                      if (e.data === 'close') window.__hp.close();
+                    });
+                  </script>
+                </body>"#,
+            ),
+            "/http-pop-1" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><script>
+                  window.__popName = window.name;
+                  if (window.opener) window.opener.postMessage('from-http-pop', '*');
+                </script>Pop1</body>"#,
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/host"));
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..12 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Popup from `sandbox="allow-scripts allow-popups"` (without allow-popups-to-escape-sandbox)
+    // inherits opaque origin (`window.origin === "null"`) and disabled form submission, and gets `window.name`.
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.eval("window.__initName"), "sbWin");
+    assert_eq!(p.eval("window.__initOrigin"), "null");
+    p.eval("document.getElementById('f').submit()");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.app.cur_tab().url.path,
+        "/sb-pop",
+        "sandboxed popup without allow-forms must block form submission"
+    );
+
+    // 2. Popup from `sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"` escapes sandbox,
+    // gets real origin and `window.name === 'escWin'`, and clicking `<a target="escWin">` navigates in place.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 60.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.eval("window.__initName"), "escWin");
+    assert_eq!(p.eval("window.__initOrigin"), base);
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 3, "<a target='escWin'> inside popup named 'escWin' must navigate in place");
+    assert_eq!(p.app.cur_tab().url.path, "/sb-pop-next");
+
+    // 3. Host-managed HTTP `<iframe>` opens a popup, gets `window.name === 'httpPop'`,
+    // receives reply from `window.opener.postMessage`, navigates via `location.href`, and closes the tab.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 100.0);
+    assert_eq!(p.app.tabs.len(), 4);
+    assert_eq!(p.app.tabs[3].url.path, "/http-pop-1");
+    assert_eq!(p.eval("window.__popName"), "httpPop");
+    p.app.active_tab = 0;
+    p.eval("document.getElementById('http-child').contentWindow.postMessage('nav', '*')");
+    for _ in 0..14 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 4);
+    assert_eq!(p.app.tabs[3].url.path, "/http-pop-2");
+    p.eval("document.getElementById('http-child').contentWindow.postMessage('close', '*')");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 3);
+
+    drop(task);
+}

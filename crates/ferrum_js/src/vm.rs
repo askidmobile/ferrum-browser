@@ -322,6 +322,7 @@ pub struct JsRuntime {
     pub pending_form: Option<ferrum_net::HttpRequest>,
     pub pending_open_tabs: VecDeque<crate::OpenTabRequest>,
     pub pending_popup_ops: VecDeque<crate::PopupOp>,
+    pub popup_sandbox: Option<crate::PopupSandbox>,
     pub(crate) popup_handles: HashMap<u64, ObjId>,
     pub(crate) popup_realms: HashMap<u64, u16>,
     pub(crate) named_popups: HashMap<String, u64>,
@@ -674,6 +675,7 @@ impl JsRuntime {
             pending_form: None,
             pending_open_tabs: VecDeque::new(),
             pending_popup_ops: VecDeque::new(),
+            popup_sandbox: None,
             popup_handles: HashMap::new(),
             popup_realms: HashMap::new(),
             named_popups: HashMap::new(),
@@ -1654,6 +1656,26 @@ impl JsRuntime {
     pub fn window_name_matches(&self, realm: u16, target: &str) -> bool {
         !target.is_empty()
             && crate::frames::window_name_for_realm(self, realm).as_deref() == Some(target)
+    }
+
+    /// Returns true if this runtime opened and owns the popup handle `popup_id`.
+    pub fn owns_popup(&self, popup_id: u64) -> bool {
+        self.popup_realms.contains_key(&popup_id) || self.popup_handles.contains_key(&popup_id)
+    }
+
+    /// Returns the effective sandbox flags active on `realm`.
+    pub fn realm_effective_popup_sandbox(&self, realm: u16) -> Option<crate::PopupSandbox> {
+        crate::realms::effective_popup_sandbox(self, realm)
+    }
+
+    /// Returns the inherited sandbox flags for a popup opened from `realm`.
+    pub fn realm_inherited_popup_sandbox(&self, realm: u16) -> Option<crate::PopupSandbox> {
+        crate::realms::inherited_sandbox_for_popup(self, realm)
+    }
+
+    /// Returns whether `realm` permits opening auxiliary popup tabs.
+    pub fn realm_allows_popup(&self, realm: u16) -> bool {
+        crate::realms::sandbox_allows_popup(self, realm)
     }
 
     /// Delivers a host-routed cross-tab `postMessage` payload to this document's

@@ -784,7 +784,7 @@ fn paint(
         store,
         init.view,
         init.user_activated,
-        init.opener,
+        init.popup,
     );
     let seed = init.seed;
     if seed.generation == 0

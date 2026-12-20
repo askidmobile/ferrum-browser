@@ -408,17 +408,35 @@ impl Host {
                 }
             }
             _ => {
+                let opaque_sandbox = self
+                    .session
+                    .popup
+                    .sandbox
+                    .is_some_and(|sb| !sb.allow_same_origin);
                 let current = &mut self.current;
                 let net = &current.network;
                 match tag {
-                    Service::Cookie => net.cookie(data)?,
+                    Service::Cookie => {
+                        if opaque_sandbox {
+                            return Err(ipc::invalid());
+                        }
+                        net.cookie(data)?
+                    }
                     Service::Socket => self.sockets.handle(net, data)?,
-                    Service::Indexed => self.session.storage.indexed(
-                        &self.session.profile.origin_storage,
-                        net,
-                        data,
-                    )?,
+                    Service::Indexed => {
+                        if opaque_sandbox {
+                            return Err(ipc::invalid());
+                        }
+                        self.session.storage.indexed(
+                            &self.session.profile.origin_storage,
+                            net,
+                            data,
+                        )?
+                    }
                     Service::Storage => {
+                        if opaque_sandbox {
+                            return Err(ipc::invalid());
+                        }
                         let reply = self.session.storage.handle(
                             &self.session.profile.origin_storage,
                             net,
@@ -431,6 +449,9 @@ impl Host {
                         reply
                     }
                     Service::Channel => {
+                        if opaque_sandbox {
+                            return Err(ipc::invalid());
+                        }
                         self.channels
                             .handle(&self.session.profile.channels, net, data)?
                     }
@@ -932,7 +953,7 @@ struct Session {
     history: session::Ledger,
     zoom: f32,
     user_activated: bool,
-    opener: Option<(u32, u64, u64)>,
+    popup: TabPopupInit,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -989,7 +1010,7 @@ pub(super) fn launch(
         history: session::Ledger::default(),
         zoom: init.zoom,
         user_activated: init.user_activated,
-        opener: init.opener,
+        popup: init.popup.clone(),
     };
     loop {
         if pipe.lock().closed {
@@ -1000,7 +1021,7 @@ pub(super) fn launch(
         init.zoom = session.zoom;
         init.view = work.view;
         init.user_activated = session.user_activated;
-        init.opener = session.opener;
+        init.popup = session.popup.clone();
         init.net_epoch_id = next_child_net_epoch_id();
         init.net_clock_base_ms = crate::tab::net_now_ms();
         // Do not expose the previous URL, a form's body or the addresses
@@ -1057,7 +1078,7 @@ fn run_document(
         state.broker_inflight = Some(Arc::clone(&inflight_count));
         state.starting = Some(Instant::now());
     }
-    let gate: Gate = Arc::default();
+    let gate: Gate = Arc::new(Mutex::new(Permissions::with_sandbox(init.popup.sandbox)));
     let writer = Arc::new(Mutex::new(child.send));
     let resource = if request.url.scheme == "view-source" {
         HttpRequest::get(Url::from_user_input(
@@ -1185,7 +1206,7 @@ fn run_document(
     let (mut session, read) = reader.join().map_err(|_| ipc::invalid())?;
     session.user_activated |= activated;
     if opener_closed {
-        session.opener = None;
+        session.popup.opener = None;
     }
     let exit_code = job
         .wait(Duration::from_secs(1))

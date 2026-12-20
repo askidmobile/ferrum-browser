@@ -580,10 +580,28 @@ impl Tab {
         }
         let opaque = inherit.opaque
             || !spec.allows("allow-same-origin")
-            || self.frames.context.as_ref().is_some_and(|p| p.opaque);
+            || self.frames.context.as_ref().is_some_and(|p| p.opaque)
+            || self.popup_sandbox.is_some_and(|sb| !sb.allow_same_origin);
         let no_forms = inherit.no_forms
             || !spec.allows("allow-forms")
-            || self.frames.context.as_ref().is_some_and(|p| p.no_forms);
+            || self.frames.context.as_ref().is_some_and(|p| p.no_forms)
+            || self.popup_sandbox.is_some_and(|sb| !sb.allow_forms);
+        let mut child_popup_sandbox = self.popup_sandbox;
+        if let Some(in_heap_sb) = self
+            .js
+            .as_ref()
+            .and_then(|js| js.realm_effective_popup_sandbox(inherit.parent_realm))
+        {
+            child_popup_sandbox = Some(
+                child_popup_sandbox.map_or(in_heap_sb, |prev| prev.intersect(in_heap_sb)),
+            );
+        }
+        if let Some(attr) = &spec.sandbox {
+            let frame_sb = ferrum_js::PopupSandbox::from_attr(attr);
+            child_popup_sandbox = Some(
+                child_popup_sandbox.map_or(frame_sb, |prev| prev.intersect(frame_sb)),
+            );
+        }
         let mut client = self.http.clone();
         if opaque {
             client.cookies = ferrum_net::CookieJar::new();
@@ -676,6 +694,7 @@ impl Tab {
         });
         tab.frames.is_visual_mirror = is_visual_mirror;
         tab.frames.tree = self.frames.tree.clone();
+        tab.popup_sandbox = child_popup_sandbox;
         // Opaque sandboxed frames have isolated cookies, cache, sessionStorage,
         // and no synchronous parent VM bridge, so `sandbox="allow-scripts"` can
         // safely execute scripts inside the frame.
@@ -1927,11 +1946,29 @@ impl Tab {
                     }
                 }
                 tab.frames.ancestor_microtasks_pending = peer_pending;
-                tab.with_parent_in_realm(parent_realm, &mut self.js, |child| {
+                let child_action = tab.with_parent_in_realm(parent_realm, &mut self.js, |child| {
                     child.set_page_activity(self.page_visible, focused);
                     child.tick(storage)
                 });
                 tab.frames.ancestor_microtasks_pending = false;
+                if let TabAction::OpenNewTab(req) = child_action
+                    && Tab::url_allows_open_target(&self.url, &req.url)
+                    && self.pending_open_tabs.len() < 8
+                {
+                    self.pending_open_tabs.push_back((req, false));
+                }
+                for (req, focus) in tab.opened_by_page() {
+                    if Tab::url_allows_open_target(&self.url, &req.url)
+                        && self.pending_open_tabs.len() < 8
+                    {
+                        self.pending_open_tabs.push_back((req, focus));
+                    }
+                }
+                for op in tab.take_popup_ops() {
+                    if self.pending_popup_ops.len() < 64 {
+                        self.pending_popup_ops.push_back(op);
+                    }
+                }
                 let js = self.js.as_mut().unwrap();
                 if !tab.frames.denied
                     && tab.js.is_some()
@@ -4091,6 +4128,8 @@ impl Tab {
                             initiator_url,
                             referrer_policy: ref_pol.or(Some(self.http.referrer_policy)),
                             popup_id: None,
+                            window_name: None,
+                            sandbox: js.realm_inherited_popup_sandbox(realm),
                         });
                     }
                     if button == MouseButton::Left
@@ -4174,10 +4213,12 @@ impl Tab {
                                         initiator_url,
                                         referrer_policy: ref_pol.or(Some(self.http.referrer_policy)),
                                         popup_id: None,
+                                        window_name: None,
+                                        sandbox: js.realm_inherited_popup_sandbox(realm),
                                     });
                                 }
                             } else if target_str.eq_ignore_ascii_case("_blank") {
-                                if js.realm_sandbox_allows(realm, "allow-popups")
+                                if js.realm_allows_popup(realm)
                                     && let Ok(u) = js.document_base_url.join(href.trim())
                                     && js.base_url.allows_navigation_to(&u)
                                     && matches!(u.scheme.as_str(), "http" | "https")
@@ -4190,6 +4231,8 @@ impl Tab {
                                         initiator_url,
                                         referrer_policy: ref_pol.or(Some(self.http.referrer_policy)),
                                         popup_id: None,
+                                        window_name: None,
+                                        sandbox: js.realm_inherited_popup_sandbox(realm),
                                     });
                                 }
                             } else if target_str.eq_ignore_ascii_case("_top") {

@@ -508,6 +508,22 @@ pub enum TabAction {
     TitleOrUrlChanged,
 }
 
+/// Initialization metadata passed when creating a tab opened by page script or
+/// a `<a target="...">` link (opener binding, initial `window.name`, inherited
+/// iframe sandbox flags).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TabPopupInit {
+    pub opener: Option<(u32, u64, u64)>,
+    pub window_name: Option<String>,
+    pub sandbox: Option<ferrum_js::PopupSandbox>,
+}
+
+ferrum_platform::wire_fields!(TabPopupInit {
+    opener,
+    window_name,
+    sandbox
+});
+
 /// One answer to a browser-issued right-button release. Menu placement
 /// and available native commands are determined by the window.
 pub(crate) struct ContextReply {
@@ -988,6 +1004,10 @@ pub struct Tab {
     /// `(opener_tab_id, opener_nav_gen, popup_id)` when this tab was opened by
     /// script via `window.open()` without `noopener`.
     pub(crate) opener: Option<(u32, u64, u64)>,
+    /// Browsing-context name (`window.name`) for this top-level tab.
+    pub(crate) window_name: Option<String>,
+    /// Inherited sandbox restrictions active on this tab or host-managed iframe.
+    pub(crate) popup_sandbox: Option<ferrum_js::PopupSandbox>,
     pending_open_tabs: VecDeque<(ferrum_js::OpenTabRequest, bool)>,
     pending_popup_ops: VecDeque<ferrum_js::PopupOp>,
     pending_popup_messages: VecDeque<(ferrum_js::PopupSource, Vec<u8>, String, String)>,
@@ -1009,18 +1029,18 @@ impl Tab {
             storage,
             viewport_w,
             viewport_h,
-            None,
+            TabPopupInit::default(),
         )
     }
 
-    pub fn new_with_request(
+    pub(crate) fn new_with_request(
         id: u32,
         initial_request: HttpRequest,
         http: HttpClient,
         storage: &mut BrowserStorage,
         viewport_w: f32,
         viewport_h: f32,
-        opener: Option<(u32, u64, u64)>,
+        popup: TabPopupInit,
     ) -> Self {
         let mut tab = Self::empty(
             id,
@@ -1030,9 +1050,18 @@ impl Tab {
             viewport_w,
             viewport_h,
         );
-        tab.opener = opener;
+        tab.apply_popup_init(popup);
         tab.send_request(initial_request, true, storage);
         tab
+    }
+
+    pub(super) fn apply_popup_init(&mut self, popup: TabPopupInit) {
+        self.opener = popup.opener;
+        self.window_name = popup.window_name;
+        self.popup_sandbox = popup.sandbox;
+        if let Some(sb) = popup.sandbox {
+            self.js_enabled &= sb.allow_scripts;
+        }
     }
 
     fn empty(
@@ -1185,27 +1214,42 @@ impl Tab {
             smooth_scroll: SmoothWheelAnimator::default(),
             net_waker: None,
             opener: None,
+            window_name: None,
+            popup_sandbox: None,
             pending_open_tabs: VecDeque::new(),
             pending_popup_ops: VecDeque::new(),
             pending_popup_messages: VecDeque::new(),
         }
     }
 
-    pub(super) fn is_allowed_open_target(&self, target: &Url) -> bool {
+    pub(super) fn url_allows_open_target(source: &Url, target: &Url) -> bool {
         (target.scheme == "about" && target.opaque.as_deref() == Some("blank"))
             || (matches!(target.scheme.as_str(), "http" | "https")
-                && self.url.allows_navigation_to(target))
+                && source.allows_navigation_to(target))
+    }
+
+    pub(super) fn is_allowed_open_target(&self, target: &Url) -> bool {
+        Self::url_allows_open_target(&self.url, target)
     }
 
     fn build_anchor_open_request(
         &self,
         link_node: Option<NodeId>,
         target_url: Url,
+        window_name: Option<String>,
     ) -> ferrum_js::OpenTabRequest {
         let initiator_url =
             matches!(self.url.scheme.as_str(), "http" | "https").then(|| self.url.clone());
-        let referrer_policy = link_node
-            .and_then(|id| self.doc()?.as_element(id))
+        let anchor_el = link_node.and_then(|id| self.doc()?.as_element(id));
+        let has_noopener = anchor_el.is_some_and(|anchor| {
+            anchor.get_attr("rel").is_some_and(|v| {
+                v.split_ascii_whitespace().any(|token| {
+                    token.eq_ignore_ascii_case("noopener")
+                        || token.eq_ignore_ascii_case("noreferrer")
+                })
+            })
+        });
+        let referrer_policy = anchor_el
             .and_then(|anchor| {
                 if anchor.get_attr("rel").is_some_and(|v| {
                     v.split_ascii_whitespace()
@@ -1224,11 +1268,19 @@ impl Tab {
             initiator_url,
             referrer_policy,
             popup_id: None,
+            window_name: (!has_noopener).then_some(window_name).flatten(),
+            sandbox: self
+                .popup_sandbox
+                .and_then(ferrum_js::PopupSandbox::inherited_for_popup),
         }
     }
 
     pub(super) fn drain_js_popup_queues(&mut self, focus_new_tabs: bool) {
         let doc_ref_pol = self.http.referrer_policy;
+        let inherited_sb = self
+            .popup_sandbox
+            .and_then(ferrum_js::PopupSandbox::inherited_for_popup);
+        let allows_popup = self.popup_sandbox.is_none_or(|sb| sb.allow_popups);
         let (raw_opens, raw_ops) = {
             let Some(js) = &mut self.js else {
                 return;
@@ -1246,13 +1298,69 @@ impl Tab {
                 self.pending_popup_ops.push_back(op);
             }
         }
-        for mut req in raw_opens {
+        if allows_popup {
+            for mut req in raw_opens {
+                if !self.is_allowed_open_target(&req.url) {
+                    continue;
+                }
+                req.referrer_policy.get_or_insert(doc_ref_pol);
+                if let Some(sb) = inherited_sb {
+                    req.sandbox = Some(req.sandbox.map_or(sb, |inner| sb.intersect(inner)));
+                }
+                if self.pending_open_tabs.len() < 8 {
+                    self.pending_open_tabs.push_back((req, focus_new_tabs));
+                }
+            }
+        }
+    }
+
+    pub(super) fn drain_child_popup_queues(&mut self, focus_new_tabs: bool) {
+        let mut child_opens = Vec::new();
+        let mut child_ops = Vec::new();
+        for child in self.frames.child_tabs_mut() {
+            if !child.frames.is_visual_mirror {
+                child_opens.extend(child.opened_by_page());
+                child_ops.extend(child.take_popup_ops());
+            }
+        }
+        let inherited_sb = self
+            .popup_sandbox
+            .and_then(ferrum_js::PopupSandbox::inherited_for_popup);
+        for (mut req, child_focus) in child_opens {
             if !self.is_allowed_open_target(&req.url) {
                 continue;
             }
-            req.referrer_policy.get_or_insert(doc_ref_pol);
+            if let Some(sb) = inherited_sb {
+                req.sandbox = Some(req.sandbox.map_or(sb, |inner| sb.intersect(inner)));
+            }
             if self.pending_open_tabs.len() < 8 {
-                self.pending_open_tabs.push_back((req, focus_new_tabs));
+                self.pending_open_tabs
+                    .push_back((req, child_focus || focus_new_tabs));
+            }
+        }
+        for op in child_ops {
+            if self.pending_popup_ops.len() < 64 {
+                self.pending_popup_ops.push_back(op);
+            }
+        }
+    }
+
+    pub(super) fn owns_popup_recursive(&self, popup_id: u64) -> bool {
+        if self.js.as_ref().is_some_and(|js| js.owns_popup(popup_id)) {
+            return true;
+        }
+        self.frames
+            .child_tabs()
+            .any(|child| !child.frames.is_visual_mirror && child.owns_popup_recursive(popup_id))
+    }
+
+    fn mark_popup_closed_recursive(&mut self, popup_id: u64) {
+        if let Some(js) = &mut self.js {
+            js.mark_popup_closed(popup_id);
+        }
+        for child in self.frames.child_tabs_mut() {
+            if !child.frames.is_visual_mirror {
+                child.mark_popup_closed_recursive(popup_id);
             }
         }
     }
@@ -1262,10 +1370,8 @@ impl Tab {
             worker.post(worker::Command::PopupClosed(expected_nav_gen, popup_id));
             return;
         }
-        if self.nav_generation == expected_nav_gen
-            && let Some(js) = &mut self.js
-        {
-            js.mark_popup_closed(popup_id);
+        if self.nav_generation == expected_nav_gen {
+            self.mark_popup_closed_recursive(popup_id);
         }
     }
 
@@ -1305,6 +1411,18 @@ impl Tab {
                 source_origin,
                 target_origin,
             ));
+            return;
+        }
+        if let ferrum_js::PopupSource::Popup(popup_id) = source
+            && !self.js.as_ref().is_some_and(|js| js.owns_popup(popup_id))
+        {
+            for child in self.frames.child_tabs_mut() {
+                if !child.frames.is_visual_mirror && child.owns_popup_recursive(popup_id) {
+                    child.deliver_popup_message(source, payload, source_origin, target_origin);
+                    self.needs_repaint = true;
+                    return;
+                }
+            }
             return;
         }
         if self.doc_committed_gen == Some(self.nav_generation)
@@ -1811,6 +1929,12 @@ impl Tab {
         from_history: bool,
     ) {
         if !from_history { self.apply_history_changes(); }
+        if self.frames.context.is_none()
+            && let Some(js) = &self.js
+        {
+            let cur_name = ferrum_js::frames::window_name(js);
+            self.window_name = (!cur_name.is_empty()).then_some(cur_name);
+        }
         let url = req.url.clone();
 
         // `javascript:...` URL execution (blocked if CSP forbids inline scripts)
@@ -3096,6 +3220,7 @@ impl Tab {
                 }
                 "use" if el.namespace == ferrum_html::Namespace::Svg => {
                     if self.frames.context.as_ref().is_none_or(|ctx| !ctx.opaque)
+                        && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin)
                         && let Some(req) = images::sprite_request(
                             Rc::make_mut(&mut self.svg_sprites), el, &resolve_base, &final_url, csp.as_ref(),
                         )
@@ -3197,10 +3322,25 @@ impl Tab {
 
         let mut rt = JsRuntime::new_document(doc, final_url.clone(), self.http.clone(),
             self.cross_origin_isolated && self.frames.context.is_none());
-        if self.frames.context.is_none()
-            && let Some((opener_tab_id, opener_nav_gen, popup_id)) = self.opener
-        {
-            rt.set_window_opener(opener_tab_id, opener_nav_gen, popup_id);
+        rt.popup_sandbox = self.popup_sandbox;
+        if self.frames.context.is_none() {
+            if let Some(sb) = self.popup_sandbox {
+                if !sb.allow_forms {
+                    rt.frames.forms_disabled = true;
+                }
+                if !sb.allow_same_origin {
+                    rt.frames.opaque = true;
+                    rt.set_global("origin", ferrum_js::value::JsVal::str("null"));
+                }
+            }
+            if let Some(ref name) = self.window_name
+                && !name.is_empty()
+            {
+                ferrum_js::frames::set_window_name(&mut rt, name);
+            }
+            if let Some((opener_tab_id, opener_nav_gen, popup_id)) = self.opener {
+                rt.set_window_opener(opener_tab_id, opener_nav_gen, popup_id);
+            }
         }
         if let Some(waker) = &self.net_waker {
             rt.set_net_waker(Arc::clone(waker));
@@ -3212,7 +3352,8 @@ impl Tab {
             rt.restrict_fullscreen(self.allow_fullscreen);
         }
         rt.images.clone_from(&self.images);
-        let opaque_frame = self.frames.context.as_ref().is_some_and(|ctx| ctx.opaque);
+        let opaque_frame = self.frames.context.as_ref().is_some_and(|ctx| ctx.opaque)
+            || self.popup_sandbox.is_some_and(|sb| !sb.allow_same_origin);
         let top = self
             .frames
             .context
@@ -6855,7 +6996,9 @@ impl Tab {
                     }
                 }
                 "use" if el.namespace == ferrum_html::Namespace::Svg => {
-                    if self.frames.context.as_ref().is_none_or(|ctx| !ctx.opaque) {
+                    if self.frames.context.as_ref().is_none_or(|ctx| !ctx.opaque)
+                        && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin)
+                    {
                         js.view.svg_sprites = Rc::default();
                         let req = images::sprite_request(
                             Rc::make_mut(&mut self.svg_sprites), el, &self.resolve_base_url, &self.url, js.csp.as_ref(),
@@ -10748,11 +10891,14 @@ impl Tab {
                     }
                     return TabAction::None;
                 }
-                let (action, reply, keep_pressed) = self.in_frame(id, |child| {
-                    let action = child.release_mouse(vp, button, x, y, mods, storage, menu);
-                    let keep = child.mouse_buttons_mask != 0 || child.is_capturing_pointer();
-                    (action, child.context_reply.take(), keep)
-                });
+                let (action, reply, keep_pressed, child_opened, child_ops) =
+                    self.in_frame(id, |child| {
+                        let action = child.release_mouse(vp, button, x, y, mods, storage, menu);
+                        let keep = child.mouse_buttons_mask != 0 || child.is_capturing_pointer();
+                        let opened = child.opened_by_page();
+                        let ops = child.take_popup_ops();
+                        (action, child.context_reply.take(), keep, opened, ops)
+                    });
                 if keep_pressed {
                     self.frames.pressed = Some(id);
                 }
@@ -10760,6 +10906,16 @@ impl Tab {
                     // Child NodeIds have no meaning in the outer inspector.
                     reply.node = Some(id.0);
                     self.context_reply = Some(reply);
+                }
+                for (req, focus) in child_opened {
+                    if self.is_allowed_open_target(&req.url) && self.pending_open_tabs.len() < 8 {
+                        self.pending_open_tabs.push_back((req, focus));
+                    }
+                }
+                for op in child_ops {
+                    if self.pending_popup_ops.len() < 64 {
+                        self.pending_popup_ops.push_back(op);
+                    }
                 }
                 if let TabAction::OpenNewTab(req) = action
                     && self.is_allowed_open_target(&req.url)
@@ -11154,7 +11310,11 @@ impl Tab {
             && target_url.scheme != "javascript"
         {
             self.drain_js_popup_queues(true);
-            return TabAction::OpenNewTab(self.build_anchor_open_request(link_node, target_url));
+            return TabAction::OpenNewTab(self.build_anchor_open_request(
+                link_node,
+                target_url,
+                None,
+            ));
         }
 
         if button == MouseButton::Left {
@@ -11169,7 +11329,6 @@ impl Tab {
                 && self.url.allows_navigation_to(&target_url)
             {
                 self.interaction.visited_hrefs.insert(href.clone());
-                let open_req = self.build_anchor_open_request(link_node, target_url.clone());
                 let anchor_target = link_node
                     .and_then(|id| self.doc()?.as_element(id))
                     .and_then(|el| el.get_attr("target"))
@@ -11187,6 +11346,11 @@ impl Tab {
                     && !anchor_target.eq_ignore_ascii_case("_self")
                     && !anchor_target.eq_ignore_ascii_case("_top")
                     && !anchor_target.eq_ignore_ascii_case("_parent");
+                let open_req = self.build_anchor_open_request(
+                    link_node,
+                    target_url.clone(),
+                    is_named_target.then(|| anchor_target.clone()),
+                );
                 if is_named_target
                     && self.js.as_mut().is_some_and(|js| {
                         js.navigate_named_iframe(
@@ -11205,7 +11369,10 @@ impl Tab {
                 let opens_new_tab = anchor_target.eq_ignore_ascii_case("_blank") || is_named_target;
                 if opens_new_tab && matches!(target_url.scheme.as_str(), "http" | "https") {
                     self.drain_js_popup_queues(true);
-                    return TabAction::OpenNewTab(open_req);
+                    if self.popup_sandbox.is_none_or(|sb| sb.allow_popups) {
+                        return TabAction::OpenNewTab(open_req);
+                    }
+                    return TabAction::None;
                 }
                 let request = open_req.into_http_request();
                 self.drain_js_popup_queues(true);

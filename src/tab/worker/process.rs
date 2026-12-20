@@ -41,18 +41,20 @@ pub(super) fn start(
     http: HttpClient,
     store: BrowserStorage,
     view: View,
-    opener: Option<(u32, u64, u64)>,
+    popup: TabPopupInit,
 ) {
+    let js_allowed = store.settings.js_enabled
+        && popup.sandbox.is_none_or(|sb| sb.allow_scripts);
     let init = Init {
         tab,
         url,
         view,
-        js: store.settings.js_enabled,
+        js: js_allowed,
         zoom: store.settings.default_zoom,
         seed: Seed::default(),
         search_template: store.settings.search_template.clone(),
         user_activated: false,
-        opener,
+        popup,
         net_epoch_id: 0,
         net_clock_base_ms: 0,
     };

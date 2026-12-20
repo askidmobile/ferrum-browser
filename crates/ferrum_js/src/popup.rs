@@ -24,6 +24,70 @@ pub(crate) fn alloc_popup_id() -> u64 {
     }
 }
 
+/// Inherited HTML iframe sandbox flags propagated to auxiliary browsing contexts
+/// opened with `allow-popups` but without `allow-popups-to-escape-sandbox`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopupSandbox {
+    pub allow_scripts: bool,
+    pub allow_same_origin: bool,
+    pub allow_forms: bool,
+    pub allow_popups: bool,
+    pub allow_popups_to_escape_sandbox: bool,
+}
+
+impl PopupSandbox {
+    /// Parses an HTML `sandbox` attribute token list.
+    pub fn from_attr(attr: &str) -> Self {
+        let mut s = Self {
+            allow_scripts: false,
+            allow_same_origin: false,
+            allow_forms: false,
+            allow_popups: false,
+            allow_popups_to_escape_sandbox: false,
+        };
+        for tok in attr.split_ascii_whitespace() {
+            if tok.eq_ignore_ascii_case("allow-scripts") {
+                s.allow_scripts = true;
+            } else if tok.eq_ignore_ascii_case("allow-same-origin") {
+                s.allow_same_origin = true;
+            } else if tok.eq_ignore_ascii_case("allow-forms") {
+                s.allow_forms = true;
+            } else if tok.eq_ignore_ascii_case("allow-popups") {
+                s.allow_popups = true;
+            } else if tok.eq_ignore_ascii_case("allow-popups-to-escape-sandbox") {
+                s.allow_popups_to_escape_sandbox = true;
+            }
+        }
+        s
+    }
+
+    /// Combines nested sandbox restrictions (intersection of permissions).
+    pub fn intersect(self, other: Self) -> Self {
+        Self {
+            allow_scripts: self.allow_scripts && other.allow_scripts,
+            allow_same_origin: self.allow_same_origin && other.allow_same_origin,
+            allow_forms: self.allow_forms && other.allow_forms,
+            allow_popups: self.allow_popups && other.allow_popups,
+            allow_popups_to_escape_sandbox: self.allow_popups_to_escape_sandbox
+                && other.allow_popups_to_escape_sandbox,
+        }
+    }
+
+    /// Returns the sandbox flags a newly opened popup must inherit (`None` only
+    /// when `allow-popups-to-escape-sandbox` is explicitly granted).
+    pub fn inherited_for_popup(self) -> Option<Self> {
+        (!self.allow_popups_to_escape_sandbox).then_some(self)
+    }
+}
+
+wire_fields!(PopupSandbox {
+    allow_scripts,
+    allow_same_origin,
+    allow_forms,
+    allow_popups,
+    allow_popups_to_escape_sandbox
+});
+
 /// Request from a page to open a new browser tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenTabRequest {
@@ -33,6 +97,11 @@ pub struct OpenTabRequest {
     /// Present when opened via `window.open()` without `noopener`, binding the
     /// opener's returned `Window` handle to the newly opened tab.
     pub popup_id: Option<u64>,
+    /// Target browsing-context name (`window.name`) for non-`_blank`, non-`noopener` opens.
+    pub window_name: Option<String>,
+    /// Inherited sandbox restrictions when opened from a sandboxed context without
+    /// `allow-popups-to-escape-sandbox`.
+    pub sandbox: Option<PopupSandbox>,
 }
 
 impl OpenTabRequest {
@@ -43,6 +112,8 @@ impl OpenTabRequest {
             initiator_url: None,
             referrer_policy: None,
             popup_id: None,
+            window_name: None,
+            sandbox: None,
         }
     }
 
@@ -59,7 +130,9 @@ wire_fields!(OpenTabRequest {
     url,
     initiator_url,
     referrer_policy,
-    popup_id
+    popup_id,
+    window_name,
+    sandbox
 });
 
 /// Sender browsing-context identity carried with a host-routed popup `MessageEvent`.

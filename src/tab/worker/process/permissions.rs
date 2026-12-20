@@ -14,7 +14,16 @@ pub(super) struct Permissions {
     right_pressed: bool,
     menu_release: Option<(u64, u64, f32, f32, Instant)>,
     fullscreen: bool,
+    sandbox: Option<ferrum_js::PopupSandbox>,
     viewports: VecDeque<(u32, u32)>,
+}
+impl Permissions {
+    pub fn with_sandbox(sandbox: Option<ferrum_js::PopupSandbox>) -> Self {
+        Self {
+            sandbox,
+            ..Self::default()
+        }
+    }
 }
 fn fresh(t: Option<Instant>) -> bool {
     t.is_some_and(|v| v.elapsed() < Duration::from_secs(5))
@@ -256,9 +265,24 @@ impl Permissions {
                 *initiator = None;
             }
         };
+        let broker_sandbox = self.sandbox;
         update.opened.retain_mut(|(req, _)| {
             if !content_target(&url, &req.url) {
                 return false;
+            }
+            if let Some(sb) = broker_sandbox {
+                if !sb.allow_popups {
+                    return false;
+                }
+                if let Some(inherited) = sb.inherited_for_popup() {
+                    req.sandbox = Some(
+                        req.sandbox
+                            .map_or(inherited, |inner| inherited.intersect(inner)),
+                    );
+                }
+            }
+            if req.window_name.as_ref().is_some_and(|n| n.len() > 4096) {
+                req.window_name = None;
             }
             sanitize_initiator(&mut req.initiator_url);
             true

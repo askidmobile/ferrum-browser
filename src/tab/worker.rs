@@ -2368,10 +2368,10 @@ impl Renderer {
         store: BrowserStorage,
         initial: View,
         user_activated: bool,
-        opener: Option<(u32, u64, u64)>,
+        popup: TabPopupInit,
     ) -> Self {
         let mut tab = Tab::empty(id, url, http, &store, initial.w as f32, initial.h as f32);
-        tab.opener = opener;
+        tab.apply_popup_init(popup);
         tab.set_reduced_motion(initial.reduced_motion);
         tab.set_preserve_net_log(initial.preserve_net_log);
         tab.set_smooth_wheel_enabled(true);
@@ -2437,9 +2437,9 @@ impl Renderer {
         http: HttpClient,
         store: BrowserStorage,
         initial: View,
-        opener: Option<(u32, u64, u64)>,
+        popup: TabPopupInit,
     ) {
-        let mut page = Self::new(pipe.clone(), id, url, http, store, initial, false, opener);
+        let mut page = Self::new(pipe.clone(), id, url, http, store, initial, false, popup);
         while let Some(work) = pipe.work() {
             pipe.interrupt.run(work.version, || page.render(work));
         }
@@ -3004,7 +3004,7 @@ impl Tab {
             height,
             visible,
             ui_wake,
-            None,
+            TabPopupInit::default(),
         )
     }
 
@@ -3018,11 +3018,11 @@ impl Tab {
         height: f32,
         visible: bool,
         ui_wake: Arc<OnceLock<ferrum_platform::WindowWaker>>,
-        opener: Option<(u32, u64, u64)>,
+        popup: TabPopupInit,
     ) -> Self {
         let url = initial_request.url.clone();
         let mut shell = Self::empty(id, url.clone(), http.clone(), store, width, height);
-        shell.opener = opener;
+        shell.apply_popup_init(popup.clone());
         let view = View {
             w: width.round().max(1.) as u32,
             h: height.round().max(1.) as u32,
@@ -3046,10 +3046,10 @@ impl Tab {
             .spawn(move || {
                 #[cfg(windows)]
                 if process::enabled() {
-                    process::start(endpoint, id, target, http, profile, view, opener);
+                    process::start(endpoint, id, target, http, profile, view, popup);
                     return;
                 }
-                Renderer::start(endpoint, id, target, http, profile, view, opener)
+                Renderer::start(endpoint, id, target, http, profile, view, popup)
             });
         // Keep a failed proxy attached. Otherwise later address-bar
         // navigation on this shell would accidentally run on the UI thread.
@@ -3359,19 +3359,15 @@ impl Tab {
             return std::mem::take(&mut c.opened);
         }
         self.drain_js_popup_queues(false);
+        self.drain_child_popup_queues(false);
         std::mem::take(&mut self.pending_open_tabs)
     }
     pub(crate) fn take_popup_ops(&mut self) -> VecDeque<ferrum_js::PopupOp> {
         if let Some(c) = &mut self.worker {
             return std::mem::take(&mut c.popup_ops);
         }
-        if let Some(js) = &mut self.js {
-            for op in std::mem::take(&mut js.pending_popup_ops) {
-                if self.pending_popup_ops.len() < 64 {
-                    self.pending_popup_ops.push_back(op);
-                }
-            }
-        }
+        self.drain_js_popup_queues(false);
+        self.drain_child_popup_queues(false);
         std::mem::take(&mut self.pending_popup_ops)
     }
     pub(crate) fn page_cursor(&self, x: f32, y: f32) -> Option<CursorIcon> {
@@ -3519,7 +3515,11 @@ impl Tab {
                 self.viewport_h,
                 true,
                 ui_wake,
-                self.opener,
+                TabPopupInit {
+                    opener: self.opener,
+                    window_name: self.window_name.clone(),
+                    sandbox: self.popup_sandbox,
+                },
             );
             *self = restart;
             return;

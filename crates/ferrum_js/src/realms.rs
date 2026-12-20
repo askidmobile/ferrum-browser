@@ -1276,6 +1276,54 @@ pub(crate) fn sandbox_allows_chain(rt: &JsRuntime, mut realm: RealmId, token: &s
     false
 }
 
+/// Computes the effective sandbox flags active on `realm` (combining the
+/// runtime's inherited sandbox and every enclosing in-heap iframe's `sandbox`
+/// attribute). Returns `None` if unsandboxed.
+pub(crate) fn effective_popup_sandbox(
+    rt: &JsRuntime,
+    mut realm: RealmId,
+) -> Option<crate::PopupSandbox> {
+    let mut combined = rt.popup_sandbox;
+    for _ in 0..=MAX_REALM_DEPTH {
+        if realm == 0 {
+            break;
+        }
+        let Some(meta) = rt.realms.meta(realm) else {
+            break;
+        };
+        if let Some(frame) = meta.frame_node
+            && let Some(attr) = rt.doc.get_attribute(frame, "sandbox")
+        {
+            let frame_sb = crate::PopupSandbox::from_attr(&attr);
+            combined = Some(match combined {
+                Some(prev) => prev.intersect(frame_sb),
+                None => frame_sb,
+            });
+        }
+        match meta.parent_realm {
+            Some(parent) => realm = parent,
+            None => break,
+        }
+    }
+    combined
+}
+
+/// Returns whether `realm` is permitted to open auxiliary popups (`allow-popups`
+/// on the runtime's inherited sandbox and every enclosing in-heap iframe).
+pub(crate) fn sandbox_allows_popup(rt: &JsRuntime, realm: RealmId) -> bool {
+    effective_popup_sandbox(rt, realm).is_none_or(|sb| sb.allow_popups)
+}
+
+/// Returns the sandbox flags a popup opened from `realm` must inherit (`None`
+/// if unsandboxed or if `allow-popups-to-escape-sandbox` is granted across the
+/// full enclosing sandbox chain).
+pub(crate) fn inherited_sandbox_for_popup(
+    rt: &JsRuntime,
+    realm: RealmId,
+) -> Option<crate::PopupSandbox> {
+    effective_popup_sandbox(rt, realm).and_then(crate::PopupSandbox::inherited_for_popup)
+}
+
 /// Returns whether `realm` and every enclosing in-heap iframe allow top-level
 /// navigation (`allow-top-navigation`, or `allow-top-navigation-by-user-activation`
 /// when `user_activation` is true).

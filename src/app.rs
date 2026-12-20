@@ -532,6 +532,8 @@ impl BrowserApp {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let popup_id = request.popup_id;
+        let window_name = request.window_name.clone();
+        let sandbox = request.sandbox;
         let http_req = request.into_http_request();
         let vp = self.chrome_layout.webpage_viewport;
         let width = vp.width + crate::ui::scrollbar_gutter(&self.cur_tab().url)
@@ -539,27 +541,37 @@ impl BrowserApp {
         let tab_opener = opener
             .zip(popup_id)
             .map(|((opener_tab_id, opener_nav_gen), pid)| (opener_tab_id, opener_nav_gen, pid));
+        let popup_init = crate::tab::TabPopupInit {
+            opener: tab_opener,
+            window_name,
+            sandbox,
+        };
+        let mut client = self.http.clone();
+        if sandbox.is_some_and(|sb| !sb.allow_same_origin) {
+            client.cookies = ferrum_net::CookieJar::new();
+            client.cache = ferrum_net::HttpCache::new();
+        }
         let mut tab = if self.threaded {
             Tab::desktop_with_request(
                 id,
                 http_req,
-                self.http.clone(),
+                client,
                 &mut self.storage,
                 width,
                 vp.height,
                 switch_to,
                 Arc::clone(&self.ui_wake),
-                tab_opener,
+                popup_init,
             )
         } else {
             Tab::new_with_request(
                 id,
                 http_req,
-                self.http.clone(),
+                client,
                 &mut self.storage,
                 width,
                 vp.height,
-                tab_opener,
+                popup_init,
             )
         };
         tab.configure_gpu_video(self.gpu_video_overlay);

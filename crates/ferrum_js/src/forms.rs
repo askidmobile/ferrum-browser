@@ -435,7 +435,7 @@ pub fn submit(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>, fire:
         .unwrap_or_default();
     let nav_target = nav_target.trim();
     if nav_target.eq_ignore_ascii_case("_blank") {
-        if crate::realms::sandbox_allows_chain(rt, form_realm, "allow-popups")
+        if crate::realms::sandbox_allows_popup(rt, form_realm)
             && matches!(req.url.scheme.as_str(), "http" | "https")
             && rt.pending_open_tabs.len() < 8
         {
@@ -444,6 +444,8 @@ pub fn submit(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>, fire:
                 initiator_url: req.initiator_url,
                 referrer_policy: req.referrer_policy,
                 popup_id: None,
+                window_name: None,
+                sandbox: crate::realms::inherited_sandbox_for_popup(rt, form_realm),
             });
         }
         return;
