@@ -10,6 +10,14 @@ pub(super) struct Batch {
     head: Option<HttpResponse>,
     chunks: VecDeque<Vec<u8>>,
 }
+impl Batch {
+    pub(super) fn peek_head(&self) -> Option<&HttpResponse> {
+        self.head.as_ref()
+    }
+    pub(super) fn queued_bytes(&self) -> usize {
+        self.chunks.iter().map(Vec::len).sum()
+    }
+}
 pub(super) type Inbox = Arc<Mutex<Batch>>;
 
 pub(super) fn attach(
@@ -105,8 +113,16 @@ pub(super) fn drain(rt: &mut JsRuntime, id: u64) -> bool {
             changed = true;
         }
         if let Some(mut head) = head
-            && let Some(owner) = rt.requests.pending.get(&id).map(|p| p.owner)
+            && let Some(p) = rt.requests.pending.get_mut(&id)
         {
+            let owner = p.owner;
+            p.info.status = head.status;
+            p.info.from_cache = head.from_cache;
+            if head.status != 0 {
+                p.info.content_type = head.content_type().unwrap_or_default().to_owned();
+            }
+            p.info.state = TransferState::Streaming;
+            rt.requests.bump_activity();
             rt.with_realm(realm, |rt| {
                 rt.begin_task();
                 crate::xhr::headers(rt, owner, id, &mut head);
@@ -120,6 +136,8 @@ pub(super) fn drain(rt: &mut JsRuntime, id: u64) -> bool {
             };
             let owner = p.owner;
             p.info.size_bytes += data.len();
+            p.info.state = TransferState::Streaming;
+            rt.requests.bump_activity();
             rt.with_realm(realm, |rt| {
                 rt.begin_task();
                 crate::xhr::append(rt, owner, id, data);
@@ -132,6 +150,15 @@ pub(super) fn drain(rt: &mut JsRuntime, id: u64) -> bool {
     let mut changed = false;
     if let Some(head) = head {
         let (owner, initial, method) = (p.owner, p.info.url.clone(), p.info.method.clone());
+        if let Some(p_mut) = rt.requests.pending.get_mut(&id) {
+            p_mut.info.status = head.status;
+            p_mut.info.from_cache = head.from_cache;
+            if head.status != 0 {
+                p_mut.info.content_type = head.content_type().unwrap_or_default().to_owned();
+            }
+            p_mut.info.state = TransferState::Streaming;
+        }
+        rt.requests.bump_activity();
         rt.with_realm(realm, |rt| {
             rt.begin_task();
             let stream = Some(byte_stream::incoming(rt));
@@ -156,13 +183,17 @@ pub(super) fn drain(rt: &mut JsRuntime, id: u64) -> bool {
             return true;
         }
         if !byte_stream::receiving(rt, stream) {
-            rt.requests.cancel(id);
+            rt.requests.cancel(id, &mut rt.transfers);
             return true;
         }
         let Some(data) = chunks.next() else {
             return changed;
         };
-        rt.requests.pending.get_mut(&id).unwrap().info.size_bytes += data.len();
+        if let Some(p_mut) = rt.requests.pending.get_mut(&id) {
+            p_mut.info.size_bytes += data.len();
+            p_mut.info.state = TransferState::Streaming;
+        }
+        rt.requests.bump_activity();
         rt.with_realm(realm, |rt| {
             rt.begin_task();
             byte_stream::receive_network(rt, stream, data);

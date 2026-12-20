@@ -4,18 +4,19 @@
 //! A document swap drops the tickets without waiting on network I/O.
 use crate::{
     ConsoleEntry, Interrupt, JsRuntime, JsVal, LogLevel, ObjId, channels, events,
+    requests::{Transfer, TransferKind, TransferState, next_net_request_id},
     structured::{self, Snapshot},
     value::ObjectKind,
     web_apis::throw_dom_exception,
 };
-use ferrum_net::{Credentials, Url};
+use ferrum_net::{Credentials, HttpRequest, Url};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 mod loader;
 
@@ -46,6 +47,7 @@ enum Task {
     Data(Snapshot, Vec<crate::channels::TransferredPort>),
     Error(String, String),
     Log(ConsoleEntry),
+    Transfers(Vec<Transfer>),
 }
 impl Task {
     fn size(&self) -> usize {
@@ -53,6 +55,7 @@ impl Task {
             Self::Data(data, _) => data.size,
             Self::Error(msg, url) => msg.len() + url.len(),
             Self::Log(entry) => entry.text.len(),
+            Self::Transfers(items) => items.iter().map(|t| t.url.len() + 96).sum(),
         }
     }
 }
@@ -144,6 +147,8 @@ struct Pipe {
     input: Arc<Mailbox>,
     output: Arc<Mailbox>,
     control: Interrupt,
+    active_transfers: Arc<Mutex<Vec<Transfer>>>,
+    activity_gen: Arc<AtomicU64>,
 }
 impl Drop for Pipe {
     fn drop(&mut self) {
@@ -157,13 +162,37 @@ struct Scope {
     incoming: Arc<Mailbox>,
     module: bool,
     closing: bool,
+    active_transfers: Arc<Mutex<Vec<Transfer>>>,
+    activity_gen: Arc<AtomicU64>,
+    parent_waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 impl Drop for Scope {
     fn drop(&mut self) {
+        let remaining = std::mem::take(
+            &mut *self
+                .active_transfers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        if !remaining.is_empty() {
+            let canceled: Vec<Transfer> = remaining
+                .into_iter()
+                .map(|item| {
+                    let start = item.started_at;
+                    item.cancel(start)
+                })
+                .collect();
+            self.outgoing.send(Task::Transfers(canceled));
+        }
+        self.activity_gen.fetch_add(1, Ordering::Relaxed);
         self.incoming.close(true);
         self.outgoing.close(false);
+        if let Some(w) = &self.parent_waker {
+            w();
+        }
     }
 }
+type SharedWaker = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 #[derive(Default)]
 pub(crate) struct State {
     scope: Option<Scope>,
@@ -171,6 +200,8 @@ pub(crate) struct State {
     children: HashMap<ObjId, Option<Pipe>>,
     rr_cursor: usize,
     pub(crate) isolated: bool,
+    net_waker: SharedWaker,
+    local_activity_gen: u64,
 }
 impl State {
     pub(crate) fn document(isolated: bool) -> Self {
@@ -179,11 +210,77 @@ impl State {
             ..Default::default()
         }
     }
+    pub(crate) fn set_net_waker(&mut self, waker: &Arc<dyn Fn() + Send + Sync>) {
+        *self.net_waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(waker));
+    }
     pub(crate) fn dedicated(&self) -> bool {
         self.scope.is_some()
     }
     pub(crate) fn busy(&self) -> bool {
         self.children.values().flatten().any(|p| p.output.ready())
+    }
+    pub(crate) fn live_count(&self) -> usize {
+        self.children
+            .values()
+            .flatten()
+            .filter(|p| !p.output.finished())
+            .count()
+    }
+    pub(crate) fn active_transfer_count(&self) -> usize {
+        self.children
+            .values()
+            .flatten()
+            .map(|p| {
+                p.active_transfers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len()
+            })
+            .sum()
+    }
+    pub(crate) fn activity_gen(&self) -> u64 {
+        self.children
+            .values()
+            .flatten()
+            .fold(self.local_activity_gen, |acc, p| {
+                acc.wrapping_add(p.activity_gen.load(Ordering::Relaxed))
+            })
+    }
+    pub(crate) fn collect_active_transfers(&self, out: &mut Vec<Transfer>) {
+        for pipe in self.children.values().flatten() {
+            let guard = pipe
+                .active_transfers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for item in guard.iter() {
+                let mut snap = item.clone();
+                snap.duration_ms = snap.started_at.elapsed().as_millis() as u64;
+                out.push(snap);
+            }
+        }
+    }
+    /// Moves still-active worker transfers into `transfers` as `Canceled`,
+    /// skipping any ID already recorded in `transfers[skip_from..]` (e.g. a
+    /// completion drained from the worker mailbox during `terminate()`).
+    fn cancel_pipe_transfers(pipe: &Pipe, transfers: &mut Vec<Transfer>, skip_from: usize) -> bool {
+        let mut guard = pipe
+            .active_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_empty() {
+            return false;
+        }
+        let skip_from = skip_from.min(transfers.len());
+        let already: std::collections::HashSet<u64> =
+            transfers[skip_from..].iter().map(|t| t.id).collect();
+        for item in guard.drain(..) {
+            if already.contains(&item.id) {
+                continue;
+            }
+            let start = item.started_at;
+            transfers.push(item.cancel(start));
+        }
+        true
     }
     pub(crate) fn trace(&self, rt: &JsRuntime, mut mark: impl FnMut(ObjId)) {
         for (&id, child) in &self.children {
@@ -204,6 +301,7 @@ impl State {
         for slot in self.children.values_mut() {
             if slot.as_ref().is_some_and(|p| p.realm == realm) {
                 *slot = None;
+                self.local_activity_gen = self.local_activity_gen.wrapping_add(1);
             }
         }
     }
@@ -222,17 +320,47 @@ fn start(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultValue {
     };
     let init = loader::Init::parse(rt, args)?;
     let slot = Slot::reserve().ok_or_else(|| throw_dom_exception(rt, 22, "QuotaExceededError"))?;
+    let initial_active = if init.transfer_id != 0 {
+        let req = HttpRequest::subresource_get(init.url.clone(), &init.origin);
+        vec![Transfer::with_id_and_kind(
+            init.transfer_id,
+            &req,
+            TransferKind::Worker,
+            TransferState::Pending,
+            init.started_at,
+        )]
+    } else {
+        Vec::new()
+    };
+    let active_transfers = Arc::new(Mutex::new(initial_active));
+    let activity_gen = Arc::new(AtomicU64::new(1));
+    let shared_waker = Arc::clone(&rt.workers.net_waker);
+    let parent_waker: Option<Arc<dyn Fn() + Send + Sync>> = Some(Arc::new(move || {
+        if let Some(w) = shared_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            w();
+        }
+    }));
     let pipe = Pipe {
         realm: rt.realms.current,
         input: Arc::default(),
         output: Arc::default(),
         control: Interrupt::default(),
+        active_transfers: Arc::clone(&active_transfers),
+        activity_gen: Arc::clone(&activity_gen),
     };
     let scope = Scope {
         incoming: pipe.input.clone(),
         outgoing: pipe.output.clone(),
         module: init.module,
         closing: false,
+        active_transfers,
+        activity_gen,
+        parent_waker,
     };
     let control = pipe.control.clone();
     std::thread::Builder::new()
@@ -244,6 +372,7 @@ fn start(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultValue {
         })
         .map_err(|_| throw_dom_exception(rt, 0, "OperationError"))?;
     rt.workers.children.insert(id, Some(pipe));
+    rt.workers.local_activity_gen = rt.workers.local_activity_gen.wrapping_add(1);
     Ok(JsVal::Object(id))
 }
 fn post(rt: &mut JsRuntime, target: Option<Arc<Mailbox>>, args: &[JsVal]) -> ResultValue {
@@ -291,6 +420,10 @@ fn deliver(rt: &mut JsRuntime, id: ObjId, task: Task) {
             rt.drain_microtasks();
         }
         Task::Log(entry) => rt.console.push(entry),
+        Task::Transfers(items) => {
+            rt.transfers.extend(items);
+            rt.workers.local_activity_gen = rt.workers.local_activity_gen.wrapping_add(1);
+        }
     }
 }
 /// Dedicated-worker half of HTML "report an exception": an error the
@@ -374,18 +507,78 @@ pub(crate) fn tick_budgeted(rt: &mut JsRuntime, deadline: f64, max_msgs: usize) 
     }
     count != 0
 }
+fn sync_worker_transfers(
+    rt: &mut JsRuntime,
+    out: &Mailbox,
+    active_slot: &Mutex<Vec<Transfer>>,
+    activity_gen: &AtomicU64,
+    parent_waker: &Option<Arc<dyn Fn() + Send + Sync>>,
+    last_gen: &mut u64,
+) {
+    let mut notify = false;
+    let has_batch = !rt.transfers.is_empty();
+    let cur_gen = rt.net_activity_gen();
+    // Publish the active snapshot BEFORE emitting completions, so a racing
+    // `terminate()` on the owner thread never sees a transfer both as a
+    // drained completion and as a stale in-flight entry.
+    if has_batch || cur_gen != *last_gen {
+        *last_gen = cur_gen;
+        let active = rt.collect_active_transfers();
+        *active_slot.lock().unwrap_or_else(|e| e.into_inner()) = active;
+        notify = true;
+    }
+    if has_batch {
+        let batch = std::mem::take(&mut rt.transfers);
+        out.send(Task::Transfers(batch));
+        notify = true;
+    }
+    if notify {
+        activity_gen.fetch_add(1, Ordering::Relaxed);
+        if let Some(w) = parent_waker {
+            w();
+        }
+    }
+}
+
 fn run(init: loader::Init, scope: Scope) {
     if crate::interrupt::requested() {
         return;
     }
     let input = scope.incoming.clone();
     let out = scope.outgoing.clone();
+    let active_slot = scope.active_transfers.clone();
+    let activity_gen = scope.activity_gen.clone();
+    let parent_waker = scope.parent_waker.clone();
     let module = init.module;
     let filename = init.url.to_string();
     let loaded = match init.load() {
-        Ok(script) => script,
-        Err(e) => {
+        Ok((script, done_transfer)) => {
+            active_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            if let Some(t) = done_transfer {
+                out.send(Task::Transfers(vec![t]));
+            }
+            activity_gen.fetch_add(1, Ordering::Relaxed);
+            if let Some(w) = &parent_waker {
+                w();
+            }
+            script
+        }
+        Err((e, failed_transfer)) => {
+            active_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            if let Some(t) = failed_transfer {
+                out.send(Task::Transfers(vec![t]));
+            }
+            activity_gen.fetch_add(1, Ordering::Relaxed);
             out.send(Task::Error(e, filename));
+            if let Some(w) = &parent_waker {
+                w();
+            }
             return;
         }
     };
@@ -419,14 +612,38 @@ fn run(init: loader::Init, scope: Scope) {
     rt.indexed.partition = loaded.database_partition;
     rt.document_base_url = loaded.url;
     install_scope(&mut rt, loaded.name);
+    let mut last_net_gen = 0u64;
     let status = if module {
-        run_module(&mut rt, &input, &source, credentials).map_err(|e| rt.format_console_val(&e, 0))
+        run_module(
+            &mut rt,
+            &input,
+            &out,
+            &active_slot,
+            &activity_gen,
+            &parent_waker,
+            &mut last_net_gen,
+            &source,
+            credentials,
+        )
+        .map_err(|e| rt.format_console_val(&e, 0))
     } else {
-        rt.eval_script(&source).map(|_| ())
+        let res = rt.eval_script(&source).map(|_| ());
+        res
     };
+    sync_worker_transfers(
+        &mut rt,
+        &out,
+        &active_slot,
+        &activity_gen,
+        &parent_waker,
+        &mut last_net_gen,
+    );
     drop(source);
     if let Err(msg) = status {
         out.send(Task::Error(msg, filename));
+        if let Some(w) = &parent_waker {
+            w();
+        }
         return;
     }
     while !rt.workers.closing() {
@@ -453,19 +670,33 @@ fn run(init: loader::Init, scope: Scope) {
         for entry in rt.console.drain(..).take(128) {
             out.send(Task::Log(entry));
         }
-        rt.transfers.clear();
+        sync_worker_transfers(
+            &mut rt,
+            &out,
+            &active_slot,
+            &activity_gen,
+            &parent_waker,
+            &mut last_net_gen,
+        );
         if !rt.workers.closing() && !rt.channels.busy() {
             input.wait(if rt.has_active_animations() { 4 } else { 32 });
         }
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn run_module(
     rt: &mut JsRuntime,
     input: &Mailbox,
+    out: &Mailbox,
+    active_slot: &Mutex<Vec<Transfer>>,
+    activity_gen: &AtomicU64,
+    parent_waker: &Option<Arc<dyn Fn() + Send + Sync>>,
+    last_net_gen: &mut u64,
     text: &str,
     credentials: Credentials,
 ) -> Result<(), JsVal> {
     let root = rt.worker_module(text, credentials)?;
+    sync_worker_transfers(rt, out, active_slot, activity_gen, parent_waker, last_net_gen);
     while !rt.workers.closing() {
         if let Some(langs) = input.take_languages() {
             rt.set_languages(langs);
@@ -473,9 +704,11 @@ fn run_module(
         rt.begin_task();
         if rt.poll_worker_module(root)? {
             rt.drain_microtasks();
+            sync_worker_transfers(rt, out, active_slot, activity_gen, parent_waker, last_net_gen);
             break;
         }
         rt.tick_timers_and_raf();
+        sync_worker_transfers(rt, out, active_slot, activity_gen, parent_waker, last_net_gen);
         std::thread::sleep(Duration::from_millis(2));
     }
     Ok(())
@@ -492,7 +725,18 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     });
     rt.set_native_method(proto, "terminate", |rt, this, _| {
         let id = child(rt, this)?;
-        rt.workers.children.insert(id, None);
+        if let Some(Some(pipe)) = rt.workers.children.insert(id, None) {
+            // Drain any already-emitted transfers before tearing down the pipe,
+            // and mark still-active worker transfers as Canceled.
+            let drained_from = rt.transfers.len();
+            while let Some(task) = pipe.output.receive() {
+                if let Task::Transfers(items) = task {
+                    rt.transfers.extend(items);
+                }
+            }
+            State::cancel_pipe_transfers(&pipe, &mut rt.transfers, drained_from);
+            rt.workers.local_activity_gen = rt.workers.local_activity_gen.wrapping_add(1);
+        }
         Ok(JsVal::Undefined)
     });
     rt.set_global("crossOriginIsolated", JsVal::Bool(rt.workers.isolated));

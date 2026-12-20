@@ -10,8 +10,9 @@ pub(crate) mod address;
 pub mod console;
 mod menu;
 mod motion;
-mod network;
+pub mod network;
 mod paint;
+pub mod perf;
 pub use menu::{BrowserCommand, MenuPage};
 pub use paint::{paint_browser_chrome, paint_hovered_link_pill, paint_scrollbar};
 pub use motion::has_active_ui_animation;
@@ -46,7 +47,7 @@ fn text_baseline(fonts: &mut FontSystem, rect: Rect, size: f32) -> f32 {
     let (asc, desc) = fonts.font_vertical_metrics(FONT_UI, size, 400, false);
     (rect.y + (rect.height + asc + desc) * 0.5).round()
 }
-pub const DEVTOOLS_W: f32 = 390.0;
+pub const DEVTOOLS_W: f32 = 420.0;
 
 // Метрики гайда (docs/design/guide.md): панель 44 px, кнопка 32×32,
 // адресная строка 32 px radius 8 px, фокус 2 px, закладки 30 px.
@@ -78,6 +79,7 @@ pub enum DevToolsTab {
     Elements,
     Console,
     Network,
+    Performance,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -453,7 +455,8 @@ pub struct ChromeLayout {
     pub scrollbar_track: Rect,
     pub scrollbar_thumb: Rect,
     pub devtools_rect: Rect,
-    pub devtools_tab_btns: [Rect; 3],
+    pub devtools_tab_btns: [Rect; 4],
+    pub devtools_telemetry_strip: Rect,
     pub devtools_console_toolbar: Rect,
     pub devtools_console_copy_btn: Rect,
     pub devtools_console_copy_all_btn: Rect,
@@ -462,6 +465,8 @@ pub struct ChromeLayout {
     pub devtools_console_scrollbar_track: Rect,
     pub devtools_console_scrollbar_thumb: Rect,
     pub devtools_repl_rect: Rect,
+    pub devtools_network_hits: network::NetworkHitRects,
+    pub devtools_perf_hits: perf::PerfHitRects,
     pub webpage_viewport: Rect,
 }
 
@@ -658,15 +663,21 @@ impl ChromeLayout {
                 width: dt_w,
                 height: content_h,
             };
-            let tab_btn_w = (dt_w - 16.0) / 3.0;
-            for i in 0..3 {
+            let tab_btn_w = (dt_w - 16.0) / 4.0;
+            for i in 0..4 {
                 cl.devtools_tab_btns[i] = Rect {
                     x: dx + 8.0 + (i as f32) * tab_btn_w,
                     y: content_y + 6.0,
-                    width: tab_btn_w - 4.0,
+                    width: (tab_btn_w - 4.0).max(16.0),
                     height: 26.0,
                 };
             }
+            cl.devtools_telemetry_strip = Rect {
+                x: dx + 8.0,
+                y: content_y + 36.0,
+                width: (dt_w - 16.0).max(16.0),
+                height: perf::TELEMETRY_STRIP_H,
+            };
             cl.devtools_repl_rect = Rect {
                 x: dx + 8.0,
                 y: content_y + content_h - 36.0,
@@ -675,7 +686,7 @@ impl ChromeLayout {
             };
             cl.devtools_console_toolbar = Rect {
                 x: dx + 8.0,
-                y: content_y + 38.0,
+                y: content_y + 62.0,
                 width: (dt_w - 16.0).max(16.0),
                 height: console::TOOLBAR_H,
             };
@@ -760,6 +771,8 @@ pub struct ChromeRenderState<'a> {
     pub context_menu: Option<&'a ContextMenu>,
     pub devtools_tab: DevToolsTab,
     pub console_view: Option<&'a console::ConsoleViewState>,
+    pub network_view: Option<&'a network::NetworkViewState>,
+    pub perf_state: Option<&'a perf::AppPerfState>,
     pub mouse_pos: (f32, f32),
     pub anim_phase: f32,
     pub caret_visible: bool,
@@ -977,6 +990,8 @@ mod tests {
                 context_menu: None,
                 devtools_tab: DevToolsTab::Elements,
                 console_view: None,
+                network_view: None,
+                perf_state: None,
                 mouse_pos: (0.0, 0.0),
                 anim_phase: 0.0,
                 caret_visible: false,

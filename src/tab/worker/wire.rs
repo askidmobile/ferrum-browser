@@ -127,6 +127,8 @@ pub(super) struct Init {
     pub seed: process::Seed,
     pub search_template: String,
     pub user_activated: bool,
+    pub net_epoch_id: u32,
+    pub net_clock_base_ms: u64,
 }
 wire_fields!(Init {
     tab,
@@ -136,14 +138,22 @@ wire_fields!(Init {
     zoom,
     seed,
     search_template,
-    user_activated
+    user_activated,
+    net_epoch_id,
+    net_clock_base_ms
 });
-wire_enum!(DevToolsTab{0=>Elements,1=>Console,2=>Network});
+wire_enum!(DevToolsTab{0=>Elements,1=>Console,2=>Network,3=>Performance});
+wire_enum!(NetReqState{0=>Queued,1=>Pending,2=>Streaming,3=>Done,4=>Failed,5=>Canceled,6=>Opaque});
+wire_enum!(NetInitiatorKind{
+    0=>Document,1=>Style,2=>Script,3=>Module,4=>Fetch,5=>Xhr,6=>Beacon,
+    7=>Image,8=>Font,9=>Media,10=>Worker,11=>Iframe,12=>Preload,13=>Other
+});
 wire_fields!(View {
     w,
     h,
     dark,
     reduced_motion,
+    preserve_net_log,
     lang,
     caret,
     visible,
@@ -186,9 +196,22 @@ wire_fields!(Status {
     selected,
     pointer_captured,
     matches,
-    active_match
+    active_match,
+    pending_doc_net,
+    pending_bg_net,
+    cum_js_us,
+    cum_style_us,
+    cum_layout_us,
+    cum_paint_us,
+    scroll_blit_hit,
+    dirty_pixels_pct,
+    telemetry_seq,
+    renderer_epoch
 });
 wire_fields!(NetLogEntry {
+    id,
+    state,
+    kind,
     method,
     url,
     status,
@@ -197,14 +220,53 @@ wire_fields!(NetLogEntry {
     size_bytes,
     encoded_body_size,
     transfer_size,
-    duration_ms
+    started_ms,
+    duration_ms,
+    is_subframe
+});
+wire_fields!(PerfLongTask {
+    at_ms,
+    duration_us,
+    stage,
+    is_long_task,
+    detail
+});
+wire_fields!(PerfSnapshot {
+    js_eval_us,
+    js_timers_us,
+    js_raf_us,
+    js_events_us,
+    js_microtasks_obs_us,
+    js_gc_us,
+    style_us,
+    layout_us,
+    paint_us,
+    scroll_blit_hit,
+    scroll_blit_hit_pct,
+    dirty_pixels_pct,
+    gpu_nv12_active,
+    style_recalcs,
+    layout_passes,
+    paint_passes,
+    dom_nodes,
+    styled_nodes,
+    layout_boxes,
+    decoded_images,
+    active_subframes,
+    active_workers,
+    js_live_objects,
+    js_heap_bytes,
+    image_media_bytes,
+    long_tasks
 });
 wire_fields!(Inspector {
     rows,
     node,
     computed,
     console,
-    network
+    network,
+    network_collected,
+    perf
 });
 wire_fields!(crate::storage::DownloadItem {
     filename,
@@ -367,7 +429,14 @@ impl Update {
         if let Some(panel) = &self.inspector
             && (panel.rows.len() > 320
                 || panel.console.len() > 320
-                || panel.network.len() > 28
+                || panel.network.len() > crate::tab::inspector::MAX_INSPECTOR_NET_ROWS
+                || panel.network.iter().any(|e| {
+                    e.method.len() > 96 || e.url.len() > 16384 || e.content_type.len() > 1024
+                })
+                || panel.perf.as_ref().is_some_and(|p| {
+                    p.long_tasks.len() > ferrum_js::LONG_TASK_RING_CAP
+                        || p.long_tasks.iter().any(|t| t.detail.len() > 512)
+                })
                 || panel
                     .rows
                     .iter()
@@ -416,11 +485,9 @@ impl Output {
         let mut spare_frame = None;
         let mut spare_video = None;
         if let Some(status) = other.status {
-            if self
-                .status
-                .as_ref()
-                .is_some_and(|old| old.generation != status.generation)
-            {
+            if self.status.as_ref().is_some_and(|old| {
+                old.generation != status.generation || old.renderer_epoch != status.renderer_epoch
+            }) {
                 spare_frame = self.frame.take();
                 spare_video = self.video.replace(None);
                 self.inspector = None;
@@ -463,8 +530,15 @@ impl Output {
         if other.context.is_some() {
             self.context = other.context;
         }
-        if other.inspector.is_some() {
-            self.inspector = other.inspector;
+        if let Some(mut incoming) = other.inspector {
+            if !incoming.network_collected
+                && let Some(prev) = &mut self.inspector
+                && prev.network_collected
+            {
+                incoming.network = std::mem::take(&mut prev.network);
+                incoming.network_collected = true;
+            }
+            self.inspector = Some(incoming);
         }
         self.opened.extend(
             other

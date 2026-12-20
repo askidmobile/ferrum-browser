@@ -774,10 +774,24 @@ pub fn paint_browser_chrome(
         );
     }
 
+    let pill_reserved = if !omni_focused {
+        perf::paint_toolbar_pill(
+            painter,
+            fonts,
+            layout.star_btn,
+            ob,
+            active,
+            std::time::Instant::now(),
+            lang,
+            &pal,
+        )
+    } else {
+        0.0
+    };
     let text_rect = Rect {
         x: ob.x + 30.0,
         y: ob.y + 2.0,
-        width: (ob.width - 64.0).max(20.0),
+        width: (ob.width - 64.0 - pill_reserved).max(20.0),
         height: ob.height - 4.0,
     };
     if !omni_focused && matches!(scheme, "https" | "http") {
@@ -1346,39 +1360,78 @@ fn paint_devtools_panel(
     painter.fill_rect(dr.x, dr.y, dr.width, dr.height, pal.panel_bg);
     painter.fill_rect(dr.x, dr.y, 1.0, dr.height, pal.border);
 
-    let tabs = [
-        (DevToolsTab::Elements, s.devtools_elements),
-        (DevToolsTab::Console, s.devtools_console),
-        (DevToolsTab::Network, s.devtools_network),
+    let now = std::time::Instant::now();
+    let pending_net = tab.pending_total_net();
+    let net_tab_label = if pending_net > 0 {
+        std::borrow::Cow::Owned(format!("{} ({pending_net})", s.devtools_network))
+    } else {
+        std::borrow::Cow::Borrowed(s.devtools_network)
+    };
+    let tabs: [(DevToolsTab, std::borrow::Cow<'_, str>); 4] = [
+        (DevToolsTab::Elements, std::borrow::Cow::Borrowed(s.devtools_elements)),
+        (DevToolsTab::Console, std::borrow::Cow::Borrowed(s.devtools_console)),
+        (DevToolsTab::Network, net_tab_label),
+        (DevToolsTab::Performance, std::borrow::Cow::Borrowed(s.devtools_perf)),
     ];
     for (i, (kind, label)) in tabs.iter().enumerate() {
         let br = layout.devtools_tab_btns[i];
         let active = state.devtools_tab == *kind;
+        let hov = !active && br.contains(state.mouse_pos.0, state.mouse_pos.1);
         painter.fill_rounded_rect(
             br.x,
             br.y,
             br.width,
             br.height,
             [6.0; 4],
-            if active { pal.selection_bg } else { pal.omnibox_bg },
+            if active {
+                pal.selection_bg
+            } else if hov {
+                pal.btn_hover
+            } else {
+                pal.omnibox_bg
+            },
         );
-        let tw = fonts.measure_text(label, FONT_UI, 12.0, 600, false, 0.0);
+        let max_tw = (br.width - 6.0).max(8.0);
+        let fitted = address::elide(label.as_ref(), false, |txt| {
+            fonts.measure_text(txt, FONT_UI, 11.5, 600, false, 0.0) <= max_tw
+        });
+        let tw = fonts.measure_text(&fitted, FONT_UI, 11.5, 600, false, 0.0);
+        let color = if active {
+            pal.link
+        } else if *kind == DevToolsTab::Network && pending_net > 0 {
+            pal.warning
+        } else {
+            pal.text
+        };
         painter.draw_text(
             fonts,
-            br.x + (br.width - tw) * 0.5,
-            item_center_y(br, 12.0),
-            label,
+            br.x + ((br.width - tw) * 0.5).max(3.0),
+            item_center_y(br, 11.5),
+            &fitted,
             FONT_UI,
-            12.0,
+            11.5,
             600,
             false,
             0.0,
-            if active { pal.link } else { pal.text },
+            color,
         );
     }
 
-    let body_y = dr.y + 38.0;
-    let body_h = (dr.height - 44.0).max(40.0);
+    let default_perf = perf::AppPerfState::default();
+    let perf_state = state.perf_state.unwrap_or(&default_perf);
+    perf::paint_strip(
+        painter,
+        fonts,
+        layout.devtools_telemetry_strip,
+        tab,
+        perf_state,
+        now,
+        pal,
+        lang,
+    );
+
+    let body_y = dr.y + 62.0;
+    let body_h = (dr.height - 68.0).max(40.0);
 
     let info = tab.inspector(state.devtools_tab);
     match state.devtools_tab {
@@ -1514,7 +1567,37 @@ fn paint_devtools_panel(
         DevToolsTab::Network => {
             painter.push_clip(dr.x + 8.0, body_y, dr.width - 16.0, body_h);
             let body = Rect { x: dr.x + 8., y: body_y, width: dr.width - 16., height: body_h };
-            network::paint(painter, fonts, body, &info.network, state.mouse_pos, pal, lang);
+            network::paint(
+                painter,
+                fonts,
+                body,
+                &info.network,
+                tab.preserve_net_log(),
+                tab.net_snapshot_elapsed_ms(now),
+                state.network_view,
+                &mut layout.devtools_network_hits,
+                state.mouse_pos,
+                pal,
+                lang,
+            );
+            painter.pop_clip();
+        }
+        DevToolsTab::Performance => {
+            painter.push_clip(dr.x + 8.0, body_y, dr.width - 16.0, body_h);
+            let body = Rect { x: dr.x + 8., y: body_y, width: dr.width - 16., height: body_h };
+            perf::paint_panel(
+                painter,
+                fonts,
+                body,
+                tab,
+                info.perf.as_ref(),
+                perf_state,
+                &mut layout.devtools_perf_hits,
+                state.mouse_pos,
+                now,
+                pal,
+                lang,
+            );
             painter.pop_clip();
         }
     }

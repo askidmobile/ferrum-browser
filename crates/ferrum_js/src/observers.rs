@@ -696,19 +696,30 @@ fn broadcast(
         if deadline.is_some() && n_cb > 1 {
             rt.view.observers.rr_cursor = (idx + 1) % n_cb;
         }
-        rt.with_realm(obs_realm, |rt| {
-            let this = JsVal::Object(id);
-            let events = take(rt, id);
-            rt.step_budget = rt.task_budget();
-            if let Err(err) = rt.call_function(callback, this.clone(), &[events, this]) {
-                let msg = rt.format_console_val(&err, 0);
-                rt.console.push(ConsoleEntry {
-                    level: LogLevel::Error,
-                    text: format!("Observer: {msg}"),
+        let obs_kind = if intersection {
+            "IntersectionObserver"
+        } else {
+            "ResizeObserver"
+        };
+        rt.with_perf_stage(
+            crate::vm::PerfStage::JsMicrotasksObs,
+            move |rt| rt.fn_perf_detail(callback, obs_kind),
+            |rt| {
+                rt.with_realm(obs_realm, |rt| {
+                    let this = JsVal::Object(id);
+                    let events = take(rt, id);
+                    rt.step_budget = rt.task_budget();
+                    if let Err(err) = rt.call_function(callback, this.clone(), &[events, this]) {
+                        let msg = rt.format_console_val(&err, 0);
+                        rt.console.push(ConsoleEntry {
+                            level: LogLevel::Error,
+                            text: format!("Observer: {msg}"),
+                        });
+                    }
+                    rt.drain_microtasks();
                 });
-            }
-            rt.drain_microtasks();
-        });
+            },
+        );
         ran = true;
     }
     (ran, deferred)

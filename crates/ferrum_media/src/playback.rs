@@ -94,6 +94,12 @@ pub struct Snapshot {
     pub dropped: u64,
     pub failed: Option<String>,
     pub audio_error: Option<String>,
+    pub net_status: u16,
+    pub net_from_cache: bool,
+    pub net_bytes: u64,
+    pub net_content_type: String,
+    pub net_final_url: String,
+    pub net_complete: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -347,6 +353,25 @@ impl Bytes for SourceHandle {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .buffered(from, to),
+        }
+    }
+}
+
+impl SourceHandle {
+    fn sync_net_telemetry(&self, snap: &mut Snapshot) {
+        if let Self::Network(remote) = self
+            && let Ok(r) = remote.try_lock()
+        {
+            snap.net_status = if r.origin_tainted { 0 } else { r.initial_status };
+            snap.net_from_cache = r.from_cache && r.fetched == 0;
+            snap.net_bytes = r.fetched.saturating_add(r.cached);
+            if snap.net_content_type.is_empty() && !r.origin_tainted {
+                snap.net_content_type = r.content_type.clone();
+            }
+            if snap.net_final_url.is_empty() && !r.origin_tainted {
+                snap.net_final_url = r.final_url().to_owned();
+            }
+            snap.net_complete = r.is_fully_downloaded();
         }
     }
 }
@@ -1746,6 +1771,7 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
         // be published before collect(), so sample taint when the read retires.
         if !read_pending {
             snap.origin_tainted |= source.tainted();
+            source.sync_net_telemetry(&mut snap);
         }
         snap.ready = true;
         if let Some(worker) = &audio_worker {

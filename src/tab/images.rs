@@ -39,7 +39,7 @@ pub(super) struct ImageQueue {
     failed: HashSet<String>,
     original: HashMap<String, String>,
     aliases: HashMap<String, Vec<String>>,
-    bytes: usize,
+    pub(super) bytes: usize,
 }
 
 struct ImageAnimTrack {
@@ -1942,6 +1942,8 @@ mod stop_loading_tests {
         let raw_src = "https://example.test/card.png".to_string();
         tab.tx
             .send(NetWorkerMsg {
+                req_id: 0,
+                started_at: std::time::Instant::now(),
                 generation: tab.fetch_generation,
                 kind: NetResourceKind::Image {
                     raw_src: raw_src.clone(),

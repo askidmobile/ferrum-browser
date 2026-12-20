@@ -640,6 +640,41 @@ define_strings! {
     net_incomplete,
     /// Template `{size}`: decoded response body size in Network details.
     net_after_decoding,
+    devtools_perf,
+    net_col_kind,
+    net_pending_badge,
+    net_canceled_badge,
+    net_preserve_log,
+    net_filter_all,
+    net_filter_pending,
+    /// Template `{active}`, `{total}`: live active and total request counts in Network toolbar.
+    net_active_total,
+    net_state_pending,
+    net_state_streaming,
+    net_state_canceled,
+    perf_strip_layout,
+    perf_strip_paint,
+    /// Template `{n}`: pending network request count in DevTools telemetry strip.
+    perf_strip_net_wait,
+    perf_pill_busy,
+    /// Template `{n}`: background pending network count in toolbar status pill.
+    perf_pill_net,
+    perf_sec_budget,
+    perf_sec_stages,
+    perf_sec_memory,
+    perf_sec_long_tasks,
+    perf_stage_style,
+    perf_stage_ui_gpu,
+    perf_ram_tab,
+    perf_js_heap,
+    perf_images_media,
+    /// Template `{dom}`, `{styles}`, `{boxes}`: live tree complexity counts in Performance tab.
+    perf_dom_counts,
+    /// Template `{frames}`, `{workers}`: live child iframe and Web Worker counts in Performance tab.
+    perf_frames_workers,
+    perf_long_tasks_empty,
+    /// Template `{time}`: live hung/busy main-thread duration banner.
+    perf_stalled_banner,
 
     // --- Start page (`about:home`) ---
     /// Template `{engine}`: search field placeholder for non-Yandex providers.
@@ -870,6 +905,45 @@ impl Strings {
     pub fn site_info_stats_http_cache_line(&self, mem: &str, disk: &str) -> String {
         fmt2(self.site_info_stats_http_cache, "{mem}", mem, "{disk}", disk)
     }
+
+    /// Formats the Network toolbar active/total counter (`"Act: {active} · Total: {total}"`).
+    pub fn net_active_total_label(&self, active: usize, total: usize) -> String {
+        let a = active.to_string();
+        let t = total.to_string();
+        fmt2(self.net_active_total, "{active}", &a, "{total}", &t)
+    }
+
+    /// Formats the DevTools telemetry strip pending-network counter (`"Net: {n} wait"`).
+    pub fn perf_strip_net_wait_label(&self, count: usize) -> String {
+        let n = count.to_string();
+        fmt1(self.perf_strip_net_wait, "{n}", &n)
+    }
+
+    /// Formats the toolbar background-network status pill (`"Net: {n}"`).
+    pub fn perf_pill_net_label(&self, count: usize) -> String {
+        let n = count.to_string();
+        fmt1(self.perf_pill_net, "{n}", &n)
+    }
+
+    /// Formats the DOM / styled / layout box complexity line in the Performance panel.
+    pub fn perf_dom_counts_label(&self, dom: u32, styles: u32, boxes: u32) -> String {
+        let d = dom.to_string();
+        let st = styles.to_string();
+        let b = boxes.to_string();
+        fmt3(self.perf_dom_counts, "{dom}", &d, "{styles}", &st, "{boxes}", &b)
+    }
+
+    /// Formats the child frames / Web Workers count line in the Performance panel.
+    pub fn perf_frames_workers_label(&self, frames: u16, workers: u16) -> String {
+        let f = frames.to_string();
+        let w = workers.to_string();
+        fmt2(self.perf_frames_workers, "{frames}", &f, "{workers}", &w)
+    }
+
+    /// Formats the live hung/busy thread alert banner (`"Main thread busy: {time}…"`).
+    pub fn perf_stalled_banner_label(&self, time: &str) -> String {
+        fmt1(self.perf_stalled_banner, "{time}", time)
+    }
 }
 
 /// Single-pass placeholder substitution that never re-scans substituted values.
@@ -988,6 +1062,19 @@ pub fn format_duration_ms(lang: Language, ms: u64) -> String {
     }
 }
 
+/// Formats a pipeline stage duration in microseconds (`0.0 ms`..`999 ms`, or `1.25 s` at ≥ 1 s).
+pub fn format_stage_us(lang: Language, us: u32) -> String {
+    let s = lang.strings();
+    let comma = lang.decimal_comma();
+    if us >= 1_000_000 {
+        format!("{} {}", format_decimal(us as f64 / 1_000_000.0, 2, comma), s.unit_s)
+    } else if us >= 10_000 {
+        format!("{} {}", format_decimal(us as f64 / 1_000.0, 1, comma), s.unit_ms)
+    } else {
+        format!("{} {}", format_decimal(us as f64 / 1_000.0, 2, comma), s.unit_ms)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1002,6 +1089,12 @@ mod tests {
         ("site_info_stats_http_cache", &["{mem}", "{disk}"]),
         ("devtools_computed_css", &["{tag}"]),
         ("net_after_decoding", &["{size}"]),
+        ("net_active_total", &["{active}", "{total}"]),
+        ("perf_strip_net_wait", &["{n}"]),
+        ("perf_pill_net", &["{n}"]),
+        ("perf_dom_counts", &["{dom}", "{styles}", "{boxes}"]),
+        ("perf_frames_workers", &["{frames}", "{workers}"]),
+        ("perf_stalled_banner", &["{time}"]),
         ("start_search_in", &["{engine}"]),
         ("cache_meter_sub", &["{max}", "{count}"]),
         ("list_showing_of", &["{shown}", "{total}"]),

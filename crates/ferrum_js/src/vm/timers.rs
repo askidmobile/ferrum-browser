@@ -59,7 +59,8 @@ impl JsRuntime {
         self.queries.discard_realm(realm);
         self.view.observers.discard_realm(realm, &self.heap);
         self.image_tasks.discard_realm(realm, &self.heap);
-        self.requests.discard_realm(realm, &self.heap);
+        self.requests
+            .discard_realm(realm, &self.heap, &mut self.transfers);
         self.streams.discard_realm(realm, &self.heap);
         crate::file_reader::discard_realm(self, realm);
         crate::events::discard_realm_signals(self, realm);
@@ -200,9 +201,21 @@ impl JsRuntime {
                 self.timers.remove(&id);
             }
             let saved = std::mem::replace(&mut self.scheduling.nesting, task.nesting);
-            self.with_realm(task.realm, |rt| {
-                rt.run_scheduled(task.callback, &[], "Timer")
-            });
+            let timer_kind = if task.interval_ms.is_some() {
+                "setInterval"
+            } else {
+                "setTimeout"
+            };
+            let cb = task.callback;
+            self.with_perf_stage(
+                PerfStage::JsTimers,
+                move |rt| rt.fn_perf_detail(cb, timer_kind),
+                |rt| {
+                    rt.with_realm(task.realm, |rt| {
+                        rt.run_scheduled(cb, &[], "Timer")
+                    });
+                },
+            );
             self.scheduling.nesting = saved;
             ran = true;
             let fired = self.now_ms();
@@ -238,9 +251,15 @@ impl JsRuntime {
                 if !self.is_live_context_realm(realm) {
                     continue;
                 }
-                self.with_realm(realm, |rt| {
-                    rt.run_scheduled(cb, &[JsVal::Number(now)], "rAF")
-                });
+                self.with_perf_stage(
+                    PerfStage::JsRaf,
+                    move |rt| rt.fn_perf_detail(cb, "requestAnimationFrame"),
+                    |rt| {
+                        rt.with_realm(realm, |rt| {
+                            rt.run_scheduled(cb, &[JsVal::Number(now)], "rAF")
+                        });
+                    },
+                );
                 ran = true;
                 if self.agent_checkpoint_pending() || crate::interrupt::requested() {
                     break;
@@ -316,13 +335,19 @@ impl JsRuntime {
             if !self.is_live_context_realm(realm) {
                 continue;
             }
-            self.with_realm(realm, |rt| {
-                let d = rt.alloc_obj(
-                    Some(rt.dom_interfaces["IdleDeadline"]),
-                    ObjectKind::IdleDeadline(if late { 0. } else { end.max(time) }),
-                );
-                rt.run_scheduled(cb, &[JsVal::Object(d)], "Idle callback");
-            });
+            self.with_perf_stage(
+                PerfStage::JsTimers,
+                move |rt| rt.fn_perf_detail(cb, "requestIdleCallback"),
+                |rt| {
+                    rt.with_realm(realm, |rt| {
+                        let d = rt.alloc_obj(
+                            Some(rt.dom_interfaces["IdleDeadline"]),
+                            ObjectKind::IdleDeadline(if late { 0. } else { end.max(time) }),
+                        );
+                        rt.run_scheduled(cb, &[JsVal::Object(d)], "Idle callback");
+                    });
+                },
+            );
             count += 1;
         }
         count > 0
