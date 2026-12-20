@@ -802,3 +802,88 @@ fn sop_opaque_same_origin_fetch_get_svg_document_and_live_mirror_realm_tasks() {
     );
     server.join().unwrap();
 }
+
+#[test]
+fn codex_round1_live_attr_clone_adopt_mirror_script_reconcile_and_xpath_pi() {
+    let main_html = r#"<!doctype html><html><body>
+        <iframe id="child" src="/child.html"></iframe>
+    </body></html>"#;
+    let child_html = r#"<!doctype html><html><body><div id="box"></div></body></html>"#;
+
+    let (base, server) = common::server(3, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", main_html),
+            "/favicon.ico" => common::response("404 Not Found", "", ""),
+            "/child.html" => common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", child_html),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    page.wait_until(
+        "Boolean(document.getElementById('child').contentDocument && document.getElementById('child').contentDocument.getElementById('box')) ? 'ready' : 'wait'",
+        "ready",
+        Duration::from_secs(5),
+    );
+
+    page.eval(
+        r##"
+        window.__codexR1 = "pending";
+        setTimeout(() => {
+            window.__codexR1 = (() => {
+                // 1. Live Attr value preserved across cloneNode, importNode, and adoptNode
+                const el = document.createElement("div");
+                el.setAttribute("data-k", "old");
+                const attr = el.getAttributeNode("data-k");
+                el.setAttribute("data-k", "new");
+                const cloned = attr.cloneNode();
+                if (cloned.value !== "new") return "clone-stale:" + cloned.value;
+                const otherDoc = new Document();
+                const imported = otherDoc.importNode(attr);
+                if (imported.value !== "new" || imported.ownerDocument !== otherDoc) {
+                    return "import-stale:" + imported.value;
+                }
+                const adopted = otherDoc.adoptNode(attr);
+                if (adopted !== attr || adopted.value !== "new" || adopted.ownerElement !== null || adopted.ownerDocument !== otherDoc) {
+                    return "adopt-stale:" + adopted.value;
+                }
+
+                // 2. Reconcile inline script DOM mutations inside mirrored same-origin child Tab
+                const childDoc = document.getElementById("child").contentDocument;
+                const box = childDoc.getElementById("box");
+                const sc = childDoc.createElement("script");
+                sc.textContent = "const sib = document.createElement('span'); sib.id = 'added-by-script'; sib.textContent = 'synced'; document.getElementById('box').appendChild(sib);";
+                box.appendChild(sc);
+                const found = childDoc.querySelector("#added-by-script");
+                if (!found || found.textContent !== "synced" || box.childNodes.length !== 2) {
+                    return "mirror-script-not-synced:" + (found ? found.textContent : "null") + ":" + box.childNodes.length;
+                }
+
+                // 3. XPath comment() vs processing-instruction() distinction
+                const xmlDoc = new DOMParser().parseFromString(
+                    "<r><?work alpha?><!-- real-comment --><?other beta?></r>",
+                    "application/xml"
+                );
+                const cCount = xmlDoc.evaluate("count(//comment())", xmlDoc, null, XPathResult.NUMBER_TYPE, null).numberValue;
+                const piAll = xmlDoc.evaluate("count(//processing-instruction())", xmlDoc, null, XPathResult.NUMBER_TYPE, null).numberValue;
+                const piWork = xmlDoc.evaluate("count(//processing-instruction('work'))", xmlDoc, null, XPathResult.NUMBER_TYPE, null).numberValue;
+                const piName = xmlDoc.evaluate("local-name(//processing-instruction('work'))", xmlDoc, null, XPathResult.STRING_TYPE, null).stringValue;
+                const piVal = xmlDoc.evaluate("string(//processing-instruction('work'))", xmlDoc, null, XPathResult.STRING_TYPE, null).stringValue;
+                if (`${cCount}|${piAll}|${piWork}|${piName}|${piVal}` !== "1|2|1|work|alpha") {
+                    return `xpath:${cCount}|${piAll}|${piWork}|${piName}|${piVal}`;
+                }
+
+                return "ok";
+            })();
+        }, 0);
+        "##,
+    );
+    page.wait_until(
+        "window.__codexR1 !== 'pending' ? 'done' : 'wait'",
+        "done",
+        Duration::from_secs(5),
+    );
+    assert_eq!(page.eval("window.__codexR1"), "ok");
+    server.join().unwrap();
+}

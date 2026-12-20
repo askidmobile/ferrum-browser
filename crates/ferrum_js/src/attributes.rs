@@ -185,27 +185,25 @@ pub(crate) fn get_map(rt: &mut JsRuntime, node: NodeId, key: &str) -> Option<JsV
     by_name(rt, node, key)
 }
 
+pub(crate) fn live_attr_value(rt: &JsRuntime, attr: &AttrData) -> String {
+    if let Some(n) = attr.owner_element {
+        rt.doc
+            .get_attribute_ns(n, attr.namespace_uri.as_deref(), attr.local_name())
+            .unwrap_or_else(|| attr.value.clone())
+    } else {
+        attr.value.clone()
+    }
+}
+
 pub(crate) fn get_attr(rt: &mut JsRuntime, attr: &AttrData, key: &str) -> Option<JsVal> {
     let owner_doc_id = attr
         .owner_element
         .map_or(attr.owner_doc, |n| rt.doc.nodes[n.0].owner_doc);
-    let live_val = || {
-        if let Some(n) = attr.owner_element {
-            if let Some(ref ns) = attr.namespace_uri {
-                rt.doc.get_attribute_ns(n, Some(ns), attr.local_name())
-            } else {
-                rt.doc.get_attribute_dom(n, &attr.name)
-            }
-        } else {
-            None
-        }
-        .unwrap_or_else(|| attr.value.clone())
-    };
     Some(match key {
         "nodeType" => JsVal::Number(2.0),
         "name" | "nodeName" => JsVal::str(&attr.name),
         "localName" => JsVal::str(attr.local_name()),
-        "value" | "nodeValue" | "textContent" => JsVal::str(live_val()),
+        "value" | "nodeValue" | "textContent" => JsVal::str(live_attr_value(rt, attr)),
         "ownerElement" => attr
             .owner_element
             .map(|n| wrap_dom_node(rt, n))

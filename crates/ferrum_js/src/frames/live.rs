@@ -1483,10 +1483,11 @@ pub(crate) fn insert_into_mirror(
         for (child_id, local_id) in pairs {
             mirror.remember(child_id, local_id);
         }
+        mirror.generation = None;
         if let Some(cell) = mirror.child.upgrade()
             && let Ok(c) = cell.try_borrow()
         {
-            mirror.generation = Some(c.doc.dirty_generation);
+            mirror.sync(&mut rt.doc, &c.doc, sub);
         }
     }
 }

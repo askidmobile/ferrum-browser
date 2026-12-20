@@ -24,6 +24,7 @@ fn transfer(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], clone: bool) -> Res
     {
         if clone {
             let mut copy = *attr_box;
+            copy.value = crate::attributes::live_attr_value(rt, &copy);
             copy.owner_element = None;
             copy.owner_doc = owner;
             let new_attr = rt.alloc_obj(
@@ -33,17 +34,18 @@ fn transfer(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], clone: bool) -> Res
             return Ok(JsVal::Object(new_attr));
         } else {
             let mut data = *attr_box;
+            data.value = crate::attributes::live_attr_value(rt, &data);
             if let Some(el_id) = data.owner_element {
                 let local = data.local_name().to_owned();
-                if data.namespace_uri.is_some() {
-                    crate::attributes::remove_ns(
-                        rt,
-                        el_id,
-                        data.namespace_uri.as_deref(),
-                        &local,
-                    );
-                } else {
-                    crate::attributes::remove(rt, el_id, &data.name);
+                crate::attributes::remove_ns(
+                    rt,
+                    el_id,
+                    data.namespace_uri.as_deref(),
+                    &local,
+                );
+                if data.namespace_uri.is_none() {
+                    rt.image_attr_changed(el_id, &data.name);
+                    crate::media::attr_changed(rt, el_id, &data.name);
                 }
                 data.owner_element = None;
             }

@@ -1955,6 +1955,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             && let ObjectKind::Attribute(attr) = &rt.heap[o.0].kind
         {
             let mut copy = (**attr).clone();
+            copy.value = crate::attributes::live_attr_value(rt, &copy);
             copy.owner_element = None;
             let proto = rt.dom_interfaces["Attr"];
             return Ok(JsVal::Object(
