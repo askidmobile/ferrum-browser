@@ -34,6 +34,14 @@ struct Fragment {
 }
 
 impl Fragment {
+    fn needed(&self, node: &LayoutNode) -> bool {
+        if let Some(id) = node.dom_node {
+            self.targets.contains(&id) || self.ancestors.contains(&id)
+        } else {
+            node.pseudo_origin.is_none() && node.children.iter().any(|child| self.needed(child))
+        }
+    }
+
     fn branch(
         &mut self,
         doc: &Document,
@@ -42,7 +50,7 @@ impl Fragment {
         in_motion: bool,
     ) -> Option<LayoutNode> {
         self.count += 1;
-        if self.count > 192 || node.pseudo_origin.is_some() {
+        if self.count > 192 {
             return None;
         }
         let moving = in_motion || node.dom_node.is_some_and(|id| self.targets.contains(&id));
@@ -81,11 +89,10 @@ impl Fragment {
         out.dims = node.dims.clone();
         out.is_fixed = node.is_fixed;
         for child in &node.children {
-            if moving
-                || child
-                    .dom_node
-                    .is_none_or(|n| self.targets.contains(&n) || self.ancestors.contains(&n))
-            {
+            // Skip unrelated generated decoration on an ancestor. It can
+            // have no real DOM target below it. Inside the moving subtree
+            // keep the already positioned decoration as a static box.
+            if moving || self.needed(child) {
                 out.children
                     .push(self.branch(doc, child, id.unwrap_or(parent), moving)?);
             }
@@ -132,12 +139,17 @@ impl Scene {
             ..Default::default()
         };
         for id in motion.targets() {
+            // Reserve the swept corners of a rotating box without also
+            // picking up unrelated thumbnails beside a small indicator.
+            let pad = tree.node_bounds.get(&id).map_or(0., |r| {
+                ((r.width.hypot(r.height) - r.width.min(r.height)) * 0.5).ceil()
+            });
             let Some(r) = tree.node_viewport_rect_with_outset(
                 id,
                 tab.scroll_x / z,
                 tab.scroll_y / z,
                 None,
-                [14.; 4],
+                [pad; 4],
             ) else {
                 continue;
             };
@@ -487,6 +499,8 @@ mod tests {
             r#"<!doctype html><title>ready</title>
             <style>
                 body { margin:0; background:white }
+                body::before { content:""; position:absolute; top:0; left:0;
+                    width:100%; height:10px; background:blue }
                 #spinner { position:absolute; left:50px; top:50px; width:36px; height:36px;
                     border-radius:50%; border:5px solid transparent; border-top-color:#222;
                     animation:spin 900ms linear infinite }
@@ -514,5 +528,6 @@ mod tests {
         assert!(scene.validate(&mut fonts));
         assert!(scene.advance(&mut fonts, Instant::now() + Duration::from_millis(220)));
         assert!(scene.painter.pixels != frame.pixels_slice());
+        assert_eq!(&scene.painter.pixels[..8000], &frame.pixels_slice()[..8000]);
     }
 }
