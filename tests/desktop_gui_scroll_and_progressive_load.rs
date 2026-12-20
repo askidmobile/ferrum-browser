@@ -784,6 +784,75 @@ fn active_scroll_suppresses_hover_cascade_and_localizes_settled_hover_transition
         &mut cancel_win,
         "after non-delta animation cancel + localized hover transition",
     );
+
+    // 5. Zero-height (`width: 100px; height: 0`) child `#line` gaining and losing a 10px
+    //    `outline` via `#parent:hover #line` must expand local outline outsets before checking
+    //    for empty bounds so localized hover paints and clears the outline bit-for-bit!
+    let zero_h_html = r#"<!doctype html><html><head><meta charset="utf-8"><style>
+        body { margin: 0; background: #0f172a; }
+        #parent { width: 160px; height: 80px; margin: 40px; background: rgb(30, 41, 59); padding-top: 30px; }
+        #line { width: 100px; height: 0; margin-left: 20px; }
+        #parent:hover #line { outline: 10px solid rgb(239, 68, 68); }
+    </style></head><body><div id="parent"><div id="line"></div></div></body></html>"#;
+    let mut zh_win = PlatformWindow::new_headless(WindowConfig {
+        width: 360,
+        height: 260,
+        ..Default::default()
+    });
+    let mut zh_app = BrowserApp::new_isolated(360, 260, Some(&data_url(zero_h_html)));
+    wait_ready(&mut zh_app, &mut zh_win);
+    let zh_vp = zh_app.chrome_layout.webpage_viewport;
+    let zh_epoch = zh_app.cur_tab().paint_epoch();
+
+    zh_app.handle_event(
+        WindowEvent::MouseMove {
+            x: zh_vp.x + 80.0,
+            y: zh_vp.y + 70.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut zh_win,
+    );
+    zh_app.tick(&mut zh_win);
+    zh_app.render_and_present(&mut zh_win);
+    assert_eq!(
+        zh_app.cur_tab().paint_epoch(),
+        zh_epoch,
+        "zero-height outline hover must stay localized without bumping paint_epoch"
+    );
+    let outline_y = (zh_vp.y as u32) + 70;
+    assert_eq!(
+        headless_fb(&zh_win)[(outline_y * 360 + 90) as usize],
+        0xFFEF4444,
+        "zero-height child outline must paint red (0xFFEF4444) on parent :hover"
+    );
+    assert_matches_full_repaint_reference(
+        &mut zh_app,
+        &mut zh_win,
+        "zero-height child gaining 10px outline on parent :hover",
+    );
+
+    // Move pointer off `#parent` and verify the 10px outline clears cleanly without stale red ink!
+    let zh_epoch_unhover = zh_app.cur_tab().paint_epoch();
+    zh_app.handle_event(
+        WindowEvent::MouseMove {
+            x: zh_vp.x + 320.0,
+            y: zh_vp.y + 220.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut zh_win,
+    );
+    zh_app.tick(&mut zh_win);
+    zh_app.render_and_present(&mut zh_win);
+    assert_eq!(
+        zh_app.cur_tab().paint_epoch(),
+        zh_epoch_unhover,
+        "zero-height outline unhover must stay localized without bumping paint_epoch"
+    );
+    assert_matches_full_repaint_reference(
+        &mut zh_app,
+        &mut zh_win,
+        "zero-height child losing 10px outline on parent unhover",
+    );
 }
 
 #[test]

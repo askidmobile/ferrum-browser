@@ -1258,11 +1258,13 @@ impl LayoutTree {
             None => self.placements(scroll_x, scroll_y, elem_scroll_y).item(index),
         };
         let mut border = self.static_nodes[index].border_box;
-        if border.width <= 0.0 || border.height <= 0.0 {
+        if border.width <= 0.0 && border.height <= 0.0 {
             return Some(Rect::default());
         }
         border.x -= it.x_scroll;
         border.y -= it.y_scroll;
+        border.width = border.width.max(0.0);
+        border.height = border.height.max(0.0);
         let ol = outset[0].max(0.0);
         let ot = outset[1].max(0.0);
         let or = outset[2].max(0.0);
@@ -1273,6 +1275,9 @@ impl LayoutTree {
             width: border.width + ol + or,
             height: border.height + ot + ob,
         };
+        if expanded.width <= 0.0 || expanded.height <= 0.0 {
+            return Some(Rect::default());
+        }
         let r = mapped(expanded, it.world);
         if r.width <= 0.0 || r.height <= 0.0 {
             return Some(Rect::default());
