@@ -191,7 +191,14 @@ impl Mirror {
     }
 }
 
-pub(super) fn install(rt: &mut JsRuntime, frame: NodeId, sub: NodeId, doc: &Document, url: &Url) {
+pub(super) fn install(
+    rt: &mut JsRuntime,
+    frame: NodeId,
+    sub: NodeId,
+    doc: &Document,
+    url: &Url,
+    base_url: &Url,
+) {
     rt.doc.set_doc_meta(
         sub,
         doc.doc_content_type(doc.root()),
@@ -199,7 +206,7 @@ pub(super) fn install(rt: &mut JsRuntime, frame: NodeId, sub: NodeId, doc: &Docu
         doc.is_html_doc(doc.root()),
         doc.doc_wrapper_kind(doc.root()),
     );
-    let realm = crate::realms::create_mirror_realm(rt, sub, url);
+    let realm = crate::realms::create_mirror_realm(rt, sub, url, base_url);
     let mut mirror = Mirror {
         frame,
         child: Parent::new(),

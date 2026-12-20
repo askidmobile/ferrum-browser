@@ -1142,20 +1142,29 @@ fn run_document(
     let mut opener_closed = false;
     let mut latest_host_names: Option<Vec<(String, bool)>> = None;
     let shm_reg: Arc<Mutex<ShmRegistry>> = Arc::default();
-    let mut host = Host {
-        pipe: pipe.clone(),
-        gate: gate.clone(),
-        writer: writer.clone(),
-        session,
-        http: http.clone(),
-        current: Document {
-            network: Network::new(
-                http.clone(),
-                init.tab,
-                init.seed.generation,
-                init.url.clone(),
-                main,
-            ),
+        let network = Network::new(
+            http.clone(),
+            init.tab,
+            init.seed.generation,
+            init.url.clone(),
+            main,
+        );
+        if init.url.scheme == "about"
+            && init.url.opaque.as_deref() == Some("blank")
+            && session.popup.sandbox.is_none_or(|sb| sb.allow_same_origin)
+            && let Some(ref origin_str) = session.popup.creator_origin
+            && let Ok(origin_url) = Url::parse(origin_str)
+        {
+            network.allow_inherited_origin(&origin_url);
+        }
+        let mut host = Host {
+            pipe: pipe.clone(),
+            gate: gate.clone(),
+            writer: writer.clone(),
+            session,
+            http: http.clone(),
+            current: Document {
+                network,
             requested: init.url.clone(),
             internal,
             alive: Arc::new(()),

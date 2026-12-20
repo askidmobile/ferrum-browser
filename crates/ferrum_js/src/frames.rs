@@ -3471,6 +3471,14 @@ pub fn sync_mirror_url(rt: &mut JsRuntime, id: NodeId, url: &Url) {
 }
 
 pub fn set_document(rt: &mut JsRuntime, id: NodeId, doc: Option<(&Document, &Url)>) {
+    set_document_with_base(rt, id, doc.map(|(d, u)| (d, u, u)));
+}
+
+pub fn set_document_with_base(
+    rt: &mut JsRuntime,
+    id: NodeId,
+    doc: Option<(&Document, &Url, &Url)>,
+) {
     if let Some(sub) = rt.iframe_docs.remove(&id)
         && let Some(old_mirror) = rt.frames.mirrors.remove(&sub)
         && let Some(mirror_realm) = old_mirror.realm
@@ -3480,14 +3488,14 @@ pub fn set_document(rt: &mut JsRuntime, id: NodeId, doc: Option<(&Document, &Url
     if let Some(&win) = rt.frames.proxies.get(&Endpoint::Child(id)) {
         clear_child_proxy_target(rt, win);
     }
-    let Some((doc, url)) = doc else {
+    let Some((doc, url, base_url)) = doc else {
         rt.frames.pending_child_ops.retain(|(n, _)| *n != id);
         rt.frames.restricted.insert(id);
         return;
     };
     rt.frames.restricted.remove(&id);
     let sub = rt.doc.alloc_node(NodeKind::Document);
-    live::install(rt, id, sub, doc, url);
+    live::install(rt, id, sub, doc, url, base_url);
     rt.iframe_docs.insert(id, sub);
 }
 
@@ -3497,23 +3505,27 @@ pub type Parent = Weak<RefCell<JsRuntime>>;
 
 pub fn link_parent(rt: &mut JsRuntime, parent: &Parent) {
     rt.frames.parent = Weak::new();
-    if parent.upgrade().is_some_and(|p| {
-        p.try_borrow().is_ok_and(|outer| {
-            !rt.frames.opaque
-                && !outer.frames.opaque
-                && matches!(rt.base_url.scheme.as_str(), "http" | "https")
-                && rt.base_url.same_origin(&outer.base_url)
+    let child_origin = origin_string(rt);
+    if !rt.frames.opaque
+        && child_origin != "null"
+        && parent.upgrade().is_some_and(|p| {
+            p.try_borrow().is_ok_and(|outer| {
+                !outer.frames.opaque && origin_string(&outer) == child_origin
+            })
         })
-    }) {
+    {
         rt.frames.parent = parent.clone();
     }
 }
 
 fn same_origin_parent(rt: &JsRuntime) -> Option<Rc<RefCell<JsRuntime>>> {
     let p = rt.frames.parent.upgrade()?;
-    let valid = p.try_borrow().ok().is_some_and(|outer| {
-        !rt.frames.opaque && !outer.frames.opaque && rt.base_url.same_origin(&outer.base_url)
-    });
+    let child_origin = origin_string(rt);
+    let valid = !rt.frames.opaque
+        && child_origin != "null"
+        && p.try_borrow()
+            .ok()
+            .is_some_and(|outer| !outer.frames.opaque && origin_string(&outer) == child_origin);
     valid.then_some(p)
 }
 

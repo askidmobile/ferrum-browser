@@ -2794,6 +2794,7 @@ pub(crate) fn create_mirror_realm(
     rt: &mut JsRuntime,
     sub_doc: NodeId,
     url: &Url,
+    base_url: &Url,
 ) -> Option<RealmId> {
     if ferrum_platform::stack_is_low() {
         return None;
@@ -2858,7 +2859,7 @@ pub(crate) fn create_mirror_realm(
             defer_finish_frame: None,
         },
         saved: Some(Box::new(RealmIntrinsics::empty(
-            url.clone(),
+            base_url.clone(),
             initial_vp,
             None,
         ))),

@@ -482,29 +482,43 @@ pub(crate) fn set_body(
     Ok(())
 }
 
+fn document_origin_url(rt: &JsRuntime) -> ferrum_net::Url {
+    if !rt.frames.opaque
+        && rt.base_url.scheme == "about"
+        && rt.base_url.opaque.as_deref() == Some("blank")
+        && let Some(ref origin) = rt.frames.inherited_origin
+        && let Ok(parsed) = ferrum_net::Url::parse(origin)
+        && matches!(parsed.scheme.as_str(), "http" | "https")
+    {
+        return parsed;
+    }
+    rt.base_url.clone()
+}
+
 fn realm_origin_url(rt: &JsRuntime, realm: crate::realms::RealmId) -> ferrum_net::Url {
+    let doc_origin = document_origin_url(rt);
     if realm == 0 {
-        return rt.base_url.clone();
+        return doc_origin;
     }
     if let Some(raw) = rt.realms.doc_url_for(realm)
         && let Ok(parsed) = ferrum_net::Url::parse(raw)
         && matches!(parsed.scheme.as_str(), "http" | "https")
-        && parsed.same_origin(&rt.base_url)
+        && parsed.same_origin(&doc_origin)
     {
         return parsed;
     }
     let base = rt
         .realms
         .document_base_url_for(realm, &rt.document_base_url);
-    let same_origin = if matches!(rt.base_url.scheme.as_str(), "http" | "https") {
-        matches!(base.scheme.as_str(), "http" | "https") && base.same_origin(&rt.base_url)
+    let same_origin = if matches!(doc_origin.scheme.as_str(), "http" | "https") {
+        matches!(base.scheme.as_str(), "http" | "https") && base.same_origin(&doc_origin)
     } else {
-        base.scheme == rt.base_url.scheme && base == &rt.base_url
+        base.scheme == doc_origin.scheme && base == &doc_origin
     };
     if same_origin {
         base.clone()
     } else {
-        rt.base_url.clone()
+        doc_origin
     }
 }
 

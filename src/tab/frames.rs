@@ -1376,6 +1376,7 @@ impl Tab {
                 child_name_for_parent,
             ));
         }
+        let self_eff_origin = self.effective_origin();
         let self_window_name = self.current_window_name().filter(|n| !n.is_empty());
         let top_window_name_raw = if self.frames.context.is_none() {
             self_window_name.clone()
@@ -1407,21 +1408,25 @@ impl Tab {
                     .context
                     .as_ref()
                     .is_some_and(|c| c.opaque);
+                let child_eff_origin = child.tab.effective_origin();
                 let same_origin_parent = !child.tab.frames.denied
                     && !parent_opaque
                     && !child_opaque
-                    && parent_http
-                    && self.url.same_origin(&child.tab.url);
+                    && self_eff_origin != "null"
+                    && child_eff_origin == self_eff_origin;
                 let same_origin_top = !child.tab.frames.denied
                     && !child_opaque
-                    && matches!(child.tab.url.scheme.as_str(), "http" | "https")
+                    && child_eff_origin != "null"
                     && child
                         .tab
                         .frames
                         .context
                         .as_ref()
                         .and_then(|c| c.policy.ancestors.first())
-                        .is_some_and(|top| top.same_origin(&child.tab.url));
+                        .is_some_and(|top| {
+                            matches!(top.scheme.as_str(), "http" | "https")
+                                && top.web_origin() == child_eff_origin
+                        });
                 if let Some(ctx) = child.tab.frames.context.as_mut() {
                     ctx.initial_parent_frames = parent_entries.clone();
                     ctx.initial_top_frames = top_entries.clone();
@@ -1956,6 +1961,7 @@ impl Tab {
         let mut mirror_anim_notices: Vec<(u16, NodeId, ferrum_js::CssAnimationNotice)> = Vec::new();
         let mut child_open_reqs: Vec<(bool, String, bool, bool, ferrum_js::OpenTabRequest, bool)> =
             Vec::new();
+        let self_eff_origin = self.effective_origin();
         let child_ids: Vec<NodeId> = self.frames.children.keys().copied().collect();
         for id in child_ids {
             let sibling_pending = self.js.as_ref().is_some_and(|p| {
@@ -2307,13 +2313,18 @@ impl Tab {
                     if child.doc_exposed != Some(tab.nav_generation) {
                         if tab.synced_parent_doc_gen != Some(tab.nav_generation) {
                             let same_origin = !tab.frames.context.as_ref().unwrap().opaque
-                                && self.url.same_origin(&tab.url);
+                                && self_eff_origin != "null"
+                                && tab.effective_origin() == self_eff_origin;
                             let child_url = tab.js.as_ref().map_or(&tab.url, |rt| &rt.base_url);
-                            bridge::set_document(
+                            let child_base = tab
+                                .js
+                                .as_ref()
+                                .map_or(&tab.resolve_base_url, |rt| &rt.document_base_url);
+                            bridge::set_document_with_base(
                                 js,
                                 id,
                                 if same_origin {
-                                    tab.doc().map(|doc| (doc, child_url))
+                                    tab.doc().map(|doc| (doc, child_url, child_base))
                                 } else {
                                     None
                                 },
@@ -2337,13 +2348,18 @@ impl Tab {
                         if child.doc_exposed != Some(tab.nav_generation) {
                             let same_origin = !tab.frames.denied
                                 && !tab.frames.context.as_ref().unwrap().opaque
-                                && self.url.same_origin(&tab.url);
+                                && self_eff_origin != "null"
+                                && tab.effective_origin() == self_eff_origin;
                             let child_url = tab.js.as_ref().map_or(&tab.url, |rt| &rt.base_url);
-                            bridge::set_document(
+                            let child_base = tab
+                                .js
+                                .as_ref()
+                                .map_or(&tab.resolve_base_url, |rt| &rt.document_base_url);
+                            bridge::set_document_with_base(
                                 js,
                                 id,
                                 if same_origin {
-                                    tab.doc().map(|doc| (doc, child_url))
+                                    tab.doc().map(|doc| (doc, child_url, child_base))
                                 } else {
                                     None
                                 },

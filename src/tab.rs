@@ -2404,7 +2404,9 @@ impl Tab {
         from_history: bool,
     ) {
         let is_blank = req.url.scheme == "about" && req.url.opaque.as_deref() == Some("blank");
+        let opaque_ctx = self.frames.context.as_ref().is_some_and(|c| c.opaque);
         if is_blank
+            && !opaque_ctx
             && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin)
             && let Some(creator) = blank_creator
         {
@@ -2464,7 +2466,7 @@ impl Tab {
         }
 
         if let Some(context) = &self.frames.context {
-            if !context.policy.allows(&url) {
+            if !is_about_blank && !context.policy.allows(&url) {
                 return;
             }
             req.embedding = Some(context.policy.clone());
@@ -2626,7 +2628,7 @@ impl Tab {
             self.creator_origin = None;
         }
         self.resolve_base_url = if is_about_blank
-            && self.frames.context.is_none()
+            && !self.frames.context.as_ref().is_some_and(|c| c.opaque)
             && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin)
             && let Some(ref creator) = self.creator_base_url
             && matches!(creator.scheme.as_str(), "http" | "https")
@@ -2665,7 +2667,15 @@ impl Tab {
                 is_subframe: self.frames.context.is_some(),
             });
             self.bump_net_ledger();
-            self.install_html_document(url.clone(), html, Some(title), None, storage);
+            let inherited_csp = if is_about_blank {
+                self.frames
+                    .context
+                    .as_ref()
+                    .and_then(|c| c.policy.parent_policy.clone())
+            } else {
+                None
+            };
+            self.install_html_document(url.clone(), html, Some(title), inherited_csp, storage);
             return;
         }
 
@@ -3531,7 +3541,7 @@ impl Tab {
         }
         let fallback_base = if final_url.scheme == "about"
             && final_url.opaque.as_deref() == Some("blank")
-            && self.frames.context.is_none()
+            && !self.frames.context.as_ref().is_some_and(|c| c.opaque)
             && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin)
             && let Some(ref creator) = self.creator_base_url
             && matches!(creator.scheme.as_str(), "http" | "https")
@@ -3864,6 +3874,8 @@ impl Tab {
         if !self.host_named_windows.is_empty() {
             rt.set_host_named_windows(&self.host_named_windows);
         }
+        let opaque_frame = self.frames.context.as_ref().is_some_and(|ctx| ctx.opaque)
+            || self.popup_sandbox.is_some_and(|sb| !sb.allow_same_origin);
         if self.frames.context.is_none() {
             if let Some(sb) = self.popup_sandbox {
                 if !sb.allow_forms {
@@ -3874,14 +3886,6 @@ impl Tab {
                     rt.set_global("origin", ferrum_js::value::JsVal::str("null"));
                 }
             }
-            if final_url.scheme == "about"
-                && final_url.opaque.as_deref() == Some("blank")
-                && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin)
-                && let Some(creator_origin) = self.creator_origin.clone()
-            {
-                rt.frames.inherited_origin = Some(creator_origin.clone());
-                rt.set_global("origin", ferrum_js::value::JsVal::str(creator_origin));
-            }
             if let Some(ref name) = self.window_name
                 && !name.is_empty()
             {
@@ -3890,6 +3894,14 @@ impl Tab {
             if let Some((opener_tab_id, opener_nav_gen, popup_id)) = self.opener {
                 rt.set_window_opener(opener_tab_id, opener_nav_gen, popup_id);
             }
+        }
+        if !opaque_frame
+            && final_url.scheme == "about"
+            && final_url.opaque.as_deref() == Some("blank")
+            && let Some(creator_origin) = self.creator_origin.clone()
+        {
+            rt.frames.inherited_origin = Some(creator_origin.clone());
+            rt.set_global("origin", ferrum_js::value::JsVal::str(creator_origin));
         }
         if let Some(waker) = &self.net_waker {
             rt.set_net_waker(Arc::clone(waker));
@@ -3901,8 +3913,6 @@ impl Tab {
             rt.restrict_fullscreen(self.allow_fullscreen);
         }
         rt.images.clone_from(&self.images);
-        let opaque_frame = self.frames.context.as_ref().is_some_and(|ctx| ctx.opaque)
-            || self.popup_sandbox.is_some_and(|sb| !sb.allow_same_origin);
         let top = self
             .frames
             .context
@@ -3985,13 +3995,27 @@ impl Tab {
                 context.grandparent_path,
             );
             ferrum_js::frames::link_parent(&mut rt, &self.frames.parent);
+            let effective_origin_url = if matches!(final_url.scheme.as_str(), "http" | "https") {
+                Some(final_url.clone())
+            } else if !opaque_frame
+                && final_url.scheme == "about"
+                && final_url.opaque.as_deref() == Some("blank")
+            {
+                self.creator_origin
+                    .as_deref()
+                    .and_then(|o| Url::parse(o).ok())
+                    .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+            } else {
+                None
+            };
             let same_origin_parent = !context.opaque
-                && matches!(final_url.scheme.as_str(), "http" | "https")
-                && context
-                    .policy
-                    .ancestors
-                    .last()
-                    .is_some_and(|p| p.same_origin(&final_url));
+                && effective_origin_url.as_ref().is_some_and(|eff| {
+                    context
+                        .policy
+                        .ancestors
+                        .last()
+                        .is_some_and(|p| p.same_origin(eff))
+                });
             if same_origin_parent {
                 for entry in &mut context.initial_parent_frames {
                     if entry.target == ferrum_js::frames::ChildTarget::SelfWindow {
@@ -4000,12 +4024,13 @@ impl Tab {
                 }
             }
             let same_origin_top = !context.opaque
-                && matches!(final_url.scheme.as_str(), "http" | "https")
-                && context
-                    .policy
-                    .ancestors
-                    .first()
-                    .is_some_and(|top| top.same_origin(&final_url));
+                && effective_origin_url.as_ref().is_some_and(|eff| {
+                    context
+                        .policy
+                        .ancestors
+                        .first()
+                        .is_some_and(|top| top.same_origin(eff))
+                });
             ferrum_js::frames::sync_remote_state(
                 &mut rt,
                 context.initial_parent_frames.clone(),
@@ -4021,11 +4046,11 @@ impl Tab {
             if let Some(parent_cell) = self.frames.parent.upgrade()
                 && let Ok(mut outer) = parent_cell.try_borrow_mut()
             {
-                ferrum_js::frames::set_document(
+                ferrum_js::frames::set_document_with_base(
                     &mut outer,
                     context.frame_id,
                     if same_origin_parent {
-                        Some((&rt.doc, &rt.base_url))
+                        Some((&rt.doc, &rt.base_url, &rt.document_base_url))
                     } else {
                         None
                     },
@@ -5434,6 +5459,7 @@ impl Tab {
                     target.scheme == "about" && target.opaque.as_deref() == Some("blank");
                 if is_blank || self.url.allows_navigation_to(&target) {
                     let blank_creator = if is_blank
+                        && !self.frames.context.as_ref().is_some_and(|c| c.opaque)
                         && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin)
                     {
                         if js_nav_explicit_blank {

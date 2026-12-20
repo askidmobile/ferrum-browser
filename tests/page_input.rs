@@ -8548,3 +8548,155 @@ fn iframe_blank_reset_nested_parent_noreferrer_and_recycled_realm_reply_isolatio
 
     drop(task);
 }
+
+#[test]
+fn iframe_self_about_blank_navigation_and_inherited_blank_same_origin_fetch() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+    use std::sync::{Arc, Mutex};
+    let api_origins: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let api_origins_srv = Arc::clone(&api_origins);
+    let (base, task) = common::server(32, move |req| {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        if path == "/api" {
+            let origin_hdr = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("origin:"))
+                .map(|l| l.trim().to_owned());
+            api_origins_srv.lock().unwrap().push(origin_hdr);
+            let body = "api-ok";
+            return format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+        }
+        let body = match path {
+            "/top" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<iframe id='sub' src='/sub' style='display:block;width:200px;height:40px;border:0'></iframe>",
+                "<button id='open-blank' style='display:block;width:200px;height:30px' ",
+                "onclick=\"window.__b = window.open('about:blank', 'bFetch');\">open-blank</button>",
+                "<button id='open-noop' style='display:block;width:200px;height:30px' ",
+                "onclick=\"window.open('about:blank', '_blank', 'noopener');\">open-noop</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/sub" => concat!(
+                "<!doctype html><html><head><base href='/sub-assets/'></head><body style='margin:0'>",
+                "<button id='self-blank' style='display:block;width:200px;height:40px' ",
+                "onclick=\"window.open('about:blank', '_self');\">self-blank</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/top"));
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..14 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Loaded host-managed HTTP(S) iframe calling `window.open('about:blank', '_self')`
+    //    must replace its document with `about:blank` while preserving creator origin and base URL.
+    click_at(&mut p, 40.0, 20.0);
+    assert_eq!(
+        p.eval("document.getElementById('sub').contentDocument.URL"),
+        "about:blank",
+        "host-managed iframe window.open('about:blank', '_self') must commit about:blank"
+    );
+    assert_eq!(
+        p.eval("document.getElementById('sub').contentDocument.baseURI"),
+        format!("{base}/sub-assets/"),
+        "host-managed iframe self-navigation to about:blank must retain fallback base URL"
+    );
+
+    // 2a. Unsandboxed inherited-origin `about:blank` popup must succeed on same-origin `fetch('/api', { mode: 'same-origin' })`
+    //     without sending `Origin: null`.
+    click_at(&mut p, 40.0, 55.0); // tabs[1] = inherited-origin about:blank
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.to_string(), "about:blank");
+    p.app.active_tab = 1;
+    p.eval(
+        "window.__fetchOut = 'pending'; \
+         fetch('/api', { mode: 'same-origin' })\
+           .then(r => r.text())\
+           .then(t => { window.__fetchOut = 'ok:' + t; })\
+           .catch(e => { window.__fetchOut = 'err:' + e.name; });",
+    );
+    for _ in 0..14 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.eval("window.__fetchOut"),
+        "ok:api-ok",
+        "unsandboxed inherited-origin about:blank popup must allow same-origin fetch to creator's origin"
+    );
+    {
+        let origins = api_origins.lock().unwrap();
+        assert_eq!(origins.len(), 1);
+        assert_ne!(
+            origins[0].as_deref(),
+            Some("Origin: null"),
+            "same-origin fetch from inherited-origin about:blank must not send Origin: null"
+        );
+    }
+
+    // 2b. Opaque `noopener` `about:blank` popup must still reject `fetch(base + '/api', { mode: 'same-origin' })`.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 85.0); // tabs[2] = opaque about:blank
+    assert_eq!(p.app.tabs.len(), 3);
+    p.app.active_tab = 2;
+    p.eval(&format!(
+        "window.__opaqueFetch = 'pending'; \
+         fetch('{base}/api', {{ mode: 'same-origin' }})\
+           .then(() => {{ window.__opaqueFetch = 'ok'; }})\
+           .catch(e => {{ window.__opaqueFetch = 'err:' + e.name; }});"
+    ));
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.eval("window.__opaqueFetch"),
+        "err:TypeError",
+        "opaque about:blank popup must still reject same-origin mode fetch"
+    );
+
+    drop(task);
+}

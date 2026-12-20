@@ -197,6 +197,19 @@ impl Network {
             })),
         }
     }
+    /// Registers the broker-verified inherited HTTP(S) origin of an unsandboxed
+    /// `about:blank` document so same-origin script fetches and storage succeed.
+    pub fn allow_inherited_origin(&self, origin: &Url) {
+        let mut ctx = self.context();
+        if ctx.top.scheme == "about"
+            && ctx.top.opaque.as_deref() == Some("blank")
+            && matches!(origin.scheme.as_str(), "http" | "https")
+            && ctx.source(origin).is_none()
+        {
+            ctx.sources
+                .push((origin.clone(), None, crate::EmbedderPolicy::default()));
+        }
+    }
     fn context(&self) -> std::sync::MutexGuard<'_, Context> {
         self.ctx.lock().unwrap_or_else(|e| e.into_inner())
     }
