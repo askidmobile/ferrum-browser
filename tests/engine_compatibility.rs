@@ -16,6 +16,42 @@ fn eval(rt: &mut JsRuntime, expr: &str) -> String {
     rt.val_to_string(&v)
 }
 #[test]
+fn attribute_methods_belong_to_elements_when_collecting_custom_element_slots() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            const attrs = ['setAttribute', 'getAttribute', 'hasAttribute', 'removeAttribute',
+                'setAttributeNS', 'getAttributeNS', 'hasAttributeNS', 'removeAttributeNS',
+                'toggleAttribute'];
+            const text = document.createTextNode(' ');
+            const others = [Node.prototype, text, document.createComment(''),
+                document.createDocumentFragment(), document, document.createAttribute('slot')];
+            const elements = [document.body, document.createElementNS('http://www.w3.org/2000/svg', 'svg')];
+            const exposed = attrs.every(name => Object.hasOwn(Element.prototype, name)
+                && elements.every(el => typeof el[name] === 'function')
+                && others.every(node => !(name in node)));
+            let rejected = false;
+            try { Element.prototype.getAttribute.call(text, 'slot'); }
+            catch (e) { rejected = e instanceof TypeError; }
+            class SlotList extends HTMLElement {
+                connectedCallback() {
+                    this.slots = Array.from(this.childNodes, node => node.getAttribute?.('slot') || '-');
+                }
+            }
+            customElements.define('slot-list', SlotList);
+            const host = document.createElement('slot-list');
+            host.innerHTML = ' <span slot="title"></span><!-- end -->';
+            document.body.appendChild(host);
+            [exposed, rejected, host.slots.join('|')].join()
+            "#,
+        ),
+        "true,true,-|title|-"
+    );
+}
+
+#[test]
 fn windows_binary_uses_graphical_subsystem() {
     if cfg!(windows) {
         let file = std::fs::read(env!("CARGO_BIN_EXE_ferrum-browser")).unwrap();

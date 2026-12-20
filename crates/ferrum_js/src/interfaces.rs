@@ -619,6 +619,8 @@ fn descriptors(rt: &mut JsRuntime) {
     for p in [el, char_data] {
         read!(p, "previousElementSibling", "nextElementSibling");
     }
+    // Attribute methods belong to Element. Leaving copies on Node makes
+    // feature detection on Text and Comment succeed with an invalid receiver.
     for k in [
         "setAttribute",
         "getAttribute",
@@ -629,6 +631,12 @@ fn descriptors(rt: &mut JsRuntime) {
         "hasAttributeNS",
         "removeAttributeNS",
         "toggleAttribute",
+    ] {
+        if let Some(slot) = rt.heap[n.0].props.remove(k) {
+            rt.heap[el.0].put(k, slot);
+        }
+    }
+    for k in [
         "getBoundingClientRect",
         "getClientRects",
         "insertAdjacentElement",
