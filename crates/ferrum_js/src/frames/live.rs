@@ -4,8 +4,9 @@ use super::*;
 use crate::web_apis::wrap_dom_node;
 
 pub(super) struct Mirror {
-    frame: NodeId,
+    pub(super) frame: NodeId,
     child: Parent,
+    pub(super) realm: Option<u16>,
     pub(super) url: Url,
     local: HashMap<NodeId, NodeId>,
     remote: HashMap<NodeId, NodeId>,
@@ -60,6 +61,7 @@ pub(crate) fn sweep_functions(frames: &mut FrameState, marked: &[bool]) {
     for mirror in frames.mirrors.values_mut() {
         mirror.methods.retain(|_, (id, _)| marked[id.0]);
     }
+    frames.parent_methods.retain(|_, (id, _)| marked[id.0]);
 }
 
 fn permitted(parent: &JsRuntime, frame: NodeId, child: &JsRuntime) -> bool {
@@ -97,6 +99,13 @@ impl Mirror {
     // child reuses its original wrapper, including in a previous NodeList.
     // A replacement with an identical ID attribute is still a new node.
     fn sync(&mut self, outer: &mut Document, inner: &Document, sub: NodeId) {
+        outer.set_doc_meta(
+            sub,
+            inner.doc_content_type(inner.root()),
+            self.url.to_string(),
+            inner.is_html_doc(inner.root()),
+            inner.doc_wrapper_kind(inner.root()),
+        );
         if self.generation == Some(inner.dirty_generation) {
             return;
         }
@@ -143,9 +152,13 @@ impl Mirror {
                         }
                         _ => {}
                     }
+                    outer.set_cdata(existing, inner.is_cdata(id));
+                    outer.set_pi_target(existing, inner.pi_target(id).map(str::to_owned));
                     existing
                 } else {
                     let copy = outer.alloc_node(source.clone());
+                    outer.set_cdata(copy, inner.is_cdata(id));
+                    outer.set_pi_target(copy, inner.pi_target(id).map(str::to_owned));
                     if let Some(surface) = inner.canvas_surfaces.get(&id) {
                         outer.canvas_surfaces.insert(
                             copy,
@@ -179,9 +192,18 @@ impl Mirror {
 }
 
 pub(super) fn install(rt: &mut JsRuntime, frame: NodeId, sub: NodeId, doc: &Document, url: &Url) {
+    rt.doc.set_doc_meta(
+        sub,
+        doc.doc_content_type(doc.root()),
+        url.to_string(),
+        doc.is_html_doc(doc.root()),
+        doc.doc_wrapper_kind(doc.root()),
+    );
+    let realm = crate::realms::create_mirror_realm(rt, sub, url);
     let mut mirror = Mirror {
         frame,
         child: Parent::new(),
+        realm,
         url: url.clone(),
         local: HashMap::new(),
         remote: HashMap::new(),
@@ -271,11 +293,22 @@ impl Detail {
 pub fn refresh_child(parent: &mut JsRuntime, frame: NodeId, child: &JsRuntime) {
     if let Some(&sub) = parent.iframe_docs.get(&frame)
         && permitted(parent, frame, child)
-        && let Some(link) = parent.frames.mirrors.get_mut(&sub)
     {
-        link.url = child.base_url.clone();
-        link.sync(&mut parent.doc, &child.doc, sub);
-        link.focused = child.focused_node.and_then(|n| link.local.get(&n).copied());
+        let mut realm_to_update = None;
+        if let Some(link) = parent.frames.mirrors.get_mut(&sub) {
+            link.url = child.base_url.clone();
+            link.sync(&mut parent.doc, &child.doc, sub);
+            link.focused = child.focused_node.and_then(|n| link.local.get(&n).copied());
+            realm_to_update = link.realm;
+        }
+        if let Some(r) = realm_to_update {
+            crate::realms::update_mirror_realm_url(parent, r, &child.base_url);
+            if let Some(&doc_obj) = parent.dom_wrappers.get(&sub) {
+                parent.with_realm(r, |rt| {
+                    rt.heap[doc_obj.0].proto = Some(crate::interfaces::prototype_for(rt, sub));
+                });
+            }
+        }
     }
 }
 
@@ -344,11 +377,40 @@ struct Turn<'a> {
     active: &'a mut JsRuntime,
     slot: Rc<RefCell<JsRuntime>>,
     previous: Parent,
+    saved_passive_realm: Option<u16>,
+}
+impl<'a> Turn<'a> {
+    fn enter(
+        rt: &'a mut JsRuntime,
+        frame: NodeId,
+        slot: &Rc<RefCell<JsRuntime>>,
+        mut child: std::cell::RefMut<'_, JsRuntime>,
+    ) -> Self {
+        let saved_passive_realm =
+            (rt.realms.current != 0 && !rt.realms.is_active(rt.realms.current)).then(|| {
+                let prev = rt.realms.current;
+                let owner = crate::realms::connected_active_realm(rt, frame).unwrap_or(0);
+                rt.switch_realm(owner);
+                prev
+            });
+        let previous = std::mem::replace(&mut child.frames.parent, Rc::downgrade(slot));
+        std::mem::swap(rt, &mut *child);
+        drop(child);
+        Self {
+            active: rt,
+            slot: Rc::clone(slot),
+            previous,
+            saved_passive_realm,
+        }
+    }
 }
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         self.active.frames.parent = std::mem::take(&mut self.previous);
         std::mem::swap(self.active, &mut *self.slot.borrow_mut());
+        if let Some(prev) = self.saved_passive_realm {
+            self.active.switch_realm(prev);
+        }
     }
 }
 
@@ -365,7 +427,7 @@ pub(crate) fn invoke<T>(
     let frame = link.frame;
     let foreign = *link.remote.get(&node)?;
     let slot = link.child.upgrade()?;
-    let mut child = slot.try_borrow_mut().ok()?;
+    let child = slot.try_borrow_mut().ok()?;
     if !permitted(rt, frame, &child)
         || !child.scripting_enabled
         || rt.iframe_docs.get(&frame) != Some(&sub)
@@ -375,14 +437,7 @@ pub(crate) fn invoke<T>(
         return None;
     }
     let parent_idle = rt.is_checkpoint_idle();
-    let previous = std::mem::replace(&mut child.frames.parent, Rc::downgrade(&slot));
-    std::mem::swap(rt, &mut *child);
-    drop(child);
-    let turn = Turn {
-        active: rt,
-        slot,
-        previous,
-    };
+    let turn = Turn::enter(rt, frame, &slot, child);
     turn.active.begin_task();
     let result = turn.active.with_canvas_batch(|inner| call(inner, foreign));
     // Per HTML §8.1.6, only perform a microtask checkpoint when returning to an
@@ -479,7 +534,7 @@ pub(crate) fn drain_child_microtasks(
         else {
             continue;
         };
-        let Ok(mut child) = slot.try_borrow_mut() else {
+        let Ok(child) = slot.try_borrow_mut() else {
             continue;
         };
         if !child.scripting_enabled
@@ -489,14 +544,7 @@ pub(crate) fn drain_child_microtasks(
         {
             continue;
         }
-        let previous = std::mem::replace(&mut child.frames.parent, Rc::downgrade(&slot));
-        std::mem::swap(rt, &mut *child);
-        drop(child);
-        let turn = Turn {
-            active: rt,
-            slot,
-            previous,
-        };
+        let turn = Turn::enter(rt, frame, &slot, child);
         turn.active.with_canvas_batch(|inner| {
             inner.checkpoint_budgeted(limit, remaining, jobs_left, time_budget_ms, ran_any, true);
         });
@@ -692,12 +740,38 @@ enum Export {
     Value(Data),
     Node(NodeId),
     Function(Rc<u32>),
+    ParentFunction(u32),
 }
 
 fn export(child: &mut JsRuntime, value: &JsVal) -> Option<Export> {
     if let JsVal::Object(o) = value {
         if let ObjectKind::DomNode(id) = child.heap[o.0].kind {
             return Some(Export::Node(id));
+        }
+        if let Some((&ticket_id, _)) = child
+            .frames
+            .parent_methods
+            .iter()
+            .find(|(_, (id, _))| *id == *o)
+        {
+            return Some(Export::ParentFunction(ticket_id));
+        }
+        if matches!(
+            child.heap[o.0].kind,
+            ObjectKind::Function(JsFunction::Native { name: "eval", .. })
+        ) {
+            return child.frames.functions.capture(*o).map(Export::Function);
+        }
+        if let ObjectKind::Function(JsFunction::Native { name, .. }) = &child.heap[o.0].kind
+            && (child.heap[o.0].constructible
+                || child.heap[o.0].props.contains_key("prototype")
+                || matches!(*name, "Symbol" | "BigInt"))
+        {
+            // Built-in ES constructors & WebIDL interface constructors are served from
+            // `mirror_realm` so `new win.Document()`, `elt instanceof win.Element`,
+            // `Object.getPrototypeOf(win.TypeError) === win.Error`, and cross-realm
+            // `DOMException`/`TypeError` matching preserve full realm constructor identity.
+            return None;
         }
         if callable(child, *o) {
             return child.frames.functions.capture(*o).map(Export::Function);
@@ -719,8 +793,20 @@ fn returned(rt: &mut JsRuntime, sub: NodeId, value: Export) -> Result<JsVal, JsV
                 .copied();
             Ok(id.map_or(JsVal::Null, |n| wrap_dom_node(rt, n)))
         }
+        Export::ParentFunction(ticket_id) => rt
+            .frames
+            .functions
+            .targets
+            .get(&ticket_id)
+            .map(|&(f, _)| JsVal::Object(f))
+            .ok_or_else(|| throw_dom_exception(rt, 18, "SecurityError")),
         Export::Function(_) => Err(throw_dom_exception(rt, 25, "DataCloneError")),
     }
+}
+
+enum ChildCallArg {
+    Data(Data),
+    RemoteNode(NodeId),
 }
 
 /// Bind to the function read from this document. Do not run the property
@@ -730,29 +816,52 @@ fn call_child(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, 
         return Err(rt.throw_str("TypeError: invalid child method"));
     };
     let sub = NodeId(doc as usize);
-    let ticket = rt.frames.mirrors.get(&sub)
+    let ticket = rt
+        .frames
+        .mirrors
+        .get(&sub)
         .and_then(|m| m.methods.get(&(*key as u32)))
         .map(|(_, ticket)| Rc::clone(ticket))
         .ok_or_else(|| throw_dom_exception(rt, 18, "SecurityError"))?;
     let mut limit = 1_048_576;
     let mut params = Vec::with_capacity(args.len());
     for arg in args {
-        params.push(
+        if let JsVal::Object(o) = arg
+            && let ObjectKind::DomNode(local_nid) = rt.heap[o.0].kind
+            && let Some(&remote_nid) = rt
+                .frames
+                .mirrors
+                .get(&sub)
+                .and_then(|m| m.remote.get(&local_nid))
+        {
+            params.push(ChildCallArg::RemoteNode(remote_nid));
+            continue;
+        }
+        params.push(ChildCallArg::Data(
             copy_data(rt, arg, 0, &mut limit, &mut HashSet::new())
                 .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))?,
-        );
+        ));
     }
     let result = invoke(rt, sub, |child, _| {
         let global = JsVal::Object(child.global_obj);
         let Some(&(f, ref weak)) = child.frames.functions.targets.get(&*ticket) else {
             return Err("TypeError: child method is no longer available".to_owned());
         };
-        if !weak.ptr_eq(&Rc::downgrade(&ticket)) || !callable(child, f) {
+        if !weak.ptr_eq(&Rc::downgrade(&ticket))
+            || !(callable(child, f)
+                || matches!(
+                    child.heap[f.0].kind,
+                    ObjectKind::Function(JsFunction::Native { name: "eval", .. })
+                ))
+        {
             return Err("TypeError: not a page function".to_owned());
         }
         let values: Vec<_> = params
             .into_iter()
-            .map(|data| restore(child, data))
+            .map(|param| match param {
+                ChildCallArg::Data(data) => restore(child, data),
+                ChildCallArg::RemoteNode(nid) => wrap_dom_node(child, nid),
+            })
             .collect();
         let value = child
             .call_function(f, global, &values)
@@ -763,6 +872,283 @@ fn call_child(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, 
     .map_err(|e| rt.throw_str(e))?
     .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))?;
     returned(rt, sub, result)
+}
+
+enum ParentCallArg {
+    Data(Data),
+    ChildNode(NodeId),
+    Error {
+        name: String,
+        message: String,
+    },
+    Event {
+        child_ev: ObjId,
+        event_type: String,
+        bubbles: bool,
+        cancelable: bool,
+        message: Option<String>,
+        target_remote: Option<NodeId>,
+    },
+}
+
+struct ParentTurn<'a> {
+    active: &'a mut JsRuntime,
+    slot: Rc<RefCell<JsRuntime>>,
+}
+
+impl Drop for ParentTurn<'_> {
+    fn drop(&mut self) {
+        std::mem::swap(self.active, &mut *self.slot.borrow_mut());
+    }
+}
+
+fn marshal_arg_for_parent(child: &mut JsRuntime, arg: &JsVal, limit: &mut usize) -> ParentCallArg {
+    if let JsVal::Object(oid) = *arg {
+        if let ObjectKind::DomNode(nid) = child.heap[oid.0].kind {
+            return ParentCallArg::ChildNode(nid);
+        }
+        if matches!(child.heap[oid.0].kind, ObjectKind::Error(_)) {
+            let name = child
+                .get_prop(arg, "name")
+                .ok()
+                .map(|v| child.val_to_string(&v))
+                .unwrap_or_else(|| String::from("Error"));
+            let message = child
+                .get_prop(arg, "message")
+                .ok()
+                .map(|v| child.val_to_string(&v))
+                .unwrap_or_default();
+            return ParentCallArg::Error { name, message };
+        }
+        if child.events.is_event_or_signal(oid) {
+            let prop = |child: &JsRuntime, k: &str| {
+                child.heap[oid.0].props.get(k).map(|s| s.value.clone())
+            };
+            let event_type = match prop(child, "type") {
+                Some(JsVal::Str(s)) => s.to_string(),
+                _ => String::from("event"),
+            };
+            let bubbles = prop(child, "bubbles").is_some_and(|v| v.to_bool());
+            let cancelable = prop(child, "cancelable").is_some_and(|v| v.to_bool());
+            let message = match prop(child, "message") {
+                Some(JsVal::Str(s)) => Some(s.to_string()),
+                _ => None,
+            };
+            let target_remote = prop(child, "target").and_then(|v| {
+                if let JsVal::Object(to) = v
+                    && let ObjectKind::DomNode(nid) = child.heap[to.0].kind
+                {
+                    Some(nid)
+                } else {
+                    None
+                }
+            });
+            return ParentCallArg::Event {
+                child_ev: oid,
+                event_type,
+                bubbles,
+                cancelable,
+                message,
+                target_remote,
+            };
+        }
+    }
+    if let Some(d) = copy_data(child, arg, 0, limit, &mut HashSet::new()) {
+        return ParentCallArg::Data(d);
+    }
+    let JsVal::Object(oid) = *arg else {
+        return ParentCallArg::Data(Data::Undefined);
+    };
+    // Shallow best-effort fallback for non-clonable objects so cross-frame callbacks
+    // never fail with a spurious DataCloneError.
+    let mut fields = Vec::new();
+    let keys: Vec<(String, JsVal)> = child.heap[oid.0]
+        .props
+        .iter()
+        .filter(|(k, s)| !k.starts_with("@@") && !s.accessor)
+        .map(|(k, s)| (k.as_ref().to_owned(), s.value.clone()))
+        .collect();
+    for (k, v) in keys {
+        if let Some(d) = copy_data(child, &v, 1, limit, &mut HashSet::new()) {
+            fields.push((k, d));
+        }
+    }
+    ParentCallArg::Data(Data::Fields(fields))
+}
+
+fn call_parent(child: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let Some((JsVal::Number(key), call_args)) = args.split_first() else {
+        return Err(child.throw_str("TypeError: invalid parent callback"));
+    };
+    let ticket_id = *key as u32;
+    let ticket = child
+        .frames
+        .parent_methods
+        .get(&ticket_id)
+        .map(|(_, t)| Rc::clone(t))
+        .ok_or_else(|| throw_dom_exception(child, 18, "SecurityError"))?;
+    let (frame, sub) = child
+        .frames
+        .embedding
+        .ok_or_else(|| throw_dom_exception(child, 18, "SecurityError"))?;
+    let slot =
+        same_origin_parent(child).ok_or_else(|| throw_dom_exception(child, 18, "SecurityError"))?;
+    if ferrum_platform::stack_is_low() || slot.try_borrow_mut().is_err() {
+        return Err(throw_dom_exception(child, 18, "SecurityError"));
+    }
+    let mut limit = 1_048_576;
+    let params: Vec<ParentCallArg> = call_args
+        .iter()
+        .map(|a| marshal_arg_for_parent(child, a, &mut limit))
+        .collect();
+
+    let mut event_propagation: Vec<(ObjId, bool, bool, bool)> = Vec::new();
+    let outcome: Result<Option<Data>, String> = {
+        std::mem::swap(child, &mut *slot.borrow_mut());
+        let turn = ParentTurn {
+            active: child,
+            slot: Rc::clone(&slot),
+        };
+        let parent = &mut *turn.active;
+        let allowed = {
+            let child_ref = turn.slot.borrow();
+            permitted(parent, frame, &child_ref) && parent.iframe_docs.get(&frame) == Some(&sub)
+        };
+        if !allowed {
+            Err(String::from("SecurityError: cross-origin access denied"))
+        } else {
+            let fn_target = parent
+                .frames
+                .functions
+                .targets
+                .get(&*ticket)
+                .filter(|(_, weak)| weak.ptr_eq(&Rc::downgrade(&ticket)))
+                .map(|&(f, _)| f);
+            if let Some(f) = fn_target
+                && callable(parent, f)
+            {
+                let mut parent_args = Vec::with_capacity(params.len());
+                let mut tracked_events: Vec<(ObjId, ObjId)> = Vec::new();
+                for p in params {
+                    match p {
+                        ParentCallArg::Data(d) => parent_args.push(restore(parent, d)),
+                        ParentCallArg::ChildNode(remote_nid) => {
+                            let local = parent
+                                .frames
+                                .mirrors
+                                .get(&sub)
+                                .and_then(|m| m.local.get(&remote_nid))
+                                .copied();
+                            parent_args
+                                .push(local.map_or(JsVal::Null, |n| wrap_dom_node(parent, n)));
+                        }
+                        ParentCallArg::Error { name, message } => {
+                            parent_args
+                                .push(crate::errors::exception(parent, &format!("{name}: {message}")));
+                        }
+                        ParentCallArg::Event {
+                            child_ev,
+                            event_type,
+                            bubbles,
+                            cancelable,
+                            message,
+                            target_remote,
+                        } => {
+                            let pev = crate::events::create(parent, &event_type, true);
+                            parent.set_prop_raw(pev, "bubbles", JsVal::Bool(bubbles));
+                            parent.set_prop_raw(pev, "cancelable", JsVal::Bool(cancelable));
+                            if let Some(msg) = message {
+                                parent.set_prop_raw(pev, "message", JsVal::str(msg));
+                            }
+                            if let Some(rem) = target_remote {
+                                let local = parent
+                                    .frames
+                                    .mirrors
+                                    .get(&sub)
+                                    .and_then(|m| m.local.get(&rem))
+                                    .copied();
+                                let tv = local.map_or(JsVal::Null, |n| wrap_dom_node(parent, n));
+                                parent.set_prop_raw(pev, "target", tv.clone());
+                                parent.set_prop_raw(pev, "currentTarget", tv);
+                            }
+                            tracked_events.push((child_ev, pev));
+                            parent_args.push(JsVal::Object(pev));
+                        }
+                    }
+                }
+                let global = JsVal::Object(parent.global_obj);
+                let call_res = parent.call_function(f, global, &parent_args);
+                for (cev, pev) in tracked_events {
+                    let flag = |parent: &JsRuntime, k: &str| {
+                        parent.heap[pev.0]
+                            .props
+                            .get(k)
+                            .is_some_and(|s| s.value.to_bool())
+                    };
+                    event_propagation.push((
+                        cev,
+                        flag(parent, "_stopped"),
+                        flag(parent, "_imm_stopped"),
+                        flag(parent, "defaultPrevented"),
+                    ));
+                }
+                match call_res {
+                    Ok(ret) => {
+                        let ret_data =
+                            copy_data(parent, &ret, 0, &mut 1_048_576, &mut HashSet::new());
+                        Ok(ret_data)
+                    }
+                    Err(e) => Err(parent.format_console_val(&e, 0)),
+                }
+            } else {
+                Err(String::from("TypeError: parent callback is no longer available"))
+            }
+        }
+    };
+
+    for (cev, stopped, imm_stopped, prevented) in event_propagation {
+        if stopped {
+            child.set_prop_raw(cev, "_stopped", JsVal::Bool(true));
+            child.set_prop_raw(cev, "cancelBubble", JsVal::Bool(true));
+        }
+        if imm_stopped {
+            child.set_prop_raw(cev, "_imm_stopped", JsVal::Bool(true));
+        }
+        if prevented {
+            child.set_prop_raw(cev, "defaultPrevented", JsVal::Bool(true));
+            child.set_prop_raw(cev, "returnValue", JsVal::Bool(false));
+        }
+    }
+
+    match outcome {
+        Ok(Some(d)) => Ok(restore(child, d)),
+        Ok(None) => Ok(JsVal::Undefined),
+        Err(msg) => Err(child.throw_str(msg)),
+    }
+}
+
+fn wrap_parent_function_in_child(child: &mut JsRuntime, ticket: Rc<u32>) -> ObjId {
+    if let Some((id, saved)) = child.frames.parent_methods.get(&*ticket)
+        && Rc::ptr_eq(saved, &ticket)
+    {
+        return *id;
+    }
+    let target = child.alloc_native_fn("Window", call_parent);
+    child.heap[target.0].constructible = false;
+    let bound = child.alloc_obj(
+        Some(child.function_proto),
+        ObjectKind::Function(JsFunction::bound(
+            target,
+            JsVal::Undefined,
+            vec![JsVal::Number(f64::from(*ticket))],
+        )),
+    );
+    child.heap[bound.0].constructible = false;
+    child
+        .frames
+        .parent_methods
+        .insert(*ticket, (bound, ticket));
+    bound
 }
 
 pub(super) fn window_get(
@@ -853,6 +1239,44 @@ pub(super) fn unwrap_child_function_ticket(
         .find_map(|(id, ticket)| (*id == parent_func).then(|| Rc::clone(ticket)))
 }
 
+enum WindowSetPayload {
+    Data(Data),
+    ChildFnTicket(Rc<u32>),
+    ParentFnTicket(Rc<u32>),
+}
+
+fn prepare_window_set_payload(
+    rt: &mut JsRuntime,
+    frame: NodeId,
+    value: &JsVal,
+) -> Option<WindowSetPayload> {
+    if let JsVal::Object(fn_oid) = *value
+        && callable(rt, fn_oid)
+    {
+        if let Some(child_ticket) = unwrap_child_function_ticket(rt, frame, fn_oid) {
+            return Some(WindowSetPayload::ChildFnTicket(child_ticket));
+        }
+        let ticket = rt.frames.functions.capture(fn_oid)?;
+        return Some(WindowSetPayload::ParentFnTicket(ticket));
+    }
+    copy_data(rt, value, 0, &mut 1_048_576, &mut HashSet::new()).map(WindowSetPayload::Data)
+}
+
+fn materialize_window_set_payload(child: &mut JsRuntime, payload: WindowSetPayload) -> JsVal {
+    match payload {
+        WindowSetPayload::Data(data) => restore(child, data),
+        WindowSetPayload::ChildFnTicket(ticket) => child
+            .frames
+            .functions
+            .targets
+            .get(&*ticket)
+            .map_or(JsVal::Undefined, |&(f, _)| JsVal::Object(f)),
+        WindowSetPayload::ParentFnTicket(ticket) => {
+            JsVal::Object(wrap_parent_function_in_child(child, ticket))
+        }
+    }
+}
+
 pub(super) fn window_set(
     rt: &mut JsRuntime,
     frame: NodeId,
@@ -860,14 +1284,14 @@ pub(super) fn window_set(
     value: &JsVal,
 ) -> Option<Result<JsVal, JsVal>> {
     let sub = *rt.iframe_docs.get(&frame)?;
-    let data = copy_data(rt, value, 0, &mut 1_048_576, &mut HashSet::new())?;
+    let payload = prepare_window_set_payload(rt, frame, value)?;
     invoke(rt, sub, |child, _| {
         if let Some(slot) = child.own_slot(child.global_obj, key)
             && ((slot.accessor && slot.setter().is_none()) || (!slot.accessor && !slot.writable))
         {
             return Ok(JsVal::Bool(false));
         }
-        let v = restore(child, data);
+        let v = materialize_window_set_payload(child, payload);
         child
             .set_prop(&JsVal::Object(child.global_obj), key, v)
             .map(|_| JsVal::Bool(true))
@@ -886,8 +1310,8 @@ pub(super) fn window_define_data(
     value: Option<&JsVal>,
 ) -> Option<Result<(bool, Option<(bool, bool, bool)>), JsVal>> {
     let sub = *rt.iframe_docs.get(&frame)?;
-    let data = match value {
-        Some(v) => Some(copy_data(rt, v, 0, &mut 1_048_576, &mut HashSet::new())?),
+    let payload = match value {
+        Some(v) => Some(prepare_window_set_payload(rt, frame, v)?),
         None => None,
     };
     invoke(rt, sub, |child, _| {
@@ -901,8 +1325,8 @@ pub(super) fn window_define_data(
         if let Some(b) = writable {
             child.set_prop_raw(desc, "writable", JsVal::Bool(b));
         }
-        if let Some(d) = data {
-            let v = restore(child, d);
+        if let Some(p) = payload {
+            let v = materialize_window_set_payload(child, p);
             child.set_prop_raw(desc, "value", v);
         }
         let global = child.global_obj;
@@ -916,6 +1340,268 @@ pub(super) fn window_define_data(
         Ok::<_, String>((ok, flags))
     })
     .map(|result| result.map_err(|e| rt.throw_str(e)))
+}
+
+/// Propagates `removeChild` / `remove` on a mirrored child-`Tab` node back into `child.doc`.
+pub(crate) fn detach_in_mirror(rt: &mut JsRuntime, node: NodeId) {
+    if rt.frames.mirrors.is_empty() {
+        return;
+    }
+    let sub = rt.doc.nodes[node.0].owner_doc;
+    if !rt
+        .frames
+        .mirrors
+        .get(&sub)
+        .is_some_and(|m| m.remote.contains_key(&node))
+    {
+        return;
+    }
+    let _ = invoke(rt, node, |child, remote_id| {
+        if child.doc.nodes[remote_id.0].parent.is_some() {
+            crate::dom_traversal_range::notify_dom_pre_remove(child, remote_id);
+            child.doc.detach(remote_id);
+            child.dom_mutated = true;
+        }
+    });
+}
+
+/// Propagates cross-document adoption (`adoptNode` / `appendChild` into another document)
+/// of a mirrored child-`Tab` node back into `source_child.doc`, detaching `remote_id` and
+/// moving its `owner_doc` in `source_child.doc` onto a fresh inert `Document` so any
+/// in-flight `<script>` inside `remote_id` aborts at HTML §4.12.1.1 Step 2!
+pub(crate) fn adopt_out_of_mirror(rt: &mut JsRuntime, node: NodeId, _new_owner: NodeId) {
+    if rt.frames.mirrors.is_empty() {
+        return;
+    }
+    let sub = rt.doc.nodes[node.0].owner_doc;
+    if !rt
+        .frames
+        .mirrors
+        .get(&sub)
+        .is_some_and(|m| m.remote.contains_key(&node))
+    {
+        return;
+    }
+    let _ = invoke(rt, node, |source_child, remote_id| {
+        if source_child.doc.nodes[remote_id.0].parent.is_some() {
+            crate::dom_traversal_range::notify_dom_pre_remove(source_child, remote_id);
+            source_child.doc.detach(remote_id);
+        }
+        let adopted_doc = source_child.doc.alloc_node(NodeKind::Document);
+        source_child
+            .doc
+            .set_subtree_owner_doc(remote_id, adopted_doc);
+        source_child.dom_mutated = true;
+    });
+    let subtree = rt.doc.including_shadow(node);
+    if let Some(mirror) = rt.frames.mirrors.get_mut(&sub) {
+        for local_id in subtree {
+            if let Some(remote_id) = mirror.remote.remove(&local_id) {
+                mirror.local.remove(&remote_id);
+            }
+        }
+    }
+}
+
+/// Propagates a `Text` node split (`Range.prototype.insertNode` inside a mirrored `Text` node)
+/// into `dest_child.doc` and binds `(remote_right, right_local)` before inserting at the split.
+pub(crate) fn split_text_in_mirror(
+    rt: &mut JsRuntime,
+    text_local: NodeId,
+    left_part: &str,
+    right_local: NodeId,
+    right_part: &str,
+) {
+    if rt.frames.mirrors.is_empty() {
+        return;
+    }
+    let sub = rt.doc.nodes[text_local.0].owner_doc;
+    if !rt
+        .frames
+        .mirrors
+        .get(&sub)
+        .is_some_and(|m| m.remote.contains_key(&text_local))
+    {
+        return;
+    }
+    let remote_right = invoke(rt, text_local, |dest_child, remote_text| {
+        if let NodeKind::Text(t) = &mut dest_child.doc.nodes[remote_text.0].kind {
+            *t = left_part.to_owned();
+        }
+        let owner = dest_child.doc.nodes[remote_text.0].owner_doc;
+        let rr = dest_child.doc.create_text(right_part);
+        dest_child.doc.nodes[rr.0].owner_doc = owner;
+        if let Some(remote_parent) = dest_child.doc.nodes[remote_text.0].parent {
+            let remote_after = dest_child.doc.nodes[remote_text.0].next_sibling;
+            dest_child
+                .doc
+                .insert_before(remote_parent, rr, remote_after);
+        }
+        dest_child.doc.mark_dirty();
+        dest_child.dom_mutated = true;
+        rr
+    });
+    if let Some(rr) = remote_right
+        && let Some(mirror) = rt.frames.mirrors.get_mut(&sub)
+    {
+        mirror.remember(rr, right_local);
+    }
+}
+
+/// Propagates DOM node insertion into a mirrored child-`Tab` document `sub` back into
+/// `dest_child.doc`, preserving `Mirror.{local, remote}` identity mappings and preparing
+/// any unstarted dynamically created `<script>` elements in `dest_child`.
+pub(crate) fn insert_into_mirror(
+    rt: &mut JsRuntime,
+    parent_local: NodeId,
+    node_local: NodeId,
+    before_local: Option<NodeId>,
+) {
+    insert_batch_into_mirror(rt, parent_local, &[node_local], before_local);
+}
+
+enum MirrorBatchItem {
+    Existing(NodeId),
+    Imported {
+        snap_root: NodeId,
+        snap_to_local: HashMap<NodeId, NodeId>,
+        unstarted_snap: HashSet<NodeId>,
+        force_async_snap: HashSet<NodeId>,
+    },
+}
+
+/// Propagates a multi-node insertion batch (e.g. `append(script, marker)` or `DocumentFragment`
+/// children) into a mirrored child-`Tab` document `sub`, inserting the entire batch into
+/// `dest_child.doc` BEFORE running `process_connected_nodes` on each inserted node.
+pub(crate) fn insert_batch_into_mirror(
+    rt: &mut JsRuntime,
+    parent_local: NodeId,
+    nodes_local: &[NodeId],
+    before_local: Option<NodeId>,
+) {
+    if nodes_local.is_empty() {
+        return;
+    }
+    let sub = rt.doc.nodes[parent_local.0].owner_doc;
+    let Some(remote_before) = rt.frames.mirrors.get(&sub).and_then(|m| {
+        if !m.remote.contains_key(&parent_local) {
+            return None;
+        }
+        Some(before_local.and_then(|b| m.remote.get(&b).copied()))
+    }) else {
+        return;
+    };
+
+    let mut snap = Document::new();
+    let mut batch = Vec::with_capacity(nodes_local.len());
+    for &node_local in nodes_local {
+        let existing_remote = rt
+            .frames
+            .mirrors
+            .get(&sub)
+            .and_then(|m| m.remote.get(&node_local).copied());
+        if let Some(rem_node) = existing_remote {
+            batch.push(MirrorBatchItem::Existing(rem_node));
+        } else {
+            let mut snap_to_local = HashMap::new();
+            let snap_root = snap.import_mirror_subtree(&rt.doc, node_local, &mut snap_to_local);
+            let mut unstarted_snap = HashSet::new();
+            let mut force_async_snap = HashSet::new();
+            for (&s_id, &l_id) in &snap_to_local {
+                if rt.created_scripts.remove(&l_id) {
+                    unstarted_snap.insert(s_id);
+                }
+                if rt.force_async_scripts.contains(&l_id) {
+                    force_async_snap.insert(s_id);
+                }
+            }
+            batch.push(MirrorBatchItem::Imported {
+                snap_root,
+                snap_to_local,
+                unstarted_snap,
+                force_async_snap,
+            });
+        }
+    }
+
+    // Phase 1: Insert the entire batch into `dest_child.doc` without running script
+    // connection steps yet, so identity mappings can be registered on `mirror` first.
+    let inserted = invoke(rt, parent_local, |dest_child, remote_parent| {
+        let child_doc_root = dest_child.doc.root();
+        let mut pairs = Vec::new();
+        let mut connected_roots = Vec::with_capacity(batch.len());
+        for item in batch {
+            match item {
+                MirrorBatchItem::Existing(rem_node) => {
+                    dest_child
+                        .doc
+                        .insert_before(remote_parent, rem_node, remote_before);
+                    connected_roots.push(rem_node);
+                }
+                MirrorBatchItem::Imported {
+                    snap_root,
+                    snap_to_local,
+                    unstarted_snap,
+                    force_async_snap,
+                } => {
+                    let mut child_to_snap = HashMap::new();
+                    let imported_root =
+                        dest_child
+                            .doc
+                            .import_mirror_subtree(&snap, snap_root, &mut child_to_snap);
+                    dest_child
+                        .doc
+                        .set_subtree_owner_doc(imported_root, child_doc_root);
+                    for (&child_id, &s_id) in &child_to_snap {
+                        if let Some(&local_id) = snap_to_local.get(&s_id) {
+                            pairs.push((child_id, local_id));
+                        }
+                        if unstarted_snap.contains(&s_id) {
+                            dest_child.created_scripts.insert(child_id);
+                            if force_async_snap.contains(&s_id) {
+                                dest_child.force_async_scripts.insert(child_id);
+                            }
+                        }
+                    }
+                    dest_child
+                        .doc
+                        .insert_before(remote_parent, imported_root, remote_before);
+                    connected_roots.push(imported_root);
+                }
+            }
+        }
+        dest_child.dom_mutated = true;
+        (pairs, connected_roots)
+    });
+
+    let Some((pairs, connected_roots)) = inserted else {
+        return;
+    };
+
+    // Register identity mappings BEFORE executing connection steps so synchronous
+    // callbacks from an inserted script (e.g. `capture(document.currentScript)`)
+    // resolve newly inserted nodes in `mirror.local`.
+    if let Some(mirror) = rt.frames.mirrors.get_mut(&sub) {
+        for (child_id, local_id) in pairs {
+            mirror.remember(child_id, local_id);
+        }
+    }
+
+    // Phase 2: Run connection steps on all inserted roots (both existing and imported).
+    let _ = invoke(rt, parent_local, |dest_child, _| {
+        for root_id in connected_roots {
+            crate::web_apis::process_connected_nodes(dest_child, root_id);
+        }
+    });
+
+    if let Some(mirror) = rt.frames.mirrors.get_mut(&sub) {
+        mirror.generation = None;
+        if let Some(cell) = mirror.child.upgrade()
+            && let Ok(c) = cell.try_borrow()
+        {
+            mirror.sync(&mut rt.doc, &c.doc, sub);
+        }
+    }
 }
 
 pub(super) fn window_slot_flags(

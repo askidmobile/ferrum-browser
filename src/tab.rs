@@ -2319,7 +2319,15 @@ impl Tab {
         csp: Option<CspPolicy>,
         storage: &mut BrowserStorage,
     ) {
-        let doc = parse_html(&html);
+        let mut doc = parse_html(&html);
+        let url_str = final_url.to_string();
+        doc.set_doc_meta(
+            doc.root(),
+            "text/html",
+            &url_str,
+            true,
+            ferrum_html::DocWrapperKind::HtmlDocument,
+        );
         self.install_document(final_url, html, doc, fallback_title, csp, storage);
     }
 
@@ -2416,6 +2424,7 @@ impl Tab {
         let mut external_css = Vec::new();
         let mut preloads: Vec<(NodeId, Url, PreloadAs)> = Vec::new();
         let mut scripts = Vec::new();
+        let mut unstarted_scripts: Vec<NodeId> = Vec::new();
         let mut blocked_script_warnings: Vec<String> = Vec::new();
         let mut image_urls: Vec<(String, Url)> = Vec::new();
         let mut sprite_requests = Vec::new();
@@ -2482,41 +2491,96 @@ impl Tab {
                     el.namespace_uri.as_deref(),
                     Some("http://www.w3.org/1999/xhtml" | "http://www.w3.org/2000/svg")
                 ) => {
-                    let stype = el.get_attr("type").unwrap_or("").trim().to_ascii_lowercase();
-                    if stype != "module" && el.get_attr("nomodule").is_some() { continue; }
-                    let is_js = stype.is_empty() || ferrum_js::vm::javascript_mime(&stype)
-                        || matches!(stype.as_str(), "module" | "importmap");
-                    if is_js {
-                        let nonce = el.get_attr("nonce");
-                        let is_async = el.get_attr("async").is_some();
-                        let is_defer = el.get_attr("defer").is_some() || stype == "module";
-                        if let Some(src) = el.get_attr("src") {
-                            if let Ok(u) = resolve_base.join(src) {
-                                let allowed = csp
-                                    .as_ref()
-                                    .map(|p| p.allows_script(&final_url, &u, nonce, el.get_attr("integrity").unwrap_or_default(), true))
-                                    .unwrap_or(true);
-                                if allowed {
-                                    scripts.push((nid, Some(u), String::new(), is_async, is_defer, style_order));
-                                } else {
-                                    blocked_script_warnings.push(format!(
-                                        "Blocked script by Content-Security-Policy: {u}"
-                                    ));
-                                }
-                            }
-                        } else {
-                            let code = doc.text_content(nid);
+                    let src_opt = ferrum_js::script_source_attr(el);
+                    if src_opt.is_none() && doc.child_text_content(nid).is_empty() {
+                        // HTML §4.12.1.1 Step 5: empty inline `<script></script>` returns
+                        // before setting `already started`.
+                        unstarted_scripts.push(nid);
+                        continue;
+                    }
+                    let block_kind = ferrum_js::classify_script_element(el);
+                    if block_kind == ferrum_js::ScriptBlockKind::DataBlock {
+                        unstarted_scripts.push(nid);
+                        continue;
+                    }
+                    if block_kind == ferrum_js::ScriptBlockKind::Classic
+                        && el.namespace_uri.as_deref() == Some("http://www.w3.org/1999/xhtml")
+                        && el.get_attr("nomodule").is_some()
+                    {
+                        continue;
+                    }
+                    let nonce = el.get_attr("nonce");
+                    let is_async = el.get_attr("async").is_some();
+                    let is_defer = el.get_attr("defer").is_some()
+                        || block_kind == ferrum_js::ScriptBlockKind::Module;
+                    if let Some(raw_src) = src_opt {
+                        if block_kind == ferrum_js::ScriptBlockKind::ImportMap {
+                            continue;
+                        }
+                        let trimmed_src = raw_src.trim_matches(|c: char| {
+                            matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ')
+                        });
+                        if !trimmed_src.is_empty()
+                            && let Ok(u) = resolve_base.join(trimmed_src)
+                        {
                             let allowed = csp
                                 .as_ref()
-                                .map(|p| p.allows_script_source(nonce, &code))
+                                .map(|p| {
+                                    p.allows_script(
+                                        &final_url,
+                                        &u,
+                                        nonce,
+                                        el.get_attr("integrity").unwrap_or_default(),
+                                        true,
+                                    )
+                                })
                                 .unwrap_or(true);
-                            if allowed && !code.trim().is_empty() {
-                                scripts.push((nid, None, code, is_async && stype == "module", false, style_order));
-                            } else if !allowed && !code.trim().is_empty() {
-                                blocked_script_warnings.push(String::from(
-                                    "Blocked inline script by Content-Security-Policy",
+                            if allowed {
+                                scripts.push((
+                                    nid,
+                                    block_kind,
+                                    Some(Ok(u)),
+                                    String::new(),
+                                    is_async,
+                                    is_defer,
+                                    style_order,
+                                ));
+                            } else {
+                                blocked_script_warnings.push(format!(
+                                    "Blocked script by Content-Security-Policy: {u}"
                                 ));
                             }
+                        } else {
+                            scripts.push((
+                                nid,
+                                block_kind,
+                                Some(Err(())),
+                                String::new(),
+                                is_async,
+                                is_defer,
+                                style_order,
+                            ));
+                        }
+                    } else {
+                        let code = doc.child_text_content(nid);
+                        let allowed = csp
+                            .as_ref()
+                            .map(|p| p.allows_script_source(nonce, &code))
+                            .unwrap_or(true);
+                        if allowed {
+                            scripts.push((
+                                nid,
+                                block_kind,
+                                None,
+                                code,
+                                is_async && block_kind == ferrum_js::ScriptBlockKind::Module,
+                                false,
+                                style_order,
+                            ));
+                        } else {
+                            blocked_script_warnings.push(String::from(
+                                "Blocked inline script by Content-Security-Policy",
+                            ));
                         }
                     }
                 }
@@ -2709,6 +2773,9 @@ impl Tab {
             }
         }
         rt.scripting_enabled = self.js_enabled;
+        for sid in unstarted_scripts {
+            rt.mark_script_unstarted(sid);
+        }
         rt.document_base_url = self.resolve_base_url.clone();
         self.initialize_history(&mut rt);
         if !self.frames.is_visual_mirror
@@ -2839,25 +2906,62 @@ impl Tab {
             let mut has_blocking_ext = false;
             let mut ran_sync_inline = false;
             let mut queued_through = 0;
-            for (script_nid, ext_opt, inline_code, is_async, is_defer, style_order) in scripts {
-                let kind = rt.doc.get_attribute(script_nid, "type").unwrap_or_default();
-                if kind.trim().eq_ignore_ascii_case("importmap") {
-                    if ext_opt.is_none() { rt.register_import_map(&inline_code); }
+            for &(script_nid, _, _, _, _, _, _) in &scripts {
+                rt.record_script_prepared(script_nid);
+            }
+            for (script_nid, block_kind, ext_opt, inline_code, is_async, is_defer, style_order) in
+                scripts
+            {
+                if block_kind == ferrum_js::ScriptBlockKind::ImportMap {
+                    if ext_opt.is_none() && rt.script_can_execute_in_current_doc(script_nid) {
+                        rt.register_import_map(&inline_code);
+                    }
                     continue;
                 }
-                if kind.trim().eq_ignore_ascii_case("module") {
-                    if rt.queue_module(script_nid, ext_opt, &inline_code, !is_async) && !is_async {
-                        let seq = self.next_script_seq;
-                        self.next_script_seq += 1;
-                        self.defer_scripts.push_back((seq, script_nid));
+                if block_kind == ferrum_js::ScriptBlockKind::Module {
+                    match ext_opt {
+                        Some(Err(())) => {
+                            let seq = self.next_script_seq;
+                            self.next_script_seq += 1;
+                            self.scripts_ready.insert(seq, ReadyScript::Failed(None));
+                            if is_async {
+                                self.ordered_scripts
+                                    .push_back(PendingScript::External { seq, nid: script_nid });
+                            } else {
+                                self.defer_scripts.push_back((seq, script_nid));
+                            }
+                        }
+                        Some(Ok(u)) => {
+                            if rt.queue_module(script_nid, Some(u), &inline_code, !is_async)
+                                && !is_async
+                            {
+                                let seq = self.next_script_seq;
+                                self.next_script_seq += 1;
+                                self.defer_scripts.push_back((seq, script_nid));
+                            }
+                        }
+                        None => {
+                            if rt.queue_module(script_nid, None, &inline_code, !is_async)
+                                && !is_async
+                            {
+                                let seq = self.next_script_seq;
+                                self.next_script_seq += 1;
+                                self.defer_scripts.push_back((seq, script_nid));
+                            }
+                        }
                     }
                     continue;
                 }
                 if !is_async && !is_defer && style_order > queued_through {
                     // Inline @imports occupy the slots immediately after their owner.
                     let through = style_order + 1023;
-                    if self.blocking_styles.iter().any(|&(order, _)| order > queued_through && order <= through) {
-                        self.ordered_scripts.push_back(PendingScript::WaitForStyles(through));
+                    if self
+                        .blocking_styles
+                        .iter()
+                        .any(|&(order, _)| order > queued_through && order <= through)
+                    {
+                        self.ordered_scripts
+                            .push_back(PendingScript::WaitForStyles(through));
                         has_blocking_ext = true;
                     }
                     queued_through = through;
@@ -2869,47 +2973,72 @@ impl Tab {
                     has_blocking_ext = true;
                     self.deferred_tick_work = true;
                 }
-                if let Some(script_url) = ext_opt {
-                    let request=rt.element_request(script_nid, script_url, ferrum_net::ResourceKind::Script, true);
-                    if is_async {
-                        self.spawn_net_task(
-                            request,
-                            NetResourceKind::ExternalScript {
-                                order_id: None,
+                if let Some(ext_res) = ext_opt {
+                    match ext_res {
+                        Ok(script_url) => {
+                            let request = rt.element_request(
                                 script_nid,
-                            },
-                        );
-                    } else if is_defer {
-                        let seq = self.next_script_seq;
-                        self.next_script_seq += 1;
-                        self.defer_scripts.push_back((seq, script_nid));
-                        self.spawn_net_task(
-                            request,
-                            NetResourceKind::ExternalScript {
-                                order_id: Some(seq),
-                                script_nid,
-                            },
-                        );
-                    } else {
-                        has_blocking_ext = true;
-                        let seq = self.next_script_seq;
-                        self.next_script_seq += 1;
-                        self.ordered_scripts.push_back(PendingScript::External {
-                            seq,
-                            nid: script_nid,
-                        });
-                        self.spawn_net_task(
-                            request,
-                            NetResourceKind::ExternalScript {
-                                order_id: Some(seq),
-                                script_nid,
-                            },
-                        );
+                                script_url,
+                                ferrum_net::ResourceKind::Script,
+                                true,
+                            );
+                            if is_async {
+                                self.spawn_net_task(
+                                    request,
+                                    NetResourceKind::ExternalScript {
+                                        order_id: None,
+                                        script_nid,
+                                    },
+                                );
+                            } else if is_defer {
+                                let seq = self.next_script_seq;
+                                self.next_script_seq += 1;
+                                self.defer_scripts.push_back((seq, script_nid));
+                                self.spawn_net_task(
+                                    request,
+                                    NetResourceKind::ExternalScript {
+                                        order_id: Some(seq),
+                                        script_nid,
+                                    },
+                                );
+                            } else {
+                                has_blocking_ext = true;
+                                let seq = self.next_script_seq;
+                                self.next_script_seq += 1;
+                                self.ordered_scripts.push_back(PendingScript::External {
+                                    seq,
+                                    nid: script_nid,
+                                });
+                                self.spawn_net_task(
+                                    request,
+                                    NetResourceKind::ExternalScript {
+                                        order_id: Some(seq),
+                                        script_nid,
+                                    },
+                                );
+                            }
+                        }
+                        Err(()) => {
+                            let seq = self.next_script_seq;
+                            self.next_script_seq += 1;
+                            self.scripts_ready.insert(seq, ReadyScript::Failed(None));
+                            if is_defer {
+                                self.defer_scripts.push_back((seq, script_nid));
+                            } else {
+                                has_blocking_ext = true;
+                                self.ordered_scripts.push_back(PendingScript::External {
+                                    seq,
+                                    nid: script_nid,
+                                });
+                            }
+                        }
                     }
                 } else if !has_blocking_ext {
-                    rt.current_script = Some(script_nid);
-                    let _ = rt.eval_script(&inline_code);
-                    rt.current_script = None;
+                    if rt.script_can_execute_in_current_doc(script_nid) {
+                        let saved_cs = rt.push_current_script(Some(script_nid));
+                        let _ = rt.eval_script(&inline_code);
+                        rt.pop_current_script(saved_cs);
+                    }
                     rt.clear_write_cursor(script_nid);
                     ran_sync_inline = true;
                     if !rt.written_scripts.is_empty() {
@@ -3301,7 +3430,7 @@ impl Tab {
                     let mime = ctype.split(';').next().unwrap_or("").trim();
                     if matches!(mime, "text/xml" | "application/xml") || mime.ends_with("+xml") {
                         // Validate the original bytes before executing any XML scripts.
-                        let doc = ferrum_html::parse_xml_strict(&resp.body).unwrap_or_else(|error| {
+                        let mut doc = ferrum_html::parse_xml_strict(&resp.body).unwrap_or_else(|error| {
                             let mut doc = Document::new();
                             let element = doc.create_element_ns(None, "parsererror", Vec::new());
                             let text = doc.create_text(&error);
@@ -3309,6 +3438,13 @@ impl Tab {
                             doc.append_child(doc.root(), element);
                             doc
                         });
+                        let url_str = final_url.to_string();
+                        let wrapper_kind = if mime == "application/xhtml+xml" {
+                            ferrum_html::DocWrapperKind::PlainDocument
+                        } else {
+                            ferrum_html::DocWrapperKind::XmlDocument
+                        };
+                        doc.set_doc_meta(doc.root(), mime, &url_str, false, wrapper_kind);
                         self.install_document(final_url, resp.text(), doc, None, resp.csp, storage);
                     } else if mime.starts_with("image/") {
                         if let Ok(mut img) = decode_image_resource(&resp.body) {
@@ -5775,14 +5911,23 @@ impl Tab {
         if ferrum_js::Interrupt::requested() {
             return;
         }
+        if !js.script_can_execute_in_current_doc(nid) {
+            if !ferrum_js::Interrupt::requested() {
+                js.finish_child_external_script(nid);
+            }
+            return;
+        }
         let Some(prev_realm) = js.enter_script_node_realm(nid) else {
+            if !ferrum_js::Interrupt::requested() {
+                js.finish_child_external_script(nid);
+            }
             return;
         };
         match ready {
             ReadyScript::PreParsed(parsed) => {
-                let previous = js.current_script.replace(nid);
+                let saved_cs = js.push_current_script(Some(nid));
                 let _ = js.eval_pre_parsed_result(parsed);
-                js.current_script = previous;
+                js.pop_current_script(saved_cs);
                 js.clear_write_cursor(nid);
                 if !ferrum_js::Interrupt::requested() {
                     let _ = dispatch_dom_event(
@@ -5797,9 +5942,9 @@ impl Tab {
                 }
             }
             ReadyScript::Source { code, url } => {
-                let previous = js.current_script.replace(nid);
+                let saved_cs = js.push_current_script(Some(nid));
                 let _ = js.eval_script_with_url(&code, Some(&url));
-                js.current_script = previous;
+                js.pop_current_script(saved_cs);
                 js.clear_write_cursor(nid);
                 if !ferrum_js::Interrupt::requested() {
                     let _ = dispatch_dom_event(
@@ -5876,15 +6021,17 @@ impl Tab {
                         code,
                         pre_parsed,
                     } => {
-                        js.current_script = Some(nid);
-                        if let Some(rx) = pre_parsed
-                            && let Ok(parsed) = rx.recv()
-                        {
-                            let _ = js.eval_pre_parsed_result(parsed);
-                        } else {
-                            let _ = js.eval_script(&code);
+                        if js.script_can_execute_in_current_doc(nid) {
+                            let saved_cs = js.push_current_script(Some(nid));
+                            if let Some(rx) = pre_parsed
+                                && let Ok(parsed) = rx.recv()
+                            {
+                                let _ = js.eval_pre_parsed_result(parsed);
+                            } else {
+                                let _ = js.eval_script(&code);
+                            }
+                            js.pop_current_script(saved_cs);
                         }
-                        js.current_script = None;
                         js.clear_write_cursor(nid);
                         ran_any = true;
                     }

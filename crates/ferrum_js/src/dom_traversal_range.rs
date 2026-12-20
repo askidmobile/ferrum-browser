@@ -42,12 +42,24 @@ pub struct RangeState {
 
 fn node_type_bit(doc: &Document, nid: NodeId) -> u32 {
     match &doc.nodes[nid.0].kind {
-        NodeKind::Element(_) => 1 << 0,          // SHOW_ELEMENT (0x01)
-        NodeKind::Text(_) => 1 << 2,             // SHOW_TEXT (0x04)
-        NodeKind::Comment(_) => 1 << 7,          // SHOW_COMMENT (0x80)
-        NodeKind::Document => 1 << 8,            // SHOW_DOCUMENT (0x100)
-        NodeKind::Doctype { .. } => 1 << 9,      // SHOW_DOCUMENT_TYPE (0x200)
-        NodeKind::DocumentFragment => 1 << 10,   // SHOW_DOCUMENT_FRAGMENT (0x400)
+        NodeKind::Element(_) => 1 << 0, // SHOW_ELEMENT (0x01)
+        NodeKind::Text(_) => {
+            if doc.is_cdata(nid) {
+                1 << 3 // SHOW_CDATA_SECTION (0x08)
+            } else {
+                1 << 2 // SHOW_TEXT (0x04)
+            }
+        }
+        NodeKind::Comment(_) => {
+            if doc.pi_target(nid).is_some() {
+                1 << 6 // SHOW_PROCESSING_INSTRUCTION (0x40)
+            } else {
+                1 << 7 // SHOW_COMMENT (0x80)
+            }
+        }
+        NodeKind::Document => 1 << 8,          // SHOW_DOCUMENT (0x100)
+        NodeKind::Doctype { .. } => 1 << 9,    // SHOW_DOCUMENT_TYPE (0x200)
+        NodeKind::DocumentFragment => 1 << 10, // SHOW_DOCUMENT_FRAGMENT (0x400)
     }
 }
 
@@ -1034,8 +1046,36 @@ fn range_insert_node(rt: &mut JsRuntime, idx: usize, node: NodeId) -> Result<(),
         return Err(throw_dom_exception(rt, 3, "HIERARCHY_REQUEST_ERR"));
     }
 
-    // Detach `node` from old position (updating live iterators/ranges first)
-    notify_dom_pre_remove(rt, node);
+    let target_doc = if matches!(rt.doc.nodes[target_parent.0].kind, NodeKind::Document) {
+        target_parent
+    } else {
+        rt.doc.nodes[target_parent.0].owner_doc
+    };
+    let is_frag = matches!(rt.doc.nodes[node.0].kind, NodeKind::DocumentFragment);
+    let inserted_nodes = if is_frag {
+        rt.doc.children(node)
+    } else {
+        vec![node]
+    };
+    let prev_doc = rt.doc.nodes[node.0].owner_doc;
+    if is_frag {
+        for &child in &inserted_nodes {
+            if rt.doc.nodes[child.0].owner_doc != target_doc {
+                crate::frames::live::adopt_out_of_mirror(rt, child, target_doc);
+            }
+        }
+    } else {
+        if prev_doc != target_doc {
+            crate::frames::live::adopt_out_of_mirror(rt, node, target_doc);
+        } else {
+            crate::frames::live::detach_in_mirror(rt, node);
+        }
+        // Detach `node` from old position (updating live iterators/ranges first)
+        if rt.doc.nodes[node.0].parent.is_some() {
+            notify_dom_pre_remove(rt, node);
+            rt.doc.detach(node);
+        }
+    }
 
     // Re-read range after pre-remove in case `node` was in the same parent!
     let r = rt.ranges[idx].clone();
@@ -1045,7 +1085,7 @@ fn range_insert_node(rt: &mut JsRuntime, idx: usize, node: NodeId) -> Result<(),
         let right_part = utf16_slice(&orig_text, r.start_offset, usize::MAX);
         let owner = rt.doc.nodes[r.start_container.0].owner_doc;
         if let NodeKind::Text(t) = &mut rt.doc.nodes[r.start_container.0].kind {
-            *t = left_part;
+            *t = left_part.clone();
         }
         let right_node = rt.doc.create_text(&right_part);
         rt.doc.nodes[right_node.0].owner_doc = owner;
@@ -1056,10 +1096,23 @@ fn range_insert_node(rt: &mut JsRuntime, idx: usize, node: NodeId) -> Result<(),
         // immediately before `right_node`. This handles the case where `node` WAS
         // `start_container.next_sibling` (Acid3 test 12).
         rt.doc.insert_before(parent, right_node, after_ref);
+        crate::frames::live::split_text_in_mirror(
+            rt,
+            r.start_container,
+            &left_part,
+            right_node,
+            &right_part,
+        );
+        rt.doc.set_subtree_owner_doc(node, owner);
         rt.doc.insert_before(parent, node, Some(right_node));
-        crate::web_apis::process_connected_nodes(rt, node);
+        if prev_doc != owner {
+            for &ins in &inserted_nodes {
+                crate::attributes::adopt_subtree_attrs(rt, ins, owner);
+            }
+        }
 
-        let (_, node_ci) = child_index_in_parent(&rt.doc, node).unwrap();
+        let anchor = inserted_nodes.first().copied().unwrap_or(right_node);
+        let (_, node_ci) = child_index_in_parent(&rt.doc, anchor).unwrap();
         // Update range so inserted node is at the start of the range (per Acid3 test 12 & WHATWG)
         let same_end = r.end_container == r.start_container;
         rt.ranges[idx].start_container = parent;
@@ -1067,6 +1120,18 @@ fn range_insert_node(rt: &mut JsRuntime, idx: usize, node: NodeId) -> Result<(),
         if same_end {
             rt.ranges[idx].end_container = right_node;
             rt.ranges[idx].end_offset = r.end_offset.saturating_sub(r.start_offset);
+        }
+
+        if !inserted_nodes.is_empty() {
+            crate::frames::live::insert_batch_into_mirror(
+                rt,
+                parent,
+                &inserted_nodes,
+                Some(right_node),
+            );
+            for &ins in &inserted_nodes {
+                crate::web_apis::process_connected_nodes(rt, ins);
+            }
         }
         rt.dom_mutated = true;
         return Ok(());
@@ -1081,7 +1146,22 @@ fn range_insert_node(rt: &mut JsRuntime, idx: usize, node: NodeId) -> Result<(),
     };
     rt.doc.set_subtree_owner_doc(node, owner);
     rt.doc.insert_before(r.start_container, node, ref_child);
-    crate::web_apis::process_connected_nodes(rt, node);
+    if prev_doc != owner {
+        for &ins in &inserted_nodes {
+            crate::attributes::adopt_subtree_attrs(rt, ins, owner);
+        }
+    }
+    if !inserted_nodes.is_empty() {
+        crate::frames::live::insert_batch_into_mirror(
+            rt,
+            r.start_container,
+            &inserted_nodes,
+            ref_child,
+        );
+        for &ins in &inserted_nodes {
+            crate::web_apis::process_connected_nodes(rt, ins);
+        }
+    }
     rt.dom_mutated = true;
     Ok(())
 }
@@ -1170,7 +1250,11 @@ fn range_clone_or_extract(
         match rt.doc.nodes[original_start.0].kind.clone() {
             NodeKind::Text(t) => {
                 let sub = utf16_slice(&t, original_start_off, original_end_off);
-                let clone_t = rt.doc.create_text(&sub);
+                let clone_t = if rt.doc.is_cdata(original_start) {
+                    rt.doc.create_cdata_section(&sub)
+                } else {
+                    rt.doc.create_text(&sub)
+                };
                 rt.doc.nodes[clone_t.0].owner_doc = owner;
                 rt.doc.append_child(frag, clone_t);
                 if extract {
@@ -1189,7 +1273,12 @@ fn range_clone_or_extract(
             }
             NodeKind::Comment(c) => {
                 let sub = utf16_slice(&c, original_start_off, original_end_off);
-                let clone_c = rt.doc.create_comment(&sub);
+                let clone_c =
+                    if let Some(target) = rt.doc.pi_target(original_start).map(str::to_owned) {
+                        rt.doc.create_processing_instruction(&target, &sub)
+                    } else {
+                        rt.doc.create_comment(&sub)
+                    };
                 rt.doc.nodes[clone_c.0].owner_doc = owner;
                 rt.doc.append_child(frag, clone_c);
                 if extract {
@@ -1309,13 +1398,32 @@ fn range_clone_or_extract(
         match rt.doc.nodes[fp.0].kind.clone() {
             NodeKind::Text(t) => {
                 let sub = utf16_slice(&t, original_start_off, usize::MAX);
-                let ct = rt.doc.create_text(&sub);
+                let ct = if rt.doc.is_cdata(fp) {
+                    rt.doc.create_cdata_section(&sub)
+                } else {
+                    rt.doc.create_text(&sub)
+                };
                 rt.doc.nodes[ct.0].owner_doc = owner;
                 rt.doc.append_child(frag, ct);
                 if extract {
                     if let NodeKind::Text(dst) = &mut rt.doc.nodes[fp.0].kind {
                         *dst = utf16_slice(&t, 0, original_start_off);
                     }
+                }
+            }
+            NodeKind::Comment(c) => {
+                let sub = utf16_slice(&c, original_start_off, usize::MAX);
+                let cc = if let Some(target) = rt.doc.pi_target(fp).map(str::to_owned) {
+                    rt.doc.create_processing_instruction(&target, &sub)
+                } else {
+                    rt.doc.create_comment(&sub)
+                };
+                rt.doc.nodes[cc.0].owner_doc = owner;
+                rt.doc.append_child(frag, cc);
+                if extract
+                    && let NodeKind::Comment(dst) = &mut rt.doc.nodes[fp.0].kind
+                {
+                    *dst = utf16_slice(&c, 0, original_start_off);
                 }
             }
             _ => {
@@ -1353,13 +1461,32 @@ fn range_clone_or_extract(
         match rt.doc.nodes[lp.0].kind.clone() {
             NodeKind::Text(t) => {
                 let sub = utf16_slice(&t, 0, original_end_off);
-                let ct = rt.doc.create_text(&sub);
+                let ct = if rt.doc.is_cdata(lp) {
+                    rt.doc.create_cdata_section(&sub)
+                } else {
+                    rt.doc.create_text(&sub)
+                };
                 rt.doc.nodes[ct.0].owner_doc = owner;
                 rt.doc.append_child(frag, ct);
                 if extract {
                     if let NodeKind::Text(dst) = &mut rt.doc.nodes[lp.0].kind {
                         *dst = utf16_slice(&t, original_end_off, usize::MAX);
                     }
+                }
+            }
+            NodeKind::Comment(c) => {
+                let sub = utf16_slice(&c, 0, original_end_off);
+                let cc = if let Some(target) = rt.doc.pi_target(lp).map(str::to_owned) {
+                    rt.doc.create_processing_instruction(&target, &sub)
+                } else {
+                    rt.doc.create_comment(&sub)
+                };
+                rt.doc.nodes[cc.0].owner_doc = owner;
+                rt.doc.append_child(frag, cc);
+                if extract
+                    && let NodeKind::Comment(dst) = &mut rt.doc.nodes[lp.0].kind
+                {
+                    *dst = utf16_slice(&c, original_end_off, usize::MAX);
                 }
             }
             _ => {

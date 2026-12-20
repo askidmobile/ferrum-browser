@@ -577,11 +577,16 @@ impl<'a> EvalContext<'a> {
                 node,
                 XPathNode::Dom(id)
                     if matches!(self.doc.nodes.get(id.0).map(|n| &n.kind), Some(NodeKind::Comment(_)))
+                        && self.doc.pi_target(*id).is_none()
             )),
-            NodeTest::ProcessingInstruction(_) => {
-                // `ferrum_html::NodeKind` does not have ProcessingInstruction nodes.
-                Ok(false)
-            }
+            NodeTest::ProcessingInstruction(expected_target) => Ok(matches!(
+                node,
+                XPathNode::Dom(id)
+                    if matches!(self.doc.nodes.get(id.0).map(|n| &n.kind), Some(NodeKind::Comment(_)))
+                        && self.doc.pi_target(*id).is_some_and(|t| {
+                            expected_target.as_deref().is_none_or(|exp| t == exp)
+                        })
+            )),
             NodeTest::Wildcard => match axis {
                 Axis::Attribute => Ok(matches!(node, XPathNode::Attr(_, _))),
                 Axis::Namespace => Ok(false),
@@ -1226,6 +1231,7 @@ impl<'a> EvalContext<'a> {
                 .doc
                 .as_element(*id)
                 .map(|el| el.local_name().to_owned())
+                .or_else(|| self.doc.pi_target(*id).map(str::to_owned))
                 .unwrap_or_default(),
             XPathNode::Attr(_, name) => name.rsplit(':').next().unwrap_or(name).to_owned(),
         }
@@ -1237,6 +1243,7 @@ impl<'a> EvalContext<'a> {
                 .doc
                 .as_element(*id)
                 .map(|el| el.qualified_name.clone())
+                .or_else(|| self.doc.pi_target(*id).map(str::to_owned))
                 .unwrap_or_default(),
             XPathNode::Attr(_, name) => name.clone(),
         }
