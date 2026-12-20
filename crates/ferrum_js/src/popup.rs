@@ -108,6 +108,9 @@ pub struct OpenTabRequest {
     /// Whether reusing an existing named tab should navigate it to `url`.
     /// `false` for `window.open('', 'name')` which preserves the target's document.
     pub navigate_if_reused: bool,
+    /// Creator document's effective base URL (including `<base href>` / `pushState`)
+    /// inherited as the fallback base URL of an unsandboxed initial `about:blank` popup.
+    pub creator_base_url: Option<Url>,
 }
 
 impl OpenTabRequest {
@@ -122,6 +125,7 @@ impl OpenTabRequest {
             sandbox: None,
             allow_create: true,
             navigate_if_reused: true,
+            creator_base_url: None,
         }
     }
 
@@ -142,24 +146,28 @@ wire_fields!(OpenTabRequest {
     window_name,
     sandbox,
     allow_create,
-    navigate_if_reused
+    navigate_if_reused,
+    creator_base_url
 });
 
 /// Sender browsing-context identity carried with a host-routed popup `MessageEvent`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopupSource {
-    /// Message originated from the opener tab `(opener_tab_id, opener_nav_gen, popup_id)`.
-    Opener(u32, u64, u64),
-    /// Reply originated from the popup tab associated with `popup_id` in this document.
-    Popup(u64),
+    /// Message originated from `(opener_tab_id, opener_nav_gen, popup_id, sender_realm)`.
+    /// `sender_realm` is `None` when sent by the original opening realm (matching `window.opener`),
+    /// or `Some(realm)` when another same-origin realm posted through a shared handle.
+    Opener(u32, u64, u64, Option<u16>),
+    /// Reply originated from the popup tab associated with `popup_id` in this document,
+    /// optionally targeting the specific `reply_realm` that sent the triggering message.
+    Popup(u64, Option<u16>),
     /// Reply from an opened popup delivered to a replacement document after the
     /// opener tab navigated; rebinds a handle for `popup_id` in the top-level realm.
     ReboundPopup(u64),
 }
 
 wire_enum!(PopupSource {
-    0 => Opener(tab_id, nav_gen, popup_id),
-    1 => Popup(popup_id),
+    0 => Opener(tab_id, nav_gen, popup_id, sender_realm),
+    1 => Popup(popup_id, reply_realm),
     2 => ReboundPopup(popup_id),
 });
 
@@ -172,16 +180,16 @@ pub enum PopupOp {
     Close(u64),
     /// Focus / activate the opened popup tab (`popup_id`).
     Focus(u64),
-    /// Deliver a structured-clone `MessageEvent` (`popup_id, payload, source_origin, target_origin`).
-    PostMessage(u64, Vec<u8>, String, String),
-    /// Reply from a popup back to its opener (`opener_tab_id, opener_nav_gen, popup_id, payload, source_origin, target_origin`).
-    ReplyMessage(u32, u64, u64, Vec<u8>, String, String),
+    /// Deliver a structured-clone `MessageEvent` (`popup_id, sender_realm, payload, source_origin, target_origin`).
+    PostMessage(u64, Option<u16>, Vec<u8>, String, String),
+    /// Reply from a popup back to its opener (`opener_tab_id, opener_nav_gen, popup_id, reply_realm, payload, source_origin, target_origin`).
+    ReplyMessage(u32, u64, u64, Option<u16>, Vec<u8>, String, String),
 }
 
 wire_enum!(PopupOp {
     0 => Navigate(popup_id, url, replace, initiator_url, referrer_policy),
     1 => Close(popup_id),
     2 => Focus(popup_id),
-    3 => PostMessage(popup_id, payload, source_origin, target_origin),
-    4 => ReplyMessage(opener_tab_id, opener_nav_gen, popup_id, payload, source_origin, target_origin),
+    3 => PostMessage(popup_id, sender_realm, payload, source_origin, target_origin),
+    4 => ReplyMessage(opener_tab_id, opener_nav_gen, popup_id, reply_realm, payload, source_origin, target_origin),
 });

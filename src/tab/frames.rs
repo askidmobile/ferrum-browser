@@ -4133,6 +4133,7 @@ impl Tab {
                             sandbox: js.realm_inherited_popup_sandbox(realm),
                             allow_create: true,
                             navigate_if_reused: true,
+                            creator_base_url: None,
                         });
                     }
                     if button == MouseButton::Left
@@ -4238,6 +4239,7 @@ impl Tab {
                                         sandbox: js.realm_inherited_popup_sandbox(realm),
                                         allow_create: true,
                                         navigate_if_reused: true,
+                                        creator_base_url: None,
                                     });
                                 }
                             } else if target_str.eq_ignore_ascii_case("_blank") || is_named_target {
@@ -4271,6 +4273,7 @@ impl Tab {
                                             sandbox: js.realm_inherited_popup_sandbox(realm),
                                             allow_create: true,
                                             navigate_if_reused: true,
+                                            creator_base_url: None,
                                         });
                                     }
                                 }

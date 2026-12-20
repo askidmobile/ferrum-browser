@@ -180,7 +180,7 @@ fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str, replac
     let Some(popup_id) = popup_handle_id(rt, win_id) else {
         return;
     };
-    let caller_realm = rt.realms.current;
+    let caller_realm = rt.realms.caller;
     if !crate::realms::sandbox_allows_popup(rt, caller_realm) {
         return;
     }
@@ -193,19 +193,21 @@ fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str, replac
     {
         return;
     }
-    let base = rt.document_base_url.clone();
+    let (base, caller_doc_url) = rt.with_realm(caller_realm, |rt| {
+        (rt.document_base_url.clone(), rt.base_url.clone())
+    });
     let resolved = if trimmed.eq_ignore_ascii_case("about:blank") {
         Some(ferrum_net::Url::parse("about:blank").expect("about:blank is valid"))
     } else {
         base.join(trimmed).ok().filter(|url| {
             matches!(url.scheme.as_str(), "http" | "https")
                 && base.allows_navigation_to(url)
-                && rt.base_url.allows_navigation_to(url)
+                && caller_doc_url.allows_navigation_to(url)
         })
     };
     if let Some(url) = resolved {
-        let initiator_url = matches!(rt.base_url.scheme.as_str(), "http" | "https")
-            .then(|| rt.base_url.clone());
+        let initiator_url = matches!(caller_doc_url.scheme.as_str(), "http" | "https")
+            .then_some(caller_doc_url);
         rt.set_hidden(loc_id, "@@opened_href", JsVal::str(url.to_string()));
         if rt.pending_popup_ops.len() < 64 {
             rt.pending_popup_ops.push_back(crate::PopupOp::Navigate(
@@ -226,13 +228,13 @@ fn prepare_cross_tab_message(
     if args.is_empty() {
         return Err(rt.throw_str("TypeError: 1 argument required, but only 0 present."));
     }
-    let caller_realm = rt.realms.current;
+    let caller_realm = rt.realms.caller;
     let sender = if crate::realms::effective_popup_sandbox(rt, caller_realm)
         .is_some_and(|sb| !sb.allow_same_origin)
     {
         String::from("null")
     } else {
-        crate::frames::origin_string(rt)
+        rt.with_realm(caller_realm, |rt| crate::frames::origin_string(rt))
     };
     let has_third = args.get(2).is_some_and(|v| !matches!(v, JsVal::Undefined));
     let (target, transfer_arg, transfer_is_seq) = if !has_third
@@ -302,13 +304,17 @@ fn prepare_cross_tab_message(
 }
 
 fn popup_post_message(rt: &mut JsRuntime, win_id: ObjId, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let caller_realm = rt.realms.caller;
     let (payload, sender, target_origin) = prepare_cross_tab_message(rt, args)?;
     if !popup_handle_is_closed(rt, win_id)
         && let Some(popup_id) = popup_handle_id(rt, win_id)
         && rt.pending_popup_ops.len() < 64
     {
+        let is_opening_realm = rt.popup_realms.get(&popup_id).copied() == Some(caller_realm);
+        let sender_realm = (!is_opening_realm).then_some(caller_realm);
         rt.pending_popup_ops.push_back(crate::PopupOp::PostMessage(
             popup_id,
+            sender_realm,
             payload,
             sender,
             target_origin,
@@ -322,8 +328,9 @@ pub(crate) fn opener_reply_proxy(
     opener_tab_id: u32,
     opener_nav_gen: u64,
     popup_id: u64,
+    reply_realm: Option<u16>,
 ) -> ObjId {
-    let key = (opener_tab_id, opener_nav_gen, popup_id);
+    let key = (opener_tab_id, opener_nav_gen, popup_id, reply_realm);
     if let Some(&existing) = rt.opener_reply_handles.get(&key)
         && rt.heap.get(existing.0).is_some_and(|o| o.alive)
     {
@@ -333,6 +340,9 @@ pub(crate) fn opener_reply_proxy(
     rt.set_hidden(proxy, "@@reply_tab_id", JsVal::Number(opener_tab_id as f64));
     rt.set_hidden(proxy, "@@reply_nav_gen", JsVal::Number(opener_nav_gen as f64));
     rt.set_hidden(proxy, "@@reply_popup_id", JsVal::Number(popup_id as f64));
+    if let Some(realm) = reply_realm {
+        rt.set_hidden(proxy, "@@reply_realm", JsVal::Number(realm as f64));
+    }
     rt.set_hidden(proxy, "@@reply_closed", JsVal::Bool(false));
     rt.set_prop_raw(proxy, "window", JsVal::Object(proxy));
     rt.set_prop_raw(proxy, "self", JsVal::Object(proxy));
@@ -363,10 +373,15 @@ pub(crate) fn opener_reply_proxy(
             )
             && rt.pending_popup_ops.len() < 64
         {
+            let reply_realm = match rt.get_hidden(id, "@@reply_realm") {
+                Some(JsVal::Number(n)) if n.is_finite() && n >= 0.0 => Some(n as u16),
+                _ => None,
+            };
             rt.pending_popup_ops.push_back(crate::PopupOp::ReplyMessage(
                 tab_id as u32,
                 nav_gen as u64,
                 popup_id as u64,
+                reply_realm,
                 payload,
                 sender,
                 target_origin,
@@ -824,6 +839,10 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
     if !host_known_target {
         rt.fullscreen.consume_transient();
     }
+    let creator_base_url = (resolved.scheme == "about"
+        && resolved.opaque.as_deref() == Some("blank")
+        && matches!(base_url.scheme.as_str(), "http" | "https"))
+    .then(|| base_url.clone());
     rt.pending_open_tabs.push_back(crate::OpenTabRequest {
         url: resolved.clone(),
         initiator_url,
@@ -833,6 +852,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
         sandbox,
         allow_create,
         navigate_if_reused,
+        creator_base_url,
     });
     match popup_id {
         None => Ok(JsVal::Null),
@@ -3320,6 +3340,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                                 sandbox,
                                 allow_create: can_create,
                                 navigate_if_reused: true,
+                                creator_base_url: None,
                             });
                         }
                     } else if target_realm == 0 {

@@ -601,6 +601,7 @@ impl BrowserApp {
         let popup_id = request.popup_id;
         let window_name = request.window_name.clone();
         let sandbox = request.sandbox;
+        let req_creator_base = request.creator_base_url.clone();
         let http_req = request.into_http_request();
         let vp = self.chrome_layout.webpage_viewport;
         let width = vp.width + crate::ui::scrollbar_gutter(&self.cur_tab().url)
@@ -609,16 +610,29 @@ impl BrowserApp {
             .zip(popup_id)
             .map(|((opener_tab_id, opener_nav_gen), pid)| (opener_tab_id, opener_nav_gen, pid));
         let has_named_link = tab_opener.is_some() || window_name.is_some();
-        let creator_base_url = if tab_opener.is_some()
+        let is_initial_blank = tab_opener.is_some()
             && sandbox.is_none_or(|sb| sb.allow_same_origin)
             && http_req.url.scheme == "about"
-            && http_req.url.opaque.as_deref() == Some("blank")
-        {
+            && http_req.url.opaque.as_deref() == Some("blank");
+        let creator_origin = if is_initial_blank {
             http_req
                 .initiator_url
                 .as_ref()
                 .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
-                .cloned()
+                .map(Url::web_origin)
+        } else {
+            None
+        };
+        let creator_base_url = if is_initial_blank {
+            req_creator_base
+                .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+                .or_else(|| {
+                    http_req
+                        .initiator_url
+                        .as_ref()
+                        .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+                        .cloned()
+                })
         } else {
             None
         };
@@ -628,6 +642,7 @@ impl BrowserApp {
             sandbox,
             host_named_windows: Vec::new(),
             creator_base_url,
+            creator_origin,
         };
         let mut client = self.http.clone();
         if sandbox.is_some_and(|sb| !sb.allow_same_origin) {
@@ -799,14 +814,25 @@ impl BrowserApp {
                     self.needs_redraw = true;
                 }
             }
-            ferrum_js::PopupOp::PostMessage(popup_id, payload, source_origin, target_origin) => {
+            ferrum_js::PopupOp::PostMessage(
+                popup_id,
+                sender_realm,
+                payload,
+                source_origin,
+                target_origin,
+            ) => {
                 if let Some(tab) = self
                     .tabs
                     .iter_mut()
                     .find(|t| t.matches_popup_key((opener_tab_id, opener_nav_gen, popup_id)))
                 {
                     tab.deliver_popup_message(
-                        ferrum_js::PopupSource::Opener(opener_tab_id, opener_nav_gen, popup_id),
+                        ferrum_js::PopupSource::Opener(
+                            opener_tab_id,
+                            opener_nav_gen,
+                            popup_id,
+                            sender_realm,
+                        ),
                         payload,
                         source_origin,
                         target_origin,
@@ -817,6 +843,7 @@ impl BrowserApp {
                 target_tab_id,
                 target_nav_gen,
                 popup_id,
+                reply_realm,
                 payload,
                 source_origin,
                 target_origin,
@@ -835,7 +862,7 @@ impl BrowserApp {
                     if let Some(target_idx) = self.tabs.iter().position(|t| t.id == target_tab_id) {
                         let target_gen = self.tabs[target_idx].nav_generation;
                         let source = if target_gen == target_nav_gen {
-                            ferrum_js::PopupSource::Popup(popup_id)
+                            ferrum_js::PopupSource::Popup(popup_id, reply_realm)
                         } else {
                             let existing_rebound = self
                                 .tabs
@@ -887,7 +914,7 @@ impl BrowserApp {
                         .find(|t| t.id == target_tab_id && t.nav_generation == target_nav_gen)
                 {
                     target_tab.deliver_popup_message(
-                        ferrum_js::PopupSource::Popup(popup_id),
+                        ferrum_js::PopupSource::Popup(popup_id, reply_realm),
                         payload,
                         source_origin,
                         target_origin,

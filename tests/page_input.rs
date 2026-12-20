@@ -6527,3 +6527,122 @@ fn close_then_reopen_same_name_explicit_blank_reuse_and_blank_creator_origin() {
 
     drop(task);
 }
+
+#[test]
+fn blank_popup_inherits_base_href_and_shared_handle_replies_to_sending_realm() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(24, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/page" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html>
+                <head><base href="/assets/"></head>
+                <body style="margin:0">
+                  <button id="open-blank" style="display:block;width:200px;height:30px"
+                          onclick="window.__b = window.open('', 'blankBase')">Blank</button>
+                  <button id="open-echo" style="display:block;width:200px;height:30px"
+                          onclick="window.__shared = window.open('/echo', 'sharedPop')">Echo</button>
+                  <iframe id="f2" style="width:200px;height:40px"></iframe>
+                  <script>
+                    window.__topReplies = [];
+                    window.addEventListener('message', (e) => { window.__topReplies.push(e.data); });
+                  </script>
+                </body>"#,
+            ),
+            "/echo" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><script>
+                  window.addEventListener('message', (e) => {
+                    if (e.source) e.source.postMessage('reply:' + e.data, '*');
+                  });
+                </script>Echo</body>"#,
+            ),
+            "/assets/next" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><body>assets-next</body>",
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/page"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Opener at `/page` with `<base href="/assets/">` opens blank popup:
+    // relative `location.href = 'next'` must resolve to `/assets/next`, not `/next`.
+    click_at(&mut p, 50.0, 15.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.to_string(), "about:blank");
+    assert_eq!(p.eval("window.origin"), base);
+    p.eval("location.href = 'next';");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[1].url.path, "/assets/next");
+
+    // 2. Top-level opens `/echo` (`sharedPop`), then same-origin in-heap iframe `f2`
+    // posts via the shared handle; popup's `e.source.postMessage` reply must arrive in `f2`!
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 45.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.path, "/echo");
+
+    p.app.active_tab = 0;
+    p.eval(
+        "const cw = document.getElementById('f2').contentWindow; \
+         cw.eval(\"window.__f2Replies = []; window.addEventListener('message', (e) => { window.__f2Replies.push(e.data); }); const h = window.open('', 'sharedPop'); h.postMessage('from-f2', '*');\");",
+    );
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("document.getElementById('f2').contentWindow.eval('window.__f2Replies.join(\",\")')"),
+        "reply:from-f2",
+        "reply to message sent from iframe f2 must be delivered to f2, not opening realm 0"
+    );
+    assert_eq!(
+        p.eval("window.__topReplies.join(',')"),
+        "",
+        "top-level realm 0 must not receive reply addressed to iframe f2"
+    );
+
+    drop(task);
+}

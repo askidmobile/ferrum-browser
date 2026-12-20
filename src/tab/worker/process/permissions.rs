@@ -28,11 +28,7 @@ impl Permissions {
     }
     pub fn with_popup(popup: &crate::tab::TabPopupInit) -> Self {
         let creator_origin = if popup.sandbox.is_none_or(|sb| sb.allow_same_origin) {
-            popup
-                .creator_base_url
-                .as_ref()
-                .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
-                .map(Url::web_origin)
+            popup.creator_origin.clone()
         } else {
             None
         };
@@ -319,6 +315,14 @@ impl Permissions {
             if req.window_name.as_ref().is_some_and(|n| n.len() > 4096) {
                 req.window_name = None;
             }
+            if opaque_tab
+                || req
+                    .creator_base_url
+                    .as_ref()
+                    .is_some_and(|b| !matches!(b.scheme.as_str(), "http" | "https"))
+            {
+                req.creator_base_url = None;
+            }
             sanitize_initiator(&mut req.initiator_url);
             true
         });
@@ -347,7 +351,7 @@ impl Permissions {
                 true
             }
             ferrum_js::PopupOp::Close(_) | ferrum_js::PopupOp::Focus(_) => true,
-            ferrum_js::PopupOp::PostMessage(_, payload, source_origin, target_origin) => {
+            ferrum_js::PopupOp::PostMessage(_, _, payload, source_origin, target_origin) => {
                 if payload.len() > ferrum_js::MAX_POPUP_MESSAGE_BYTES.saturating_mul(2)
                     || target_origin.len() > 2048
                 {
@@ -363,7 +367,7 @@ impl Permissions {
                 }
                 true
             }
-            ferrum_js::PopupOp::ReplyMessage(_, _, _, payload, source_origin, target_origin) => {
+            ferrum_js::PopupOp::ReplyMessage(_, _, _, _, payload, source_origin, target_origin) => {
                 if payload.len() > ferrum_js::MAX_POPUP_MESSAGE_BYTES.saturating_mul(2)
                     || target_origin.len() > 2048
                 {
@@ -436,18 +440,21 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
     let mut out = Output::default();
     out.popup_ops.push_back(PopupOp::PostMessage(
         1,
+        None,
         vec![1, 2],
         String::from("https://top.example"),
         String::from("*"),
     ));
     out.popup_ops.push_back(PopupOp::PostMessage(
         2,
+        None,
         vec![3, 4],
         String::from("null"),
         String::from("*"),
     ));
     out.popup_ops.push_back(PopupOp::PostMessage(
         3,
+        None,
         vec![5, 6],
         String::from("https://forged.evil"),
         String::from("*"),
@@ -456,6 +463,7 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
         1,
         1,
         1,
+        None,
         vec![7],
         String::from("https://forged.evil"),
         String::from("*"),
@@ -465,15 +473,15 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
     assert_eq!(packet.popup_ops.len(), 3);
     assert!(matches!(
         &packet.popup_ops[0],
-        PopupOp::PostMessage(1, _, src, _) if src == "https://top.example"
+        PopupOp::PostMessage(1, None, _, src, _) if src == "https://top.example"
     ));
     assert!(matches!(
         &packet.popup_ops[1],
-        PopupOp::PostMessage(2, _, src, _) if src == "null"
+        PopupOp::PostMessage(2, None, _, src, _) if src == "null"
     ));
     assert!(matches!(
         &packet.popup_ops[2],
-        PopupOp::ReplyMessage(1, 1, 1, _, src, _) if src == "https://top.example"
+        PopupOp::ReplyMessage(1, 1, 1, None, _, src, _) if src == "https://top.example"
     ));
 
     // Opaque sandboxed popup (`allow-scripts allow-popups`, without `allow-same-origin`):
@@ -483,6 +491,7 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
     let mut sb_out = Output::default();
     sb_out.popup_ops.push_back(PopupOp::PostMessage(
         10,
+        None,
         vec![1],
         String::from("https://top.example"),
         String::from("*"),
@@ -491,6 +500,7 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
         1,
         1,
         10,
+        None,
         vec![2],
         String::from("https://top.example"),
         String::from("*"),
@@ -500,11 +510,11 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
     assert_eq!(sb_packet.popup_ops.len(), 2);
     assert!(matches!(
         &sb_packet.popup_ops[0],
-        PopupOp::PostMessage(10, _, src, _) if src == "null"
+        PopupOp::PostMessage(10, None, _, src, _) if src == "null"
     ));
     assert!(matches!(
         &sb_packet.popup_ops[1],
-        PopupOp::ReplyMessage(1, 1, 10, _, src, _) if src == "null"
+        PopupOp::ReplyMessage(1, 1, 10, None, _, src, _) if src == "null"
     ));
 
     // `Begin` wire round-trip preserves updated `window_name` across renderer handoff.
@@ -517,13 +527,14 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
     let decoded = Begin::decode(&encoded).expect("decode Begin");
     assert_eq!(decoded.window_name.as_deref(), Some("renamedPopup"));
 
-    // `TabPopupInit` wire round-trip preserves `host_named_windows` for renderer replacement.
+    // `TabPopupInit` wire round-trip preserves `host_named_windows`, `creator_base_url`, and `creator_origin`.
     let init = crate::tab::TabPopupInit {
         opener: Some((1, 2, 3)),
         window_name: Some(String::from("sibA")),
         sandbox: Some(opaque_sb),
         host_named_windows: vec![String::from("sibB")],
-        creator_base_url: Some(Url::parse("https://creator.example/dir/").unwrap()),
+        creator_base_url: Some(Url::parse("https://creator.example/assets/").unwrap()),
+        creator_origin: Some(String::from("https://creator.example")),
     };
     let decoded_init = crate::tab::TabPopupInit::decode(&init.encode().expect("encode TabPopupInit"))
         .expect("decode TabPopupInit");

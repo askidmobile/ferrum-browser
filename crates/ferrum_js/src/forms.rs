@@ -448,6 +448,7 @@ pub fn submit(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>, fire:
                 sandbox: crate::realms::inherited_sandbox_for_popup(rt, form_realm),
                 allow_create: true,
                 navigate_if_reused: true,
+                creator_base_url: None,
             });
         }
         return;

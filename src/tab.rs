@@ -517,8 +517,11 @@ pub(crate) struct TabPopupInit {
     pub window_name: Option<String>,
     pub sandbox: Option<ferrum_js::PopupSandbox>,
     pub host_named_windows: Vec<String>,
-    /// Creator document base URL inherited by an unsandboxed initial `about:blank` popup.
+    /// Creator document's effective base URL (including `<base href>` / `pushState`)
+    /// inherited by an unsandboxed initial `about:blank` popup.
     pub creator_base_url: Option<Url>,
+    /// Creator document's serialized web origin inherited by an unsandboxed initial `about:blank` popup.
+    pub creator_origin: Option<String>,
 }
 
 ferrum_platform::wire_fields!(TabPopupInit {
@@ -526,7 +529,8 @@ ferrum_platform::wire_fields!(TabPopupInit {
     window_name,
     sandbox,
     host_named_windows,
-    creator_base_url
+    creator_base_url,
+    creator_origin
 });
 
 /// One answer to a browser-issued right-button release. Menu placement
@@ -1029,6 +1033,8 @@ pub struct Tab {
     pub(crate) popup_sandbox: Option<ferrum_js::PopupSandbox>,
     /// Creator document base URL inherited by an unsandboxed initial `about:blank` popup.
     pub(crate) creator_base_url: Option<Url>,
+    /// Creator document web origin inherited by an unsandboxed initial `about:blank` popup.
+    pub(crate) creator_origin: Option<String>,
     pending_open_tabs: VecDeque<(ferrum_js::OpenTabRequest, bool)>,
     pending_popup_ops: VecDeque<ferrum_js::PopupOp>,
     pending_popup_messages: VecDeque<(ferrum_js::PopupSource, Vec<u8>, String, String)>,
@@ -1082,6 +1088,7 @@ impl Tab {
         self.window_name = popup.window_name;
         self.popup_sandbox = popup.sandbox;
         self.creator_base_url = popup.creator_base_url;
+        self.creator_origin = popup.creator_origin;
         self.host_named_windows = popup.host_named_windows;
         if let Some(sb) = popup.sandbox {
             self.js_enabled &= sb.allow_scripts;
@@ -1263,6 +1270,7 @@ impl Tab {
             last_synced_host_gen: u64::MAX,
             popup_sandbox: None,
             creator_base_url: None,
+            creator_origin: None,
             pending_open_tabs: VecDeque::new(),
             pending_popup_ops: VecDeque::new(),
             pending_popup_messages: VecDeque::new(),
@@ -1329,6 +1337,7 @@ impl Tab {
                 .and_then(ferrum_js::PopupSandbox::inherited_for_popup),
             allow_create: true,
             navigate_if_reused: true,
+            creator_base_url: None,
         }
     }
 
@@ -1525,7 +1534,7 @@ impl Tab {
             ));
             return;
         }
-        if let ferrum_js::PopupSource::Popup(popup_id) = source
+        if let ferrum_js::PopupSource::Popup(popup_id, _) = source
             && !self.js.as_ref().is_some_and(|js| js.owns_popup(popup_id))
         {
             for child in self.frames.child_tabs_mut() {
@@ -2232,6 +2241,7 @@ impl Tab {
         self.url = url.clone();
         if !is_about_blank {
             self.creator_base_url = None;
+            self.creator_origin = None;
         }
         self.resolve_base_url = if is_about_blank
             && self.frames.context.is_none()
@@ -3485,10 +3495,8 @@ impl Tab {
             if final_url.scheme == "about"
                 && final_url.opaque.as_deref() == Some("blank")
                 && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin)
-                && let Some(ref creator) = self.creator_base_url
-                && matches!(creator.scheme.as_str(), "http" | "https")
+                && let Some(creator_origin) = self.creator_origin.clone()
             {
-                let creator_origin = creator.web_origin();
                 rt.frames.inherited_origin = Some(creator_origin.clone());
                 rt.set_global("origin", ferrum_js::value::JsVal::str(creator_origin));
             }

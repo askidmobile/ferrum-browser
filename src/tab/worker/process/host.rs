@@ -1038,6 +1038,7 @@ pub(super) fn launch(
             && next.request.url.opaque.as_deref() == Some("blank"))
         {
             session.popup.creator_base_url = None;
+            session.popup.creator_origin = None;
         }
         init.popup = session.popup.clone();
         init.net_epoch_id = next_child_net_epoch_id();

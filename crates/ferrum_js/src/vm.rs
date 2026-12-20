@@ -327,7 +327,7 @@ pub struct JsRuntime {
     pub(crate) popup_realms: HashMap<u64, u16>,
     pub(crate) named_popups: HashMap<String, u64>,
     pub(crate) host_named_windows: std::collections::HashSet<String>,
-    pub(crate) opener_reply_handles: HashMap<(u32, u64, u64), ObjId>,
+    pub(crate) opener_reply_handles: HashMap<(u32, u64, u64, Option<u16>), ObjId>,
     pub(crate) submitting: Vec<NodeId>,
     pub(crate) form_data_stack: Vec<NodeId>,
     pub replace_navigation: bool,
@@ -1667,15 +1667,22 @@ impl JsRuntime {
         }
     }
 
-    /// Marks the opener reply proxy for `(opener_tab_id, opener_nav_gen, popup_id)`
+    /// Marks all opener reply proxies for `(opener_tab_id, opener_nav_gen, popup_id)`
     /// as closed when the opener tab closes.
     pub fn mark_opener_closed(&mut self, opener_tab_id: u32, opener_nav_gen: u64, popup_id: u64) {
-        if let Some(proxy) = self
-            .opener_reply_handles
-            .remove(&(opener_tab_id, opener_nav_gen, popup_id))
-            && self.heap.get(proxy.0).is_some_and(|o| o.alive)
-        {
-            self.set_hidden(proxy, "@@reply_closed", JsVal::Bool(true));
+        let mut closed = Vec::new();
+        self.opener_reply_handles.retain(|&(tid, nav_gen, pid, _), &mut proxy| {
+            if tid == opener_tab_id && nav_gen == opener_nav_gen && pid == popup_id {
+                closed.push(proxy);
+                false
+            } else {
+                true
+            }
+        });
+        for proxy in closed {
+            if self.heap.get(proxy.0).is_some_and(|o| o.alive) {
+                self.set_hidden(proxy, "@@reply_closed", JsVal::Bool(true));
+            }
         }
     }
 
@@ -1688,6 +1695,7 @@ impl JsRuntime {
                 opener_tab_id,
                 opener_nav_gen,
                 popup_id,
+                None,
             );
             rt.set_global("opener", JsVal::Object(proxy));
         });
@@ -1743,8 +1751,9 @@ impl JsRuntime {
         };
         let target_realm = match source {
             crate::PopupSource::Opener(..) | crate::PopupSource::ReboundPopup(_) => 0,
-            crate::PopupSource::Popup(popup_id) => {
-                let realm = self.popup_realms.get(&popup_id).copied().unwrap_or(0);
+            crate::PopupSource::Popup(popup_id, reply_realm) => {
+                let realm = reply_realm
+                    .unwrap_or_else(|| self.popup_realms.get(&popup_id).copied().unwrap_or(0));
                 if realm != 0 && !self.realms.is_active(realm) {
                     return false;
                 }
@@ -1772,12 +1781,16 @@ impl JsRuntime {
                 ("messageerror", JsVal::Null)
             };
             let source_val = match source {
-                crate::PopupSource::Opener(tab_id, nav_gen, popup_id) => {
+                crate::PopupSource::Opener(tab_id, nav_gen, popup_id, sender_realm) => {
                     JsVal::Object(crate::web_apis::opener_reply_proxy(
-                        rt, tab_id, nav_gen, popup_id,
+                        rt,
+                        tab_id,
+                        nav_gen,
+                        popup_id,
+                        sender_realm,
                     ))
                 }
-                crate::PopupSource::Popup(popup_id) => {
+                crate::PopupSource::Popup(popup_id, _) => {
                     let handle = rt
                         .popup_handles
                         .get(&popup_id)
