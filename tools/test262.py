@@ -29,6 +29,11 @@ DEFAULT = (
     "language/expressions", "language/statements",
 )
 WORKER = "test262.exe" if sys.platform == "win32" else "test262"
+# The host object itself is supported (e.g. detachArrayBuffer.js checks
+# its presence). Reject unknown members in tests and helpers alike.
+UNSUPPORTED_HOST = re.compile(
+    r"\$262\s*\.\s*(?!(?:agent|createRealm|detachArrayBuffer|evalScript|global)\b)\w"
+)
 
 
 def sequence(meta, key):
@@ -56,8 +61,6 @@ def metadata(source, include_async=False, include_modules=False):
         raise ValueError("async/module/blocking")
     if flags - {"module", "async", "generated", "noStrict", "onlyStrict", "raw", "CanBlockIsFalse", "CanBlockIsTrue", "non-deterministic"}:
         raise ValueError("unsupported flags")
-    if re.search(r"\$262(?!\.(?:agent|detachArrayBuffer)\b)", source) or ("$DONE" in source and not asynchronous):
-        raise ValueError("host hook")
     if len(source) > 256 * 1024:
         raise ValueError("source size")
     if re.search(r"(?m)^negative:", meta):
@@ -70,6 +73,17 @@ def metadata(source, include_async=False, include_modules=False):
             raise ValueError("negative phase")
     else:
         phase, error = "normal", "-"
+    modes = ("strict",) if "onlyStrict" in flags else ("default",)
+    if not flags & {"raw", "onlyStrict", "noStrict"}:
+        modes = ("default", "strict")
+    if module:
+        modes = ("module",)
+    # A parse-negative case never evaluates test or harness code. Generated
+    # invalid syntax may still contain $DONE or references to host functions.
+    if phase == "parse":
+        return phase, error, [], modes
+    if UNSUPPORTED_HOST.search(source) or ("$DONE" in source and not asynchronous):
+        raise ValueError("host hook")
     includes = [] if "raw" in flags else ["assert.js", "sta.js", *sequence(meta, "includes")]
     if asynchronous:
         if "raw" in flags or phase != "normal":
@@ -79,10 +93,7 @@ def metadata(source, include_async=False, include_modules=False):
         phase = "async"
     if any(not re.fullmatch(r"[\w.-]+\.js", s, re.ASCII) for s in includes):
         raise ValueError("unsupported include")
-    modes = ("strict",) if "onlyStrict" in flags else ("default",)
-    if not flags & {"raw", "onlyStrict", "noStrict"}:
-        modes = ("default", "strict")
-    return phase, error, includes, ("module",) if module else modes
+    return phase, error, includes, modes
 
 
 def batch(cases, worker, cwd, headers):
@@ -135,6 +146,22 @@ def batch(cases, worker, cwd, headers):
         yield case, rows[i]
 
 
+def retry_selection(report, skipped_files):
+    # A skipped file has no recorded modes. Recompute them from the archive
+    # metadata, including strict-only, noStrict and module restrictions.
+    selected = {}
+    for line in report:
+        fields = line.rstrip("\r\n").split("\t", 2)
+        if len(fields) != 3:
+            continue
+        path, mode, status = fields
+        if skipped_files and mode == "skip":
+            selected[path] = None
+        elif not skipped_files and status == "instruction budget":
+            selected.setdefault(path, set()).add(mode)
+    return selected
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
@@ -142,8 +169,11 @@ def main():
     parser.add_argument("--worker", type=Path, default=Path("target/debug/examples") / WORKER)
     parser.add_argument("--out", type=Path, default=Path("target/test262.tsv"))
     parser.add_argument("--limit", type=int)
-    parser.add_argument("--retry-budget", type=Path, metavar="TSV",
-                        help="retry only modes previously stopped by the instruction budget")
+    retries = parser.add_mutually_exclusive_group()
+    retries.add_argument("--retry-budget", type=Path, metavar="TSV",
+                         help="retry only modes previously stopped by the instruction budget")
+    retries.add_argument("--retry-skipped", type=Path, metavar="TSV",
+                         help="retry all applicable modes of files skipped in a previous report")
     parser.add_argument("--include-modules", action="store_true",
                         help="include module-mode tests and their in-memory fixture graph")
     parser.add_argument("--include-async", action="store_true",
@@ -158,16 +188,16 @@ def main():
         raise SystemExit("This runner requires the exact documented Test262 revision")
     paths = tuple(p.rstrip("/") for p in (args.suite or DEFAULT))
     retry = None
-    if args.retry_budget:
-        if args.retry_budget.resolve() == args.out.resolve():
+    report = args.retry_budget or args.retry_skipped
+    if report:
+        if report.resolve() == args.out.resolve() or (args.out.exists() and report.samefile(args.out)):
             parser.error("choose a separate --out for the retry report")
-        retry = {}
-        with args.retry_budget.open(encoding="utf-8") as previous:
-            for line in previous:
-                fields = line.rstrip("\r\n").split("\t", 2)
-                if len(fields) == 3 and fields[2] == "instruction budget":
-                    retry.setdefault(fields[0], set()).add(fields[1])
-        print("retrying", sum(map(len, retry.values())), "modes stopped by instruction budget")
+        with report.open(encoding="utf-8") as previous:
+            retry = retry_selection(previous, args.retry_skipped is not None)
+        if args.retry_skipped:
+            print("retrying", len(retry), "previously skipped files")
+        else:
+            print("retrying", sum(map(len, retry.values())), "modes stopped by instruction budget")
 
     counts = Counter()
     skipped = Counter()
@@ -233,7 +263,7 @@ def main():
                 for name in includes:
                     if name not in headers:
                         headers[name] = read("harness/" + name)
-                    if re.search(rb"\$262\.(?!(?:agent|detachArrayBuffer)\b)", headers[name]):
+                    if UNSUPPORTED_HOST.search(headers[name].decode("utf-8")):
                         raise ValueError("host hook in harness")
             except (ValueError, KeyError) as exc:
                 skipped[str(exc)] += 1
@@ -241,7 +271,7 @@ def main():
                 continue
             counts["files"] += 1
             for mode in modes:
-                if retry is not None and mode not in retry[path]:
+                if retry is not None and retry[path] is not None and mode not in retry[path]:
                     continue
                 payload = b'"use strict";\n' + b if mode == "strict" else b
                 pending.append((path, mode, phase, error, includes, payload))
@@ -253,6 +283,12 @@ def main():
         print(f"{suite} {suites[suite]}/{totals[suite]}")
     print(dict(counts), "skipped files", sum(skipped.values()), dict(skipped))
     print("Frequent failures", failures.most_common(8))
+    if args.retry_skipped:
+        if skipped:
+            return 1
+        if not args.suite and args.limit is None and counts["files"] != len(retry):
+            print("Some previously skipped files were not found in the test archive")
+            return 1
     return 0 if counts["pass"] == counts["modes"] and counts["modes"] else 1
 
 

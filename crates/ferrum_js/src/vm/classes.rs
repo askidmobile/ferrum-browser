@@ -449,7 +449,7 @@ impl JsRuntime {
                 }
                 Initializer::Block(body) => {
                     let local = self.initializer_scope(scope, home);
-                    self.hoist_declarations(body, local);
+                    self.hoist_declarations(body, local)?;
                     self.exec_stmt_list(body, local, instance.clone())?;
                 }
             }

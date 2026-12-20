@@ -50,7 +50,32 @@ impl Agent {
 impl JsRuntime {
     pub fn enable_test_agents(&mut self, host: ObjId, can_block: bool) {
         self.test_agent = Some(Box::new(Agent::new(can_block)));
+        self.install_test_agent_bindings(host);
+    }
+    // Realms on one agent share the queues and deadline, not JS objects.
+    pub(super) fn install_test_agent_bindings(&mut self, host: ObjId) {
+        let Some(agent) = &self.test_agent else { return };
+        let worker = agent.rx.is_some();
         let object = install_common(self, host);
+        if worker {
+            self.set_native_method(object, "receiveBroadcast", receive);
+            self.set_native_method(object, "leaving", |rt, _, _| {
+                rt.test_agent.as_mut().unwrap().leaving = true;
+                Ok(JsVal::Undefined)
+            });
+            self.set_native_method(object, "report", |rt, _, args| {
+                let msg = rt
+                    .checked_text(args.first().unwrap_or(&JsVal::Undefined))?
+                    .to_string();
+                let reports = &rt.agent().reports;
+                let mut queue = reports.lock().unwrap();
+                if queue.len() < 1024 && msg.len() <= 65536 {
+                    queue.push_back(Ok(msg))
+                }
+                Ok(JsVal::Undefined)
+            });
+            return;
+        }
         self.set_native_method(object, "start", start);
         self.set_native_method(object, "broadcast", broadcast);
         self.set_native_method(object, "getReport", |rt, _, _| {
@@ -108,12 +133,14 @@ fn start(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
     let reports = rt.agent().reports.clone();
     let epoch = rt.agent().epoch;
     let url = rt.base_url.clone();
+    let csp = rt.csp.clone();
     let handle = thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .name("Test262 agent".into())
         .spawn(move || {
             control.run(0, || {
                 let mut child = JsRuntime::new_conformance(Document::new(), url, HttpClient::new());
+                child.csp = csp;
                 child.set_conformance_modules(Rc::default());
                 child.test_agent = Some(Box::new(Agent {
                     reports: reports.clone(),
@@ -123,25 +150,7 @@ fn start(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
                     children: Vec::new(),
                     leaving: false,
                 }));
-                let host = child.alloc_plain_obj();
-                let obj = install_common(&mut child, host);
-                child.set_native_method(obj, "receiveBroadcast", receive);
-                child.set_native_method(obj, "leaving", |rt, _, _| {
-                    rt.test_agent.as_mut().unwrap().leaving = true;
-                    Ok(JsVal::Undefined)
-                });
-                child.set_native_method(obj, "report", |rt, _, args| {
-                    let msg = rt
-                        .checked_text(args.first().unwrap_or(&JsVal::Undefined))?
-                        .to_string();
-                    let reports = &rt.agent().reports;
-                    let mut queue = reports.lock().unwrap();
-                    if queue.len() < 1024 && msg.len() <= 65536 {
-                        queue.push_back(Ok(msg))
-                    }
-                    Ok(JsVal::Undefined)
-                });
-                child.set_global("$262", JsVal::Object(host));
+                child.install_test262_host();
                 let _ = started.send(());
                 if let Err(e) = child.eval_script(&source) {
                     if !crate::interrupt::requested() {
