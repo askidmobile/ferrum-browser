@@ -16,7 +16,7 @@ struct Scene {
     remap: HashMap<NodeId, NodeId>,
     scroll: (f32, f32),
     zoom: f32,
-    region: Rect,
+    regions: Vec<Rect>,
     painter: Painter,
     seq: u64,
 }
@@ -95,6 +95,19 @@ impl Fragment {
 }
 
 impl Scene {
+    fn overlaps(a: Rect, b: Rect) -> bool {
+        a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+    }
+
+    // Nested transforms form one dirty range. Distant loaders must not
+    // include the unanimated content between them in the paint budget.
+    fn include(regions: &mut Vec<Rect>, mut rect: Rect) {
+        while let Some(i) = regions.iter().position(|&r| Self::overlaps(r, rect)) {
+            rect = union_opt_rect(Some(rect), Some(regions.swap_remove(i))).unwrap();
+        }
+        regions.push(rect);
+    }
+
     fn capture(tab: &Tab, frame: &Frame, video: Option<Rect>) -> Option<Self> {
         let js = tab.js.as_ref()?;
         let tree = tab.layout.as_ref()?;
@@ -113,7 +126,7 @@ impl Scene {
         }
         let motion = js.compositor_animations()?;
         let z = tab.zoom;
-        let mut bounds = None;
+        let mut regions = Vec::new();
         let mut part = Fragment {
             doc: Document::new(),
             ..Default::default()
@@ -131,26 +144,24 @@ impl Scene {
             if r.width <= 0. || r.height <= 0. {
                 continue;
             }
+            let tile = Rect {
+                x: (r.x * z).floor(),
+                y: (r.y * z).floor(),
+                width: (r.right() * z).ceil() - (r.x * z).floor(),
+                height: (r.bottom() * z).ceil() - (r.y * z).floor(),
+            };
+            if tile.width * tile.height > MAX_AREA || video.is_some_and(|v| Self::overlaps(v, tile))
+            {
+                continue;
+            }
             part.targets.insert(id);
             part.ancestors.extend(js.doc.ancestors(id));
-            bounds = union_opt_rect(
-                bounds,
-                Some(Rect {
-                    x: (r.x * z).floor(),
-                    y: (r.y * z).floor(),
-                    width: (r.right() * z).ceil() - (r.x * z).floor(),
-                    height: (r.bottom() * z).ceil() - (r.y * z).floor(),
-                }),
-            );
+            Self::include(&mut regions, tile);
         }
-        let region = bounds?;
-        if region.width * region.height > MAX_AREA
-            || video.is_some_and(|v| {
-                v.x < region.right()
-                    && v.right() > region.x
-                    && v.y < region.bottom()
-                    && v.bottom() > region.y
-            })
+        if regions.is_empty()
+            || regions.len() > 8
+            || regions.iter().map(|r| r.width * r.height).sum::<f32>() > MAX_AREA
+            || video.is_some_and(|v| regions.iter().any(|&r| Self::overlaps(v, r)))
         {
             return None;
         }
@@ -168,7 +179,7 @@ impl Scene {
             remap: part.remap,
             scroll: (tab.scroll_x, tab.scroll_y),
             zoom: z,
-            region,
+            regions,
             painter,
             seq: frame.seq,
         })
@@ -204,7 +215,7 @@ impl Scene {
                 inspected_node: None,
                 elem_scroll_y: None,
             },
-            &[self.region],
+            &self.regions,
         );
     }
 
@@ -213,16 +224,23 @@ impl Scene {
     // the independent painter cannot reproduce.
     fn validate(&mut self, fonts: &mut FontSystem) -> bool {
         let w = self.painter.width as usize;
-        let rows = self.region.y as usize
-            ..(self.region.bottom() as usize).min(self.painter.height as usize);
-        let r = self.region;
-        let span = |y| y * w + r.x as usize..y * w + (r.right() as usize).min(w);
-        let before: Vec<_> = rows
-            .clone()
-            .flat_map(|y| self.painter.pixels[span(y)].iter().copied())
+        let h = self.painter.height as usize;
+        let spans: Vec<_> = self
+            .regions
+            .iter()
+            .flat_map(|r| {
+                (r.y as usize..(r.bottom() as usize).min(h))
+                    .map(move |y| y * w + r.x as usize..y * w + (r.right() as usize).min(w))
+            })
+            .collect();
+        let before: Vec<_> = spans
+            .iter()
+            .flat_map(|s| self.painter.pixels[s.clone()].iter().copied())
             .collect();
         self.paint(fonts);
-        rows.flat_map(|y| self.painter.pixels[span(y)].iter().copied())
+        spans
+            .into_iter()
+            .flat_map(|s| self.painter.pixels[s].iter().copied())
             .eq(before)
     }
 
@@ -246,10 +264,12 @@ impl Scene {
             };
             if r.width > 0.
                 && r.height > 0.
-                && (r.x * z < self.region.x
-                    || r.y * z < self.region.y
-                    || r.right() * z > self.region.right()
-                    || r.bottom() * z > self.region.bottom())
+                && !self.regions.iter().any(|area| {
+                    r.x * z >= area.x
+                        && r.y * z >= area.y
+                        && r.right() * z <= area.right()
+                        && r.bottom() * z <= area.bottom()
+                })
             {
                 return false;
             }

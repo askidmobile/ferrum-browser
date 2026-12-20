@@ -52,11 +52,12 @@ fn css_loader_keeps_moving_during_a_blocking_page_callback() {
         common::response("200 OK", "Content-Type: text/html\r\n", r#"<!doctype html><title>ready</title>
         <style>
             body { margin:0; background:white }
-            #spinner { position:absolute; left:50px; top:50px; width:36px; height:36px;
+            .spinner { position:absolute; left:50px; top:50px; width:36px; height:36px;
                 border-radius:50%; border:5px solid transparent; border-top-color:#222;
                 animation: spin 900ms linear infinite }
             @keyframes spin { from { transform:rotate(0deg) } to { transform:rotate(360deg) } }
-        </style><div id="spinner"></div>
+        </style><div class="spinner" id="spinner"></div>
+        <div class="spinner" style="left:640px;top:330px"></div>
         <button style="position:absolute;left:120px;top:100px;width:80px;height:40px">Run</button>
         <script>
             document.addEventListener('click', () => {
