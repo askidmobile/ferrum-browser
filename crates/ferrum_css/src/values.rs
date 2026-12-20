@@ -441,6 +441,36 @@ impl LengthVal {
     pub fn resolve_or(&self, containing: f32, default: f32) -> f32 {
         self.resolve(containing).unwrap_or(default)
     }
+
+    pub fn clamp_non_negative(self) -> Self {
+        match self {
+            Self::Px(p) => Self::Px(if p <= 0.0 { 0.0 } else { p }),
+            Self::Percent(p) => Self::Percent(if p <= 0.0 { 0.0 } else { p }),
+            other => other,
+        }
+    }
+
+    pub fn css_text(&self) -> String {
+        let num = |n: f32| {
+            let r = (n * 1000.0).round() / 1000.0;
+            let v = if r == 0.0 { 0.0 } else { r };
+            format!("{v}")
+        };
+        match self {
+            Self::Auto => "auto".to_string(),
+            Self::None => "none".to_string(),
+            Self::Px(p) => format!("{}px", num(*p)),
+            Self::Percent(p) => format!("{}%", num(*p)),
+            Self::Calc { px, percent } => {
+                if *px >= 0.0 {
+                    format!("calc({}% + {}px)", num(*percent), num(*px))
+                } else {
+                    format!("calc({}% - {}px)", num(*percent), num(-*px))
+                }
+            }
+            Self::Math(m) => m.css_text(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -752,17 +782,174 @@ pub fn split_top_level_commas(s: &str) -> Vec<&str> {
     out
 }
 
-pub fn split_top_level_spaces(s: &str) -> Vec<&str> {
+/// Advance past a CSS backslash escape starting at byte index `backslash_idx` (where
+/// `bytes[backslash_idx] == b'\\'`), returning the byte index immediately after the escape
+/// (including the single trailing whitespace or `\r\n` consumed by a hex escape per CSS Syntax 3 §4.3.7).
+pub fn advance_css_escape(s: &str, backslash_idx: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = backslash_idx + 1;
+    if i >= bytes.len() {
+        return bytes.len();
+    }
+    if bytes[i].is_ascii_hexdigit() {
+        let mut count = 0;
+        while i < bytes.len() && count < 6 && bytes[i].is_ascii_hexdigit() {
+            i += 1;
+            count += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
+            i += 2;
+        } else if i < bytes.len()
+            && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0c)
+        {
+            i += 1;
+        }
+        i
+    } else if let Some(ch) = s[i..].chars().next() {
+        i + ch.len_utf8()
+    } else {
+        bytes.len()
+    }
+}
+
+/// Unescapes a CSS identifier token per CSS Syntax 3 §4.3.7.
+pub fn unescape_css_ident(raw: &str) -> String {
+    if !raw.contains('\\') && !raw.contains('\0') {
+        return raw.to_string();
+    }
+    let mut chars = raw.chars();
+    let mut out = String::with_capacity(raw.len());
+    while let Some(c) = chars.next() {
+        match c {
+            '\0' => out.push('\u{fffd}'),
+            '\\' => match chars.next() {
+                None => out.push('\u{fffd}'),
+                Some('\r' | '\n' | '\x0c') => out.push('\u{fffd}'),
+                Some(h) if h.is_ascii_hexdigit() => {
+                    let mut val = h.to_digit(16).unwrap_or(0);
+                    for _ in 1..6 {
+                        let Some(next) = chars.clone().next().and_then(|d| d.to_digit(16)) else {
+                            break;
+                        };
+                        chars.next();
+                        val = val * 16 + next;
+                    }
+                    if chars.as_str().starts_with("\r\n") {
+                        chars.next();
+                        chars.next();
+                    } else if chars.as_str().starts_with([' ', '\t', '\r', '\n', '\x0c']) {
+                        chars.next();
+                    }
+                    let ch = char::from_u32(val)
+                        .filter(|&ch| ch != '\0')
+                        .unwrap_or('\u{fffd}');
+                    out.push(ch);
+                }
+                Some(other) => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Serializes an unescaped CSS identifier per CSSOM §2.1 (`CSS.escape` / serialize an identifier).
+pub fn serialize_css_ident(ident: &str) -> String {
+    if ident == "-" {
+        return "\\-".to_string();
+    }
+    let mut out = String::with_capacity(ident.len() + 4);
+    let first_is_hyphen = ident.starts_with('-');
+    for (idx, ch) in ident.chars().enumerate() {
+        let code = ch as u32;
+        if ch == '\0' {
+            out.push('\u{fffd}');
+        } else if (0x0001..=0x001F).contains(&code) || code == 0x007F {
+            out.push_str(&format!("\\{:x} ", code));
+        } else if idx == 0 && ch.is_ascii_digit() {
+            out.push_str(&format!("\\{:x} ", code));
+        } else if idx == 1 && first_is_hyphen && ch.is_ascii_digit() {
+            out.push_str(&format!("\\{:x} ", code));
+        } else if code >= 0x0080
+            || ch == '-'
+            || ch == '_'
+            || ch.is_ascii_alphanumeric()
+        {
+            out.push(ch);
+        } else {
+            out.push('\\');
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub fn split_top_level_char(s: &str, sep: u8) -> Vec<&str> {
     let mut out = Vec::new();
+    let bytes = s.as_bytes();
     let mut depth = 0i32;
     let mut quote: Option<u8> = None;
-    let mut start: Option<usize> = None;
-
-    for (i, b) in s.bytes().enumerate() {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         if let Some(q) = quote {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
             if b == q {
                 quote = None;
             }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            i = advance_css_escape(s, i);
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            c if c == sep && depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(s[start..].trim());
+    out
+}
+
+pub fn split_top_level_spaces(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut start: Option<usize> = None;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            if start.is_none() {
+                start = Some(i);
+            }
+            i = advance_css_escape(s, i);
             continue;
         }
         match b {
@@ -792,6 +979,7 @@ pub fn split_top_level_spaces(s: &str) -> Vec<&str> {
                 }
             }
         }
+        i += 1;
     }
     if let Some(st) = start {
         out.push(&s[st..]);

@@ -578,7 +578,7 @@ const CSS_PROPERTIES: &[&str] = &[
     "mask-image", "mask-mode", "mask-origin", "mask-position",
     "mask-repeat", "mask-size", "mask-type", "math-depth",
     "math-shift", "math-style", "max-block-size", "max-height",
-    "max-inline-size", "max-width", "min-block-size", "min-height",
+    "max-inline-size", "max-size", "max-width", "min-block-size", "min-height",
     "min-inline-size", "min-width", "mix-blend-mode", "navigation",
     "negative", "object-fit", "object-position", "object-view-box",
     "offset", "offset-anchor", "offset-distance", "offset-path",
@@ -4216,12 +4216,13 @@ fn split_css_rule_blocks(css: &str) -> Vec<String> {
     let mut i = 0;
     let mut start = 0;
     let mut depth = 0usize;
+    let mut paren_depth = 0usize;
     let mut in_str: Option<u8> = None;
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = in_str {
             if b == b'\\' {
-                i += 2;
+                i = (i + 2).min(bytes.len());
                 continue;
             }
             if b == q {
@@ -4239,9 +4240,15 @@ fn split_css_rule_blocks(css: &str) -> Vec<String> {
             continue;
         }
         match b {
+            b'\\' => {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
             b'"' | b'\'' => in_str = Some(b),
-            b'{' => depth += 1,
-            b'}' => {
+            b'(' | b'[' => paren_depth += 1,
+            b')' | b']' => paren_depth = paren_depth.saturating_sub(1),
+            b'{' if paren_depth == 0 => depth += 1,
+            b'}' if paren_depth == 0 => {
                 if depth > 0 {
                     depth -= 1;
                     if depth == 0 {
@@ -4253,7 +4260,7 @@ fn split_css_rule_blocks(css: &str) -> Vec<String> {
                     }
                 }
             }
-            b';' if depth == 0 => {
+            b';' if depth == 0 && paren_depth == 0 => {
                 let seg = css[start..=i].trim();
                 if !seg.is_empty() {
                     blocks.push(seg.to_owned());
@@ -4303,13 +4310,35 @@ pub(crate) fn stylesheet_insert_rule(
 ) -> Result<JsVal, JsVal> {
     let snid = stylesheet_node(rt, this)?;
     let rule_txt = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let Some(canonical_rule) =
+        ferrum_css::parser::validate_and_canonicalize_inserted_rule(&rule_txt)
+    else {
+        return Err(throw_dom_exception(rt, 12, "SyntaxError"));
+    };
     let idx = args.get(1).map(JsVal::to_u32).unwrap_or(0) as usize;
     let cur = rt.doc.text_content(snid);
     let mut blocks = split_css_rule_blocks(&cur);
     if idx > blocks.len() {
         return Err(throw_dom_exception(rt, 1, "INDEX_SIZE_ERR"));
     }
-    blocks.insert(idx, rule_txt);
+    if canonical_rule
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("@import"))
+    {
+        let valid_prefix = blocks[..idx].iter().all(|prev| {
+            let stripped = ferrum_css::parser::strip_css_comments(prev);
+            let p = stripped.trim().to_ascii_lowercase();
+            p.is_empty()
+                || (p.ends_with(';')
+                    && (p.starts_with("@charset")
+                        || p.starts_with("@import")
+                        || p.starts_with("@layer")))
+        });
+        if !valid_prefix {
+            return Err(throw_dom_exception(rt, 3, "HierarchyRequestError"));
+        }
+    }
+    blocks.insert(idx, canonical_rule);
     crate::realms::detach_children(rt, snid);
     rt.doc.set_text_content(snid, &blocks.join("\n"));
     rt.doc.mark_dirty();
@@ -4395,11 +4424,49 @@ pub fn get_css_rule_list_prop(rt: &mut JsRuntime, style_nid: NodeId, key: &str) 
     }
     if let Ok(idx) = key.parse::<usize>() {
         if let Some(txt) = blocks.get(idx) {
-            let proto = if txt.trim_start().starts_with('@') { "CSSRule" } else { "CSSStyleRule" };
+            let trimmed = txt.trim();
+            let proto = if trimmed.starts_with('@') { "CSSRule" } else { "CSSStyleRule" };
             let rule_obj = rt.alloc_obj(Some(rt.dom_interfaces[proto]), ObjectKind::Ordinary);
-            if proto == "CSSStyleRule" && let Some((selector, _)) = txt.split_once('{') {
+            if proto == "CSSStyleRule" && let Some((selector, _)) = trimmed.split_once('{') {
                 rt.set_prop_raw(rule_obj, "selectorText", JsVal::str(selector.trim()));
                 rt.set_prop_raw(rule_obj, "type", JsVal::Number(1.0));
+                rt.set_prop_raw(rule_obj, "cssText", JsVal::str(trimmed));
+                return JsVal::Object(rule_obj);
+            }
+            if trimmed
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("@import"))
+                && let Some(no_semi) = trimmed.strip_suffix(';')
+            {
+                let clean_hdr = ferrum_css::parser::strip_css_comments(no_semi);
+                if let Some(imp) = ferrum_css::ImportRule::parse(&clean_hdr) {
+                    rt.set_prop_raw(rule_obj, "type", JsVal::Number(3.0));
+                    rt.set_prop_raw(rule_obj, "href", JsVal::str(&imp.url));
+                    let layer_val = match &imp.layer {
+                        Some(name) => JsVal::str(name),
+                        None => JsVal::Null,
+                    };
+                    rt.set_prop_raw(rule_obj, "layerName", layer_val);
+                    let sup_val = match &imp.supports {
+                        Some(sup) => JsVal::str(sup),
+                        None => JsVal::Null,
+                    };
+                    rt.set_prop_raw(rule_obj, "supportsText", sup_val);
+                    let media_items = imp.media_items();
+                    let media_obj = rt.alloc_obj(Some(rt.object_proto), ObjectKind::Ordinary);
+                    rt.set_prop_raw(media_obj, "length", JsVal::Number(media_items.len() as f64));
+                    rt.set_prop_raw(
+                        media_obj,
+                        "mediaText",
+                        JsVal::str(imp.media.as_deref().unwrap_or("")),
+                    );
+                    for (mi, item) in media_items.iter().enumerate() {
+                        rt.set_prop_raw(media_obj, &mi.to_string(), JsVal::str(item));
+                    }
+                    rt.set_prop_raw(rule_obj, "media", JsVal::Object(media_obj));
+                    rt.set_prop_raw(rule_obj, "cssText", JsVal::str(&imp.css_text()));
+                    return JsVal::Object(rule_obj);
+                }
             }
             rt.set_prop_raw(rule_obj, "cssText", JsVal::str(txt));
             return JsVal::Object(rule_obj);

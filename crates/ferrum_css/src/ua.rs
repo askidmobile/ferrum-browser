@@ -108,6 +108,8 @@ a {
 }
 
 b, strong { font-weight: 700; }
+bdi { unicode-bidi: isolate; }
+bdo { unicode-bidi: bidi-override; }
 i, em, cite, dfn, var { font-style: italic; }
 u, ins { text-decoration: underline; }
 s, strike, del { text-decoration: line-through; }

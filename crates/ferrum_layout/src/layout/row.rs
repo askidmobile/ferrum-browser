@@ -98,8 +98,33 @@ pub(super) fn arrange(
                     }
                 };
                 let natural = ctx.fonts.measure_style(&text, &style_owned) + edges;
+                let min_c = min_content_text_width(ctx.fonts, &text, &style_owned) + edges;
                 let specified = style_owned.width.resolve(cw).map(outer);
-                let base = style_owned.flex_basis.resolve(cw).map(outer).or(specified).unwrap_or(natural);
+                let intrinsic_basis = (style_owned.flex_basis.is_auto()
+                    && style_owned.flex_basis_intrinsic.is_intrinsic())
+                .then(|| match style_owned.flex_basis_intrinsic {
+                    IntrinsicSize::MinContent => min_c,
+                    IntrinsicSize::FitContent => natural.min(cw.max(min_c)),
+                    IntrinsicSize::FitContentFn => style_owned
+                        .get_sizing_fn("flex-basis")
+                        .and_then(|l| l.resolve(cw))
+                        .map(outer)
+                        .map_or(natural, |arg| natural.min(arg.max(min_c))),
+                    IntrinsicSize::Stretch => cw.max(edges),
+                    IntrinsicSize::StretchFn => style_owned
+                        .get_sizing_fn("flex-basis")
+                        .and_then(|l| l.resolve(cw))
+                        .map(outer)
+                        .unwrap_or(cw.max(edges)),
+                    _ => natural,
+                });
+                let base = style_owned
+                    .flex_basis
+                    .resolve(cw)
+                    .map(outer)
+                    .or(intrinsic_basis)
+                    .or(specified)
+                    .unwrap_or(natural);
                 let max = style_owned.max_width.resolve(cw).map(outer).unwrap_or(f32::INFINITY);
                 let min = style_owned.min_width.resolve(cw).map(outer).unwrap_or_else(|| {
                     if style_owned.overflow_hidden || style_owned.overflow_y_scrollable {
@@ -141,7 +166,8 @@ pub(super) fn arrange(
                 let id = *id;
                 let cst = ctx.styles[&id].clone();
                 let (pad, bdr, mar) = resolve_edges(&cst, cw);
-                let pb_m = pad.horizontal() + bdr.horizontal() + mar.horizontal();
+                let h_pb = pad.horizontal() + bdr.horizontal();
+                let pb_m = h_pb + mar.horizontal();
                 let outer = |width: f32| {
                     if cst.box_sizing == BoxSizing::BorderBox {
                         (width + mar.horizontal()).max(pb_m)
@@ -152,15 +178,27 @@ pub(super) fn arrange(
                 let avail_c = (cw - pb_m).max(0.);
                 let specified = cst.width.resolve(cw).map(outer).or_else(|| {
                     (cst.width.is_auto() && cst.width_intrinsic.is_intrinsic()).then(|| {
-                        resolve_intrinsic_content_width(ctx, id, &cst, cst.width_intrinsic, avail_c, false)
+                        resolve_intrinsic_content_width(
+                            ctx,
+                            id,
+                            &cst,
+                            "width",
+                            cst.width_intrinsic,
+                            cw,
+                            h_pb,
+                            avail_c,
+                            false,
+                        )
                             + pb_m
                     })
                 });
                 // Flex base size uses a definite cross size before falling back
                 // to max-content. Replaced elements may supply a natural ratio
                 // even if the author did not specify an aspect-ratio.
-                let transferred = if specified.is_none()
-                    && cst.flex_basis.is_auto()
+                let is_auto_basis =
+                    cst.flex_basis.is_auto() && !cst.flex_basis_intrinsic.is_intrinsic();
+                let transferred = if ((is_auto_basis && specified.is_none())
+                    || cst.flex_basis_intrinsic == IntrinsicSize::Content)
                     && resolve_height_len(&cst.height, definite_height.unwrap_or(0.)).is_some()
                 {
                     let h = definite_height.unwrap_or(0.);
@@ -176,10 +214,32 @@ pub(super) fn arrange(
                 } else {
                     None
                 };
+                let intrinsic_basis =
+                    (cst.flex_basis.is_auto() && cst.flex_basis_intrinsic.is_intrinsic()).then(
+                        || {
+                            if cst.flex_basis_intrinsic == IntrinsicSize::Content
+                                && let Some(tw) = transferred
+                            {
+                                return tw;
+                            }
+                            resolve_intrinsic_content_width(
+                                ctx,
+                                id,
+                                &cst,
+                                "flex-basis",
+                                cst.flex_basis_intrinsic,
+                                cw,
+                                h_pb,
+                                avail_c,
+                                true,
+                            ) + pb_m
+                        },
+                    );
                 let base = cst
                     .flex_basis
                     .resolve(cw)
                     .map(outer)
+                    .or(intrinsic_basis)
                     .or(specified)
                     .or(transferred)
                     .unwrap_or_else(|| measure_intrinsic_width(ctx, id));
@@ -193,7 +253,10 @@ pub(super) fn arrange(
                                 ctx,
                                 id,
                                 &cst,
+                                "max-width",
                                 cst.max_width_intrinsic,
+                                cw,
+                                h_pb,
                                 avail_c,
                                 true,
                             ) + pb_m
@@ -207,7 +270,10 @@ pub(super) fn arrange(
                         ctx,
                         id,
                         &cst,
+                        "min-width",
                         cst.min_width_intrinsic,
+                        cw,
+                        h_pb,
                         avail_c,
                         true,
                     ) + pb_m

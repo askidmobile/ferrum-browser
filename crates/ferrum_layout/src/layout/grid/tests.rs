@@ -419,3 +419,598 @@ fn overlapping_1_to_neg1_img_and_3x3_button_cells_stretch_and_keep_intrinsic_wid
     .expect("center of cell #5 should hit");
     assert_eq!(hit.node, doc.get_element_by_id("c5").unwrap());
 }
+
+#[test]
+fn anonymous_grid_text_items_wrap_non_whitespace_and_ignore_inter_element_whitespace() {
+    let html = r#"
+    <body style="margin:0">
+      <div id="text_grid" style="display:grid;width:200px;font-size:20px;line-height:24px">
+        Hello Grid
+      </div>
+      <div id="ws_grid" style="display:grid;grid-template-columns:50px 50px;width:100px">
+        <div id="a" style="height:30px"></div>
+        <div id="b" style="height:30px"></div>
+      </div>
+    </body>
+    "#;
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut FontSystem::new(),
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    let tg = tree.node_bounds[&doc.get_element_by_id("text_grid").unwrap()];
+    assert!(
+        tg.height >= 20.0,
+        "raw text inside display:grid must wrap into an anonymous grid item with non-zero height, got {}",
+        tg.height
+    );
+    let a = tree.node_bounds[&doc.get_element_by_id("a").unwrap()];
+    let b = tree.node_bounds[&doc.get_element_by_id("b").unwrap()];
+    assert!((a.x - 0.0).abs() < 0.1 && (a.width - 50.0).abs() < 0.1);
+    assert!((b.x - 50.0).abs() < 0.1 && (b.width - 50.0).abs() < 0.1);
+}
+
+#[test]
+fn fit_content_track_enforces_min_content_floor() {
+    let html = r#"
+    <body style="margin:0">
+      <div id="g" style="display:inline-grid;grid-template-columns:fit-content(40px)">
+        <div id="item" style="box-sizing:border-box;padding-left:30px;padding-right:30px">
+          <div style="width:60px;height:20px"></div>
+        </div>
+      </div>
+    </body>
+    "#;
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut FontSystem::new(),
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    let g = tree.node_bounds[&doc.get_element_by_id("g").unwrap()];
+    let item = tree.node_bounds[&doc.get_element_by_id("item").unwrap()];
+    assert!((g.width - 120.0).abs() < 0.5, "expected 120px min-content floor, got {}", g.width);
+    assert!((item.width - 120.0).abs() < 0.5);
+}
+
+#[test]
+fn column_flex_wrap_reverse_baseline_and_viewbox_only_svg_clamping() {
+    let html = r#"
+    <body style="margin:0">
+      <div id="flex" style="display:flex;flex-flow:column wrap-reverse;width:200px;height:200px;align-items:baseline">
+        <div id="b1" style="width:80px;height:60px;font-size:16px">A</div>
+        <div id="b2" style="width:40px;height:60px;font-size:16px">B</div>
+      </div>
+      <div id="svg_flex" style="display:flex;flex-direction:column;align-items:flex-start;width:100px">
+        <img id="vimg" src="vb.svg" style="max-width:100%">
+      </div>
+    </body>
+    "#;
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let mut images = HashMap::new();
+    let svg_res = ferrum_image::decode_image_resource(
+        b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'><rect width='1' height='1' fill='green'/></svg>",
+    )
+    .expect("viewBox-only SVG should decode");
+    assert_eq!(svg_res.has_intrinsic_size(), (false, false));
+    images.insert("vb.svg".to_owned(), svg_res);
+
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut FontSystem::new(),
+        images: &images,
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    let b1 = tree.node_bounds[&doc.get_element_by_id("b1").unwrap()];
+    let b2 = tree.node_bounds[&doc.get_element_by_id("b2").unwrap()];
+    // Under `column wrap-reverse` in a 200px single-line container, the baseline group (max width 80px)
+    // is flush with the cross-start (right) edge: x = 200 - 80 = 120px for left-aligned vertical baselines.
+    assert!((b1.x - 120.0).abs() < 0.5, "b1.x={}", b1.x);
+    assert!((b2.x - 120.0).abs() < 0.5, "b2.x={}", b2.x);
+
+    let vimg = tree.node_bounds[&doc.get_element_by_id("vimg").unwrap()];
+    assert!((vimg.width - 100.0).abs() < 0.5, "vimg.width={}", vimg.width);
+    assert!((vimg.height - 100.0).abs() < 0.5, "vimg.height={}", vimg.height);
+
+    // Zero or negative viewBox dimensions must not mark SVG as aspect-only or produce NaN/0 division.
+    let zero_vb = ferrum_image::decode_image_resource(
+        b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 0 0'><rect width='1' height='1'/></svg>",
+    )
+    .expect("zero viewBox SVG decodes to default size");
+    assert_eq!(zero_vb.has_intrinsic_size(), (true, true));
+
+    // External SVG with root CSS width/height (inline `style` or `<style>`) supplies definite intrinsic dimensions.
+    let css_styled_svg = ferrum_image::decode_image_resource(
+        b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' style='width:24px;height:24px'><rect width='24' height='24'/></svg>",
+    )
+    .expect("CSS-sized SVG decodes");
+    assert_eq!(css_styled_svg.has_intrinsic_size(), (true, true));
+
+    // `is_paint_only_change` must detect changes in `sizing_fns` arguments (`fit-content(50px)` -> `fit-content(200px)`).
+    let d_hover = parse_html("<div id='h'>text</div>");
+    let s1 = compute_styles(
+        &d_hover,
+        &[parse_stylesheet("#h { width: fit-content(50px); }")],
+        MediaViewport { width: 800., height: 600., ..Default::default() },
+        &InteractionState::default(),
+    );
+    let s2 = compute_styles(
+        &d_hover,
+        &[parse_stylesheet("#h { width: fit-content(200px); }")],
+        MediaViewport { width: 800., height: 600., ..Default::default() },
+        &InteractionState::default(),
+    );
+    let hid = d_hover.get_element_by_id("h").unwrap();
+    assert!(!crate::is_paint_only_change(&s1[&hid], &s2[&hid]));
+}
+
+#[test]
+fn bidi_override_renders_visual_order_without_double_reordering_punctuation_or_rtl() {
+    let html = r#"
+    <body style="margin:0">
+      <bdo id="r" dir="rtl">(abc!)</bdo>
+      <bdo id="l" dir="ltr">אבג</bdo>
+      <bdo id="ar_rtl" dir="rtl">سلام</bdo>
+      <bdo id="ar_ltr" dir="ltr">سلام</bdo>
+    </body>
+    "#;
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let mut fonts = FontSystem::new();
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut fonts,
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    let mut runs = Vec::new();
+    fn collect_runs<'a>(n: &'a LayoutNode, out: &mut Vec<(&'a str, &'a ComputedStyle)>) {
+        for r in &n.text_runs {
+            out.push((r.text.as_str(), &r.style));
+        }
+        for c in &n.children {
+            collect_runs(c, out);
+        }
+    }
+    collect_runs(&tree.root, &mut runs);
+    assert!(runs.iter().any(|(t, s)| *t == "(!cba)" && s.unicode_bidi.is_override()));
+    assert!(runs.iter().any(|(t, s)| *t == "אבג" && s.unicode_bidi.is_override()));
+    // RTL override on Arabic `"سلام"` must preserve contextual joining + Lam-Alef (`\u{FEFC}`) in visual order.
+    assert!(
+        runs.iter().any(|(t, s)| t.contains('\u{FEFC}') && s.direction_rtl && s.unicode_bidi.is_override()),
+        "expected joined Lam-Alef in RTL bidi-override Arabic run: {:?}",
+        runs.iter().map(|(t, _)| *t).collect::<Vec<_>>()
+    );
+    // Verify `styled_positions` walks left-to-right monotonically on `unicode-bidi: bidi-override`
+    // (including LTR override on logical Arabic `"سلام"`).
+    for (t, s) in runs {
+        let pos = fonts.styled_positions(t, s, 1.0);
+        for pair in pos.windows(2) {
+            assert!(pair[1] >= pair[0], "non-monotonic override glyph stops for {t}: {pos:?}");
+        }
+    }
+}
+
+#[test]
+fn grid_pseudo_element_percentage_width_and_padding_resolve_against_grid_area() {
+    let html = r#"
+    <body style="margin:0">
+      <div id="g"></div>
+    </body>
+    "#;
+    let css = parse_stylesheet(
+        r#"
+        #g {
+            display: grid;
+            width: 400px;
+            grid-template-columns: 150px 200px;
+        }
+        #g::before {
+            content: "";
+            grid-column: 2;
+            width: 50%;
+            padding-left: 10%;
+            height: 12px;
+        }
+        "#,
+    );
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[css],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut FontSystem::new(),
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    let gid = doc.get_element_by_id("g").unwrap();
+    fn find_node(n: &LayoutNode, target: NodeId) -> Option<&LayoutNode> {
+        if n.dom_node == Some(target) {
+            return Some(n);
+        }
+        n.children.iter().find_map(|c| find_node(c, target))
+    }
+    let g_node = find_node(&tree.root, gid).expect("grid node");
+    assert_eq!(g_node.children.len(), 1);
+    let before = &g_node.children[0];
+    // Grid area in column 2 is 200px wide: `width: 50%` -> 100px content, `padding-left: 10%` -> 20px,
+    // total border-box width = 120px at x = 150px (NOT 200px + 40px = 240px against the 400px container).
+    assert!(
+        (before.dims.content.width - 100.0).abs() < 0.1
+            && (before.dims.padding.left - 20.0).abs() < 0.1
+            && (before.dims.border_box().x - 150.0).abs() < 0.1
+            && (before.dims.border_box().width - 120.0).abs() < 0.1,
+        "unexpected ::before dims in grid area: {:?}",
+        before.dims
+    );
+}
+
+#[test]
+fn inline_grid_pseudo_definite_width_and_rtl_override_find_in_page() {
+    let html = r#"
+    <body style="margin:0">
+      <div id="ig"><div id="cell"></div></div>
+      <div><bdo id="b" dir="rtl">hello</bdo></div>
+    </body>
+    "#;
+    let css = parse_stylesheet(
+        r#"
+        #ig {
+            display: inline-grid;
+            grid-template-columns: auto auto;
+        }
+        #ig::before {
+            content: "";
+            width: 100px;
+            height: 20px;
+        }
+        #cell {
+            width: 50px;
+            height: 20px;
+        }
+        "#,
+    );
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[css],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut FontSystem::new(),
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    let ig_rect = tree.node_bounds[&doc.get_element_by_id("ig").unwrap()];
+    let cell_rect = tree.node_bounds[&doc.get_element_by_id("cell").unwrap()];
+    assert!(
+        (ig_rect.width - 150.0).abs() < 0.1
+            && (cell_rect.x - 100.0).abs() < 0.1
+            && (cell_rect.width - 50.0).abs() < 0.1,
+        "expected inline-grid 150px wide with #cell at x=100, got ig={ig_rect:?}, cell={cell_rect:?}"
+    );
+
+    // Find-in-page must search logical text `"hello"` even when `<bdo dir="rtl">` paints `"olleh"`.
+    let logical_hits = tree.find_text_matches("hello");
+    let reversed_hits = tree.find_text_matches("olleh");
+    assert_eq!(logical_hits.len(), 1, "expected 1 find-in-page match for logical 'hello'");
+    assert!(reversed_hits.is_empty(), "visual reversal 'olleh' must not match find-in-page");
+}
+
+#[test]
+fn intrinsic_flex_basis_grid_pseudo_constraints_pct_height_and_inline_replaced_pct_max() {
+    let html = r#"
+    <body style="margin:0">
+      <div style="display:flex;width:400px">
+        <div id="fb_row" style="width:200px;flex:0 0 content"><div style="width:60px;height:10px"></div></div>
+      </div>
+      <div style="display:flex;flex-direction:column;height:400px">
+        <div id="fb_col" style="height:200px;flex:0 0 content"><div style="width:20px;height:60px"></div></div>
+      </div>
+      <div id="g_min"></div>
+      <div id="g_max"></div>
+      <div id="g_pct"><div style="grid-area:1/1;width:80px;height:100px"></div></div>
+      <div style="width:400px"><canvas id="cv" width="100" height="100" style="max-width:50%"></canvas></div>
+    </body>
+    "#;
+    let css = parse_stylesheet(
+        r#"
+        #g_min { display: grid; grid-template-columns: 100px; }
+        #g_min::before { content: ""; min-width: 200px; height: 10px; }
+        #g_max { display: grid; grid-template-columns: 100px; }
+        #g_max::before { content: ""; max-width: 40px; height: 10px; }
+        #g_pct { display: grid; }
+        #g_pct::before { content: ""; grid-area: 1 / 1; height: 50%; align-self: start; }
+        "#,
+    );
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[css],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut FontSystem::new(),
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    assert!(
+        (tree.node_bounds[&doc.get_element_by_id("fb_row").unwrap()].width - 60.0).abs() < 0.1,
+        "expected flex:0 0 content row item width 60, got {:?}",
+        tree.node_bounds[&doc.get_element_by_id("fb_row").unwrap()]
+    );
+    assert!(
+        (tree.node_bounds[&doc.get_element_by_id("fb_col").unwrap()].height - 60.0).abs() < 0.1,
+        "expected flex:0 0 content column item height 60, got {:?}",
+        tree.node_bounds[&doc.get_element_by_id("fb_col").unwrap()]
+    );
+    fn find_node(n: &LayoutNode, target: NodeId) -> Option<&LayoutNode> {
+        if n.dom_node == Some(target) {
+            return Some(n);
+        }
+        n.children.iter().find_map(|c| find_node(c, target))
+    }
+    let gmin_before = &find_node(&tree.root, doc.get_element_by_id("g_min").unwrap()).unwrap().children[0];
+    let gmax_before = &find_node(&tree.root, doc.get_element_by_id("g_max").unwrap()).unwrap().children[0];
+    let gpct_before = &find_node(&tree.root, doc.get_element_by_id("g_pct").unwrap()).unwrap().children[0];
+    assert!((gmin_before.dims.border_box().width - 200.0).abs() < 0.1);
+    assert!((gmax_before.dims.border_box().width - 40.0).abs() < 0.1);
+    assert!(
+        (gpct_before.dims.border_box().height - 50.0).abs() < 0.1,
+        "expected ::before height:50% of 100px row == 50, got {:?}",
+        gpct_before.dims
+    );
+    let cv = tree.node_bounds[&doc.get_element_by_id("cv").unwrap()];
+    assert!(
+        (cv.width - 100.0).abs() < 0.1 && (cv.height - 100.0).abs() < 0.1,
+        "expected inline 100x100 canvas with max-width:50% in 400px block to stay 100x100, got {cv:?}"
+    );
+}
+
+#[test]
+fn fit_content_pct_basis_grid_pseudo_auto_margins_and_bdo_atomic_inline_isolation() {
+    let html = r#"
+    <body style="margin:0">
+      <div style="width:400px">
+        <div id="fc_pct" style="width:fit-content(50%);padding:20px"><span style="display:inline-block;width:120px;height:10px"></span> <span style="display:inline-block;width:120px;height:10px"></span></div>
+      </div>
+      <div id="g_auto_ml"></div>
+      <div id="g_auto_mx"></div>
+      <div><bdo dir="rtl">xy<span id="ib" style="display:inline-block">abc</span></bdo></div>
+    </body>
+    "#;
+    let css = parse_stylesheet(
+        r#"
+        #g_auto_ml { display: grid; width: 100px; grid-template-columns: 100px; }
+        #g_auto_ml::before { content: ""; width: 20px; height: 10px; margin-left: auto; }
+        #g_auto_mx { display: grid; width: 100px; grid-template-columns: 100px; }
+        #g_auto_mx::before { content: ""; width: 20px; height: 10px; margin: 0 auto; }
+        "#,
+    );
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[css],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut FontSystem::new(),
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    let fc_rect = tree.node_bounds[&doc.get_element_by_id("fc_pct").unwrap()];
+    assert!(
+        (fc_rect.width - 240.0).abs() < 0.1,
+        "expected fit-content(50%) of 400px + 2*20px padding == 240px border-box, got {fc_rect:?}"
+    );
+    fn find_node(n: &LayoutNode, target: NodeId) -> Option<&LayoutNode> {
+        if n.dom_node == Some(target) {
+            return Some(n);
+        }
+        n.children.iter().find_map(|c| find_node(c, target))
+    }
+    let ml_before = &find_node(&tree.root, doc.get_element_by_id("g_auto_ml").unwrap()).unwrap().children[0];
+    let mx_before = &find_node(&tree.root, doc.get_element_by_id("g_auto_mx").unwrap()).unwrap().children[0];
+    assert!(
+        (ml_before.dims.border_box().x - 80.0).abs() < 0.1
+            && (ml_before.dims.border_box().width - 20.0).abs() < 0.1,
+        "expected ::before margin-left:auto at x=80, got {:?}",
+        ml_before.dims
+    );
+    assert!(
+        (mx_before.dims.border_box().x - 40.0).abs() < 0.1
+            && (mx_before.dims.border_box().width - 20.0).abs() < 0.1,
+        "expected ::before margin:0 auto at x=40, got {:?}",
+        mx_before.dims
+    );
+    let ib_node = find_node(&tree.root, doc.get_element_by_id("ib").unwrap()).unwrap();
+    assert_eq!(
+        ib_node.text_runs.len(),
+        1,
+        "expected 1 text run inside atomic inline-block"
+    );
+    assert_eq!(
+        ib_node.text_runs[0].text, "abc",
+        "outer <bdo dir='rtl'> must not reverse text inside atomic inline-block"
+    );
+}
+
+#[test]
+fn grid_pseudo_intrinsic_fit_content_width_and_aspect_ratio_height() {
+    let html = r#"
+    <body style="margin:0">
+      <div id="g_fc"></div>
+      <div id="g_ar"></div>
+    </body>
+    "#;
+    let css = parse_stylesheet(
+        r#"
+        #g_fc { display: grid; width: 300px; grid-template-columns: 300px; font-size: 16px; }
+        #g_fc::before {
+            content: "aa bb cc dd ee ff gg hh ii jj kk ll mm nn";
+            width: fit-content(100px);
+        }
+        #g_ar { display: grid; width: 200px; grid-template-columns: 200px; }
+        #g_ar::before {
+            content: "";
+            width: 100px;
+            aspect-ratio: 1;
+            align-self: start;
+        }
+        "#,
+    );
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[css],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut FontSystem::new(),
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    fn find_node(n: &LayoutNode, target: NodeId) -> Option<&LayoutNode> {
+        if n.dom_node == Some(target) {
+            return Some(n);
+        }
+        n.children.iter().find_map(|c| find_node(c, target))
+    }
+    let fc_before = &find_node(&tree.root, doc.get_element_by_id("g_fc").unwrap()).unwrap().children[0];
+    let ar_before = &find_node(&tree.root, doc.get_element_by_id("g_ar").unwrap()).unwrap().children[0];
+    assert!(
+        (fc_before.dims.border_box().width - 100.0).abs() < 0.1,
+        "expected ::before width:fit-content(100px) == 100px, got {:?}",
+        fc_before.dims
+    );
+    assert!(
+        (ar_before.dims.border_box().width - 100.0).abs() < 0.1
+            && (ar_before.dims.border_box().height - 100.0).abs() < 0.1,
+        "expected ::before width:100px; aspect-ratio:1 == 100x100, got {:?}",
+        ar_before.dims
+    );
+
+    // Normal inline and `display: contents` descendants with `direction: ltr` inside `<bdo dir="rtl">`
+    // must still follow the outer RTL override (`"cba"` and `"fed"`).
+    let bdo_doc = parse_html(
+        r#"<body style="margin:0">
+          <div id="wrap"><bdo dir="rtl"><span style="direction:ltr">abc</span><span style="display:contents;direction:ltr">def</span></bdo></div>
+        </body>"#,
+    );
+    let bdo_styles = compute_styles(
+        &bdo_doc,
+        &[],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let bdo_tree = build_layout_tree(LayoutContext {
+        doc: &bdo_doc,
+        styles: &bdo_styles,
+        fonts: &mut FontSystem::new(),
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    let wrap_node = find_node(&bdo_tree.root, bdo_doc.get_element_by_id("wrap").unwrap()).unwrap();
+    let texts: Vec<&str> = wrap_node.text_runs.iter().map(|r| r.text.as_str()).collect();
+    assert!(
+        texts.contains(&"cba") && texts.contains(&"fed"),
+        "expected both normal inline and display:contents spans with direction:ltr inside <bdo dir='rtl'> to reverse: {texts:?}"
+    );
+}

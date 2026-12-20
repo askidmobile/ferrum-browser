@@ -131,6 +131,10 @@ pub struct TextRun {
     pub rect: Rect,
     pub baseline_y: f32,
     pub text: String,
+    /// Logical (unreversed) post-`text-transform` text when `unicode-bidi: bidi-override` +
+    /// `direction: rtl` reversed `text` into visual painting order; used by find-in-page and
+    /// selection text extraction so logical search strings still match.
+    pub logical_text: Option<String>,
     pub inline_bg: Option<[u8; 4]>,
     /// True when CSS collapsible whitespace or an explicit `<br>` separated this
     /// run from the preceding inline item in source order (false for unspaced
@@ -140,6 +144,13 @@ pub struct TextRun {
     /// style during layout so paint-only updates will not clobber it with the
     /// originating element's base style.
     pub has_typographic_pseudo: bool,
+}
+
+impl TextRun {
+    #[inline]
+    pub fn search_text(&self) -> &str {
+        self.logical_text.as_deref().unwrap_or(&self.text)
+    }
 }
 
 /// Identifies the originating DOM element of a generated `::before` or `::after`
@@ -467,7 +478,7 @@ impl LayoutTree {
                 run.rect.y,
                 run.rect.x,
                 run.rect,
-                run.text.as_str(),
+                run.search_text(),
                 run.space_before,
             ));
         }
