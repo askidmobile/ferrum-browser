@@ -183,11 +183,11 @@ wire_fields!(OpenTabRequest {
 pub enum PopupSource {
     /// Message originated from `(opener_tab_id, opener_nav_gen, popup_id, sender_realm)`.
     /// `sender_realm` is `None` when sent by the original opening realm (matching `window.opener`),
-    /// or `Some(realm)` when another same-origin realm posted through a shared handle.
-    Opener(u32, u64, u64, Option<u16>),
+    /// or `Some((realm, generation))` when another same-origin realm posted through a shared handle.
+    Opener(u32, u64, u64, Option<(u16, u64)>),
     /// Reply originated from the popup tab associated with `popup_id` in this document,
-    /// optionally targeting the specific `reply_realm` that sent the triggering message.
-    Popup(u64, Option<u16>),
+    /// optionally targeting the specific `(realm, generation)` that sent the triggering message.
+    Popup(u64, Option<(u16, u64)>),
     /// Reply from an opened popup delivered to a replacement document after the
     /// opener tab navigated; rebinds a handle for `popup_id` in the top-level realm.
     ReboundPopup(u64),
@@ -217,9 +217,9 @@ pub enum PopupOp {
     /// Focus / activate the opened popup tab (`popup_id`).
     Focus(u64),
     /// Deliver a structured-clone `MessageEvent` (`popup_id, sender_realm, payload, source_origin, target_origin`).
-    PostMessage(u64, Option<u16>, Vec<u8>, String, String),
+    PostMessage(u64, Option<(u16, u64)>, Vec<u8>, String, String),
     /// Reply from a popup back to its opener (`opener_tab_id, opener_nav_gen, popup_id, reply_realm, payload, source_origin, target_origin`).
-    ReplyMessage(u32, u64, u64, Option<u16>, Vec<u8>, String, String),
+    ReplyMessage(u32, u64, u64, Option<(u16, u64)>, Vec<u8>, String, String),
 }
 
 wire_enum!(PopupOp {

@@ -339,8 +339,14 @@ fn popup_post_message(rt: &mut JsRuntime, win_id: ObjId, args: &[JsVal]) -> Resu
         && let Some(popup_id) = popup_handle_id(rt, win_id)
         && rt.pending_popup_ops.len() < 64
     {
-        let is_opening_realm = rt.popup_realms.get(&popup_id).copied() == Some(caller_realm);
-        let sender_realm = (!is_opening_realm).then_some(caller_realm);
+        let caller_identity = rt.realms.realm_identity(caller_realm);
+        let is_opening_realm = caller_identity.is_some()
+            && rt.popup_realms.get(&popup_id).copied() == caller_identity;
+        let sender_realm = if is_opening_realm {
+            None
+        } else {
+            Some(caller_identity.unwrap_or((u16::MAX, u64::MAX)))
+        };
         let seq = crate::popup::alloc_popup_seq();
         let _ = crate::popup::enqueue_popup_op(
             &mut rt.pending_popup_ops,
@@ -363,7 +369,7 @@ pub(crate) fn opener_reply_proxy(
     opener_tab_id: u32,
     opener_nav_gen: u64,
     popup_id: u64,
-    reply_realm: Option<u16>,
+    reply_realm: Option<(u16, u64)>,
 ) -> ObjId {
     let key = (opener_tab_id, opener_nav_gen, popup_id, reply_realm);
     if let Some(&existing) = rt.opener_reply_handles.get(&key)
@@ -375,8 +381,9 @@ pub(crate) fn opener_reply_proxy(
     rt.set_hidden(proxy, "@@reply_tab_id", JsVal::Number(opener_tab_id as f64));
     rt.set_hidden(proxy, "@@reply_nav_gen", JsVal::Number(opener_nav_gen as f64));
     rt.set_hidden(proxy, "@@reply_popup_id", JsVal::Number(popup_id as f64));
-    if let Some(realm) = reply_realm {
+    if let Some((realm, gen_id)) = reply_realm {
         rt.set_hidden(proxy, "@@reply_realm", JsVal::Number(realm as f64));
+        rt.set_hidden(proxy, "@@reply_realm_gen", JsVal::Number(gen_id as f64));
     }
     rt.set_hidden(proxy, "@@reply_closed", JsVal::Bool(false));
     rt.set_prop_raw(proxy, "window", JsVal::Object(proxy));
@@ -408,8 +415,15 @@ pub(crate) fn opener_reply_proxy(
             )
             && rt.pending_popup_ops.len() < 64
         {
-            let reply_realm = match rt.get_hidden(id, "@@reply_realm") {
-                Some(JsVal::Number(n)) if n.is_finite() && n >= 0.0 => Some(n as u16),
+            let reply_realm = match (
+                rt.get_hidden(id, "@@reply_realm"),
+                rt.get_hidden(id, "@@reply_realm_gen"),
+            ) {
+                (Some(JsVal::Number(r)), Some(JsVal::Number(g)))
+                    if r.is_finite() && r >= 0.0 && g.is_finite() && g >= 0.0 =>
+                {
+                    Some((r as u16, g as u64))
+                }
                 _ => None,
             };
             let seq = crate::popup::alloc_popup_seq();
@@ -706,7 +720,9 @@ fn make_opened_window_handle(
         Ok(JsVal::Undefined)
     });
     rt.popup_handles.insert(popup_id, win);
-    rt.popup_realms.insert(popup_id, realm);
+    if let Some(identity) = rt.realms.realm_identity(realm) {
+        rt.popup_realms.insert(popup_id, identity);
+    }
     win
 }
 
@@ -3600,7 +3616,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                                 .then(|| target.to_owned());
                             let popup_id = window_name.as_ref().map(|_| {
                                 let id = crate::popup::alloc_popup_id();
-                                rt.popup_realms.insert(id, target_realm);
+                                if let Some(identity) = rt.realms.realm_identity(target_realm) {
+                                    rt.popup_realms.insert(id, identity);
+                                }
                                 id
                             });
                             let sandbox =

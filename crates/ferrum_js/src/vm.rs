@@ -328,13 +328,13 @@ pub struct JsRuntime {
     pub pending_popup_ops: VecDeque<(u64, crate::PopupOp)>,
     pub popup_sandbox: Option<crate::PopupSandbox>,
     pub(crate) popup_handles: HashMap<u64, ObjId>,
-    pub(crate) popup_realms: HashMap<u64, u16>,
+    pub(crate) popup_realms: HashMap<u64, (u16, u64)>,
     pub(crate) popup_locations: HashMap<u64, (String, String)>,
     pub(crate) popup_closables: HashMap<u64, bool>,
     pub(crate) named_popups: HashMap<String, u64>,
     pub(crate) host_named_windows: HashMap<String, bool>,
-    pub(crate) rejected_close_handles: HashMap<u64, (ObjId, u16, Option<String>)>,
-    pub(crate) opener_reply_handles: HashMap<(u32, u64, u64, Option<u16>), ObjId>,
+    pub(crate) rejected_close_handles: HashMap<u64, (ObjId, (u16, u64), Option<String>)>,
+    pub(crate) opener_reply_handles: HashMap<(u32, u64, u64, Option<(u16, u64)>), ObjId>,
     pub(crate) submitting: Vec<NodeId>,
     pub(crate) form_data_stack: Vec<NodeId>,
     pub replace_navigation: bool,
@@ -1684,7 +1684,7 @@ impl JsRuntime {
         for name in &closed_names {
             self.host_named_windows.remove(name);
         }
-        let removed_realm = self.popup_realms.remove(&popup_id).unwrap_or(0);
+        let removed_realm = self.popup_realms.remove(&popup_id).unwrap_or((0, 0));
         if let Some(win) = removed_win {
             if self.rejected_close_handles.len() >= 32
                 && let Some(&evict_key) = self.rejected_close_handles.keys().next()
@@ -1835,7 +1835,9 @@ impl JsRuntime {
     /// via `window.opener.postMessage` route back to that realm even when no
     /// script handle was returned up front.
     pub fn register_anchor_popup(&mut self, popup_id: u64, realm: u16) {
-        self.popup_realms.insert(popup_id, realm);
+        if let Some(identity) = self.realms.realm_identity(realm) {
+            self.popup_realms.insert(popup_id, identity);
+        }
     }
 
     /// Returns the effective sandbox flags active on `realm`.
@@ -1871,9 +1873,12 @@ impl JsRuntime {
         let target_realm = match source {
             crate::PopupSource::Opener(..) | crate::PopupSource::ReboundPopup(_) => 0,
             crate::PopupSource::Popup(popup_id, reply_realm) => {
-                let realm = reply_realm
-                    .unwrap_or_else(|| self.popup_realms.get(&popup_id).copied().unwrap_or(0));
-                if realm != 0 && !self.realms.is_active(realm) {
+                let Some((realm, gen_id)) =
+                    reply_realm.or_else(|| self.popup_realms.get(&popup_id).copied())
+                else {
+                    return false;
+                };
+                if !self.realms.is_active_identity(realm, gen_id) {
                     return false;
                 }
                 realm

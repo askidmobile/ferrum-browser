@@ -3333,11 +3333,24 @@ pub fn set_child_frame_entries(rt: &mut JsRuntime, frame: NodeId, entries: Vec<F
     rt.frames.child_frame_entries.insert(frame, entries);
 }
 
-pub fn navigate_in_heap_frame(rt: &mut JsRuntime, frame: NodeId, url: Url, replace: bool) -> bool {
+pub fn navigate_in_heap_frame(
+    rt: &mut JsRuntime,
+    frame: NodeId,
+    url: Url,
+    replace: bool,
+    referrer_policy: Option<ferrum_net::ReferrerPolicy>,
+) -> bool {
     let Some(realm) = active_realm_for_frame(rt, frame) else {
         return false;
     };
-    let _ = crate::realms::navigate_location(rt, realm, url.to_string(), replace);
+    let _ = crate::realms::navigate_location_with_referrer(
+        rt,
+        realm,
+        url.to_string(),
+        replace,
+        false,
+        referrer_policy,
+    );
     true
 }
 

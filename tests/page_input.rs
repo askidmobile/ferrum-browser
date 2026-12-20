@@ -8365,3 +8365,186 @@ fn alias_redirect_back_blank_popup_storage_and_same_origin_iframe_top_name_open(
 
     drop(task);
 }
+
+#[test]
+fn iframe_blank_reset_nested_parent_noreferrer_and_recycled_realm_reply_isolation() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+    use std::sync::{Arc, Mutex};
+    let dest_referers: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let dest_referers_srv = Arc::clone(&dest_referers);
+    let (base, task) = common::server(40, move |req| {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        if path == "/dest-noref" {
+            let referer = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("referer:"))
+                .map(|l| l.trim().to_owned());
+            dest_referers_srv.lock().unwrap().push(referer);
+        }
+        let body = match path {
+            "/host" => concat!(
+                "<!doctype html><html><head><base href='/assets/'></head><body style='margin:0'>",
+                "<iframe id='prev' name='preview' src='/old' style='display:block;width:160px;height:30px;border:0'></iframe>",
+                "<button id='open-pop' style='display:block;width:160px;height:30px' ",
+                "onclick=\"window.__pop = window.open('/pop', 'replyPop');\">pop</button>",
+                "<script>",
+                "const outer = document.createElement('iframe');",
+                "outer.id = 'outer-sd';",
+                "outer.style.cssText = 'display:block;width:200px;height:50px;border:0';",
+                "outer.srcdoc = \"<body style='margin:0'><iframe src='/inner' style='display:block;width:200px;height:50px;border:0'></iframe></body>\";",
+                "document.body.appendChild(outer);",
+                "void outer.contentWindow;",
+                "</script>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/old" => "<!doctype html><html><body>old-remote</body></html>".to_owned(),
+            "/inner" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<button id='go' style='display:block;width:200px;height:50px' ",
+                "onclick=\"window.open('/dest-noref', '_parent', 'noreferrer');\">go</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/dest-noref" => "<!doctype html><html><body>dest-noref</body></html>".to_owned(),
+            "/pop" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__savedSource = null;",
+                "window.addEventListener('message', (e) => {",
+                "  if (e.data === 'from-f1') window.__savedSource = e.source;",
+                "});",
+                "</script>pop</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/host"));
+    for _ in 0..16 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..16 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. `window.open('about:blank', 'preview')` on an already-loaded host-managed `<iframe src='/old'>`
+    //    must reset it to a live same-origin `about:blank` document inheriting origin and `<base href>`.
+    p.eval("window.__bwin = window.open('about:blank', 'preview');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.eval("window.__bwin.location.href"),
+        "about:blank",
+        "navigating loaded remote iframe to about:blank must initialize a blank document"
+    );
+    assert_eq!(
+        p.eval("window.__bwin.origin"),
+        base,
+        "reset blank iframe must inherit creator origin"
+    );
+    assert_eq!(
+        p.eval("window.__bwin.document.baseURI"),
+        format!("{base}/assets/"),
+        "reset blank iframe must inherit creator fallback base URL"
+    );
+    assert_eq!(
+        p.eval("window.__bwin.name"),
+        "preview",
+        "reset blank iframe must preserve browsing context name"
+    );
+
+    // 2. Host-managed `/inner` nested inside in-heap `srcdoc` `#outer-sd` calling
+    //    `window.open('/dest-noref', '_parent', 'noreferrer')` must omit `Referer`.
+    click_at(&mut p, 40.0, 80.0);
+    {
+        let refs = dest_referers.lock().unwrap();
+        assert_eq!(
+            refs.len(),
+            1,
+            "nested host-managed iframe _parent navigation must reach /dest-noref"
+        );
+        assert_eq!(
+            refs[0], None,
+            "noreferrer must be forwarded through in-heap parent navigation fallback"
+        );
+    }
+
+    // 3. Delayed popup reply to a removed in-heap child realm whose slot ID was recycled
+    //    by a newly created iframe must NOT be delivered to the unrelated replacement iframe.
+    click_at(&mut p, 40.0, 45.0); // open `/pop` -> tabs[1]
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 0;
+    p.eval(concat!(
+        "const f1 = document.createElement('iframe');",
+        "f1.id = 'f1';",
+        "document.body.appendChild(f1);",
+        "f1.contentWindow.eval(\"window.parent.__pop.postMessage('from-f1', '*');\");",
+    ));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Remove f1, trigger GC to recycle its realm slot ID, then create unrelated f2.
+    p.eval(concat!(
+        "document.getElementById('f1').remove();",
+        "for (let i = 0; i < 6000; i++) { ({ a: i }); }",
+        "window.__f2Got = [];",
+        "const f2 = document.createElement('iframe');",
+        "f2.id = 'f2';",
+        "document.body.appendChild(f2);",
+        "f2.contentWindow.addEventListener('message', (e) => { window.__f2Got.push(e.data); });",
+    ));
+    for _ in 0..6 {
+        p.frame();
+    }
+    // Now popup replies to the saved `event.source` from dead f1!
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("String(!!window.__savedSource)"), "true");
+    p.eval("window.__savedSource.postMessage('late-reply-for-f1', '*');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("window.__f2Got.join(',')"),
+        "",
+        "reply addressed to a destroyed child realm must never be delivered to a replacement iframe reusing its slot ID"
+    );
+
+    drop(task);
+}

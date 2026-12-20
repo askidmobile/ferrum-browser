@@ -345,6 +345,8 @@ struct Spec {
 enum Source {
     Inline(String),
     Written(u64, String),
+    /// Explicit host-managed `about:blank` reset (e.g. opaque sandboxed iframe).
+    Blank(u64),
     /// Live scriptless visual surface mirror for an in-heap child realm `(sub_doc, live_gen)`.
     VisualMirror(NodeId, u64),
     Remote(u64, Url),
@@ -378,7 +380,11 @@ impl Spec {
             match nav {
                 bridge::FrameNav::Url(url, rpol) => {
                     nav_referrer = *rpol;
-                    Source::Remote(*seq, url.clone())
+                    if url.scheme == "about" && url.opaque.as_deref() == Some("blank") {
+                        Source::Blank(*seq)
+                    } else {
+                        Source::Remote(*seq, url.clone())
+                    }
                 }
                 bridge::FrameNav::Form(req) => Source::RemoteForm(*seq, req.url.clone()),
             }
@@ -759,6 +765,18 @@ impl Tab {
                         storage,
                     );
                 }
+            }
+            Source::Blank(_) => {
+                let blank_url = Url::parse("about:blank").expect("about:blank is valid");
+                tab.with_parent_in_realm(inherit.parent_realm, &mut self.js, |frame| {
+                    frame.install_html_document(
+                        blank_url,
+                        String::new(),
+                        None,
+                        self.csp.clone(),
+                        storage,
+                    )
+                });
             }
             Source::Inline(contents) | Source::Written(_, contents) => {
                 let child_policy = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
@@ -1559,10 +1577,11 @@ impl Tab {
             }
         }
         if let Some(js) = self.js.as_mut() {
-            if bridge::navigate_in_heap_frame(js, target_id, url.clone(), replace) {
+            if bridge::navigate_in_heap_frame(js, target_id, url.clone(), replace, referrer_policy)
+            {
                 return;
             }
-            bridge::schedule_child_nav(js, target_id, url);
+            bridge::schedule_child_nav_with_referrer(js, target_id, url, referrer_policy);
         }
     }
 
@@ -1753,6 +1772,25 @@ impl Tab {
                 bridge::ChildLocationOp::Reload => {
                     let mut ran_inline = false;
                     match &child.spec.source {
+                        Source::Blank(_) => {
+                            let blank_url =
+                                Url::parse("about:blank").expect("about:blank is valid");
+                            let parent_csp = self.csp.clone();
+                            let parent_realm = child.parent_realm;
+                            child.tab.with_parent_in_realm(
+                                parent_realm,
+                                &mut self.js,
+                                |frame| {
+                                    frame.install_html_document(
+                                        blank_url,
+                                        String::new(),
+                                        None,
+                                        parent_csp,
+                                        storage,
+                                    )
+                                },
+                            );
+                        }
                         Source::Inline(html) | Source::Written(_, html) => {
                             let html = html.clone();
                             let parent_url = self.url.clone();
