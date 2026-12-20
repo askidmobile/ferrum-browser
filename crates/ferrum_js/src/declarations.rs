@@ -104,6 +104,7 @@ const RESOLVED: &[&str] = &[
     "reading-order",
     "right",
     "row-gap",
+    "scrollbar-width",
     "stroke",
     "stroke-dasharray",
     "stroke-dashoffset",
@@ -411,6 +412,7 @@ fn is_layout_independent_computed_prop(k: &str) -> bool {
             | "overflow"
             | "overflow-x"
             | "overflow-y"
+            | "scrollbar-width"
             | "cursor"
             | "pointer-events"
             | "box-sizing"
@@ -970,6 +972,7 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "overflow" if s.overflow_x != s.overflow_y => format!("{} {}",keyword(s.overflow_x),keyword(s.overflow_y)),
         "overflow" | "overflow-x" => keyword(s.overflow_x),
         "overflow-y" => keyword(s.overflow_y),
+        "scrollbar-width" => keyword(s.scrollbar_width),
         "transform" | "-webkit-transform" => s.transforms.css_transform(width, height),
         "transform-origin" | "-webkit-transform-origin" => {
             let (x, y) = s.transforms.pivot(width, height);

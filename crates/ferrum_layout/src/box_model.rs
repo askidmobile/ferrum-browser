@@ -273,6 +273,11 @@ impl LayoutNode {
         ScrollExtent { left, right, bottom }
     }
 
+    pub(crate) fn overlay_scrollbars(&self, (x, y): (f32, f32)) -> (bool, bool) {
+        let (horizontal, vertical) = self.style.scrollbar_axes();
+        (horizontal && x.abs() > 4., vertical && y > 4.)
+    }
+
     /// Signed distance from the initial origin. Reversed flex rows also
     /// overflow toward the left. Never invent a range on an empty side.
     pub fn horizontal_scroll_limit(&self, extent: ScrollExtent) -> f32 {

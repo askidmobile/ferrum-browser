@@ -488,6 +488,95 @@ fn horizontal_and_vertical_scrollbars_share_the_padding_box_without_overlap() {
 }
 
 #[test]
+fn hidden_scrollbars_preserve_wheel_input_and_respond_to_viewport_changes() {
+    let mut p = Page::new(r#"<!doctype html><style>
+        body{margin:0}
+        #port{display:flex;overflow:auto;width:100%;height:80px;background:white}
+        #lane{flex:none;width:1200px;height:200px;background:#003344}
+        @media (max-width:1000px){#port{scrollbar-width:var(--bars, none)}}
+        </style><div id=port><div id=lane></div></div>"#);
+    assert_eq!(p.eval(r#"
+        var port=document.getElementById('port'), lane=port.firstElementChild;
+        var metrics=()=>[port.clientWidth,port.scrollWidth,getComputedStyle(port).scrollbarWidth,
+            getComputedStyle(lane).scrollbarWidth].join();
+        metrics()
+    "#), "988,1200,none,auto");
+    assert_front(&mut p, 25., 75., "lane", 0x003344);
+    assert_front(&mut p, 983., 15., "lane", 0x003344);
+    let tab = p.app.cur_tab();
+    let id = tab.doc().unwrap().get_element_by_id("port").unwrap();
+    let spec = tab.layout.as_ref().unwrap().inner_scroll_blit_spec(id, 0., 0., None).unwrap();
+    assert!(!spec.has_horizontal_scrollbar && !spec.has_vertical_scrollbar);
+    let vp = p.app.chrome_layout.webpage_viewport;
+    p.app.handle_event(WindowEvent::MouseWheel {
+        delta_x: 1., delta_y: -1., x: vp.x + 20., y: vp.y + 20.,
+        modifiers: Modifiers::default(),
+    }, &mut p.window);
+    p.frame();
+    assert_eq!(p.eval("[port.scrollLeft,port.scrollTop].join()"), "48,64");
+    assert_eq!(p.eval("port.scrollTo(999,999);[port.scrollLeft,port.scrollTop].join()"), "212,120");
+    let resize = |p: &mut Page, width| {
+        p.window = PlatformWindow::new_headless(WindowConfig { width, height: 760, ..Default::default() });
+        p.app.handle_event(WindowEvent::Resized { width, height: 760, dpi_scale: 1. }, &mut p.window);
+        p.frame();
+        p.eval("metrics()+','+port.scrollLeft")
+    };
+    assert_eq!(resize(&mut p, 1300), "1288,1288,auto,auto,0");
+    assert_eq!(resize(&mut p, 800), "788,1200,none,auto,0");
+    assert_front(&mut p, 25., 75., "lane", 0x003344);
+}
+
+#[test]
+fn scrollbar_pseudo_has_its_own_cascade_and_controls_each_axis() {
+    let mut p = Page::new(r#"<!doctype html><style>
+        body{margin:0}
+        #port{width:100px;height:80px;overflow:auto;background:white}
+        #lane{width:240px;height:200px;background:#003344}
+        .off::-webkit-scrollbar{--show:none;display:var(--show)!important}
+        #port::-webkit-scrollbar{display:block}
+        .vertical::-webkit-scrollbar{height:0}
+        .horizontal::-webkit-scrollbar{width:0px}
+        #port:hover::-webkit-scrollbar{display:none}
+        </style><div id=port class=off><div id=lane></div></div>"#);
+    assert_eq!(p.eval(r#"
+        var port=document.getElementById('port');
+        [CSS.supports('scrollbar-width','thin'),CSS.supports('scrollbar-width','0px'),
+         getComputedStyle(port).display,port.scrollWidth,port.scrollHeight].join()
+    "#), "true,false,block,240,200");
+    let thumbs = |p: &mut Page, update| {
+        p.eval(update);
+        p.frame();
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let painted = |x: usize, y: usize| {
+            p.app.painter.pixels[(vp.y as usize + y) * p.app.painter.width as usize + x]
+                & 0xffffff != 0x003344
+        };
+        (painted(15, 75), painted(95, 15), painted(93, 15))
+    };
+    assert_eq!(thumbs(&mut p, "port.className='off'"), (false, false, false));
+    assert_eq!(thumbs(&mut p, "port.style.scrollbarWidth='thin'"), (true, true, false));
+    assert_eq!(thumbs(&mut p, "port.style.scrollbarWidth='auto';port.className='vertical'"), (false, true, true));
+    assert_eq!(thumbs(&mut p, "port.className='horizontal'"), (true, false, false));
+    assert_eq!(thumbs(&mut p, "port.className=''"), (true, true, true));
+    let vp = p.app.chrome_layout.webpage_viewport;
+    p.app.handle_event(WindowEvent::MouseMove {
+        x: vp.x + 20., y: vp.y + 20., modifiers: Modifiers::default(),
+    }, &mut p.window);
+    p.app.tick(&mut p.window);
+    assert_eq!(thumbs(&mut p, "0"), (false, false, false));
+    p.app.handle_event(WindowEvent::MouseMove {
+        x: vp.x + 120., y: vp.y + 20., modifiers: Modifiers::default(),
+    }, &mut p.window);
+    p.app.tick(&mut p.window);
+    assert_eq!(thumbs(&mut p, "0"), (true, true, true));
+    assert_eq!(thumbs(&mut p, "port.style.scrollbarWidth='none'"), (false, false, false));
+    assert_eq!(p.eval(r#"
+        port.firstElementChild.style.scrollbarWidth='inherit';
+        getComputedStyle(port.firstElementChild).scrollbarWidth
+    "#), "none");
+}
+
+#[test]
 fn horizontal_scroll_padding_follows_in_flow_content_but_not_absolute_overlays() {
     let mut p = Page::new(r#"<!doctype html><body style="margin:0">
         <div id=port style="width:100px;height:60px;padding:10px;position:relative;overflow:auto">

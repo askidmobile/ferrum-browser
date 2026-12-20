@@ -1005,19 +1005,24 @@ fn paint_node_pass(
     }
 
     if phase == Phase::Scrollbar && sh > 16. && sw > 16. {
-        use ferrum_css::style::Overflow;
         let (limit_x, limit_y) = geometry.scroll_limits;
         let client = geometry.padding_box;
         let width = client.width * z;
         let height = client.height * z;
         let x = sx + ln.dims.border.left * z;
         let y = sy + ln.dims.border.top * z;
-        let vertical = limit_y > 4. && height > 36. && width > 16. && ln.style.overflow_y_scrollable;
-        let horizontal = limit_x.abs() > 4. && width > 36. && height > 16.
-            && matches!(ln.style.overflow_x, Overflow::Auto | Overflow::Scroll);
+        let (show_x, show_y) = ln.overlay_scrollbars(geometry.scroll_limits);
+        let vertical = show_y && height > 36. && width > 16.;
+        let horizontal = show_x && width > 36. && height > 16.;
+        let thickness = if ln.style.scrollbar_width == ferrum_css::style::ScrollbarWidth::Thin {
+            3.
+        } else {
+            5.
+        };
+        let radii = [thickness * 0.5; 4];
         // Overlay tracks share a corner. Keep both thumbs inside the
         // padding box, including asymmetric borders and non-integer zoom.
-        let inset = if horizontal && vertical { 7. } else { 0. };
+        let inset = if horizontal && vertical { thickness + 2. } else { 0. };
         let thumb = |client: f32, limit: f32, current: f32| {
             let track = (client * z - 8. - inset).max(1.);
             let length = (client / (client + limit.abs()) * track).clamp(24f32.min(track), track);
@@ -1027,11 +1032,11 @@ fn paint_node_pass(
         let color = [100, 116, 139, 150];
         if vertical {
             let (offset, length) = thumb(client.height, limit_y, local_sy);
-            painter.fill_rounded_rect(x + width - 8., y + offset, 5., length, [2.5; 4], color);
+            painter.fill_rounded_rect(x + width - thickness - 3., y + offset, thickness, length, radii, color);
         }
         if horizontal {
             let (offset, length) = thumb(client.width, limit_x, place.local_x);
-            painter.fill_rounded_rect(x + offset, y + height - 8., length, 5., [2.5; 4], color);
+            painter.fill_rounded_rect(x + offset, y + height - thickness - 3., length, thickness, radii, color);
         }
     }
 

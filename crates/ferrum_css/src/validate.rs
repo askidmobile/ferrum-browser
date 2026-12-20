@@ -1532,6 +1532,10 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
             let low = val.to_ascii_lowercase();
             matches!(low.as_str(), "visible" | "hidden" | "collapse").then_some(low)
         }
+        "scrollbar-width" => {
+            let low = val.to_ascii_lowercase();
+            matches!(low.as_str(), "auto" | "thin" | "none").then_some(low)
+        }
         "overflow-x" | "overflow-y" | "overflow-inline" | "overflow-block" => {
             let low = val.to_ascii_lowercase();
             matches!(
@@ -2013,6 +2017,7 @@ pub fn is_supported_css_property(prop: &str) -> bool {
             | "overflow-y"
             | "overflow-inline"
             | "overflow-block"
+            | "scrollbar-width"
             | "font"
             | "font-family"
             | "font-size"

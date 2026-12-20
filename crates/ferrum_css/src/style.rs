@@ -36,6 +36,13 @@ fn contains_ascii_ci_var(s: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollbarWidth {
+    Auto,
+    Thin,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overflow { Visible, Hidden, Clip, Scroll, Auto }
 impl Overflow {
     fn parse(value:&str)->Option<Self>{
@@ -745,6 +752,8 @@ pub struct StyleData {
     pub line_clamp: Option<usize>,
     pub text_overflow_ellipsis: bool,
     pub overflow_y_scrollable: bool,
+    pub scrollbar_width: ScrollbarWidth,
+    webkit_scrollbar_hidden: (bool, bool),
 
     pub font_family: String,
     pub font_size: f32,
@@ -938,6 +947,8 @@ impl Default for StyleData {
             line_clamp: None,
             text_overflow_ellipsis: false,
             overflow_y_scrollable: false,
+            scrollbar_width: ScrollbarWidth::Auto,
+            webkit_scrollbar_hidden: (false, false),
 
             font_family: String::from("Segoe UI"),
             font_size: 16.0,
@@ -1032,6 +1043,19 @@ impl Default for StyleData {
 }
 
 impl StyleData {
+    /// Horizontal and vertical indicators. Hiding them never changes scroll ranges.
+    pub fn scrollbar_axes(&self) -> (bool, bool) {
+        let (hide_x, hide_y) = match self.scrollbar_width {
+            ScrollbarWidth::None => return (false, false),
+            ScrollbarWidth::Thin => (false, false),
+            ScrollbarWidth::Auto => self.webkit_scrollbar_hidden,
+        };
+        (
+            !hide_x && matches!(self.overflow_x, Overflow::Auto | Overflow::Scroll),
+            !hide_y && self.overflow_y_scrollable,
+        )
+    }
+
     /// Returns all background image URLs referenced by this element (single-layer or multi-layer).
     pub fn background_image_urls(&self) -> Vec<&str> {
         let mut out = Vec::new();
@@ -2344,6 +2368,7 @@ fn compute_node<'a, 'b>(
     let mut legacy_clamp = false;
     let mut after_pos_decl: Option<PositionedPseudo> = None;
     let mut placeholder_decls = Vec::new();
+    let mut scrollbar_decls = Vec::new();
     let mut before_decls: Vec<&Declaration> = Vec::new();
     let mut after_decls: Vec<&Declaration> = Vec::new();
     let mut first_letter_decls: Vec<&Declaration> = Vec::new();
@@ -2364,6 +2389,10 @@ fn compute_node<'a, 'b>(
         if let Some(pe) = m.pseudo_el {
             match pe {
                 PseudoElement::Placeholder => continue,
+                PseudoElement::WebkitScrollbar => {
+                    scrollbar_decls.push(m.decl);
+                    continue;
+                }
                 PseudoElement::Before => before_decls.push(m.decl),
                 PseudoElement::After => after_decls.push(m.decl),
                 PseudoElement::FirstLetter => {
@@ -2466,6 +2495,7 @@ fn compute_node<'a, 'b>(
                 };
                 match pe {
                     PseudoElement::Placeholder
+                    | PseudoElement::WebkitScrollbar
                     | PseudoElement::FirstLetter
                     | PseudoElement::FirstLine => continue,
                     PseudoElement::Before => {
@@ -2636,6 +2666,28 @@ fn compute_node<'a, 'b>(
     }
     style.finish_line_height();
     finalize_box_paint(&mut style);
+    // The pseudo-element has its own cascade, even when the host uses all:inherit.
+    style.webkit_scrollbar_hidden = if scrollbar_decls.is_empty() {
+        (false, false)
+    } else {
+        let mut bar = ComputedStyle::inherit_from(&style);
+        bar.custom_props.cascade(scrollbar_decls.iter()
+            .filter(|d| d.property.starts_with("--"))
+            .map(|d| (d.property.as_str(), d.value.as_str())));
+        let bar_ctx = resolve_pseudo_unit_ctx(
+            &mut bar, &style, &scrollbar_decls, unit_ctx, viewport.dark_mode,
+        );
+        for decl in scrollbar_decls {
+            let prop = decl.property.as_str();
+            if matches!(prop, "all" | "display" | "width" | "height" | "inline-size" | "block-size") {
+                let value = bar.custom_props.substitute(&decl.value);
+                apply_declaration(&mut bar, &style, prop, value.trim(), bar_ctx, unit_ctx);
+            }
+        }
+        let hidden = bar.display == Display::None;
+        // The horizontal bar's thickness is its height, the vertical one's its width.
+        (hidden || bar.height == LengthVal::zero(), hidden || bar.width == LengthVal::zero())
+    };
     if style.after_out_of_flow
         && let Some(ap) = after_pos_decl
         && !ap.content.is_empty()
@@ -4432,6 +4484,13 @@ fn apply_declaration(
             }
         }
         "text-overflow" => st.text_overflow_ellipsis = val.eq_ignore_ascii_case("ellipsis"),
+        "scrollbar-width" => {
+            st.scrollbar_width = match val.to_ascii_lowercase().as_str() {
+                "none" => ScrollbarWidth::None,
+                "thin" => ScrollbarWidth::Thin,
+                _ => ScrollbarWidth::Auto,
+            };
+        }
         "overflow" | "overflow-x" | "overflow-y" => {
             let lower=val.to_ascii_lowercase();
             let mut tokens=lower.split_ascii_whitespace();
