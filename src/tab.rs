@@ -1493,18 +1493,28 @@ impl Tab {
         link_node: Option<NodeId>,
         target_url: Url,
         window_name: Option<String>,
+        allow_explicit_opener: bool,
     ) -> ferrum_js::OpenTabRequest {
         let initiator_url =
             matches!(self.url.scheme.as_str(), "http" | "https").then(|| self.url.clone());
         let anchor_el = link_node.and_then(|id| self.doc()?.as_element(id));
-        let has_noopener = anchor_el.is_some_and(|anchor| {
-            anchor.get_attr("rel").is_some_and(|v| {
-                v.split_ascii_whitespace().any(|token| {
-                    token.eq_ignore_ascii_case("noopener")
+        let (has_noopener, has_explicit_opener) = anchor_el
+            .and_then(|anchor| anchor.get_attr("rel"))
+            .map(|v| {
+                let mut noopener = false;
+                let mut opener = false;
+                for token in v.split_ascii_whitespace() {
+                    if token.eq_ignore_ascii_case("noopener")
                         || token.eq_ignore_ascii_case("noreferrer")
-                })
+                    {
+                        noopener = true;
+                    } else if token.eq_ignore_ascii_case("opener") {
+                        opener = true;
+                    }
+                }
+                (noopener, opener)
             })
-        });
+            .unwrap_or((false, false));
         let referrer_policy = anchor_el
             .and_then(|anchor| {
                 if anchor.get_attr("rel").is_some_and(|v| {
@@ -1520,7 +1530,9 @@ impl Tab {
             })
             .or(Some(self.http.referrer_policy));
         let eff_window_name = (!has_noopener).then_some(window_name).flatten();
-        let popup_id = eff_window_name.as_ref().map(|_| {
+        let needs_opener =
+            eff_window_name.is_some() || (allow_explicit_opener && has_explicit_opener && !has_noopener);
+        let popup_id = needs_opener.then(|| {
             let id = ferrum_js::alloc_popup_id();
             if let Some(js) = &mut self.js {
                 js.register_anchor_popup(id, 0);
@@ -12006,6 +12018,7 @@ impl Tab {
                 link_node,
                 target_url,
                 None,
+                false,
             ));
         }
 
@@ -12052,6 +12065,7 @@ impl Tab {
                     link_node,
                     target_url.clone(),
                     is_named_target.then(|| anchor_target.clone()),
+                    anchor_target.eq_ignore_ascii_case("_blank"),
                 );
                 if is_named_target
                     && !has_noopener

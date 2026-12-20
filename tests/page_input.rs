@@ -8700,3 +8700,143 @@ fn iframe_self_about_blank_navigation_and_inherited_blank_same_origin_fetch() {
 
     drop(task);
 }
+
+#[test]
+fn target_blank_rel_opener_preserves_opener_for_click_programmatic_and_iframe() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+    let (base, task) = common::server(24, |req| {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let body = match path {
+            "/start" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<script>",
+                "window.__topGot = [];",
+                "window.__iframeGot = [];",
+                "window.addEventListener('message', (e) => { window.__topGot.push(e.data + '|' + e.source.location.pathname); });",
+                "</script>",
+                "<a id='a-op' href='/cb-top' target='_blank' rel='opener' style='display:block;width:200px;height:25px'>top-op</a>",
+                "<a id='a-both' href='/cb-both' target='_blank' rel='opener noopener' style='display:block;width:200px;height:25px'>both</a>",
+                "<button id='btn-prog' style='display:block;width:200px;height:25px' ",
+                "onclick=\"document.getElementById('a-prog').click();\">prog</button>",
+                "<a id='a-prog' href='/cb-prog' target='_blank' rel='opener' style='display:none'>p</a>",
+                "<script>",
+                "const f = document.createElement('iframe');",
+                "f.style.cssText = 'display:block;width:200px;height:30px;border:0';",
+                "f.srcdoc = \"<body style='margin:0'><script>window.addEventListener('message', (e) => { window.parent.__iframeGot.push(e.data); });<\\/script><a href='/cb-iframe' target='_blank' rel='opener' style='display:block;width:200px;height:30px'>if-op</a></body>\";",
+                "document.body.appendChild(f);",
+                "void f.contentWindow;",
+                "</script>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/cb-top" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__hasOpener = String(!!window.opener);",
+                "if (window.opener) window.opener.postMessage('top-cb', '*');",
+                "</script>cb-top</body></html>",
+            )
+            .to_owned(),
+            "/cb-both" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__hasOpener = String(!!window.opener);",
+                "</script>cb-both</body></html>",
+            )
+            .to_owned(),
+            "/cb-prog" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__hasOpener = String(!!window.opener);",
+                "if (window.opener) window.opener.postMessage('prog-cb', '*');",
+                "</script>cb-prog</body></html>",
+            )
+            .to_owned(),
+            "/cb-iframe" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__hasOpener = String(!!window.opener);",
+                "if (window.opener) window.opener.postMessage('iframe-cb', '*');",
+                "</script>cb-iframe</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/start"));
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..14 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Top-level `<a target="_blank" rel="opener">` preserves opener & routes postMessage.
+    click_at(&mut p, 40.0, 12.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.__hasOpener"), "true");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("window.__topGot.join(',')"), "top-cb|/cb-top");
+    p.app.close_tab(1);
+
+    // 2. `<a target="_blank" rel="opener noopener">` lets `noopener` override `opener`.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 37.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.__hasOpener"), "false");
+    p.app.close_tab(1);
+
+    // 3. Programmatic `a.click()` on `<a target="_blank" rel="opener">` preserves opener.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 62.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.__hasOpener"), "true");
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("window.__topGot.join(',')"),
+        "top-cb|/cb-top,prog-cb|/cb-prog"
+    );
+    p.app.close_tab(1);
+
+    // 4. In-heap iframe `<a target="_blank" rel="opener">` preserves opener & routes reply to iframe.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 90.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.__hasOpener"), "true");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("window.__iframeGot.join(',')"), "iframe-cb");
+
+    drop(task);
+}

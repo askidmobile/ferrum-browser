@@ -3550,12 +3550,24 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 let ref_pol = anchor_referrer_policy(&rt.doc, aid);
                 let node_base = rt.node_base_url(aid).clone();
                 let resolved_str = resolve_open_target_url(&node_base, &url);
-                let has_noopener = rt.doc.get_attribute(aid, "rel").is_some_and(|v| {
-                    v.split_ascii_whitespace().any(|tok| {
-                        tok.eq_ignore_ascii_case("noopener")
-                            || tok.eq_ignore_ascii_case("noreferrer")
+                let (has_noopener, has_explicit_opener) = rt
+                    .doc
+                    .get_attribute(aid, "rel")
+                    .map(|v| {
+                        let mut noopener = false;
+                        let mut opener = false;
+                        for tok in v.split_ascii_whitespace() {
+                            if tok.eq_ignore_ascii_case("noopener")
+                                || tok.eq_ignore_ascii_case("noreferrer")
+                            {
+                                noopener = true;
+                            } else if tok.eq_ignore_ascii_case("opener") {
+                                opener = true;
+                            }
+                        }
+                        (noopener, opener)
                     })
-                });
+                    .unwrap_or((false, false));
                 let is_self_name = !has_noopener
                     && !target.is_empty()
                     && !target.eq_ignore_ascii_case("_blank")
@@ -3614,7 +3626,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                                 .then(|| rt.base_url.clone());
                             let window_name = (is_named_iframe && !has_noopener)
                                 .then(|| target.to_owned());
-                            let popup_id = window_name.as_ref().map(|_| {
+                            let needs_opener =
+                                window_name.is_some() || (has_explicit_opener && !has_noopener);
+                            let popup_id = needs_opener.then(|| {
                                 let id = crate::popup::alloc_popup_id();
                                 if let Some(identity) = rt.realms.realm_identity(target_realm) {
                                     rt.popup_realms.insert(id, identity);
@@ -3627,6 +3641,16 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                                 rt.fullscreen.consume_transient();
                             }
                             let creator_origin = effective_creator_origin(rt, target_realm);
+                            let session_storage_snapshot = if can_create
+                                && popup_id.is_some()
+                                && sandbox.is_none_or(|sb| sb.allow_same_origin)
+                                && creator_origin.is_some()
+                                && let Some(storage_url) = crate::storage::storage_origin_url(rt)
+                            {
+                                Some((storage_url.origin(), rt.snapshot_session_entries()))
+                            } else {
+                                None
+                            };
                             rt.pending_open_tabs.push_back(crate::OpenTabRequest {
                                 url: resolved,
                                 initiator_url,
@@ -3638,7 +3662,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                                 navigate_if_reused: true,
                                 creator_base_url: None,
                                 creator_origin,
-                                session_storage_snapshot: None,
+                                session_storage_snapshot,
                                 seq: crate::popup::alloc_popup_seq(),
                             });
                         }

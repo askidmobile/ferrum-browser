@@ -4378,17 +4378,24 @@ impl Tab {
                             && let Some((aid, href)) = resolve_live_anchor(&js.doc, target)
                             && !ferrum_js::forms::disabled(&js.doc, aid)
                         {
-                            let (link_target, has_noopener, ref_pol) = js
+                            let (link_target, has_noopener, has_explicit_opener, ref_pol) = js
                                 .doc
                                 .as_element(aid)
                                 .map(|el| {
                                     let t = el.get_attr("target").map(str::to_owned);
-                                    let noopener = el.get_attr("rel").is_some_and(|v| {
-                                        v.split_ascii_whitespace().any(|tok| {
-                                            tok.eq_ignore_ascii_case("noopener")
+                                    let mut noopener = false;
+                                    let mut opener = false;
+                                    if let Some(v) = el.get_attr("rel") {
+                                        for tok in v.split_ascii_whitespace() {
+                                            if tok.eq_ignore_ascii_case("noopener")
                                                 || tok.eq_ignore_ascii_case("noreferrer")
-                                        })
-                                    });
+                                            {
+                                                noopener = true;
+                                            } else if tok.eq_ignore_ascii_case("opener") {
+                                                opener = true;
+                                            }
+                                        }
+                                    }
                                     let rp = if el.get_attr("rel").is_some_and(|v| {
                                         v.split_ascii_whitespace()
                                             .any(|tok| tok.eq_ignore_ascii_case("noreferrer"))
@@ -4398,9 +4405,9 @@ impl Tab {
                                         el.get_attr("referrerpolicy")
                                             .and_then(ReferrerPolicy::parse)
                                     };
-                                    (t, noopener, rp)
+                                    (t, noopener, opener, rp)
                                 })
-                                .unwrap_or((None, false, None));
+                                .unwrap_or((None, false, false, None));
                             let target_str = link_target.as_deref().unwrap_or("").trim();
                             let is_self_name = !has_noopener
                                 && !target_str.is_empty()
@@ -4462,7 +4469,9 @@ impl Tab {
                                                 .then(|| js.base_url.clone());
                                         let window_name = (is_named_target && !has_noopener)
                                             .then(|| target_str.to_owned());
-                                        let popup_id = window_name.as_ref().map(|_| {
+                                        let needs_opener = window_name.is_some()
+                                            || (has_explicit_opener && !has_noopener);
+                                        let popup_id = needs_opener.then(|| {
                                             let id = ferrum_js::alloc_popup_id();
                                             js.register_anchor_popup(id, realm);
                                             id
