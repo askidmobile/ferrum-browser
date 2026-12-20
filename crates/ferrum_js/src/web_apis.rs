@@ -223,7 +223,10 @@ fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str, replac
     }
 }
 
-fn popup_post_message(rt: &mut JsRuntime, win_id: ObjId, args: &[JsVal]) -> Result<JsVal, JsVal> {
+fn prepare_cross_tab_message(
+    rt: &mut JsRuntime,
+    args: &[JsVal],
+) -> Result<(Vec<u8>, String, String), JsVal> {
     if args.is_empty() {
         return Err(rt.throw_str("TypeError: 1 argument required, but only 0 present."));
     }
@@ -283,10 +286,20 @@ fn popup_post_message(rt: &mut JsRuntime, win_id: ObjId, args: &[JsVal]) -> Resu
         transfer_is_seq,
         crate::MAX_POPUP_MESSAGE_BYTES,
     )?;
+    // Cross-tab MessagePort transfer is not supported across isolated tab
+    // processes; reject before committing so caller ports are never detached.
+    if !transfers.ports.is_empty() {
+        return Err(throw_dom_exception(rt, 25, "DataCloneError"));
+    }
     let payload = data
         .to_packet()
         .map_err(|_| throw_dom_exception(rt, 25, "DataCloneError"))?;
     let _ = crate::structured::commit_transfer(rt, transfers);
+    Ok((payload, sender, target_origin))
+}
+
+fn popup_post_message(rt: &mut JsRuntime, win_id: ObjId, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let (payload, sender, target_origin) = prepare_cross_tab_message(rt, args)?;
     if !popup_handle_is_closed(rt, win_id)
         && let Some(popup_id) = popup_handle_id(rt, win_id)
         && rt.pending_popup_ops.len() < 64
@@ -299,6 +312,67 @@ fn popup_post_message(rt: &mut JsRuntime, win_id: ObjId, args: &[JsVal]) -> Resu
         ));
     }
     Ok(JsVal::Undefined)
+}
+
+pub(crate) fn opener_reply_proxy(
+    rt: &mut JsRuntime,
+    opener_tab_id: u32,
+    opener_nav_gen: u64,
+    popup_id: u64,
+) -> ObjId {
+    let key = (opener_tab_id, opener_nav_gen, popup_id);
+    if let Some(&existing) = rt.opener_reply_handles.get(&key)
+        && rt.heap.get(existing.0).is_some_and(|o| o.alive)
+    {
+        return existing;
+    }
+    let proxy = rt.alloc_plain_obj();
+    rt.set_hidden(proxy, "@@reply_tab_id", JsVal::Number(opener_tab_id as f64));
+    rt.set_hidden(proxy, "@@reply_nav_gen", JsVal::Number(opener_nav_gen as f64));
+    rt.set_hidden(proxy, "@@reply_popup_id", JsVal::Number(popup_id as f64));
+    rt.set_hidden(proxy, "@@reply_closed", JsVal::Bool(false));
+    rt.set_prop_raw(proxy, "window", JsVal::Object(proxy));
+    rt.set_prop_raw(proxy, "self", JsVal::Object(proxy));
+    let closed_get = rt.alloc_native_fn("get closed", |rt, this, _| {
+        if let JsVal::Object(id) = this {
+            return Ok(JsVal::Bool(matches!(
+                rt.get_hidden(id, "@@reply_closed"),
+                Some(JsVal::Bool(true))
+            )));
+        }
+        Ok(JsVal::Bool(true))
+    });
+    rt.heap[proxy.0].accessor("closed", closed_get, true, true);
+    rt.set_native_method(proxy, "postMessage", |rt, this, args| {
+        let JsVal::Object(id) = this else {
+            return Err(rt.throw_str("TypeError: invalid window receiver"));
+        };
+        let (payload, sender, target_origin) = prepare_cross_tab_message(rt, args)?;
+        if !matches!(rt.get_hidden(id, "@@reply_closed"), Some(JsVal::Bool(true)))
+            && let (
+                Some(JsVal::Number(tab_id)),
+                Some(JsVal::Number(nav_gen)),
+                Some(JsVal::Number(popup_id)),
+            ) = (
+                rt.get_hidden(id, "@@reply_tab_id"),
+                rt.get_hidden(id, "@@reply_nav_gen"),
+                rt.get_hidden(id, "@@reply_popup_id"),
+            )
+            && rt.pending_popup_ops.len() < 64
+        {
+            rt.pending_popup_ops.push_back(crate::PopupOp::ReplyMessage(
+                tab_id as u32,
+                nav_gen as u64,
+                popup_id as u64,
+                payload,
+                sender,
+                target_origin,
+            ));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.opener_reply_handles.insert(key, proxy);
+    proxy
 }
 
 fn make_opened_window_handle(

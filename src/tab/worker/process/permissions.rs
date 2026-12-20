@@ -278,7 +278,8 @@ impl Permissions {
                 true
             }
             ferrum_js::PopupOp::Close(_) | ferrum_js::PopupOp::Focus(_) => true,
-            ferrum_js::PopupOp::PostMessage(_, payload, source_origin, target_origin) => {
+            ferrum_js::PopupOp::PostMessage(_, payload, source_origin, target_origin)
+            | ferrum_js::PopupOp::ReplyMessage(_, _, _, payload, source_origin, target_origin) => {
                 if payload.len() > ferrum_js::MAX_POPUP_MESSAGE_BYTES.saturating_mul(2)
                     || target_origin.len() > 2048
                 {

@@ -324,6 +324,7 @@ pub struct JsRuntime {
     pub pending_popup_ops: VecDeque<crate::PopupOp>,
     pub(crate) popup_handles: HashMap<u64, ObjId>,
     pub(crate) named_popups: HashMap<String, u64>,
+    pub(crate) opener_reply_handles: HashMap<(u32, u64, u64), ObjId>,
     pub(crate) submitting: Vec<NodeId>,
     pub(crate) form_data_stack: Vec<NodeId>,
     pub replace_navigation: bool,
@@ -674,6 +675,7 @@ impl JsRuntime {
             pending_popup_ops: VecDeque::new(),
             popup_handles: HashMap::new(),
             named_popups: HashMap::new(),
+            opener_reply_handles: HashMap::new(),
             submitting: Vec::new(),
             form_data_stack: Vec::new(),
             replace_navigation: false,
@@ -1620,10 +1622,23 @@ impl JsRuntime {
         self.named_popups.retain(|_, id| *id != popup_id);
     }
 
+    /// Marks the opener reply proxy for `(opener_tab_id, opener_nav_gen, popup_id)`
+    /// as closed when the opener tab closes.
+    pub fn mark_opener_closed(&mut self, opener_tab_id: u32, opener_nav_gen: u64, popup_id: u64) {
+        if let Some(proxy) = self
+            .opener_reply_handles
+            .remove(&(opener_tab_id, opener_nav_gen, popup_id))
+            && self.heap.get(proxy.0).is_some_and(|o| o.alive)
+        {
+            self.set_hidden(proxy, "@@reply_closed", JsVal::Bool(true));
+        }
+    }
+
     /// Delivers a host-routed cross-tab `postMessage` payload to this document's
     /// top-level `window`, verifying `target_origin` before dispatching `MessageEvent`.
     pub fn deliver_popup_message(
         &mut self,
+        source: crate::PopupSource,
         payload: &[u8],
         source_origin: String,
         target_origin: &str,
@@ -1647,8 +1662,21 @@ impl JsRuntime {
             } else {
                 ("messageerror", JsVal::Null)
             };
+            let source_val = match source {
+                crate::PopupSource::Opener(tab_id, nav_gen, popup_id) => {
+                    JsVal::Object(crate::web_apis::opener_reply_proxy(
+                        rt, tab_id, nav_gen, popup_id,
+                    ))
+                }
+                crate::PopupSource::Popup(popup_id) => rt
+                    .popup_handles
+                    .get(&popup_id)
+                    .copied()
+                    .filter(|&id| rt.heap.get(id.0).is_some_and(|o| o.alive))
+                    .map_or(JsVal::Null, JsVal::Object),
+            };
             let ev = crate::events::create(rt, kind, true);
-            rt.set_prop_raw(ev, "source", JsVal::Null);
+            rt.set_prop_raw(ev, "source", source_val);
             rt.set_prop_raw(ev, "origin", JsVal::str(source_origin));
             rt.set_prop_raw(ev, "data", data);
             let ports_arr = rt.alloc_frozen_array(Vec::new());
@@ -2115,6 +2143,9 @@ impl JsRuntime {
         }
 
         for &handle in self.popup_handles.values() {
+            mark_obj(handle, &mut obj_marked, &mut obj_work);
+        }
+        for &handle in self.opener_reply_handles.values() {
             mark_obj(handle, &mut obj_marked, &mut obj_work);
         }
 

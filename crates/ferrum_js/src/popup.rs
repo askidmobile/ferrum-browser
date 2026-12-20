@@ -62,6 +62,20 @@ wire_fields!(OpenTabRequest {
     popup_id
 });
 
+/// Sender browsing-context identity carried with a host-routed popup `MessageEvent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupSource {
+    /// Message originated from the opener tab `(opener_tab_id, opener_nav_gen, popup_id)`.
+    Opener(u32, u64, u64),
+    /// Reply originated from the popup tab associated with `popup_id` in this document.
+    Popup(u64),
+}
+
+wire_enum!(PopupSource {
+    0 => Opener(tab_id, nav_gen, popup_id),
+    1 => Popup(popup_id),
+});
+
 /// Host-routed control operation issued against an opened popup window handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupOp {
@@ -73,6 +87,8 @@ pub enum PopupOp {
     Focus(u64),
     /// Deliver a structured-clone `MessageEvent` (`popup_id, payload, source_origin, target_origin`).
     PostMessage(u64, Vec<u8>, String, String),
+    /// Reply from a popup back to its opener (`opener_tab_id, opener_nav_gen, popup_id, payload, source_origin, target_origin`).
+    ReplyMessage(u32, u64, u64, Vec<u8>, String, String),
 }
 
 wire_enum!(PopupOp {
@@ -80,4 +96,5 @@ wire_enum!(PopupOp {
     1 => Close(popup_id),
     2 => Focus(popup_id),
     3 => PostMessage(popup_id, payload, source_origin, target_origin),
+    4 => ReplyMessage(opener_tab_id, opener_nav_gen, popup_id, payload, source_origin, target_origin),
 });

@@ -990,7 +990,7 @@ pub struct Tab {
     pub(crate) opener: Option<(u32, u64, u64)>,
     pending_open_tabs: VecDeque<(ferrum_js::OpenTabRequest, bool)>,
     pending_popup_ops: VecDeque<ferrum_js::PopupOp>,
-    pending_popup_messages: VecDeque<(Vec<u8>, String, String)>,
+    pending_popup_messages: VecDeque<(ferrum_js::PopupSource, Vec<u8>, String, String)>,
 }
 
 impl Tab {
@@ -1214,7 +1214,8 @@ impl Tab {
                         .get_attr("referrerpolicy")
                         .and_then(ferrum_net::ReferrerPolicy::parse)
                 }
-            });
+            })
+            .or(Some(self.http.referrer_policy));
         ferrum_js::OpenTabRequest {
             url: target_url,
             initiator_url,
@@ -1224,6 +1225,7 @@ impl Tab {
     }
 
     pub(super) fn drain_js_popup_queues(&mut self, focus_new_tabs: bool) {
+        let doc_ref_pol = self.http.referrer_policy;
         let (raw_opens, raw_ops) = {
             let Some(js) = &mut self.js else {
                 return;
@@ -1233,15 +1235,19 @@ impl Tab {
                 std::mem::take(&mut js.pending_popup_ops),
             )
         };
-        for op in raw_ops {
+        for mut op in raw_ops {
+            if let ferrum_js::PopupOp::Navigate(_, _, _, _, ref mut rp) = op {
+                rp.get_or_insert(doc_ref_pol);
+            }
             if self.pending_popup_ops.len() < 64 {
                 self.pending_popup_ops.push_back(op);
             }
         }
-        for req in raw_opens {
+        for mut req in raw_opens {
             if !self.is_allowed_open_target(&req.url) {
                 continue;
             }
+            req.referrer_policy.get_or_insert(doc_ref_pol);
             if self.pending_open_tabs.len() < 8 {
                 self.pending_open_tabs.push_back((req, focus_new_tabs));
             }
@@ -1260,14 +1266,35 @@ impl Tab {
         }
     }
 
+    pub(crate) fn notify_opener_closed(
+        &mut self,
+        opener_tab_id: u32,
+        opener_nav_gen: u64,
+        popup_id: u64,
+    ) {
+        if let Some(worker) = &self.worker {
+            worker.post(worker::Command::OpenerClosed(
+                opener_tab_id,
+                opener_nav_gen,
+                popup_id,
+            ));
+            return;
+        }
+        if let Some(js) = &mut self.js {
+            js.mark_opener_closed(opener_tab_id, opener_nav_gen, popup_id);
+        }
+    }
+
     pub(crate) fn deliver_popup_message(
         &mut self,
+        source: ferrum_js::PopupSource,
         payload: Vec<u8>,
         source_origin: String,
         target_origin: String,
     ) {
         if let Some(worker) = &self.worker {
             worker.post(worker::Command::DeliverPopupMessage(
+                source,
                 payload,
                 source_origin,
                 target_origin,
@@ -1277,7 +1304,7 @@ impl Tab {
         if self.doc_committed_gen == Some(self.nav_generation)
             && let Some(js) = &mut self.js
         {
-            if js.deliver_popup_message(&payload, source_origin, &target_origin) {
+            if js.deliver_popup_message(source, &payload, source_origin, &target_origin) {
                 if js.dom_mutated {
                     self.needs_style_and_layout = true;
                 }
@@ -1285,7 +1312,7 @@ impl Tab {
             }
         } else if self.pending_popup_messages.len() < 16 {
             self.pending_popup_messages
-                .push_back((payload, source_origin, target_origin));
+                .push_back((source, payload, source_origin, target_origin));
         }
     }
 
@@ -1298,8 +1325,8 @@ impl Tab {
         }
         let queued = std::mem::take(&mut self.pending_popup_messages);
         if let Some(js) = &mut self.js {
-            for (payload, source_origin, target_origin) in queued {
-                if js.deliver_popup_message(&payload, source_origin, &target_origin) {
+            for (source, payload, source_origin, target_origin) in queued {
+                if js.deliver_popup_message(source, &payload, source_origin, &target_origin) {
                     if js.dom_mutated {
                         self.needs_style_and_layout = true;
                     }

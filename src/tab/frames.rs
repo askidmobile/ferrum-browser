@@ -4089,7 +4089,7 @@ impl Tab {
                         tab_action = TabAction::OpenNewTab(ferrum_js::OpenTabRequest {
                             url: u,
                             initiator_url,
-                            referrer_policy: ref_pol,
+                            referrer_policy: ref_pol.or(Some(self.http.referrer_policy)),
                             popup_id: None,
                         });
                     }
@@ -4172,7 +4172,7 @@ impl Tab {
                                     tab_action = TabAction::OpenNewTab(ferrum_js::OpenTabRequest {
                                         url: u,
                                         initiator_url,
-                                        referrer_policy: ref_pol,
+                                        referrer_policy: ref_pol.or(Some(self.http.referrer_policy)),
                                         popup_id: None,
                                     });
                                 }
@@ -4188,7 +4188,7 @@ impl Tab {
                                     tab_action = TabAction::OpenNewTab(ferrum_js::OpenTabRequest {
                                         url: u,
                                         initiator_url,
-                                        referrer_policy: ref_pol,
+                                        referrer_policy: ref_pol.or(Some(self.http.referrer_policy)),
                                         popup_id: None,
                                     });
                                 }
@@ -4232,11 +4232,12 @@ impl Tab {
                             }
                         }
                         if matches!(tab_action, TabAction::None)
-                            && let Some(open_req) = js.pending_open_tabs.pop_front()
+                            && let Some(mut open_req) = js.pending_open_tabs.pop_front()
                             && (matches!(open_req.url.scheme.as_str(), "http" | "https")
                                 || (open_req.url.scheme == "about"
                                     && open_req.url.opaque.as_deref() == Some("blank")))
                         {
+                            open_req.referrer_policy.get_or_insert(self.http.referrer_policy);
                             tab_action = TabAction::OpenNewTab(open_req);
                         }
                     }

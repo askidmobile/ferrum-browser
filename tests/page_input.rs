@@ -4896,6 +4896,10 @@ fn popup_handle_controls_real_tab_navigate_postmessage_focus_and_close() {
                   <button id="open1" style="display:block;width:200px;height:40px">Open1</button>
                   <button id="open2" style="display:block;width:200px;height:40px">Open2</button>
                   <script>
+                    window.__replies = [];
+                    window.addEventListener('message', (e) => {
+                      window.__replies.push((e.source === window.__w) + '|' + e.origin + '|' + e.data.reply);
+                    });
                     document.getElementById('open1').addEventListener('click', () => {
                       window.__w = window.open('/popup1', 'cardWin');
                     });
@@ -4911,7 +4915,10 @@ fn popup_handle_controls_real_tab_navigate_postmessage_focus_and_close() {
                 r#"<!doctype html><body><script>
                   window.__msgs = [];
                   window.addEventListener('message', (e) => {
-                    window.__msgs.push(e.origin + '|' + e.data.text);
+                    window.__msgs.push((e.source !== null) + '|' + e.origin + '|' + e.data.text);
+                    if (e.source) {
+                      e.source.postMessage({ reply: 'pong:' + e.data.text }, e.origin);
+                    }
                   });
                 </script>Popup 1</body>"#,
             ),
@@ -4956,15 +4963,42 @@ fn popup_handle_controls_real_tab_navigate_postmessage_focus_and_close() {
     assert_eq!(p.app.active_tab, 1);
     assert_eq!(p.app.tabs[1].url.path, "/popup1");
 
-    // 2. postMessage() delivers real MessageEvent to the opened tab's window.
+    // 2. postMessage() delivers real MessageEvent with a reply-capable event.source,
+    // rejects unsupported MessagePort transfer with DataCloneError without detaching the port,
+    // and routes event.source.postMessage() replies back to the opener with event.source === w.
     p.app.active_tab = 0;
+    let port_check = p.eval(
+        r#"(() => {
+          const ch = new MessageChannel();
+          let errName = '';
+          try {
+            window.__w.postMessage('init', '*', [ch.port2]);
+          } catch (e) {
+            errName = e.name || String(e);
+          }
+          let got = '';
+          ch.port1.onmessage = (e) => { got = e.data; };
+          ch.port2.postMessage('still-alive');
+          window.__portGot = () => got;
+          return errName;
+        })()"#,
+    );
+    assert_eq!(port_check, "DataCloneError");
+    p.frame();
+    assert_eq!(p.eval("window.__portGot()"), "still-alive");
+
     p.eval(&format!("window.__w.postMessage({{text: 'hello'}}, '{base}')"));
     p.eval("window.__w.postMessage({text: 'blocked'}, 'https://wrong.example')");
-    for _ in 0..4 {
+    for _ in 0..6 {
         p.frame();
     }
     p.app.active_tab = 1;
-    assert_eq!(p.eval("window.__msgs.join(',')"), format!("{base}|hello"));
+    assert_eq!(p.eval("window.__msgs.join(',')"), format!("true|{base}|hello"));
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("window.__replies.join(',')"),
+        format!("true|{base}|pong:hello")
+    );
 
     // 3. focus() switches active tab back to the popup tab.
     p.app.active_tab = 0;
@@ -5295,4 +5329,103 @@ fn popup_ids_survive_opener_reload_noopener_bypasses_named_iframe_and_anchor_pre
     assert!(paths.contains(&"/script-dest"), "paths={paths:?}");
 
     drop(task);
+}
+
+#[test]
+fn pseudo_element_hit_offsets_and_document_referrer_policy_on_target_blank() {
+    use ferrum_platform::MouseButton;
+    use std::sync::{Arc, Mutex};
+
+    // 1. Positioned ::after starting at (40, 20) inside its owner reports owner-relative
+    // offsetX/offsetY (50, 30), not pseudo-box-relative (10, 10).
+    let mut p = Page::new(
+        r#"<!doctype html>
+        <style>
+          body { margin: 0; }
+          #owner { position: relative; width: 120px; height: 80px; background: #eee; }
+          #owner::after { content: ""; position: absolute; left: 40px; top: 20px; width: 60px; height: 40px; }
+        </style>
+        <div id="owner"></div>
+        <script>
+          window.__off = '';
+          document.getElementById('owner').addEventListener('click', (e) => {
+            window.__off = Math.round(e.offsetX) + ',' + Math.round(e.offsetY);
+          });
+        </script>"#,
+    );
+    let vp = p.app.chrome_layout.webpage_viewport;
+    for ev in [
+        WindowEvent::MouseDown {
+            x: vp.x + 50.0,
+            y: vp.y + 30.0,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+        WindowEvent::MouseUp {
+            x: vp.x + 50.0,
+            y: vp.y + 30.0,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+    ] {
+        p.app.handle_event(ev, &mut p.window);
+    }
+    p.frame();
+    assert_eq!(p.eval("window.__off"), "50,30");
+
+    // 2. Document `Referrer-Policy: no-referrer` applies to `<a target="_blank">` without
+    // per-link rel/referrerpolicy attributes.
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen_b = Arc::clone(&seen);
+    let (target_base_ip, task_b) = common::server(2, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        seen_b.lock().unwrap().push(req.to_owned());
+        common::response("200 OK", "Content-Type: text/html\r\n", "<!doctype html>ok")
+    });
+    let target_base = target_base_ip.replacen("127.0.0.1", "localhost", 1);
+    let html = format!(
+        r#"<!doctype html><body style="margin:0"><a href="{target_base}/dest" target="_blank" style="display:block;width:200px;height:40px">Go</a></body>"#
+    );
+    let (opener_base, task_a) = common::server(2, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        common::response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\nReferrer-Policy: no-referrer\r\n",
+            &html,
+        )
+    });
+    let mut p2 = Page::open(&format!("{opener_base}/doc"));
+    let vp2 = p2.app.chrome_layout.webpage_viewport;
+    for ev in [
+        WindowEvent::MouseDown {
+            x: vp2.x + 50.0,
+            y: vp2.y + 20.0,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+        WindowEvent::MouseUp {
+            x: vp2.x + 50.0,
+            y: vp2.y + 20.0,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+    ] {
+        p2.app.handle_event(ev, &mut p2.window);
+    }
+    for _ in 0..8 {
+        p2.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let req = seen.lock().unwrap().first().expect("request to /dest").to_ascii_lowercase();
+    assert!(req.contains("sec-fetch-site: cross-site"), "headers:\n{req}");
+    assert!(!req.contains("referer:"), "document Referrer-Policy: no-referrer leaked Referer:\n{req}");
+
+    drop(task_a);
+    drop(task_b);
 }

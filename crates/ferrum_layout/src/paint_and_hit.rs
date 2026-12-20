@@ -1554,13 +1554,57 @@ pub fn hit_test_webpage_styled(
     let style_map = styles.unwrap_or(&empty_styles);
     let mut svg = InlineSvg::new(doc, style_map).with_sprites(sprites);
     let (index, nid, bb) = front_hit_with_svg(layout, &placed, x, y, Some((doc, &mut svg)))?;
-    let world = placed.item(index).world;
-    let (x, y) = if world == Affine::IDENTITY {
+    // When a generated `::before`/`::after` pseudo-box is hit, keep it for hit
+    // selection but resolve event offsets against the originating element's own
+    // layout box and transform so `offsetX`/`offsetY` stay owner-relative.
+    let (offset_index, offset_bb) = if placed.node(index).dom_node.is_none()
+        && placed.node(index).pseudo_origin.is_some()
+    {
+        if let Some(owner_idx) = layout.plan.iter().rev().find_map(|s| {
+            (matches!(s.phase, Phase::Box | Phase::Replaced)
+                && placed.node(s.index).dom_node == Some(nid))
+            .then_some(s.index)
+        }) {
+            let owner_ln = placed.node(owner_idx);
+            let owner_it = placed.item(owner_idx);
+            let raw_bb = owner_ln.dims.border_box();
+            let owner_bb = Rect {
+                x: raw_bb.x - owner_it.x_scroll,
+                y: raw_bb.y - owner_it.y_scroll,
+                ..raw_bb
+            };
+            (owner_idx, owner_bb)
+        } else if let Some((text_idx, run_rect)) = layout.plan.iter().rev().find_map(|s| {
+            if s.phase != Phase::Text {
+                return None;
+            }
+            let tln = placed.node(s.index);
+            let tit = placed.item(s.index);
+            tln.text_runs.iter().find(|r| r.style_node == nid).map(|r| {
+                (
+                    s.index,
+                    Rect {
+                        x: r.rect.x - tit.x_scroll - tit.local_x,
+                        y: r.rect.y - tit.y_scroll - tit.local_y,
+                        ..r.rect
+                    },
+                )
+            })
+        }) {
+            (text_idx, run_rect)
+        } else {
+            (index, bb)
+        }
+    } else {
+        (index, bb)
+    };
+    let world = placed.item(offset_index).world;
+    let (ox, oy) = if world == Affine::IDENTITY {
         (x, y)
     } else {
         world.inverse()?.point(x, y)
     };
-    let mut hit = enrich_hit(doc, styles, nid, x - bb.x, y - bb.y);
+    let mut hit = enrich_hit(doc, styles, nid, ox - offset_bb.x, oy - offset_bb.y);
     if placed.node(index).dom_node == Some(nid)
         && let Some(el) = doc.as_element(nid)
         && matches!(el.tag_name.as_str(), "audio" | "video")

@@ -618,7 +618,38 @@ impl BrowserApp {
                     .iter_mut()
                     .find(|t| t.opener == Some((opener_tab_id, opener_nav_gen, popup_id)))
                 {
-                    tab.deliver_popup_message(payload, source_origin, target_origin);
+                    tab.deliver_popup_message(
+                        ferrum_js::PopupSource::Opener(opener_tab_id, opener_nav_gen, popup_id),
+                        payload,
+                        source_origin,
+                        target_origin,
+                    );
+                }
+            }
+            ferrum_js::PopupOp::ReplyMessage(
+                target_tab_id,
+                target_nav_gen,
+                popup_id,
+                payload,
+                source_origin,
+                target_origin,
+            ) => {
+                let authorized = self.tabs.iter().any(|t| {
+                    t.id == opener_tab_id
+                        && t.opener == Some((target_tab_id, target_nav_gen, popup_id))
+                });
+                if authorized
+                    && let Some(target_tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == target_tab_id && t.nav_generation == target_nav_gen)
+                {
+                    target_tab.deliver_popup_message(
+                        ferrum_js::PopupSource::Popup(popup_id),
+                        payload,
+                        source_origin,
+                        target_origin,
+                    );
                 }
             }
         }
@@ -694,6 +725,14 @@ impl BrowserApp {
                 .find(|t| t.id == opener_tab_id && t.nav_generation == opener_nav_gen)
         {
             opener.notify_popup_closed(opener_nav_gen, popup_id);
+        }
+        for tab in &mut self.tabs {
+            if let Some((opener_tab_id, opener_nav_gen, popup_id)) = tab.opener
+                && opener_tab_id == removed.id
+            {
+                tab.opener = None;
+                tab.notify_opener_closed(opener_tab_id, opener_nav_gen, popup_id);
+            }
         }
         self.http.cache.on_tab_closed(removed.id);
         self.devtools_console.remove(removed.id);
