@@ -3500,9 +3500,40 @@ impl JsRuntime {
     /// Evaluates a background pre-parsed script with the default script step budget,
     /// logging uncaught runtime errors to `self.console` identically to `eval_script`.
     pub fn eval_pre_parsed(&mut self, script: PreParsedScript) -> Result<JsVal, String> {
+        let position = self.current_script
+            .and_then(|id| self.doc.script_positions.get(&id).copied())
+            .unwrap_or((1, 1));
+        self.eval_classic(script, Some(position))
+    }
+
+    /// A classic script's visibility follows the fetch result, including
+    /// redirect taint. The element's src and crossorigin can change later.
+    pub fn eval_external_script(
+        &mut self,
+        parsed: Result<PreParsedScript, String>,
+        muted: bool,
+    ) -> Result<JsVal, String> {
+        self.ident_cache.clear();
+        match parsed {
+            Ok(script) => self.eval_classic(script, (!muted).then_some((1, 1))),
+            Err(e) => {
+                self.log_script_compile_error(&e);
+                Err(e)
+            }
+        }
+    }
+
+    fn eval_classic(
+        &mut self,
+        script: PreParsedScript,
+        position: Option<(u32, u32)>,
+    ) -> Result<JsVal, String> {
         if script.origin.resolved_url().is_none() {
             let default_url = self.current_default_script_url();
             script.origin.set_default_url(&default_url);
+        }
+        if let Some((line, column)) = position {
+            self.bind_profile_source(&script.origin, line, column);
         }
         self.eval_parsed_with_origin(&script.stmts, Some(script.origin), SCRIPT_STEP_BUDGET)
             .map_err(|thrown| {
@@ -6216,6 +6247,9 @@ impl JsRuntime {
                 Ok(JsVal::Undefined)
             }
             DispatchFn::Native { func,name } => {
+                if name == "Profiler" && new_target.is_none() {
+                    return Err(self.throw_str("TypeError: Profiler requires new"));
+                }
                 if fn_obj==self.regexp_ctor && new_target.is_some(){return patterns::construct(self,args,false)}
                 if new_target.is_none()
                     && name.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase())
@@ -6514,6 +6548,7 @@ impl JsRuntime {
                 self.step_budget = 0;
                 return Err(self.throw_str("AbortError: Script interrupted"));
             }
+            crate::profiler::sample(self);
         }
         if self.step_budget == 0 {
             return Err(self.throw_str("RangeError: Script execution budget exceeded"));

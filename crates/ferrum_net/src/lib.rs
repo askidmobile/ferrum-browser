@@ -32,6 +32,7 @@ pub use http2::Http2Pool;
 mod transport;
 pub use transport::HttpVersion;
 mod embedding;
+mod document_policy;
 pub use embedding::EmbedPolicy;
 pub mod security;
 mod referrer;

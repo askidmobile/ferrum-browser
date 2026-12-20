@@ -29,6 +29,13 @@ fn comment_data(raw: &str) -> String {
 }
 
 pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
+    tokenize_with_script_offsets(input, |_, _| {})
+}
+
+pub(crate) fn tokenize_with_script_offsets(
+    input: &str,
+    mut script: impl FnMut(usize, usize),
+) -> Vec<HtmlToken> {
     let mut tokens = Vec::new();
     let bytes = input.as_bytes();
     let mut i = 0usize;
@@ -272,6 +279,9 @@ pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
                 || matches!(name.as_str(), "textarea" | "title"));
             if enters_raw {
                 raw_text_end_tag = Some(name.clone());
+                if name == "script" {
+                    script(tokens.len(), i);
+                }
             }
             tokens.push(HtmlToken::StartTag {
                 name,

@@ -37,7 +37,26 @@ pub fn parse_inert_subdocument(doc: &mut Document, source: &str) -> NodeId {
 }
 
 fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
-    let tokens = tokenize_html(source);
+    // Keep offsets from the tokenizer: searching for script text is ambiguous
+    // with repeated scripts, comments and escaped markup. Scan each byte once.
+    let mut positions = std::collections::HashMap::new();
+    let (mut offset, mut line, mut column) = (0, 1u32, 1u32);
+    let tokens = crate::tokenizer::tokenize_with_script_offsets(source, |index, end| {
+        let mut cr = false;
+        for ch in source[offset..end].chars() {
+            match ch {
+                '\n' if cr => {}
+                '\r' | '\n' => {
+                    line += 1;
+                    column = 1;
+                }
+                _ => column += ch.len_utf16() as u32,
+            }
+            cr = ch == '\r';
+        }
+        offset = end;
+        positions.insert(index, (line, column));
+    });
     let html_id = doc.parsed_element("html", Namespace::Html, Vec::new());
     let head_id = doc.parsed_element("head", Namespace::Html, Vec::new());
     let body_id = doc.parsed_element("body", Namespace::Html, Vec::new());
@@ -49,7 +68,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
     let mut in_head = true;
     let mut body_opened = false;
 
-    for tok in tokens {
+    for (index, tok) in tokens.into_iter().enumerate() {
         match tok {
             HtmlToken::Doctype(d) => {
                 let (name, public_id, system_id) = crate::dom::parse_doctype_raw(&d);
@@ -155,6 +174,9 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
 
                 let parent = *open_stack.last().unwrap_or(&body_id);
                 let el_id = doc.parsed_element(&name, elem_ns, attrs);
+                if name == "script" && let Some(&pos) = positions.get(&index) {
+                    doc.script_positions.insert(el_id, pos);
+                }
                 doc.append_from_parser(parent, el_id);
                 if name == "textarea" && !in_template {
                     textareas.push(el_id);

@@ -24,6 +24,7 @@ type Reply = Result<HttpResponse, String>;
 pub struct Renderer {
     pub peer: Peer,
     pub document: u64,
+    data_worker_creator: Option<Url>,
 }
 impl std::fmt::Debug for Renderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -35,9 +36,19 @@ impl std::fmt::Debug for Renderer {
 impl HttpClient {
     pub fn for_renderer(peer: Peer) -> Self {
         let mut client = Self::new();
-        client.renderer = Some(Renderer { peer, document: 0 });
+        client.renderer = Some(Renderer { peer, document: 0, data_worker_creator: None });
         client.cookies.renderer = client.renderer.clone();
         client
+    }
+    /// A data: worker inherits policy from its creator but uses an opaque
+    /// origin and has no access to the creator's cookies or response cache.
+    pub fn isolate_data_worker(&mut self, creator: &Url) {
+        self.cookies = crate::CookieJar::new();
+        self.cache = HttpCache::new();
+        self.cache_tab = None;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.data_worker_creator = Some(creator.clone());
+        }
     }
     pub fn set_document_id(&mut self, document: u64) {
         if let Some(c) = &mut self.renderer {
@@ -53,8 +64,9 @@ enum Mode {
     Connect(Credentials, Option<CspPolicy>, bool),
     Font(Option<CspPolicy>),
     Module(Option<CspPolicy>, Option<String>, Credentials),
+    DataWorkerModule(Url),
 }
-wire_enum!(Mode {0=>Element,1=>Connect(credentials,csp,streaming),2=>Font(csp),3=>Module(csp,nonce,credentials)});
+wire_enum!(Mode {0=>Element,1=>Connect(credentials,csp,streaming),2=>Font(csp),3=>Module(csp,nonce,credentials),4=>DataWorkerModule(creator)});
 struct Request {
     document: u64,
     anonymous: bool,
@@ -89,6 +101,8 @@ impl Renderer {
                 }
                 Destination::Resource => return Err(DENIED.into()),
             }
+        } else if let Some(creator) = &self.data_worker_creator {
+            Mode::DataWorkerModule(creator.clone())
         } else {
             Mode::Element
         };
@@ -297,7 +311,7 @@ impl Network {
         {
             return Err(DENIED.into());
         }
-        let element = matches!(r.mode, Mode::Element);
+        let element = matches!(r.mode, Mode::Element | Mode::DataWorkerModule(_));
         if element
             && req.headers.iter().any(|(name, _)| {
                 !matches!(
@@ -309,7 +323,7 @@ impl Network {
             return Err(DENIED.into());
         }
         if req.is_top_level_nav {
-            if !element
+            if !matches!(r.mode, Mode::Element)
                 || req.embedding.is_some()
                 || req.resource.is_some()
                 || r.anonymous
@@ -364,13 +378,35 @@ impl Network {
             return Ok(strip_private(resp));
         }
         let origin = req.initiator_url.clone().ok_or(DENIED)?;
-        let policy = self.context().source(&origin).ok_or(DENIED)?.clone();
+        // The creator must be an authorized document. Only an anonymous
+        // module GET is permitted here. Keep the opaque initiator for CORS
+        // and never add the worker to the authorized document origins.
+        let policy_origin = if let Mode::DataWorkerModule(creator) = &r.mode {
+            if !r.anonymous || req.embedding.is_some() || req.no_cors
+                || !matches!(creator.scheme.as_str(), "http" | "https")
+                || origin != Url::parse("data:,").map_err(|_| DENIED)?
+                || !req.resource.as_ref().is_some_and(|p| {
+                    p.kind == crate::ResourceKind::Script && p.cors == Some(Credentials::Omit)
+                })
+            {
+                return Err(DENIED.into());
+            }
+            creator
+        } else {
+            &origin
+        };
+        let policy = self.context().source(policy_origin).ok_or(DENIED)?.clone();
+        if matches!(r.mode, Mode::DataWorkerModule(_))
+            && policy.as_ref().is_some_and(|p| !p.allows_url("worker-src", policy_origin, &origin))
+        {
+            return Err(DENIED.into());
+        }
         if req.url.scheme == "file" && self.top().scheme != "file" {
             return Err(DENIED.into());
         }
         req.history_entry = None;
         let mut client = self.client_for(r.anonymous);
-        client.embedder_policy = self.context().embedder(&origin);
+        client.embedder_policy = self.context().embedder(policy_origin);
         let frame = req.embedding.clone();
         if let Some(embed) = &mut req.embedding {
             if !element
@@ -407,7 +443,7 @@ impl Network {
             }) as crate::ResponseReceiver
         });
         let mut resp = match r.mode {
-            Mode::Element => {
+            Mode::Element | Mode::DataWorkerModule(_) => {
                 if let Some(resource) = &mut req.resource {
                     combine(&mut resource.csp, policy);
                 }
@@ -676,6 +712,30 @@ mod tests {
         assert!(matches!(poll(&c),Event::Message{data,id,..} if data=="привет"&&id=="3"));
         drop(c);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn data_worker_module_requires_authorized_creator_and_anonymous_cors() {
+        let (asset, peer) = server(1, |_, headers, mut socket| {
+            assert!(headers.to_ascii_lowercase().contains("origin: null"));
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+        });
+        let creator = Url::parse("https://page.example/").unwrap();
+        let opaque = Url::parse("data:,").unwrap();
+        let (_, mut client) = pair(&creator, false);
+        let mut req = HttpRequest::subresource_get(asset, &opaque);
+        req.resource = Some(crate::ResourcePolicy::new(crate::ResourceKind::Script, None));
+        client.isolate_data_worker(&creator);
+        assert_eq!(client.send(req.clone()).unwrap_err(), DENIED);
+        req.resource.as_mut().unwrap().cors = Some(Credentials::Include);
+        assert_eq!(client.send(req.clone()).unwrap_err(), DENIED);
+        req.resource.as_mut().unwrap().cors = Some(Credentials::Omit);
+        let mut unauthorized = client.clone();
+        unauthorized.isolate_data_worker(&Url::parse("https://elsewhere.example/").unwrap());
+        assert_eq!(unauthorized.send(req.clone()).unwrap_err(), DENIED);
+        // The module response has no Access-Control-Allow-Origin.
+        assert!(client.send(req).is_err());
+        peer.join().unwrap();
     }
 
     #[test]

@@ -603,6 +603,7 @@ pub enum ObjectKind {
     MutationObserver(ObjId),
     PerformanceEntry(&'static str),
     PerformanceObserver(Box<crate::performance::Listener>),
+    Profiler(Rc<crate::profiler::Session>),
     PerformanceList(Vec<crate::performance::Entry>),
     LayoutObserver(Box<crate::observers::Observer>),
     IntersectionObserverEntry(Box<crate::observers::IntersectionEntryData>),

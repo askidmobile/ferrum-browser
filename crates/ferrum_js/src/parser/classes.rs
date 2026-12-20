@@ -269,6 +269,7 @@ impl Parser<'_> {
             } else {
                 Home::Method
             };
+            let params_start = self.current_start();
             let params = self.parameters(is_async, is_generator, false)?;
             Self::accessor_params(kind, &params)?;
             let body = self.function_body(&params, false, is_async, is_generator, false)?;
@@ -289,7 +290,7 @@ impl Parser<'_> {
                     ClassConstructor::Base
                 }),
                 strict: true,
-                source: self.function_source(start),
+                source: self.function_source(start, params_start),
                 name: fn_name,
                 params,
                 body,
@@ -320,7 +321,7 @@ impl Parser<'_> {
         let used = self.private_refs.split_off(first_use);
         self.private_refs
             .extend(used.into_iter().filter(|n| !private.contains_key(n)));
-        let mut source = self.function_source(class_start);
+        let mut source = self.function_source(class_start, class_start);
         if let Some(span) = &mut source {
             let ctor = constructor.as_ref().and_then(|c| c.source.as_ref());
             span.needs_arguments = ctor.is_some_and(|s| s.needs_arguments);

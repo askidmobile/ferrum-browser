@@ -297,8 +297,8 @@ enum PendingScript {
 }
 
 enum ReadyScript {
-    PreParsed(Result<ferrum_js::PreParsedScript, String>),
-    Source { code: String, url: String },
+    PreParsed(Result<ferrum_js::PreParsedScript, String>, bool),
+    Source { code: String, url: String, muted: bool },
     Failed(Option<String>),
 }
 
@@ -912,6 +912,7 @@ pub struct Tab {
     pub http_version: Option<ferrum_net::HttpVersion>,
     pub csp: Option<CspPolicy>,
     cross_origin_isolated: bool,
+    js_profiling_allowed: bool,
     pub loaded_from_cache: bool,
 
     pub history: Vec<Url>,
@@ -1355,6 +1356,7 @@ impl Tab {
             http_version: None,
             csp: None,
             cross_origin_isolated: false,
+            js_profiling_allowed: false,
             loaded_from_cache: false,
             history: Vec::new(),
             history_idx: 0,
@@ -2645,6 +2647,7 @@ impl Tab {
         self.http_version = None;
         self.csp = None;
         self.cross_origin_isolated = false;
+        self.js_profiling_allowed = false;
         self.allow_fullscreen = true;
         self.permissions_policy = Default::default();
         req.referrer_policy.get_or_insert(self.http.referrer_policy);
@@ -3920,6 +3923,7 @@ impl Tab {
         }
         let opaque_frame = self.frames.context.as_ref().is_some_and(|ctx| ctx.opaque)
             || self.popup_sandbox.is_some_and(|sb| !sb.allow_same_origin);
+        rt.set_js_profiling_allowed(self.js_profiling_allowed && !opaque_frame);
         if self.frames.context.is_none() {
             if let Some(sb) = self.popup_sandbox {
                 if !sb.allow_forms {
@@ -4649,6 +4653,7 @@ impl Tab {
                     self.cross_origin_isolated = self.frames.context.is_none()
                         && resp.requests_isolated_group()
                         && policy.allows_self("cross-origin-isolated", &doc_origin);
+                    self.js_profiling_allowed = resp.allows_js_profiling();
                     self.permissions_policy = policy;
                     self.http.referrer_policy = resp.header("referrer-policy")
                         .and_then(ferrum_net::ReferrerPolicy::parse)
@@ -4889,10 +4894,11 @@ impl Tab {
                             self.finish_net_log_ok(msg.req_id, &msg.req_method, &resp);
                             if Self::script_response_allowed(&resp) {
                                 match pre_parsed {
-                                    Some(parsed) => ReadyScript::PreParsed(parsed),
+                                    Some(parsed) => ReadyScript::PreParsed(parsed, resp.origin_tainted),
                                     None => ReadyScript::Source {
                                         code: resp.text(),
                                         url: resp.final_url.to_string(),
+                                        muted: resp.origin_tainted,
                                     },
                                 }
                             } else {
@@ -8044,9 +8050,9 @@ impl Tab {
             return;
         };
         match ready {
-            ReadyScript::PreParsed(parsed) => {
+            ReadyScript::PreParsed(parsed, muted) => {
                 let saved_cs = js.push_current_script(Some(nid));
-                let _ = js.eval_pre_parsed_result(parsed);
+                let _ = js.eval_external_script(parsed, muted);
                 js.pop_current_script(saved_cs);
                 js.clear_write_cursor(nid);
                 if !ferrum_js::Interrupt::requested() {
@@ -8061,9 +8067,10 @@ impl Tab {
                     );
                 }
             }
-            ReadyScript::Source { code, url } => {
+            ReadyScript::Source { code, url, muted } => {
                 let saved_cs = js.push_current_script(Some(nid));
-                let _ = js.eval_script_with_url(&code, Some(&url));
+                let parsed = ferrum_js::pre_parse_script_with_url(&code, Some(&url));
+                let _ = js.eval_external_script(parsed, muted);
                 js.pop_current_script(saved_cs);
                 js.clear_write_cursor(nid);
                 if !ferrum_js::Interrupt::requested() {

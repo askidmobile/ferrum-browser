@@ -649,9 +649,16 @@ impl JsRuntime {
             .merge(ImportMap { imports, scopes });
     }
     fn parse_module(&mut self, id: usize, text: &str) -> Result<(), JsVal> {
+        self.parse_module_at(id, text, (1, 1))
+    }
+
+    fn parse_module_at(&mut self, id: usize, text: &str, position: (u32, u32)) -> Result<(), JsVal> {
         self.module_bytes(text.len())?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let (program, data) = self.read_module_source(id, text)?;
+        if let Some(origin) = &program.origin {
+            self.bind_profile_source(origin, position.0, position.1);
+        }
         self.create_record(id, program, data, None)
     }
 
@@ -1020,8 +1027,11 @@ impl JsRuntime {
                 return false;
             }
         };
-        if inline && let Err(e) = self.parse_module(id, code) {
-            self.modules.entries[id].error = Some(e);
+        if inline {
+            let position = self.doc.script_positions.get(&nid).copied().unwrap_or((1, 1));
+            if let Err(e) = self.parse_module_at(id, code, position) {
+                self.modules.entries[id].error = Some(e);
+            }
         }
         if defer {
             self.modules.deferred.insert(nid, id);

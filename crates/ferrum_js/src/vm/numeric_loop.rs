@@ -645,6 +645,7 @@ impl Plan<'_> {
                 }
             });
             let done = ctx.iters_done as usize;
+            crate::profiler::sample(rt);
             if done > 0 {
                 rt.step_budget = rt.step_budget.saturating_sub(done * cost);
                 total_iters = total_iters.saturating_add(done as u32);
@@ -785,6 +786,9 @@ impl JsRuntime {
         } else {
             let mut iters = 0u32;
             let (finished, interrupted) = loop {
+                if iters & 1023 == 0 {
+                    crate::profiler::sample(self);
+                }
                 if iters & 255 == 0 && crate::interrupt::requested() {
                     break (false, true);
                 }
