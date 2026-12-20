@@ -20,6 +20,7 @@ pub(super) struct Init {
     pub databases: crate::indexed::broker::Profile,
     pub database_partition: Option<String>,
     pub isolated: bool,
+    pub profiling: bool,
     pub languages: Vec<String>,
     pub source: String,
     pub transfer_id: u64,
@@ -95,6 +96,7 @@ impl Init {
             || !matches!(rt.base_url.scheme.as_str(), "http" | "https")
             || target.includes_credentials()
             || !(rt.base_url.same_origin(&target)
+                || target.scheme == "data"
                 || (target.scheme == "blob" && target.web_origin() == rt.base_url.web_origin()))
         {
             return Err(throw_dom_exception(rt, 18, "SecurityError"));
@@ -119,7 +121,7 @@ impl Init {
             }
         }
         let started_at = Instant::now();
-        let transfer_id = if target.scheme == "blob" || failure.is_some() {
+        let transfer_id = if matches!(target.scheme.as_str(), "blob" | "data") || failure.is_some() {
             0
         } else {
             next_net_request_id()
@@ -141,6 +143,7 @@ impl Init {
                 .clone()
                 .unwrap_or_else(|| rt.base_url.origin()),
             isolated: rt.workers.isolated,
+            profiling: rt.timeline.profilers.allowed,
             languages: rt.languages.clone(),
             source: text,
             transfer_id,
@@ -150,7 +153,7 @@ impl Init {
     }
     pub fn load(mut self) -> Result<(Self, Option<Transfer>), (String, Option<Transfer>)> {
         if let Some(error) = self.failure.take() {
-            let t = (self.url.scheme != "blob").then(|| {
+            let t = (!matches!(self.url.scheme.as_str(), "blob" | "data")).then(|| {
                 let req = HttpRequest::subresource_get(self.url.clone(), &self.origin);
                 Transfer::with_kind(&req, TransferKind::Worker, self.started_at)
                     .finish(&Err(error.clone()), self.started_at)
@@ -159,6 +162,19 @@ impl Init {
         }
         if self.url.scheme == "blob" {
             self.origin = Url::parse(&self.origin.origin()).map_err(|e| (e.to_string(), None))?;
+            return Ok((self, None));
+        }
+        if self.url.scheme == "data" {
+            // Local decoding only, after worker-src. Preserve the creator's
+            // policies, but never its identity, storage or network credentials.
+            let response = self.http
+                .send(HttpRequest::get(self.url.clone()))
+                .map_err(|e| (e, None))?;
+            self.source = script(&response).map_err(|e| (e, None))?;
+            self.http.isolate_data_worker(&self.origin);
+            self.origin = Url::parse("data:,").map_err(|e| (e, None))?;
+            self.credentials = Credentials::Omit;
+            self.isolated = false;
             return Ok((self, None));
         }
         let mut request = HttpRequest::subresource_get(self.url.clone(), &self.origin);
@@ -215,6 +231,7 @@ impl Init {
                 return Err((e, Some(finished)));
             }
         };
+        self.profiling = response.allows_js_profiling();
         self.policy = response.csp;
         self.origin = response.final_url.clone();
         self.url = response.final_url;
@@ -286,6 +303,9 @@ pub(super) fn import_scripts(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Re
         let (code, origin) =
             crate::parser::parse_script_with_origin(&text, Some(&imported_url))
                 .map_err(|e| rt.throw_str(crate::parser::format_compile_error(&e).into_owned()))?;
+        if !response.origin_tainted {
+            rt.bind_profile_source(&origin, 1, 1);
+        }
         rt.eval_parsed_with_origin(&code, Some(origin), rt.step_budget)?;
     }
     Ok(JsVal::Undefined)

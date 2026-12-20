@@ -202,6 +202,7 @@ fn interface(rt: &mut JsRuntime, name: &'static str, parent: ObjId) -> ObjId {
 pub(crate) fn event_target(rt: &mut JsRuntime) -> ObjId {
     let target = interface(rt, "EventTarget", rt.object_proto);
     crate::events::methods(rt, target);
+    crate::profiler::install(rt, target);
     if let Some(&perf) = rt.dom_interfaces.get("Performance") {
         rt.heap[perf.0].proto = Some(target);
         if let Some(JsVal::Object(perf_ctor)) =

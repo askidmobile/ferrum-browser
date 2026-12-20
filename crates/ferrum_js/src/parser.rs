@@ -215,7 +215,7 @@ pub(crate) fn dynamic_function(
             constructor: None,
             implicit: false,
             strict,
-            source: p.function_source(0),
+            source: p.function_source(0, 0),
             name: None,
             params,
             body,
@@ -437,7 +437,7 @@ impl<'src> Parser<'src> {
         self.stream.replace_current_regex(first, rest)
     }
 
-    fn function_source(&mut self, from: u32) -> Option<FunctionSource> {
+    fn function_source(&mut self, from: u32, params_start: u32) -> Option<FunctionSource> {
         let to = self.stream.prev_end();
         if to < from {
             return None;
@@ -451,6 +451,7 @@ impl<'src> Parser<'src> {
         let origin = self.script_origin();
         Some(FunctionSource {
             origin,
+            params_start,
             start: from,
             end: to,
             needs_arguments,
@@ -1518,6 +1519,7 @@ impl<'src> Parser<'src> {
             return Err("SyntaxError: reserved word function name".into());
         }
         let prior = std::mem::replace(&mut self.home, Home::None);
+        let params_start = self.current_start();
         let params = self.parameters(is_async, is_generator, false)?;
         let strict = self.strict || self.use_strict(1);
         if strict && name.as_deref().is_some_and(|n| matches!(n, "eval" | "arguments" | "yield")) {
@@ -1533,7 +1535,7 @@ impl<'src> Parser<'src> {
             constructor: None,
             implicit: false,
             strict,
-            source: self.function_source(start),
+            source: self.function_source(start, params_start),
             name,
             params,
             body,
@@ -1707,7 +1709,7 @@ impl<'src> Parser<'src> {
             constructor: None,
             implicit: false,
             strict,
-            source: self.function_source(start),
+            source: self.function_source(start, start),
             name: None,
             params,
             body,
@@ -2748,6 +2750,7 @@ impl<'src> Parser<'src> {
 
             if self.peek() == &LexTok::LParen {
                 let prior = std::mem::replace(&mut self.home, Home::Method);
+                let params_start = self.current_start();
                 let params = self.parameters(is_async, is_generator, false)?;
                 Self::accessor_params(kind, &params)?;
                 let strict = self.strict || self.use_strict(1);
@@ -2761,7 +2764,7 @@ impl<'src> Parser<'src> {
                     constructor: None,
                     implicit: false,
                     strict,
-                    source: self.function_source(start),
+                    source: self.function_source(start, params_start),
                     name: match &key {
                         PropKey::Static(name) => Some(name.clone()),
                         _ => None,

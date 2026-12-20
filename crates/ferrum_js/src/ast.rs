@@ -290,6 +290,9 @@ struct LineTable {
 pub struct ScriptOrigin {
     pub text: Arc<str>,
     pub url: std::sync::OnceLock<Arc<str>>,
+    /// Set only on evaluation of a readable script. The debugger's sourceURL
+    /// pragma must never determine profiler visibility or resource identity.
+    pub(crate) profile: std::sync::OnceLock<crate::profiler::Source>,
     pragma: std::sync::OnceLock<Arc<str>>,
     pub url_parent: Option<Arc<ScriptOrigin>>,
     parent_byte_offset: u32,
@@ -306,6 +309,7 @@ impl ScriptOrigin {
         Arc::new(Self {
             text,
             url: url_lock,
+            profile: std::sync::OnceLock::new(),
             pragma: std::sync::OnceLock::new(),
             url_parent: None,
             parent_byte_offset: 0,
@@ -322,6 +326,7 @@ impl ScriptOrigin {
         Arc::new(Self {
             text,
             url: std::sync::OnceLock::new(),
+            profile: std::sync::OnceLock::new(),
             pragma: std::sync::OnceLock::new(),
             url_parent: Some(parent),
             parent_byte_offset,
@@ -464,6 +469,7 @@ pub struct FunctionSource {
     pub needs_arguments: bool,
     pub needs_target: bool,
     pub may_eval: bool,
+    pub params_start: u32,
     pub start: u32,
     pub end: u32,
 }

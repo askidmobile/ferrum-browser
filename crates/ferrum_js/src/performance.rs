@@ -25,6 +25,7 @@ pub struct Listener {
     single: Option<bool>,
 }
 pub(crate) struct Timeline {
+    pub(crate) profilers: crate::profiler::Registry,
     queued: bool,
     listeners: Vec<ObjId>,
     entries: Vec<Entry>,
@@ -40,6 +41,7 @@ pub(crate) struct Timeline {
 impl Default for Timeline {
     fn default() -> Self {
         Self {
+            profilers: Default::default(),
             queued: false,
             listeners: Vec::new(),
             entries: Vec::new(),
@@ -78,9 +80,10 @@ impl Timeline {
             .chain(self.old_navigation)
             .chain(self.navigation)
             .chain(self.performance)
+            .chain(self.profilers.events.iter().copied())
     }
     pub fn busy(&self) -> bool {
-        self.queued
+        self.queued || self.profilers.busy()
     }
     pub(crate) fn is_platform_object(&self, id: ObjId) -> bool {
         Some(id) == self.performance || Some(id) == self.timing || Some(id) == self.old_navigation
@@ -412,10 +415,10 @@ fn observe(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsV
     Ok(JsVal::Undefined)
 }
 fn tick_current(rt: &mut JsRuntime) -> bool {
+    let mut ran = crate::profiler::tick(rt);
     if !std::mem::take(&mut rt.timeline.queued) {
-        return false;
+        return ran;
     }
-    let mut ran = false;
     for id in rt.timeline.listeners.clone() {
         let ObjectKind::PerformanceObserver(obs) = &mut rt.heap[id.0].kind else {
             continue;

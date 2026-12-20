@@ -103,6 +103,9 @@ impl JsRuntime {
                 let program = parser::parse_with_url(text, Some(&module_url)).map_err(|msg| {
                     self.throw_str(crate::parser::format_compile_error(&msg).into_owned())
                 })?;
+                if let Some(origin) = &program.origin {
+                    self.bind_profile_source(origin, 1, 1);
+                }
                 return Ok((program, None));
             }
             ModuleType::Json => json_parse_str(self, text)?,

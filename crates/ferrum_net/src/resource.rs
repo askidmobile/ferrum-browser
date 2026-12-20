@@ -56,7 +56,10 @@ impl ResourcePolicy {
         {
             return Err("SecurityError: invalid worker origin".into());
         }
-        if mixed_content(origin, target) {
+        if mixed_content(origin, target)
+            || (origin.scheme == "data" && self.kind == ResourceKind::Script
+                && target.scheme == "http" && !target.is_loopback())
+        {
             return Err("SecurityError: Insecure subresource".into());
         }
         if self.cors.is_none()

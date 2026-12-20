@@ -29,6 +29,7 @@ fn main() {
     run!(windows_child_processes_are_distinct_and_reload_after_exit);
     run!(closing_tabs_during_startup_and_shutdown_releases_renderers);
     run!(worker_in_document_sandbox_and_isolation_headers_reset_on_navigation);
+    run!(data_worker_module_keeps_opaque_origin_and_creator_profiling_policy);
     run!(form_redirect_and_history_use_separate_processes_and_preserve_document_state);
     run!(window_and_second_tab_progress_while_first_script_is_running);
     run!(navigation_interrupts_a_script_and_prevents_old_status_or_pixels);
@@ -208,6 +209,38 @@ fn worker_in_document_sandbox_and_isolation_headers_reset_on_navigation() {
         d.navigate(&format!("{base}/{path}"));
         d.until(|a| a.cur_tab().title == format!("/{path}-undefined") && !a.cur_tab().is_loading());
     }
+    srv.join().unwrap();
+}
+
+#[cfg(windows)]
+fn data_worker_module_keeps_opaque_origin_and_creator_profiling_policy() {
+    let (base, srv) = common::server(3, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return common::response("204 No Content", "Cache-Control: no-store\r\n", "");
+        }
+        if req.starts_with("GET /module.js ") {
+            let headers = req.to_ascii_lowercase();
+            assert!(headers.contains("\r\norigin: null\r\n"), "{req}");
+            assert!(!headers.contains("\r\ncookie:"));
+            return common::response(
+                "200 OK",
+                "Content-Type: text/javascript\r\nAccess-Control-Allow-Origin: *\r\nDocument-Policy: js-profiling=?0\r\n",
+                "export function check(){const p=new Profiler({sampleInterval:1,maxBufferSize:1}); return p.stop().then(()=>origin+'-'+p.stopped)}",
+            );
+        }
+        common::response(
+            "200 OK",
+            "Content-Type: text/html\r\nDocument-Policy: js-profiling\r\nSet-Cookie: parent=1\r\n",
+            r#"<!doctype html><title>starting</title><script>
+                const code = "import {check} from '" + location.origin + "/module.js'; postMessage(await check());";
+                const w = new Worker('data:text/javascript,' + encodeURIComponent(code), {type:'module'});
+                w.onmessage=e=>document.title=e.data;
+                w.onerror=e=>document.title='error '+e.message;
+            </script>"#,
+        )
+    });
+    let mut d = Desktop::open(&format!("{base}/test"));
+    d.until(|a| a.cur_tab().title == "null-true" && !a.cur_tab().is_loading());
     srv.join().unwrap();
 }
 

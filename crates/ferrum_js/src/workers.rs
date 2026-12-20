@@ -605,11 +605,16 @@ fn run(init: loader::Init, scope: Scope) {
         rt.set_languages(langs);
     }
     rt.csp = loaded.policy;
-    rt.connect_channels(&loaded.bus, &loaded.partition);
-    // The worker gets the creator's storage key, including the top-level site.
-    // In an isolated renderer the host independently authorizes that origin.
-    rt.indexed.profile = loaded.databases;
-    rt.indexed.partition = loaded.database_partition;
+    rt.set_js_profiling_allowed(loaded.profiling);
+    if loaded.url.scheme == "data" {
+        rt.frames.opaque = true;
+    } else {
+        rt.connect_channels(&loaded.bus, &loaded.partition);
+        // The worker gets the creator's storage key, including the top-level site.
+        // In an isolated renderer the host independently authorizes that origin.
+        rt.indexed.profile = loaded.databases;
+        rt.indexed.partition = loaded.database_partition;
+    }
     rt.document_base_url = loaded.url;
     install_scope(&mut rt, loaded.name);
     let mut last_net_gen = 0u64;

@@ -30,6 +30,7 @@ mod visibility;
 mod mutations;
 mod observers;
 mod performance;
+mod profiler;
 pub mod frames;
 pub mod popup;
 pub use popup::{

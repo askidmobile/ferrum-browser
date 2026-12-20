@@ -684,6 +684,8 @@ pub struct Document {
     pub doc_meta: HashMap<NodeId, DocNodeMeta>,
     pub cdata_nodes: std::collections::HashSet<NodeId>,
     pub pi_targets: HashMap<NodeId, String>,
+    /// One-based line and UTF-16 column immediately after a script start tag.
+    pub script_positions: HashMap<NodeId, (u32, u32)>,
 }
 
 impl Default for Document {
@@ -726,6 +728,7 @@ impl Document {
             doc_meta: HashMap::new(),
             cdata_nodes: Default::default(),
             pi_targets: HashMap::new(),
+            script_positions: HashMap::new(),
         }
     }
 
