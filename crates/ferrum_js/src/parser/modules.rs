@@ -247,6 +247,37 @@ impl Parser<'_> {
         }
         Ok(())
     }
+    fn module_class(
+        &mut self,
+        m: &mut Module,
+        (name, expr): (Option<String>, JsExpr),
+        exported: bool,
+        default: bool,
+    ) -> Result<(), String> {
+        let local = if let Some(name) = name {
+            self.charge_ast(std::mem::size_of::<ClassDeclStmt>())?;
+            m.declare(
+                JsStmt::ClassDecl(Box::new(ClassDeclStmt { name: name.clone(), expr })),
+                exported && !default,
+            );
+            name
+        } else {
+            let name = "*default*".to_string();
+            m.declare(
+                JsStmt::VarDecl {
+                    kind: VarKind::Let,
+                    decls: vec![(BindingPattern::Ident(name.clone()), Some(expr))],
+                },
+                false,
+            );
+            name
+        };
+        if default {
+            m.exports.push(Export { name: "default".into(), from: None, local: Some(local) });
+        }
+        Ok(())
+    }
+
     fn export_decl(&mut self, m: &mut Module) -> Result<(), String> {
         if self.module_keyword(Keyword::Default) {
             let asynchronous = self.plain_keyword(Keyword::Async)
@@ -260,29 +291,9 @@ impl Parser<'_> {
                 let name = f.name.get_or_insert_with(|| "*default*".to_owned()).clone();
                 m.declare(JsStmt::FuncDecl(Arc::new(f)), false);
                 name
-            } else if self.plain_keyword(Keyword::Class) {
-                let (name, expr) = self.parse_class(false)?;
-                if let Some(name) = name {
-                    self.charge_ast(std::mem::size_of::<ClassDeclStmt>())?;
-                    m.declare(
-                        JsStmt::ClassDecl(Box::new(ClassDeclStmt {
-                            name: name.clone(),
-                            expr,
-                        })),
-                        false,
-                    );
-                    name
-                } else {
-                    let name = "*default*".to_string();
-                    m.declare(
-                        JsStmt::VarDecl {
-                            kind: VarKind::Let,
-                            decls: vec![(BindingPattern::Ident(name.clone()), Some(expr))],
-                        },
-                        false,
-                    );
-                    name
-                }
+            } else if self.plain_keyword(Keyword::Class) || self.peek() == &LexTok::At {
+                let class = self.parse_class(false)?;
+                return self.module_class(m, class, true, true);
             } else {
                 let value = self.parse_assign_expr()?;
                 self.consume_semicolon_asi()?;
@@ -359,6 +370,14 @@ impl Parser<'_> {
                 self.import_decl(&mut m)?;
             } else if self.module_keyword(Keyword::Export) {
                 self.export_decl(&mut m)?;
+            } else if self.peek() == &LexTok::At {
+                let start = self.current_start();
+                let decorators = self.decorators()?;
+                let exported = self.module_keyword(Keyword::Export);
+                let default = exported && self.module_keyword(Keyword::Default);
+                let start = if exported { self.current_start() } else { start };
+                let class = self.class_after_decorators(!default, start, decorators)?;
+                self.module_class(&mut m, class, exported, default)?;
             } else {
                 let stmt = self.parse_stmt(None)?;
                 m.declare(stmt, false);

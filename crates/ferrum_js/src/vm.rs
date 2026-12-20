@@ -2583,7 +2583,9 @@ impl JsRuntime {
                             mark_obj(id,&mut obj_marked,&mut obj_work);
                         }
                     }
-                    ObjectKind::Arguments { owner: Some(env), .. } => mark_env(*env, &mut env_marked, &mut env_work),
+                    ObjectKind::ClassScope(env) | ObjectKind::Arguments { owner: Some(env), .. } => {
+                        mark_env(*env, &mut env_marked, &mut env_work)
+                    }
                     ObjectKind::Generator(state)=>state.trace(|id|mark_obj(id,&mut obj_marked,&mut obj_work)),
                     ObjectKind::PerformanceObserver(o) => {
                         mark_obj(o.callback,&mut obj_marked,&mut obj_work);

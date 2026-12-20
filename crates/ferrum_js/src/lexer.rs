@@ -43,6 +43,7 @@ pub enum JsTok {
     RBracket,
     Semi,
     Comma,
+    At,
     Dot,
     DotDotDot,
     QuestionDot,
@@ -158,6 +159,7 @@ pub(crate) enum LexTok {
     RBracket,
     Semi,
     Comma,
+    At,
     Dot,
     DotDotDot,
     QuestionDot,
@@ -321,6 +323,7 @@ impl LexToken {
             LexTok::Semi => JsTok::Semi,
             LexTok::Comma => JsTok::Comma,
             LexTok::Dot => JsTok::Dot,
+            LexTok::At => JsTok::At,
             LexTok::DotDotDot => JsTok::DotDotDot,
             LexTok::QuestionDot => JsTok::QuestionDot,
             LexTok::Question => JsTok::Question,
@@ -544,6 +547,7 @@ fn prev_kind_of(tok: &LexTok) -> PrevKind {
         LexTok::Dot | LexTok::QuestionDot => PrevKind::DotOrQDot,
         LexTok::PlusPlus | LexTok::MinusMinus => PrevKind::IncDec,
         LexTok::LBracket
+        | LexTok::At
         | LexTok::Comma
         | LexTok::DotDotDot
         | LexTok::Question
@@ -1114,6 +1118,7 @@ impl<'src> Lexer<'src> {
                 b';' => LexTok::Semi,
                 b',' => LexTok::Comma,
                 b'.' => LexTok::Dot,
+                b'@' => LexTok::At,
                 b'?' => LexTok::Question,
                 b':' => LexTok::Colon,
                 b'+' => LexTok::Plus,

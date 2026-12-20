@@ -58,12 +58,67 @@ impl Parser<'_> {
         ))))
     }
 
+    /// Outside parentheses a decorator has a restricted grammar: an
+    /// identifier, optionally dotted (including private names), followed
+    /// by at most one argument list. A computed element may follow it.
+    pub(super) fn decorators(&mut self) -> Result<Vec<Decorator>, String> {
+        let mut list = Vec::new();
+        while self.eat(&LexTok::At) {
+            let expr = if self.peek() == &LexTok::LParen {
+                self.parse_primary_expr()?
+            } else {
+                let pos = self.node_pos(self.current_start());
+                let name = self.expect_ident()?;
+                if (self.bad_name(&name) && !matches!(name.as_str(), "eval" | "arguments"))
+                    || (name == "arguments" && self.home == Home::Initializer)
+                {
+                    return Err("SyntaxError: invalid decorator identifier".into());
+                }
+                let mut expr = JsExpr::Ident(IdentExpr::new(name, pos));
+                while self.eat(&LexTok::Dot) {
+                    let pos = self.node_pos(self.current_start());
+                    let prop = self.member_name(&expr)?;
+                    self.charge_ast(std::mem::size_of::<MemberExpr>() + 16)?;
+                    expr = JsExpr::Member(Box::new(MemberExpr {
+                        object: expr, prop, optional: false, pos, ic: MemberIc::new(),
+                    }));
+                }
+                if self.peek() == &LexTok::LParen {
+                    let pos = self.node_pos(self.current_start());
+                    let args = self.parse_call_args()?;
+                    self.charge_ast(std::mem::size_of::<CallExpr>() + 16)?;
+                    expr = JsExpr::Call(Box::new(CallExpr {
+                        callee: expr, args, optional: false, pos,
+                    }));
+                }
+                expr
+            };
+            self.push_ast(&mut list, Decorator { expr, receiver: None })?;
+        }
+        Ok(list)
+    }
+
     pub(super) fn parse_class(
         &mut self,
         require_name: bool,
     ) -> Result<(Option<String>, JsExpr), String> {
+        // Decorators on the class belong to the enclosing grammar context.
+        let start = self.current_start();
+        let decorators = self.decorators()?;
+        self.class_after_decorators(require_name, start, decorators)
+    }
+
+    pub(super) fn class_after_decorators(
+        &mut self,
+        require_name: bool,
+        start: u32,
+        decorators: Vec<Decorator>,
+    ) -> Result<(Option<String>, JsExpr), String> {
+        if !self.is_kw(Keyword::Class) {
+            return Err("SyntaxError: expected class after decorators".into());
+        }
         let outer = std::mem::replace(&mut self.strict, true);
-        let class = self.parse_class_inner(require_name);
+        let class = self.parse_class_inner(require_name, start, decorators);
         self.strict = outer;
         class
     }
@@ -136,8 +191,9 @@ impl Parser<'_> {
     fn parse_class_inner(
         &mut self,
         require_name: bool,
+        class_start: u32,
+        decorators: Vec<Decorator>,
     ) -> Result<(Option<String>, JsExpr), String> {
-        let class_start = self.current_start();
         self.bump();
         let name = if !self.is_kw(Keyword::Extends) && self.stream.current().is_ident_like() {
             let name = self.expect_ident()?;
@@ -179,10 +235,14 @@ impl Parser<'_> {
             if self.eat(&LexTok::Semi) {
                 continue;
             }
+            let decorators = self.decorators()?;
             let is_static = self.modifier(Keyword::Static);
             if is_static {
                 self.bump();
                 if self.peek() == &LexTok::LBrace {
+                    if !decorators.is_empty() {
+                        return Err("SyntaxError: cannot decorate a static block".into());
+                    }
                     let body = self.initializer(true, Self::parse_block)?;
                     self.validate_scope(&body, &[], false)?;
                     self.push_ast(&mut elements, ClassElement::StaticBlock(body))?;
@@ -222,6 +282,7 @@ impl Parser<'_> {
                 ctor = !is_static && k == "constructor";
                 if ctor
                     && (constructor.is_some()
+                        || !decorators.is_empty()
                         || is_generator
                         || is_async
                         || kind != MethodKind::Method)
@@ -255,6 +316,7 @@ impl Parser<'_> {
                 self.push_ast(
                     &mut elements,
                     ClassElement::Field {
+                        decorators,
                         auto,
                         key,
                         init,
@@ -310,6 +372,7 @@ impl Parser<'_> {
                 self.push_ast(
                     &mut elements,
                     ClassElement::Method {
+                        decorators,
                         key,
                         func,
                         is_static,
@@ -333,6 +396,8 @@ impl Parser<'_> {
         Ok((
             name.clone(),
             JsExpr::Class(Box::new(ClassExpr {
+                decorators,
+                suspended_scope: None,
                 source,
                 name,
                 super_class,

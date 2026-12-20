@@ -30,10 +30,13 @@ enum Op {
     Pattern(Box<pattern::Pattern>),
     Lexical(BindingPattern),
     Store(String, JsExpr),
+    StoreCallee(String, String, JsExpr),
     Pause(Pause, String, JsExpr),
     Jump(usize),
     Branch(Test, JsExpr, usize),
     PushScope,
+    PushClassScope(String, Option<String>),
+    BindPrivateNames(Vec<String>),
     BlockFunction(Arc<FunctionAst>),
     WithObject(JsExpr),
     PopScope,
@@ -94,6 +97,24 @@ impl Compiler {
     fn capture(&mut self, expr: JsExpr) -> JsExpr {
         let e = self.expr(expr);
         self.store(e)
+    }
+    fn capture_decorators(&mut self, decorators: &mut [Decorator]) {
+        for decorator in decorators {
+            let expr = std::mem::replace(&mut decorator.expr, JsExpr::Undefined);
+            if suspends(&expr) {
+                let (value, receiver) = self.reference(expr);
+                decorator.expr = self.store(value);
+                decorator.receiver = Some(receiver);
+            } else {
+                // Resolving an identifier through a with environment may
+                // produce a receiver. Save both parts in a single lookup.
+                let value = self.temp();
+                let receiver = self.temp();
+                self.emit(Op::StoreCallee(value.clone(), receiver.clone(), expr));
+                decorator.expr = JsExpr::Ident(value.into());
+                decorator.receiver = Some(JsExpr::Ident(receiver.into()));
+            }
+        }
     }
     fn args(&mut self, args: Vec<ArrayElem>) -> Vec<ArrayElem> {
         args.into_iter()
@@ -399,12 +420,26 @@ impl Compiler {
                 Array(self.args(items))
             }
             Class(class) => {
+                self.capture_decorators(&mut class.decorators);
+                // Class decorators use the outer scope. Heritage sees the
+                // uninitialized class name. Only elements see private names.
+                let key = self.temp();
+                self.emit(Op::PushClassScope(key.clone(), class.name.clone()));
+                class.suspended_scope = Some(key);
                 if let Some(base) = &mut class.super_class {
                     **base = self.capture(std::mem::replace(base.as_mut(), Undefined));
                 }
-                // Only computed names and the heritage run in the
-                // surrounding resumable context, not field initializers.
+                if !class.private_names.is_empty() {
+                    self.emit(Op::BindPrivateNames(std::mem::take(&mut class.private_names)));
+                }
+                // Decorators precede the corresponding computed key. Field
+                // initializers execute later, outside this continuation.
                 for e in &mut class.elements {
+                    if let ClassElement::Field { decorators, .. }
+                        | ClassElement::Method { decorators, .. } = e
+                    {
+                        self.capture_decorators(decorators);
+                    }
                     if let ClassElement::Field {
                         key: ClassKey::Computed(k),
                         ..
@@ -417,6 +452,7 @@ impl Compiler {
                         *k = self.capture(std::mem::replace(k, Undefined));
                     }
                 }
+                self.emit(Op::PopScope);
                 expr
             }
             Object(properties) => {
@@ -905,10 +941,16 @@ fn suspends(root: &JsExpr) -> bool {
                 stack.push(&tt.tag);
             }
             Class(class) => {
+                stack.extend(class.decorators.iter().map(|d| &d.expr));
                 if let Some(sc) = class.super_class.as_deref() {
                     stack.push(sc);
                 }
                 for e in &class.elements {
+                    if let ClassElement::Field { decorators, .. }
+                        | ClassElement::Method { decorators, .. } = e
+                    {
+                        stack.extend(decorators.iter().map(|d| &d.expr));
+                    }
                     if let ClassElement::Field {
                         key: ClassKey::Computed(k),
                         ..
@@ -1230,6 +1272,12 @@ impl Execution {
                 let val = rt.eval_expr(expr, self.env, &self.this)?;
                 rt.define_var(self.root, key, val, VarKind::Let);
             }
+            Op::StoreCallee(value_key, receiver_key, expr) => {
+                let (value, receiver) = rt.callee(expr, self.env, &self.this)?
+                    .unwrap_or((JsVal::Undefined, JsVal::Undefined));
+                rt.define_var(self.root, value_key, value, VarKind::Let);
+                rt.define_var(self.root, receiver_key, receiver, VarKind::Let);
+            }
             Op::Invoke(key, callee, receiver, args, pos) => {
                 let f = rt.eval_expr(callee, self.env, &self.this)?;
                 let value = rt.eval_expr(receiver, self.env, &self.this)?;
@@ -1282,6 +1330,13 @@ impl Execution {
                 self.env = rt.alloc_env(Some(self.env), false);
                 rt.retain_scope(self.env);
             }
+            Op::PushClassScope(key, name) => {
+                self.env = rt.class_scope(self.env, name.as_deref());
+                rt.retain_scope(self.env);
+                let saved = rt.alloc_obj(None, ObjectKind::ClassScope(self.env));
+                rt.define_var(self.root, key, JsVal::Object(saved), VarKind::Let);
+            }
+            Op::BindPrivateNames(names) => rt.bind_private_names(self.env, names),
             Op::PopScope => self.env = rt.envs[self.env.0].parent.unwrap_or(self.root),
             Op::Enter(handler) => self.frames.push(Frame {
                 env: self.env,

@@ -30,7 +30,7 @@ impl JsRuntime {
     // The pair is evaluated once, before arguments. Evaluation of a
     // reference (including super, a private method, or a with binding)
     // determines both the callee and its receiver.
-    fn callee(
+    pub(super) fn callee(
         &mut self,
         callee: &JsExpr,
         env: EnvId,
