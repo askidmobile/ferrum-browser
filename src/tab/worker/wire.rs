@@ -375,7 +375,7 @@ pub(super) struct Update {
     pub context: Option<ContextReply>,
     inspector: Option<Inspector>,
     pub opened: VecDeque<(ferrum_js::OpenTabRequest, bool)>,
-    pub popup_ops: VecDeque<ferrum_js::PopupOp>,
+    pub popup_ops: VecDeque<(u64, ferrum_js::PopupOp)>,
     pub ack: u64,
 }
 wire_fields!(Update {
@@ -431,7 +431,11 @@ impl Update {
                     .into_iter()
                     .map(|(_, req, focus)| (req, focus))
                     .collect(),
-                popup_ops: out.popup_ops.into_iter().map(|(_, op)| op).collect(),
+                popup_ops: out
+                    .popup_ops
+                    .into_iter()
+                    .map(|(_, seq, op)| (seq, op))
+                    .collect(),
                 ack: out.ack,
             },
             out.frame,
@@ -507,7 +511,7 @@ impl Update {
             popup_ops: self
                 .popup_ops
                 .into_iter()
-                .map(|op| (document_gen, op))
+                .map(|(seq, op)| (document_gen, seq, op))
                 .collect(),
             ack: self.ack,
         })
@@ -593,8 +597,14 @@ impl Output {
                 .into_iter()
                 .take(MAX_INPUT.saturating_sub(self.opened.len())),
         );
-        for (nav_gen, op) in other.popup_ops {
-            let _ = ferrum_js::enqueue_tagged_popup_op(&mut self.popup_ops, nav_gen, op, MAX_INPUT);
+        for (nav_gen, seq, op) in other.popup_ops {
+            let _ = ferrum_js::enqueue_tagged_popup_op(
+                &mut self.popup_ops,
+                nav_gen,
+                seq,
+                op,
+                MAX_INPUT,
+            );
         }
         self.ack = other.ack;
         (spare_frames, spare_video)

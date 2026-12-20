@@ -1974,10 +1974,11 @@ impl Tab {
                         self.pending_open_tabs.push_back((issuing_gen, req, focus));
                     }
                 }
-                for (_, op) in tab.take_popup_ops() {
+                for (_, seq, op) in tab.take_popup_ops() {
                     let _ = ferrum_js::enqueue_tagged_popup_op(
                         &mut self.pending_popup_ops,
                         issuing_gen,
+                        seq,
                         op,
                         64,
                     );
@@ -4185,6 +4186,7 @@ impl Tab {
                             navigate_if_reused: true,
                             creator_base_url: None,
                             creator_origin: None,
+                            seq: ferrum_js::alloc_popup_seq(),
                         });
                     }
                     if button == MouseButton::Left
@@ -4292,6 +4294,7 @@ impl Tab {
                                         navigate_if_reused: true,
                                         creator_base_url: None,
                                         creator_origin: None,
+                                        seq: ferrum_js::alloc_popup_seq(),
                                     });
                                 }
                             } else if target_str.eq_ignore_ascii_case("_blank") || is_named_target {
@@ -4333,6 +4336,7 @@ impl Tab {
                                             navigate_if_reused: true,
                                             creator_base_url: None,
                                             creator_origin: None,
+                                            seq: ferrum_js::alloc_popup_seq(),
                                         });
                                     }
                                 }

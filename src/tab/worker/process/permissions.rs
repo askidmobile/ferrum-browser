@@ -391,7 +391,7 @@ impl Permissions {
             true
         });
         update.opened.truncate(8);
-        update.popup_ops.retain_mut(|op| match op {
+        update.popup_ops.retain_mut(|(_, op)| match op {
             ferrum_js::PopupOp::Navigate(
                 _,
                 target,
@@ -446,7 +446,7 @@ impl Permissions {
             if let Some(pos) = update
                 .popup_ops
                 .iter()
-                .rposition(|op| !matches!(op, ferrum_js::PopupOp::Close(_)))
+                .rposition(|(_, op)| !matches!(op, ferrum_js::PopupOp::Close(_)))
             {
                 update.popup_ops.remove(pos);
             } else {
@@ -516,6 +516,7 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
     let mut out = Output::default();
     out.popup_ops.push_back((
         1,
+        1,
         PopupOp::PostMessage(
             1,
             None,
@@ -526,6 +527,7 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
     ));
     out.popup_ops.push_back((
         1,
+        2,
         PopupOp::PostMessage(
             2,
             None,
@@ -536,6 +538,7 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
     ));
     out.popup_ops.push_back((
         1,
+        3,
         PopupOp::PostMessage(
             3,
             None,
@@ -546,6 +549,7 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
     ));
     out.popup_ops.push_back((
         1,
+        4,
         PopupOp::ReplyMessage(
             1,
             1,
@@ -560,15 +564,15 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
     assert!(gate.validate(&mut packet, &network, &top_url));
     assert_eq!(packet.popup_ops.len(), 3);
     assert!(matches!(
-        &packet.popup_ops[0],
+        &packet.popup_ops[0].1,
         PopupOp::PostMessage(1, None, _, src, _) if src == "https://top.example"
     ));
     assert!(matches!(
-        &packet.popup_ops[1],
+        &packet.popup_ops[1].1,
         PopupOp::PostMessage(2, None, _, src, _) if src == "null"
     ));
     assert!(matches!(
-        &packet.popup_ops[2],
+        &packet.popup_ops[2].1,
         PopupOp::ReplyMessage(1, 1, 1, None, _, src, _) if src == "https://top.example"
     ));
 
@@ -578,6 +582,7 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
     let mut sb_gate = Permissions::with_sandbox(Some(opaque_sb));
     let mut sb_out = Output::default();
     sb_out.popup_ops.push_back((
+        1,
         1,
         PopupOp::PostMessage(
             10,
@@ -589,6 +594,7 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
     ));
     sb_out.popup_ops.push_back((
         1,
+        2,
         PopupOp::ReplyMessage(
             1,
             1,
@@ -603,11 +609,11 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
     assert!(sb_gate.validate(&mut sb_packet, &network, &top_url));
     assert_eq!(sb_packet.popup_ops.len(), 2);
     assert!(matches!(
-        &sb_packet.popup_ops[0],
+        &sb_packet.popup_ops[0].1,
         PopupOp::PostMessage(10, None, _, src, _) if src == "null"
     ));
     assert!(matches!(
-        &sb_packet.popup_ops[1],
+        &sb_packet.popup_ops[1].1,
         PopupOp::ReplyMessage(1, 1, 10, None, _, src, _) if src == "null"
     ));
 

@@ -1008,6 +1008,7 @@ pub(super) fn launch(
     http: HttpClient,
     profile: BrowserStorage,
     mut init: Init,
+    session_storage: ferrum_js::StorageNamespace,
 ) -> io::Result<()> {
     let Some(mut work) = pipe.work() else {
         return Ok(());
@@ -1026,7 +1027,7 @@ pub(super) fn launch(
     });
     let mut session = Session {
         profile,
-        storage: StorageBroker::default(),
+        storage: StorageBroker::with_session(session_storage),
         history: session::Ledger::default(),
         zoom: init.zoom,
         user_activated: init.user_activated,

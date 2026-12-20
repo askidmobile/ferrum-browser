@@ -12,6 +12,7 @@ pub(super) struct Entry {
     document: u64,
     state: Option<Rc<Snapshot>>,
     scroll: Option<(f32, f32)>,
+    blank_creator: Option<super::BlankCreator>,
 }
 impl Tab {
     #[cfg(windows)]
@@ -29,6 +30,7 @@ impl Tab {
             document: 0,
             state: None,
             scroll: None,
+            blank_creator: None,
         });
         self.history_idx = cursor;
         self.history[cursor] = self.url.clone();
@@ -63,6 +65,7 @@ impl Tab {
                 document,
                 state,
                 scroll,
+                blank_creator: None,
             };
             if i == self.history_idx {
                 self.restore_scroll = scroll;
@@ -120,7 +123,14 @@ impl Tab {
     }
     pub(super) fn navigation_entry(&mut self, url: &Url, push: bool, from_history: bool) {
         let same = self.history.get(self.history_idx) == Some(url);
+        let blank_creator = self.current_blank_creator();
         if from_history || (!push && same) {
+            if !from_history
+                && blank_creator.is_some()
+                && let Some(entry) = self.entries.get_mut(self.history_idx)
+            {
+                entry.blank_creator = blank_creator;
+            }
             self.restore_scroll = self.entries.get(self.history_idx).and_then(|e| e.scroll);
             return;
         }
@@ -128,6 +138,7 @@ impl Tab {
             document: self.nav_generation,
             state: None,
             scroll: None,
+            blank_creator,
         };
         self.restore_scroll = None;
         self.write_entry(url.clone(), entry, !push || same)
@@ -142,6 +153,7 @@ impl Tab {
                     document: self.nav_generation,
                     state: None,
                     scroll: None,
+                    blank_creator: None,
                 };
                 self.restore_scroll = None;
             }
@@ -176,10 +188,15 @@ impl Tab {
                 .entries
                 .get(self.history_idx)
                 .map_or(self.nav_generation, |e| e.document);
+            let blank_creator = self
+                .entries
+                .get(self.history_idx)
+                .and_then(|e| e.blank_creator.clone());
             let entry = Entry {
                 document,
                 state: change.state,
                 scroll: None,
+                blank_creator,
             };
             self.url = change.url.clone();
             self.write_entry(change.url, entry, change.replace);
@@ -275,10 +292,17 @@ impl Tab {
         }
         self.history_idx = idx;
         let target = self.history[idx].clone();
+        let blank_creator = self.entries[idx].blank_creator.clone();
         if same {
             self.restore_entry(target, true);
         } else {
-            self.send_navigation(HttpRequest::get(target), false, storage, true);
+            self.send_navigation_with_blank_creator(
+                HttpRequest::get(target),
+                false,
+                blank_creator,
+                storage,
+                true,
+            );
         }
         true
     }
@@ -289,12 +313,17 @@ impl Tab {
                 .entries
                 .get(self.history_idx)
                 .map_or(self.nav_generation, |e| e.document);
+            let blank_creator = self
+                .entries
+                .get(self.history_idx)
+                .and_then(|e| e.blank_creator.clone());
             self.write_entry(
                 url.clone(),
                 Entry {
                     document,
                     state: None,
                     scroll: None,
+                    blank_creator,
                 },
                 !push,
             );

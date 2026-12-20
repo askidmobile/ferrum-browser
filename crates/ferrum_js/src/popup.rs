@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const MAX_POPUP_MESSAGE_BYTES: usize = 512 * 1024;
 
 static NEXT_POPUP_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_POPUP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Allocates a non-zero monotonic popup identifier unique within this process
 /// across document reloads and navigations.
@@ -20,6 +21,18 @@ pub fn alloc_popup_id() -> u64 {
         let id = NEXT_POPUP_ID.fetch_add(1, Ordering::Relaxed);
         if id != 0 {
             return id;
+        }
+    }
+}
+
+/// Allocates a non-zero monotonic sequence number shared between `OpenTabRequest`
+/// and `PopupOp` entries so the host preserves exact JS execution ordering across
+/// queued open, close, navigate, and postMessage calls.
+pub fn alloc_popup_seq() -> u64 {
+    loop {
+        let seq = NEXT_POPUP_SEQ.fetch_add(1, Ordering::Relaxed);
+        if seq != 0 {
+            return seq;
         }
     }
 }
@@ -114,6 +127,9 @@ pub struct OpenTabRequest {
     /// Creator document's serialized effective web origin inherited by an unsandboxed
     /// `about:blank` popup (including when opened from another inherited-origin blank document).
     pub creator_origin: Option<String>,
+    /// Monotonic per-process sequence number shared with `PopupOp` to preserve exact
+    /// JS call order when opens and closes/ops are drained in the same batch.
+    pub seq: u64,
 }
 
 impl OpenTabRequest {
@@ -130,6 +146,7 @@ impl OpenTabRequest {
             navigate_if_reused: true,
             creator_base_url: None,
             creator_origin: None,
+            seq: 0,
         }
     }
 
@@ -152,7 +169,8 @@ wire_fields!(OpenTabRequest {
     allow_create,
     navigate_if_reused,
     creator_base_url,
-    creator_origin
+    creator_origin,
+    seq
 });
 
 /// Sender browsing-context identity carried with a host-routed popup `MessageEvent`.
@@ -220,70 +238,27 @@ impl PopupOp {
     }
 }
 
-/// Enqueues a host-routed `PopupOp` into a bounded queue, ensuring `Close`
+/// Enqueues a `(seq, PopupOp)` pair into a bounded queue, ensuring `Close`
 /// operations are never dropped behind queued non-`Close` operations.
 /// Returns `true` when the operation is retained in `queue`.
 pub fn enqueue_popup_op(
-    queue: &mut std::collections::VecDeque<PopupOp>,
-    op: PopupOp,
-    cap: usize,
-) -> bool {
-    if let PopupOp::Close(popup_id) = op {
-        if queue
-            .iter()
-            .any(|existing| matches!(existing, PopupOp::Close(id) if *id == popup_id))
-        {
-            return true;
-        }
-        if queue.len() >= cap {
-            let victim = queue
-                .iter()
-                .rposition(|existing| {
-                    !matches!(existing, PopupOp::Close(_)) && existing.popup_id() == Some(popup_id)
-                })
-                .or_else(|| {
-                    queue
-                        .iter()
-                        .rposition(|existing| !matches!(existing, PopupOp::Close(_)))
-                });
-            let Some(pos) = victim else {
-                return false;
-            };
-            queue.remove(pos);
-        }
-        queue.push_back(PopupOp::Close(popup_id));
-        return true;
-    }
-    if queue.len() < cap {
-        queue.push_back(op);
-        true
-    } else {
-        false
-    }
-}
-
-/// Enqueues a `(nav_generation, PopupOp)` pair into a bounded queue, preserving
-/// `Close` operations ahead of queued non-`Close` operations.
-pub fn enqueue_tagged_popup_op(
     queue: &mut std::collections::VecDeque<(u64, PopupOp)>,
-    nav_gen: u64,
+    seq: u64,
     op: PopupOp,
     cap: usize,
 ) -> bool {
     if let PopupOp::Close(popup_id) = op {
         if queue
             .iter()
-            .any(|(g, existing)| *g == nav_gen && matches!(existing, PopupOp::Close(id) if *id == popup_id))
+            .any(|(_, existing)| matches!(existing, PopupOp::Close(id) if *id == popup_id))
         {
             return true;
         }
         if queue.len() >= cap {
             let victim = queue
                 .iter()
-                .rposition(|(g, existing)| {
-                    *g == nav_gen
-                        && !matches!(existing, PopupOp::Close(_))
-                        && existing.popup_id() == Some(popup_id)
+                .rposition(|(_, existing)| {
+                    !matches!(existing, PopupOp::Close(_)) && existing.popup_id() == Some(popup_id)
                 })
                 .or_else(|| {
                     queue
@@ -295,11 +270,55 @@ pub fn enqueue_tagged_popup_op(
             };
             queue.remove(pos);
         }
-        queue.push_back((nav_gen, PopupOp::Close(popup_id)));
+        queue.push_back((seq, PopupOp::Close(popup_id)));
         return true;
     }
     if queue.len() < cap {
-        queue.push_back((nav_gen, op));
+        queue.push_back((seq, op));
+        true
+    } else {
+        false
+    }
+}
+
+/// Enqueues a `(nav_generation, seq, PopupOp)` tuple into a bounded queue, preserving
+/// `Close` operations ahead of queued non-`Close` operations.
+pub fn enqueue_tagged_popup_op(
+    queue: &mut std::collections::VecDeque<(u64, u64, PopupOp)>,
+    nav_gen: u64,
+    seq: u64,
+    op: PopupOp,
+    cap: usize,
+) -> bool {
+    if let PopupOp::Close(popup_id) = op {
+        if queue.iter().any(|(g, _, existing)| {
+            *g == nav_gen && matches!(existing, PopupOp::Close(id) if *id == popup_id)
+        }) {
+            return true;
+        }
+        if queue.len() >= cap {
+            let victim = queue
+                .iter()
+                .rposition(|(g, _, existing)| {
+                    *g == nav_gen
+                        && !matches!(existing, PopupOp::Close(_))
+                        && existing.popup_id() == Some(popup_id)
+                })
+                .or_else(|| {
+                    queue
+                        .iter()
+                        .rposition(|(_, _, existing)| !matches!(existing, PopupOp::Close(_)))
+                });
+            let Some(pos) = victim else {
+                return false;
+            };
+            queue.remove(pos);
+        }
+        queue.push_back((nav_gen, seq, PopupOp::Close(popup_id)));
+        return true;
+    }
+    if queue.len() < cap {
+        queue.push_back((nav_gen, seq, op));
         true
     } else {
         false

@@ -34,6 +34,7 @@ fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
 fn write_packet(out: &Mutex<impl Write>, packet: Packet) -> io::Result<()> {
     packet.send(&mut *lock(out))
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn start(
     pipe: Arc<Pipe>,
     tab: u32,
@@ -42,6 +43,7 @@ pub(super) fn start(
     store: BrowserStorage,
     view: View,
     popup: TabPopupInit,
+    session_storage: ferrum_js::StorageNamespace,
 ) {
     let js_allowed = store.settings.js_enabled
         && popup.sandbox.is_none_or(|sb| sb.allow_scripts);
@@ -58,7 +60,7 @@ pub(super) fn start(
         net_epoch_id: 0,
         net_clock_base_ms: 0,
     };
-    let result = host::launch(pipe.clone(), http, store, init);
+    let result = host::launch(pipe.clone(), http, store, init, session_storage);
     if let Err(error) = result {
         let mut state = pipe.lock();
         if !state.closed {

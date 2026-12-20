@@ -604,6 +604,26 @@ impl BrowserApp {
                     if !self.tabs[idx].matches_popup_key(key) {
                         if self.tabs[idx].popup_aliases.len() < 32 {
                             self.tabs[idx].popup_aliases.push(key);
+                            if !request.navigate_if_reused
+                                && let Some((target_url, target_origin)) =
+                                    self.tabs[idx].committed_popup_location()
+                                && let Some(caller) = self.tabs.iter_mut().find(|t| {
+                                    t.id == opener_key.0 && t.nav_generation == opener_key.1
+                                })
+                            {
+                                let same = target_origin != "null"
+                                    && caller.effective_origin() == target_origin;
+                                if same {
+                                    caller.notify_popup_navigated(
+                                        opener_key.1,
+                                        pid,
+                                        &target_url,
+                                        &target_origin,
+                                    );
+                                } else {
+                                    caller.notify_popup_navigated(opener_key.1, pid, "", "null");
+                                }
+                            }
                         } else if let Some(caller) = self
                             .tabs
                             .iter_mut()
@@ -681,6 +701,41 @@ impl BrowserApp {
             Some(bc) => (bc.base_url, bc.origin),
             None => (None, None),
         };
+        let opener_origin = if tab_opener.is_some() && sandbox.is_none_or(|sb| sb.allow_same_origin) {
+            req_creator_origin
+                .clone()
+                .filter(|o| !o.is_empty() && o != "null")
+                .or_else(|| {
+                    http_req
+                        .initiator_url
+                        .as_ref()
+                        .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+                        .map(Url::web_origin)
+                })
+                .or_else(|| {
+                    opener.and_then(|(oid, _)| {
+                        self.tabs
+                            .iter()
+                            .find(|t| t.id == oid)
+                            .map(Tab::effective_origin)
+                            .filter(|o| o != "null")
+                    })
+                })
+        } else {
+            None
+        };
+        let cloned_session = if tab_opener.is_some()
+            && sandbox.is_none_or(|sb| sb.allow_same_origin)
+        {
+            opener.and_then(|(oid, _)| {
+                self.tabs
+                    .iter()
+                    .find(|t| t.id == oid)
+                    .map(Tab::snapshot_session_storage)
+            })
+        } else {
+            None
+        };
         let popup_init = crate::tab::TabPopupInit {
             opener: tab_opener,
             window_name,
@@ -705,6 +760,7 @@ impl BrowserApp {
                 switch_to,
                 Arc::clone(&self.ui_wake),
                 popup_init,
+                cloned_session,
             )
         } else {
             Tab::new_with_request(
@@ -715,8 +771,10 @@ impl BrowserApp {
                 width,
                 vp.height,
                 popup_init,
+                cloned_session,
             )
         };
+        tab.opener_origin = opener_origin;
         if has_named_link {
             tab.named_opener = opener;
             if let Some((oid, _)) = opener {
@@ -736,6 +794,8 @@ impl BrowserApp {
 
     pub(crate) fn sync_popup_window_names(&mut self) {
         let mut notifications: Vec<(u32, u64, u64, String)> = Vec::new();
+        let mut loc_notifications: Vec<(u32, u64, u64, String, String, Option<String>, bool)> =
+            Vec::new();
         for tab in &mut self.tabs {
             let cur_name = tab.current_window_name();
             if cur_name != tab.last_reported_window_name {
@@ -747,6 +807,27 @@ impl BrowserApp {
                     notifications.push((oid, ogen, pid, new_name.clone()));
                 }
             }
+            let cur_loc = tab.committed_popup_location();
+            if let Some((ref url_str, ref origin_str)) = cur_loc
+                && cur_loc != tab.last_reported_popup_location
+            {
+                tab.last_reported_popup_location = cur_loc.clone();
+                let primary = tab.opener;
+                let opener_orig = tab.opener_origin.clone();
+                for key @ (oid, ogen, pid) in
+                    tab.opener.into_iter().chain(tab.popup_aliases.iter().copied())
+                {
+                    loc_notifications.push((
+                        oid,
+                        ogen,
+                        pid,
+                        url_str.clone(),
+                        origin_str.clone(),
+                        opener_orig.clone(),
+                        primary == Some(key),
+                    ));
+                }
+            }
         }
         for (oid, ogen, pid, new_name) in notifications {
             if let Some(opener) = self
@@ -755,6 +836,25 @@ impl BrowserApp {
                 .find(|t| t.id == oid && t.nav_generation == ogen)
             {
                 opener.notify_popup_renamed(ogen, pid, &new_name);
+            }
+        }
+        for (oid, ogen, pid, url_str, origin_str, primary_opener_orig, is_primary) in
+            loc_notifications
+        {
+            if let Some(opener) = self
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == oid && t.nav_generation == ogen)
+            {
+                let same_origin = origin_str != "null"
+                    && (opener.effective_origin() == origin_str
+                        || (is_primary
+                            && primary_opener_orig.as_deref() == Some(origin_str.as_str())));
+                if same_origin {
+                    opener.notify_popup_navigated(ogen, pid, &url_str, &origin_str);
+                } else {
+                    opener.notify_popup_navigated(ogen, pid, "", "null");
+                }
             }
         }
         let snapshot: Vec<(u32, u64, Option<ferrum_js::PopupSandbox>, Option<String>)> = self
@@ -796,27 +896,49 @@ impl BrowserApp {
     fn apply_popup_batch(
         &mut self,
         new_tabs: Vec<((u32, u64), ferrum_js::OpenTabRequest, bool)>,
-        popup_ops: Vec<((u32, u64), ferrum_js::PopupOp)>,
+        popup_ops: Vec<((u32, u64), u64, ferrum_js::PopupOp)>,
     ) {
-        let created_ids: std::collections::HashSet<u64> = new_tabs
-            .iter()
-            .filter_map(|(_, req, _)| req.popup_id)
-            .collect();
-        let mut deferred_ops = Vec::with_capacity(popup_ops.len());
-        for ((opener_id, opener_nav_gen), op) in popup_ops {
-            if let ferrum_js::PopupOp::Close(pid) = op
-                && !created_ids.contains(&pid)
-            {
-                self.apply_popup_op(opener_id, opener_nav_gen, op);
-            } else {
-                deferred_ops.push(((opener_id, opener_nav_gen), op));
-            }
+        enum BatchAction {
+            Open((u32, u64), ferrum_js::OpenTabRequest, bool),
+            Op((u32, u64), ferrum_js::PopupOp),
         }
+        let mut tab_order: Vec<u32> = Vec::new();
+        let mut entries: Vec<(usize, u64, usize, BatchAction)> =
+            Vec::with_capacity(new_tabs.len() + popup_ops.len());
+        let mut order_idx = 0usize;
         for (opener_key, req, active) in new_tabs {
-            self.open_new_tab_request(req, active, Some(opener_key));
+            let tab_pos = match tab_order.iter().position(|&id| id == opener_key.0) {
+                Some(p) => p,
+                None => {
+                    tab_order.push(opener_key.0);
+                    tab_order.len() - 1
+                }
+            };
+            let seq = req.seq;
+            entries.push((tab_pos, seq, order_idx, BatchAction::Open(opener_key, req, active)));
+            order_idx += 1;
         }
-        for ((opener_id, opener_nav_gen), op) in deferred_ops {
-            self.apply_popup_op(opener_id, opener_nav_gen, op);
+        for (opener_key, seq, op) in popup_ops {
+            let tab_pos = match tab_order.iter().position(|&id| id == opener_key.0) {
+                Some(p) => p,
+                None => {
+                    tab_order.push(opener_key.0);
+                    tab_order.len() - 1
+                }
+            };
+            entries.push((tab_pos, seq, order_idx, BatchAction::Op(opener_key, op)));
+            order_idx += 1;
+        }
+        entries.sort_by_key(|(tab_pos, seq, idx, _)| (*tab_pos, *seq, *idx));
+        for (_, _, _, action) in entries {
+            match action {
+                BatchAction::Open(opener_key, req, active) => {
+                    self.open_new_tab_request(req, active, Some(opener_key));
+                }
+                BatchAction::Op((opener_id, opener_nav_gen), op) => {
+                    self.apply_popup_op(opener_id, opener_nav_gen, op);
+                }
+            }
         }
     }
 
@@ -983,6 +1105,31 @@ impl BrowserApp {
                             source_origin,
                             target_origin,
                         );
+                        if let ferrum_js::PopupSource::ReboundPopup(rebound_id) = source
+                            && let Some((sender_url, sender_origin)) = self
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == opener_tab_id)
+                                .and_then(Tab::committed_popup_location)
+                        {
+                            let same = sender_origin != "null"
+                                && self.tabs[target_idx].effective_origin() == sender_origin;
+                            if same {
+                                self.tabs[target_idx].notify_popup_navigated(
+                                    target_gen,
+                                    rebound_id,
+                                    &sender_url,
+                                    &sender_origin,
+                                );
+                            } else {
+                                self.tabs[target_idx].notify_popup_navigated(
+                                    target_gen,
+                                    rebound_id,
+                                    "",
+                                    "null",
+                                );
+                            }
+                        }
                     }
                 } else if is_alias
                     && let Some(target_tab) = self
@@ -1481,7 +1628,7 @@ impl BrowserApp {
             popup_ops.extend(
                 tab.take_popup_ops()
                     .into_iter()
-                    .map(|(issuing_gen, op)| ((tab_id, issuing_gen), op)),
+                    .map(|(issuing_gen, seq, op)| ((tab_id, issuing_gen), seq, op)),
             );
             if std::mem::take(&mut tab.preferences_pending) && focused
                 && tab.url.scheme == "about" && tab.url.opaque.as_deref() == Some("settings")
@@ -1845,7 +1992,7 @@ impl BrowserApp {
                     }
                     let batch_ops = extra_ops
                         .into_iter()
-                        .map(|(issuing_gen, op)| ((tab_id, issuing_gen), op))
+                        .map(|(issuing_gen, seq, op)| ((tab_id, issuing_gen), seq, op))
                         .collect();
                     self.apply_popup_batch(batch_opens, batch_ops);
                     self.sync_popup_window_names();

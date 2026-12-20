@@ -731,7 +731,7 @@ struct Output {
     context: Option<ContextReply>,
     inspector: Option<Inspector>,
     opened: VecDeque<(u64, ferrum_js::OpenTabRequest, bool)>,
-    popup_ops: VecDeque<(u64, ferrum_js::PopupOp)>,
+    popup_ops: VecDeque<(u64, u64, ferrum_js::PopupOp)>,
     ack: u64,
 }
 struct State {
@@ -957,7 +957,7 @@ pub(super) struct Client {
     pub(super) forward: bool,
     pub(super) back_same_doc: bool,
     pub(super) forward_same_doc: bool,
-    committed_url: Option<Url>,
+    pub(super) committed_url: Option<Url>,
     pub(super) has_csp: bool,
     pub(super) selected: bool,
     pub(super) pointer_captured: bool,
@@ -981,7 +981,7 @@ pub(super) struct Client {
     ack: u64,
     last_tick: std::cell::Cell<Instant>,
     opened: VecDeque<(u64, ferrum_js::OpenTabRequest, bool)>,
-    popup_ops: VecDeque<(u64, ferrum_js::PopupOp)>,
+    popup_ops: VecDeque<(u64, u64, ferrum_js::PopupOp)>,
 }
 impl Drop for Client {
     fn drop(&mut self) {
@@ -2370,6 +2370,7 @@ struct Renderer {
     last_window_name: Option<String>,
 }
 impl Renderer {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         pipe: Arc<Pipe>,
         id: u32,
@@ -2379,8 +2380,12 @@ impl Renderer {
         initial: View,
         user_activated: bool,
         popup: TabPopupInit,
+        session_storage: Option<ferrum_js::StorageNamespace>,
     ) -> Self {
         let mut tab = Tab::empty(id, url, http, &store, initial.w as f32, initial.h as f32);
+        if let Some(session) = session_storage {
+            tab.session_storage = session;
+        }
         tab.apply_popup_init(popup);
         tab.set_reduced_motion(initial.reduced_motion);
         tab.set_preserve_net_log(initial.preserve_net_log);
@@ -2442,6 +2447,7 @@ impl Renderer {
             self.waker_attached_gen = Some(self.tab.nav_generation);
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn start(
         pipe: Arc<Pipe>,
         id: u32,
@@ -2450,8 +2456,19 @@ impl Renderer {
         store: BrowserStorage,
         initial: View,
         popup: TabPopupInit,
+        session_storage: ferrum_js::StorageNamespace,
     ) {
-        let mut page = Self::new(pipe.clone(), id, url, http, store, initial, false, popup);
+        let mut page = Self::new(
+            pipe.clone(),
+            id,
+            url,
+            http,
+            store,
+            initial,
+            false,
+            popup,
+            Some(session_storage),
+        );
         while let Some(work) = pipe.work() {
             pipe.interrupt.run(work.version, || page.render(work));
         }
@@ -2975,8 +2992,14 @@ impl Renderer {
             }
             let free = MAX_INPUT.saturating_sub(out.opened.len());
             out.opened.extend(opened.into_iter().take(free));
-            for (nav_gen, op) in popup_ops {
-                let _ = ferrum_js::enqueue_tagged_popup_op(&mut out.popup_ops, nav_gen, op, MAX_INPUT);
+            for (nav_gen, seq, op) in popup_ops {
+                let _ = ferrum_js::enqueue_tagged_popup_op(
+                    &mut out.popup_ops,
+                    nav_gen,
+                    seq,
+                    op,
+                    MAX_INPUT,
+                );
             }
             if let Some(video) = video_update {
                 out.video = Some(video);
@@ -3026,6 +3049,7 @@ impl Tab {
             visible,
             ui_wake,
             TabPopupInit::default(),
+            None,
         )
     }
 
@@ -3040,9 +3064,14 @@ impl Tab {
         visible: bool,
         ui_wake: Arc<OnceLock<ferrum_platform::WindowWaker>>,
         popup: TabPopupInit,
+        session_storage: Option<ferrum_js::StorageNamespace>,
     ) -> Self {
         let url = initial_request.url.clone();
         let mut shell = Self::empty(id, url.clone(), http.clone(), store, width, height);
+        if let Some(session) = session_storage {
+            shell.session_storage = session;
+        }
+        let shared_session = shell.session_storage.clone();
         let initial_blank = (popup.creator_base_url.is_some() || popup.creator_origin.is_some())
             .then(|| BlankCreator {
                 base_url: popup.creator_base_url.clone(),
@@ -3072,10 +3101,28 @@ impl Tab {
             .spawn(move || {
                 #[cfg(windows)]
                 if process::enabled() {
-                    process::start(endpoint, id, target, http, profile, view, popup);
+                    process::start(
+                        endpoint,
+                        id,
+                        target,
+                        http,
+                        profile,
+                        view,
+                        popup,
+                        shared_session,
+                    );
                     return;
                 }
-                Renderer::start(endpoint, id, target, http, profile, view, popup)
+                Renderer::start(
+                    endpoint,
+                    id,
+                    target,
+                    http,
+                    profile,
+                    view,
+                    popup,
+                    shared_session,
+                )
             });
         // Keep a failed proxy attached. Otherwise later address-bar
         // navigation on this shell would accidentally run on the UI thread.
@@ -3388,7 +3435,7 @@ impl Tab {
         self.drain_child_popup_queues(false);
         std::mem::take(&mut self.pending_open_tabs)
     }
-    pub(crate) fn take_popup_ops(&mut self) -> VecDeque<(u64, ferrum_js::PopupOp)> {
+    pub(crate) fn take_popup_ops(&mut self) -> VecDeque<(u64, u64, ferrum_js::PopupOp)> {
         if let Some(c) = &mut self.worker {
             return std::mem::take(&mut c.popup_ops);
         }
@@ -3550,10 +3597,12 @@ impl Tab {
                     creator_base_url: self.creator_base_url.clone(),
                     creator_origin: self.creator_origin.clone(),
                 },
+                Some(self.session_storage.clone()),
             );
             restart.popup_aliases = self.popup_aliases.clone();
             restart.named_opener = self.named_opener;
             restart.browsing_group_id = self.browsing_group_id;
+            restart.opener_origin = self.opener_origin.clone();
             *self = restart;
             return;
         }

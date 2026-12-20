@@ -785,6 +785,7 @@ fn paint(
         init.view,
         init.user_activated,
         init.popup,
+        None,
     );
     let seed = init.seed;
     if seed.generation == 0

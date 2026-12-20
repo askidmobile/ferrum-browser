@@ -27,6 +27,7 @@ pub(in crate::tab) enum Command {
     Char(char),
     PopupClosed(u64, u64),
     PopupRenamed(u64, u64, String),
+    PopupNavigated(u64, u64, String, String),
     SyncNamedWindows(Vec<String>),
     OpenerClosed(u32, u64, u64),
     DeliverPopupMessage(ferrum_js::PopupSource, Vec<u8>, String, String),
@@ -88,6 +89,9 @@ impl Command {
             Self::PopupRenamed(expected_gen, popup_id, new_name) => {
                 tab.notify_popup_renamed(expected_gen, popup_id, &new_name);
             }
+            Self::PopupNavigated(expected_gen, popup_id, url, origin) => {
+                tab.notify_popup_navigated(expected_gen, popup_id, &url, &origin);
+            }
             Self::SyncNamedWindows(names) => {
                 tab.notify_host_named_windows(names);
             }
@@ -111,5 +115,6 @@ ferrum_platform::wire_enum!(Command{
     24=>DeliverPopupMessage(source,payload,source_origin,target_origin),
     25=>OpenerClosed(tab_id,nav_gen,popup_id),
     26=>PopupRenamed(expected_gen,id,name),
-    27=>SyncNamedWindows(names)
+    27=>SyncNamedWindows(names),
+    28=>PopupNavigated(expected_gen,id,url,origin)
 });

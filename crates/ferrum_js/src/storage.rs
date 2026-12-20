@@ -138,6 +138,28 @@ impl StorageNamespace {
         namespace.mark_saved();
         namespace
     }
+    /// Creates an independent deep copy of every origin's key-value map in this
+    /// namespace (used to snapshot opener `sessionStorage` into a newly opened
+    /// same-origin popup without sharing subsequent mutations).
+    pub fn deep_clone(&self) -> Self {
+        let entries: Vec<(String, Area)> = {
+            let areas = self.areas.lock().unwrap_or_else(|e| e.into_inner());
+            areas.iter().map(|(k, a)| (k.clone(), a.clone())).collect()
+        };
+        let mut cloned = HashMap::with_capacity(entries.len());
+        for (origin, area) in entries {
+            let values = area
+                .bucket
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values
+                .clone();
+            if !values.is_empty() {
+                cloned.insert(origin, values);
+            }
+        }
+        Self::from_serialized(cloned)
+    }
     fn area(&self, origin: &str) -> Area {
         let mut areas = self.areas.lock().unwrap_or_else(|e| e.into_inner());
         areas

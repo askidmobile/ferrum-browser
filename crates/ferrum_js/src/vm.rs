@@ -325,7 +325,7 @@ pub struct JsRuntime {
     pub pending_navigation_explicit_blank: bool,
     pub pending_form: Option<ferrum_net::HttpRequest>,
     pub pending_open_tabs: VecDeque<crate::OpenTabRequest>,
-    pub pending_popup_ops: VecDeque<crate::PopupOp>,
+    pub pending_popup_ops: VecDeque<(u64, crate::PopupOp)>,
     pub popup_sandbox: Option<crate::PopupSandbox>,
     pub(crate) popup_handles: HashMap<u64, ObjId>,
     pub(crate) popup_realms: HashMap<u64, u16>,
@@ -1660,6 +1660,26 @@ impl JsRuntime {
             )
         {
             self.named_popups.insert(new_name.to_owned(), popup_id);
+        }
+    }
+
+    /// Synchronizes an opened popup handle's live committed URL and origin
+    /// (empty `url` with `"null"` origin marks a cross-origin destination so
+    /// reads throw `SecurityError` without exposing cross-origin URLs).
+    pub fn mark_popup_navigated(&mut self, popup_id: u64, url: &str, origin: &str) {
+        if let Some(&win) = self.popup_handles.get(&popup_id)
+            && self.heap.get(win.0).is_some_and(|o| o.alive)
+            && let Some(JsVal::Object(loc_id)) = self.get_hidden(win, "@@opened_loc")
+            && self.heap.get(loc_id.0).is_some_and(|o| o.alive)
+        {
+            if url.is_empty() || origin.is_empty() || origin == "null" {
+                self.set_hidden(loc_id, "@@opened_cross_origin", JsVal::Bool(true));
+                self.set_hidden(loc_id, "@@opened_origin", JsVal::str("null"));
+            } else {
+                self.set_hidden(loc_id, "@@opened_cross_origin", JsVal::Bool(false));
+                self.set_hidden(loc_id, "@@opened_href", JsVal::str(url));
+                self.set_hidden(loc_id, "@@opened_origin", JsVal::str(origin));
+            }
         }
     }
 

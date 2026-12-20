@@ -7511,3 +7511,239 @@ fn chained_blank_origin_remote_frame_blank_top_origin_and_alias_peer_close_notif
     drop(task);
     drop(frame_task);
 }
+
+#[test]
+fn popup_batch_order_blank_history_back_session_storage_clone_and_live_location_sync() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+
+    // Cross-origin server to verify SOP blocks reading cross-origin popup `location.href`.
+    let (xo_base, xo_task) = common::server(8, |_req| {
+        let body = "<!doctype html><html><body>xo-secret</body></html>";
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let xo_secret_url = format!("{xo_base}/secret");
+    let (base, task) = common::server(48, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/start" {
+            return String::from(
+                "HTTP/1.1 302 Found\r\nLocation: /callback?code=42#ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+        let body = match path {
+            "/opener" => format!(
+                "<!doctype html><html><head><base href='/assets/'></head><body style='margin:0'>\
+                 <script>sessionStorage.setItem('state', 'from-opener');</script>\
+                 <button id='open-child' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.__c = window.open('/start', 'livePop');\">child</button>\
+                 <button id='open-noop' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.open('/noop-child', '_blank', 'noopener');\">noop</button>\
+                 <button id='open-a' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.open('/sib-a', 'sibA');\">a</button>\
+                 <button id='open-b' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.open('/sib-b', 'sibB');\">b</button>\
+                 <button id='open-hist' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.__h = window.open('/hist1', 'histPop');\">hist</button>\
+                 <button id='go-blank' style='display:block;width:140px;height:25px' \
+                 onclick=\"window.open('about:blank', 'histPop');\">go-blank</button>\
+                 </body></html>"
+            ),
+            "/callback?code=42" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__initState = sessionStorage.getItem('state');",
+                "sessionStorage.setItem('state', 'from-popup');",
+                "</script>callback</body></html>",
+            )
+            .to_owned(),
+            "/noop-child" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__noopState = String(sessionStorage.getItem('state'));",
+                "</script>noop</body></html>",
+            )
+            .to_owned(),
+            "/sib-a" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<button id='replace-b' style='display:block;width:180px;height:40px' ",
+                "onclick=\"const w = window.open('', 'sibB'); w.close(); window.__repl = window.open('/replacement', 'sibB');\">repl</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/sib-b" => "<!doctype html><html><body>old-b</body></html>".to_owned(),
+            "/replacement" => "<!doctype html><html><body>new-b</body></html>".to_owned(),
+            "/hist1" => "<!doctype html><html><body>hist1</body></html>".to_owned(),
+            "/step2" => "<!doctype html><html><body>step2</body></html>".to_owned(),
+            "/assets/back-next" => "<!doctype html><html><body>back-next</body></html>".to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/opener"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. SessionStorage snapshot + live popup location sync across 302 redirect, pushState, and cross-origin SOP.
+    click_at(&mut p, 50.0, 12.0); // open `/start` -> 302 `/callback?code=42#ok` -> tabs[1]
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/callback");
+
+    p.app.active_tab = 1;
+    assert_eq!(
+        p.eval("window.__initState"),
+        "from-opener",
+        "same-origin popup without noopener must inherit an independent copy of opener sessionStorage"
+    );
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("sessionStorage.getItem('state')"),
+        "from-opener",
+        "popup mutations to sessionStorage must not mutate opener's sessionStorage"
+    );
+    p.eval("sessionStorage.setItem('state', 'opener-mutated');");
+    p.app.active_tab = 1;
+    assert_eq!(
+        p.eval("sessionStorage.getItem('state')"),
+        "from-popup",
+        "opener mutations after window.open must not leak into popup's sessionStorage"
+    );
+
+    // Opener sees redirected URL via `w.location.href` / `pathname` / `search` / `hash`!
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("window.__c.location.href"), format!("{base}/callback?code=42#ok"));
+    assert_eq!(p.eval("window.__c.location.pathname"), "/callback");
+    assert_eq!(p.eval("window.__c.location.search"), "?code=42");
+    assert_eq!(p.eval("window.__c.location.hash"), "#ok");
+
+    // Popup changes URL via `history.pushState`: opener's `w.location.href` updates live!
+    p.app.active_tab = 1;
+    p.eval("history.pushState({}, '', '/spa-done?step=2');");
+    for _ in 0..6 {
+        p.frame();
+    }
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("window.__c.location.href"), format!("{base}/spa-done?step=2"));
+
+    // Popup navigates cross-origin: opener reading `w.location.href` must throw SecurityError!
+    p.app.active_tab = 1;
+    p.eval(&format!("location.href = '{xo_secret_url}';"));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("(() => { try { return window.__c.location.href; } catch (e) { return e.name; } })()"),
+        "SecurityError",
+        "reading cross-origin popup location.href must throw SecurityError"
+    );
+
+    // `noopener` popup must NOT copy opener's sessionStorage!
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 37.0); // tabs[2]
+    assert_eq!(p.app.tabs.len(), 3);
+    p.app.active_tab = 2;
+    assert_eq!(p.eval("window.__noopState"), "null");
+
+    // 2. `const w = window.open('', 'sibB'); w.close(); window.__repl = window.open('/replacement', 'sibB');`
+    // must close old sibB FIRST and keep the new `/replacement` tab alive!
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 62.0); // sibA -> tabs[3]
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 87.0); // sibB -> tabs[4]
+    assert_eq!(p.app.tabs.len(), 5);
+    assert_eq!(p.app.tabs[4].url.path, "/sib-b");
+
+    p.app.active_tab = 3; // sibA
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 5, "old sibB closed and replacement sibB created");
+    assert_eq!(
+        p.app.tabs[4].url.path, "/replacement",
+        "replacement tab opened after close() of newly obtained named handle must survive"
+    );
+    p.app.active_tab = 3;
+    assert_eq!(p.eval("String(window.__repl.closed)"), "false");
+
+    // 3. Blank-document creator metadata saved in session history & restored on Back traversal.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 112.0); // hist1 -> tabs[5]
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 137.0); // navigate histPop to about:blank (inherits origin & /assets/)
+    assert_eq!(p.app.tabs.len(), 6);
+    assert_eq!(p.app.tabs[5].url.to_string(), "about:blank");
+
+    p.app.active_tab = 5;
+    p.eval(&format!("location.href = '{base}/step2';"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[5].url.path, "/step2");
+
+    // Traverse Back to `about:blank`: creator origin & `<base href='/assets/'>` must be restored!
+    p.app.tabs[5].go_back(&mut p.app.storage);
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[5].url.to_string(), "about:blank");
+    p.app.active_tab = 5;
+    assert_eq!(
+        p.eval("window.origin"),
+        base,
+        "Back traversal to about:blank must restore creator origin"
+    );
+    p.eval("window.__backMsg = ''; window.addEventListener('message', (e) => { window.__backMsg = e.data; });");
+    p.app.active_tab = 0;
+    p.eval(&format!("window.__h.postMessage('back-ok', '{base}');"));
+    for _ in 0..8 {
+        p.frame();
+    }
+    p.app.active_tab = 5;
+    assert_eq!(p.eval("window.__backMsg"), "back-ok");
+    p.eval("location.href = 'back-next';");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.app.tabs[5].url.path, "/assets/back-next",
+        "Back traversal to about:blank must restore fallback base URL"
+    );
+
+    drop(task);
+    drop(xo_task);
+}

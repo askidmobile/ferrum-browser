@@ -1037,6 +1037,11 @@ pub struct Tab {
     pub(crate) window_name: Option<String>,
     /// Last `window.name` synchronized back to opener/alias `named_popups` tables.
     pub(crate) last_reported_window_name: Option<String>,
+    /// Last committed `(url, effective_origin)` synchronized back to opener/alias handles.
+    pub(crate) last_reported_popup_location: Option<(String, String)>,
+    /// Serialized effective origin of the opening browsing context (used to enforce
+    /// same-origin policy when reporting live popup URLs to the opener).
+    pub(crate) opener_origin: Option<String>,
     /// Live host-managed named windows reachable in this tab's browsing-context group.
     pub(crate) host_named_windows: Vec<String>,
     /// Last `host_named_windows` snapshot and `nav_generation` sent to this tab / worker.
@@ -1052,7 +1057,7 @@ pub struct Tab {
     /// document replacements in host-managed iframes so popup messages can rebind.
     pub(super) owned_popup_ids: Vec<u64>,
     pending_open_tabs: VecDeque<(u64, ferrum_js::OpenTabRequest, bool)>,
-    pending_popup_ops: VecDeque<(u64, ferrum_js::PopupOp)>,
+    pending_popup_ops: VecDeque<(u64, u64, ferrum_js::PopupOp)>,
     pending_popup_messages: VecDeque<(ferrum_js::PopupSource, Vec<u8>, String, String)>,
 }
 
@@ -1073,6 +1078,7 @@ impl Tab {
             viewport_w,
             viewport_h,
             TabPopupInit::default(),
+            None,
         )
     }
 
@@ -1084,6 +1090,7 @@ impl Tab {
         viewport_w: f32,
         viewport_h: f32,
         popup: TabPopupInit,
+        session_storage: Option<ferrum_js::StorageNamespace>,
     ) -> Self {
         let mut tab = Self::empty(
             id,
@@ -1093,6 +1100,9 @@ impl Tab {
             viewport_w,
             viewport_h,
         );
+        if let Some(session) = session_storage {
+            tab.session_storage = session;
+        }
         let initial_blank = (popup.creator_base_url.is_some() || popup.creator_origin.is_some())
             .then(|| BlankCreator {
                 base_url: popup.creator_base_url.clone(),
@@ -1118,6 +1128,53 @@ impl Tab {
 
     pub(crate) fn matches_popup_key(&self, key: (u32, u64, u64)) -> bool {
         self.opener == Some(key) || self.popup_aliases.contains(&key)
+    }
+
+    /// Returns this tab's effective serialized web origin for popup SOP checks.
+    pub(crate) fn effective_origin(&self) -> String {
+        if self.popup_sandbox.is_some_and(|sb| !sb.allow_same_origin) {
+            return String::from("null");
+        }
+        if matches!(self.url.scheme.as_str(), "http" | "https") {
+            return self.url.web_origin();
+        }
+        if self.url.scheme == "about"
+            && self.url.opaque.as_deref() == Some("blank")
+            && let Some(ref co) = self.creator_origin
+        {
+            return co.clone();
+        }
+        String::from("null")
+    }
+
+    /// Returns an independent deep snapshot of this tab's `sessionStorage` namespace
+    /// for initializing a newly opened non-`noopener` popup browsing context.
+    pub(crate) fn snapshot_session_storage(&self) -> ferrum_js::StorageNamespace {
+        self.session_storage.deep_clone()
+    }
+
+    /// Returns whether this tab has committed its current document URL.
+    pub(crate) fn committed_popup_location(&self) -> Option<(String, String)> {
+        if let Some(w) = &self.worker {
+            let committed = w.committed_url.as_ref()?;
+            let origin = if self.popup_sandbox.is_some_and(|sb| !sb.allow_same_origin) {
+                String::from("null")
+            } else if matches!(committed.scheme.as_str(), "http" | "https") {
+                committed.web_origin()
+            } else if committed.scheme == "about"
+                && committed.opaque.as_deref() == Some("blank")
+                && let Some(ref co) = self.creator_origin
+            {
+                co.clone()
+            } else {
+                String::from("null")
+            };
+            return Some((committed.to_string(), origin));
+        }
+        if self.doc_committed_gen == Some(self.nav_generation) {
+            return Some((self.url.to_string(), self.effective_origin()));
+        }
+        None
     }
 
     /// Returns the live top-level browsing-context name (`window.name`), reading
@@ -1287,6 +1344,8 @@ impl Tab {
             browsing_group_id: id as u64,
             window_name: None,
             last_reported_window_name: None,
+            last_reported_popup_location: None,
+            opener_origin: None,
             host_named_windows: Vec::new(),
             last_synced_host_names: Vec::new(),
             last_synced_host_gen: u64::MAX,
@@ -1369,6 +1428,7 @@ impl Tab {
             navigate_if_reused: true,
             creator_base_url: None,
             creator_origin: None,
+            seq: ferrum_js::alloc_popup_seq(),
         }
     }
 
@@ -1388,7 +1448,7 @@ impl Tab {
             )
         };
         let issuing_gen = self.nav_generation;
-        for mut op in raw_ops {
+        for (seq, mut op) in raw_ops {
             if let ferrum_js::PopupOp::Close(pid) = op {
                 self.owned_popup_ids.retain(|&id| id != pid);
             }
@@ -1398,6 +1458,7 @@ impl Tab {
             let _ = ferrum_js::enqueue_tagged_popup_op(
                 &mut self.pending_popup_ops,
                 issuing_gen,
+                seq,
                 op,
                 64,
             );
@@ -1454,10 +1515,11 @@ impl Tab {
                 ));
             }
         }
-        for (_, op) in child_ops {
+        for (_, seq, op) in child_ops {
             let _ = ferrum_js::enqueue_tagged_popup_op(
                 &mut self.pending_popup_ops,
                 issuing_gen,
+                seq,
                 op,
                 64,
             );
@@ -1524,6 +1586,38 @@ impl Tab {
         }
         if self.nav_generation == expected_nav_gen {
             self.mark_popup_renamed_recursive(popup_id, new_name);
+        }
+    }
+
+    fn mark_popup_navigated_recursive(&mut self, popup_id: u64, url: &str, origin: &str) {
+        if let Some(js) = &mut self.js {
+            js.mark_popup_navigated(popup_id, url, origin);
+        }
+        for child in self.frames.child_tabs_mut() {
+            if !child.frames.is_visual_mirror {
+                child.mark_popup_navigated_recursive(popup_id, url, origin);
+            }
+        }
+    }
+
+    pub(crate) fn notify_popup_navigated(
+        &mut self,
+        expected_nav_gen: u64,
+        popup_id: u64,
+        url: &str,
+        origin: &str,
+    ) {
+        if let Some(worker) = &self.worker {
+            worker.post(worker::Command::PopupNavigated(
+                expected_nav_gen,
+                popup_id,
+                url.to_owned(),
+                origin.to_owned(),
+            ));
+            return;
+        }
+        if self.nav_generation == expected_nav_gen {
+            self.mark_popup_navigated_recursive(popup_id, url, origin);
         }
     }
 
@@ -2149,6 +2243,28 @@ impl Tab {
             return self.remote_request(req, push_history, effective_blank, storage);
         }
         self.send_navigation(req, push_history, storage, false);
+    }
+
+    pub(super) fn send_navigation_with_blank_creator(
+        &mut self,
+        req: HttpRequest,
+        push_history: bool,
+        blank_creator: Option<BlankCreator>,
+        storage: &mut BrowserStorage,
+        from_history: bool,
+    ) {
+        let is_blank = req.url.scheme == "about" && req.url.opaque.as_deref() == Some("blank");
+        if is_blank
+            && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin)
+            && let Some(creator) = blank_creator
+        {
+            self.creator_base_url = creator.base_url;
+            self.creator_origin = creator.origin;
+        } else {
+            self.creator_base_url = None;
+            self.creator_origin = None;
+        }
+        self.send_navigation(req, push_history, storage, from_history);
     }
 
     fn send_navigation(
@@ -11264,10 +11380,11 @@ impl Tab {
                         self.pending_open_tabs.push_back((issuing_gen, req, focus));
                     }
                 }
-                for (_, op) in child_ops {
+                for (_, seq, op) in child_ops {
                     let _ = ferrum_js::enqueue_tagged_popup_op(
                         &mut self.pending_popup_ops,
                         issuing_gen,
+                        seq,
                         op,
                         64,
                     );

@@ -76,6 +76,12 @@ pub struct StorageBroker {
     clients: HashMap<u64, Subscriber>,
 }
 impl StorageBroker {
+    pub fn with_session(session: StorageNamespace) -> Self {
+        Self {
+            session,
+            ..Self::default()
+        }
+    }
     pub fn indexed(&mut self,profile:&StorageNamespace,net:&Network,bytes:&[u8])->ipc::Result<Vec<u8>>{
         self.databases.handle(&profile.databases,net,bytes)
     }

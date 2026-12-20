@@ -226,9 +226,17 @@ fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str, replac
             && creator_origin.is_some()
             && matches!(base.scheme.as_str(), "http" | "https"))
         .then_some(base);
-        rt.set_hidden(loc_id, "@@opened_href", JsVal::str(url.to_string()));
-        if rt.pending_popup_ops.len() < 64 {
-            rt.pending_popup_ops.push_back(crate::PopupOp::Navigate(
+        if !matches!(
+            rt.get_hidden(loc_id, "@@opened_cross_origin"),
+            Some(JsVal::Bool(true))
+        ) {
+            rt.set_hidden(loc_id, "@@opened_href", JsVal::str(url.to_string()));
+        }
+        let seq = crate::popup::alloc_popup_seq();
+        let _ = crate::popup::enqueue_popup_op(
+            &mut rt.pending_popup_ops,
+            seq,
+            crate::PopupOp::Navigate(
                 popup_id,
                 url,
                 replace,
@@ -236,8 +244,9 @@ fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str, replac
                 None,
                 creator_base_url,
                 creator_origin,
-            ));
-        }
+            ),
+            64,
+        );
     }
 }
 
@@ -332,13 +341,19 @@ fn popup_post_message(rt: &mut JsRuntime, win_id: ObjId, args: &[JsVal]) -> Resu
     {
         let is_opening_realm = rt.popup_realms.get(&popup_id).copied() == Some(caller_realm);
         let sender_realm = (!is_opening_realm).then_some(caller_realm);
-        rt.pending_popup_ops.push_back(crate::PopupOp::PostMessage(
-            popup_id,
-            sender_realm,
-            payload,
-            sender,
-            target_origin,
-        ));
+        let seq = crate::popup::alloc_popup_seq();
+        let _ = crate::popup::enqueue_popup_op(
+            &mut rt.pending_popup_ops,
+            seq,
+            crate::PopupOp::PostMessage(
+                popup_id,
+                sender_realm,
+                payload,
+                sender,
+                target_origin,
+            ),
+            64,
+        );
     }
     Ok(JsVal::Undefined)
 }
@@ -397,15 +412,21 @@ pub(crate) fn opener_reply_proxy(
                 Some(JsVal::Number(n)) if n.is_finite() && n >= 0.0 => Some(n as u16),
                 _ => None,
             };
-            rt.pending_popup_ops.push_back(crate::PopupOp::ReplyMessage(
-                tab_id as u32,
-                nav_gen as u64,
-                popup_id as u64,
-                reply_realm,
-                payload,
-                sender,
-                target_origin,
-            ));
+            let seq = crate::popup::alloc_popup_seq();
+            let _ = crate::popup::enqueue_popup_op(
+                &mut rt.pending_popup_ops,
+                seq,
+                crate::PopupOp::ReplyMessage(
+                    tab_id as u32,
+                    nav_gen as u64,
+                    popup_id as u64,
+                    reply_realm,
+                    payload,
+                    sender,
+                    target_origin,
+                ),
+                64,
+            );
         }
         Ok(JsVal::Undefined)
     });
@@ -423,6 +444,26 @@ pub(crate) fn rebind_popup_window_handle(
     make_opened_window_handle(rt, popup_id, initial_url, global, realm)
 }
 
+fn read_opened_location_href(rt: &mut JsRuntime, loc_id: ObjId) -> Result<String, JsVal> {
+    if matches!(
+        rt.get_hidden(loc_id, "@@opened_cross_origin"),
+        Some(JsVal::Bool(true))
+    ) {
+        return Err(throw_dom_exception(rt, 18, "SecurityError"));
+    }
+    if let Some(JsVal::Str(origin)) = rt.get_hidden(loc_id, "@@opened_origin") {
+        let origin_str = origin.to_string();
+        let caller_origin = effective_creator_origin(rt, rt.realms.caller);
+        if origin_str == "null" || caller_origin.as_deref() != Some(origin_str.as_str()) {
+            return Err(throw_dom_exception(rt, 18, "SecurityError"));
+        }
+    }
+    if let Some(JsVal::Str(href)) = rt.get_hidden(loc_id, "@@opened_href") {
+        return Ok(href.to_string());
+    }
+    Ok(String::from("about:blank"))
+}
+
 fn make_opened_window_handle(
     rt: &mut JsRuntime,
     popup_id: u64,
@@ -433,15 +474,14 @@ fn make_opened_window_handle(
     let win = rt.alloc_plain_obj();
     let loc = rt.alloc_plain_obj();
     rt.set_hidden(loc, "@@opened_href", JsVal::str(initial_url.to_string()));
+    rt.set_hidden(loc, "@@opened_cross_origin", JsVal::Bool(false));
     rt.set_hidden(loc, "@@opened_win", JsVal::Object(win));
 
     let href_get = rt.alloc_native_fn("get href", |rt, this, _| {
-        if let JsVal::Object(id) = this
-            && let Some(v) = rt.get_hidden(id, "@@opened_href")
-        {
-            return Ok(v);
-        }
-        Ok(JsVal::str("about:blank"))
+        let JsVal::Object(id) = this else {
+            return Ok(JsVal::str("about:blank"));
+        };
+        Ok(JsVal::str(read_opened_location_href(rt, id)?))
     });
     let href_set = rt.alloc_native_fn("set href", |rt, this, args| {
         if let JsVal::Object(id) = this
@@ -454,6 +494,110 @@ fn make_opened_window_handle(
     });
     rt.heap[loc.0].accessor("href", href_get, true, true);
     rt.heap[loc.0].accessor("href", href_set, false, true);
+    for &(prop, getter_name) in &[
+        ("origin", "get origin"),
+        ("protocol", "get protocol"),
+        ("host", "get host"),
+        ("hostname", "get hostname"),
+        ("port", "get port"),
+        ("pathname", "get pathname"),
+        ("search", "get search"),
+        ("hash", "get hash"),
+    ] {
+        let getter = match prop {
+            "origin" => rt.alloc_native_fn(getter_name, |rt, this, _| {
+                let JsVal::Object(id) = this else {
+                    return Ok(JsVal::str("null"));
+                };
+                let href = read_opened_location_href(rt, id)?;
+                let out = ferrum_net::Url::parse(&href)
+                    .map(|u| u.web_origin())
+                    .unwrap_or_else(|_| String::from("null"));
+                Ok(JsVal::str(out))
+            }),
+            "protocol" => rt.alloc_native_fn(getter_name, |rt, this, _| {
+                let JsVal::Object(id) = this else {
+                    return Ok(JsVal::str("about:"));
+                };
+                let href = read_opened_location_href(rt, id)?;
+                let out = ferrum_net::Url::parse(&href)
+                    .map(|u| format!("{}:", u.scheme))
+                    .unwrap_or_default();
+                Ok(JsVal::str(out))
+            }),
+            "host" => rt.alloc_native_fn(getter_name, |rt, this, _| {
+                let JsVal::Object(id) = this else {
+                    return Ok(JsVal::str(""));
+                };
+                let href = read_opened_location_href(rt, id)?;
+                let out = ferrum_net::Url::parse(&href)
+                    .map(|u| match u.port {
+                        Some(p) => format!("{}:{p}", u.host),
+                        None => u.host,
+                    })
+                    .unwrap_or_default();
+                Ok(JsVal::str(out))
+            }),
+            "hostname" => rt.alloc_native_fn(getter_name, |rt, this, _| {
+                let JsVal::Object(id) = this else {
+                    return Ok(JsVal::str(""));
+                };
+                let href = read_opened_location_href(rt, id)?;
+                let out = ferrum_net::Url::parse(&href)
+                    .map(|u| u.host)
+                    .unwrap_or_default();
+                Ok(JsVal::str(out))
+            }),
+            "port" => rt.alloc_native_fn(getter_name, |rt, this, _| {
+                let JsVal::Object(id) = this else {
+                    return Ok(JsVal::str(""));
+                };
+                let href = read_opened_location_href(rt, id)?;
+                let out = ferrum_net::Url::parse(&href)
+                    .ok()
+                    .and_then(|u| u.port.map(|p| p.to_string()))
+                    .unwrap_or_default();
+                Ok(JsVal::str(out))
+            }),
+            "pathname" => rt.alloc_native_fn(getter_name, |rt, this, _| {
+                let JsVal::Object(id) = this else {
+                    return Ok(JsVal::str("blank"));
+                };
+                let href = read_opened_location_href(rt, id)?;
+                let out = ferrum_net::Url::parse(&href)
+                    .map(|u| u.opaque.unwrap_or(u.path))
+                    .unwrap_or_default();
+                Ok(JsVal::str(out))
+            }),
+            "search" => rt.alloc_native_fn(getter_name, |rt, this, _| {
+                let JsVal::Object(id) = this else {
+                    return Ok(JsVal::str(""));
+                };
+                let href = read_opened_location_href(rt, id)?;
+                let out = ferrum_net::Url::parse(&href)
+                    .ok()
+                    .and_then(|u| u.query.filter(|q| !q.is_empty()).map(|q| format!("?{q}")))
+                    .unwrap_or_default();
+                Ok(JsVal::str(out))
+            }),
+            _ => rt.alloc_native_fn(getter_name, |rt, this, _| {
+                let JsVal::Object(id) = this else {
+                    return Ok(JsVal::str(""));
+                };
+                let href = read_opened_location_href(rt, id)?;
+                let out = ferrum_net::Url::parse(&href)
+                    .ok()
+                    .and_then(|u| {
+                        u.fragment
+                            .filter(|f| !f.is_empty())
+                            .map(|f| format!("#{f}"))
+                    })
+                    .unwrap_or_default();
+                Ok(JsVal::str(out))
+            }),
+        };
+        rt.heap[loc.0].accessor(prop, getter, true, true);
+    }
     rt.set_native_method(loc, "assign", |rt, this, args| {
         if let JsVal::Object(id) = this
             && let Some(arg) = args.first()
@@ -473,12 +617,10 @@ fn make_opened_window_handle(
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(loc, "toString", |rt, this, _| {
-        if let JsVal::Object(id) = this
-            && let Some(v) = rt.get_hidden(id, "@@opened_href")
-        {
-            return Ok(v);
-        }
-        Ok(JsVal::str("about:blank"))
+        let JsVal::Object(id) = this else {
+            return Ok(JsVal::str("about:blank"));
+        };
+        Ok(JsVal::str(read_opened_location_href(rt, id)?))
     });
 
     rt.set_hidden(win, "@@opened_loc", JsVal::Object(loc));
@@ -518,9 +660,14 @@ fn make_opened_window_handle(
         if let JsVal::Object(id) = this
             && !popup_handle_is_closed(rt, id)
             && let Some(popup_id) = popup_handle_id(rt, id)
-            && rt.pending_popup_ops.len() < 64
         {
-            rt.pending_popup_ops.push_back(crate::PopupOp::Focus(popup_id));
+            let seq = crate::popup::alloc_popup_seq();
+            let _ = crate::popup::enqueue_popup_op(
+                &mut rt.pending_popup_ops,
+                seq,
+                crate::PopupOp::Focus(popup_id),
+                64,
+            );
         }
         Ok(JsVal::Undefined)
     });
@@ -537,6 +684,7 @@ fn make_opened_window_handle(
             && let Some(popup_id) = popup_handle_id(rt, id)
             && crate::popup::enqueue_popup_op(
                 &mut rt.pending_popup_ops,
+                crate::popup::alloc_popup_seq(),
                 crate::PopupOp::Close(popup_id),
                 64,
             )
@@ -839,11 +987,19 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                     && creator_origin.is_some()
                     && matches!(base_url.scheme.as_str(), "http" | "https"))
                 .then(|| base_url.clone());
-                if let Some(JsVal::Object(loc_id)) = rt.get_hidden(existing_win, "@@opened_loc") {
+                if let Some(JsVal::Object(loc_id)) = rt.get_hidden(existing_win, "@@opened_loc")
+                    && !matches!(
+                        rt.get_hidden(loc_id, "@@opened_cross_origin"),
+                        Some(JsVal::Bool(true))
+                    )
+                {
                     rt.set_hidden(loc_id, "@@opened_href", JsVal::str(resolved.to_string()));
                 }
-                if rt.pending_popup_ops.len() < 64 {
-                    rt.pending_popup_ops.push_back(crate::PopupOp::Navigate(
+                let seq = crate::popup::alloc_popup_seq();
+                let _ = crate::popup::enqueue_popup_op(
+                    &mut rt.pending_popup_ops,
+                    seq,
+                    crate::PopupOp::Navigate(
                         existing_id,
                         resolved,
                         false,
@@ -851,8 +1007,9 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                         referrer_policy,
                         creator_base_url,
                         creator_origin,
-                    ));
-                }
+                    ),
+                    64,
+                );
             }
         }
         return Ok(if noopener {
@@ -928,6 +1085,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
         navigate_if_reused,
         creator_base_url,
         creator_origin,
+        seq: crate::popup::alloc_popup_seq(),
     });
     match popup_id {
         None => Ok(JsVal::Null),
@@ -3417,6 +3575,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                                 navigate_if_reused: true,
                                 creator_base_url: None,
                                 creator_origin: None,
+                                seq: crate::popup::alloc_popup_seq(),
                             });
                         }
                     } else if target_realm == 0 {
