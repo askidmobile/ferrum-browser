@@ -329,6 +329,8 @@ pub struct JsRuntime {
     pub popup_sandbox: Option<crate::PopupSandbox>,
     pub(crate) popup_handles: HashMap<u64, ObjId>,
     pub(crate) popup_realms: HashMap<u64, u16>,
+    pub(crate) popup_locations: HashMap<u64, (String, String)>,
+    pub(crate) popup_closables: HashMap<u64, bool>,
     pub(crate) named_popups: HashMap<String, u64>,
     pub(crate) host_named_windows: HashMap<String, bool>,
     pub(crate) rejected_close_handles: HashMap<u64, (ObjId, u16, Option<String>)>,
@@ -688,6 +690,8 @@ impl JsRuntime {
             popup_sandbox: None,
             popup_handles: HashMap::new(),
             popup_realms: HashMap::new(),
+            popup_locations: HashMap::new(),
+            popup_closables: HashMap::new(),
             named_popups: HashMap::new(),
             host_named_windows: HashMap::new(),
             rejected_close_handles: HashMap::new(),
@@ -1654,6 +1658,8 @@ impl JsRuntime {
             self.host_named_windows.remove(name);
         }
         self.popup_realms.remove(&popup_id);
+        self.popup_locations.remove(&popup_id);
+        self.popup_closables.remove(&popup_id);
     }
 
     /// Optimistically marks a popup handle closed after a local `win.close()` call,
@@ -1694,6 +1700,13 @@ impl JsRuntime {
     /// a close on a non-script-closable browsing context, restores `closed = false`
     /// and returns `true`.
     pub fn mark_popup_closable(&mut self, popup_id: u64, closable: bool) -> bool {
+        if self.popup_closables.len() >= 128
+            && !self.popup_closables.contains_key(&popup_id)
+            && let Some(&evict) = self.popup_closables.keys().next()
+        {
+            self.popup_closables.remove(&evict);
+        }
+        self.popup_closables.insert(popup_id, closable);
         if let Some(&win) = self.popup_handles.get(&popup_id)
             && self.heap.get(win.0).is_some_and(|o| o.alive)
         {
@@ -1738,6 +1751,14 @@ impl JsRuntime {
     /// (empty `url` with `"null"` origin marks a cross-origin destination so
     /// reads throw `SecurityError` without exposing cross-origin URLs).
     pub fn mark_popup_navigated(&mut self, popup_id: u64, url: &str, origin: &str) {
+        if self.popup_locations.len() >= 128
+            && !self.popup_locations.contains_key(&popup_id)
+            && let Some(&evict) = self.popup_locations.keys().next()
+        {
+            self.popup_locations.remove(&evict);
+        }
+        self.popup_locations
+            .insert(popup_id, (url.to_owned(), origin.to_owned()));
         if let Some(&win) = self.popup_handles.get(&popup_id)
             && self.heap.get(win.0).is_some_and(|o| o.alive)
             && let Some(JsVal::Object(loc_id)) = self.get_hidden(win, "@@opened_loc")
@@ -1922,6 +1943,11 @@ impl JsRuntime {
             crate::events::dispatch_dom(rt, None, ev);
             true
         })
+    }
+
+    /// Returns the effective serialized origin of `realm`, or `None` for opaque/sandboxed origins.
+    pub fn realm_effective_origin(&mut self, realm: u16) -> Option<String> {
+        crate::web_apis::effective_creator_origin(self, realm)
     }
 
     /// Resolves and navigates an existing connected `<iframe>` matching `name`

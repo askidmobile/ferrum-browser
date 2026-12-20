@@ -170,7 +170,7 @@ fn popup_handle_id(rt: &JsRuntime, win_id: ObjId) -> Option<u64> {
     }
 }
 
-fn effective_creator_origin(rt: &mut JsRuntime, caller_realm: u16) -> Option<String> {
+pub(crate) fn effective_creator_origin(rt: &mut JsRuntime, caller_realm: u16) -> Option<String> {
     if crate::realms::effective_popup_sandbox(rt, caller_realm)
         .is_some_and(|sb| !sb.allow_same_origin)
     {
@@ -441,7 +441,14 @@ pub(crate) fn rebind_popup_window_handle(
 ) -> ObjId {
     let initial_url = ferrum_net::Url::parse("about:blank").expect("about:blank is valid");
     let global = rt.global_obj;
-    make_opened_window_handle(rt, popup_id, initial_url, global, realm)
+    let win = make_opened_window_handle(rt, popup_id, initial_url, global, realm);
+    if let Some((url, origin)) = rt.popup_locations.get(&popup_id).cloned() {
+        rt.mark_popup_navigated(popup_id, &url, &origin);
+    }
+    if let Some(&closable) = rt.popup_closables.get(&popup_id) {
+        let _ = rt.mark_popup_closable(popup_id, closable);
+    }
+    win
 }
 
 fn read_opened_location_href(rt: &mut JsRuntime, loc_id: ObjId) -> Result<String, JsVal> {
@@ -3586,6 +3593,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                             if !host_known_target {
                                 rt.fullscreen.consume_transient();
                             }
+                            let creator_origin = effective_creator_origin(rt, target_realm);
                             rt.pending_open_tabs.push_back(crate::OpenTabRequest {
                                 url: resolved,
                                 initiator_url,
@@ -3596,7 +3604,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                                 allow_create: can_create,
                                 navigate_if_reused: true,
                                 creator_base_url: None,
-                                creator_origin: None,
+                                creator_origin,
                                 session_storage_snapshot: None,
                                 seq: crate::popup::alloc_popup_seq(),
                             });

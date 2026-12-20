@@ -1876,6 +1876,8 @@ impl Tab {
         let mut installed_mirror_gens: HashMap<u16, u64> = HashMap::new();
         let mut mirror_link_events: Vec<(u16, NodeId, &'static str)> = Vec::new();
         let mut mirror_anim_notices: Vec<(u16, NodeId, ferrum_js::CssAnimationNotice)> = Vec::new();
+        let mut child_open_reqs: Vec<(bool, String, bool, bool, ferrum_js::OpenTabRequest, bool)> =
+            Vec::new();
         let child_ids: Vec<NodeId> = self.frames.children.keys().copied().collect();
         for id in child_ids {
             let sibling_pending = self.js.as_ref().is_some_and(|p| {
@@ -1961,18 +1963,31 @@ impl Tab {
                 });
                 tab.frames.ancestor_microtasks_pending = false;
                 let issuing_gen = self.nav_generation;
-                if let TabAction::OpenNewTab(req) = child_action
-                    && Tab::url_allows_open_target(&self.url, &req.url)
-                    && self.pending_open_tabs.len() < 8
-                {
-                    self.pending_open_tabs.push_back((issuing_gen, req, false));
+                let child_opaque = tab.frames.context.as_ref().is_some_and(|c| c.opaque);
+                let child_origin = tab.effective_origin();
+                let allows_top_uncond = child.spec.allows("allow-top-navigation");
+                let allows_top_activated = child
+                    .spec
+                    .allows("allow-top-navigation-by-user-activation");
+                if let TabAction::OpenNewTab(req) = child_action {
+                    child_open_reqs.push((
+                        child_opaque,
+                        child_origin.clone(),
+                        allows_top_uncond,
+                        allows_top_activated,
+                        req,
+                        false,
+                    ));
                 }
                 for (_, req, focus) in tab.opened_by_page() {
-                    if Tab::url_allows_open_target(&self.url, &req.url)
-                        && self.pending_open_tabs.len() < 8
-                    {
-                        self.pending_open_tabs.push_back((issuing_gen, req, focus));
-                    }
+                    child_open_reqs.push((
+                        child_opaque,
+                        child_origin.clone(),
+                        allows_top_uncond,
+                        allows_top_activated,
+                        req,
+                        focus,
+                    ));
                 }
                 for (_, seq, op) in tab.take_popup_ops() {
                     let _ = ferrum_js::enqueue_tagged_popup_op(
@@ -2266,6 +2281,26 @@ impl Tab {
                 }
             }
             self.drain_parent_microtasks_linked();
+        }
+        let issuing_gen = self.nav_generation;
+        for (child_opaque, child_origin, allows_top_uncond, allows_top_activated, req, focus) in
+            child_open_reqs
+        {
+            if self.try_resolve_child_named_open(
+                child_opaque,
+                &child_origin,
+                allows_top_uncond,
+                allows_top_activated,
+                &req,
+                req.allow_create,
+                storage,
+            ) {
+                continue;
+            }
+            if Tab::url_allows_open_target(&self.url, &req.url) && self.pending_open_tabs.len() < 8
+            {
+                self.pending_open_tabs.push_back((issuing_gen, req, focus));
+            }
         }
         // Route sibling-to-sibling and relayed TopChild messages.
         for (source_ep, target_id, msg) in sibling_msgs {
@@ -3861,6 +3896,15 @@ impl Tab {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn child_top_nav_policy(&self, id: NodeId) -> (bool, bool) {
+        self.frames.children.get(&id).map_or((true, true), |c| {
+            (
+                c.spec.allows("allow-top-navigation"),
+                c.spec.allows("allow-top-navigation-by-user-activation"),
+            )
+        })
+    }
+
     pub(super) fn mirror_mouse_up(
         &mut self,
         id: NodeId,
@@ -4270,8 +4314,16 @@ impl Tab {
                                 && !target_str.eq_ignore_ascii_case("_top")
                                 && !target_str.eq_ignore_ascii_case("_parent")
                                 && js.window_name_matches(realm, target_str);
+                            let is_top_name = !has_noopener
+                                && !target_str.is_empty()
+                                && !is_self_name
+                                && !target_str.eq_ignore_ascii_case("_blank")
+                                && !target_str.eq_ignore_ascii_case("_self")
+                                && !target_str.eq_ignore_ascii_case("_parent")
+                                && js.window_name_matches(0, target_str);
                             let is_named_target = !target_str.is_empty()
                                 && !is_self_name
+                                && !is_top_name
                                 && !target_str.eq_ignore_ascii_case("_blank")
                                 && !target_str.eq_ignore_ascii_case("_self")
                                 && !target_str.eq_ignore_ascii_case("_top")
@@ -4327,6 +4379,7 @@ impl Tab {
                                         {
                                             self.owned_popup_ids.push(id);
                                         }
+                                        let creator_origin = js.realm_effective_origin(realm);
                                         tab_action = TabAction::OpenNewTab(ferrum_js::OpenTabRequest {
                                             url: u,
                                             initiator_url,
@@ -4337,13 +4390,13 @@ impl Tab {
                                             allow_create: true,
                                             navigate_if_reused: true,
                                             creator_base_url: None,
-                                            creator_origin: None,
+                                            creator_origin,
                                             session_storage_snapshot: None,
                                             seq: ferrum_js::alloc_popup_seq(),
                                         });
                                     }
                                 }
-                            } else if target_str.eq_ignore_ascii_case("_top") {
+                            } else if target_str.eq_ignore_ascii_case("_top") || is_top_name {
                                 if js.realm_sandbox_allows_top_nav(realm, true) {
                                     let resolved = js
                                         .document_base_url

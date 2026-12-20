@@ -1157,63 +1157,103 @@ impl BrowserApp {
                             };
                             ferrum_js::PopupSource::ReboundPopup(rebound_id)
                         };
-                        self.tabs[target_idx].deliver_popup_message(
-                            source,
-                            payload,
-                            source_origin,
-                            target_origin,
-                        );
-                        if let ferrum_js::PopupSource::ReboundPopup(rebound_id) = source {
-                            let sender_closable = self
-                                .tabs
-                                .iter()
-                                .find(|t| t.id == opener_tab_id)
-                                .is_none_or(Tab::is_script_closable);
+                        let (delivery_pid, delivery_gen, handle_origin) = match source {
+                            ferrum_js::PopupSource::ReboundPopup(rebound_id) => {
+                                let eff = self.tabs[target_idx].effective_origin();
+                                (rebound_id, target_gen, (eff != "null").then_some(eff))
+                            }
+                            ferrum_js::PopupSource::Popup(pid, _) => {
+                                let orig = self
+                                    .tabs
+                                    .iter()
+                                    .find(|t| t.id == opener_tab_id)
+                                    .and_then(|t| t.opener_origin.clone());
+                                (pid, target_gen, orig)
+                            }
+                            ferrum_js::PopupSource::Opener(..) => (popup_id, target_gen, None),
+                        };
+                        let sender_meta = self.tabs.iter().find(|t| t.id == opener_tab_id).map(|t| {
+                            (t.is_script_closable(), t.committed_popup_location())
+                        });
+                        if let Some((sender_closable, sender_loc)) = sender_meta {
                             if !sender_closable {
                                 self.tabs[target_idx].notify_popup_closable(
-                                    target_gen,
-                                    rebound_id,
+                                    delivery_gen,
+                                    delivery_pid,
                                     false,
                                 );
                             }
-                            if let Some((sender_url, sender_origin)) = self
-                                .tabs
-                                .iter()
-                                .find(|t| t.id == opener_tab_id)
-                                .and_then(Tab::committed_popup_location)
-                            {
+                            if let Some((sender_url, sender_origin)) = sender_loc {
                                 let same = sender_origin != "null"
-                                    && self.tabs[target_idx].effective_origin() == sender_origin;
+                                    && handle_origin.as_deref() == Some(sender_origin.as_str());
                                 if same {
                                     self.tabs[target_idx].notify_popup_navigated(
-                                        target_gen,
-                                        rebound_id,
+                                        delivery_gen,
+                                        delivery_pid,
                                         &sender_url,
                                         &sender_origin,
                                     );
                                 } else {
                                     self.tabs[target_idx].notify_popup_navigated(
-                                        target_gen,
-                                        rebound_id,
+                                        delivery_gen,
+                                        delivery_pid,
                                         "",
                                         "null",
                                     );
                                 }
                             }
                         }
+                        self.tabs[target_idx].deliver_popup_message(
+                            source,
+                            payload,
+                            source_origin,
+                            target_origin,
+                        );
                     }
-                } else if is_alias
-                    && let Some(target_tab) = self
+                } else if is_alias {
+                    let sender_meta = self.tabs.iter().find(|t| t.id == opener_tab_id).map(|t| {
+                        (
+                            t.is_script_closable(),
+                            t.committed_popup_location(),
+                            t.popup_alias_origins.get(&key).cloned(),
+                        )
+                    });
+                    if let Some(target_tab) = self
                         .tabs
                         .iter_mut()
                         .find(|t| t.id == target_tab_id && t.nav_generation == target_nav_gen)
-                {
-                    target_tab.deliver_popup_message(
-                        ferrum_js::PopupSource::Popup(popup_id, reply_realm),
-                        payload,
-                        source_origin,
-                        target_origin,
-                    );
+                    {
+                        if let Some((sender_closable, sender_loc, alias_origin)) = sender_meta {
+                            if !sender_closable {
+                                target_tab.notify_popup_closable(target_nav_gen, popup_id, false);
+                            }
+                            if let Some((sender_url, sender_origin)) = sender_loc {
+                                let same = sender_origin != "null"
+                                    && alias_origin.as_deref() == Some(sender_origin.as_str());
+                                if same {
+                                    target_tab.notify_popup_navigated(
+                                        target_nav_gen,
+                                        popup_id,
+                                        &sender_url,
+                                        &sender_origin,
+                                    );
+                                } else {
+                                    target_tab.notify_popup_navigated(
+                                        target_nav_gen,
+                                        popup_id,
+                                        "",
+                                        "null",
+                                    );
+                                }
+                            }
+                        }
+                        target_tab.deliver_popup_message(
+                            ferrum_js::PopupSource::Popup(popup_id, reply_realm),
+                            payload,
+                            source_origin,
+                            target_origin,
+                        );
+                    }
                 }
             }
         }

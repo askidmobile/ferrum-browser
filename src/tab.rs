@@ -1138,6 +1138,63 @@ impl Tab {
     }
 
     /// Returns this tab's effective serialized web origin for popup SOP checks.
+    /// Resolves a host-managed child iframe's named `OpenTabRequest` against this
+    /// tab's own `window.name` when the child is same-origin, preventing duplicate
+    /// top-level tabs and honoring top-navigation sandbox restrictions.
+    pub(super) fn try_resolve_child_named_open(
+        &mut self,
+        child_opaque: bool,
+        child_origin: &str,
+        allows_top_uncond: bool,
+        allows_top_activated: bool,
+        req: &ferrum_js::OpenTabRequest,
+        user_activation: bool,
+        storage: &mut BrowserStorage,
+    ) -> bool {
+        let Some(ref target_name) = req.window_name else {
+            return false;
+        };
+        if target_name.is_empty()
+            || self.current_window_name().as_deref() != Some(target_name.as_str())
+        {
+            return false;
+        }
+        let self_origin = self.effective_origin();
+        if child_opaque || self_origin == "null" || child_origin != self_origin {
+            return false;
+        }
+        let can_nav = if self.frames.context.is_none() {
+            allows_top_uncond || (user_activation && allows_top_activated)
+        } else {
+            true
+        };
+        if can_nav && req.navigate_if_reused && self.is_allowed_open_target(&req.url) {
+            let blank_creator = (req.url.scheme == "about"
+                && req.url.opaque.as_deref() == Some("blank")
+                && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin))
+            .then(|| BlankCreator {
+                base_url: req.creator_base_url.clone().or_else(|| {
+                    req.initiator_url
+                        .as_ref()
+                        .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+                        .cloned()
+                }),
+                origin: req.creator_origin.clone().or_else(|| {
+                    req.initiator_url
+                        .as_ref()
+                        .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+                        .map(Url::web_origin)
+                }),
+            })
+            .filter(|bc| bc.base_url.is_some() || bc.origin.is_some());
+            let http_req = req.clone().into_http_request();
+            self.send_request_with_blank_creator(http_req, true, blank_creator, storage);
+            self.needs_style_and_layout = true;
+            self.needs_repaint = true;
+        }
+        true
+    }
+
     pub(crate) fn effective_origin(&self) -> String {
         if self.popup_sandbox.is_some_and(|sb| !sb.allow_same_origin) {
             return String::from("null");
@@ -1438,6 +1495,10 @@ impl Tab {
             self.record_owned_popup(id);
             id
         });
+        let creator_origin = {
+            let origin = self.effective_origin();
+            (origin != "null").then_some(origin)
+        };
         ferrum_js::OpenTabRequest {
             url: target_url,
             initiator_url,
@@ -1450,7 +1511,7 @@ impl Tab {
             allow_create: true,
             navigate_if_reused: true,
             creator_base_url: None,
-            creator_origin: None,
+            creator_origin,
             session_storage_snapshot: None,
             seq: ferrum_js::alloc_popup_seq(),
         }
@@ -11414,13 +11475,18 @@ impl Tab {
                     }
                     return TabAction::None;
                 }
-                let (action, reply, keep_pressed, child_opened, child_ops) =
+                let (allows_top_uncond, allows_top_activated) = self.child_top_nav_policy(id);
+                let (action, reply, keep_pressed, child_opened, child_ops, child_meta) =
                     self.in_frame(id, |child| {
                         let action = child.release_mouse(vp, button, x, y, mods, storage, menu);
                         let keep = child.mouse_buttons_mask != 0 || child.is_capturing_pointer();
                         let opened = child.opened_by_page();
                         let ops = child.take_popup_ops();
-                        (action, child.context_reply.take(), keep, opened, ops)
+                        let meta = (
+                            child.frames.context.as_ref().is_some_and(|c| c.opaque),
+                            child.effective_origin(),
+                        );
+                        (action, child.context_reply.take(), keep, opened, ops, meta)
                     });
                 if keep_pressed {
                     self.frames.pressed = Some(id);
@@ -11432,6 +11498,17 @@ impl Tab {
                 }
                 let issuing_gen = self.nav_generation;
                 for (_, req, focus) in child_opened {
+                    if self.try_resolve_child_named_open(
+                        child_meta.0,
+                        &child_meta.1,
+                        allows_top_uncond,
+                        allows_top_activated,
+                        &req,
+                        req.allow_create,
+                        storage,
+                    ) {
+                        continue;
+                    }
                     if self.is_allowed_open_target(&req.url) && self.pending_open_tabs.len() < 8 {
                         self.pending_open_tabs.push_back((issuing_gen, req, focus));
                     }
@@ -11445,10 +11522,21 @@ impl Tab {
                         64,
                     );
                 }
-                if let TabAction::OpenNewTab(req) = action
-                    && self.is_allowed_open_target(&req.url)
-                {
-                    return TabAction::OpenNewTab(req);
+                if let TabAction::OpenNewTab(req) = action {
+                    if self.try_resolve_child_named_open(
+                        child_meta.0,
+                        &child_meta.1,
+                        allows_top_uncond,
+                        allows_top_activated,
+                        &req,
+                        true,
+                        storage,
+                    ) {
+                        return TabAction::TitleOrUrlChanged;
+                    }
+                    if self.is_allowed_open_target(&req.url) {
+                        return TabAction::OpenNewTab(req);
+                    }
                 }
             } else if self.frames.is_visual_mirror(id) {
                 let mut finished_range = if button == MouseButton::Left {

@@ -8010,3 +8010,192 @@ fn popup_iframe_alias_origin_creation_session_snapshot_and_script_closable() {
     drop(task_a);
     drop(task_b);
 }
+
+#[test]
+fn lazy_anchor_popup_event_source_location_and_srcdoc_top_named_target() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+    let (xo_base, xo_task) = common::server(16, |req| {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let body = match path {
+            "/xo-pop" => concat!(
+                "<!doctype html><html><body><script>",
+                "if (window.opener) window.opener.postMessage('from-xo-anchor', '*');",
+                "</script>xo-pop</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>xo:{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+    let xo_pop_url = format!("{xo_base}/xo-pop");
+    let (base, task) = common::server(24, move |req| {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let body = match path {
+            "/start" => format!(
+                concat!(
+                    "<!doctype html><html><body style='margin:0'>",
+                    "<script>",
+                    "window.name = 'main';",
+                    "window.__anchorResults = [];",
+                    "window.addEventListener('message', (e) => {{",
+                    "  let href;",
+                    "  try {{ href = e.source.location.href; }} catch (err) {{ href = err.name; }}",
+                    "  window.__anchorResults.push(e.data + '|' + href);",
+                    "}});",
+                    "</script>",
+                    "<a id='same' href='/anchor-pop' target='preview' style='display:block;width:200px;height:30px'>same</a>",
+                    "<a id='xo' href='{}' target='xoPreview' style='display:block;width:200px;height:30px'>xo</a>",
+                    "<iframe id='sb' sandbox='allow-scripts allow-popups allow-same-origin' style='display:block;width:200px;height:30px;border:0' ",
+                    "srcdoc=\"<body style='margin:0'><a href='/blocked-top' target='main' style='display:block;width:200px;height:30px'>sb</a></body>\"></iframe>",
+                    "<iframe id='ok' style='display:block;width:200px;height:30px;border:0' ",
+                    "srcdoc=\"<body style='margin:0'><a href='/top-dest' target='main' style='display:block;width:200px;height:30px'>ok</a></body>\"></iframe>",
+                    "<script>",
+                    "const dyn = document.createElement('iframe');",
+                    "dyn.id = 'inheap';",
+                    "dyn.style.cssText = 'display:block;width:200px;height:30px;border:0';",
+                    "dyn.srcdoc = \"<body style='margin:0'><a href='/top-dest-inheap' target='main' style='display:block;width:200px;height:30px'>inheap</a></body>\";",
+                    "document.body.appendChild(dyn);",
+                    "void dyn.contentWindow;",
+                    "</script>",
+                    "</body></html>",
+                ),
+                xo_pop_url,
+            ),
+            "/anchor-pop" => concat!(
+                "<!doctype html><html><body><script>",
+                "if (window.opener) window.opener.postMessage('from-anchor', '*');",
+                "</script>anchor-pop</body></html>",
+            )
+            .to_owned(),
+            "/top-dest" => "<!doctype html><html><body>top-dest</body></html>".to_owned(),
+            "/top-dest-inheap" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<script>window.name = 'main';</script>",
+                "<iframe id='ok2' style='display:block;width:200px;height:30px;border:0' ",
+                "srcdoc=\"<body style='margin:0'><a href='/top-dest' target='main' style='display:block;width:200px;height:30px'>ok2</a></body>\"></iframe>",
+                "</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/start"));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..12 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1a. Same-origin `<a target="preview">` popup sends its first message immediately on load:
+    //     lazily materialized `event.source.location.href` must report the committed URL, not `about:blank`.
+    click_at(&mut p, 40.0, 15.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/anchor-pop");
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("window.__anchorResults.join(',')"),
+        format!("from-anchor|{base}/anchor-pop"),
+        "lazily created event.source for same-origin anchor popup must expose committed URL"
+    );
+    p.app.close_tab(1);
+    assert_eq!(p.app.tabs.len(), 1);
+
+    // 1b. Cross-origin `<a target="xoPreview">` popup sends its first message:
+    //     lazily materialized `event.source.location.href` must throw SecurityError, not return `about:blank`.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 45.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("window.__anchorResults[1] || ''"),
+        "from-xo-anchor|SecurityError",
+        "lazily created event.source for cross-origin anchor popup must throw SecurityError"
+    );
+    p.app.close_tab(1);
+    assert_eq!(p.app.tabs.len(), 1);
+
+    // 2a. Sandboxed `srcdoc` iframe (allow-scripts allow-popups, no top-nav) clicking `<a target='main'>`
+    //     matches the top window's name `main` and is blocked by top-navigation sandbox rules instead
+    //     of opening a duplicate tab.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 75.0);
+    assert_eq!(
+        p.app.tabs.len(),
+        1,
+        "sandboxed srcdoc iframe clicking target matching top.name must not spawn a duplicate tab"
+    );
+    assert_eq!(
+        p.app.tabs[0].url.path, "/start",
+        "sandboxed srcdoc iframe without top-nav permission must not navigate top window"
+    );
+
+    // 2b. In-heap (`VisualMirror`) `srcdoc` iframe clicking `<a href='/top-dest-inheap' target='main'>`
+    //     must navigate the existing top-level window in-place rather than opening a duplicate tab.
+    click_at(&mut p, 40.0, 135.0);
+    assert_eq!(
+        p.app.tabs.len(),
+        1,
+        "in-heap srcdoc iframe clicking target matching top.name must reuse top window"
+    );
+    assert_eq!(
+        p.app.tabs[0].url.path, "/top-dest-inheap",
+        "in-heap srcdoc iframe clicking target matching top.name must navigate the top window"
+    );
+
+    // 2c. Host-managed parser `srcdoc` iframe clicking `<a href='/top-dest' target='main'>`
+    //     must likewise navigate the existing top-level window in-place.
+    click_at(&mut p, 40.0, 15.0);
+    assert_eq!(
+        p.app.tabs.len(),
+        1,
+        "host-managed srcdoc iframe clicking target matching top.name must reuse top window"
+    );
+    assert_eq!(
+        p.app.tabs[0].url.path, "/top-dest",
+        "host-managed srcdoc iframe clicking target matching top.name must navigate the top window"
+    );
+
+    drop(task);
+    drop(xo_task);
+}
