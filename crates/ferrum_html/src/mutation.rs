@@ -344,27 +344,25 @@ impl Document {
             } else {
                 std::borrow::Cow::Borrowed(name)
             };
-            let idx = el.find_attr_no_ns(&lookup).or_else(|| {
-                if html_lower {
-                    el.attributes
-                        .iter()
-                        .position(|(k, _)| k.eq_ignore_ascii_case(name))
-                } else {
-                    None
+            let idx = el.find_attr_by_qname(&lookup, false);
+            let (local_name, namespace, old) = if let Some(i) = idx {
+                (
+                    el.attr_local_name(i).unwrap_or(&lookup).to_owned(),
+                    el.attr_namespace(i).map(str::to_owned),
+                    Some(el.attributes[i].1.to_owned()),
+                )
+            } else {
+                if removing {
+                    return;
                 }
-            });
-            let old = idx.map(|i| el.attributes[i].1.as_str());
-            if removing && old.is_none() {
-                return;
-            }
-            let local_name = lookup.into_owned();
-            let old = old.map(str::to_owned);
+                (lookup.into_owned(), None, None)
+            };
             self.mutations.push(
                 &self.nodes,
                 target,
                 Change::Attribute {
                     local_name,
-                    namespace: None,
+                    namespace,
                 },
                 old.as_deref(),
             );

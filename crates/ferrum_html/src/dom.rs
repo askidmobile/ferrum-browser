@@ -1421,11 +1421,11 @@ impl Document {
         }
         if ns.is_none() {
             self.reset_canvas_attribute(node, local);
-            if local.eq_ignore_ascii_case("id") {
-                self.id_generation = self.dirty_generation;
-            }
         }
         self.mark_tree_mutated(node);
+        if ns.is_none() && local.eq_ignore_ascii_case("id") {
+            self.id_generation = self.dirty_generation;
+        }
         stored_qname
     }
 
@@ -1470,11 +1470,11 @@ impl Document {
                 self.modal_dialogs.retain(|&n| n != node);
             }
             self.reset_canvas_attribute(node, local_name);
-            if local_name.eq_ignore_ascii_case("id") {
-                self.id_generation = self.dirty_generation;
-            }
         }
         self.mark_tree_mutated(node);
+        if ns.is_none() && local_name.eq_ignore_ascii_case("id") {
+            self.id_generation = self.dirty_generation;
+        }
         Some((old_qname, old_val))
     }
 

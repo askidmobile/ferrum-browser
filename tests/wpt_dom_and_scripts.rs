@@ -874,6 +874,51 @@ fn codex_round1_live_attr_clone_adopt_mirror_script_reconcile_and_xpath_pi() {
                     return `xpath:${cCount}|${piAll}|${piWork}|${piName}|${piVal}`;
                 }
 
+                // 4. Codex Round 2: IdIndex invalidation on setAttributeNS/removeAttributeNS(null, "id", ...)
+                const bigDoc = new Document();
+                const bigRoot = bigDoc.createElement("root");
+                bigDoc.appendChild(bigRoot);
+                let targetEl = null;
+                for (let i = 0; i < 80; i++) {
+                    const item = bigDoc.createElement("item");
+                    item.setAttribute("id", "n" + i);
+                    if (i === 40) targetEl = item;
+                    bigRoot.appendChild(item);
+                }
+                for (let i = 0; i < 16; i++) {
+                    if (bigDoc.getElementById("n40") !== targetEl) return "id-index-warmup";
+                }
+                targetEl.setAttribute("id", "mid40");
+                if (bigDoc.getElementById("mid40") !== targetEl) return "id-set-mid";
+                targetEl.setAttributeNS(null, "id", "ns40");
+                if (bigDoc.getElementById("mid40") !== null || bigDoc.getElementById("ns40") !== targetEl) {
+                    return "id-setns-stale";
+                }
+                targetEl.removeAttributeNS(null, "id");
+                if (bigDoc.getElementById("ns40") !== null) {
+                    return "id-removens-stale";
+                }
+
+                // 5. Codex Round 2: MutationObserver record metadata on setAttribute/removeAttribute("p:x")
+                const nsXml = new DOMParser().parseFromString("<r xmlns:p='urn:test' p:x='old'/>", "application/xml");
+                const rEl = nsXml.documentElement;
+                const mo = new MutationObserver(() => {});
+                mo.observe(rEl, { attributes: true, attributeOldValue: true });
+                rEl.setAttribute("p:x", "new");
+                rEl.removeAttribute("p:x");
+                const recs = mo.takeRecords();
+                if (
+                    recs.length !== 2 ||
+                    recs[0].attributeName !== "x" ||
+                    recs[0].attributeNamespace !== "urn:test" ||
+                    recs[0].oldValue !== "old" ||
+                    recs[1].attributeName !== "x" ||
+                    recs[1].attributeNamespace !== "urn:test" ||
+                    recs[1].oldValue !== "new"
+                ) {
+                    return "bad-qname-mutation-records:" + JSON.stringify(recs.map(r => [r.attributeName, r.attributeNamespace, r.oldValue]));
+                }
+
                 return "ok";
             })();
         }, 0);
