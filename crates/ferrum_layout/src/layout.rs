@@ -10138,6 +10138,35 @@ mod overlay_and_scroll_tests {
     }
 
     #[test]
+    fn balanced_words_keep_spaces_line_count_and_box_width() {
+        fn find(node: &LayoutNode, id: NodeId) -> Option<&LayoutNode> {
+            if node.dom_node == Some(id) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|c| find(c, id))
+        }
+        // Use the actual font metrics to leave room for four words, with
+        // their three separators, regardless of the platform font fallback.
+        let html = "<div id=a>abc abc abc abc abc abc</div><div id=b>abc abc abc abc abc abc</div>";
+        let css = "body{margin:0;font:16px/20px monospace}";
+        let (measure_doc, measure) = layout_for(html, css, 900., 400.);
+        let runs = &find(&measure.root, measure_doc.get_element_by_id("a").unwrap()).unwrap().text_runs;
+        let width = (runs[3].rect.right() - runs[0].rect.x).ceil() + 1.;
+        let (doc, tree) = layout_for(html,
+            &format!("{css} div{{width:{width}px}} #b{{text-wrap:balance}}"), 900., 400.);
+        let node = |id| find(&tree.root, doc.get_element_by_id(id).unwrap()).unwrap();
+        let rows = |n: &LayoutNode| n.text_runs.chunk_by(|a, b| a.rect.y == b.rect.y)
+            .map(<[_]>::len).collect::<Vec<_>>();
+        assert_eq!(rows(node("a")), [4, 2]);
+        assert_eq!(rows(node("b")), [3, 3]);
+        assert_eq!(node("b").dims.content.width, width);
+        assert_eq!(node("a").dims.content.height, node("b").dims.content.height);
+        let balanced = &node("b").text_runs;
+        assert!(balanced[1].rect.x > balanced[0].rect.right());
+        assert_eq!(balanced[0].rect.x, balanced[3].rect.x);
+    }
+
+    #[test]
     fn balanced_inline_rows_preserve_line_count_and_alignment() {
         let cells = |name: &str| (1..=6)
             .map(|i| format!(r#"<i id="{name}{i}"></i>"#))
