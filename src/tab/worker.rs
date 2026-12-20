@@ -644,6 +644,7 @@ struct Status {
     dirty_pixels_pct: u8,
     telemetry_seq: u32,
     renderer_epoch: u32,
+    window_name: Option<String>,
 }
 impl Status {
     fn new(tab: &Tab) -> Self {
@@ -694,6 +695,13 @@ impl Status {
             dirty_pixels_pct,
             telemetry_seq,
             renderer_epoch: ferrum_js::current_net_request_epoch(),
+            window_name: tab.current_window_name().and_then(|n| {
+                let mut end = n.len().min(4096);
+                while end > 0 && !n.is_char_boundary(end) {
+                    end -= 1;
+                }
+                (end > 0).then(|| n[..end].to_owned())
+            }),
         }
     }
 }
@@ -2020,6 +2028,7 @@ impl Client {
                 status.renderer_epoch,
             );
             tab.title = status.title;
+            tab.window_name = status.window_name;
             tab.nav_generation = status.generation;
             tab.url = status.url;
             tab.resolve_base_url = status.base;
@@ -2358,6 +2367,7 @@ struct Renderer {
     last_telemetry_seq: u32,
     last_inspector_panel: Option<DevToolsTab>,
     last_inspector_at: Option<Instant>,
+    last_window_name: Option<String>,
 }
 impl Renderer {
     fn new(
@@ -2386,6 +2396,7 @@ impl Renderer {
                 }
             }
         }));
+        let last_window_name = tab.window_name.clone();
         Self {
             pipe,
             tab,
@@ -2411,6 +2422,7 @@ impl Renderer {
             last_telemetry_seq: 0,
             last_inspector_panel: None,
             last_inspector_at: None,
+            last_window_name,
         }
     }
     fn attach_media_waker(&mut self) {
@@ -2870,6 +2882,11 @@ impl Renderer {
             && self
                 .last_inspector_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(250));
+        let cur_win_name = tab.current_window_name();
+        let win_name_changed = cur_win_name != self.last_window_name;
+        if win_name_changed {
+            self.last_window_name = cur_win_name;
+        }
         report |=
             old != (
                 tab.nav_generation,
@@ -2881,6 +2898,7 @@ impl Renderer {
                 || frame.is_some()
                 || favicon.is_some()
                 || net_changed
+                || win_name_changed
                 || (view.visible && view.panel.is_some() && tel_changed)
                 || panel_changed
                 || periodic_inspector_due;

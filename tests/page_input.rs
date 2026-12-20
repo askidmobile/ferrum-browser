@@ -5707,3 +5707,123 @@ fn popup_inherits_sandbox_initializes_window_name_and_forwards_from_http_iframe(
 
     drop(task);
 }
+
+#[test]
+fn anchor_target_reuses_existing_named_popup_and_tracks_window_name_updates() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(24, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/host" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="open-btn" style="display:block;width:200px;height:30px"
+                          onclick="window.__w = window.open('/p1', 'preview')">Open</button>
+                  <a id="a-mouse" href="/p2" target="preview"
+                     style="display:block;width:200px;height:30px">Mouse</a>
+                  <button id="btn-prog" style="display:block;width:200px;height:30px"
+                          onclick="document.getElementById('a-prog').click()">Prog</button>
+                  <a id="a-prog" href="/p3" target="preview" style="display:none">ProgLink</a>
+                  <a id="a-noop" href="/p4" target="preview" rel="noopener"
+                     style="display:block;width:200px;height:30px">Noop</a>
+                  <a id="a-renamed" href="/p7" target="renamed"
+                     style="display:block;width:200px;height:30px">Renamed</a>
+                </body>"#,
+            ),
+            "/p1" | "/p2" | "/p3" | "/p4" | "/p5" | "/p7" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!(
+                    "<!doctype html><body><script>window.__seenName = window.name;</script>{path}</body>"
+                ),
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/host"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Open named popup `'preview'` via `window.open`.
+    click_at(&mut p, 50.0, 15.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/p1");
+    assert_eq!(p.eval("window.__seenName"), "preview");
+
+    // 2. Mouse click on `<a target="preview">` reuses tab 1 instead of opening tab 2.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 45.0);
+    assert_eq!(p.app.tabs.len(), 2, "<a target='preview'> must reuse existing popup tab");
+    assert_eq!(p.app.active_tab, 1);
+    assert_eq!(p.app.tabs[1].url.path, "/p2");
+
+    // 3. Programmatic `anchor.click()` on `<a target="preview">` also reuses tab 1.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 75.0);
+    assert_eq!(p.app.tabs.len(), 2, "programmatic a.click() must reuse existing popup tab");
+    assert_eq!(p.app.active_tab, 1);
+    assert_eq!(p.app.tabs[1].url.path, "/p3");
+
+    // 4. `<a target="preview" rel="noopener">` opens a fresh tab without reusing tab 1.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 105.0);
+    assert_eq!(p.app.tabs.len(), 3, "rel=noopener must not reuse named popup");
+    assert_eq!(p.app.tabs[2].url.path, "/p4");
+    assert_eq!(p.eval("window.__seenName"), "");
+
+    // 5. Rename tab 1 to `'renamed'` and navigate same-origin; new name persists
+    // and `<a target="renamed">` reuses tab 1 while `<a target="preview">` opens a new tab.
+    p.app.active_tab = 1;
+    p.eval("window.name = 'renamed'; location.href = '/p5';");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[1].url.path, "/p5");
+    assert_eq!(p.eval("window.__seenName"), "renamed");
+
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 135.0);
+    assert_eq!(p.app.tabs.len(), 3, "<a target='renamed'> must reuse renamed tab 1");
+    assert_eq!(p.app.active_tab, 1);
+    assert_eq!(p.app.tabs[1].url.path, "/p7");
+
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 45.0);
+    assert_eq!(p.app.tabs.len(), 4, "old name 'preview' must open a new tab after rename");
+    assert_eq!(p.app.tabs[3].url.path, "/p2");
+
+    drop(task);
+}

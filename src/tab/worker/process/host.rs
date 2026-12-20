@@ -319,15 +319,23 @@ impl Host {
             false.encode()
         }
     }
-    fn begin(&self, data: &[u8]) -> io::Result<Vec<u8>> {
+    fn begin(&mut self, data: &[u8]) -> io::Result<Vec<u8>> {
         let begin = Begin::decode(data)?;
+        let updated_name = begin
+            .window_name
+            .as_deref()
+            .filter(|n| !n.is_empty() && n.len() <= 4096)
+            .map(str::to_owned);
         let nav = lock(&self.gate).from_page(
             begin,
             &self.current.network,
             self.session.history.address(),
         );
         match nav {
-            Some(next) => self.handoff(next),
+            Some(next) => {
+                self.session.popup.window_name = updated_name;
+                self.handoff(next)
+            }
             None => false.encode(),
         }
     }
@@ -735,6 +743,11 @@ impl Host {
             if (0.1..=10.).contains(&status.zoom) {
                 self.session.zoom = status.zoom;
             }
+            self.session.popup.window_name = status
+                .window_name
+                .as_deref()
+                .filter(|n| !n.is_empty() && n.len() <= 4096)
+                .map(str::to_owned);
         }
         if !lock(&self.gate).validate(&mut update, &doc.network, &doc.requested) {
             save_ranges(&mut self.prev_ranges, frame_delta.as_ref());

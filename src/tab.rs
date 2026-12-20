@@ -1004,6 +1004,10 @@ pub struct Tab {
     /// `(opener_tab_id, opener_nav_gen, popup_id)` when this tab was opened by
     /// script via `window.open()` without `noopener`.
     pub(crate) opener: Option<(u32, u64, u64)>,
+    /// `(opener_tab_id, opener_nav_gen)` for auxiliary tabs opened with a target
+    /// browsing-context name (including `<a target="name">` without `noopener`),
+    /// used to resolve subsequent named target navigations.
+    pub(crate) named_opener: Option<(u32, u64)>,
     /// Browsing-context name (`window.name`) for this top-level tab.
     pub(crate) window_name: Option<String>,
     /// Inherited sandbox restrictions active on this tab or host-managed iframe.
@@ -1062,6 +1066,18 @@ impl Tab {
         if let Some(sb) = popup.sandbox {
             self.js_enabled &= sb.allow_scripts;
         }
+    }
+
+    /// Returns the live top-level browsing-context name (`window.name`), reading
+    /// directly from the active JS runtime when available.
+    pub(crate) fn current_window_name(&self) -> Option<String> {
+        if self.frames.context.is_none()
+            && let Some(js) = &self.js
+        {
+            let name = ferrum_js::frames::window_name(js);
+            return (!name.is_empty()).then_some(name);
+        }
+        self.window_name.clone()
     }
 
     fn empty(
@@ -1214,6 +1230,7 @@ impl Tab {
             smooth_scroll: SmoothWheelAnimator::default(),
             net_waker: None,
             opener: None,
+            named_opener: None,
             window_name: None,
             popup_sandbox: None,
             pending_open_tabs: VecDeque::new(),
@@ -1990,7 +2007,11 @@ impl Tab {
         if self.frames.context.is_none() && let Some(renderer) = &self.http.renderer {
             if renderer.document != 0 {
                 req.referrer_policy.get_or_insert(self.http.referrer_policy);
-                let begin = worker::process::Begin { request: req, push: push_history };
+                let begin = worker::process::Begin {
+                    request: req,
+                    push: push_history,
+                    window_name: self.window_name.clone(),
+                };
                 let _ = renderer.peer.request::<bool>(ferrum_platform::ipc::Service::Begin, &begin);
                 return;
             }
@@ -11334,7 +11355,17 @@ impl Tab {
                     .and_then(|el| el.get_attr("target"))
                     .map(|s| s.trim().to_owned())
                     .unwrap_or_default();
-                let is_self_name = !anchor_target.is_empty()
+                let has_noopener = link_node
+                    .and_then(|id| self.doc()?.as_element(id))
+                    .and_then(|el| el.get_attr("rel"))
+                    .is_some_and(|v| {
+                        v.split_ascii_whitespace().any(|tok| {
+                            tok.eq_ignore_ascii_case("noopener")
+                                || tok.eq_ignore_ascii_case("noreferrer")
+                        })
+                    });
+                let is_self_name = !has_noopener
+                    && !anchor_target.is_empty()
                     && !anchor_target.eq_ignore_ascii_case("_blank")
                     && self
                         .js
@@ -11352,6 +11383,7 @@ impl Tab {
                     is_named_target.then(|| anchor_target.clone()),
                 );
                 if is_named_target
+                    && !has_noopener
                     && self.js.as_mut().is_some_and(|js| {
                         js.navigate_named_iframe(
                             0,

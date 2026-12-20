@@ -4182,11 +4182,17 @@ impl Tab {
                             && let Some((aid, href)) = resolve_live_anchor(&js.doc, target)
                             && !ferrum_js::forms::disabled(&js.doc, aid)
                         {
-                            let (link_target, ref_pol) = js
+                            let (link_target, has_noopener, ref_pol) = js
                                 .doc
                                 .as_element(aid)
                                 .map(|el| {
                                     let t = el.get_attr("target").map(str::to_owned);
+                                    let noopener = el.get_attr("rel").is_some_and(|v| {
+                                        v.split_ascii_whitespace().any(|tok| {
+                                            tok.eq_ignore_ascii_case("noopener")
+                                                || tok.eq_ignore_ascii_case("noreferrer")
+                                        })
+                                    });
                                     let rp = if el.get_attr("rel").is_some_and(|v| {
                                         v.split_ascii_whitespace()
                                             .any(|tok| tok.eq_ignore_ascii_case("noreferrer"))
@@ -4196,10 +4202,22 @@ impl Tab {
                                         el.get_attr("referrerpolicy")
                                             .and_then(ReferrerPolicy::parse)
                                     };
-                                    (t, rp)
+                                    (t, noopener, rp)
                                 })
-                                .unwrap_or((None, None));
+                                .unwrap_or((None, false, None));
                             let target_str = link_target.as_deref().unwrap_or("").trim();
+                            let is_self_name = !has_noopener
+                                && !target_str.is_empty()
+                                && !target_str.eq_ignore_ascii_case("_blank")
+                                && !target_str.eq_ignore_ascii_case("_top")
+                                && !target_str.eq_ignore_ascii_case("_parent")
+                                && js.window_name_matches(realm, target_str);
+                            let is_named_target = !target_str.is_empty()
+                                && !is_self_name
+                                && !target_str.eq_ignore_ascii_case("_blank")
+                                && !target_str.eq_ignore_ascii_case("_self")
+                                && !target_str.eq_ignore_ascii_case("_top")
+                                && !target_str.eq_ignore_ascii_case("_parent");
                             if mods.ctrl {
                                 if let Ok(u) = js.document_base_url.join(href.trim())
                                     && js.base_url.allows_navigation_to(&u)
@@ -4217,23 +4235,31 @@ impl Tab {
                                         sandbox: js.realm_inherited_popup_sandbox(realm),
                                     });
                                 }
-                            } else if target_str.eq_ignore_ascii_case("_blank") {
-                                if js.realm_allows_popup(realm)
-                                    && let Ok(u) = js.document_base_url.join(href.trim())
+                            } else if target_str.eq_ignore_ascii_case("_blank") || is_named_target {
+                                if let Ok(u) = js.document_base_url.join(href.trim())
                                     && js.base_url.allows_navigation_to(&u)
                                     && matches!(u.scheme.as_str(), "http" | "https")
                                 {
-                                    let initiator_url =
-                                        matches!(js.base_url.scheme.as_str(), "http" | "https")
-                                            .then(|| js.base_url.clone());
-                                    tab_action = TabAction::OpenNewTab(ferrum_js::OpenTabRequest {
-                                        url: u,
-                                        initiator_url,
-                                        referrer_policy: ref_pol.or(Some(self.http.referrer_policy)),
-                                        popup_id: None,
-                                        window_name: None,
-                                        sandbox: js.realm_inherited_popup_sandbox(realm),
-                                    });
+                                    let eff_rp = ref_pol.or(Some(self.http.referrer_policy));
+                                    if is_named_target
+                                        && !has_noopener
+                                        && js.navigate_named_iframe(realm, target_str, u.clone(), eff_rp)
+                                    {
+                                        // Navigated an existing named iframe in-place.
+                                    } else if js.realm_allows_popup(realm) {
+                                        let initiator_url =
+                                            matches!(js.base_url.scheme.as_str(), "http" | "https")
+                                                .then(|| js.base_url.clone());
+                                        tab_action = TabAction::OpenNewTab(ferrum_js::OpenTabRequest {
+                                            url: u,
+                                            initiator_url,
+                                            referrer_policy: eff_rp,
+                                            popup_id: None,
+                                            window_name: (is_named_target && !has_noopener)
+                                                .then(|| target_str.to_owned()),
+                                            sandbox: js.realm_inherited_popup_sandbox(realm),
+                                        });
+                                    }
                                 }
                             } else if target_str.eq_ignore_ascii_case("_top") {
                                 if js.realm_sandbox_allows_top_nav(realm, true) {

@@ -256,16 +256,30 @@ impl Permissions {
                 reply.link = None;
             }
         }
+        if let Some(status) = &mut update.status
+            && status
+                .window_name
+                .as_ref()
+                .is_some_and(|n| n.is_empty() || n.len() > 4096)
+        {
+            status.window_name = None;
+        }
+        let broker_sandbox = self.sandbox;
+        let opaque_tab = broker_sandbox.is_some_and(|sb| !sb.allow_same_origin);
         let sanitize_initiator = |initiator: &mut Option<Url>| {
-            if matches!(url.scheme.as_str(), "http" | "https") {
-                if !initiator.as_ref().is_some_and(|from| same_page(from, &url)) {
-                    *initiator = Some(url.clone());
-                }
+            if opaque_tab {
+                *initiator = None;
+            } else if let Some(from) = initiator.as_ref()
+                && matches!(from.scheme.as_str(), "http" | "https")
+                && (same_page(from, &url) || net.permits(from))
+            {
+                // Keep broker-verified top-level or non-anonymous iframe initiator URL.
+            } else if matches!(url.scheme.as_str(), "http" | "https") {
+                *initiator = Some(url.clone());
             } else {
                 *initiator = None;
             }
         };
-        let broker_sandbox = self.sandbox;
         update.opened.retain_mut(|(req, _)| {
             if !content_target(&url, &req.url) {
                 return false;
@@ -288,7 +302,7 @@ impl Permissions {
             true
         });
         update.opened.truncate(8);
-        let broker_origin = if matches!(url.scheme.as_str(), "http" | "https") {
+        let top_origin = if !opaque_tab && matches!(url.scheme.as_str(), "http" | "https") {
             url.web_origin()
         } else {
             String::from("null")
@@ -302,14 +316,26 @@ impl Permissions {
                 true
             }
             ferrum_js::PopupOp::Close(_) | ferrum_js::PopupOp::Focus(_) => true,
-            ferrum_js::PopupOp::PostMessage(_, payload, source_origin, target_origin)
-            | ferrum_js::PopupOp::ReplyMessage(_, _, _, payload, source_origin, target_origin) => {
+            ferrum_js::PopupOp::PostMessage(_, payload, source_origin, target_origin) => {
                 if payload.len() > ferrum_js::MAX_POPUP_MESSAGE_BYTES.saturating_mul(2)
                     || target_origin.len() > 2048
                 {
                     return false;
                 }
-                *source_origin = broker_origin.clone();
+                if opaque_tab {
+                    *source_origin = String::from("null");
+                } else if source_origin != "null" && !net.permits_origin(source_origin) {
+                    return false;
+                }
+                true
+            }
+            ferrum_js::PopupOp::ReplyMessage(_, _, _, payload, source_origin, target_origin) => {
+                if payload.len() > ferrum_js::MAX_POPUP_MESSAGE_BYTES.saturating_mul(2)
+                    || target_origin.len() > 2048
+                {
+                    return false;
+                }
+                *source_origin = top_origin.clone();
                 true
             }
         });
@@ -360,4 +386,100 @@ fn context_reply_needs_one_current_active_press_and_release() {
     assert!(gate.activation.is_none() && gate.read.is_none() && gate.write.is_none());
     assert!(accepts(&mut gate, 7, 3));
     assert!(!accepts(&mut gate, 7, 3), "the reply is single-use");
+}
+
+#[test]
+fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
+    use ferrum_js::{PopupOp, PopupSandbox};
+    use ferrum_platform::ipc::Wire;
+
+    let top_url = Url::parse("https://top.example/page").unwrap();
+    let network = Network::new(HttpClient::new(), 1, 1, top_url.clone(), None);
+
+    // Non-sandboxed tab: keeps verified top origin and explicit `"null"` (opaque iframe),
+    // rejects forged origins not loaded in `network`.
+    let mut gate = Permissions::default();
+    let mut out = Output::default();
+    out.popup_ops.push_back(PopupOp::PostMessage(
+        1,
+        vec![1, 2],
+        String::from("https://top.example"),
+        String::from("*"),
+    ));
+    out.popup_ops.push_back(PopupOp::PostMessage(
+        2,
+        vec![3, 4],
+        String::from("null"),
+        String::from("*"),
+    ));
+    out.popup_ops.push_back(PopupOp::PostMessage(
+        3,
+        vec![5, 6],
+        String::from("https://forged.evil"),
+        String::from("*"),
+    ));
+    out.popup_ops.push_back(PopupOp::ReplyMessage(
+        1,
+        1,
+        1,
+        vec![7],
+        String::from("https://forged.evil"),
+        String::from("*"),
+    ));
+    let (mut packet, _) = Update::from_output(out, None, (0, 0), None, None, 0);
+    assert!(gate.validate(&mut packet, &network, &top_url));
+    assert_eq!(packet.popup_ops.len(), 3);
+    assert!(matches!(
+        &packet.popup_ops[0],
+        PopupOp::PostMessage(1, _, src, _) if src == "https://top.example"
+    ));
+    assert!(matches!(
+        &packet.popup_ops[1],
+        PopupOp::PostMessage(2, _, src, _) if src == "null"
+    ));
+    assert!(matches!(
+        &packet.popup_ops[2],
+        PopupOp::ReplyMessage(1, 1, 1, _, src, _) if src == "https://top.example"
+    ));
+
+    // Opaque sandboxed popup (`allow-scripts allow-popups`, without `allow-same-origin`):
+    // both `PostMessage` and `ReplyMessage` must be forced to `"null"`.
+    let opaque_sb = PopupSandbox::from_attr("allow-scripts allow-popups");
+    let mut sb_gate = Permissions::with_sandbox(Some(opaque_sb));
+    let mut sb_out = Output::default();
+    sb_out.popup_ops.push_back(PopupOp::PostMessage(
+        10,
+        vec![1],
+        String::from("https://top.example"),
+        String::from("*"),
+    ));
+    sb_out.popup_ops.push_back(PopupOp::ReplyMessage(
+        1,
+        1,
+        10,
+        vec![2],
+        String::from("https://top.example"),
+        String::from("*"),
+    ));
+    let (mut sb_packet, _) = Update::from_output(sb_out, None, (0, 0), None, None, 0);
+    assert!(sb_gate.validate(&mut sb_packet, &network, &top_url));
+    assert_eq!(sb_packet.popup_ops.len(), 2);
+    assert!(matches!(
+        &sb_packet.popup_ops[0],
+        PopupOp::PostMessage(10, _, src, _) if src == "null"
+    ));
+    assert!(matches!(
+        &sb_packet.popup_ops[1],
+        PopupOp::ReplyMessage(1, 1, 10, _, src, _) if src == "null"
+    ));
+
+    // `Begin` wire round-trip preserves updated `window_name` across renderer handoff.
+    let begin = Begin {
+        request: HttpRequest::get(top_url),
+        push: true,
+        window_name: Some(String::from("renamedPopup")),
+    };
+    let encoded = begin.encode().expect("encode Begin");
+    let decoded = Begin::decode(&encoded).expect("decode Begin");
+    assert_eq!(decoded.window_name.as_deref(), Some("renamedPopup"));
 }

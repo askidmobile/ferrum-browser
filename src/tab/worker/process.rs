@@ -73,5 +73,6 @@ pub(super) fn start(
 pub(in crate::tab) struct Begin {
     pub request: HttpRequest,
     pub push: bool,
+    pub window_name: Option<String>,
 }
-ferrum_platform::wire_fields!(Begin { request, push });
+ferrum_platform::wire_fields!(Begin { request, push, window_name });

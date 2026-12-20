@@ -230,7 +230,14 @@ fn prepare_cross_tab_message(
     if args.is_empty() {
         return Err(rt.throw_str("TypeError: 1 argument required, but only 0 present."));
     }
-    let sender = crate::frames::origin_string(rt);
+    let caller_realm = rt.realms.current;
+    let sender = if crate::realms::effective_popup_sandbox(rt, caller_realm)
+        .is_some_and(|sb| !sb.allow_same_origin)
+    {
+        String::from("null")
+    } else {
+        crate::frames::origin_string(rt)
+    };
     let has_third = args.get(2).is_some_and(|v| !matches!(v, JsVal::Undefined));
     let (target, transfer_arg, transfer_is_seq) = if !has_third
         && matches!(
@@ -3214,13 +3221,21 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 let ref_pol = anchor_referrer_policy(&rt.doc, aid);
                 let node_base = rt.node_base_url(aid).clone();
                 let resolved_str = resolve_open_target_url(&node_base, &url);
-                let is_self_name = !target.is_empty()
+                let has_noopener = rt.doc.get_attribute(aid, "rel").is_some_and(|v| {
+                    v.split_ascii_whitespace().any(|tok| {
+                        tok.eq_ignore_ascii_case("noopener")
+                            || tok.eq_ignore_ascii_case("noreferrer")
+                    })
+                });
+                let is_self_name = !has_noopener
+                    && !target.is_empty()
                     && !target.eq_ignore_ascii_case("_blank")
                     && !target.eq_ignore_ascii_case("_top")
                     && !target.eq_ignore_ascii_case("_parent")
                     && crate::frames::window_name_for_realm(rt, target_realm).as_deref()
                         == Some(target);
-                let is_top_name = !target.is_empty()
+                let is_top_name = !has_noopener
+                    && !target.is_empty()
                     && !is_self_name
                     && !target.eq_ignore_ascii_case("_blank")
                     && !target.eq_ignore_ascii_case("_self")
@@ -3234,6 +3249,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                     && !target.eq_ignore_ascii_case("_top")
                     && !target.eq_ignore_ascii_case("_parent");
                 if is_named_iframe
+                    && !has_noopener
                     && let Some(frame_nid) =
                         crate::realms::find_named_iframe_from_realm(rt, target_realm, target)
                 {
@@ -3247,15 +3263,8 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                         ref_pol,
                     );
                 } else {
-                    let opens_new_tab = target.eq_ignore_ascii_case("_blank")
-                        || (target_realm == 0 && is_named_iframe);
+                    let opens_new_tab = target.eq_ignore_ascii_case("_blank") || is_named_iframe;
                     if opens_new_tab {
-                        let has_noopener = rt.doc.get_attribute(aid, "rel").is_some_and(|v| {
-                            v.split_ascii_whitespace().any(|tok| {
-                                tok.eq_ignore_ascii_case("noopener")
-                                    || tok.eq_ignore_ascii_case("noreferrer")
-                            })
-                        });
                         if crate::realms::sandbox_allows_popup(rt, target_realm)
                             && rt.fullscreen.transient()
                             && let Ok(resolved) = node_base.join(url.trim())

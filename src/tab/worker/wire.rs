@@ -221,7 +221,8 @@ wire_fields!(Status {
     scroll_blit_hit,
     dirty_pixels_pct,
     telemetry_seq,
-    renderer_epoch
+    renderer_epoch,
+    window_name
 });
 wire_fields!(NetLogEntry {
     id,

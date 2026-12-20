@@ -529,6 +529,43 @@ impl BrowserApp {
         switch_to: bool,
         opener: Option<(u32, u64)>,
     ) {
+        if let Some(ref target_name) = request.window_name
+            && !target_name.is_empty()
+            && let Some(opener_key) = opener
+        {
+            let opener_parent = self
+                .tabs
+                .iter()
+                .find(|t| t.id == opener_key.0)
+                .and_then(|t| t.opener.map(|(oid, ogen, _)| (oid, ogen)).or(t.named_opener));
+            if let Some(idx) = self.tabs.iter().position(|t| {
+                t.id != opener_key.0
+                    && t.current_window_name().as_deref() == Some(target_name.as_str())
+                    && t.popup_sandbox == request.sandbox
+                    && (t.named_opener == Some(opener_key)
+                        || t.opener.is_some_and(|(oid, ogen, _)| (oid, ogen) == opener_key)
+                        || opener_parent.is_some_and(|p| t.id == p.0)
+                        || (opener_parent.is_some()
+                            && (t.named_opener == opener_parent
+                                || t.opener
+                                    .is_some_and(|(oid, ogen, _)| Some((oid, ogen)) == opener_parent))))
+            }) {
+                if let Some(pid) = request.popup_id
+                    && self.tabs[idx].opener.is_none()
+                {
+                    self.tabs[idx].opener = Some((opener_key.0, opener_key.1, pid));
+                }
+                let http_req = request.into_http_request();
+                self.tabs[idx].send_request(http_req, true, &mut self.storage);
+                if switch_to {
+                    self.active_tab = idx;
+                    self.refresh_after_tab_switch();
+                }
+                self.top_chrome_dirty = true;
+                self.needs_redraw = true;
+                return;
+            }
+        }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let popup_id = request.popup_id;
@@ -541,6 +578,7 @@ impl BrowserApp {
         let tab_opener = opener
             .zip(popup_id)
             .map(|((opener_tab_id, opener_nav_gen), pid)| (opener_tab_id, opener_nav_gen, pid));
+        let has_named_link = tab_opener.is_some() || window_name.is_some();
         let popup_init = crate::tab::TabPopupInit {
             opener: tab_opener,
             window_name,
@@ -574,6 +612,9 @@ impl BrowserApp {
                 popup_init,
             )
         };
+        if has_named_link {
+            tab.named_opener = opener;
+        }
         tab.configure_gpu_video(self.gpu_video_overlay);
         self.tabs.push(tab);
         if switch_to {
