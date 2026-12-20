@@ -65,7 +65,9 @@ mod calls;
 pub(crate) mod array;
 
 use crate::ast::*;
-use crate::parser::{parse_script, PreParsedScript};
+#[cfg(test)]
+use crate::parser::parse_script;
+use crate::parser::{parse_script_with_origin, PreParsedScript};
 use crate::value::*;
 use ferrum_html::{Document, NodeId};
 use ferrum_image::ImageResource;
@@ -152,6 +154,15 @@ impl StmtFlow {
             other=>Err(other.updated(Some(last.clone())))
         }
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct CallFrame {
+    pub fn_obj: Option<ObjId>,
+    pub label: Option<&'static str>,
+    pub origin: Option<Arc<ScriptOrigin>>,
+    pub pos: u32,
+    pub is_constructor: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -339,7 +350,7 @@ pub struct JsRuntime {
 
     pub step_budget: usize,
     pub call_depth: usize,
-    pub(crate) active_calls: Vec<ObjId>,
+    pub(crate) active_calls: Vec<CallFrame>,
     template_objects: FxHashMap<usize,(std::sync::Weak<TemplateParts>,ObjId)>,
     converting: Vec<ObjId>,
     joining: Vec<ObjId>,
@@ -1164,6 +1175,16 @@ impl JsRuntime {
             .document_base_url_for(realm, &self.document_base_url)
     }
 
+    #[inline]
+    pub(crate) fn dom_interface_in_realm(&self, realm: u16, key: &str) -> Option<ObjId> {
+        self.realms.dom_interface_for(realm, &self.dom_interfaces, key)
+    }
+
+    #[inline]
+    pub(crate) fn timeline_in_realm(&self, realm: u16) -> Option<&crate::performance::Timeline> {
+        self.realms.timeline_for(realm, &self.timeline)
+    }
+
     /// Notifies the owning in-heap child realm that a nested host-backed `<iframe>`
     /// finished loading (or failed/denied), allowing its `window.load` to proceed.
     pub fn on_nested_remote_frame_done(&mut self, frame: NodeId) {
@@ -1617,6 +1638,11 @@ impl JsRuntime {
         for &root_o in self.gc_temp_roots.iter().chain(&self.kept_objects) {
             mark_obj(root_o, &mut obj_marked, &mut obj_work);
         }
+        for frame in &self.active_calls {
+            if let Some(fn_id) = frame.fn_obj {
+                mark_obj(fn_id, &mut obj_marked, &mut obj_work);
+            }
+        }
         mark_env(self.global_env, &mut env_marked, &mut env_work);
 
         self.template_objects.retain(|_,(key,id)| {
@@ -1971,6 +1997,18 @@ impl JsRuntime {
                         for entry in entries {mark_obj(entry.id,&mut obj_marked,&mut obj_work);}
                     }
                     ObjectKind::LayoutObserver(o) => mark_obj(o.callback,&mut obj_marked,&mut obj_work),
+                    ObjectKind::IntersectionObserverEntry(e) => {
+                        for val in [
+                            &e.root_bounds,
+                            &e.bounding_client_rect,
+                            &e.intersection_rect,
+                            &e.target,
+                        ] {
+                            if let JsVal::Object(v) = *val {
+                                mark_obj(v, &mut obj_marked, &mut obj_work);
+                            }
+                        }
+                    }
                     ObjectKind::MutationObserver(callback) => mark_obj(*callback, &mut obj_marked, &mut obj_work),
                     ObjectKind::Body(body) => {
                         for o in body.roots() { mark_obj(o, &mut obj_marked, &mut obj_work); }
@@ -2745,18 +2783,68 @@ impl JsRuntime {
         self.report_window_error(&text, Some(err_val));
     }
 
+    pub(crate) fn current_default_script_url(&self) -> String {
+        if let Some(url) = self
+            .current_script
+            .and_then(|nid| self.doc.get_attribute(nid, "src"))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .and_then(|src| self.document_base_url.join(&src).ok())
+        {
+            return url.to_string();
+        }
+        if self.workers.dedicated() {
+            return self.document_base_url.to_string();
+        }
+        if self.realms.current != 0
+            && let Some(doc_url) = self.realms.current_doc_url().filter(|s| !s.is_empty())
+        {
+            return doc_url.to_owned();
+        }
+        self.base_url.to_string()
+    }
+
+    #[inline]
+    pub(crate) fn set_frame_pos(&mut self, pos: u32) {
+        if pos != NO_POS
+            && let Some(frame) = self
+                .active_calls
+                .iter_mut()
+                .rev()
+                .find(|f| f.origin.is_some())
+        {
+            frame.pos = pos;
+        }
+    }
+
     pub fn eval_script(&mut self, source: &str) -> Result<JsVal, String> {
+        self.eval_script_with_url(source, None)
+    }
+
+    pub fn eval_script_with_url(
+        &mut self,
+        source: &str,
+        source_url: Option<&str>,
+    ) -> Result<JsVal, String> {
         // Pointer-keyed identifier caches must not retain entries for ASTs
         // that are about to be dropped and whose addresses can be reused.
         self.ident_cache.clear();
-        let stmts = match parse_script(source) {
+        let fallback_url;
+        let effective_url = match source_url.filter(|s| !s.is_empty()) {
+            Some(u) => Some(u),
+            None => {
+                fallback_url = self.current_default_script_url();
+                (!fallback_url.is_empty()).then_some(fallback_url.as_str())
+            }
+        };
+        let (stmts, origin) = match parse_script_with_origin(source, effective_url) {
             Ok(s) => s,
             Err(e) => {
                 self.log_script_compile_error(&e);
                 return Err(e);
             }
         };
-        self.eval_pre_parsed(PreParsedScript { stmts })
+        self.eval_pre_parsed(PreParsedScript { stmts, origin })
     }
 
     /// Compile an inline HTML `on*` event handler with WHATWG HTML §8.1.7.1
@@ -2769,7 +2857,8 @@ impl JsRuntime {
     ) -> Option<JsVal> {
         self.ident_cache.clear();
         let src = format!("(function(event) {{ {code}\n}})");
-        let stmts = match parse_script(&src) {
+        let default_url = self.current_default_script_url();
+        let (stmts, _) = match parse_script_with_origin(&src, Some(&default_url)) {
             Ok(s) => s,
             Err(e) => {
                 self.log_script_compile_error(&e);
@@ -2808,18 +2897,23 @@ impl JsRuntime {
     /// Evaluates a background pre-parsed script with the default script step budget,
     /// logging uncaught runtime errors to `self.console` identically to `eval_script`.
     pub fn eval_pre_parsed(&mut self, script: PreParsedScript) -> Result<JsVal, String> {
-        self.eval_parsed(&script.stmts, SCRIPT_STEP_BUDGET).map_err(|thrown| {
-            let msg = self.format_console_val(&thrown, 0);
-            if !crate::interrupt::requested() {
-                let text = format!("Uncaught {msg}");
-                self.console.push(ConsoleEntry {
-                    level: LogLevel::Error,
-                    text: text.clone(),
-                });
-                self.report_window_error(&text, Some(thrown));
-            }
-            msg
-        })
+        if script.origin.resolved_url().is_none() {
+            let default_url = self.current_default_script_url();
+            script.origin.set_default_url(&default_url);
+        }
+        self.eval_parsed_with_origin(&script.stmts, Some(script.origin), SCRIPT_STEP_BUDGET)
+            .map_err(|thrown| {
+                let msg = self.format_console_val(&thrown, 0);
+                if !crate::interrupt::requested() {
+                    let text = format!("Uncaught {msg}");
+                    self.console.push(ConsoleEntry {
+                        level: LogLevel::Error,
+                        text: text.clone(),
+                    });
+                    self.report_window_error(&text, Some(thrown));
+                }
+                msg
+            })
     }
 
     /// Evaluates the `Result` produced by [`crate::pre_parse_script`], logging either
@@ -2841,29 +2935,48 @@ impl JsRuntime {
     /// value so an embedder can distinguish a thrown object from its text.
     /// Nested evaluations share the caller's remaining instruction budget.
     pub fn eval_parsed(&mut self, stmts: &[JsStmt], budget: usize) -> Result<JsVal, JsVal> {
-        self.run_parsed(stmts, budget.min(self.task_budget()))
+        self.run_parsed(stmts, None, budget.min(self.task_budget()))
+    }
+
+    pub(crate) fn eval_parsed_with_origin(
+        &mut self,
+        stmts: &[JsStmt],
+        origin: Option<Arc<ScriptOrigin>>,
+        budget: usize,
+    ) -> Result<JsVal, JsVal> {
+        self.run_parsed(stmts, origin, budget.min(self.task_budget()))
     }
 
     /// Isolated exhaustive Test262 sweeps. Compiled for the test worker
     /// only. Scripts running inside pages always use eval_parsed.
     #[cfg(feature = "conformance")]
     pub fn eval_conformance_case(&mut self, stmts: &[JsStmt], budget: usize) -> Result<JsVal, JsVal> {
-        self.run_parsed(stmts, budget.min(250_000_000))
+        self.run_parsed(stmts, None, budget.min(250_000_000))
     }
 
-    fn run_parsed(&mut self, stmts: &[JsStmt], budget: usize) -> Result<JsVal, JsVal> {
+    fn run_parsed(
+        &mut self,
+        stmts: &[JsStmt],
+        origin: Option<Arc<ScriptOrigin>>,
+        budget: usize,
+    ) -> Result<JsVal, JsVal> {
         if self.call_depth == 0 {
             self.with_perf_stage(
                 PerfStage::JsEval,
                 Self::current_script_perf_detail,
-                |rt| rt.with_canvas_batch(|rt| rt.run_parsed_inner(stmts, budget)),
+                |rt| rt.with_canvas_batch(|rt| rt.run_parsed_inner(stmts, origin, budget)),
             )
         } else {
-            self.with_canvas_batch(|rt| rt.run_parsed_inner(stmts, budget))
+            self.with_canvas_batch(|rt| rt.run_parsed_inner(stmts, origin, budget))
         }
     }
 
-    fn run_parsed_inner(&mut self, stmts: &[JsStmt], budget: usize) -> Result<JsVal, JsVal> {
+    fn run_parsed_inner(
+        &mut self,
+        stmts: &[JsStmt],
+        origin: Option<Arc<ScriptOrigin>>,
+        budget: usize,
+    ) -> Result<JsVal, JsVal> {
         self.ident_cache.clear();
         if self.call_depth == 0 {
             self.step_budget = budget;
@@ -2876,11 +2989,26 @@ impl JsRuntime {
             self.mark_annex_b_functions(stmts, false, None);
         }
         self.hoist_declarations(stmts, global_env);
+        let pushed_top = if let Some(orig) = origin {
+            self.active_calls.push(CallFrame {
+                fn_obj: None,
+                label: None,
+                origin: Some(orig),
+                pos: 0,
+                is_constructor: false,
+            });
+            true
+        } else {
+            false
+        };
         let res = self.exec_stmt_list(stmts, global_env, JsVal::Object(self.global_obj))
             .map(|flow| match flow {
                 StmtFlow::Normal(v) | StmtFlow::Return(v) => v,
                 _ => JsVal::Undefined,
             });
+        if pushed_top {
+            self.active_calls.pop();
+        }
         self.envs[global_env.0].strict=previous;
         if self.call_depth == 0 {
             let rooted = match &res {
@@ -5344,7 +5472,24 @@ impl JsRuntime {
         self.call_depth += 1;
         let first_scope=self.call_scopes.len();
         let mut next=None;
-        self.active_calls.push(fn_obj);
+        let frame_for = |heap: &[JsObject], id: ObjId, is_ctor: bool| -> CallFrame {
+            let (origin, pos) = match &heap[id.0].kind {
+                ObjectKind::Function(JsFunction::User { ast, .. }) => match &ast.source {
+                    Some(src) => (Some(Arc::clone(&src.origin)), src.start),
+                    None => (None, 0),
+                },
+                _ => (None, 0),
+            };
+            CallFrame {
+                fn_obj: Some(id),
+                label: None,
+                origin,
+                pos,
+                is_constructor: is_ctor,
+            }
+        };
+        let initial_frame = frame_for(&self.heap, fn_obj, new_target.is_some());
+        self.active_calls.push(initial_frame);
         let mut result = self.call_function_inner(fn_obj, this_val, args,new_target,&mut next);
         self.release_call_scopes(first_scope);
         while let Some(call)=next.take() {
@@ -5354,7 +5499,8 @@ impl JsRuntime {
                 result=Err(error);
                 break;
             }
-            *self.active_calls.last_mut().unwrap()=call.function;
+            let replacement = frame_for(&self.heap, call.function, false);
+            *self.active_calls.last_mut().unwrap() = replacement;
             result=self.call_function_inner(call.function,call.receiver,&call.args,None,&mut next);
             self.recycle_args(call.args);
             self.release_call_scopes(first_scope);
@@ -6730,18 +6876,20 @@ impl JsRuntime {
         &mut self,
         callee: &JsExpr,
         args: &[ArrayElem],
+        new_pos: u32,
         env: EnvId,
         this_val: &JsVal,
     ) -> Result<JsVal, JsVal> {
         let ctor_val = self.eval_expr(callee, env, this_val)?;
         let arg_vals = self.eval_arg_list(args, env, this_val)?;
+        self.set_frame_pos(new_pos);
         let hint_fn = |expr: &JsExpr| -> String {
             let e = match expr {
                 JsExpr::Sequence(list) => list.last().unwrap_or(expr),
                 other => other,
             };
             match e {
-                JsExpr::Ident(n) => n.clone(),
+                JsExpr::Ident(n) => n.as_str().to_owned(),
                 JsExpr::Member(m) => format!(".{}", m.prop),
                 JsExpr::Index { .. } => String::from("[index]"),
                 _ => format!("{e:?}").chars().take(60).collect(),
@@ -6836,6 +6984,7 @@ impl JsRuntime {
                 (old, next)
             }
             JsExpr::Ident(name) => {
+                self.set_frame_pos(name.pos);
                 let strict = self.envs[env.0].strict;
                 let binding = self.name_ref(env, name, target)?;
                 let old = binding.read(self, name, strict)?;
@@ -6930,6 +7079,7 @@ impl JsRuntime {
 
         let (mut val, mut receiver) = match cur {
             JsExpr::Ident(name) => {
+                self.set_frame_pos(name.pos);
                 let mut base = None;
                 let v = self.lookup_receiver_impl(env, name, &mut base, false, Some(cur as *const JsExpr as usize))?;
                 (v, base.map_or(JsVal::Undefined, JsVal::Object))
@@ -6945,19 +7095,24 @@ impl JsRuntime {
                         val = JsVal::Undefined;
                         receiver = JsVal::Undefined;
                     } else {
+                        self.set_frame_pos(m.pos);
                         let next = self.get_member_ic(&val, &m.prop, &m.ic)?;
                         receiver = val;
                         val = next;
                     }
                 }
                 JsExpr::Index {
-                    index, optional, ..
+                    index,
+                    optional,
+                    pos,
+                    ..
                 } => {
                     if *optional && val.is_nullish() {
                         val = JsVal::Undefined;
                         receiver = JsVal::Undefined;
                     } else {
                         let idx = self.eval_expr(index, env, this_val)?;
+                        self.set_frame_pos(*pos);
                         let next = self.get_computed(&val, idx)?;
                         receiver = val;
                         val = next;
@@ -6969,6 +7124,7 @@ impl JsRuntime {
                         receiver = JsVal::Undefined;
                     } else {
                         let arg_vals = self.eval_arg_list(&c.args, env, this_val)?;
+                        self.set_frame_pos(c.pos);
                         let JsVal::Object(function) = val else {
                             self.recycle_args(arg_vals);
                             return Err(self.throw_str(format!(
@@ -7212,6 +7368,7 @@ impl JsRuntime {
                     target: next_t,
                     value: next_v,
                     infer_name: next_infer,
+                    ..
                 } = cur_value
                 {
                     self.check_budget()?;
@@ -7271,6 +7428,7 @@ impl JsRuntime {
                 Ok(next)
             }
             JsExpr::Ident(name) => {
+                self.set_frame_pos(name.pos);
                 let strict = self.envs[env.0].strict;
                 let binding = self.name_ref(env, name, target)?;
                 let final_v = if op == JsAssignOp::Assign {
@@ -7375,12 +7533,15 @@ impl JsRuntime {
                 let value = self.eval_expr(&p.1, env, this_val)?;
                 self.private_in(env, &p.0, value)
             }
-            JsExpr::Ident(name) => self.lookup_ident_cached(expr as *const JsExpr as usize, env, name),
+            JsExpr::Ident(name) => {
+                self.set_frame_pos(name.pos);
+                self.lookup_ident_cached(expr as *const JsExpr as usize, env, name)
+            }
             JsExpr::Template(tpl) => {
                 self.eval_template_expr(&tpl.parts, &tpl.exprs, env, this_val)
             }
             JsExpr::TaggedTemplate(tt) => {
-                self.prepare_tag(&tt.tag, &tt.parts, &tt.exprs, env, this_val)?.run(self)
+                self.prepare_tag(&tt.tag, &tt.parts, &tt.exprs, tt.pos, env, this_val)?.run(self)
             }
             JsExpr::Array(elems) => self.eval_array_literal(elems, env, this_val),
             JsExpr::Object(props) => self.eval_object_literal(props, env, this_val),
@@ -7424,12 +7585,14 @@ impl JsRuntime {
                 if m.optional && obj.is_nullish() {
                     return Ok(JsVal::Undefined);
                 }
+                self.set_frame_pos(m.pos);
                 self.get_member_ic(&obj, &m.prop, &m.ic)
             }
             JsExpr::Index {
                 object,
                 index,
                 optional,
+                pos,
             } => {
                 if Self::is_deep_postfix(object) {
                     return self.eval_postfix_chain(expr, env, this_val);
@@ -7439,12 +7602,14 @@ impl JsRuntime {
                     return Ok(JsVal::Undefined);
                 }
                 let idx = self.eval_expr(index, env, this_val)?;
+                self.set_frame_pos(*pos);
                 self.get_computed(&obj, idx)
             }
             JsExpr::Call(call) => {
                 let callee = &call.callee;
                 let args = &call.args;
                 let optional = call.optional;
+                let call_pos = call.pos;
                 if Self::is_deep_postfix(callee) {
                     return self.eval_postfix_chain(expr, env, this_val);
                 }
@@ -7456,6 +7621,7 @@ impl JsRuntime {
                 {
                     let (target, receiver) = match callee {
                         JsExpr::Ident(name) => {
+                            self.set_frame_pos(name.pos);
                             if self.envs[env.0].with_active {
                                 let mut base = None;
                                 let v = self.lookup_receiver_impl(env, name, &mut base, false, Some(callee as *const JsExpr as usize))?;
@@ -7466,6 +7632,7 @@ impl JsRuntime {
                         }
                         JsExpr::Member(m) if !m.optional => {
                             let recv = self.eval_expr(&m.object, env, this_val)?;
+                            self.set_frame_pos(m.pos);
                             if recv.is_nullish() {
                                 return Err(self.throw_str(format!(
                                     "TypeError: Cannot read properties of {} (reading '{}')",
@@ -7476,9 +7643,10 @@ impl JsRuntime {
                             let v = self.get_member_ic(&recv, &m.prop, &m.ic)?;
                             (Some(v), recv)
                         }
-                        JsExpr::Index { object, index, optional } if !*optional => {
+                        JsExpr::Index { object, index, optional, pos } if !*optional => {
                             let recv = self.eval_expr(object, env, this_val)?;
                             let idx = self.eval_expr(index, env, this_val)?;
+                            self.set_frame_pos(*pos);
                             if recv.is_nullish() {
                                 return Err(self.nullish_property_error(&recv, &idx, false));
                             }
@@ -7497,6 +7665,7 @@ impl JsRuntime {
                                 let ArrayElem::Single(e) = a else { unreachable!() };
                                 vals[i] = self.eval_expr(e, env, this_val)?;
                             }
+                            self.set_frame_pos(call_pos);
                             if let ObjectKind::Function(JsFunction::Native { func, name }) =
                                 &self.heap[id.0].kind
                             {
@@ -7561,13 +7730,14 @@ impl JsRuntime {
                         for a in args {
                             if let ArrayElem::Single(e) = a { self.eval_expr(e, env, this_val)?; }
                         }
+                        self.set_frame_pos(call_pos);
                         return Err(self.not_callable(callee));
                     }
                 }
-                self.prepare_call(callee, args, optional, env, this_val)?
+                self.prepare_call(callee, args, optional, call_pos, env, this_val)?
                     .run(self)
             }
-            JsExpr::New(n) => self.eval_new_expr(&n.callee, &n.args, env, this_val),
+            JsExpr::New(n) => self.eval_new_expr(&n.callee, &n.args, n.pos, env, this_val),
             JsExpr::Unary(op, inner) => {
                 if matches!(&**inner, JsExpr::Unary(..)) {
                     return self.eval_unary_chain(expr, env, this_val);
@@ -7699,7 +7869,11 @@ impl JsRuntime {
                 target,
                 value,
                 infer_name,
-            } => self.eval_assign_expr(*op, target, value, *infer_name, env, this_val),
+                pos,
+            } => {
+                self.set_frame_pos(*pos);
+                self.eval_assign_expr(*op, target, value, *infer_name, env, this_val)
+            }
             JsExpr::Sequence(list) => {
                 let mut last = JsVal::Undefined;
                 for e in list {

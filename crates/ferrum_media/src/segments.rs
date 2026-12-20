@@ -10,6 +10,9 @@ use std::{
 const ADDRESS_SPACE: u64 = 1 << 48;
 pub const MAX_BUFFER_BYTES: usize = 96 * 1024 * 1024;
 pub const MAX_APPEND: usize = 32 * 1024 * 1024;
+/// Safety margin behind `HTMLMediaElement.currentTime` (2.0s in microseconds)
+/// preserved during W3C MSE §3.5.4 automatic coded frame eviction.
+pub const EVICTION_SAFETY_MARGIN_US: i64 = 2_000_000;
 pub type Ranges = Vec<(i64, i64)>;
 
 /// Bounded range display for diagnostics. Include both the first and last
@@ -363,9 +366,134 @@ impl Buffer {
             self.timeline_changed();
         }
     }
+    /// W3C MSE §3.5.4 Coded Frame Eviction Algorithm: evicts already-played
+    /// GOPs / coded frames safely behind `current_time_us - EVICTION_SAFETY_MARGIN_US`
+    /// in chronological order until `self.bytes() + incoming_bytes <= limit_bytes`,
+    /// preserving the active GOP's keyframe and updating buffered ranges cleanly.
+    /// Returns the number of encoded bytes freed.
+    ///
+    /// Video is cut by decode-order keyframe index, so leading B-frames of an
+    /// open GOP (decoded after, but presented before, their keyframe) can never
+    /// re-arm dependency removal and wipe the retained GOP. Audio-only buffers
+    /// are cut only at whole segment boundaries. If no candidate releases any
+    /// bytes the buffer is left untouched.
+    pub fn evict_played(
+        &mut self,
+        current_time_us: i64,
+        incoming_bytes: usize,
+        limit_bytes: usize,
+    ) -> usize {
+        let before = self.bytes();
+        if before.saturating_add(incoming_bytes) <= limit_bytes {
+            return 0;
+        }
+        let safe_limit = current_time_us.saturating_sub(EVICTION_SAFETY_MARGIN_US);
+        if safe_limit <= 0 {
+            return 0;
+        }
+        let snapshot = self.storage.clone();
+        let video = self.storage.movie.tracks.iter().position(Track::is_video);
+        let mut changed = false;
+        if let Some(v) = video {
+            // Keyframes in decode order that advance to a newer storage `Unit`,
+            // so every eviction step releases at least one `Arc<[u8]>` chunk.
+            let segment = |offset: u64| {
+                self.storage.bytes.range(..=offset).next_back().map(|(&b, _)| b)
+            };
+            let vframes = &self.storage.movie.tracks[v].frames;
+            let mut prev = vframes.first().and_then(|f| segment(f.offset));
+            let mut keys: Vec<(u64, i64)> = Vec::new();
+            for f in vframes.iter().skip(1) {
+                if f.key && f.pts <= safe_limit {
+                    let seg = segment(f.offset);
+                    if seg != prev {
+                        prev = seg;
+                        keys.push((f.offset, f.pts));
+                    }
+                }
+            }
+            for (offset, pts) in keys {
+                let frames = &mut self.storage.movie.tracks[v].frames;
+                let Some(cut) = frames
+                    .iter()
+                    .position(|f| f.key && f.offset == offset && f.pts == pts)
+                    .filter(|&i| i > 0)
+                else {
+                    continue;
+                };
+                frames.drain(..cut);
+                let retained_min = frames.iter().map(|f| f.pts).min().unwrap_or(pts);
+                for (i, t) in self.storage.movie.tracks.iter_mut().enumerate() {
+                    if i != v {
+                        remove_frames(t, 0, retained_min, false);
+                    }
+                }
+                self.storage.trim();
+                changed = true;
+                if self.storage.len() + self.pending() + incoming_bytes <= limit_bytes {
+                    break;
+                }
+            }
+        } else {
+            // Audio-only: cut at the first frame of each later segment so a
+            // whole `Arc<[u8]>` unit is released by every step.
+            let mut cuts: Vec<i64> = Vec::new();
+            for track in &self.storage.movie.tracks {
+                let segment = |offset: u64| {
+                    self.storage.bytes.range(..=offset).next_back().map(|(&b, _)| b)
+                };
+                let mut prev = track.frames.first().and_then(|f| segment(f.offset));
+                for f in track.frames.iter().skip(1) {
+                    let seg = segment(f.offset);
+                    if seg != prev {
+                        prev = seg;
+                        if f.pts <= safe_limit {
+                            cuts.push(f.pts);
+                        }
+                    }
+                }
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            for cut in cuts {
+                for t in &mut self.storage.movie.tracks {
+                    remove_frames(t, 0, cut, false);
+                }
+                self.storage.trim();
+                changed = true;
+                if self.storage.len() + self.pending() + incoming_bytes <= limit_bytes {
+                    break;
+                }
+            }
+        }
+        if !changed {
+            return 0;
+        }
+        let freed = before.saturating_sub(self.bytes());
+        if freed == 0 {
+            // Never discard playable media without releasing memory.
+            self.storage = snapshot;
+            return 0;
+        }
+        self.timeline_changed();
+        freed
+    }
+
     pub fn append(&mut self, data: &[u8]) -> Res<()> {
-        if data.len() > MAX_APPEND || self.bytes() + data.len() > MAX_BUFFER_BYTES {
+        self.append_at(data, None)
+    }
+
+    pub fn append_at(&mut self, data: &[u8], current_time_us: Option<i64>) -> Res<()> {
+        if data.len() > MAX_APPEND {
             return Err(LIMIT.into());
+        }
+        if self.bytes() + data.len() > MAX_BUFFER_BYTES {
+            if let Some(pos_us) = current_time_us {
+                self.evict_played(pos_us, data.len(), MAX_BUFFER_BYTES);
+            }
+            if self.bytes() + data.len() > MAX_BUFFER_BYTES {
+                return Err(LIMIT.into());
+            }
         }
         let mut schema = self.schema.clone();
         let units = match &mut self.parser {

@@ -855,3 +855,116 @@ fn pcm_player_rate_seek_and_replay_without_codecs() {
     let replayed = wait_until(&player, |s| s.running && !s.seeking && s.position < 500_000);
     assert!(replayed.failed.is_none());
 }
+
+#[test]
+fn mse_evict_played_cuts_strictly_at_keyframe_behind_safety_margin() {
+    let mime = MediaType::parse("video/webm; codecs=vp9").unwrap();
+    let mut b = segments::Buffer::new(&mime).unwrap();
+    let mut init = vp9_init(1, 320);
+    // GOP 0: [0.0s .. 2.0s)
+    init.extend(block(1, 0, true));
+    b.append(&init).unwrap();
+    b.timestamp_offset = 1_000_000;
+    b.append(&block(1, 0, false)).unwrap();
+    // GOP 1: [2.0s .. 4.0s)
+    b.timestamp_offset = 2_000_000;
+    b.append(&block(1, 0, true)).unwrap();
+    b.timestamp_offset = 3_000_000;
+    b.append(&block(1, 0, false)).unwrap();
+    // GOP 2: [4.0s .. 6.0s)
+    b.timestamp_offset = 4_000_000;
+    b.append(&block(1, 0, true)).unwrap();
+    b.timestamp_offset = 5_000_000;
+    b.append(&block(1, 0, false)).unwrap();
+
+    let full_bytes = b.bytes();
+    assert!(full_bytes > 0);
+    // At current_time = 3.5s, safety cutoff = 1.5s; GOP 1 starts at 2.0s > 1.5s, so GOP 0 spans up to 2.0s > 1.5s?
+    // Wait: GOP 1 keyframe is at 2.0s > 1.5s, so no keyframe after GOP 0 is <= 1.5s — nothing evicted yet!
+    assert_eq!(b.evict_played(3_500_000, 1, full_bytes), 0);
+    assert_eq!(b.ranges()[0].0, 0);
+
+    // At current_time = 4.5s, safety cutoff = 2.5s; GOP 1 keyframe is at 2.0s <= 2.5s,
+    // so GOP 0 [0..2.0s) is evicted cleanly while GOP 1 [2.0..4.0s) retains its keyframe!
+    let freed = b.evict_played(4_500_000, 1, full_bytes);
+    assert!(freed > 0 && b.bytes() < full_bytes);
+    assert_eq!(b.ranges()[0].0, 2_000_000);
+}
+
+#[test]
+fn mse_evict_played_preserves_open_gop_leading_b_frames_and_never_truncates_single_unit_audio() {
+    // 1. Video open-GOP in decode order: K1 (pts=2.066s) followed by leading B-frames
+    // B1a (pts=2.000s < K1.pts), B1b (pts=2.033s < K1.pts), and P1 (pts=2.100s > K1.pts).
+    let v_mime = MediaType::parse("video/webm; codecs=vp9").unwrap();
+    let mut vb = segments::Buffer::new(&v_mime).unwrap();
+    let mut gop0 = vp9_init(1, 320);
+    gop0.extend(block(1, 0, true));
+    vb.append(&gop0).unwrap();
+    vb.timestamp_offset = 1_000_000;
+    vb.append(&block(1, 0, false)).unwrap();
+
+    // Build a single WebM Cluster (one storage `Unit`) containing K1, B1a, B1b, P1 in decode order.
+    let mut open_gop_cluster = vec![0x1f, 0x43, 0xb6, 0x75, 0x9f, 0xe7, 0x81, 0];
+    for (rel_ms, key, tag) in [(66u8, true, 10u8), (0, false, 11), (33, false, 12), (100, false, 13)] {
+        open_gop_cluster.extend([0xa3, 0x85, 0x81, 0, rel_ms, if key { 128 } else { 0 }, tag]);
+    }
+    vb.timestamp_offset = 2_000_000;
+    vb.append(&open_gop_cluster).unwrap();
+
+    let v_before = vb.bytes();
+    // At current_time = 4.2s (safe_limit = 2.2s >= K1.pts 2.066s), GOP 0 is evicted while
+    // K1 AND all 3 trailing decode-order frames (B1a, B1b, P1) of GOP 1 MUST survive intact!
+    let v_freed = vb.evict_played(4_200_000, 1, v_before);
+    assert!(v_freed > 0 && vb.bytes() < v_before);
+    let feed = segments::Feed::default();
+    feed.publish(&[&vb], None, false).unwrap();
+    let snap = feed.observe(&mut 0).unwrap();
+    let retained_pts: Vec<(i64, bool)> = snap.movie().tracks[0]
+        .frames
+        .iter()
+        .map(|f| (f.pts, f.key))
+        .collect();
+    assert_eq!(
+        retained_pts,
+        vec![
+            (2_066_000, true),
+            (2_000_000, false),
+            (2_033_000, false),
+            (2_100_000, false),
+        ],
+        "open-GOP leading B-frames and dependent P-frame after cut keyframe must be preserved"
+    );
+
+    // 2. Audio-only single-`Unit` protection: cutting mid-`Unit` would free 0 bytes, so
+    // `evict_played` must NOT discard playable audio until a later `Unit` boundary is <= safe_limit.
+    let a_mime = MediaType::parse("audio/webm; codecs=opus").unwrap();
+    let mut ab = segments::Buffer::new(&a_mime).unwrap();
+    let mut opus_unit0 = vec![
+        0x1a, 0x45, 0xdf, 0xa3, 0x87, 0x42, 0x82, 0x84, b'w', b'e', b'b', b'm', 0x18, 0x53, 0x80,
+        0x67, 0xff, 0x16, 0x54, 0xae, 0x6b, 0xab, 0xae, 0xa9, 0xd7, 0x81, 1, 0x83, 0x81, 2, 0x86,
+        0x86, b'A', b'_', b'O', b'P', b'U', b'S', 0xe1, 0x83, 0x9f, 0x81, 1, 0x63, 0xa2, 0x93,
+    ];
+    opus_unit0.extend_from_slice(b"OpusHead");
+    opus_unit0.extend_from_slice(&[1, 1, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0]);
+    // Cluster 0 with 4 Opus frames at 0ms, 60ms, 120ms, 180ms inside one `append` (`Unit 0`).
+    opus_unit0.extend([0x1f, 0x43, 0xb6, 0x75, 0x9f, 0xe7, 0x81, 0]);
+    for rel_ms in [0u8, 60, 120, 180] {
+        opus_unit0.extend([0xa3, 0x85, 0x81, 0, rel_ms, 128, 0xf8]);
+    }
+    ab.append(&opus_unit0).unwrap();
+    let a_unit0_bytes = ab.bytes();
+    // current_time = 2.1s => safe_limit = 0.1s (100ms), which falls inside `Unit 0` [0..180ms].
+    // Must NOT truncate frames [0, 60ms] for 0 freed bytes!
+    assert_eq!(ab.evict_played(2_100_000, 1, a_unit0_bytes), 0);
+    assert_eq!(ab.bytes(), a_unit0_bytes);
+    assert_eq!(ab.ranges()[0].0, 0);
+
+    // Append `Unit 1` starting at 2.0s; at current_time = 4.5s (safe_limit = 2.5s >= 2.0s),
+    // `Unit 0` is evicted cleanly at the `Unit 1` boundary, freeing real memory!
+    ab.timestamp_offset = 2_000_000;
+    ab.append(&block(1, 0, true)).unwrap();
+    let a_two_units = ab.bytes();
+    let a_freed = ab.evict_played(4_500_000, 1, a_two_units);
+    assert!(a_freed > 0 && ab.bytes() < a_two_units);
+    assert_eq!(ab.ranges()[0].0, 2_000_000);
+}

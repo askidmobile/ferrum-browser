@@ -270,7 +270,7 @@ enum PendingScript {
 
 enum ReadyScript {
     PreParsed(Result<ferrum_js::PreParsedScript, String>),
-    Source(String),
+    Source { code: String, url: String },
     Failed(Option<String>),
 }
 
@@ -2437,9 +2437,13 @@ impl Tab {
                                 NetResourceKind::ExternalScript { .. }
                                     if js_enabled && Self::script_response_allowed(resp) =>
                                 {
+                                    let script_url = resp.final_url.to_string();
                                     parsed_script = std::panic::catch_unwind(|| {
                                         let code = resp.text();
-                                        ferrum_js::pre_parse_script(&code)
+                                        ferrum_js::pre_parse_script_with_url(
+                                            &code,
+                                            Some(&script_url),
+                                        )
                                     })
                                     .ok();
                                 }
@@ -2472,9 +2476,13 @@ impl Tab {
                                         PreloadAs::Script
                                             if js_enabled && Self::script_response_allowed(resp) =>
                                         {
+                                            let script_url = resp.final_url.to_string();
                                             parsed_script = std::panic::catch_unwind(|| {
                                                 let code = resp.text();
-                                                ferrum_js::pre_parse_script(&code)
+                                                ferrum_js::pre_parse_script_with_url(
+                                                    &code,
+                                                    Some(&script_url),
+                                                )
                                             })
                                             .ok();
                                         }
@@ -3152,8 +3160,12 @@ impl Tab {
                     let pre_parsed = if inline_code.len() >= 4096 {
                         let (tx, rx) = mpsc::channel();
                         let src = inline_code.clone();
+                        let doc_url = rt.base_url.to_string();
                         pool::TabPool::global().spawn(move || {
-                            let _ = tx.send(ferrum_js::pre_parse_script(&src));
+                            let _ = tx.send(ferrum_js::pre_parse_script_with_url(
+                                &src,
+                                Some(&doc_url),
+                            ));
                         });
                         Some(rx)
                     } else {
@@ -3690,7 +3702,10 @@ impl Tab {
                             if Self::script_response_allowed(&resp) {
                                 match pre_parsed {
                                     Some(parsed) => ReadyScript::PreParsed(parsed),
-                                    None => ReadyScript::Source(resp.text()),
+                                    None => ReadyScript::Source {
+                                        code: resp.text(),
+                                        url: resp.final_url.to_string(),
+                                    },
                                 }
                             } else {
                                 let detail = if (400..600).contains(&resp.status) {
@@ -6400,9 +6415,9 @@ impl Tab {
                     );
                 }
             }
-            ReadyScript::Source(code) => {
+            ReadyScript::Source { code, url } => {
                 let previous = js.current_script.replace(nid);
-                let _ = js.eval_script(&code);
+                let _ = js.eval_script_with_url(&code, Some(&url));
                 js.current_script = previous;
                 js.clear_write_cursor(nid);
                 if !ferrum_js::Interrupt::requested() {

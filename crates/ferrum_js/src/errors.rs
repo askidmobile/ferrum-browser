@@ -68,38 +68,305 @@ pub(crate) fn suppressed(rt: &mut JsRuntime, error: JsVal, suppressed: JsVal) ->
     JsVal::Object(id)
 }
 
+fn push_sanitized(out: &mut String, text: &str, max_chars: usize) {
+    out.extend(
+        text.chars()
+            .take(max_chars)
+            .map(|c| if c.is_control() { ' ' } else { c }),
+    );
+}
+
+fn is_error_ctor_or_capture_name(name: &str) -> bool {
+    NAMES.contains(&name) || matches!(name, "DOMException" | "QuotaExceededError" | "captureStackTrace")
+}
+
+impl JsRuntime {
+    /// Formats a V8-compatible `eval at <caller> (<url>:<line>:<col>), <anonymous>`
+    /// origin string for `eval(...)` and `new Function(...)` compilations when
+    /// no explicit `//# sourceURL=` pragma overrides it.
+    pub(crate) fn current_eval_origin_url(&self) -> String {
+        let fallback_url = self.current_default_script_url();
+        for frame in self.active_calls.iter().rev() {
+            match frame.fn_obj {
+                Some(id) => {
+                    let ObjectKind::Function(JsFunction::User { ast, .. }) = &self.heap[id.0].kind
+                    else {
+                        continue;
+                    };
+                    let Some(orig) = frame
+                        .origin
+                        .as_deref()
+                        .or_else(|| ast.source.as_ref().map(|s| &*s.origin))
+                    else {
+                        continue;
+                    };
+                    let obj_name = self.heap[id.0]
+                        .props
+                        .get("name")
+                        .filter(|slot| !slot.accessor)
+                        .and_then(|slot| match &slot.value {
+                            JsVal::Str(s) if !s.is_empty() => Some(&**s),
+                            _ => None,
+                        });
+                    let fn_name = ast
+                        .name
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or(obj_name)
+                        .unwrap_or("<anonymous>");
+                    let url = orig
+                        .resolved_url()
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or_else(|| {
+                            if fallback_url.is_empty() {
+                                "<anonymous>"
+                            } else {
+                                fallback_url.as_str()
+                            }
+                        });
+                    let pos = if frame.pos != crate::ast::NO_POS {
+                        frame.pos
+                    } else {
+                        ast.source.as_ref().map_or(0, |s| s.start)
+                    };
+                    let (line, col) = orig.line_col(pos);
+                    if url.len() > 384 {
+                        return format!("{url}");
+                    }
+                    return format!("eval at {fn_name} ({url}:{line}:{col}), <anonymous>");
+                }
+                None => {
+                    let Some(orig) = frame.origin.as_deref() else {
+                        continue;
+                    };
+                    let url = orig
+                        .resolved_url()
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or_else(|| {
+                            if fallback_url.is_empty() {
+                                "<anonymous>"
+                            } else {
+                                fallback_url.as_str()
+                            }
+                        });
+                    let (line, col) = orig.line_col(frame.pos);
+                    if url.len() > 384 {
+                        return format!("{url}");
+                    }
+                    return if let Some(lbl) = frame.label.filter(|s| !s.is_empty()) {
+                        format!("eval at {lbl} ({url}:{line}:{col}), <anonymous>")
+                    } else {
+                        format!("eval at {url}:{line}:{col}, <anonymous>")
+                    };
+                }
+            }
+        }
+        String::from("<anonymous>")
+    }
+}
+
+fn capture_trace(rt: &JsRuntime, skip_until: Option<ObjId>) -> std::rc::Rc<str> {
+    // Capture only JS call names and script URLs + 1-based line:column offsets.
+    // Never retain a closure/environment or put source text, receiver, or argument
+    // values into a page-visible trace.
+    let mut trace = String::new();
+    let mut seen_stop = match skip_until {
+        None => true,
+        Some(stop_fn) => {
+            matches!(
+                &rt.heap[stop_fn.0].kind,
+                ObjectKind::Function(JsFunction::Native {
+                    name: "captureStackTrace",
+                    ..
+                })
+            ) && !rt.active_calls.iter().any(|f| f.fn_obj == Some(stop_fn))
+        }
+    };
+    let mut emitted = 0usize;
+    let fallback_url = rt.current_default_script_url();
+    for (idx, frame) in rt.active_calls.iter().rev().enumerate() {
+        if let Some(stop_fn) = skip_until
+            && !seen_stop
+        {
+            if frame.fn_obj == Some(stop_fn) {
+                seen_stop = true;
+            }
+            continue;
+        }
+        if idx == 0
+            && skip_until.is_none()
+            && let Some(id) = frame.fn_obj
+            && let ObjectKind::Function(JsFunction::Native { name, .. }) = &rt.heap[id.0].kind
+            && is_error_ctor_or_capture_name(name)
+        {
+            continue;
+        }
+
+        match frame.fn_obj {
+            Some(id) => match &rt.heap[id.0].kind {
+                ObjectKind::Function(JsFunction::User { ast, .. }) => {
+                    let obj_name = rt.heap[id.0]
+                        .props
+                        .get("name")
+                        .filter(|slot| !slot.accessor)
+                        .and_then(|slot| match &slot.value {
+                            JsVal::Str(s) if !s.is_empty() => Some(&**s),
+                            _ => None,
+                        });
+                    let fn_name = ast
+                        .name
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or(obj_name);
+                    let origin = frame
+                        .origin
+                        .as_deref()
+                        .or_else(|| ast.source.as_ref().map(|s| &*s.origin));
+                    trace.push_str("\n    at ");
+                    if let Some(orig) = origin {
+                        let url = orig
+                            .resolved_url()
+                            .filter(|u| !u.is_empty())
+                            .unwrap_or_else(|| {
+                                if fallback_url.is_empty() {
+                                    "<anonymous>"
+                                } else {
+                                    fallback_url.as_str()
+                                }
+                            });
+                        let pos = if frame.pos != crate::ast::NO_POS {
+                            frame.pos
+                        } else {
+                            ast.source.as_ref().map_or(0, |s| s.start)
+                        };
+                        let (line, col) = orig.line_col(pos);
+                        if let Some(name) = fn_name {
+                            if frame.is_constructor {
+                                trace.push_str("new ");
+                            }
+                            push_sanitized(&mut trace, name, 128);
+                            trace.push_str(" (");
+                            push_sanitized(&mut trace, url, 512);
+                            let _ = std::fmt::Write::write_fmt(
+                                &mut trace,
+                                format_args!(":{line}:{col})"),
+                            );
+                        } else {
+                            push_sanitized(&mut trace, url, 512);
+                            let _ = std::fmt::Write::write_fmt(
+                                &mut trace,
+                                format_args!(":{line}:{col}"),
+                            );
+                        }
+                    } else {
+                        if frame.is_constructor {
+                            trace.push_str("new ");
+                        }
+                        push_sanitized(&mut trace, fn_name.unwrap_or("<anonymous>"), 128);
+                    }
+                    emitted += 1;
+                }
+                ObjectKind::Function(JsFunction::Native { name, .. }) => {
+                    if name.is_empty() || is_error_ctor_or_capture_name(name) {
+                        continue;
+                    }
+                    trace.push_str("\n    at ");
+                    if frame.is_constructor {
+                        trace.push_str("new ");
+                    }
+                    push_sanitized(&mut trace, name, 128);
+                    trace.push_str(" (<anonymous>)");
+                    emitted += 1;
+                }
+                ObjectKind::Function(JsFunction::WasmExport(w)) => {
+                    trace.push_str("\n    at ");
+                    push_sanitized(&mut trace, &w.export_name, 128);
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut trace,
+                        format_args!(" (wasm://wasm/module:1:{})", w.index.saturating_add(1)),
+                    );
+                    emitted += 1;
+                }
+                _ => continue,
+            },
+            None => {
+                let Some(orig) = frame.origin.as_deref() else {
+                    continue;
+                };
+                let url = orig
+                    .resolved_url()
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or_else(|| {
+                        if fallback_url.is_empty() {
+                            "<anonymous>"
+                        } else {
+                            fallback_url.as_str()
+                        }
+                    });
+                let (line, col) = orig.line_col(frame.pos);
+                trace.push_str("\n    at ");
+                if let Some(lbl) = frame.label.filter(|s| !s.is_empty()) {
+                    push_sanitized(&mut trace, lbl, 128);
+                    trace.push_str(" (");
+                    push_sanitized(&mut trace, url, 512);
+                    let _ =
+                        std::fmt::Write::write_fmt(&mut trace, format_args!(":{line}:{col})"));
+                } else {
+                    push_sanitized(&mut trace, url, 512);
+                    let _ = std::fmt::Write::write_fmt(&mut trace, format_args!(":{line}:{col}"));
+                }
+                emitted += 1;
+            }
+        }
+        if emitted >= 32 {
+            break;
+        }
+    }
+    if !seen_stop {
+        return std::rc::Rc::from("");
+    }
+    trace.into()
+}
+
+fn capture_stack_trace(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let Some(JsVal::Object(target_id)) = args.first().cloned() else {
+        return Err(rt.throw_str("TypeError: Error.captureStackTrace requires an object"));
+    };
+    let skip_until = match args.get(1) {
+        Some(JsVal::Object(fn_id)) if rt.is_callable(*fn_id) => Some(*fn_id),
+        _ => None,
+    };
+    let trace = capture_trace(rt, skip_until);
+    if matches!(rt.heap[target_id.0].kind, ObjectKind::Error(_)) {
+        let formatted = format_error_object_stack(rt, target_id, &trace);
+        let existing = rt.heap[target_id.0]
+            .props
+            .get("stack")
+            .map(|s| (s.configurable, s.accessor, s.writable));
+        if matches!(existing, Some((false, false, true))) {
+            if let Some(slot) = rt.heap[target_id.0].props.get_mut("stack") {
+                slot.value = formatted;
+            }
+        } else {
+            rt.define_captured_stack(target_id, formatted)?;
+        }
+        if let ObjectKind::Error(err_data) = &mut rt.heap[target_id.0].kind {
+            err_data.trace = trace;
+        }
+        return Ok(JsVal::Undefined);
+    }
+    let header_val = stringify(rt, JsVal::Object(target_id), &[])?;
+    let header = rt.val_to_string(&header_val);
+    let formatted = format!("{header}{trace}");
+    rt.define_captured_stack(target_id, JsVal::str(formatted))?;
+    Ok(JsVal::Undefined)
+}
+
 fn object(rt: &mut JsRuntime, name: &str) -> ObjId {
     let proto = intrinsic(rt, name)
         .or_else(|| prototype(rt, name))
         .unwrap_or(rt.object_proto);
-    // Capture only JS call names. Never retain a closure/environment or put
-    // a host path, source text, receiver or argument into a page-visible trace.
-    let mut trace = String::new();
-    for name in rt
-        .active_calls
-        .iter()
-        .rev()
-        .filter_map(|id| {
-            if let ObjectKind::Function(JsFunction::User { ast, .. }) = &rt.heap[id.0].kind {
-                Some(
-                    ast.name
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("<anonymous>"),
-                )
-            } else {
-                None
-            }
-        })
-        .take(24)
-    {
-        trace.push_str("\n    at ");
-        trace.extend(
-            name.chars()
-                .take(128)
-                .map(|c| if c.is_control() { ' ' } else { c }),
-        );
-    }
+    let trace = capture_trace(rt, None);
     let label = NAMES
         .into_iter()
         .find(|&n| n == name)
@@ -108,7 +375,7 @@ fn object(rt: &mut JsRuntime, name: &str) -> ObjId {
         Some(proto),
         ObjectKind::Error(Box::new(ErrorData {
             label,
-            trace: trace.into(),
+            trace,
             dom: None,
         })),
     )
@@ -188,33 +455,54 @@ fn stringify(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVa
         format!("{name}: {message}")
     }))
 }
-fn get_stack(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
-    let JsVal::Object(id) = this else {
-        return Err(rt.throw_str("TypeError: invalid stack receiver"));
-    };
+fn format_error_object_stack(rt: &JsRuntime, id: ObjId, trace: &str) -> JsVal {
     let err = &rt.heap[id.0];
     let ObjectKind::Error(err_data) = &err.kind else {
-        return Ok(JsVal::Undefined);
+        return JsVal::Undefined;
     };
-    let ErrorData { label, trace, dom } = &**err_data;
-    if let Some(detail)=dom{return Ok(JsVal::str(format!("{}{}",detail.text(),trace)))}
-    // Reading a trace must not recurse into user-defined accessors.
-    let data = |key: &str| match err.props.get(key) {
-        Some(slot) if !slot.accessor => match &slot.value {
-            JsVal::Str(s) => Some(&**s),
-            _ => None,
-        },
-        _ => None,
+    let ErrorData { label, dom, .. } = &**err_data;
+    if let Some(detail) = dom {
+        return JsVal::str(format!("{}{}", detail.text(), trace));
+    }
+    // Reading a trace must not recurse into user-defined accessors; walk the
+    // bounded prototype chain for plain string data slots (e.g. `SubError.prototype.name`).
+    let lookup_str = |key: &str| -> Option<&str> {
+        let mut cur = Some(id);
+        for _ in 0..=16 {
+            let cur_id = cur?;
+            let obj = &rt.heap[cur_id.0];
+            if let Some(slot) = obj.props.get(key) {
+                if !slot.accessor
+                    && let JsVal::Str(s) = &slot.value
+                {
+                    return Some(&**s);
+                }
+                return None;
+            }
+            cur = obj.proto;
+        }
+        None
     };
-    let mut result = data("name").unwrap_or(label).to_owned();
-    if let Some(message) = data("message").filter(|m| !m.is_empty()) {
+    let mut result = lookup_str("name").unwrap_or(label).to_owned();
+    if let Some(message) = lookup_str("message").filter(|m| !m.is_empty()) {
         if !result.is_empty() {
             result.push_str(": ");
         }
         result.push_str(message);
     }
     result.push_str(trace);
-    Ok(JsVal::str(result))
+    JsVal::str(result)
+}
+
+fn get_stack(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let JsVal::Object(id) = this else {
+        return Err(rt.throw_str("TypeError: invalid stack receiver"));
+    };
+    let ObjectKind::Error(err_data) = &rt.heap[id.0].kind else {
+        return Ok(JsVal::Undefined);
+    };
+    let trace = err_data.trace.clone();
+    Ok(format_error_object_stack(rt, id, &trace))
 }
 fn set_stack(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     let (JsVal::Object(id), Some(value @ JsVal::Str(_))) = (this, args.first()) else {
@@ -263,6 +551,13 @@ pub(crate) fn install(rt: &mut JsRuntime) {
                 let found=matches!(args.first(),Some(JsVal::Object(o)) if matches!(rt.heap[o.0].kind,ObjectKind::Error(_)));
                 Ok(JsVal::Bool(found))
             });
+            if let Some(JsVal::Object(f)) = rt.heap[ctor.0].props.get("isError").map(|s| s.value.clone()) {
+                rt.heap[f.0].native_length = 1;
+            }
+            rt.set_native_method(ctor, "captureStackTrace", capture_stack_trace);
+            if let Some(JsVal::Object(f)) = rt.heap[ctor.0].props.get("captureStackTrace").map(|s| s.value.clone()) {
+                rt.heap[f.0].native_length = 2;
+            }
         }
         rt.set_hidden(proto, "constructor", JsVal::Object(ctor));
         rt.set_prop_raw(ctor, "prototype", JsVal::Object(proto));
