@@ -139,6 +139,84 @@ pub struct MirroredAnimation {
     pub(crate) progress: f64,
 }
 
+/// A presentation-only copy. No realm, objects, promises, event listeners or
+/// handles to the JS heap are accessible from the compositor.
+pub struct CompositorAnimations {
+    origin: std::time::Instant,
+    viewport: (f32, f32),
+    base: HashMap<NodeId, ComputedStyle>,
+    tracks: Vec<(MirroredAnimation, Timing, f64, f64)>,
+}
+
+impl CompositorAnimations {
+    pub fn targets(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.base.keys().copied()
+    }
+
+    pub fn sample(&mut self, now: std::time::Instant) -> HashMap<NodeId, ComputedStyle> {
+        let mut styles = self.base.clone();
+        let elapsed = now.saturating_duration_since(self.origin).as_secs_f64() * 1000.;
+        for (track, timing, anchor, rate) in &mut self.tracks {
+            if let Some((progress, _)) = timing.sample(*anchor + elapsed * *rate) {
+                track.progress = progress;
+                apply_mirrored_list(std::slice::from_ref(track), self.viewport, &mut styles);
+            }
+        }
+        styles
+    }
+}
+
+impl JsRuntime {
+    /// Continue already running infinite CSS/WAAPI tracks during a long
+    /// script task. Finite effects and anything requiring reflow stay on
+    /// the document timeline, which also owns all animation events.
+    pub fn compositor_animations(&self) -> Option<CompositorAnimations> {
+        if self.reduced_motion || !self.page_visible || self.animations.active.is_empty() {
+            return None;
+        }
+        let origin = std::time::Instant::now();
+        let now = self.now_ms();
+        let mut base = HashMap::new();
+        let mut tracks = Vec::new();
+        let mut excluded = HashSet::new();
+        for &id in &self.animations.active {
+            let Some(a) = animation(self, id) else { continue };
+            let Some(e) = effect(self, a.effect) else { continue };
+            let Some(target) = e.target else { continue };
+            let Some(style) = self.animations.underlying.get(&target) else { continue };
+            if self.animations.culled.contains(&id)
+                || a.status != Status::Playing || a.rate == 0.
+                || e.timing.end().is_finite() || e.timing.sample(a.time(now)).is_none()
+                || e.transition.is_some() || e.pseudo != PseudoTarget::None
+                || e.frames.is_empty() || e.frames.len() > 64
+                || e.frames.iter().flat_map(|f| &f.values)
+                    .any(|(k, _)| !matches!(k.as_str(), "opacity" | "transform" | "rotate"))
+                || self.doc.nodes.get(target.0).is_none_or(|n| n.owner_doc != self.doc.root())
+            {
+                excluded.insert(target);
+                continue;
+            }
+            if tracks.len() >= 64 {
+                return None;
+            }
+            base.insert(target, style.clone());
+            tracks.push((MirroredAnimation {
+                target,
+                pseudo: e.pseudo,
+                frames: e.frames.clone(),
+                transition: None,
+                interval_easing: e.interval_easing.clone(),
+                progress: 0.,
+            }, e.timing.clone(), a.time(now), a.rate));
+        }
+        tracks.retain(|(t, ..)| !excluded.contains(&t.target));
+        base.retain(|id, _| !excluded.contains(id));
+        (!tracks.is_empty()).then_some(CompositorAnimations {
+            origin, viewport: self.viewport_size, base, tracks,
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     css: css::Tracks,

@@ -810,7 +810,7 @@ impl StyleCache {
 /// during localized `:hover` recomputation. Returns `true` if ANY inherited, layout,
 /// stacking, animation, or visual property differs.
 fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
-    if Rc::ptr_eq(&old.0, &new.0) {
+    if std::sync::Arc::ptr_eq(&old.0, &new.0) {
         return false;
     }
     old.display != new.display
@@ -1518,7 +1518,7 @@ mod tests {
         let before = cache.nodes.get(root).unwrap().clone();
         doc.set_attribute(e, "title", "update");
         refresh!();
-        assert!(Rc::ptr_eq(&before.0, &cache.nodes.get(root).unwrap().0));
+        assert!(std::sync::Arc::ptr_eq(&before.0, &cache.nodes.get(root).unwrap().0));
         state.focused = Some(e);
         refresh!();
         assert_eq!(cache.nodes.get(d).unwrap().height.resolve(0.), Some(27.));
@@ -1581,8 +1581,8 @@ mod tests {
         let sib_before = cache.nodes.get(sib).unwrap().clone();
         let leaf_before = cache.nodes.get(leaf).unwrap().clone();
         check(&mut cache, &doc, &sheets, &state, vp);
-        assert!(Rc::ptr_eq(&sib_before.0, &cache.nodes.get(sib).unwrap().0));
-        assert!(Rc::ptr_eq(&leaf_before.0, &cache.nodes.get(leaf).unwrap().0));
+        assert!(std::sync::Arc::ptr_eq(&sib_before.0, &cache.nodes.get(sib).unwrap().0));
+        assert!(std::sync::Arc::ptr_eq(&leaf_before.0, &cache.nodes.get(leaf).unwrap().0));
         assert!(cache.nodes.get(host).is_none());
     }
 

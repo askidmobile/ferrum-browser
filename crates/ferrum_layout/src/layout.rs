@@ -460,6 +460,30 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
     }
 }
 
+impl LayoutTree {
+    /// Rebuild paint order and placement indices for a reduced, already
+    /// positioned set of boxes. The original tree stays in use for input.
+    pub fn paint_fragment(&self, mut root: LayoutNode) -> Self {
+        let mut node_bounds = HashMap::new();
+        let mut extent = self.viewport_height;
+        record_bounds(&mut root, &mut node_bounds, &mut extent, false, None);
+        let prepared = crate::stacking::prepare(&root, &[]);
+        Self {
+            root,
+            plan: prepared.steps,
+            static_nodes: prepared.static_nodes,
+            dom_to_index: prepared.dom_to_index,
+            modal_dialogs: Vec::new(),
+            placement_cache: Default::default(),
+            viewport_width: self.viewport_width,
+            viewport_height: self.viewport_height,
+            content_height: self.content_height,
+            node_bounds,
+            has_typographic_pseudo_runs: false,
+        }
+    }
+}
+
 /// Returns `true` when changing a node's style from `old` to `new` cannot
 /// alter box geometry, text wrapping, overflow scrolling, transforms, or
 /// generated pseudo-boxes — allowing an in-place paint-only tree update.

@@ -3926,7 +3926,15 @@ impl JsRuntime {
         dispatch!(crate::fullscreen::tick(self));
         dispatch!(crate::media_query::tick(self));
         dispatch!(crate::events::tick(self, now));
-        dispatch!(crate::requests::drain(self));
+        if self.page_visible && self.has_playing_media() && self.requests.busy() {
+            // Bound a burst of completed requests just like a scrolling
+            // frame. Finish the current callback and its checkpoint before
+            // yielding the remaining deliveries to a later turn.
+            let slice = (frame_deadline - self.now_ms()).clamp(0.5, 3.);
+            dispatch!(self.with_scroll_budget(slice, crate::requests::drain));
+        } else {
+            dispatch!(crate::requests::drain(self));
+        }
         dispatch!(self.tick_modules());
 
         self.drain_microtasks_reclaiming();
@@ -3957,7 +3965,12 @@ impl JsRuntime {
         if self.page_visible {
             dispatch!(crate::animations::tick(self, self.now_ms()));
             if !crate::interrupt::yield_requested() {
-                dispatch!(self.run_frame(now));
+                if self.has_playing_media() {
+                    let slice = (frame_deadline - self.now_ms()).clamp(0.5, 4.);
+                    dispatch!(self.run_frame_with_budget(now, Some(slice)));
+                } else {
+                    dispatch!(self.run_frame(now));
+                }
             }
         }
         if crate::interrupt::yield_requested() {

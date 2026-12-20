@@ -1,0 +1,498 @@
+//! Keep small, continuously animated regions moving when a page callback
+//! occupies the renderer. Only committed data crosses this thread boundary.
+//! The JS thread retains ownership of the timeline, events and hit testing.
+use super::*;
+use ferrum_layout::LayoutNode;
+
+const FRAME_PERIOD: Duration = Duration::from_millis(33);
+const RESERVED: u64 = 4096;
+const MAX_AREA: f32 = 256. * 256.;
+
+struct Scene {
+    motion: ferrum_js::CompositorAnimations,
+    tree: LayoutTree,
+    doc: Document,
+    styles: HashMap<NodeId, ComputedStyle>,
+    remap: HashMap<NodeId, NodeId>,
+    scroll: (f32, f32),
+    zoom: f32,
+    region: Rect,
+    painter: Painter,
+    seq: u64,
+}
+
+/// Keep just the animated boxes, their descendants and ancestor clips.
+/// Never clone the page's script text, media buffers or entire DOM on a frame.
+#[derive(Default)]
+struct Fragment {
+    doc: Document,
+    styles: HashMap<NodeId, ComputedStyle>,
+    remap: HashMap<NodeId, NodeId>,
+    targets: HashSet<NodeId>,
+    ancestors: HashSet<NodeId>,
+    count: usize,
+}
+
+impl Fragment {
+    fn branch(
+        &mut self,
+        doc: &Document,
+        node: &LayoutNode,
+        parent: NodeId,
+        in_motion: bool,
+    ) -> Option<LayoutNode> {
+        self.count += 1;
+        if self.count > 192 || node.pseudo_origin.is_some() {
+            return None;
+        }
+        let moving = in_motion || node.dom_node.is_some_and(|id| self.targets.contains(&id));
+        if moving && (!node.text_runs.is_empty() || node.list_marker.is_some()) {
+            return None;
+        }
+        let id = if let Some(id) = node.dom_node {
+            let element = doc.as_element(id)?;
+            if element.namespace != ferrum_html::Namespace::Html
+                || matches!(
+                    element.tag_name.as_str(),
+                    "img"
+                        | "iframe"
+                        | "video"
+                        | "canvas"
+                        | "input"
+                        | "audio"
+                        | "textarea"
+                        | "object"
+                        | "select"
+                )
+            {
+                return None;
+            }
+            let copy = self
+                .doc
+                .create_element(&element.tag_name, element.namespace, Vec::new());
+            self.doc.append_child(parent, copy);
+            self.remap.insert(id, copy);
+            self.styles.insert(copy, node.style.clone());
+            Some(copy)
+        } else {
+            None
+        };
+        let mut out = LayoutNode::new(id, node.style.clone());
+        out.dims = node.dims.clone();
+        out.is_fixed = node.is_fixed;
+        for child in &node.children {
+            if moving
+                || child
+                    .dom_node
+                    .is_none_or(|n| self.targets.contains(&n) || self.ancestors.contains(&n))
+            {
+                out.children
+                    .push(self.branch(doc, child, id.unwrap_or(parent), moving)?);
+            }
+        }
+        Some(out)
+    }
+}
+
+impl Scene {
+    fn capture(tab: &Tab, frame: &Frame, video: Option<Rect>) -> Option<Self> {
+        let js = tab.js.as_ref()?;
+        let tree = tab.layout.as_ref()?;
+        if tab.needs_style_and_layout
+            || tab.select_popup.is_some()
+            || tab.inspected_node.is_some()
+            || !tab.sel_rects.is_empty()
+            || !tab.search_matches.is_empty()
+            || !tab.elem_scroll_y.is_empty()
+            || !tab.elem_scroll_x.is_empty()
+            || !js.doc.fullscreen.is_empty()
+            || !js.doc.modal_dialogs.is_empty()
+            || frame.w as u64 * frame.h as u64 > 4_194_304
+        {
+            return None;
+        }
+        let motion = js.compositor_animations()?;
+        let z = tab.zoom;
+        let mut bounds = None;
+        let mut part = Fragment {
+            doc: Document::new(),
+            ..Default::default()
+        };
+        for id in motion.targets() {
+            let Some(r) = tree.node_viewport_rect_with_outset(
+                id,
+                tab.scroll_x / z,
+                tab.scroll_y / z,
+                None,
+                [14.; 4],
+            ) else {
+                continue;
+            };
+            if r.width <= 0. || r.height <= 0. {
+                continue;
+            }
+            part.targets.insert(id);
+            part.ancestors.extend(js.doc.ancestors(id));
+            bounds = union_opt_rect(
+                bounds,
+                Some(Rect {
+                    x: (r.x * z).floor(),
+                    y: (r.y * z).floor(),
+                    width: (r.right() * z).ceil() - (r.x * z).floor(),
+                    height: (r.bottom() * z).ceil() - (r.y * z).floor(),
+                }),
+            );
+        }
+        let region = bounds?;
+        if region.width * region.height > MAX_AREA
+            || video.is_some_and(|v| {
+                v.x < region.right()
+                    && v.right() > region.x
+                    && v.y < region.bottom()
+                    && v.bottom() > region.y
+            })
+        {
+            return None;
+        }
+        let root = part.branch(&js.doc, &tree.root, part.doc.root(), false)?;
+        if part.targets.iter().any(|id| !part.remap.contains_key(id)) {
+            return None;
+        }
+        let mut painter = Painter::new(frame.w, frame.h);
+        painter.pixels.copy_from_slice(frame.pixels_slice());
+        Some(Self {
+            motion,
+            tree: tree.paint_fragment(root),
+            doc: part.doc,
+            styles: part.styles,
+            remap: part.remap,
+            scroll: (tab.scroll_x, tab.scroll_y),
+            zoom: z,
+            region,
+            painter,
+            seq: frame.seq,
+        })
+    }
+
+    fn paint(&mut self, fonts: &mut FontSystem) {
+        let viewport_rect = Rect {
+            x: 0.,
+            y: 0.,
+            width: self.painter.width as f32,
+            height: self.painter.height as f32,
+        };
+        paint_dirty_rects_with_sprites(
+            None,
+            &mut self.painter,
+            fonts,
+            PaintWebpageParams {
+                doc: &self.doc,
+                layout: &self.tree,
+                styles: &self.styles,
+                images: &HashMap::new(),
+                frame_surfaces: None,
+                svg_cache: &mut HashMap::new(),
+                viewport_rect,
+                scroll_x: self.scroll.0,
+                scroll_y: self.scroll.1,
+                zoom: self.zoom,
+                focused_node: None,
+                caret_visible: false,
+                search_matches: &[],
+                active_match_idx: None,
+                selection_rects: &[],
+                inspected_node: None,
+                elem_scroll_y: None,
+            },
+            &[self.region],
+        );
+    }
+
+    // A local replay must match the committed pixels before we can animate
+    // them. This excludes overlaps with frames, custom fonts and UI overlays
+    // the independent painter cannot reproduce.
+    fn validate(&mut self, fonts: &mut FontSystem) -> bool {
+        let w = self.painter.width as usize;
+        let rows = self.region.y as usize
+            ..(self.region.bottom() as usize).min(self.painter.height as usize);
+        let r = self.region;
+        let span = |y| y * w + r.x as usize..y * w + (r.right() as usize).min(w);
+        let before: Vec<_> = rows
+            .clone()
+            .flat_map(|y| self.painter.pixels[span(y)].iter().copied())
+            .collect();
+        self.paint(fonts);
+        rows.flat_map(|y| self.painter.pixels[span(y)].iter().copied())
+            .eq(before)
+    }
+
+    fn advance(&mut self, fonts: &mut FontSystem, now: Instant) -> bool {
+        let layers: HashMap<_, _> = self
+            .motion
+            .sample(now)
+            .into_iter()
+            .filter_map(|(id, st)| self.remap.get(&id).map(|&copy| (copy, st)))
+            .collect();
+        self.tree.update_layers(&layers);
+        // A translation or scale may leave the validated backing region.
+        // Only the document renderer can repaint content outside it.
+        let z = self.zoom;
+        for &id in layers.keys() {
+            let Some(r) =
+                self.tree
+                    .node_viewport_rect(id, self.scroll.0 / z, self.scroll.1 / z, None)
+            else {
+                return false;
+            };
+            if r.width > 0.
+                && r.height > 0.
+                && (r.x * z < self.region.x
+                    || r.y * z < self.region.y
+                    || r.right() * z > self.region.right()
+                    || r.bottom() * z > self.region.bottom())
+            {
+                return false;
+            }
+        }
+        self.styles.extend(layers);
+        self.paint(fonts);
+        true
+    }
+}
+
+struct Job {
+    scene: Scene,
+    version: u64,
+    epoch: u64,
+    view: View,
+    ack: u64,
+    status: Status,
+    segments: (usize, u64),
+}
+
+#[derive(Default)]
+pub(super) struct MotionPump {
+    epoch: Arc<AtomicU64>,
+    sampled: Arc<AtomicBool>,
+    latest: Arc<Mutex<Option<Job>>>,
+    tx: Option<SyncSender<()>>,
+}
+
+impl MotionPump {
+    pub(super) fn pause(&self, link: &Link, next: Option<&mut Frame>) {
+        self.epoch.fetch_add(1, Ordering::Release);
+        if self.tx.is_some()
+            && let Some(next) = next
+        {
+            // Synchronize with the last serial check immediately before send.
+            let _writer = lock(&link.writer);
+            if self.sampled.swap(false, Ordering::AcqRel) {
+                next.base_seq = 0;
+                next.scroll_shift = None;
+                next.dirty_spans = vec![(0, next.h)];
+                next.dirty_y0 = 0;
+                next.dirty_y1 = next.h;
+            }
+        }
+    }
+
+    pub(super) fn arm(
+        &mut self,
+        renderer: &mut Renderer,
+        frame: &Frame,
+        link: &Arc<Link>,
+        shm: &Arc<ShmPools>,
+        version: u64,
+        update: &Update,
+        status: &Status,
+    ) {
+        let Some(view) = renderer.last else { return };
+        if !view.visible || view.reduced_motion || view.w != frame.w || view.h != frame.h {
+            return;
+        }
+        let video = renderer.video_target.map(|(_, dest, _)| dest);
+        let Some(scene) = Scene::capture(&renderer.tab, frame, video) else {
+            return;
+        };
+        if self.tx.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<()>(1);
+            let (link, shm) = (link.clone(), shm.clone());
+            let pipe = renderer.pipe.clone();
+            let epoch = self.epoch.clone();
+            let sampled = self.sampled.clone();
+            let latest = self.latest.clone();
+            let result = thread::Builder::new()
+                .name("ferrum-motion".into())
+                .stack_size(8 << 20)
+                .spawn(move || {
+                    let mut fonts = FontSystem::new();
+                    while rx.recv().is_ok() {
+                        // Use the newest committed scene even if several frames
+                        // arrived while a previous sample was being painted.
+                        let Some(mut job) = lock(&latest).take() else {
+                            continue;
+                        };
+                        let mut first = true;
+                        for _ in 0..RESERVED {
+                            thread::sleep(FRAME_PERIOD);
+                            if !job.current(&epoch, &pipe) {
+                                break;
+                            }
+                            if first && !job.scene.validate(&mut fonts) {
+                                break;
+                            }
+                            first = false;
+                            if !job.scene.advance(&mut fonts, Instant::now()) {
+                                break;
+                            }
+                            if !job.current(&epoch, &pipe) {
+                                break;
+                            }
+                            job.publish(&epoch, &pipe, &link, &shm, &sampled);
+                        }
+                    }
+                });
+            if result.is_err() {
+                return;
+            }
+            self.tx = Some(tx);
+        }
+        let epoch = self.epoch.load(Ordering::Acquire);
+        // Leave room for in-between frames. Any following renderer frame
+        // must have a higher serial, even when it was produced in parallel.
+        let Some(next) = renderer.next_frame_seq.checked_add(RESERVED) else {
+            return;
+        };
+        let job = Job {
+            scene,
+            version,
+            epoch,
+            view,
+            ack: update.ack,
+            status: status.clone(),
+            segments: update.segments,
+        };
+        renderer.next_frame_seq = next;
+        let displaced = lock(&self.latest).replace(job);
+        let _ = self.tx.as_ref().unwrap().try_send(());
+        drop(displaced);
+    }
+}
+
+impl Drop for MotionPump {
+    fn drop(&mut self) {
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl Job {
+    fn current(&self, epoch: &AtomicU64, pipe: &Pipe) -> bool {
+        if epoch.load(Ordering::Acquire) != self.epoch || pipe.interrupt.version() != self.version {
+            return false;
+        }
+        let state = pipe.lock();
+        let v = state.view;
+        !state.closed
+            && v.visible
+            && !v.reduced_motion
+            && v.dark == self.view.dark
+            && v.w == self.view.w
+            && v.h == self.view.h
+            && v.gpu_video == self.view.gpu_video
+    }
+
+    fn publish(
+        &mut self,
+        epoch: &AtomicU64,
+        pipe: &Pipe,
+        link: &Link,
+        shm: &ShmPools,
+        sampled: &AtomicBool,
+    ) {
+        let painter = &mut self.scene.painter;
+        self.scene.seq += 1;
+        let frame = Frame::from_owned(
+            painter.width,
+            painter.height,
+            std::mem::take(&mut painter.pixels),
+            self.scene.seq,
+        );
+        let shared = shm.write_frame(&frame);
+        painter.pixels = frame.into_owned_pixels().unwrap();
+        let Some(shared) = shared else { return };
+        let release = ShmRelease {
+            kind: SHM_KIND_FRAME,
+            shm_id: shared.shm_id,
+            slot: shared.slot,
+        };
+        let (update, _) = Update::from_output(
+            Output {
+                ack: self.ack,
+                status: Some(self.status.clone()),
+                ..Output::default()
+            },
+            None,
+            self.segments,
+            Some(shared),
+            None,
+            0,
+        );
+        let sent = Packet::new(UPDATE, self.version, &update).is_ok_and(|packet| {
+            let writer = lock(&link.writer);
+            if self.epoch != epoch.load(Ordering::Acquire)
+                || self.version != pipe.interrupt.version()
+            {
+                return false;
+            }
+            sampled.store(true, Ordering::Release);
+            packet.send(&mut writer.lock()).is_ok()
+        });
+        if !sent {
+            shm.release(release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn committed_transform_is_paintable_without_the_runtime() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 800., 480.);
+        tab.install_html_document(
+            url,
+            r#"<!doctype html><title>ready</title>
+            <style>
+                body { margin:0; background:white }
+                #spinner { position:absolute; left:50px; top:50px; width:36px; height:36px;
+                    border-radius:50%; border:5px solid transparent; border-top-color:#222;
+                    animation:spin 900ms linear infinite }
+                @keyframes spin { from {transform:rotate(0deg)} to {transform:rotate(360deg)} }
+            </style><div id=spinner></div>"#
+                .into(),
+            None,
+            None,
+            &mut storage,
+        );
+        let mut painter = Painter::new(800, 480);
+        let mut fonts = FontSystem::new();
+        let rect = Rect {
+            x: 0.,
+            y: 0.,
+            width: 800.,
+            height: 480.,
+        };
+        tab.tick(&mut storage);
+        tab.paint(&mut painter, &mut fonts, rect, false);
+        let frame = Frame::from_owned(800, 480, painter.pixels, 3);
+        assert!(tab.js.as_ref().unwrap().compositor_animations().is_some());
+        let mut scene = Scene::capture(&tab, &frame, None).expect("visible loader");
+        drop(tab);
+        assert!(scene.validate(&mut fonts));
+        assert!(scene.advance(&mut fonts, Instant::now() + Duration::from_millis(220)));
+        assert!(scene.painter.pixels != frame.pixels_slice());
+    }
+}
