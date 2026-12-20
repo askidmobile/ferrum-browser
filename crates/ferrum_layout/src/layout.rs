@@ -2523,7 +2523,7 @@ fn intrinsic_replaced_size_ex(
     let el = ctx.doc.as_element(node_id)?;
     let tag = el.tag_name.as_str();
 
-    let mut button_input = false;
+    let mut content_sized_control = false;
     let mut aspect_only_no_intrinsic_size = false;
     let (nat_w, nat_h) = if let Some(ref content_url) = style.content_url {
         if let Some(img) = ctx.images.get(content_url) {
@@ -2627,7 +2627,7 @@ fn intrinsic_replaced_size_ex(
                     }
                 }
                 "submit" | "button" | "reset" => {
-                    button_input = true;
+                    content_sized_control = true;
                     let label = if itype == "button" || el.get_attr("value").is_some() || !el.input_value.is_empty() {
                         el.input_value.as_str()
                     } else if itype == "reset" {
@@ -2660,20 +2660,40 @@ fn intrinsic_replaced_size_ex(
             (cols * style.font_size * 0.55 + 16.0, rows * style.line_height + 12.0)
         }
         "select" => {
-            let txt = ctx.doc.text_content(node_id);
-            let first_opt = txt.lines().find(|l| !l.trim().is_empty()).unwrap_or("Select");
-            let tw = ctx.fonts.measure_text(
-                first_opt.trim(),
-                &style.font_family,
-                style.font_size,
-                style.font_weight,
-                style.italic,
-                0.0,
+            content_sized_control = true;
+            let text_w = crate::controls::select_intrinsic_label_width(
+                ctx.doc,
+                ctx.styles,
+                ctx.fonts,
+                node_id,
+                el,
+                style,
             );
-            (
-                tw.clamp(80.0, 240.0) + 28.0,
-                style.line_height.max(style.font_size + 12.0),
-            )
+            let pad_start = if style.direction_rtl {
+                &style.padding_right
+            } else {
+                &style.padding_left
+            }
+            .resolve_or(containing_w, 0.0);
+            let start_inset = if !style.appearance_none && pad_start < 1.0 {
+                4.0
+            } else {
+                0.0
+            };
+            let arrow_w = if style.appearance_none { 0.0 } else { 20.0 };
+            let min_text_w = if text_w > 0.0 {
+                text_w
+            } else if style.appearance_none {
+                0.0
+            } else {
+                16.0
+            };
+            let nat_h = if style.appearance_none {
+                style.line_height.max(style.font_size)
+            } else {
+                style.line_height.max(style.font_size + 6.0)
+            };
+            (min_text_w + start_inset + arrow_w, nat_h)
         }
         _ => return None,
         }
@@ -2709,13 +2729,13 @@ fn intrinsic_replaced_size_ex(
             .is_some_and(|t| t.eq_ignore_ascii_case("image"));
     let is_media_replaced =
         matches!(tag, "img" | "svg" | "video" | "canvas" | "object") || is_image_input;
-    let is_form_control = matches!(tag, "input" | "textarea" | "select") && !is_image_input;
+    let is_form_control = matches!(tag, "input" | "textarea") && !is_image_input && !content_sized_control;
 
     let aspect = style.aspect_ratio
         .unwrap_or_else(|| if nat_h > 0.01 { nat_w / nat_h } else { 1.0 });
     let ratio_box = style.aspect_ratio.is_some() && style.box_sizing == BoxSizing::BorderBox;
     let (mut w, mut h) = match (exp_w, exp_h) {
-        (w, h) if button_input => (w.unwrap_or(nat_w), h.unwrap_or(nat_h)),
+        (w, h) if content_sized_control => (w.unwrap_or(nat_w), h.unwrap_or(nat_h)),
         (Some(ew), Some(eh)) => (ew, eh),
         (Some(ew), None) => {
             if is_media_replaced && aspect > 0.01 {
