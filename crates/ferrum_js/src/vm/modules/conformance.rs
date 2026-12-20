@@ -33,7 +33,7 @@ impl JsRuntime {
     }
 
     pub fn parse_conformance_module(text: &str) -> Result<(), String> {
-        parser::parse(text).map(|_| ())
+        parser::parse_with_url(text, None).map(|_| ())
     }
     // Root references (including self-imports) resolve to the original
     // record, with no second copy of the program in the archive.

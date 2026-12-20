@@ -788,7 +788,14 @@ impl JsRuntime {
             let parent = caller.map_or(self.global_env, |p| p.0);
             let inherited = caller.is_some() && self.envs[parent.0].strict;
             let context = self.eval_context(parent);
-            let stmts = crate::parser::parse_eval(code, inherited, context).map_err(|e| {
+            let caller_origin = self.current_eval_origin_url();
+            let (stmts, eval_origin) = crate::parser::parse_eval_with_origin(
+                code,
+                inherited,
+                context,
+                Some(caller_origin.as_str()),
+            )
+            .map_err(|e| {
                 self.throw_str(crate::parser::format_compile_error(&e).into_owned())
             })?;
             let strict = matches!(stmts.first(), Some(JsStmt::Strict));
@@ -816,7 +823,15 @@ impl JsRuntime {
             self.eval_instantiate(&stmts, env, var_env, strict, &annex)?;
             let this = caller.map_or(JsVal::Object(self.global_obj), |c| c.1.clone());
             self.call_depth += 1;
+            self.active_calls.push(CallFrame {
+                fn_obj: None,
+                label: Some("eval"),
+                origin: Some(eval_origin),
+                pos: 0,
+                is_constructor: false,
+            });
             let result = self.exec_stmt_list(&stmts, env, this);
+            self.active_calls.pop();
             self.call_depth -= 1;
             Ok(match result? {
                 StmtFlow::Normal(v) | StmtFlow::Return(v) => v,

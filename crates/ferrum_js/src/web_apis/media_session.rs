@@ -1,6 +1,6 @@
 //! W3C Media Capabilities (`navigator.mediaCapabilities.decodingInfo`) and
 //! W3C Media Session (`navigator.mediaSession`, `MediaMetadata`).
-use super::{idl, native_getter_enum, navigator_brand, resolved};
+use super::{idl, native_getter_enum, navigator_realm, resolved};
 use crate::value::{JsVal, ObjId, ObjectKind, PromiseState};
 use crate::vm::JsRuntime;
 use std::collections::{HashMap, HashSet};
@@ -443,10 +443,10 @@ pub(super) fn install_media_capabilities(rt: &mut JsRuntime, nav_proto: ObjId) {
         "mediaCapabilities",
         "get mediaCapabilities",
         |rt, this, _| {
-            if !navigator_brand(rt, &this) {
+            let Some(recv_realm) = navigator_realm(rt, &this) else {
                 return Err(rt.throw_str("TypeError: Illegal invocation"));
-            }
-            match rt.dom_interfaces.get("@nav.mediaCapabilities").copied() {
+            };
+            match rt.dom_interface_in_realm(recv_realm, "@nav.mediaCapabilities") {
                 Some(id) => Ok(JsVal::Object(id)),
                 None => Err(rt.throw_str("TypeError: Illegal invocation")),
             }
@@ -908,10 +908,10 @@ pub(super) fn install_media_session(rt: &mut JsRuntime, nav_proto: ObjId) {
         "mediaSession",
         "get mediaSession",
         |rt, this, _| {
-            if !navigator_brand(rt, &this) {
+            let Some(recv_realm) = navigator_realm(rt, &this) else {
                 return Err(rt.throw_str("TypeError: Illegal invocation"));
-            }
-            match rt.dom_interfaces.get("@nav.mediaSession").copied() {
+            };
+            match rt.dom_interface_in_realm(recv_realm, "@nav.mediaSession") {
                 Some(id) => Ok(JsVal::Object(id)),
                 None => Err(rt.throw_str("TypeError: Illegal invocation")),
             }

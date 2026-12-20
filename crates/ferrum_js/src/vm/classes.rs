@@ -483,6 +483,7 @@ impl JsRuntime {
                 object: JsExpr::This,
                 prop: internal.clone(),
                 optional: false,
+                pos: NO_POS,
                 ic: MemberIc::new(),
             }));
             let mut params = Vec::new();
@@ -499,6 +500,7 @@ impl JsRuntime {
                     value: Box::new(JsExpr::Ident("v".into())),
                     op: JsAssignOp::Assign,
                     infer_name: false,
+                    pos: NO_POS,
                 })
             };
             let simple_params = FunctionAst::compute_simple_params(&params);

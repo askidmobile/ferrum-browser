@@ -539,20 +539,85 @@ fn append(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
     let Some(bytes) = args.first().and_then(|v| rt.extract_buffer_source(v)) else {
         return Err(rt.throw_str("TypeError: appendBuffer requires a BufferSource"));
     };
-    let used = reg
-        .buffers
-        .values()
-        .map(|b| {
-            b.buffer.bytes()
-                + match &b.operation {
-                    Some((_, Operation::Append(v))) => v.len(),
-                    _ => 0,
+    let document_used = |reg: &Registry| -> usize {
+        reg.buffers
+            .values()
+            .map(|b| {
+                b.buffer.bytes()
+                    + match &b.operation {
+                        Some((_, Operation::Append(v))) => v.len(),
+                        _ => 0,
+                    }
+            })
+            .sum()
+    };
+    let mut used = document_used(reg);
+    let mut slot_bytes = reg.buffers[&sb].buffer.bytes();
+    if bytes.len() <= MAX_APPEND
+        && reg.tasks.len() <= MAX_TASKS - 8
+        && (slot_bytes + bytes.len() > MAX_BUFFER_BYTES || used + bytes.len() > MAX_DOCUMENT)
+    {
+        // W3C MSE §3.5.4 Coded Frame Eviction Algorithm: before throwing
+        // QuotaExceededError, evict already-played GOPs/coded frames safely
+        // behind `currentTime - 2.0s` and publish the updated buffered ranges.
+        let current_pos_us = rt.media.mse.sources[&id]
+            .node
+            .and_then(|n| rt.media.items.get(&n))
+            .map_or(0, Element::position);
+        let mut evicted_any = false;
+        if slot_bytes + bytes.len() > MAX_BUFFER_BYTES || used + bytes.len() > MAX_DOCUMENT {
+            let doc_cap_for_slot = MAX_DOCUMENT
+                .saturating_sub(used.saturating_sub(slot_bytes))
+                .min(MAX_BUFFER_BYTES);
+            let slot_mut = rt.media.mse.buffers.get_mut(&sb).unwrap();
+            let freed = slot_mut
+                .buffer
+                .evict_played(current_pos_us, bytes.len(), doc_cap_for_slot);
+            if freed > 0 {
+                slot_mut.counter.update(slot_mut.buffer.bytes(), 0);
+                evicted_any = true;
+            }
+        }
+        used = document_used(&rt.media.mse);
+        if used + bytes.len() > MAX_DOCUMENT {
+            let siblings: Vec<ObjId> = rt.media.mse.sources[&id]
+                .ids
+                .iter()
+                .copied()
+                .filter(|&other| other != sb)
+                .collect();
+            for other in siblings {
+                if used + bytes.len() <= MAX_DOCUMENT {
+                    break;
                 }
-        })
-        .sum::<usize>();
+                let need_to_free = (used + bytes.len()).saturating_sub(MAX_DOCUMENT);
+                if let Some(other_slot) = rt.media.mse.buffers.get_mut(&other)
+                    && !other_slot.buffer.updating
+                {
+                    let cur_other = other_slot.buffer.bytes();
+                    let target_limit = cur_other.saturating_sub(need_to_free);
+                    let freed = other_slot
+                        .buffer
+                        .evict_played(current_pos_us, 0, target_limit);
+                    if freed > 0 {
+                        other_slot.counter.update(other_slot.buffer.bytes(), 0);
+                        used = used.saturating_sub(freed);
+                        evicted_any = true;
+                    }
+                }
+            }
+            used = document_used(&rt.media.mse);
+        }
+        if evicted_any {
+            let _ = rt.media.mse.publish(id);
+            trace_buffer(rt, sb, "append_evict", "coded_frame_eviction", None);
+        }
+        slot_bytes = rt.media.mse.buffers[&sb].buffer.bytes();
+    }
+    let reg = &rt.media.mse;
     if bytes.len() > MAX_APPEND
         || used + bytes.len() > MAX_DOCUMENT
-        || slot.buffer.bytes() + bytes.len() > MAX_BUFFER_BYTES
+        || slot_bytes + bytes.len() > MAX_BUFFER_BYTES
         || reg.tasks.len() > MAX_TASKS - 8
     {
         if ferrum_media::trace_start().is_some() {
@@ -695,14 +760,23 @@ fn write_buffer(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], key: &str) -> R
 }
 
 fn complete(rt: &mut JsRuntime, sb: ObjId, serial: u64) {
+    let Some(id) = rt.media.mse.buffers.get(&sb).and_then(|slot| {
+        matches!(slot.operation, Some((ticket, _)) if ticket == serial).then_some(slot.owner)
+    }) else {
+        return;
+    };
+    let pos_us = rt
+        .media
+        .mse
+        .sources
+        .get(&id)
+        .and_then(|m| m.node)
+        .and_then(|n| rt.media.items.get(&n))
+        .map(Element::position);
     let reg = &mut rt.media.mse;
     let Some(slot) = reg.buffers.get_mut(&sb) else {
         return;
     };
-    if !matches!(slot.operation,Some((ticket,_)) if ticket==serial) {
-        return;
-    }
-    let id = slot.owner;
     let event = if matches!(&slot.operation, Some((_, Operation::Append(_)))) {
         "append_end"
     } else {
@@ -712,7 +786,7 @@ fn complete(rt: &mut JsRuntime, sb: ObjId, serial: u64) {
     let res = match slot.operation.take().unwrap().1 {
         Operation::Append(bytes) => {
             appended = bytes.len();
-            slot.buffer.append(&bytes)
+            slot.buffer.append_at(&bytes, pos_us)
         }
         Operation::Remove(a, b) => {
             slot.buffer.remove(a, b);

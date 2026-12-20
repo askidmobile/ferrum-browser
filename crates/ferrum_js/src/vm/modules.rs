@@ -672,7 +672,11 @@ impl JsRuntime {
         if let Some(value) = data {
             self.define_var(env, "*default*", value, VarKind::Const);
         }
-        let code = coroutine::ModuleCode::prepare(self, std::mem::take(&mut program.body))?;
+        let code = coroutine::ModuleCode::prepare(
+            self,
+            std::mem::take(&mut program.body),
+            program.origin.take(),
+        )?;
         self.modules.entries[id].record = Some(Record {
             program,
             dependencies: Vec::new(),
