@@ -262,17 +262,26 @@ pub(super) fn install(rt: &mut JsRuntime) {
     };
     let proto = rt.dom_interfaces[class];
     macro_rules! property{
-        ($name:literal,$field:ident)=>{
+        ($name:literal,$idx:expr)=>{
             rt.native_getter(proto,$name,concat!("get ",$name),|rt,t,_|{
-                let h=&rt.indexed.buckets;
-                if !matches!(t,JsVal::Object(id) if Some(id)==h.navigator){return Err(illegal(rt))}
-                Ok(object(h.$field))
+                let Some(recv_realm) = crate::web_apis::navigator_realm(rt, &t) else {
+                    return Err(illegal(rt));
+                };
+                let cur = [
+                    rt.indexed.buckets.navigator,
+                    rt.indexed.buckets.manager,
+                    rt.indexed.buckets.storage,
+                ];
+                let Some(handles) = rt.realms.indexed_buckets_for(recv_realm, cur) else {
+                    return Err(illegal(rt));
+                };
+                Ok(object(handles[$idx]))
             });
             rt.heap[proto.0].props.get_mut($name).unwrap().enumerable=true;
         }
     }
-    property!("storage", storage);
-    property!("storageBuckets", manager);
+    property!("storage", 2);
+    property!("storageBuckets", 1);
     macro_rules! operations{
         ($proto:expr,$global:literal,$($name:literal),+)=>{$(
             rt.set_native_method($proto,$name,|rt,t,a|{

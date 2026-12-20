@@ -51,6 +51,7 @@ pub(crate) fn format_compile_error(err: &str) -> std::borrow::Cow<'_, str> {
 #[derive(Debug, Clone)]
 pub struct PreParsedScript {
     pub(crate) stmts: Vec<JsStmt>,
+    pub(crate) origin: Arc<ScriptOrigin>,
 }
 
 impl PreParsedScript {
@@ -67,13 +68,28 @@ const _: () = {
 /// Lexes and parses a JavaScript classic script on any thread (e.g. a background
 /// worker pool) without touching a `JsRuntime`.
 pub fn pre_parse_script(source: &str) -> Result<PreParsedScript, String> {
-    Ok(PreParsedScript {
-        stmts: parse_script(source)?,
-    })
+    pre_parse_script_with_url(source, None)
+}
+
+/// Lexes and parses a JavaScript classic script on any thread while attaching
+/// its resolved `source_url` for `Error.prototype.stack` attribution.
+pub fn pre_parse_script_with_url(
+    source: &str,
+    source_url: Option<&str>,
+) -> Result<PreParsedScript, String> {
+    let (stmts, origin) = parse_script_with_origin(source, source_url)?;
+    Ok(PreParsedScript { stmts, origin })
 }
 
 pub fn parse_script(source: &str) -> Result<Vec<JsStmt>, String> {
-    parse_eval(source,false,EvalContext::default())
+    parse_eval(source, false, EvalContext::default())
+}
+
+pub(crate) fn parse_script_with_origin(
+    source: &str,
+    source_url: Option<&str>,
+) -> Result<(Vec<JsStmt>, Arc<ScriptOrigin>), String> {
+    parse_eval_with_origin(source, false, EvalContext::default(), source_url)
 }
 
 pub(crate) fn parse_eval(
@@ -84,14 +100,35 @@ pub(crate) fn parse_eval(
     parse_eval_with_budget(source, inherited_strict, context, MAX_AST_BYTES)
 }
 
+pub(crate) fn parse_eval_with_origin(
+    source: &str,
+    inherited_strict: bool,
+    context: EvalContext,
+    source_url: Option<&str>,
+) -> Result<(Vec<JsStmt>, Arc<ScriptOrigin>), String> {
+    parse_eval_full(source, inherited_strict, context, MAX_AST_BYTES, source_url)
+}
+
 pub(crate) fn parse_eval_with_budget(
     source: &str,
     inherited_strict: bool,
     context: EvalContext,
     max_ast_bytes: usize,
 ) -> Result<Vec<JsStmt>, String> {
+    parse_eval_full(source, inherited_strict, context, max_ast_bytes, None).map(|(s, _)| s)
+}
+
+fn parse_eval_full(
+    source: &str,
+    inherited_strict: bool,
+    context: EvalContext,
+    max_ast_bytes: usize,
+    source_url: Option<&str>,
+) -> Result<(Vec<JsStmt>, Arc<ScriptOrigin>), String> {
     let mut p = Parser {
-        source_arc: None,
+        origin: None,
+        source_url: source_url.map(str::to_owned),
+        pos_override: None,
         source,
         stream: TokenStream::new(source, false, false)?,
         depth: 0,
@@ -126,7 +163,9 @@ pub(crate) fn parse_eval_with_budget(
         }
         Ok(s)
     });
-    p.finish_stream(result)
+    let stmts = p.finish_stream(result)?;
+    let origin = p.script_origin();
+    Ok((stmts, origin))
 }
 
 /// Parse the parameter and body grammars with distinct boundaries. A
@@ -149,9 +188,10 @@ pub(crate) fn dynamic_function(
     close: usize,
     is_async: bool,
     is_generator: bool,
+    origin_url: Option<&str>,
 ) -> Result<FunctionAst, String> {
     let mut p = Parser::expression(source)?;
-    // Skip the fixed introducer and name. All user-supplied tokens
+    p.source_url = Some(origin_url.unwrap_or("<anonymous>").to_owned());
     // are parsed under the goal corresponding to this constructor.
     let skip = 2 + usize::from(is_async) + usize::from(is_generator);
     for _ in 0..skip {
@@ -204,7 +244,9 @@ pub fn parse_single_expr(source: &str) -> Result<JsExpr, String> {
 }
 
 struct Parser<'src> {
-    source_arc: Option<Arc<str>>,
+    origin: Option<Arc<ScriptOrigin>>,
+    source_url: Option<String>,
+    pos_override: Option<u32>,
     source: &'src str,
     stream: TokenStream<'src>,
     depth: usize,
@@ -226,7 +268,9 @@ struct Parser<'src> {
 impl<'src> Parser<'src> {
     fn expression(source: &'src str) -> Result<Self, String> {
         Ok(Parser {
-            source_arc: None,
+            origin: None,
+            source_url: None,
+            pos_override: None,
             source,
             stream: TokenStream::new(source, false, true)?,
             depth: 0,
@@ -244,6 +288,20 @@ impl<'src> Parser<'src> {
             max_ast_bytes: MAX_AST_BYTES,
             no_in: false,
         })
+    }
+
+    pub(super) fn script_origin(&mut self) -> Arc<ScriptOrigin> {
+        if let Some(o) = &self.origin {
+            return Arc::clone(o);
+        }
+        let o = ScriptOrigin::new(Arc::from(self.source), self.source_url.as_deref());
+        self.origin = Some(Arc::clone(&o));
+        o
+    }
+
+    #[inline]
+    pub(super) fn node_pos(&self, raw: u32) -> u32 {
+        self.pos_override.unwrap_or(raw)
     }
 
     #[inline]
@@ -376,9 +434,9 @@ impl<'src> Parser<'src> {
         let may_eval = span.contains("eval") || span.contains("\\u");
         let needs_arguments = span.contains("arguments") || may_eval;
         let needs_target = span.contains("target") || may_eval;
-        let text = Arc::clone(self.source_arc.get_or_insert_with(|| Arc::from(self.source)));
+        let origin = self.script_origin();
         Some(FunctionSource {
-            text,
+            origin,
             start: from,
             end: to,
             needs_arguments,
@@ -692,8 +750,9 @@ impl<'src> Parser<'src> {
                     return Ok(JsStmt::Expr(expr));
                 }
                 3 => {
+                    let pos = self.node_pos(self.current_start());
                     self.bump();
-                    return Ok(JsStmt::Expr(JsExpr::Ident(String::from("let"))))
+                    return Ok(JsStmt::Expr(JsExpr::Ident(IdentExpr::new("let", pos))));
                 }
                 4 => {
                     let decl = self.parse_var_decl_no_semi()?;
@@ -1128,10 +1187,15 @@ impl<'src> Parser<'src> {
                             // Keep the lowered statement directly as `ForInOf` so
                             // enclosing chained labels preserve iteration-target
                             // semantics (`outer: inner: for (var k = 0 in o) continue outer;`).
+                            let assign_pos = self.node_pos(self.current_start());
                             let init_assign = JsExpr::Assign {
                                 op: JsAssignOp::Assign,
                                 infer_name: true,
-                                target: Box::new(JsExpr::Ident(name.clone())),
+                                pos: assign_pos,
+                                target: Box::new(JsExpr::Ident(IdentExpr::new(
+                                    name.as_str(),
+                                    assign_pos,
+                                ))),
                                 value: Box::new(init),
                             };
                             self.charge_ast(std::mem::size_of::<ForInOfStmt>())?;
@@ -1709,6 +1773,7 @@ impl<'src> Parser<'src> {
             Assign {
                 op: JsAssignOp,
                 infer_name: bool,
+                pos: u32,
                 target: JsExpr,
             },
             Destructure {
@@ -1812,6 +1877,7 @@ impl<'src> Parser<'src> {
                     return Err("SyntaxError: invalid logical assignment target".into());
                 }
                 self.check_target(&lhs)?;
+                let op_pos = self.node_pos(self.current_start());
                 self.bump();
                 rhs_cover.get_or_insert(self.cover_inits);
                 self.push_ast(
@@ -1819,6 +1885,7 @@ impl<'src> Parser<'src> {
                     AssignFrame::Assign {
                         op: aop,
                         infer_name: !started_with_lparen,
+                        pos: op_pos,
                         target: lhs,
                     },
                 )?;
@@ -1847,12 +1914,14 @@ impl<'src> Parser<'src> {
                 AssignFrame::Assign {
                     op,
                     infer_name,
+                    pos,
                     target,
                 } => {
                     self.charge_ast(2 * (std::mem::size_of::<JsExpr>() + 16))?;
                     JsExpr::Assign {
                         op,
                         infer_name,
+                        pos,
                         target: Box::new(target),
                         value: Box::new(acc),
                     }
@@ -2075,6 +2144,7 @@ impl<'src> Parser<'src> {
 
     fn parse_left_hand_side_expr(&mut self) -> Result<JsExpr, String> {
         let base_cover = self.cover_inits;
+        let new_pos = self.node_pos(self.current_start());
         let mut expr = if self.eat_kw(Keyword::New) {
             if self.eat(&LexTok::Dot) {
                 if !self.allow_target || !self.eat_kw(Keyword::Target){
@@ -2089,7 +2159,11 @@ impl<'src> Parser<'src> {
                     Box::new([])
                 };
                 self.charge_ast(std::mem::size_of::<NewExpr>())?;
-                JsExpr::New(Box::new(NewExpr { callee, args }))
+                JsExpr::New(Box::new(NewExpr {
+                    callee,
+                    args,
+                    pos: new_pos,
+                }))
             }
         } else {
             self.parse_primary_expr()?
@@ -2103,12 +2177,14 @@ impl<'src> Parser<'src> {
                         return Err("SyntaxError: invalid object initializer".into());
                     }
                     self.bump();
+                    let pos = self.node_pos(self.current_start());
                     let prop = self.member_name(&expr)?;
                     self.charge_ast(std::mem::size_of::<MemberExpr>() + 16)?;
                     expr = JsExpr::Member(Box::new(MemberExpr {
                         object: expr,
                         prop,
                         optional: false,
+                        pos,
                         ic: MemberIc::new(),
                     }));
                 }
@@ -2117,8 +2193,10 @@ impl<'src> Parser<'src> {
                         return Err("SyntaxError: invalid object initializer".into());
                     }
                     optional_chain = true;
+                    let qd_pos = self.node_pos(self.current_start());
                     self.bump();
                     if self.peek() == &LexTok::LBracket {
+                        let pos = self.node_pos(self.current_start());
                         self.bump();
                         let idx = self.with_in(true, Self::parse_expr)?;
                         self.expect(&LexTok::RBracket)?;
@@ -2127,22 +2205,27 @@ impl<'src> Parser<'src> {
                             object: Box::new(expr),
                             index: Box::new(idx),
                             optional: true,
+                            pos,
                         };
                     } else if self.peek() == &LexTok::LParen {
+                        let pos = self.node_pos(self.current_start());
                         let args = self.parse_call_args()?;
                         self.charge_ast(std::mem::size_of::<CallExpr>() + 16)?;
                         expr = JsExpr::Call(Box::new(CallExpr {
                             callee: expr,
                             args,
                             optional: true,
+                            pos,
                         }));
                     } else {
+                        let pos = self.node_pos(self.current_start());
                         let prop = self.member_name(&expr)?;
                         self.charge_ast(std::mem::size_of::<MemberExpr>() + 16)?;
                         expr = JsExpr::Member(Box::new(MemberExpr {
                             object: expr,
                             prop,
                             optional: true,
+                            pos: pos.max(qd_pos),
                             ic: MemberIc::new(),
                         }));
                     }
@@ -2151,6 +2234,7 @@ impl<'src> Parser<'src> {
                     if self.cover_inits != base_cover {
                         return Err("SyntaxError: invalid object initializer".into());
                     }
+                    let pos = self.node_pos(self.current_start());
                     self.bump();
                     let idx = self.with_in(true, Self::parse_expr)?;
                     self.expect(&LexTok::RBracket)?;
@@ -2159,18 +2243,21 @@ impl<'src> Parser<'src> {
                         object: Box::new(expr),
                         index: Box::new(idx),
                         optional: false,
+                        pos,
                     };
                 }
                 LexTok::LParen => {
                     if self.cover_inits != base_cover {
                         return Err("SyntaxError: invalid object initializer".into());
                     }
+                    let pos = self.node_pos(self.current_start());
                     let args = self.parse_call_args()?;
                     self.charge_ast(std::mem::size_of::<CallExpr>() + 16)?;
                     expr = JsExpr::Call(Box::new(CallExpr {
                         callee: expr,
                         args,
                         optional: false,
+                        pos,
                     }));
                 }
                 LexTok::Template(_) => {
@@ -2180,6 +2267,8 @@ impl<'src> Parser<'src> {
                     if optional_chain {
                         return Err("SyntaxError: tagged template in an optional chain".into());
                     }
+                    let raw_tpl_start = self.current_start();
+                    let pos = self.node_pos(raw_tpl_start);
                     if let LexTok::Template(tpl) = self.bump().tok {
                         let TemplateTok {
                             parts,
@@ -2206,7 +2295,7 @@ impl<'src> Parser<'src> {
                         self.charge_ast(tpl_bytes)?;
                         let mut exprs = Vec::with_capacity(expr_sources.len());
                         for src in expr_sources {
-                            exprs.push(self.interpolation(&src)?);
+                            exprs.push(self.interpolation(&src, raw_tpl_start)?);
                         }
                         expr = JsExpr::TaggedTemplate(Box::new(TaggedTemplateExpr {
                             tag: expr,
@@ -2215,6 +2304,7 @@ impl<'src> Parser<'src> {
                                 raw: raw_parts,
                             }),
                             exprs: exprs.into_boxed_slice(),
+                            pos,
                         }));
                     }
                 }
@@ -2236,6 +2326,7 @@ impl<'src> Parser<'src> {
             return Err("SyntaxError: import() is not a constructor".into())
         }
         let base_cover = self.cover_inits;
+        let new_pos = self.node_pos(self.current_start());
         let mut expr = if self.eat_kw(Keyword::New) {
             if self.eat(&LexTok::Dot) {
                 if !self.allow_target || !self.eat_kw(Keyword::Target){
@@ -2250,7 +2341,11 @@ impl<'src> Parser<'src> {
                     Box::new([])
                 };
                 self.charge_ast(std::mem::size_of::<NewExpr>())?;
-                JsExpr::New(Box::new(NewExpr { callee, args }))
+                JsExpr::New(Box::new(NewExpr {
+                    callee,
+                    args,
+                    pos: new_pos,
+                }))
             }
         } else {
             self.parse_primary_expr()?
@@ -2263,12 +2358,14 @@ impl<'src> Parser<'src> {
                         return Err("SyntaxError: invalid object initializer".into());
                     }
                     self.bump();
+                    let pos = self.node_pos(self.current_start());
                     let prop = self.member_name(&expr)?;
                     self.charge_ast(std::mem::size_of::<MemberExpr>() + 16)?;
                     expr = JsExpr::Member(Box::new(MemberExpr {
                         object: expr,
                         prop,
                         optional: false,
+                        pos,
                         ic: MemberIc::new(),
                     }));
                 }
@@ -2276,6 +2373,7 @@ impl<'src> Parser<'src> {
                     if self.cover_inits != base_cover {
                         return Err("SyntaxError: invalid object initializer".into());
                     }
+                    let pos = self.node_pos(self.current_start());
                     self.bump();
                     let idx = self.with_in(true, Self::parse_expr)?;
                     self.expect(&LexTok::RBracket)?;
@@ -2284,12 +2382,15 @@ impl<'src> Parser<'src> {
                         object: Box::new(expr),
                         index: Box::new(idx),
                         optional: false,
+                        pos,
                     };
                 }
                 LexTok::Template(_) => {
                     if self.cover_inits != base_cover {
                         return Err("SyntaxError: invalid object initializer".into());
                     }
+                    let raw_tpl_start = self.current_start();
+                    let pos = self.node_pos(raw_tpl_start);
                     if let LexTok::Template(tpl) = self.bump().tok {
                         let TemplateTok {
                             parts,
@@ -2316,7 +2417,7 @@ impl<'src> Parser<'src> {
                         self.charge_ast(tpl_bytes)?;
                         let mut exprs = Vec::with_capacity(expr_sources.len());
                         for src in expr_sources {
-                            exprs.push(self.interpolation(&src)?);
+                            exprs.push(self.interpolation(&src, raw_tpl_start)?);
                         }
                         expr = JsExpr::TaggedTemplate(Box::new(TaggedTemplateExpr {
                             tag: expr,
@@ -2325,6 +2426,7 @@ impl<'src> Parser<'src> {
                                 raw: raw_parts,
                             }),
                             exprs: exprs.into_boxed_slice(),
+                            pos,
                         }));
                     }
                 }
@@ -2380,6 +2482,7 @@ impl<'src> Parser<'src> {
 
     #[inline(never)]
     fn parse_template_primary(&mut self) -> Result<JsExpr, String> {
+        let raw_tpl_start = self.current_start();
         let LexTok::Template(tpl) = self.bump().tok else {
             unreachable!()
         };
@@ -2401,7 +2504,7 @@ impl<'src> Parser<'src> {
         self.charge_ast(tpl_bytes)?;
         let mut exprs = Vec::with_capacity(expr_sources.len());
         for src in expr_sources {
-            exprs.push(self.interpolation(&src)?);
+            exprs.push(self.interpolation(&src, raw_tpl_start)?);
         }
         let parts = parts
             .into_iter()
@@ -2478,6 +2581,7 @@ impl<'src> Parser<'src> {
             LexTok::LBracket => self.parse_array_literal(),
             LexTok::LBrace => self.parse_object_literal(),
             LexTok::EscapedIdent(_) => {
+                let pos = self.node_pos(self.current_start());
                 let id = self.expect_ident()?;
                 if Self::reserved_word(&id)
                     || (self.bad_name(&id) && !matches!(id.as_str(), "eval" | "arguments"))
@@ -2485,7 +2589,7 @@ impl<'src> Parser<'src> {
                 {
                     return Err("SyntaxError: invalid escaped identifier".into());
                 }
-                Ok(JsExpr::Ident(id))
+                Ok(JsExpr::Ident(IdentExpr::new(id, pos)))
             }
             LexTok::Kw(kw) => {
                 let kw = *kw;
@@ -2539,14 +2643,18 @@ impl<'src> Parser<'src> {
                     _ if kw.is_reserved() || self.bad_name(kw.as_str()) => {
                         Err("SyntaxError: invalid identifier reference".into())
                     }
-                    _ => Ok(JsExpr::Ident(self.expect_ident()?)),
+                    _ => {
+                        let pos = self.node_pos(self.current_start());
+                        Ok(JsExpr::Ident(IdentExpr::new(self.expect_ident()?, pos)))
+                    }
                 }
             }
             LexTok::Ident => {
                 if self.home == Home::Initializer && self.current_ident_str() == Some("arguments") {
                     return Err("SyntaxError: arguments in a field or static block".into());
                 }
-                Ok(JsExpr::Ident(self.expect_ident()?))
+                let pos = self.node_pos(self.current_start());
+                Ok(JsExpr::Ident(IdentExpr::new(self.expect_ident()?, pos)))
             }
             other => Err(format!("Unexpected token {other:?} in JS primary expression")),
         }
@@ -2685,7 +2793,8 @@ impl<'src> Parser<'src> {
                 if self.home == Home::Initializer && shorthand == "arguments" {
                     return Err("SyntaxError: arguments in class initializer".into());
                 }
-                let ident = JsExpr::Ident(shorthand.clone());
+                let pos = self.node_pos(start);
+                let ident = JsExpr::Ident(IdentExpr::new(shorthand.as_str(), pos));
                 let val = if self.eat(&LexTok::Eq) {
                     self.cover_inits += 1;
                     let before = self.cover_inits;
@@ -2696,6 +2805,7 @@ impl<'src> Parser<'src> {
                     JsExpr::Assign {
                         op: JsAssignOp::Assign,
                         infer_name: true,
+                        pos,
                         target: Box::new(ident),
                         value: Box::new(init),
                     }

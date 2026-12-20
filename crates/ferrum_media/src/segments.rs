@@ -10,6 +10,9 @@ use std::{
 const ADDRESS_SPACE: u64 = 1 << 48;
 pub const MAX_BUFFER_BYTES: usize = 96 * 1024 * 1024;
 pub const MAX_APPEND: usize = 32 * 1024 * 1024;
+/// Safety margin behind `HTMLMediaElement.currentTime` (2.0s in microseconds)
+/// preserved during W3C MSE §3.5.4 automatic coded frame eviction.
+pub const EVICTION_SAFETY_MARGIN_US: i64 = 2_000_000;
 pub type Ranges = Vec<(i64, i64)>;
 
 /// Bounded range display for diagnostics. Include both the first and last
@@ -363,9 +366,88 @@ impl Buffer {
             self.timeline_changed();
         }
     }
+    /// W3C MSE §3.5.4 Coded Frame Eviction Algorithm: evicts already-played
+    /// GOPs / coded frames safely behind `current_time_us - EVICTION_SAFETY_MARGIN_US`
+    /// in chronological order until `self.bytes() + incoming_bytes <= limit_bytes`,
+    /// preserving the active GOP's keyframe and updating buffered ranges cleanly.
+    /// Returns the number of encoded bytes freed.
+    pub fn evict_played(
+        &mut self,
+        current_time_us: i64,
+        incoming_bytes: usize,
+        limit_bytes: usize,
+    ) -> usize {
+        let before = self.bytes();
+        if before.saturating_add(incoming_bytes) <= limit_bytes {
+            return 0;
+        }
+        let safe_limit = current_time_us.saturating_sub(EVICTION_SAFETY_MARGIN_US);
+        if safe_limit <= 0 {
+            return 0;
+        }
+        let mut cutoffs: Vec<i64> = Vec::new();
+        if let Some(video_track) = self.storage.movie.tracks.iter().find(|t| t.is_video()) {
+            let earliest = video_track.frames.first().map_or(0, |f| f.pts);
+            for f in &video_track.frames {
+                if f.key && f.pts > earliest && f.pts <= safe_limit {
+                    cutoffs.push(f.pts);
+                }
+            }
+        } else {
+            for track in &self.storage.movie.tracks {
+                let earliest = track.frames.first().map_or(0, |f| f.pts);
+                let mut prev_seg = track.frames.first().and_then(|first| {
+                    self.storage
+                        .bytes
+                        .range(..=first.offset)
+                        .next_back()
+                        .map(|(&b, _)| b)
+                });
+                for f in &track.frames {
+                    if f.pts > earliest && f.pts <= safe_limit {
+                        let seg_base = self
+                            .storage
+                            .bytes
+                            .range(..=f.offset)
+                            .next_back()
+                            .map(|(&b, _)| b);
+                        if seg_base != prev_seg {
+                            prev_seg = seg_base;
+                            cutoffs.push(f.pts);
+                        }
+                    }
+                }
+                if track.frames.iter().any(|f| f.pts < safe_limit) {
+                    cutoffs.push(safe_limit);
+                }
+            }
+        }
+        cutoffs.sort_unstable();
+        cutoffs.dedup();
+        for cutoff in cutoffs {
+            self.remove(0, cutoff);
+            if self.bytes().saturating_add(incoming_bytes) <= limit_bytes {
+                break;
+            }
+        }
+        before.saturating_sub(self.bytes())
+    }
+
     pub fn append(&mut self, data: &[u8]) -> Res<()> {
-        if data.len() > MAX_APPEND || self.bytes() + data.len() > MAX_BUFFER_BYTES {
+        self.append_at(data, None)
+    }
+
+    pub fn append_at(&mut self, data: &[u8], current_time_us: Option<i64>) -> Res<()> {
+        if data.len() > MAX_APPEND {
             return Err(LIMIT.into());
+        }
+        if self.bytes() + data.len() > MAX_BUFFER_BYTES {
+            if let Some(pos_us) = current_time_us {
+                self.evict_played(pos_us, data.len(), MAX_BUFFER_BYTES);
+            }
+            if self.bytes() + data.len() > MAX_BUFFER_BYTES {
+                return Err(LIMIT.into());
+            }
         }
         let mut schema = self.schema.clone();
         let units = match &mut self.parser {

@@ -605,6 +605,7 @@ pub enum ObjectKind {
     PerformanceObserver(Box<crate::performance::Listener>),
     PerformanceList(Vec<crate::performance::Entry>),
     LayoutObserver(Box<crate::observers::Observer>),
+    IntersectionObserverEntry(Box<crate::observers::IntersectionEntryData>),
     Attribute(Box<(Option<NodeId>, String, String)>),
     CssRuleList(NodeId),
     CssStyleSheet(NodeId),

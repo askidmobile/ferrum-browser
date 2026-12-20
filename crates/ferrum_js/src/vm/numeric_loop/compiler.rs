@@ -532,7 +532,7 @@ impl<'a> Compiler<'_, 'a> {
 
     fn append_unit(&mut self, expr: &'a JsExpr) -> Option<Reg> {
         match expr {
-            JsExpr::Index { object, index, optional: false } => self.character_code(object, index, 0),
+            JsExpr::Index { object, index, optional: false, .. } => self.character_code(object, index, 0),
             JsExpr::Call(call) if !call.optional => {
                 let JsExpr::Member(m) = &call.callee else { return None };
                 if m.optional { return None; }
@@ -682,6 +682,7 @@ impl<'a> Compiler<'_, 'a> {
                 object,
                 index,
                 optional: false,
+                ..
             } => {
                 let seq = self.sequence(object)?;
                 let key = self.number(index, d + 1)?;
@@ -769,6 +770,7 @@ impl<'a> Compiler<'_, 'a> {
                         object,
                         index,
                         optional: false,
+                        ..
                     } => {
                         let seq = self.sequence(object)?;
                         if !self.plan.arrays[seq].writable || self.plan.stores.len() == MAX_STORES {

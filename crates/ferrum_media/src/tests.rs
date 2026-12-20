@@ -855,3 +855,38 @@ fn pcm_player_rate_seek_and_replay_without_codecs() {
     let replayed = wait_until(&player, |s| s.running && !s.seeking && s.position < 500_000);
     assert!(replayed.failed.is_none());
 }
+
+#[test]
+fn mse_evict_played_cuts_strictly_at_keyframe_behind_safety_margin() {
+    let mime = MediaType::parse("video/webm; codecs=vp9").unwrap();
+    let mut b = segments::Buffer::new(&mime).unwrap();
+    let mut init = vp9_init(1, 320);
+    // GOP 0: [0.0s .. 2.0s)
+    init.extend(block(1, 0, true));
+    b.append(&init).unwrap();
+    b.timestamp_offset = 1_000_000;
+    b.append(&block(1, 0, false)).unwrap();
+    // GOP 1: [2.0s .. 4.0s)
+    b.timestamp_offset = 2_000_000;
+    b.append(&block(1, 0, true)).unwrap();
+    b.timestamp_offset = 3_000_000;
+    b.append(&block(1, 0, false)).unwrap();
+    // GOP 2: [4.0s .. 6.0s)
+    b.timestamp_offset = 4_000_000;
+    b.append(&block(1, 0, true)).unwrap();
+    b.timestamp_offset = 5_000_000;
+    b.append(&block(1, 0, false)).unwrap();
+
+    let full_bytes = b.bytes();
+    assert!(full_bytes > 0);
+    // At current_time = 3.5s, safety cutoff = 1.5s; GOP 1 starts at 2.0s > 1.5s, so GOP 0 spans up to 2.0s > 1.5s?
+    // Wait: GOP 1 keyframe is at 2.0s > 1.5s, so no keyframe after GOP 0 is <= 1.5s — nothing evicted yet!
+    assert_eq!(b.evict_played(3_500_000, 1, full_bytes), 0);
+    assert_eq!(b.ranges()[0].0, 0);
+
+    // At current_time = 4.5s, safety cutoff = 2.5s; GOP 1 keyframe is at 2.0s <= 2.5s,
+    // so GOP 0 [0..2.0s) is evicted cleanly while GOP 1 [2.0..4.0s) retains its keyframe!
+    let freed = b.evict_played(4_500_000, 1, full_bytes);
+    assert!(freed > 0 && b.bytes() < full_bytes);
+    assert_eq!(b.ranges()[0].0, 2_000_000);
+}

@@ -171,8 +171,8 @@ impl Encoder {
     fn encode(&mut self, rt: &mut JsRuntime, id: ObjId) -> Result<Node, JsVal> {
         if rt.trusted.is_platform_object(id)
             || rt.events.is_event_or_signal(id)
-            || rt.timeline.is_platform_object(id)
-            || rt.dom_interfaces.get("@nav.userAgentData") == Some(&id)
+            || rt.realms.timeline_is_platform_object_any_realm(&rt.timeline, id)
+            || crate::web_apis::uadata_realm(rt, &JsVal::Object(id)).is_some()
         {
             return Err(throw_dom_exception(rt, 25, "DataCloneError"));
         }

@@ -1111,7 +1111,7 @@ fn navigation_timing_exposes_measured_phases_to_inline_scripts() {
             for (const k of names) {
               let relative=t[k]-t.navigationStart;
               performance.mark('sample-'+k,{startTime:relative});
-              if (relative<prev || Math.abs(relative-n[k])>.001) valid=false;
+              if (!Number.isInteger(t[k]) || relative<prev || Math.abs(relative-n[k])>1) valid=false;
               prev=relative;
             }
             var rejected=false;
@@ -1265,7 +1265,7 @@ fn navigation_timing_tracks_events_in_order_without_synthetic_values() {
         [nav instanceof PerformanceNavigationTiming,nav.domContentLoadedEventStart>=nav.domInteractive,
         nav.domContentLoadedEventEnd>=nav.domContentLoadedEventStart,
         nav.loadEventStart>=nav.domContentLoadedEventEnd,nav.duration===nav.loadEventEnd,
-        nav.duration<=performance.now(),performance.timeOrigin===performance.timing.navigationStart,
+        nav.duration<=performance.now(),Math.floor(performance.timeOrigin)===performance.timing.navigationStart && Number.isInteger(performance.timing.navigationStart),
         performance.getEntriesByType('paint')[0].name].join()
     "#),"true,true,true,true,true,true,true,first-paint");
 }

@@ -270,11 +270,174 @@ pub enum ClassElement {
     StaticBlock(Vec<JsStmt>),
 }
 
+/// Sentinel byte offset meaning an AST node is compiler-synthesized (no source location).
+pub const NO_POS: u32 = u32::MAX;
+
+/// Extracts a trailing `//# sourceURL=<url>` or `//@ sourceURL=<url>` pragma from `source`
+/// in O(1) bounded tail-scan time without scanning multi-megabyte script bodies.
+pub fn extract_source_url_pragma(source: &str) -> Option<String> {
+    let tail_start = {
+        let mut s = source.len().saturating_sub(2048);
+        while s < source.len() && !source.is_char_boundary(s) {
+            s += 1;
+        }
+        s
+    };
+    let tail = &source[tail_start..];
+    for line in tail.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let body = if let Some(rest) = trimmed.strip_prefix("//") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("/*").and_then(|s| s.strip_suffix("*/")) {
+            rest
+        } else {
+            continue;
+        };
+        let Some(after_tag) = body.strip_prefix('#').or_else(|| body.strip_prefix('@')) else {
+            continue;
+        };
+        let after_ws = after_tag.trim_start_matches([' ', '\t']);
+        if after_ws.len() == after_tag.len() {
+            continue;
+        }
+        if let Some(url_raw) = after_ws.strip_prefix("sourceURL=") {
+            let url: String = url_raw
+                .trim()
+                .chars()
+                .take(512)
+                .filter(|c| !c.is_control())
+                .collect();
+            if !url.is_empty() {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+/// Shared script/module/eval source metadata across a parsed program and all nested closures.
+/// Keeps a single `Arc<str>` for source text, lazy URL binding (`OnceLock`) so background
+/// pre-parsed scripts inherit the document/script URL on handoff in O(1), and a lazy line-start
+/// table computed only when an `Error` stack trace actually queries `:line:column`.
+pub struct ScriptOrigin {
+    pub text: Arc<str>,
+    pub url: std::sync::OnceLock<Arc<str>>,
+    pub url_parent: Option<Arc<ScriptOrigin>>,
+    pub line_offset: u32,
+    pub col_offset: u32,
+    line_starts: std::sync::OnceLock<Box<[u32]>>,
+}
+
+impl ScriptOrigin {
+    pub fn new(text: Arc<str>, explicit_url: Option<&str>) -> Arc<Self> {
+        let url_lock = std::sync::OnceLock::new();
+        if let Some(pragma) = extract_source_url_pragma(&text) {
+            let _ = url_lock.set(Arc::from(pragma));
+        } else if let Some(u) = explicit_url.filter(|s| !s.is_empty()) {
+            let _ = url_lock.set(Arc::from(u));
+        }
+        Arc::new(Self {
+            text,
+            url: url_lock,
+            url_parent: None,
+            line_offset: 0,
+            col_offset: 0,
+            line_starts: std::sync::OnceLock::new(),
+        })
+    }
+
+    pub fn new_subslice(
+        text: Arc<str>,
+        parent: Arc<ScriptOrigin>,
+        line_offset: u32,
+        col_offset: u32,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            text,
+            url: std::sync::OnceLock::new(),
+            url_parent: Some(parent),
+            line_offset,
+            col_offset,
+            line_starts: std::sync::OnceLock::new(),
+        })
+    }
+
+    #[inline]
+    pub fn set_default_url(&self, default_url: &str) {
+        if !default_url.is_empty() && self.url.get().is_none() && self.url_parent.is_none() {
+            let _ = self.url.set(Arc::from(default_url));
+        }
+    }
+
+    #[inline]
+    pub fn resolved_url(&self) -> Option<&str> {
+        if let Some(u) = self.url.get() {
+            return Some(u.as_ref());
+        }
+        self.url_parent.as_deref().and_then(Self::resolved_url)
+    }
+
+    /// Computes 1-based `(line, utf16_column)` for a UTF-8 byte offset in `self.text`.
+    pub fn line_col(&self, byte_pos: u32) -> (u32, u32) {
+        let text = &*self.text;
+        let mut pos = if byte_pos == NO_POS {
+            0
+        } else {
+            (byte_pos as usize).min(text.len())
+        };
+        while pos > 0 && !text.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        let starts = self.line_starts.get_or_init(|| {
+            let bytes = text.as_bytes();
+            let mut out = Vec::with_capacity(64);
+            out.push(0u32);
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'\n' {
+                    out.push((i + 1) as u32);
+                } else if b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+                    out.push((i + 1) as u32);
+                }
+                i += 1;
+            }
+            out.into_boxed_slice()
+        });
+        let line_idx = starts
+            .partition_point(|&s| (s as usize) <= pos)
+            .saturating_sub(1);
+        let line_start = starts[line_idx] as usize;
+        let prefix = &text[line_start..pos];
+        let raw_col = if prefix.is_ascii() {
+            prefix.len() as u32 + 1
+        } else {
+            crate::value::JsString::utf16_len_str(prefix) as u32 + 1
+        };
+        let line = (line_idx as u32 + 1).saturating_add(self.line_offset);
+        let col = if line_idx == 0 {
+            raw_col.saturating_add(self.col_offset)
+        } else {
+            raw_col
+        };
+        (line, col)
+    }
+}
+
+impl std::fmt::Debug for ScriptOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ScriptOrigin({:?})", self.resolved_url())
+    }
+}
+
 /// Functions share the original source, even across nested declarations.
 /// Keeping spans avoids copying whole subtrees of source for every closure.
 #[derive(Clone)]
 pub struct FunctionSource {
-    pub text: Arc<str>,
+    pub origin: Arc<ScriptOrigin>,
     /// Conservative lexical test performed once at parse time.
     pub needs_arguments: bool,
     pub needs_target: bool,
@@ -284,7 +447,7 @@ pub struct FunctionSource {
 }
 impl FunctionSource {
     pub fn as_str(&self) -> &str {
-        &self.text[self.start as usize..self.end as usize]
+        &self.origin.text[self.start as usize..self.end as usize]
     }
 }
 impl std::fmt::Debug for FunctionSource {
@@ -544,11 +707,132 @@ pub struct TemplateParts {
     pub raw: Vec<String>,
 }
 
+/// Compact identifier reference carrying its UTF-8 byte offset (`pos`) in 24 bytes
+/// (identical inline footprint to `String`, preserving `size_of::<JsExpr>() <= 32`).
+#[derive(Clone)]
+pub struct IdentExpr {
+    pub name: Box<str>,
+    pub pos: u32,
+}
+
+impl IdentExpr {
+    #[inline]
+    pub fn new(name: impl Into<Box<str>>, pos: u32) -> Self {
+        Self {
+            name: name.into(),
+            pos,
+        }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+}
+
+impl std::ops::Deref for IdentExpr {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
+impl AsRef<str> for IdentExpr {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.name
+    }
+}
+
+impl std::borrow::Borrow<str> for IdentExpr {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.name
+    }
+}
+
+impl PartialEq for IdentExpr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+impl Eq for IdentExpr {}
+
+impl PartialEq<str> for IdentExpr {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        &*self.name == other
+    }
+}
+
+impl PartialEq<&str> for IdentExpr {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        &*self.name == *other
+    }
+}
+
+impl PartialEq<String> for IdentExpr {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        &*self.name == other.as_str()
+    }
+}
+
+impl PartialEq<IdentExpr> for str {
+    #[inline]
+    fn eq(&self, other: &IdentExpr) -> bool {
+        self == &*other.name
+    }
+}
+
+impl PartialEq<IdentExpr> for &str {
+    #[inline]
+    fn eq(&self, other: &IdentExpr) -> bool {
+        *self == &*other.name
+    }
+}
+
+impl From<String> for IdentExpr {
+    #[inline]
+    fn from(s: String) -> Self {
+        Self {
+            name: s.into_boxed_str(),
+            pos: NO_POS,
+        }
+    }
+}
+
+impl From<&str> for IdentExpr {
+    #[inline]
+    fn from(s: &str) -> Self {
+        Self {
+            name: s.into(),
+            pos: NO_POS,
+        }
+    }
+}
+
+impl std::fmt::Display for IdentExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+impl std::fmt::Debug for IdentExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}@{}", self.name, self.pos)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MemberExpr {
     pub object: JsExpr,
     pub prop: String,
     pub optional: bool,
+    pub pos: u32,
     pub ic: MemberIc,
 }
 
@@ -557,12 +841,14 @@ pub struct CallExpr {
     pub callee: JsExpr,
     pub args: Box<[ArrayElem]>,
     pub optional: bool,
+    pub pos: u32,
 }
 
 #[derive(Debug, Clone)]
 pub struct NewExpr {
     pub callee: JsExpr,
     pub args: Box<[ArrayElem]>,
+    pub pos: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -576,6 +862,7 @@ pub struct TaggedTemplateExpr {
     pub tag: JsExpr,
     pub parts: Arc<TemplateParts>,
     pub exprs: Box<[JsExpr]>,
+    pub pos: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -591,7 +878,7 @@ pub enum JsExpr {
     NewTarget,
     Super,
     PrivateIn(Box<(String, JsExpr)>),
-    Ident(String),
+    Ident(IdentExpr),
     Template(Box<TemplateExpr>),
     TaggedTemplate(Box<TaggedTemplateExpr>),
     Array(Vec<ArrayElem>),
@@ -603,6 +890,7 @@ pub enum JsExpr {
         object: Box<JsExpr>,
         index: Box<JsExpr>,
         optional: bool,
+        pos: u32,
     },
     Call(Box<CallExpr>),
     New(Box<NewExpr>),
@@ -621,6 +909,7 @@ pub enum JsExpr {
     Assign {
         op: JsAssignOp,
         infer_name: bool,
+        pos: u32,
         target: Box<JsExpr>,
         value: Box<JsExpr>,
     },

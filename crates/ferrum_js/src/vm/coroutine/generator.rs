@@ -191,8 +191,15 @@ pub(in crate::vm) fn dynamic_with_target(
             all_trusted,
         )?;
     }
-    let ast = crate::parser::dynamic_function(&source, close, asynchronous, generator)
-        .map_err(|e| rt.throw_str(crate::parser::format_compile_error(&e).into_owned()))?;
+    let caller_origin = rt.current_eval_origin_url();
+    let ast = crate::parser::dynamic_function(
+        &source,
+        close,
+        asynchronous,
+        generator,
+        Some(caller_origin.as_str()),
+    )
+    .map_err(|e| rt.throw_str(crate::parser::format_compile_error(&e).into_owned()))?;
     let fallback = function_proto(rt, &ast);
     let proto = match target {
         Some(t) => Some(rt.prototype_from_target(t, fallback)?),
@@ -371,7 +378,25 @@ fn drive_in_realm(
             break;
         }
         let outcome = if let Some(mut exec) = rt.continuations.remove(&owner) {
-            match exec.run(rt, input) {
+            let pushed_frame = if exec.func.is_some_and(|f| rt.active_calls.last().and_then(|c| c.fn_obj) == Some(f)) {
+                false
+            } else if exec.func.is_some() || exec.origin.is_some() {
+                rt.active_calls.push(CallFrame {
+                    fn_obj: exec.func,
+                    label: None,
+                    origin: exec.origin.clone(),
+                    pos: exec.start_pos,
+                    is_constructor: false,
+                });
+                true
+            } else {
+                false
+            };
+            let run_stop = exec.run(rt, input);
+            if pushed_frame {
+                rt.active_calls.pop();
+            }
+            match run_stop {
                 Stop::Yield(value) if exec.generator => {
                     rt.continuations.insert(owner, exec);
                     Ok(result(rt, value, false))

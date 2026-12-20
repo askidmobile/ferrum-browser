@@ -41,7 +41,7 @@ enum Op {
     Leave,
     Items(JsExpr, bool, bool),
     NextItem(BindingPattern, Option<VarKind>, usize),
-    Invoke(String, JsExpr, JsExpr, Vec<ArrayElem>),
+    Invoke(String, JsExpr, JsExpr, Vec<ArrayElem>, u32),
 }
 #[derive(Clone)]
 enum Handler {
@@ -89,7 +89,7 @@ impl Compiler {
     fn store(&mut self, expr: JsExpr) -> JsExpr {
         let key = self.temp();
         self.emit(Op::Store(key.clone(), expr));
-        JsExpr::Ident(key)
+        JsExpr::Ident(key.into())
     }
     fn capture(&mut self, expr: JsExpr) -> JsExpr {
         let e = self.expr(expr);
@@ -111,6 +111,7 @@ impl Compiler {
                 let obj = std::mem::replace(&mut m.object, JsExpr::Undefined);
                 let prop = std::mem::take(&mut m.prop);
                 let optional = m.optional;
+                let pos = m.pos;
                 let receiver = if is_super {
                     JsExpr::Super
                 } else {
@@ -121,6 +122,7 @@ impl Compiler {
                         object: receiver.clone(),
                         prop,
                         optional,
+                        pos,
                         ic: MemberIc::new(),
                     })),
                     if is_super { JsExpr::This } else { receiver },
@@ -130,11 +132,13 @@ impl Compiler {
                 object,
                 index,
                 optional,
+                pos,
             } => {
                 let is_super = matches!(**object, JsExpr::Super);
                 let obj = std::mem::replace(&mut **object, JsExpr::Undefined);
                 let idx = std::mem::replace(&mut **index, JsExpr::Undefined);
                 let optional = *optional;
+                let pos = *pos;
                 let receiver = if is_super {
                     JsExpr::Super
                 } else {
@@ -146,6 +150,7 @@ impl Compiler {
                         object: Box::new(receiver.clone()),
                         index: Box::new(index),
                         optional,
+                        pos,
                     },
                     if is_super { JsExpr::This } else { receiver },
                 )
@@ -192,10 +197,12 @@ impl Compiler {
                 let object = std::mem::replace(&mut m.object, Undefined);
                 let prop = std::mem::take(&mut m.prop);
                 let optional = m.optional;
+                let pos = m.pos;
                 Member(Box::new(MemberExpr {
                     object: self.expr(object),
                     prop,
                     optional,
+                    pos,
                     ic: MemberIc::new(),
                 }))
             }
@@ -203,15 +210,18 @@ impl Compiler {
                 object,
                 index,
                 optional,
+                pos,
             } => {
                 let is_super = matches!(**object, Super);
                 let obj = std::mem::replace(&mut **object, Undefined);
                 let idx = std::mem::replace(&mut **index, Undefined);
                 let optional = *optional;
+                let pos = *pos;
                 Index {
                     object: Box::new(if is_super { obj } else { self.capture(obj) }),
                     index: Box::new(self.expr(idx)),
                     optional,
+                    pos,
                 }
             }
             Unary(op, v) => {
@@ -258,11 +268,11 @@ impl Compiler {
                     JsBinOp::Or => Test::Truthy,
                     _ => Test::Present,
                 };
-                let branch = self.emit(Op::Branch(test, Ident(key.clone()), 0));
+                let branch = self.emit(Op::Branch(test, Ident(key.clone().into()), 0));
                 let right = self.expr(r);
                 self.emit(Op::Store(key.clone(), right));
                 self.patch(branch);
-                Ident(key)
+                Ident(key.into())
             }
             Binary(op, l, r) => {
                 let op = *op;
@@ -296,22 +306,25 @@ impl Compiler {
                 for done in dones {
                     self.patch(done);
                 }
-                Ident(key)
+                Ident(key.into())
             }
             Assign {
                 op,
                 target,
                 value,
                 infer_name,
+                pos,
             } => {
                 let op = *op;
                 let infer_name = *infer_name;
+                let pos = *pos;
                 let target = std::mem::replace(&mut **target, Undefined);
                 let value = std::mem::replace(&mut **value, Undefined);
                 let (target, _) = self.reference(target);
                 Assign {
                     op,
                     infer_name,
+                    pos,
                     target: Box::new(target),
                     value: Box::new(self.expr(value)),
                 }
@@ -333,6 +346,7 @@ impl Compiler {
             }
             Call(call) => {
                 let optional = call.optional;
+                let pos = call.pos;
                 let callee = std::mem::replace(&mut call.callee, Undefined);
                 let args = std::mem::take(&mut call.args);
                 if !args.iter().any(suspends_arg) {
@@ -340,6 +354,7 @@ impl Compiler {
                         callee: self.expr(callee),
                         args,
                         optional,
+                        pos,
                     }));
                 }
                 let (callee, receiver) = self.reference(callee);
@@ -355,18 +370,20 @@ impl Compiler {
                     None
                 };
                 let args = self.args(args.into_vec());
-                self.emit(Op::Invoke(key.clone(), callee, receiver, args));
+                self.emit(Op::Invoke(key.clone(), callee, receiver, args, pos));
                 if let Some(skip) = branch {
                     self.patch(skip);
                 }
-                Ident(key)
+                Ident(key.into())
             }
             New(n) => {
+                let pos = n.pos;
                 let callee = std::mem::replace(&mut n.callee, Undefined);
                 let args = std::mem::take(&mut n.args);
                 New(Box::new(NewExpr {
                     callee: self.capture(callee),
                     args: self.args(args.into_vec()).into_boxed_slice(),
+                    pos,
                 }))
             }
             Sequence(values) => {
@@ -440,6 +457,7 @@ impl Compiler {
                 }))
             }
             TaggedTemplate(tt) => {
+                let pos = tt.pos;
                 let tag = std::mem::replace(&mut tt.tag, Undefined);
                 let parts = Arc::clone(&tt.parts);
                 let exprs = std::mem::take(&mut tt.exprs);
@@ -451,6 +469,7 @@ impl Compiler {
                         .into_iter()
                         .map(|v| self.capture(v))
                         .collect(),
+                    pos,
                 }))
             }
             _ => expr,
@@ -460,7 +479,7 @@ impl Compiler {
         let value = self.expr(value);
         let key = self.temp();
         self.emit(Op::Pause(kind, key.clone(), value));
-        JsExpr::Ident(key)
+        JsExpr::Ident(key.into())
     }
     fn begin_resources(&mut self,kind:Option<VarKind>)->bool{
         if let Some(k)=kind && k.resource(){
@@ -606,7 +625,7 @@ impl Compiler {
                         }
                         let temp = self.temp();
                         self.emit(Op::Lexical((*pat).clone()));
-                        self.pattern(*pat, Some(VarKind::Let), JsExpr::Ident(temp.clone()));
+                        self.pattern(*pat, Some(VarKind::Let), JsExpr::Ident(temp.clone().into()));
                         BindingPattern::Ident(temp)
                     });
                     self.block(stmts);
@@ -676,7 +695,7 @@ impl Compiler {
                         Some(VarKind::Let),
                         0,
                     ));
-                    self.pattern(pattern, var_kind, JsExpr::Ident(key));
+                    self.pattern(pattern, var_kind, JsExpr::Ident(key.into()));
                     instruction
                 } else {
                     self.emit(Op::NextItem(pattern, var_kind, 0))
@@ -935,6 +954,9 @@ pub(super) struct Execution {
     root: EnvId,
     env: EnvId,
     this: JsVal,
+    func: Option<ObjId>,
+    origin: Option<Arc<ScriptOrigin>>,
+    start_pos: u32,
     frames: Vec<Frame>,
     resume_key: Option<String>,
     waiting: Option<ObjId>,
@@ -964,6 +986,9 @@ impl Execution {
     pub(super) fn trace(&self, mut object: impl FnMut(ObjId), mut env: impl FnMut(EnvId)) {
         env(self.env);
         env(self.root);
+        if let Some(id) = self.func {
+            object(id);
+        }
         if let JsVal::Object(id) = self.this {
             object(id);
         }
@@ -1194,10 +1219,11 @@ impl Execution {
                 let val = rt.eval_expr(expr, self.env, &self.this)?;
                 rt.define_var(self.root, key, val, VarKind::Let);
             }
-            Op::Invoke(key, callee, receiver, args) => {
+            Op::Invoke(key, callee, receiver, args, pos) => {
                 let f = rt.eval_expr(callee, self.env, &self.this)?;
                 let value = rt.eval_expr(receiver, self.env, &self.this)?;
                 let args = rt.eval_arg_list(args, self.env, &self.this)?;
+                rt.set_frame_pos(*pos);
                 let JsVal::Object(f) = f else {
                     return Err(rt.throw_str("TypeError: expected a function"));
                 };
@@ -1281,7 +1307,18 @@ pub(super) fn start(
     if compiler.too_deep {
         return Err(rt.throw_str("RangeError: coroutine nesting limit"));
     }
-    let exec = Execution::new(compiler.ops, env, this, ast.is_generator, ast.is_async);
+    let origin = ast.source.as_ref().map(|s| Arc::clone(&s.origin));
+    let start_pos = ast.source.as_ref().map_or(0, |s| s.start);
+    let exec = Execution::new(
+        compiler.ops,
+        env,
+        this,
+        func,
+        origin,
+        start_pos,
+        ast.is_generator,
+        ast.is_async,
+    );
     if ast.is_generator {
         generator::create(rt, exec, func)
     } else {
@@ -1293,23 +1330,42 @@ pub(super) fn start(
 
 // Module evaluation must know about top-level await before executing any
 // statement. Reuse the lowered program rather than scanning nested functions.
-pub(super) struct ModuleCode(Vec<Op>);
+pub(super) struct ModuleCode {
+    ops: Vec<Op>,
+    origin: Option<Arc<ScriptOrigin>>,
+}
 impl ModuleCode {
-    pub(super) fn prepare(rt: &mut JsRuntime, body: Vec<JsStmt>) -> Result<Self, JsVal> {
+    pub(super) fn prepare(
+        rt: &mut JsRuntime,
+        body: Vec<JsStmt>,
+        origin: Option<Arc<ScriptOrigin>>,
+    ) -> Result<Self, JsVal> {
         let mut compiler = Compiler::default();
         compiler.list(body);
         if compiler.too_deep {
             return Err(rt.throw_str("RangeError: module nesting limit"));
         }
-        Ok(Self(compiler.ops))
+        Ok(Self {
+            ops: compiler.ops,
+            origin,
+        })
     }
     pub(super) fn async_module(&self) -> bool {
-        self.0
+        self.ops
             .iter()
             .any(|op| matches!(op, Op::Pause(..) | Op::Items(_, _, true) | Op::Enter(Handler::Resources{asynchronous:true})))
     }
     pub(super) fn run(self, rt: &mut JsRuntime, env: EnvId, promise: ObjId) -> Result<(), JsVal> {
-        let exec = Execution::new(self.0, env, JsVal::Undefined, false, true);
+        let exec = Execution::new(
+            self.ops,
+            env,
+            JsVal::Undefined,
+            None,
+            self.origin,
+            0,
+            false,
+            true,
+        );
         rt.continuations.insert(promise, exec);
         generator::drive(rt, promise, promise, Input::Next(JsVal::Undefined), false)?;
         Ok(())
@@ -1317,13 +1373,26 @@ impl ModuleCode {
 }
 
 impl Execution {
-    fn new(code: Vec<Op>, env: EnvId, this: JsVal, generator: bool, asynchronous: bool) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        code: Vec<Op>,
+        env: EnvId,
+        this: JsVal,
+        func: Option<ObjId>,
+        origin: Option<Arc<ScriptOrigin>>,
+        start_pos: u32,
+        generator: bool,
+        asynchronous: bool,
+    ) -> Self {
         Self {
             code,
             pc: 0,
             root: env,
             env,
             this,
+            func,
+            origin,
+            start_pos,
             frames: Vec::new(),
             resume_key: None,
             waiting: None,

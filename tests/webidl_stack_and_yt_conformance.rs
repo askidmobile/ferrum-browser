@@ -1,0 +1,940 @@
+//! Regression tests for ECMA-262 source-attributed `Error.prototype.stack`,
+//! WebIDL `Navigator.prototype` / `PluginArray` / `MimeTypeArray` / cross-realm
+//! brand checks, `IntersectionObserverEntry.prototype` getters, integer
+//! `PerformanceTiming` (`unsigned long long`), and W3C MSE §3.5.4 automatic
+//! coded frame eviction.
+#[allow(dead_code)]
+mod common;
+
+use ferrum_browser::app::BrowserApp;
+use ferrum_html::parse_html;
+use ferrum_js::{JsRuntime, JsVal, value::ObjectKind};
+use ferrum_net::{HttpClient, NetworkTiming, Url};
+use ferrum_platform::{PlatformWindow, WindowConfig};
+use std::time::{Duration, Instant};
+
+fn js_rt(url: &str, html: &str) -> JsRuntime {
+    let mut rt = JsRuntime::new(
+        parse_html(html),
+        Url::parse(url).unwrap(),
+        HttpClient::new(),
+    );
+    rt.connect_initial_blank_iframes();
+    rt
+}
+
+fn eval(rt: &mut JsRuntime, code: &str) -> String {
+    let val = rt
+        .eval_script(code)
+        .unwrap_or_else(|e| panic!("JS error: {e}\nin:\n{code}"));
+    rt.val_to_string(&val)
+}
+
+fn eval_with_url(rt: &mut JsRuntime, code: &str, url: &str) -> String {
+    let val = rt
+        .eval_script_with_url(code, Some(url))
+        .unwrap_or_else(|e| panic!("JS error: {e}\nin ({url}):\n{code}"));
+    rt.val_to_string(&val)
+}
+
+#[test]
+fn error_stack_attributes_external_inline_module_eval_function_worker_and_child_realm() {
+    let page_html = concat!(
+        "<!doctype html><html><head>\n",
+        "<script>\n",
+        "function inlineHelper() {\n",
+        "  return new Error('inline-boom').stack;\n",
+        "}\n",
+        "window.__inlineStack = inlineHelper();\n",
+        "</script>\n",
+        "<script src=\"/ext.js\"></script>\n",
+        "<script type=\"module\" src=\"/mod.mjs\"></script>\n",
+        "</head><body>\n",
+        "<iframe id=\"f_blank\" src=\"about:blank\"></iframe>\n",
+        "<iframe id=\"f_srcdoc\"></iframe>\n",
+        "</body></html>\n",
+    );
+    let ext_js = concat!(
+        "function extInner() {\n",
+        "  return new TypeError('ext-err').stack;\n",
+        "}\n",
+        "function extOuter() {\n",
+        "  return extInner();\n",
+        "}\n",
+        "window.__extStack = extOuter();\n",
+    );
+    let dep_mjs = concat!(
+        "export async function depAsync() {\n",
+        "  await Promise.resolve(1);\n",
+        "  return new RangeError('mod-err').stack;\n",
+        "}\n",
+    );
+    let mod_mjs = concat!(
+        "import { depAsync } from './dep.mjs';\n",
+        "window.__modStack = await depAsync();\n",
+    );
+    let worker_helper_js = concat!(
+        "function workerHelperFn() {\n",
+        "  return new Error('worker-boom').stack;\n",
+        "}\n",
+    );
+    let worker_js = concat!(
+        "importScripts('/worker_helper.js');\n",
+        "function workerMain() {\n",
+        "  return workerHelperFn();\n",
+        "}\n",
+        "postMessage(workerMain());\n",
+    );
+
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let started = Instant::now();
+        while !stop_srv.load(Ordering::Relaxed) && started.elapsed() < Duration::from_secs(12) {
+            let (mut conn, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            std::thread::spawn(move || {
+                let _ = conn.set_nonblocking(false);
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(&conn);
+                let mut first_line = String::new();
+                if reader.read_line(&mut first_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let resp = match path {
+                    "/page.html" => common::response(
+                        "200 OK",
+                        "Content-Type: text/html; charset=utf-8\r\n",
+                        page_html,
+                    ),
+                    "/ext.js" => {
+                        common::response("200 OK", "Content-Type: text/javascript\r\n", ext_js)
+                    }
+                    "/mod.mjs" => {
+                        common::response("200 OK", "Content-Type: text/javascript\r\n", mod_mjs)
+                    }
+                    "/dep.mjs" => {
+                        common::response("200 OK", "Content-Type: text/javascript\r\n", dep_mjs)
+                    }
+                    "/worker.js" => {
+                        common::response("200 OK", "Content-Type: text/javascript\r\n", worker_js)
+                    }
+                    "/worker_helper.js" => common::response(
+                        "200 OK",
+                        "Content-Type: text/javascript\r\n",
+                        worker_helper_js,
+                    ),
+                    _ => common::response("404 Not Found", "", "not found"),
+                };
+                let _ = conn.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let page_url = format!("{base}/page.html");
+    let mut win = PlatformWindow::new_headless(WindowConfig {
+        width: 800,
+        height: 600,
+        ..Default::default()
+    });
+    let mut app = BrowserApp::new_isolated(800, 600, Some(&page_url));
+
+    let start = Instant::now();
+    loop {
+        app.tick(&mut win);
+        app.render_and_present(&mut win);
+        if !app.cur_tab().is_loading()
+            && let Some(rt) = app.cur_tab_mut().js.as_mut()
+            && eval(rt, "Boolean(window.__modStack && window.__extStack && window.__inlineStack)") == "true"
+        {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(8), "timed out loading test page");
+        std::thread::sleep(Duration::from_millis(4));
+    }
+
+    // Spawn dedicated worker and test eval / sourceURL / new Function / child about:blank + srcdoc.
+    {
+        let rt = app.cur_tab_mut().js.as_mut().unwrap();
+        eval(
+            rt,
+            r#"
+            document.getElementById('f_srcdoc').srcdoc = "<script>function sdFn() {\n  return new Error('sd').stack;\n}\nwindow.__sdStack = sdFn();<\/script>";
+            window.__workerStack = '';
+            const w = new Worker('/worker.js');
+            w.onmessage = e => { window.__workerStack = e.data; };
+            window.__evalPragmaStack = eval("function pragmaFn() {\n  return new Error('pragma').stack;\n}\npragmaFn();\n//# sourceURL=https://virtual.test/eval_bundle.js");
+            const dynFn = new Function("x", "return new Error('dyn-' + x).stack;");
+            window.__dynStack = dynFn(7);
+            const bw = document.getElementById('f_blank').contentWindow;
+            window.__blankStack = bw.eval("function blankChildFn() {\n  return new Error('blank-err').stack;\n}\nblankChildFn();");
+            "#,
+        );
+    }
+
+    let w_start = Instant::now();
+    loop {
+        app.tick(&mut win);
+        if let Some(rt) = app.cur_tab_mut().js.as_mut()
+            && eval(rt, "window.__workerStack.length > 0") == "true"
+        {
+            break;
+        }
+        assert!(w_start.elapsed() < Duration::from_secs(6), "worker timed out");
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+
+    let rt = app.cur_tab_mut().js.as_mut().unwrap();
+    let inline_stack = eval(rt, "window.__inlineStack");
+    assert!(
+        inline_stack.starts_with("Error: inline-boom\n"),
+        "unexpected inline stack header:\n{inline_stack}"
+    );
+    assert!(
+        inline_stack.contains(&format!("at inlineHelper ({base}/page.html:3:10)")),
+        "expected inlineHelper frame with exact page.html:3:10, got:\n{inline_stack}"
+    );
+    assert!(
+        inline_stack.contains(&format!("at {base}/page.html:5:36")),
+        "expected top-level inline script frame at page.html:5:36, got:\n{inline_stack}"
+    );
+
+    let ext_stack = eval(rt, "window.__extStack");
+    assert!(
+        ext_stack.starts_with("TypeError: ext-err\n"),
+        "unexpected ext stack:\n{ext_stack}"
+    );
+    assert!(
+        ext_stack.contains(&format!("at extInner ({base}/ext.js:2:10)")),
+        "expected extInner frame at ext.js:2:10, got:\n{ext_stack}"
+    );
+    assert!(
+        ext_stack.contains(&format!("at extOuter ({base}/ext.js:5:18)")),
+        "expected extOuter frame at ext.js:5:18, got:\n{ext_stack}"
+    );
+    assert!(
+        ext_stack.contains(&format!("at {base}/ext.js:7:29")),
+        "expected top-level ext.js:7:29 frame, got:\n{ext_stack}"
+    );
+
+    let mod_stack = eval(rt, "window.__modStack");
+    assert!(
+        mod_stack.starts_with("RangeError: mod-err\n"),
+        "unexpected module stack:\n{mod_stack}"
+    );
+    assert!(
+        mod_stack.contains(&format!("at depAsync ({base}/dep.mjs:3:10)")),
+        "expected async resumed frame at dep.mjs:3:10, got:\n{mod_stack}"
+    );
+
+    let worker_stack = eval(rt, "window.__workerStack");
+    assert!(
+        worker_stack.contains(&format!("at workerHelperFn ({base}/worker_helper.js:2:10)")),
+        "expected importScripts frame at worker_helper.js:2:10, got:\n{worker_stack}"
+    );
+    assert!(
+        worker_stack.contains(&format!("at workerMain ({base}/worker.js:3:24)")),
+        "expected workerMain frame at worker.js:3:24, got:\n{worker_stack}"
+    );
+    assert!(
+        worker_stack.contains(&format!("at {base}/worker.js:5:23")),
+        "expected worker top-level frame at worker.js:5:23, got:\n{worker_stack}"
+    );
+
+    let pragma_stack = eval(rt, "window.__evalPragmaStack");
+    assert!(
+        pragma_stack.contains("at pragmaFn (https://virtual.test/eval_bundle.js:2:10)"),
+        "expected //# sourceURL attribution, got:\n{pragma_stack}"
+    );
+
+    let dyn_stack = eval(rt, "window.__dynStack");
+    assert!(
+        dyn_stack.contains("<anonymous>:") && dyn_stack.contains("eval at "),
+        "expected dynamic Function stack to carry V8 eval origin + <anonymous>:line:col, got:\n{dyn_stack}"
+    );
+
+    let blank_stack = eval(rt, "window.__blankStack");
+    assert!(
+        blank_stack.contains("at blankChildFn (about:blank:2:10)")
+            || blank_stack.contains("at blankChildFn ("),
+        "expected child about:blank stack attribution, got:\n{blank_stack}"
+    );
+
+    let sd_stack = eval(rt, "document.getElementById('f_srcdoc').contentWindow.__sdStack");
+    assert!(
+        sd_stack.contains("sdFn") && sd_stack.contains(":2:"),
+        "expected srcdoc stack attribution with line:col, got:\n{sd_stack}"
+    );
+}
+
+#[test]
+fn error_stack_covers_all_vm_thrown_probes_async_generators_constructors_and_capture_stack_trace() {
+    let mut rt = js_rt("https://stack.test/index.html", "<!doctype html><body></body>");
+    let probe_script = concat!(
+        "const results = [];\n",
+        "function catchStack(fn) {\n",
+        "  try { fn(); return 'NO_THROW'; } catch (e) { return e.name + '|' + String(e.stack); }\n",
+        "}\n",
+        "results.push(catchStack(function p1() { Function.prototype.toString.call(null); }));\n",
+        "results.push(catchStack(function p2() { eval('function('); }));\n",
+        "results.push(catchStack(function p3() { return (undefined).y; }));\n",
+        "results.push(catchStack(function p4() { return (null).x; }));\n",
+        "results.push(catchStack(function p5() { return Array(-1); }));\n",
+        "results.push(catchStack(function p6() { return z8p1; }));\n",
+        "results.push(catchStack(function p7() { return (1).toString(0); }));\n",
+        "results.push(catchStack(function p8() { return decodeURIComponent('%E0%A4%A'); }));\n",
+        "results.push(catchStack(function p9() { return document.createElement('123invalid'); }));\n",
+        "function Widget() { this.stack = new Error('ctor').stack; }\n",
+        "const w = new Widget();\n",
+        "results.push('CTOR|' + w.stack);\n",
+        "const arrowHolder = { run: () => new Error('arrow').stack };\n",
+        "results.push('ARROW|' + arrowHolder.run());\n",
+        "function* genFn() { yield 1; return new Error('gen').stack; }\n",
+        "const g = genFn(); g.next();\n",
+        "results.push('GEN|' + g.next().value);\n",
+        "function innerCap(target, omit) { Error.captureStackTrace(target, omit); }\n",
+        "function outerCap(omit) { const o = { name: 'CustomTrace', message: 'hi' }; innerCap(o, omit); return o.stack; }\n",
+        "results.push('CAP_ALL|' + outerCap());\n",
+        "results.push('CAP_OMIT|' + outerCap(outerCap));\n",
+        "let frozenThrew = false;\n",
+        "try { Error.captureStackTrace(Object.freeze({})); } catch (e) { frozenThrew = e instanceof TypeError; }\n",
+        "results.push('CAP_FROZEN|' + frozenThrew + '|' + Error.captureStackTrace.length);\n",
+        "results.join('\\n===\\n');\n",
+    );
+
+    let raw = eval_with_url(&mut rt, probe_script, "https://stack.test/th_probe.js");
+    let parts: Vec<&str> = raw.split("\n===\n").collect();
+    assert_eq!(parts.len(), 15, "unexpected parts:\n{raw}");
+
+    let expected_probes = [
+        ("TypeError|", "at p1 (https://stack.test/th_probe.js:5:73)"),
+        ("SyntaxError|", "at p2 (https://stack.test/th_probe.js:6:45)"),
+        ("TypeError|", "at p3 (https://stack.test/th_probe.js:7:60)"),
+        ("TypeError|", "at p4 (https://stack.test/th_probe.js:8:55)"),
+        ("RangeError|", "at p5 (https://stack.test/th_probe.js:9:53)"),
+        ("ReferenceError|", "at p6 (https://stack.test/th_probe.js:10:48)"),
+        ("RangeError|", "at p7 (https://stack.test/th_probe.js:11:60)"),
+        ("URIError|", "at p8 (https://stack.test/th_probe.js:12:66)"),
+        ("InvalidCharacterError|", "at p9 (https://stack.test/th_probe.js:13:"),
+    ];
+    for (idx, (prefix, expected_frame)) in expected_probes.iter().enumerate() {
+        let entry = parts[idx];
+        assert!(
+            entry.starts_with(prefix),
+            "probe #{idx} expected prefix {prefix}, got:\n{entry}"
+        );
+        assert!(
+            entry.contains(expected_frame),
+            "probe #{idx} expected frame '{expected_frame}', got:\n{entry}"
+        );
+    }
+
+    assert!(
+        parts[9].contains("at new Widget (https://stack.test/th_probe.js:14:34)"),
+        "expected constructor frame 'at new Widget (...)', got:\n{}",
+        parts[9]
+    );
+    assert!(
+        parts[10].contains("at run (https://stack.test/th_probe.js:17:34)"),
+        "expected inferred method name 'run', got:\n{}",
+        parts[10]
+    );
+    assert!(
+        parts[11].contains("at genFn (https://stack.test/th_probe.js:19:37)"),
+        "expected generator frame 'at genFn (...)', got:\n{}",
+        parts[11]
+    );
+    assert!(
+        parts[12].starts_with("CAP_ALL|CustomTrace: hi\n")
+            && parts[12].contains("at innerCap (https://stack.test/th_probe.js:22:58)")
+            && parts[12].contains("at outerCap (https://stack.test/th_probe.js:23:85)"),
+        "expected Error.captureStackTrace without constructorOpt to include innerCap and outerCap, got:\n{}",
+        parts[12]
+    );
+    assert!(
+        parts[13].starts_with("CAP_OMIT|CustomTrace: hi\n")
+            && !parts[13].contains("innerCap")
+            && !parts[13].contains("outerCap")
+            && parts[13].contains("at https://stack.test/th_probe.js:25:36"),
+        "expected Error.captureStackTrace(obj, outerCap) to omit innerCap & outerCap, got:\n{}",
+        parts[13]
+    );
+    assert_eq!(parts[14], "CAP_FROZEN|true|2");
+}
+
+#[test]
+fn navigator_prototype_webidl_getters_empty_own_keys_and_plugin_mimetype_arrays() {
+    let mut rt = js_rt(
+        "https://nav.test/",
+        "<!doctype html><body><iframe id='child' src='about:blank'></iframe></body>",
+    );
+    let check = eval(
+        &mut rt,
+        r#"
+        const ownNames = Object.getOwnPropertyNames(navigator);
+        const ownSyms = Object.getOwnPropertySymbols(navigator);
+        const childWin = document.getElementById('child').contentWindow;
+        const childOwnNames = childWin.Object.getOwnPropertyNames(childWin.navigator);
+
+        const requiredGetters = [
+            'userAgent', 'appCodeName', 'appName', 'appVersion', 'platform',
+            'product', 'productSub', 'vendor', 'vendorSub', 'language', 'languages',
+            'onLine', 'cookieEnabled', 'doNotTrack', 'hardwareConcurrency',
+            'maxTouchPoints', 'deviceMemory', 'pdfViewerEnabled', 'webdriver',
+            'globalPrivacyControl', 'userAgentData', 'plugins', 'mimeTypes',
+            'mediaCapabilities', 'mediaSession', 'permissions', 'clipboard',
+            'storage', 'storageBuckets', 'connection', 'locks', 'keyboard',
+            'bluetooth', 'credentials', 'geolocation', 'usb', 'xr', 'wakeLock',
+            'userActivation'
+        ];
+        const badGetters = [];
+        for (const prop of requiredGetters) {
+            const d = Object.getOwnPropertyDescriptor(Navigator.prototype, prop);
+            if (!d || typeof d.get !== 'function' || d.set !== undefined || !d.enumerable || !d.configurable) {
+                badGetters.push(prop);
+                continue;
+            }
+            if (d.get.length !== 0 || d.get.name !== 'get ' + prop || 'prototype' in d.get) {
+                badGetters.push(prop + ':meta');
+            }
+        }
+
+        const requiredMethods = [
+            'sendBeacon', 'vibrate', 'javaEnabled', 'canShare', 'share', 'getGamepads', 'getBattery'
+        ];
+        const badMethods = [];
+        for (const m of requiredMethods) {
+            const d = Object.getOwnPropertyDescriptor(Navigator.prototype, m);
+            if (!d || typeof d.value !== 'function' || !d.enumerable || !d.configurable || !d.writable) {
+                badMethods.push(m);
+            }
+        }
+
+        const plugins = navigator.plugins;
+        const mimes = navigator.mimeTypes;
+        let illegalCtors = 0;
+        for (const C of [Navigator, PluginArray, MimeTypeArray, Plugin, MimeType, NavigatorUAData, UserActivation]) {
+            try { new C(); } catch (e) { if (e instanceof TypeError) illegalCtors++; }
+        }
+        let argChecks = 0;
+        try { plugins.item(); } catch (e) { if (e instanceof TypeError) argChecks++; }
+        try { plugins.namedItem(); } catch (e) { if (e instanceof TypeError) argChecks++; }
+        try { mimes.item(); } catch (e) { if (e instanceof TypeError) argChecks++; }
+        try { mimes.namedItem(); } catch (e) { if (e instanceof TypeError) argChecks++; }
+
+        [
+            ownNames.length,
+            ownSyms.length,
+            childOwnNames.length,
+            badGetters.join(','),
+            badMethods.join(','),
+            illegalCtors,
+            argChecks,
+            plugins instanceof PluginArray,
+            mimes instanceof MimeTypeArray,
+            plugins === navigator.plugins,
+            mimes === navigator.mimeTypes,
+            Object.getOwnPropertyNames(plugins).length,
+            Object.getOwnPropertyNames(mimes).length,
+            plugins.length,
+            mimes.length,
+            plugins.item(0) === null,
+            plugins.namedItem('pdf') === null,
+            plugins.refresh() === undefined,
+            mimes.item(0) === null,
+            mimes.namedItem('application/pdf') === null,
+            PluginArray.prototype[Symbol.iterator] === Array.prototype.values,
+            MimeTypeArray.prototype[Symbol.iterator] === Array.prototype.values,
+            [...plugins].length,
+            [...mimes].length,
+            Object.prototype.toString.call(plugins),
+            Object.prototype.toString.call(mimes),
+            Object.prototype.toString.call(navigator)
+        ].join('|')
+        "#,
+    );
+    assert_eq!(
+        check,
+        "0|0|0|||7|4|true|true|true|true|0|0|0|0|true|true|true|true|true|true|true|0|0|[object PluginArray]|[object MimeTypeArray]|[object Navigator]"
+    );
+
+    // Also check WorkerNavigator inside a DedicatedWorker has 0 own properties.
+    eval(
+        &mut rt,
+        r#"
+        window.__workerNav = '';
+        const wUrl = URL.createObjectURL(new Blob([`
+            const own = Object.getOwnPropertyNames(self.navigator).length;
+            const hasUaGetter = typeof Object.getOwnPropertyDescriptor(WorkerNavigator.prototype, 'userAgent')?.get === 'function';
+            const hasStorageGetter = typeof Object.getOwnPropertyDescriptor(WorkerNavigator.prototype, 'storage')?.get === 'function';
+            postMessage([own, hasUaGetter, hasStorageGetter, self.navigator instanceof WorkerNavigator].join('|'));
+        `], { type: 'text/javascript' }));
+        const w = new Worker(wUrl);
+        w.onmessage = e => { window.__workerNav = e.data; };
+        "#,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        rt.tick_timers_and_raf();
+        let got = eval(&mut rt, "window.__workerNav");
+        if !got.is_empty() {
+            assert_eq!(got, "0|true|true|true");
+            break;
+        }
+        assert!(Instant::now() < deadline, "worker navigator check timed out");
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+#[test]
+fn cross_realm_webidl_brand_checks_succeed_across_realms_and_throw_callee_type_error_on_forged_receivers() {
+    let mut rt = js_rt(
+        "https://crossrealm.test/",
+        "<!doctype html><body><iframe id='f' src='about:blank'></iframe></body>",
+    );
+    let out = eval(
+        &mut rt,
+        r#"
+        const cw = document.getElementById('f').contentWindow;
+        const mainPluginsGet = Object.getOwnPropertyDescriptor(Navigator.prototype, 'plugins').get;
+        const mainMimesGet = Object.getOwnPropertyDescriptor(Navigator.prototype, 'mimeTypes').get;
+        const mainUaGet = Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get;
+        const mainLangsGet = Object.getOwnPropertyDescriptor(Navigator.prototype, 'languages').get;
+        const mainUadGet = Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgentData').get;
+        const mainActGet = Object.getOwnPropertyDescriptor(Navigator.prototype, 'userActivation').get;
+
+        const childPluginsGet = cw.Object.getOwnPropertyDescriptor(cw.Navigator.prototype, 'plugins').get;
+        const childPerfTimingGet = cw.Object.getOwnPropertyDescriptor(cw.Performance.prototype, 'timing').get;
+        const mainPerfTimingGet = Object.getOwnPropertyDescriptor(Performance.prototype, 'timing').get;
+        const mainNavStartGet = Object.getOwnPropertyDescriptor(PerformanceTiming.prototype, 'navigationStart').get;
+        const childNavStartGet = cw.Object.getOwnPropertyDescriptor(cw.PerformanceTiming.prototype, 'navigationStart').get;
+
+        // 1. Valid cross-realm invocations return receiver realm's platform objects / values!
+        const okCross = [
+            mainPluginsGet.call(cw.navigator) === cw.navigator.plugins,
+            mainMimesGet.call(cw.navigator) === cw.navigator.mimeTypes,
+            mainUaGet.call(cw.navigator) === cw.navigator.userAgent,
+            mainLangsGet.call(cw.navigator) instanceof cw.Array,
+            mainUadGet.call(cw.navigator) === cw.navigator.userAgentData,
+            mainActGet.call(cw.navigator) === cw.navigator.userActivation,
+            childPluginsGet.call(navigator) === navigator.plugins,
+            PluginArray.prototype.item.call(cw.navigator.plugins, 0) === null,
+            Object.getOwnPropertyDescriptor(PluginArray.prototype, 'length').get.call(cw.navigator.plugins) === 0,
+            MimeTypeArray.prototype.namedItem.call(cw.navigator.mimeTypes, 'x') === null,
+            Object.getOwnPropertyDescriptor(NavigatorUAData.prototype, 'platform').get.call(cw.navigator.userAgentData) === 'Windows',
+            mainPerfTimingGet.call(cw.performance) === cw.performance.timing,
+            childPerfTimingGet.call(performance) === performance.timing,
+            mainNavStartGet.call(cw.performance.timing) === cw.performance.timing.navigationStart,
+            childNavStartGet.call(performance.timing) === performance.timing.navigationStart,
+            PerformanceTiming.prototype.toJSON.call(cw.performance.timing).navigationStart === cw.performance.timing.navigationStart
+        ];
+
+        // 2. Invalid/forged receivers throw the CALLEE getter realm's TypeError!
+        let mainThrewMainTE = false;
+        try {
+            mainPluginsGet.call(cw.Object.create(cw.Navigator.prototype));
+        } catch (e) {
+            mainThrewMainTE = (e instanceof TypeError) && !(e instanceof cw.TypeError);
+        }
+
+        let childThrewChildTE = false;
+        try {
+            childPluginsGet.call(Object.create(Navigator.prototype));
+        } catch (e) {
+            childThrewChildTE = (e instanceof cw.TypeError) && !(e instanceof TypeError);
+        }
+
+        let plainObjThrows = 0;
+        for (const fn of [
+            () => mainPluginsGet.call({}),
+            () => childPluginsGet.call({}),
+            () => Object.getOwnPropertyDescriptor(PluginArray.prototype, 'length').get.call({}),
+            () => Object.getOwnPropertyDescriptor(MimeTypeArray.prototype, 'length').get.call({}),
+            () => Object.getOwnPropertyDescriptor(NavigatorUAData.prototype, 'mobile').get.call({}),
+            () => mainPerfTimingGet.call({}),
+            () => mainNavStartGet.call({})
+        ]) {
+            try { fn(); } catch (e) { if (/TypeError/.test(String(e))) plainObjThrows++; }
+        }
+
+        [okCross.every(Boolean), okCross.indexOf(false), mainThrewMainTE, childThrewChildTE, plainObjThrows].join('|')
+        "#,
+    );
+    assert_eq!(out, "true|-1|true|true|7");
+}
+
+#[test]
+fn intersection_observer_entry_prototype_exposes_all_webidl_getters_in_main_and_child_realms() {
+    let html = r#"<!doctype html><html><body style="margin:0">
+        <div id="box" style="width:120px;height:80px">visible</div>
+        <iframe id="child" src="about:blank"></iframe>
+        <script>
+            window.__protoCheck = [
+                'intersectionRatio' in window.IntersectionObserverEntry.prototype,
+                'isIntersecting' in window.IntersectionObserverEntry.prototype,
+                'boundingClientRect' in window.IntersectionObserverEntry.prototype,
+                'intersectionRect' in window.IntersectionObserverEntry.prototype,
+                'rootBounds' in window.IntersectionObserverEntry.prototype,
+                'target' in window.IntersectionObserverEntry.prototype,
+                'time' in window.IntersectionObserverEntry.prototype,
+                'intersectionRatio' in document.getElementById('child').contentWindow.IntersectionObserverEntry.prototype
+            ].every(Boolean);
+
+            window.__entries = [];
+            const io = new IntersectionObserver(entries => {
+                window.__entries.push(...entries);
+            });
+            io.observe(document.getElementById('box'));
+        </script>
+    </body></html>"#;
+    let encoded = ferrum_net::url::percent_encode_query(html).replace('+', "%20");
+    let url = format!("data:text/html;charset=utf-8,{encoded}");
+
+    let mut win = PlatformWindow::new_headless(WindowConfig {
+        width: 800,
+        height: 600,
+        ..Default::default()
+    });
+    let mut app = BrowserApp::new_isolated(800, 600, Some(&url));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.tick(&mut win);
+        app.render_and_present(&mut win);
+        if let Some(rt) = app.cur_tab_mut().js.as_mut()
+            && eval(rt, "Array.isArray(window.__entries) && window.__entries.length > 0") == "true"
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "IntersectionObserver entry did not fire");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let rt = app.cur_tab_mut().js.as_mut().unwrap();
+    let res = eval(
+        rt,
+        r#"
+        const e = window.__entries[0];
+        const props = ['time', 'rootBounds', 'boundingClientRect', 'intersectionRect', 'isIntersecting', 'intersectionRatio', 'target'];
+        const allOnProto = props.every(p => {
+            const d = Object.getOwnPropertyDescriptor(IntersectionObserverEntry.prototype, p);
+            return d && typeof d.get === 'function' && d.set === undefined && d.enumerable && d.configurable;
+        });
+        let illegalCtor = false;
+        try { new IntersectionObserverEntry(); } catch (err) { illegalCtor = err instanceof TypeError; }
+        let brandRejects = 0;
+        for (const p of props) {
+            try {
+                Object.getOwnPropertyDescriptor(IntersectionObserverEntry.prototype, p).get.call({});
+            } catch (err) {
+                if (err instanceof TypeError) brandRejects++;
+            }
+        }
+        [
+            window.__protoCheck,
+            allOnProto,
+            Object.getOwnPropertyNames(e).length,
+            e instanceof IntersectionObserverEntry,
+            Object.prototype.toString.call(e),
+            e.target === document.getElementById('box'),
+            e.isIntersecting,
+            e.intersectionRatio === 1,
+            typeof e.time === 'number' && e.time >= 0,
+            e.boundingClientRect instanceof DOMRectReadOnly && e.boundingClientRect.width === 120 && e.boundingClientRect.height === 80,
+            e.intersectionRect instanceof DOMRectReadOnly && e.intersectionRect.width === 120,
+            e.rootBounds instanceof DOMRectReadOnly && e.rootBounds.width > 0,
+            illegalCtor,
+            brandRejects
+        ].join('|')
+        "#,
+    );
+    assert_eq!(
+        res,
+        "true|true|0|true|[object IntersectionObserverEntry]|true|true|true|true|true|true|true|true|7"
+    );
+}
+
+#[test]
+fn performance_timing_returns_integer_milliseconds_on_prototype_while_hr_time_stays_float() {
+    let mut rt = js_rt("https://perf.test/watch", "<!doctype html><body></body>");
+    rt.navigation_clock(
+        Instant::now() - Duration::from_micros(1_234_567),
+        Some((456, 2048, Some(ferrum_net::HttpVersion::Http2))),
+    );
+    let mut net = NetworkTiming::default();
+    net.fetch_start = 1.25;
+    net.dns_start = Some(2.75);
+    net.dns_end = Some(5.5);
+    net.connect_start = Some(5.5);
+    net.secure_start = Some(9.875);
+    net.connect_end = Some(14.125);
+    net.request_start = Some(15.625);
+    net.response_start = Some(42.375);
+    net.response_end = 58.875;
+    rt.navigation_network(net, 200);
+    for milestone in [
+        "domInteractive",
+        "domContentLoadedEventStart",
+        "domContentLoadedEventEnd",
+        "domComplete",
+        "loadEventStart",
+        "loadEventEnd",
+    ] {
+        rt.navigation_event(milestone);
+    }
+
+    let check = eval(
+        &mut rt,
+        r#"
+        const t = performance.timing;
+        const keys = [
+            'navigationStart', 'unloadEventStart', 'unloadEventEnd',
+            'redirectStart', 'redirectEnd', 'fetchStart',
+            'domainLookupStart', 'domainLookupEnd', 'connectStart',
+            'secureConnectionStart', 'connectEnd', 'requestStart',
+            'responseStart', 'responseEnd', 'domLoading',
+            'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd',
+            'domComplete', 'loadEventStart', 'loadEventEnd'
+        ];
+        const ownLen = Object.getOwnPropertyNames(t).length;
+        const protoOk = keys.every(k => {
+            const d = Object.getOwnPropertyDescriptor(PerformanceTiming.prototype, k);
+            return d && typeof d.get === 'function' && d.set === undefined && d.enumerable && d.configurable;
+        });
+        const allIntegers = keys.every(k => typeof t[k] === 'number' && Number.isInteger(t[k]));
+        const json = t.toJSON();
+        const jsonOk = keys.every(k => json[k] === t[k] && Number.isInteger(json[k]));
+        const unsetZero = [t.unloadEventStart, t.unloadEventEnd, t.redirectStart, t.redirectEnd].every(v => v === 0);
+        const ordered = t.navigationStart > 1e12
+            && t.fetchStart >= t.navigationStart
+            && t.domainLookupStart >= t.fetchStart
+            && t.connectStart >= t.domainLookupStart
+            && t.secureConnectionStart >= t.connectStart
+            && t.connectEnd >= t.secureConnectionStart
+            && t.requestStart >= t.connectEnd
+            && t.responseStart >= t.requestStart
+            && t.responseEnd >= t.responseStart
+            && t.domInteractive >= t.navigationStart
+            && t.loadEventEnd >= t.domInteractive;
+        const navEntry = performance.getEntriesByType('navigation')[0];
+        const navEntryHasFloat = !Number.isInteger(navEntry.responseStart) || !Number.isInteger(navEntry.connectEnd);
+        [ownLen, protoOk, allIntegers, jsonOk, unsetZero, ordered, navEntryHasFloat].join('|')
+        "#,
+    );
+    assert_eq!(check, "0|true|true|true|true|true|true");
+}
+
+fn atom(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend(((8 + payload.len()) as u32).to_be_bytes());
+    out.extend(tag);
+    out.extend(payload);
+    out
+}
+
+fn synthetic_fmp4_opus_init() -> Vec<u8> {
+    let mut opus = vec![0u8; 28];
+    opus[6..8].copy_from_slice(&1u16.to_be_bytes()); // data_reference_index = 1
+    opus[16..18].copy_from_slice(&1u16.to_be_bytes()); // channelcount = 1
+    opus[18..20].copy_from_slice(&16u16.to_be_bytes()); // samplesize = 16
+    opus[24..26].copy_from_slice(&48000u16.to_be_bytes()); // samplerate = 48000
+
+    let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    stsd.extend(atom(b"Opus", &opus));
+    let stbl = atom(b"stbl", &atom(b"stsd", &stsd));
+    let minf = atom(b"minf", &stbl);
+    let mut mdhd = vec![0u8; 24];
+    mdhd[12..16].copy_from_slice(&1000u32.to_be_bytes()); // timescale = 1000 (1ms)
+    let mut hdlr = vec![0u8; 12];
+    hdlr[8..12].copy_from_slice(b"soun");
+    let mut mdia_payload = atom(b"mdhd", &mdhd);
+    mdia_payload.extend(atom(b"hdlr", &hdlr));
+    mdia_payload.extend(minf);
+    let mdia = atom(b"mdia", &mdia_payload);
+
+    let mut tkhd = vec![0u8; 20];
+    tkhd[12..16].copy_from_slice(&1u32.to_be_bytes());
+    let mut trak_payload = atom(b"tkhd", &tkhd);
+    trak_payload.extend(mdia);
+    let trak = atom(b"trak", &trak_payload);
+
+    let mut mvhd = vec![0u8; 20];
+    mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    let mut moov_payload = atom(b"mvhd", &mvhd);
+    moov_payload.extend(trak);
+
+    let mut init = atom(b"ftyp", b"isom\0\0\0\0");
+    init.extend(atom(b"moov", &moov_payload));
+    init
+}
+
+/// Builds a valid 2.0-second Opus fMP4 segment (`[start_ms .. start_ms + 2000ms)`)
+/// containing 100 valid 20ms RFC 6716 CELT silence packets (`[0xf8, 0xff, 0xfe]`)
+/// inside an `mdat` padded to `mdat_payload_bytes` so `SourceBuffer` quota &
+/// W3C MSE §3.5.4 automatic coded-frame eviction run end-to-end with zero OS
+/// decoder failures.
+fn synthetic_fmp4_opus_segment(start_ms: u64, mdat_payload_bytes: usize) -> Vec<u8> {
+    const SAMPLE_COUNT: u32 = 100;
+    const PACKET: [u8; 3] = [0xf8, 0xff, 0xfe];
+
+    let mut tfhd = Vec::new();
+    tfhd.extend(0x0002_0018u32.to_be_bytes()); // default-base-is-moof | default-duration | default-size
+    tfhd.extend(1u32.to_be_bytes()); // track_id = 1
+    tfhd.extend(20u32.to_be_bytes()); // default sample duration = 20ms
+    tfhd.extend(3u32.to_be_bytes()); // default sample size = 3 bytes
+
+    let mut tfdt = Vec::new();
+    tfdt.extend(0x0100_0000u32.to_be_bytes()); // version 1 (64-bit baseMediaDecodeTime)
+    tfdt.extend(start_ms.to_be_bytes());
+
+    let build_moof = |data_offset: i32| {
+        let mut trun = Vec::new();
+        trun.extend(0x0000_0001u32.to_be_bytes()); // data-offset present
+        trun.extend(SAMPLE_COUNT.to_be_bytes());
+        trun.extend(data_offset.to_be_bytes());
+
+        let mut traf = atom(b"tfhd", &tfhd);
+        traf.extend(atom(b"tfdt", &tfdt));
+        traf.extend(atom(b"trun", &trun));
+        atom(b"moof", &atom(b"traf", &traf))
+    };
+
+    let moof_len = build_moof(0).len() as i32;
+    let moof = build_moof(moof_len + 8);
+
+    let mut seg = Vec::with_capacity(moof.len() + 8 + mdat_payload_bytes);
+    seg.extend(moof);
+    seg.extend(((8 + mdat_payload_bytes) as u32).to_be_bytes());
+    seg.extend(b"mdat");
+    let audio_end = seg.len() + (SAMPLE_COUNT as usize * PACKET.len());
+    for _ in 0..SAMPLE_COUNT {
+        seg.extend(PACKET);
+    }
+    seg.resize(
+        audio_end + (mdat_payload_bytes - (SAMPLE_COUNT as usize * PACKET.len())),
+        0,
+    );
+    seg
+}
+
+fn set_bytes(rt: &mut JsRuntime, name: &str, data: Vec<u8>) {
+    let obj = rt.alloc_obj(None, ObjectKind::ArrayBuffer(data.into()));
+    rt.set_global(name, JsVal::Object(obj));
+}
+
+fn wait_js(rt: &mut JsRuntime, cond: &str) {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        rt.tick_timers_and_raf();
+        if eval(rt, cond) == "true" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for: {cond}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn mse_source_buffer_auto_evicts_played_gops_before_quota_exceeded_error() {
+    let mut rt = js_rt("https://mse.test/", "<!doctype html><body><audio id='v' muted></audio></body>");
+    set_bytes(&mut rt, "initSeg", synthetic_fmp4_opus_init());
+    // Each segment is ~15.5 MiB and 2.0s long; 6 segments = ~93 MiB (< MAX_BUFFER_BYTES = 96 MiB),
+    // 7 segments = ~108.5 MiB (> 96 MiB).
+    let seg_payload = 15 * 1024 * 1024 + 512 * 1024;
+    for i in 0..8u64 {
+        set_bytes(
+            &mut rt,
+            &format!("gop{i}"),
+            synthetic_fmp4_opus_segment(i * 2000, seg_payload),
+        );
+    }
+
+    eval(
+        &mut rt,
+        r#"
+        var ms = new MediaSource();
+        var sb = null;
+        var updates = 0;
+        v.src = URL.createObjectURL(ms);
+        ms.onsourceopen = () => {
+            sb = ms.addSourceBuffer('audio/mp4; codecs="opus"');
+            sb.onupdateend = () => { updates++; };
+            sb.appendBuffer(initSeg);
+        };
+        "#,
+    );
+    wait_js(&mut rt, "updates === 1 && !sb.updating");
+
+    // Append 6 segments (0..12s, ~93 MiB < 96 MiB).
+    for i in 0..6 {
+        let target = i + 2;
+        eval(&mut rt, &format!("sb.appendBuffer(gop{i});"));
+        wait_js(&mut rt, &format!("updates === {target} && !sb.updating"));
+    }
+    assert_eq!(
+        eval(
+            &mut rt,
+            "[v.error === null, sb.buffered.length, sb.buffered.start(0), sb.buffered.end(0)].join('|')"
+        ),
+        "true|1|0|12"
+    );
+
+    // At currentTime == 0, nothing is safely behind currentTime - 2.0s, so appending gop6 (>96 MiB)
+    // must still throw QuotaExceededError cleanly without corrupting [0..12s].
+    assert_eq!(
+        eval(
+            &mut rt,
+            "var qErr = ''; try { sb.appendBuffer(gop6); } catch (e) { qErr = e.name; } [qErr, sb.updating, sb.buffered.start(0), sb.buffered.end(0)].join('|')"
+        ),
+        "QuotaExceededError|false|0|12"
+    );
+
+    // Seek playback position to 8.5s (cutoff = 6.5s). Appending gop6 (+15.5 MiB) evicts the
+    // earliest played segment [0..2s) to fit under 96 MiB; appending gop7 (+15.5 MiB) evicts
+    // the next played segment [2..4s), leaving [4..16s] buffered with zero QuotaExceededError!
+    eval(&mut rt, "v.currentTime = 8.5;");
+    wait_js(&mut rt, "!v.seeking && Math.abs(v.currentTime - 8.5) < 0.05");
+
+    eval(&mut rt, "sb.appendBuffer(gop6);");
+    wait_js(&mut rt, "updates === 8 && !sb.updating");
+    eval(&mut rt, "sb.appendBuffer(gop7);");
+    wait_js(&mut rt, "updates === 9 && !sb.updating");
+
+    let after = eval(
+        &mut rt,
+        "[v.error === null, sb.buffered.length, sb.buffered.start(0), sb.buffered.end(0)].join('|')",
+    );
+    assert_eq!(
+        after, "true|1|4|16",
+        "expected played segments [0..4s) to be evicted minimally and [4..16s] retained, got {after}"
+    );
+    let retained = rt.http_client.cache.stats().mse_retained;
+    assert!(
+        retained <= 96 * 1024 * 1024,
+        "mse_retained must remain within 96 MiB cap after automatic eviction, got {retained}"
+    );
+}
