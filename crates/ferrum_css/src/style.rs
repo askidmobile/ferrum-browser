@@ -1336,6 +1336,7 @@ fn ua_stylesheet() -> &'static Stylesheet {
 mod filter;
 mod wide;
 mod reuse;
+mod parallel;
 use filter::Filter;
 pub use reuse::StyleCache;
 
@@ -1855,95 +1856,12 @@ fn cascade(
     rule_index: &RuleIndex,
     viewport: MediaViewport,
     interaction: &InteractionState,
-    mut cache: Option<&mut reuse::Elements>,
+    cache: Option<&mut reuse::Elements>,
     sizes: &crate::container::Sizes,
 ) -> HashMap<NodeId, ComputedStyle> {
-    let mut styles = HashMap::<NodeId, ComputedStyle>::with_capacity(doc.nodes.len().min(16384));
-    let root_default = ComputedStyle::default();
-    let mut root_font_size = 16.0f32;
-    let mut cand_buf = Vec::with_capacity(64);
-
-    let html_opt = doc
-        .element_children(doc_root)
-        .into_iter()
-        .find(|&c| doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("html"))
-        .or_else(|| doc.element_children(doc_root).into_iter().next());
-
-    // Keep inherited state in the result map, rather than retaining a native
-    // call frame and a copy of the full cascade for every DOM ancestor.
-    if let Some(html_id) = html_opt {
-        let filter_tree = doc_root == doc.root() && !doc.has_shadow_trees();
-        let mut containers = crate::container::Context::new(sizes, viewport);
-        // Descendants of a `display: none` element generate no boxes. Their
-        // styles are computed on demand (`StyleCache::compute_one`) instead
-        // of materializing one `StyleData` per hidden node. SVG content stays
-        // eagerly styled: `<use>`, paint servers, clip paths and masks can
-        // reference elements inside a hidden sprite sheet.
-        let mut svg_paths = HashSet::new();
-        let mut pending = vec![(html_id, None, 0, false, false, Filter::default(), false)];
-        while let Some((node, parent, depth, item, inlinify, ancestor_filter, hidden)) = pending.pop() {
-            // In a shadow tree the matching ancestors can differ from
-            // inheritance and ::slotted/::part can change the subject.
-            let filter = if filter_tree && let Some(el) = doc.as_element(node) {
-                Filter::element(ancestor_filter,el)
-            } else {Filter::unrestricted()};
-            containers.truncate(depth);
-            let inherited = parent.and_then(|id| styles.get(&id)).unwrap_or(&root_default);
-            let reused = cache.as_ref().and_then(|entries| entries.get(node));
-            let mut style = if let Some(existing) = reused {
-                if node == html_id {root_font_size = existing.font_size.max(1.0);}
-                existing.clone()
-            } else {
-                compute_node(
-                    doc, node, inherited, &mut root_font_size, node == html_id, rule_index,
-                    viewport, interaction, filter, &mut cand_buf, sheets, &containers,
-                )
-            };
-            // The outer display of flex and grid items is blockified before
-            // intrinsic sizing. A display:contents wrapper creates no box.
-            if reused.is_none() {
-                adjust_box(doc, node, node == html_id, item, inlinify, viewport, &mut style);
-            }
-            let items = matches!(
-                style.display,
-                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
-            ) || item && style.display == Display::Contents;
-            let next_inlinify = style.display.is_ruby_container()
-                || (inlinify && matches!(style.display, Display::Contents | Display::Inline));
-            if reused.is_none() && let Some(entries) = cache.as_mut() {
-                entries.store(node,&style);
-            }
-            let hides = style.display == Display::None;
-            containers.enter(node, &style);
-            styles.insert(node, style);
-            if depth < 512 {
-                let descend_hidden_svg = if hides && !hidden {
-                    if cache.as_ref().is_some_and(|c| c.known_no_svg(node)) {
-                        false
-                    } else {
-                        let found = mark_svg_paths(doc, node, &mut svg_paths);
-                        if let Some(entries) = cache.as_mut() {
-                            entries.set_has_svg(node, found);
-                        }
-                        found
-                    }
-                } else {
-                    hidden && !svg_paths.is_empty()
-                };
-                let inside = hidden || hides;
-                if !inside {
-                    pending.extend(doc.flat_elements(node).into_iter().rev()
-                        .map(|child| (child, Some(node), depth + 1, items, next_inlinify, filter, false)));
-                } else if descend_hidden_svg {
-                    pending.extend(doc.flat_elements(node).into_iter().rev()
-                        .filter(|child| svg_paths.contains(child))
-                        .map(|child| (child, Some(node), depth + 1, items, next_inlinify, filter, true)));
-                }
-            }
-        }
-    }
-
-    styles
+    parallel::Pass {
+        doc, sheets, index: rule_index, viewport, interaction, sizes,
+    }.run(doc_root, cache, parallel::lanes())
 }
 
 fn is_mathml_element(doc: &Document, node: NodeId) -> bool {
