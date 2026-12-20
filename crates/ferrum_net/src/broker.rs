@@ -234,8 +234,10 @@ impl Network {
                 .without_cookies()
                 .for_top_level(&self.top());
             client.cache = self.anonymous_cache.clone();
+            client.cache_tab = None;
         } else {
             client.cookies = client.cookies.for_top_level(&self.top());
+            client.cache_tab = Some(self.tab);
         }
         client
     }

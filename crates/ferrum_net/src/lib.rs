@@ -17,6 +17,7 @@ pub use resource::{EmbedderPolicy, ResourceKind, ResourcePolicy, javascript_mime
 pub use integrity::verify_integrity;
 pub use digest::Sha2;
 pub mod http;
+pub mod lz4;
 mod timing;
 pub use timing::{NetworkTiming, ResourceTimingAccess};
 mod progress;
@@ -48,7 +49,7 @@ pub use resolver::Resolver;
 pub use workers::dispatch_http;
 pub use web_request::{Credentials, is_forbidden_script_header, forbidden_request_header, simple_header};
 
-pub use cache::{CacheStats, HttpCache};
+pub use cache::{CacheBudgets, CacheStats, HttpCache};
 pub use cookie::{CookieJar, SameSite, SameSiteContext};
 pub use http::{CacheMode, HttpClient, HttpRequest, HttpResponse, RedirectMode};
 pub use security::{

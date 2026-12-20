@@ -1,55 +1,125 @@
-//! Bounded private HTTP cache. Cache lookups occur after request policy,
-//! CORS preflight and cookie selection. A hit still passes through CORS
-//! filtering, content policy and integrity verification.
+//! Bounded, adaptive, LZ4-compressed private HTTP cache with active-tab RAM
+//! priority and background disk preloading.
+//!
+//! Cache lookups occur after request policy, CORS preflight and cookie
+//! selection. A hit still passes through CORS filtering, content policy and
+//! integrity verification.
+mod budget;
 mod disk;
-use crate::CacheMode;
-use crate::{SiteDataScope, site_data::Removals};
 mod ranges;
+
+pub use budget::CacheBudgets;
+use budget::MIB;
+use crate::CacheMode;
 use crate::cookie::{now_epoch_secs, parse_http_date_epoch};
 use crate::{CspPolicy, HttpClient, HttpRequest, HttpResponse, ResourceKind, Sha2, Url};
+use crate::{SiteDataScope, site_data::Removals};
 pub use ranges::ByteRange;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 type HeaderList = Vec<(String, String)>;
-const MIB: usize = 1024 * 1024;
 pub(crate) const MAX_BODY: usize = 16 * MIB;
 const MAX_META: usize = 256 * 1024;
-#[derive(Clone, Copy)]
-struct Size {
-    bytes: usize,
-    entries: usize,
+
+const DEFAULT_PREFETCH_DEBOUNCE: Duration = Duration::from_millis(150);
+const DEFAULT_INACTIVE_TRIM_DELAY: Duration = Duration::from_secs(12);
+const DEFAULT_INACTIVE_IDLE_GRACE: Duration = Duration::from_secs(10);
+const MAX_PREFETCH_ENTRIES_PER_SWITCH: usize = 512;
+const MAX_WORKING_SET_PER_TAB: usize = 512;
+const MAX_TRACKED_TABS: usize = 64;
+
+/// Compact representation of a cached response body shared between RAM and disk
+/// (`FRC8`). Using `Arc<[u8]>` keeps cache hits O(1) under the cache mutex and
+/// lets background disk preloading install LZ4 bytes without recompression.
+#[derive(Debug, Clone)]
+pub(crate) enum StoredBody {
+    Raw(Arc<[u8]>),
+    Lz4 {
+        compressed: Arc<[u8]>,
+        raw_len: usize,
+    },
 }
-const RAM: [Size; 2] = [
-    Size {
-        bytes: 48 * MIB,
-        entries: 768,
-    },
-    Size {
-        bytes: 16 * MIB,
-        entries: 128,
-    },
-];
-const DISK: [Size; 2] = [
-    Size {
-        bytes: 256 * MIB,
-        entries: 4096,
-    },
-    Size {
-        bytes: 256 * MIB,
-        entries: 1024,
-    },
-];
+
+impl StoredBody {
+    pub(crate) fn from_slice(body: &[u8], status: u16, headers: &HeaderList) -> Self {
+        if status != 206
+            && crate::lz4::is_compressible_mime(values(headers, "content-type").next())
+            && let Some(compressed) = crate::lz4::compress_if_worthwhile(body)
+        {
+            return Self::Lz4 {
+                compressed: Arc::from(compressed),
+                raw_len: body.len(),
+            };
+        }
+        Self::Raw(Arc::from(body))
+    }
+
+    pub(crate) fn from_owned_raw(body: Vec<u8>, status: u16, headers: &HeaderList) -> Self {
+        if status != 206
+            && crate::lz4::is_compressible_mime(values(headers, "content-type").next())
+            && let Some(compressed) = crate::lz4::compress_if_worthwhile(&body)
+        {
+            return Self::Lz4 {
+                compressed: Arc::from(compressed),
+                raw_len: body.len(),
+            };
+        }
+        Self::Raw(Arc::from(body))
+    }
+
+    #[inline]
+    pub(crate) fn stored_len(&self) -> usize {
+        match self {
+            Self::Raw(b) => b.len(),
+            Self::Lz4 { compressed, .. } => compressed.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn raw_len(&self) -> usize {
+        match self {
+            Self::Raw(b) => b.len(),
+            Self::Lz4 { raw_len, .. } => *raw_len,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn stored_bytes(&self) -> &[u8] {
+        match self {
+            Self::Raw(b) => b,
+            Self::Lz4 { compressed, .. } => compressed,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_compressed(&self) -> bool {
+        matches!(self, Self::Lz4 { .. })
+    }
+
+    pub(crate) fn decompress(&self) -> Result<Vec<u8>, &'static str> {
+        match self {
+            Self::Raw(b) => Ok(b.to_vec()),
+            Self::Lz4 {
+                compressed,
+                raw_len,
+            } => crate::lz4::decompress(compressed, *raw_len, MAX_BODY),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CacheEntry {
     pub url: String,
+    pub(crate) base_name: String,
+    pub(crate) partition: String,
     pub status: u16,
     pub reason: String,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub(crate) body: StoredBody,
     pub encoded_body_size: usize,
     pub stored_epoch: u64,
     pub expires_epoch: u64,
@@ -57,12 +127,20 @@ pub struct CacheEntry {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub last_access_seq: u64,
+    pub(crate) last_access_at: Instant,
+    pub(crate) durable_on_disk: bool,
+    pub(crate) from_disk: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct CacheStats {
     pub entries: usize,
+    /// Actual RAM footprint occupied by cached entries (compressed bodies + metadata).
     pub total_bytes: usize,
+    /// Logical uncompressed RAM footprint equivalent before LZ4 compression.
+    pub logical_bytes: usize,
+    /// Number of RAM entries currently stored with LZ4 compression.
+    pub compressed_entries: usize,
     pub hits: u64,
     pub revalidations: u64,
     pub misses: u64,
@@ -76,7 +154,14 @@ pub struct CacheStats {
     pub disk_bytes: usize,
     pub disk_range_bytes: usize,
     pub memory_limit: usize,
+    pub memory_entry_limit: usize,
     pub disk_limit: usize,
+    pub disk_entry_limit: usize,
+    pub adaptive_limits: bool,
+    pub active_tab_bytes: usize,
+    pub active_tab_entries: usize,
+    pub prefetched_entries: u64,
+    pub prefetched_bytes: u64,
 }
 
 pub enum CacheLookup {
@@ -94,23 +179,144 @@ struct VaryEntry {
     used: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+struct WorkingEntry {
+    url: String,
+    partition: String,
+    last_used: u64,
+}
+
 struct CacheInner {
+    budgets: CacheBudgets,
     entries: HashMap<String, CacheEntry>,
     /// Bounded LRU index mapping a primary cache key (`Key::name`) to the
     /// sorted lowercase RFC 9111 `Vary` header names last observed for it.
     vary_map: HashMap<String, VaryEntry>,
+    /// In-memory per-tab working set (`tab_id -> { variant_name -> WorkingEntry }`).
+    /// Never serialized to disk; used for rapid background warming on tab switch.
+    tab_working_sets: HashMap<u32, HashMap<String, WorkingEntry>>,
     removals: Removals,
     sizes: [usize; 2],
+    logical_sizes: [usize; 2],
     counts: [usize; 2],
+    compressed_count: usize,
     disk: Option<disk::Disk>,
     seq: u64,
+    active_tab: Option<u32>,
+    active_partition: Option<String>,
+    focus_gen: u64,
+    prefetch_debounce: Duration,
+    inactive_trim_delay: Duration,
+    inactive_idle_grace: Duration,
     hits: u64,
     revalidations: u64,
     misses: u64,
     range_hits: u64,
     mse_retained: usize,
     mse_appended: u64,
+    prefetched_entries: u64,
+    prefetched_bytes: u64,
+}
+
+impl Default for CacheInner {
+    fn default() -> Self {
+        Self::with_budgets(CacheBudgets::default_ram_only(), None)
+    }
+}
+
+impl CacheInner {
+    fn with_budgets(budgets: CacheBudgets, disk: Option<disk::Disk>) -> Self {
+        Self {
+            budgets,
+            entries: HashMap::new(),
+            vary_map: HashMap::new(),
+            tab_working_sets: HashMap::new(),
+            removals: Removals::default(),
+            sizes: [0; 2],
+            logical_sizes: [0; 2],
+            counts: [0; 2],
+            compressed_count: 0,
+            disk,
+            seq: 0,
+            active_tab: None,
+            active_partition: None,
+            focus_gen: 0,
+            prefetch_debounce: DEFAULT_PREFETCH_DEBOUNCE,
+            inactive_trim_delay: DEFAULT_INACTIVE_TRIM_DELAY,
+            inactive_idle_grace: DEFAULT_INACTIVE_IDLE_GRACE,
+            hits: 0,
+            revalidations: 0,
+            misses: 0,
+            range_hits: 0,
+            mse_retained: 0,
+            mse_appended: 0,
+            prefetched_entries: 0,
+            prefetched_bytes: 0,
+        }
+    }
+}
+
+struct PrefetchJob {
+    focus_gen: u64,
+    tab_id: u32,
+    partition: String,
+    run_at: Instant,
+}
+
+struct CoordinatorState {
+    shutdown: bool,
+    worker_started: bool,
+    pending_prefetch: Option<PrefetchJob>,
+    pending_trim_at: Option<Instant>,
+}
+
+struct PrefetchCoordinator {
+    focus_gen: AtomicU64,
+    shutdown_flag: AtomicBool,
+    state: Mutex<CoordinatorState>,
+    cvar: Condvar,
+}
+
+impl PrefetchCoordinator {
+    fn new() -> Self {
+        Self {
+            focus_gen: AtomicU64::new(0),
+            shutdown_flag: AtomicBool::new(false),
+            state: Mutex::new(CoordinatorState {
+                shutdown: false,
+                worker_started: false,
+                pending_prefetch: None,
+                pending_trim_at: None,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn cancel_prefetch(&self, new_gen: u64) {
+        self.focus_gen.store(new_gen, Ordering::Release);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_prefetch = None;
+        self.cvar.notify_all();
+    }
+}
+
+struct WorkerGuard {
+    coordinator: Arc<PrefetchCoordinator>,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.coordinator.shutdown_flag.store(true, Ordering::Release);
+        let mut st = self
+            .coordinator
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.shutdown = true;
+        st.pending_prefetch = None;
+        st.pending_trim_at = None;
+        self.coordinator.cvar.notify_all();
+    }
 }
 
 const PUBLISH_STRIPES: usize = 64;
@@ -132,16 +338,13 @@ pub struct HttpCache {
     /// `finish_write` for the same variant without holding `inner` over I/O.
     publish: Arc<[Mutex<()>; PUBLISH_STRIPES]>,
     loading: crate::flights::Flights,
+    coordinator: Arc<PrefetchCoordinator>,
+    _worker_guard: Arc<WorkerGuard>,
 }
 
 impl Default for HttpCache {
     fn default() -> Self {
-        Self {
-            preflight: Default::default(),
-            inner: Arc::new(Mutex::new(CacheInner::default())),
-            publish: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
-            loading: Default::default(),
-        }
+        Self::from_inner(CacheInner::default())
     }
 }
 
@@ -538,7 +741,7 @@ fn varies_on_validators(headers: &HeaderList) -> bool {
         || varies(headers, "if-modified-since")
         || varies(headers, "if-range")
 }
-fn varies_on_controls(headers: &[(String, String)]) -> bool {
+fn varies_on_controls(headers: &HeaderList) -> bool {
     values(headers, "vary").any(|v| {
         v.split(',').any(|token| {
             matches!(
@@ -651,7 +854,11 @@ fn end_to_end(k: &str) -> bool {
 }
 
 impl CacheEntry {
-    fn from_response(key: &Key, resp: &HttpResponse, cc: &Directives) -> Option<Self> {
+    fn from_response(
+        key: &Key,
+        resp: &HttpResponse,
+        cc: &Directives,
+    ) -> Option<Self> {
         let cookie_effect = !key.history && resp.header("set-cookie").is_some();
         if cc.no_store
             || resp.body.len() > MAX_BODY
@@ -713,18 +920,21 @@ impl CacheEntry {
         {
             return None;
         }
-        let headers = resp
+        let headers: HeaderList = resp
             .headers
             .iter()
             .filter(|(k, _)| end_to_end(k))
             .cloned()
             .collect();
+        let body = StoredBody::from_slice(&resp.body, resp.status, &headers);
         Some(Self {
             url: key.url.clone(),
+            base_name: key.name.clone(),
+            partition: key.partition.clone(),
             status: resp.status,
             reason: resp.reason.clone(),
             headers,
-            body: resp.body.clone(),
+            body,
             encoded_body_size: resp.encoded_body_size,
             stored_epoch: now,
             expires_epoch: now + ttl,
@@ -732,11 +942,14 @@ impl CacheEntry {
             etag,
             last_modified,
             last_access_seq: 0,
+            last_access_at: Instant::now(),
+            durable_on_disk: false,
+            from_disk: false,
         })
     }
-    fn size(&self) -> usize {
+
+    fn meta_overhead(&self) -> usize {
         self.url.len()
-            + self.body.len()
             + self
                 .headers
                 .iter()
@@ -744,26 +957,54 @@ impl CacheEntry {
                 .sum::<usize>()
             + 256
     }
+
+    /// Actual RAM footprint (compressed body bytes + metadata).
+    fn size(&self) -> usize {
+        self.meta_overhead() + self.body.stored_len()
+    }
+
+    /// Logical uncompressed footprint (decoded body bytes + metadata).
+    fn logical_size(&self) -> usize {
+        self.meta_overhead() + self.body.raw_len()
+    }
+
     fn fresh(&self) -> bool {
         let now = now_epoch_secs();
         !self.must_revalidate && now >= self.stored_epoch && self.expires_epoch > now
     }
-    fn into_response(self) -> HttpResponse {
+
+    /// Materializes a potentially compressed body into `StoredBody::Raw` so
+    /// subsequent `304 Not Modified` revalidation is guaranteed infallible.
+    fn materialize_raw(mut self) -> Result<Self, &'static str> {
+        if self.body.is_compressed() {
+            let raw = self.body.decompress()?;
+            self.body = StoredBody::Raw(Arc::from(raw));
+        }
+        Ok(self)
+    }
+
+    fn try_into_response(self, fallback_url: &str) -> Result<HttpResponse, &'static str> {
+        let body = self.body.decompress()?;
+        let url_str = if self.url.is_empty() {
+            fallback_url
+        } else {
+            &self.url
+        };
         let final_url =
-            Url::parse(&self.url).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
+            Url::parse(url_str).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
         let mut headers = self.headers;
         let current = age(&headers, self.stored_epoch)
             .saturating_add(now_epoch_secs().saturating_sub(self.stored_epoch));
         headers.retain(|(k, _)| end_to_end(k) && !k.eq_ignore_ascii_case("age"));
         headers.push(("Age".into(), current.to_string()));
-        HttpResponse {
+        Ok(HttpResponse {
             final_url,
             status: self.status,
             reason: self.reason,
             csp: CspPolicy::from_headers(&headers),
             nosniff: nosniff(&headers),
             headers,
-            body: self.body,
+            body,
             encoded_body_size: self.encoded_body_size,
             duration_ms: 0,
             timing: Default::default(),
@@ -771,21 +1012,99 @@ impl CacheEntry {
             origin_tainted: false,
             version: None,
             tls_info: None,
-        }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decoded_body(&self) -> Vec<u8> {
+        self.body.decompress().expect("valid test cache body")
     }
 }
+
 fn nosniff(headers: &HeaderList) -> bool {
     values(headers, "x-content-type-options").any(|v| v.trim().eq_ignore_ascii_case("nosniff"))
 }
 
+#[inline]
+fn update_min<'a>(slot: &mut Option<(u64, &'a str)>, seq: u64, name: &'a str) {
+    if slot.is_none_or(|(best, _)| seq < best) {
+        *slot = Some((seq, name));
+    }
+}
+
 impl CacheInner {
+    #[inline]
+    fn is_active_entry(&self, entry: &CacheEntry) -> bool {
+        self.active_partition
+            .as_deref()
+            .is_none_or(|part| entry.partition == part)
+    }
+
+    fn active_ram_usage(&self) -> (usize, usize) {
+        let Some(part) = self.active_partition.as_deref() else {
+            return (self.sizes[0] + self.sizes[1], self.counts[0] + self.counts[1]);
+        };
+        let mut bytes = 0usize;
+        let mut count = 0usize;
+        for e in self.entries.values() {
+            if e.partition == part {
+                bytes += e.size();
+                count += 1;
+            }
+        }
+        (bytes, count)
+    }
+
+    fn record_tab_working_set(
+        &mut self,
+        tab_id: u32,
+        variant_name: &str,
+        url: &str,
+        partition: &str,
+        used: u64,
+    ) {
+        if url.is_empty() {
+            return;
+        }
+        if !self.tab_working_sets.contains_key(&tab_id)
+            && self.tab_working_sets.len() >= MAX_TRACKED_TABS
+            && let Some(oldest_tab) = self
+                .tab_working_sets
+                .iter()
+                .min_by_key(|(_, map)| map.values().map(|w| w.last_used).max().unwrap_or(0))
+                .map(|(&id, _)| id)
+        {
+            self.tab_working_sets.remove(&oldest_tab);
+        }
+        let set = self.tab_working_sets.entry(tab_id).or_default();
+        if !set.contains_key(variant_name)
+            && set.len() >= MAX_WORKING_SET_PER_TAB
+            && let Some(victim) = set
+                .iter()
+                .min_by_key(|(_, w)| w.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            set.remove(&victim);
+        }
+        set.insert(
+            variant_name.to_owned(),
+            WorkingEntry {
+                url: url.to_owned(),
+                partition: partition.to_owned(),
+                last_used: used,
+            },
+        );
+    }
+
     fn invalidate_url(&mut self, url: &str, partition: Option<&str>) -> Vec<PathBuf> {
         let prefix = fingerprint(url);
         let victims = self
             .entries
             .iter()
             .filter(|(name, e)| {
-                e.url == url && partition.is_none_or(|hash| in_scope(name, Some(hash)))
+                (e.url == url
+                    || (e.url.is_empty() && name.get(2..).is_some_and(|r| r.starts_with(&prefix))))
+                    && partition.is_none_or(|hash| in_scope(name, Some(hash)))
             })
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
@@ -796,32 +1115,49 @@ impl CacheInner {
             !(k.get(2..).is_some_and(|rest| rest.starts_with(&prefix))
                 && partition.is_none_or(|hash| in_scope(k, Some(hash))))
         });
+        for set in self.tab_working_sets.values_mut() {
+            set.retain(|k, _| {
+                !(k.get(2..).is_some_and(|rest| rest.starts_with(&prefix))
+                    && partition.is_none_or(|hash| in_scope(k, Some(hash))))
+            });
+        }
         if let Some(disk) = &mut self.disk {
             disk.invalidate_detached(&prefix, partition)
         } else {
             Vec::new()
         }
     }
+
     fn forget(&mut self, name: &str) {
         if let Some(previous) = self.entries.remove(name) {
             let group = (previous.status == 206) as usize;
             self.sizes[group] -= previous.size();
+            self.logical_sizes[group] -= previous.logical_size();
             self.counts[group] -= 1;
+            if previous.body.is_compressed() {
+                self.compressed_count -= 1;
+            }
         }
     }
+
     fn discard_variant(&mut self, variant_name: &str) -> Option<PathBuf> {
         self.forget(variant_name);
+        for set in self.tab_working_sets.values_mut() {
+            set.remove(variant_name);
+        }
         self.disk
             .as_mut()
             .and_then(|disk| disk.forget_detached(variant_name))
     }
+
     fn vary_limit(&self) -> usize {
         if self.disk.is_some() {
-            DISK[0].entries + DISK[1].entries
+            self.budgets.disk_entries
         } else {
-            RAM[0].entries + RAM[1].entries
+            self.budgets.memory_entries
         }
     }
+
     fn get_vary(&mut self, base_name: &str) -> Option<Vec<String>> {
         let next_seq = self.seq + 1;
         let entry = self.vary_map.get_mut(base_name)?;
@@ -830,6 +1166,170 @@ impl CacheInner {
         self.seq = next_seq;
         Some(fields)
     }
+
+    fn insert_vary(&mut self, base_name: &str, vary_fields: &[String], used: u64) {
+        if vary_fields.is_empty() {
+            return;
+        }
+        let limit = self.vary_limit();
+        if !self.vary_map.contains_key(base_name)
+            && self.vary_map.len() >= limit
+            && let Some(victim) = self
+                .vary_map
+                .iter()
+                .min_by_key(|(_, v)| v.used)
+                .map(|(k, _)| k.clone())
+        {
+            self.vary_map.remove(&victim);
+        }
+        self.vary_map.insert(
+            base_name.to_owned(),
+            VaryEntry {
+                fields: vary_fields.to_vec(),
+                used,
+            },
+        );
+    }
+
+    fn insert_ram_entry(&mut self, variant_name: &str, entry: CacheEntry) {
+        self.forget(variant_name);
+        let group = (entry.status == 206) as usize;
+        self.sizes[group] += entry.size();
+        self.logical_sizes[group] += entry.logical_size();
+        self.counts[group] += 1;
+        if entry.body.is_compressed() {
+            self.compressed_count += 1;
+        }
+        self.entries.insert(variant_name.to_owned(), entry);
+    }
+
+    fn evict_to_budget(&mut self) {
+        // 1. Enforce soft `206 Range` cap so media chunks cannot crowd out web assets.
+        while self.sizes[1] > self.budgets.memory_range_bytes
+            || self.counts[1] > self.budgets.memory_range_entries
+        {
+            let mut inactive_disk: Option<(u64, &str)> = None;
+            let mut any_range: Option<(u64, &str)> = None;
+            for (name, e) in &self.entries {
+                if e.status != 206 {
+                    continue;
+                }
+                if !self.is_active_entry(e) && e.durable_on_disk {
+                    update_min(&mut inactive_disk, e.last_access_seq, name);
+                }
+                update_min(&mut any_range, e.last_access_seq, name);
+            }
+            let Some(victim) = inactive_disk.or(any_range).map(|(_, n)| n.to_owned()) else {
+                break;
+            };
+            self.forget(&victim);
+        }
+
+        // 2. Enforce unified RAM budget with active-tab priority and 15% protected
+        //    reserve for inactive RAM-only (`private`/`history`/background) entries.
+        while self.sizes[0] + self.sizes[1] > self.budgets.memory_bytes
+            || self.counts[0] + self.counts[1] > self.budgets.memory_entries
+        {
+            let mut tier1_inactive_disk: Option<(u64, &str)> = None;
+            let mut tier2_inactive_ram_only: Option<(u64, &str)> = None;
+            let mut tier3_active: Option<(u64, &str)> = None;
+            let mut inactive_ram_only_bytes = 0usize;
+            for (name, e) in &self.entries {
+                if !self.is_active_entry(e) {
+                    if e.durable_on_disk {
+                        update_min(&mut tier1_inactive_disk, e.last_access_seq, name);
+                    } else {
+                        inactive_ram_only_bytes += e.size();
+                        update_min(&mut tier2_inactive_ram_only, e.last_access_seq, name);
+                    }
+                } else {
+                    update_min(&mut tier3_active, e.last_access_seq, name);
+                }
+            }
+            let victim = if let Some((_, n)) = tier1_inactive_disk {
+                Some(n.to_owned())
+            } else if inactive_ram_only_bytes > self.budgets.memory_reserve_bytes
+                && let Some((_, n)) = tier2_inactive_ram_only
+            {
+                Some(n.to_owned())
+            } else if let Some((_, n)) = tier3_active {
+                Some(n.to_owned())
+            } else {
+                tier2_inactive_ram_only.map(|(_, n)| n.to_owned())
+            };
+            let Some(victim) = victim else {
+                break;
+            };
+            self.forget(&victim);
+        }
+    }
+
+    /// Trims disk-backed entries belonging to inactive tabs after the configured
+    /// switch delay, while preserving the protected 15% reserve for non-durable
+    /// (`RAM-only`) entries and recently active background fetches.
+    /// Returns `true` if any inactive disk-backed entries were kept because they
+    /// were accessed within `idle_grace` (so the worker can retry once idle).
+    fn trim_inactive_ram(&mut self, now: Instant, idle_grace: Duration) -> bool {
+        if self.active_partition.is_none() || self.disk.is_none() {
+            return false;
+        }
+        let mut to_evict = Vec::new();
+        let mut has_busy_inactive = false;
+        for (name, e) in &self.entries {
+            if self.is_active_entry(e) || !e.durable_on_disk {
+                continue;
+            }
+            if now.saturating_duration_since(e.last_access_at) < idle_grace {
+                has_busy_inactive = true;
+                continue;
+            }
+            to_evict.push(name.clone());
+        }
+        for name in to_evict {
+            self.forget(&name);
+        }
+
+        // Also ensure inactive RAM-only entries stay within the 15% protected reserve.
+        loop {
+            let mut inactive_ram_only_bytes = 0usize;
+            let mut oldest: Option<(u64, &str)> = None;
+            for (name, e) in &self.entries {
+                if !self.is_active_entry(e) && !e.durable_on_disk {
+                    inactive_ram_only_bytes += e.size();
+                    update_min(&mut oldest, e.last_access_seq, name);
+                }
+            }
+            if inactive_ram_only_bytes <= self.budgets.memory_reserve_bytes {
+                break;
+            }
+            let Some((_, victim)) = oldest else {
+                break;
+            };
+            let victim = victim.to_owned();
+            self.forget(&victim);
+        }
+        has_busy_inactive
+    }
+
+    fn install_prefetched(&mut self, decoded: disk::DecodedRecord) -> usize {
+        self.seq += 1;
+        let used = self.seq;
+        let mut entry = decoded.entry;
+        entry.last_access_seq = used;
+        entry.last_access_at = Instant::now();
+        entry.durable_on_disk = true;
+        entry.from_disk = true;
+        let installed_size = entry.size();
+        if !decoded.vary_fields.is_empty() && !self.vary_map.contains_key(&decoded.base_name) {
+            self.insert_vary(&decoded.base_name, &decoded.vary_fields, used);
+        }
+        self.insert_ram_entry(&decoded.variant_name, entry);
+        self.prefetched_entries = self.prefetched_entries.saturating_add(1);
+        self.prefetched_bytes = self.prefetched_bytes.saturating_add(installed_size as u64);
+        self.evict_to_budget();
+        installed_size
+    }
+
     fn remember(
         &mut self,
         base_name: &str,
@@ -874,48 +1374,214 @@ impl CacheInner {
                 }
             }
         }
-        self.forget(variant_name);
         self.seq += 1;
         let used = self.seq;
         if vary_fields.is_empty() {
             self.vary_map.remove(base_name);
         } else {
-            let limit = self.vary_limit();
-            if !self.vary_map.contains_key(base_name) && self.vary_map.len() >= limit
-                && let Some(victim) = self
-                    .vary_map
-                    .iter()
-                    .min_by_key(|(_, v)| v.used)
-                    .map(|(k, _)| k.clone())
-            {
-                self.vary_map.remove(&victim);
-            }
-            self.vary_map.insert(
-                base_name.to_owned(),
-                VaryEntry {
-                    fields: vary_fields.to_vec(),
-                    used,
-                },
-            );
+            self.insert_vary(base_name, vary_fields, used);
         }
         entry.last_access_seq = used;
-        let group = (entry.status == 206) as usize;
-        self.sizes[group] += entry.size();
-        self.counts[group] += 1;
-        self.entries.insert(variant_name.to_owned(), entry);
-        while self.sizes[group] > RAM[group].bytes || self.counts[group] > RAM[group].entries {
-            let Some(victim) = self
-                .entries
-                .iter()
-                .filter(|(_, e)| (e.status == 206) as usize == group)
-                .min_by_key(|(_, e)| e.last_access_seq)
-                .map(|(name, _)| name.clone())
-            else {
-                break;
-            };
-            self.forget(&victim);
-        }
+        entry.last_access_at = Instant::now();
+        self.insert_ram_entry(variant_name, entry);
+        self.evict_to_budget();
         stale_disk
+    }
+}
+
+fn prefetch_worker_loop(
+    weak_inner: Weak<Mutex<CacheInner>>,
+    coordinator: Arc<PrefetchCoordinator>,
+) {
+    loop {
+        enum Action {
+            Prefetch(PrefetchJob),
+            Trim,
+            Exit,
+        }
+        let action = {
+            let mut st = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if st.shutdown || weak_inner.strong_count() == 0 {
+                    break Action::Exit;
+                }
+                let now = Instant::now();
+                if st
+                    .pending_prefetch
+                    .as_ref()
+                    .is_some_and(|j| j.run_at <= now)
+                {
+                    let job = st.pending_prefetch.take().unwrap();
+                    break Action::Prefetch(job);
+                }
+                if st.pending_trim_at.is_some_and(|t| t <= now) {
+                    st.pending_trim_at = None;
+                    break Action::Trim;
+                }
+                let next_deadline = match (
+                    st.pending_prefetch.as_ref().map(|j| j.run_at),
+                    st.pending_trim_at,
+                ) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                st = match next_deadline {
+                    Some(deadline) => {
+                        let wait = deadline.saturating_duration_since(now);
+                        coordinator
+                            .cvar
+                            .wait_timeout(st, wait)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                    }
+                    None => coordinator
+                        .cvar
+                        .wait(st)
+                        .unwrap_or_else(|e| e.into_inner()),
+                };
+            }
+        };
+
+        let Some(inner) = weak_inner.upgrade() else {
+            break;
+        };
+        match action {
+            Action::Exit => break,
+            Action::Prefetch(job) => run_prefetch_job(&inner, &coordinator, job),
+            Action::Trim => {
+                let reschedule = {
+                    let Ok(mut g) = inner.lock() else {
+                        break;
+                    };
+                    let grace = g.inactive_idle_grace;
+                    let busy = g.trim_inactive_ram(Instant::now(), grace);
+                    busy.then_some(g.inactive_trim_delay)
+                };
+                if let Some(delay) = reschedule {
+                    let mut st = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !st.shutdown && st.pending_trim_at.is_none() {
+                        st.pending_trim_at = Some(Instant::now() + delay);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_prefetch_job(
+    inner: &Arc<Mutex<CacheInner>>,
+    coordinator: &PrefetchCoordinator,
+    job: PrefetchJob,
+) {
+    let (plan, target_bytes, target_entries) = {
+        let Ok(g) = inner.lock() else {
+            return;
+        };
+        if g.focus_gen != job.focus_gen
+            || g.active_partition.as_deref() != Some(job.partition.as_str())
+        {
+            return;
+        }
+        let Some(disk) = g.disk.as_ref() else {
+            return;
+        };
+        // Fill up to 80% of the memory budget for the active tab, keeping 20%
+        // headroom for incoming network responses and the protected reserve.
+        let target_bytes = (g.budgets.memory_bytes.saturating_mul(80) / 100).max(1);
+        let target_entries = (g.budgets.memory_entries.saturating_mul(80) / 100).max(1);
+        let (active_bytes, active_entries) = g.active_ram_usage();
+        if active_bytes >= target_bytes || active_entries >= target_entries {
+            return;
+        }
+        let rem_bytes = target_bytes.saturating_sub(active_bytes);
+        let rem_entries = target_entries
+            .saturating_sub(active_entries)
+            .min(MAX_PREFETCH_ENTRIES_PER_SWITCH);
+
+        let mut plan: Vec<(disk::ReadTicket, Option<String>)> = Vec::new();
+        let mut planned_names: HashSet<String> = HashSet::new();
+        let mut planned_bytes = 0usize;
+
+        // Priority 1: resources previously used by this exact tab (newest first).
+        if let Some(working) = g.tab_working_sets.get(&job.tab_id) {
+            let mut items: Vec<(&String, &WorkingEntry)> = working
+                .iter()
+                .filter(|(name, w)| {
+                    w.partition == job.partition && !g.entries.contains_key(*name)
+                })
+                .collect();
+            items.sort_unstable_by(|(_, a), (_, b)| b.last_used.cmp(&a.last_used));
+            for (name, w) in items {
+                if plan.len() >= rem_entries {
+                    break;
+                }
+                if let Some(ticket) = disk.prefetch_ticket(name) {
+                    if ticket.bytes > rem_bytes {
+                        continue;
+                    }
+                    if planned_bytes.saturating_add(ticket.bytes) > rem_bytes && !plan.is_empty() {
+                        continue;
+                    }
+                    planned_bytes = planned_bytes.saturating_add(ticket.bytes);
+                    planned_names.insert(name.clone());
+                    plan.push((ticket, Some(w.url.clone())));
+                }
+            }
+        }
+
+        // Priority 2: remaining recent disk entries for the same site partition
+        // (covers cold restart and freshly opened tabs on known sites).
+        if plan.len() < rem_entries && planned_bytes < rem_bytes {
+            let extra = disk.partition_prefetch_tickets(
+                &job.partition,
+                &g.entries,
+                &planned_names,
+                rem_entries - plan.len(),
+                rem_bytes - planned_bytes,
+            );
+            for ticket in extra {
+                plan.push((ticket, None));
+            }
+        }
+
+        (plan, target_bytes, target_entries)
+    };
+
+    for (ticket, known_url) in plan {
+        if coordinator.shutdown_flag.load(Ordering::Acquire)
+            || coordinator.focus_gen.load(Ordering::Acquire) != job.focus_gen
+        {
+            break;
+        }
+        let Some(decoded) = ticket.read_prefetch(known_url) else {
+            continue;
+        };
+        if !decoded.entry.fresh()
+            && decoded.entry.etag.is_none()
+            && decoded.entry.last_modified.is_none()
+        {
+            continue;
+        }
+        let Ok(mut g) = inner.lock() else {
+            break;
+        };
+        if g.focus_gen != job.focus_gen
+            || g.active_partition.as_deref() != Some(job.partition.as_str())
+        {
+            break;
+        }
+        if g.entries.contains_key(&decoded.variant_name)
+            || !g.disk.as_ref().is_some_and(|d| d.current(&ticket))
+        {
+            continue;
+        }
+        let (active_bytes, active_entries) = g.active_ram_usage();
+        if active_entries >= target_entries
+            || active_bytes.saturating_add(decoded.entry.size()) > target_bytes
+        {
+            break;
+        }
+        g.install_prefetched(decoded);
     }
 }
 
@@ -944,6 +1610,21 @@ impl Drop for SegmentCounter {
 }
 
 impl HttpCache {
+    fn from_inner(inner: CacheInner) -> Self {
+        let coordinator = Arc::new(PrefetchCoordinator::new());
+        let worker_guard = Arc::new(WorkerGuard {
+            coordinator: Arc::clone(&coordinator),
+        });
+        Self {
+            preflight: Default::default(),
+            inner: Arc::new(Mutex::new(inner)),
+            publish: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
+            loading: Default::default(),
+            coordinator,
+            _worker_guard: worker_guard,
+        }
+    }
+
     /// Deletes detached disk files while serialized per-key with `save()`'s
     /// publication stripe. Re-checks under `inner` whether a newer writer has
     /// already published a live record at the same pathname so a delayed
@@ -967,38 +1648,154 @@ impl HttpCache {
             }
         }
     }
+
     pub fn track_segments(&self) -> SegmentCounter {
         SegmentCounter {
             cache: self.clone(),
             retained: 0,
         }
     }
+
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Opens a persistent disk-backed cache with adaptive RAM and disk budgets
+    /// derived from host hardware capabilities (`ferrum_platform`).
     pub fn new_persistent(dir: PathBuf) -> Self {
-        Self::with_limits(dir, DISK)
+        let budgets = CacheBudgets::detect_for_dir(&dir);
+        Self::with_budgets(dir, budgets)
     }
-    fn with_limits(dir: PathBuf, limits: [Size; 2]) -> Self {
-        let inner = CacheInner {
-            disk: disk::Disk::open(dir, limits).ok(),
-            ..CacheInner::default()
+
+    /// Opens a persistent disk-backed cache with explicit [`CacheBudgets`].
+    pub fn with_budgets(dir: PathBuf, budgets: CacheBudgets) -> Self {
+        let disk_limits = disk::DiskLimits {
+            total_bytes: budgets.disk_bytes,
+            total_entries: budgets.disk_entries,
+            range_bytes: budgets.disk_range_bytes,
+            range_entries: budgets.disk_range_entries,
         };
-        Self {
-            inner: Arc::new(Mutex::new(inner)),
-            publish: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
-            preflight: Default::default(),
-            loading: Default::default(),
+        let disk = disk::Disk::open(dir, disk_limits).ok();
+        Self::from_inner(CacheInner::with_budgets(budgets, disk))
+    }
+
+    pub fn budgets(&self) -> CacheBudgets {
+        self.inner
+            .lock()
+            .map(|g| g.budgets)
+            .unwrap_or_else(|_| CacheBudgets::default_ram_only())
+    }
+
+    /// Notifies the cache which browser tab is currently active and what URL it
+    /// displays. For `http`/`https` tabs, schedules debounced background warming
+    /// from disk and delayed inactive-tab RAM trimming. Internal `about:` pages
+    /// leave the last web site focus intact so inspecting `about:cache` does not
+    /// flush the user's active web tab.
+    pub fn set_active_tab(&self, tab_id: u32, url: Option<&Url>) {
+        let partition = url
+            .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+            .map(|u| {
+                let s = u.to_string();
+                partition_hash(&s, &s)
+            })
+            .filter(|p| !p.is_empty());
+
+        let Some(partition) = partition else {
+            return;
+        };
+
+        let schedule = {
+            let Ok(mut g) = self.inner.lock() else {
+                return;
+            };
+            if g.active_tab == Some(tab_id)
+                && g.active_partition.as_deref() == Some(partition.as_str())
+            {
+                return;
+            }
+            g.active_tab = Some(tab_id);
+            g.active_partition = Some(partition.clone());
+            g.focus_gen = g.focus_gen.saturating_add(1);
+            let focus_gen = g.focus_gen;
+            (
+                focus_gen,
+                g.disk.is_some(),
+                g.prefetch_debounce,
+                g.inactive_trim_delay,
+            )
+        };
+
+        let (focus_gen, has_disk, debounce, trim_delay) = schedule;
+        self.coordinator.focus_gen.store(focus_gen, Ordering::Release);
+        if !has_disk {
+            return;
+        }
+        let now = Instant::now();
+        let mut st = self
+            .coordinator
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if st.shutdown {
+            return;
+        }
+        st.pending_prefetch = Some(PrefetchJob {
+            focus_gen,
+            tab_id,
+            partition,
+            run_at: now + debounce,
+        });
+        st.pending_trim_at = Some(now + trim_delay);
+        if !st.worker_started {
+            let weak_inner = Arc::downgrade(&self.inner);
+            let coord = Arc::clone(&self.coordinator);
+            if std::thread::Builder::new()
+                .name("Ferrum cache prefetcher".into())
+                .spawn(move || prefetch_worker_loop(weak_inner, coord))
+                .is_ok()
+            {
+                st.worker_started = true;
+            }
+        }
+        self.coordinator.cvar.notify_all();
+    }
+
+    /// Drops the in-memory working-set tracker for a closed tab.
+    pub fn on_tab_closed(&self, tab_id: u32) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.tab_working_sets.remove(&tab_id);
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_tab_policy_timings(
+        &self,
+        prefetch_debounce: Duration,
+        inactive_trim_delay: Duration,
+        inactive_idle_grace: Duration,
+    ) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.prefetch_debounce = prefetch_debounce;
+            g.inactive_trim_delay = inactive_trim_delay;
+            g.inactive_idle_grace = inactive_idle_grace;
+        }
+    }
+
     pub fn stats(&self) -> CacheStats {
         let Ok(g) = self.inner.lock() else {
             return CacheStats::default();
         };
         let disk = g.disk.as_ref().map_or([0; 2], disk::Disk::bytes);
+        let (active_tab_bytes, active_tab_entries) = if g.active_partition.is_some() {
+            g.active_ram_usage()
+        } else {
+            (0, 0)
+        };
         CacheStats {
             entries: g.entries.len(),
             total_bytes: g.sizes.iter().sum(),
+            logical_bytes: g.logical_sizes.iter().sum(),
+            compressed_entries: g.compressed_count,
             hits: g.hits,
             misses: g.misses,
             revalidations: g.revalidations,
@@ -1009,10 +1806,18 @@ impl HttpCache {
             disk_entries: g.disk.as_ref().map_or(0, disk::Disk::count),
             disk_bytes: disk.iter().sum(),
             disk_range_bytes: disk[1],
-            memory_limit: RAM.iter().map(|s| s.bytes).sum(),
-            disk_limit: DISK.iter().map(|s| s.bytes).sum(),
+            memory_limit: g.budgets.memory_bytes,
+            memory_entry_limit: g.budgets.memory_entries,
+            disk_limit: g.budgets.disk_bytes,
+            disk_entry_limit: g.budgets.disk_entries,
+            adaptive_limits: g.budgets.adaptive,
+            active_tab_bytes,
+            active_tab_entries,
+            prefetched_entries: g.prefetched_entries,
+            prefetched_bytes: g.prefetched_bytes,
         }
     }
+
     pub fn list_entries(&self) -> Vec<(String, usize, Option<String>, bool)> {
         let Ok(g) = self.inner.lock() else {
             return Vec::new();
@@ -1020,11 +1825,13 @@ impl HttpCache {
         let mut entries = g
             .entries
             .values()
-            .map(|e| (e.url.clone(), e.body.len(), e.etag.clone(), e.fresh()))
+            .filter(|e| !e.url.is_empty())
+            .map(|e| (e.url.clone(), e.body.stored_len(), e.etag.clone(), e.fresh()))
             .collect::<Vec<_>>();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         entries
     }
+
     pub fn clear(&self) {
         let _ = self.clear_scope(&SiteDataScope::all());
     }
@@ -1047,38 +1854,64 @@ impl HttpCache {
             .map_or(0, |d| d.scope_bytes(hash.as_deref()));
         (ram, disk)
     }
+
     pub fn clear_scope(&self, scope: &SiteDataScope) -> bool {
         self.preflight.clear(scope);
-        let Ok(mut g) = self.inner.lock() else {
-            return false;
-        };
-        let hash = scope_hash(scope);
-        g.removals.record(scope);
-        let ok = g
-            .disk
-            .as_mut()
-            .is_none_or(|d| d.clear_scope(hash.as_deref()));
-        if hash.is_none() {
-            *g = CacheInner {
-                disk: g.disk.take(),
-                removals: std::mem::take(&mut g.removals),
-                mse_retained: g.mse_retained,
-                ..CacheInner::default()
+        let (ok, new_gen) = {
+            let Ok(mut g) = self.inner.lock() else {
+                return false;
             };
-        } else {
-            let victims = g
-                .entries
-                .keys()
-                .filter(|k| in_scope(k, hash.as_deref()))
-                .cloned()
-                .collect::<Vec<_>>();
-            for k in victims {
-                g.forget(&k)
+            let hash = scope_hash(scope);
+            g.removals.record(scope);
+            g.focus_gen = g.focus_gen.saturating_add(1);
+            let new_gen = g.focus_gen;
+            let ok = g
+                .disk
+                .as_mut()
+                .is_none_or(|d| d.clear_scope(hash.as_deref()));
+            if hash.is_none() {
+                let budgets = g.budgets;
+                let disk = g.disk.take();
+                let removals = std::mem::take(&mut g.removals);
+                let mse_retained = g.mse_retained;
+                let active_tab = g.active_tab;
+                let active_partition = g.active_partition.take();
+                let prefetch_debounce = g.prefetch_debounce;
+                let inactive_trim_delay = g.inactive_trim_delay;
+                let inactive_idle_grace = g.inactive_idle_grace;
+                *g = CacheInner {
+                    disk,
+                    removals,
+                    mse_retained,
+                    active_tab,
+                    active_partition,
+                    focus_gen: new_gen,
+                    prefetch_debounce,
+                    inactive_trim_delay,
+                    inactive_idle_grace,
+                    ..CacheInner::with_budgets(budgets, None)
+                };
+            } else {
+                let victims = g
+                    .entries
+                    .keys()
+                    .filter(|k| in_scope(k, hash.as_deref()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for k in victims {
+                    g.forget(&k);
+                }
+                g.vary_map.retain(|k, _| !in_scope(k, hash.as_deref()));
+                for set in g.tab_working_sets.values_mut() {
+                    set.retain(|k, _| !in_scope(k, hash.as_deref()));
+                }
             }
-            g.vary_map.retain(|k, _| !in_scope(k, hash.as_deref()));
-        }
+            (ok, new_gen)
+        };
+        self.coordinator.cancel_prefetch(new_gen);
         ok
     }
+
     pub fn invalidate(&self, url: &str) {
         let url = cache_url(url);
         let paths = self
@@ -1088,6 +1921,7 @@ impl HttpCache {
             .unwrap_or_default();
         self.remove_detached(paths);
     }
+
     fn invalidate_key(&self, key: &Key) {
         let paths = self
             .inner
@@ -1096,6 +1930,7 @@ impl HttpCache {
             .unwrap_or_default();
         self.remove_detached(paths);
     }
+
     fn discard_key(&self, key: &Key) {
         let path = self.inner.lock().ok().and_then(|mut g| {
             let variant = g
@@ -1109,6 +1944,23 @@ impl HttpCache {
             self.remove_detached(vec![p]);
         }
     }
+
+    fn discard_corrupt_variant(&self, variant_name: &str, was_hit: bool, was_range: bool) {
+        let path = self.inner.lock().ok().and_then(|mut g| {
+            if was_hit {
+                g.hits = g.hits.saturating_sub(1);
+                if was_range {
+                    g.range_hits = g.range_hits.saturating_sub(1);
+                }
+            }
+            g.misses = g.misses.saturating_add(1);
+            g.discard_variant(variant_name)
+        });
+        if let Some(p) = path {
+            self.remove_detached(vec![p]);
+        }
+    }
+
     fn invalidate_partition(&self, url: &str, partition: &str) {
         let url = cache_url(url);
         let paths = self
@@ -1118,6 +1970,7 @@ impl HttpCache {
             .unwrap_or_default();
         self.remove_detached(paths);
     }
+
     fn record_hit(&self, range: bool) {
         if let Ok(mut g) = self.inner.lock() {
             if range {
@@ -1126,23 +1979,28 @@ impl HttpCache {
             g.hits += 1;
         }
     }
+
     fn record_miss(&self) {
         if let Ok(mut g) = self.inner.lock() {
             g.misses += 1;
         }
     }
+
     pub fn lookup(&self, url: &str) -> CacheLookup {
         self.find(&Key::new(url, "", &[]), false)
     }
+
     fn find(&self, key: &Key, refresh: bool) -> CacheLookup {
-        self.find_constrained(key, refresh, None, false)
+        self.find_constrained(key, refresh, None, false, None)
     }
+
     fn find_constrained(
         &self,
         key: &Key,
         refresh: bool,
         max_age: Option<u64>,
         allow_stale: bool,
+        tab_id: Option<u32>,
     ) -> CacheLookup {
         let Ok(mut g) = self.inner.lock() else {
             return CacheLookup::Miss;
@@ -1158,7 +2016,9 @@ impl HttpCache {
                 let disk = g.disk.as_mut().unwrap();
                 if known_vary.is_some() {
                     (
-                        disk.start_read_name(&variant_name).into_iter().collect::<Vec<_>>(),
+                        disk.start_read_name(&variant_name)
+                            .into_iter()
+                            .collect::<Vec<_>>(),
                         true,
                     )
                 } else if key.range.is_some() || disk.slot_count(&key.slot_prefix) <= 1 {
@@ -1280,60 +2140,119 @@ impl HttpCache {
 
         g.seq += 1;
         let seq = g.seq;
-        if let Some(entry) = g.entries.get_mut(&variant_name) {
-            entry.last_access_seq = seq;
-            let if_range_ok = match &key.if_range {
-                None => true,
-                Some(val) => {
-                    if ranges::strong_etag(val) {
-                        entry.etag.as_deref().map(str::trim) == Some(val.as_str())
-                    } else if !val.starts_with('"') && !val.starts_with("W/") {
-                        entry.last_modified.as_deref().map(str::trim) == Some(val.as_str())
+        let now_inst = Instant::now();
+        let mut record_working = false;
+        let outcome = if let Some(entry) = g.entries.get_mut(&variant_name) {
+            let identity_ok = entry.base_name == key.name
+                && !(key.sensitive && entry.from_disk)
+                && (key.range.is_some() == (entry.status == 206));
+            if !identity_ok {
+                None
+            } else {
+                if entry.url.is_empty() {
+                    entry.url = key.url.clone();
+                }
+                entry.last_access_seq = seq;
+                entry.last_access_at = now_inst;
+                if tab_id.is_some() && !key.sensitive && !key.history && entry.durable_on_disk {
+                    record_working = true;
+                }
+                let if_range_ok = match &key.if_range {
+                    None => true,
+                    Some(val) => {
+                        if ranges::strong_etag(val) {
+                            entry.etag.as_deref().map(str::trim) == Some(val.as_str())
+                        } else if !val.starts_with('"') && !val.starts_with("W/") {
+                            entry.last_modified.as_deref().map(str::trim) == Some(val.as_str())
+                        } else {
+                            false
+                        }
+                    }
+                };
+                // A response that varies on a cache control was stored from a
+                // request without one; it cannot answer a request carrying one.
+                let controls_ok = !(key.controls && varies_on_controls(&entry.headers));
+                let age_ok = max_age.is_none_or(|limit| {
+                    let now = now_epoch_secs();
+                    let current = age(&entry.headers, entry.stored_epoch)
+                        .saturating_add(now.saturating_sub(entry.stored_epoch));
+                    current < limit
+                });
+                if controls_ok && !refresh && if_range_ok && age_ok && entry.fresh() {
+                    let cloned = entry.clone();
+                    if key.range.is_some() {
+                        g.range_hits += 1;
+                    }
+                    g.hits += 1;
+                    Some(Ok(cloned))
+                } else {
+                    let validate = key.if_range.is_none()
+                        && entry.status != 206
+                        && (entry.etag.is_some() || entry.last_modified.is_some());
+                    if controls_ok && if_range_ok && (allow_stale || validate) {
+                        Some(Err((
+                            entry.clone(),
+                            validate.then(|| entry.etag.clone()).flatten(),
+                            validate.then(|| entry.last_modified.clone()).flatten(),
+                        )))
                     } else {
-                        false
+                        None
                     }
                 }
-            };
-            // A response that varies on a cache control was stored from a
-            // request without one; it cannot answer a request carrying one.
-            let controls_ok = !(key.controls && varies_on_controls(&entry.headers));
-            let age_ok = max_age.is_none_or(|limit| {
-                let now = now_epoch_secs();
-                let current = age(&entry.headers, entry.stored_epoch)
-                    .saturating_add(now.saturating_sub(entry.stored_epoch));
-                current < limit
-            });
-            if controls_ok && !refresh && if_range_ok && age_ok && entry.fresh() {
-                let entry = entry.clone();
-                if key.range.is_some() {
-                    g.range_hits += 1;
-                }
-                g.hits += 1;
-                drop(g);
-                return CacheLookup::Fresh(entry.into_response());
             }
-            let validate = key.if_range.is_none()
-                && entry.status != 206
-                && (entry.etag.is_some() || entry.last_modified.is_some());
-            if controls_ok && if_range_ok && (allow_stale || validate) {
-                return CacheLookup::Stale {
-                    if_none_match: validate.then(|| entry.etag.clone()).flatten(),
-                    if_modified_since: validate
-                        .then(|| entry.last_modified.clone())
-                        .flatten(),
-                    entry: entry.clone(),
-                };
+        } else {
+            None
+        };
+
+        if record_working && let Some(tid) = tab_id {
+            g.record_tab_working_set(tid, &variant_name, &key.url, &key.partition, seq);
+        }
+
+        match outcome {
+            Some(Ok(entry)) => {
+                drop(g);
+                // Decompress LZ4 body completely outside the cache Mutex.
+                match entry.try_into_response(&key.url) {
+                    Ok(resp) => CacheLookup::Fresh(resp),
+                    Err(_) => {
+                        self.discard_corrupt_variant(&variant_name, true, key.range.is_some());
+                        CacheLookup::Miss
+                    }
+                }
+            }
+            Some(Err((entry, if_none_match, if_modified_since))) => {
+                drop(g);
+                // Materialize body before sending conditional request so 304
+                // revalidation can never fail after the server omits a body.
+                match entry.materialize_raw() {
+                    Ok(materialized) => CacheLookup::Stale {
+                        entry: materialized,
+                        if_none_match,
+                        if_modified_since,
+                    },
+                    Err(_) => {
+                        self.discard_corrupt_variant(&variant_name, false, key.range.is_some());
+                        CacheLookup::Miss
+                    }
+                }
+            }
+            None => {
+                g.misses += 1;
+                CacheLookup::Miss
             }
         }
-        g.misses += 1;
-        CacheLookup::Miss
     }
 
     pub fn store(&self, url: &str, resp: &HttpResponse) {
-        let _ = self.save(&Key::new(url, "", &[]), resp);
+        let _ = self.save_for_tab(&Key::new(url, "", &[]), resp, None);
     }
 
+    #[cfg(test)]
     fn save(&self, key: &Key, resp: &HttpResponse) -> bool {
+        self.save_for_tab(key, resp, None)
+    }
+
+    fn save_for_tab(&self, key: &Key, resp: &HttpResponse, tab_id: Option<u32>) -> bool {
         let cc = directives(&resp.headers);
         if cc.no_store {
             self.invalidate_key(key);
@@ -1341,6 +2260,7 @@ impl HttpCache {
         }
         let vary_fields = key.effective_vary(&resp.headers, &cc);
         let variant_name = key.variant_name(&vary_fields);
+        // LZ4 compression of the body runs completely outside `self.inner` lock.
         let entry = CacheEntry::from_response(key, resp, &cc);
         let durable = key.durable(resp, &cc) && self.inner.lock().is_ok_and(|g| g.disk.is_some());
         let record = entry
@@ -1349,6 +2269,7 @@ impl HttpCache {
             .and_then(|e| disk::encode(key, &variant_name, &vary_fields, e));
 
         let stored = entry.is_some();
+        let mut remembered_seq = 0u64;
         let (write_plan, mut stale_paths) = {
             let Ok(mut g) = self.inner.lock() else {
                 return false;
@@ -1359,14 +2280,29 @@ impl HttpCache {
                 return false;
             }
             let mut stale = if let Some(e) = entry {
-                g.remember(
+                let paths = g.remember(
                     &key.name,
                     &key.slot_prefix,
                     &variant_name,
                     &vary_fields,
                     e,
                     true,
-                )
+                );
+                remembered_seq = g.seq;
+                if let Some(tid) = tab_id
+                    && durable
+                    && !key.sensitive
+                    && !key.history
+                {
+                    g.record_tab_working_set(
+                        tid,
+                        &variant_name,
+                        &key.url,
+                        &key.partition,
+                        remembered_seq,
+                    );
+                }
+                paths
             } else {
                 // Replacement is uncacheable (e.g. `Vary: *`, non-cacheable status,
                 // or `Set-Cookie`): discard the previously selected variant for this
@@ -1435,9 +2371,16 @@ impl HttpCache {
                         .lock()
                         .ok()
                         .and_then(|mut g| {
-                            g.disk
-                                .as_mut()
-                                .map(|d| d.finish_write(ticket, record_len, false, false))
+                            let commit = g
+                                .disk
+                                .as_mut()?
+                                .finish_write(ticket, record_len, false, false);
+                            for evicted in &commit.evicted_names {
+                                if let Some(ram) = g.entries.get_mut(evicted) {
+                                    ram.durable_on_disk = false;
+                                }
+                            }
+                            Some(commit.cleanup_paths)
                         })
                         .unwrap_or_default();
                     self.remove_detached(cleanup);
@@ -1472,9 +2415,23 @@ impl HttpCache {
                     let removed = g.removals.removed(key.created, |s| {
                         in_scope(&key.name, scope_hash(s).as_deref())
                     });
-                    g.disk
-                        .as_mut()
-                        .map(|d| d.finish_write(ticket, record_len, rename_ok, removed))
+                    let name = ticket.name.clone();
+                    let commit = g
+                        .disk
+                        .as_mut()?
+                        .finish_write(ticket, record_len, rename_ok, removed);
+                    if commit.persisted
+                        && let Some(ram) = g.entries.get_mut(&name)
+                        && ram.last_access_seq >= remembered_seq
+                    {
+                        ram.durable_on_disk = true;
+                    }
+                    for evicted in &commit.evicted_names {
+                        if let Some(ram) = g.entries.get_mut(evicted) {
+                            ram.durable_on_disk = false;
+                        }
+                    }
+                    Some(commit.cleanup_paths)
                 })
                 .unwrap_or_default();
             drop(_stripe_guard);
@@ -1482,16 +2439,42 @@ impl HttpCache {
         }
         stored
     }
+
     pub fn revalidate_304(
         &self,
         url: &str,
         stale: CacheEntry,
         resp: &HttpResponse,
     ) -> HttpResponse {
-        self.refresh(&Key::new(url, "", &[]), stale, resp)
+        self.refresh(&Key::new(url, "", &[]), stale, resp, None)
     }
-    fn refresh(&self, key: &Key, stale: CacheEntry, resp: &HttpResponse) -> HttpResponse {
-        let mut result = stale.into_response();
+
+    fn refresh(
+        &self,
+        key: &Key,
+        stale: CacheEntry,
+        resp: &HttpResponse,
+        tab_id: Option<u32>,
+    ) -> HttpResponse {
+        let mut result = stale
+            .try_into_response(&key.url)
+            .unwrap_or_else(|_| HttpResponse {
+                final_url: Url::parse(&key.url)
+                    .unwrap_or_else(|_| Url::parse("about:blank").unwrap()),
+                status: 200,
+                reason: "OK".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                encoded_body_size: 0,
+                duration_ms: 0,
+                timing: Default::default(),
+                from_cache: true,
+                origin_tainted: false,
+                csp: None,
+                nosniff: false,
+                version: None,
+                tls_info: None,
+            });
         // Replace a whole field name at once. Repeated CSP fields carry
         // independent policies, and must never collapse to the last one.
         let replacements = resp
@@ -1538,7 +2521,7 @@ impl HttpCache {
         {
             self.invalidate_key(key);
         } else {
-            let _ = self.save(key, &result);
+            let _ = self.save_for_tab(key, &result, tab_id);
         }
         result
     }
@@ -1569,7 +2552,10 @@ impl HttpClient {
         }
         let site = self.cookies.for_request(req).partition_key(&req.url);
         let key = Key::request(req, &site, &fields, Instant::now(), false);
-        match self.cache.find_constrained(&key, false, cc.max_age, false) {
+        match self
+            .cache
+            .find_constrained(&key, false, cc.max_age, false, self.cache_tab)
+        {
             CacheLookup::Fresh(mut resp) => {
                 resp.body.clear();
                 resp.encoded_body_size = 0;
@@ -1579,6 +2565,7 @@ impl HttpClient {
             _ => None,
         }
     }
+
     pub(crate) fn send_single(
         &self,
         req: &HttpRequest,
@@ -1713,7 +2700,8 @@ impl HttpClient {
             && cc.max_age != Some(0)
             && let Some(k) = history(&fields)
             && let CacheLookup::Fresh(mut resp) =
-                self.cache.find_constrained(&k, false, cc.max_age, false)
+                self.cache
+                    .find_constrained(&k, false, cc.max_age, false, self.cache_tab)
         {
             resp.final_url = req.url.clone();
             return Ok(resp);
@@ -1725,6 +2713,7 @@ impl HttpClient {
                 mode == CacheMode::NoCache || cc.no_cache || cc.max_age == Some(0),
                 cc.max_age,
                 true,
+                self.cache_tab,
             ) {
                 CacheLookup::Fresh(mut resp) => {
                     resp.final_url = req.url.clone();
@@ -1744,27 +2733,30 @@ impl HttpClient {
                                 .any(|x| x.trim().eq_ignore_ascii_case("must-revalidate"))
                         })
                     {
-                        let mut resp = entry.into_response();
-                        resp.final_url = req.url.clone();
-                        self.cache.record_hit(key.range.is_some());
-                        return Ok(resp);
-                    }
-                    let mut conditional = false;
-                    for (k, v) in [
-                        ("If-None-Match", if_none_match),
-                        ("If-Modified-Since", if_modified_since),
-                    ] {
-                        if let Some(value) = v
-                            && crate::is_valid_header_value(&value)
-                        {
-                            headers.push((k.into(), value));
-                            conditional = true;
+                        if let Ok(mut resp) = entry.try_into_response(&key.url) {
+                            resp.final_url = req.url.clone();
+                            self.cache.record_hit(key.range.is_some());
+                            return Ok(resp);
                         }
-                    }
-                    if conditional {
-                        candidate = Some(entry);
-                    } else {
                         self.cache.record_miss();
+                    } else {
+                        let mut conditional = false;
+                        for (k, v) in [
+                            ("If-None-Match", if_none_match),
+                            ("If-Modified-Since", if_modified_since),
+                        ] {
+                            if let Some(value) = v
+                                && crate::is_valid_header_value(&value)
+                            {
+                                headers.push((k.into(), value));
+                                conditional = true;
+                            }
+                        }
+                        if conditional {
+                            candidate = Some(entry);
+                        } else {
+                            self.cache.record_miss();
+                        }
                     }
                 }
                 CacheLookup::Miss => {}
@@ -1784,7 +2776,7 @@ impl HttpClient {
                 self.cache.invalidate_key(&key);
                 return Err("Revalidation ETag changed without a body".into());
             }
-            return Ok(self.cache.refresh(&key, entry, &resp));
+            return Ok(self.cache.refresh(&key, entry, &resp, self.cache_tab));
         }
         if (varies_on_controls(&resp.headers) && key.controls)
             || varies_on_validators(&resp.headers)
@@ -1803,7 +2795,7 @@ impl HttpClient {
         let skip = actual.progress.as_ref().is_some_and(|p| p.skip_cache());
         let verified = crate::verify_integrity(&req.integrity, &resp.body);
         if cacheable && !skip && verified {
-            let stored = self.cache.save(&key, &resp);
+            let stored = self.cache.save_for_tab(&key, &resp, self.cache_tab);
             if !stored && matches!(resp.status, 404 | 410) {
                 self.cache.invalidate_key(&key);
             }
@@ -1816,7 +2808,7 @@ impl HttpClient {
                 })
                 && let Some(k) = history(&self.request_fields(req)?)
             {
-                let _ = self.cache.save(&k, &resp);
+                let _ = self.cache.save_for_tab(&k, &resp, self.cache_tab);
             }
         } else if matches!(resp.status, 301 | 302 | 303 | 307 | 308 | 404 | 410)
             || directives(&resp.headers).no_store
@@ -1828,5 +2820,6 @@ impl HttpClient {
         Ok(resp)
     }
 }
+
 #[cfg(test)]
 mod tests;
