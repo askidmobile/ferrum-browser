@@ -279,6 +279,9 @@ pub struct HttpClient {
     pub renderer: Option<crate::broker::Renderer>,
     pub cookies: CookieJar,
     pub cache: HttpCache,
+    /// Optional owning browser tab ID used by [`HttpCache`] for per-tab
+    /// working-set tracking and background disk warming on tab switch.
+    pub cache_tab: Option<u32>,
     pub hsts: HstsStore,
     pub user_agent: String,
     pub accept_language: Arc<RwLock<String>>,
@@ -301,6 +304,7 @@ impl Default for HttpClient {
             renderer: None,
             cookies: CookieJar::new(),
             cache: HttpCache::new(),
+            cache_tab: None,
             hsts: HstsStore::new(),
             user_agent: String::from(DEFAULT_USER_AGENT),
             accept_language: Arc::new(RwLock::new(String::from(DEFAULT_ACCEPT_LANGUAGE))),

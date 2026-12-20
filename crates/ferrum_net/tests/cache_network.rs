@@ -288,8 +288,9 @@ fn large_96mib_ranges_if_range_eviction_restart_and_416() {
 
     let movie_url = Url::parse(&format!("http://{addr}/movie96m.bin")).unwrap();
     let meta_url = Url::parse(&format!("http://{addr}/meta")).unwrap();
+    let test_budgets = ferrum_net::CacheBudgets::default_ram_only();
     let mut client = HttpClient {
-        cache: HttpCache::new_persistent(path.clone()),
+        cache: HttpCache::with_budgets(path.clone(), test_budgets),
         ..Default::default()
     };
 
@@ -326,7 +327,7 @@ fn large_96mib_ranges_if_range_eviction_restart_and_416() {
     );
 
     // 2. Simulate browser restart: reopen persistent HttpCache from disk and seek with If-Range: "v1"
-    client.cache = HttpCache::new_persistent(path.clone());
+    client.cache = HttpCache::with_budgets(path.clone(), test_budgets);
     let reqs_before_restart = wire_reqs.load(Ordering::Relaxed);
     for &off in &[0u64, 32 * 1024 * 1024, 64 * 1024 * 1024, TOTAL_LEN - BLOCK] {
         let mut req = HttpRequest::get(movie_url.clone());

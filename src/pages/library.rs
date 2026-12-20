@@ -244,18 +244,33 @@ fn file_icon(name: &str) -> &'static str {
     }
 }
 
-fn meter(label: &str, n: usize, limit: usize, count: usize, lang: Language) -> String {
+fn meter(
+    label: &str,
+    n: usize,
+    limit: usize,
+    count: usize,
+    adaptive: bool,
+    extra: Option<&str>,
+    lang: Language,
+) -> String {
     let t = lang.strings();
     let percent = if limit == 0 {
         0.
     } else {
         (100. * n as f64 / limit as f64).clamp(0., 100.)
     };
-    let sub = t.cache_meter_sub_label(limit >> 20, count);
+    let mut sub = t.cache_meter_sub_label(limit >> 20, count);
+    if adaptive {
+        sub.push_str(" · ");
+        sub.push_str(t.cache_limit_auto);
+    }
+    let extra_html = extra.map_or_else(String::new, |line| {
+        format!(r#"<div class="sub">{}</div>"#, esc(line))
+    });
     format!(
         r#"<div class="meter"><div>{label}</div><div class="amount" dir="ltr">{used}</div>
        <div class="track"><div class="used" style="width:{percent:.2}%"></div></div>
-       <div class="sub">{sub}</div></div>"#,
+       <div class="sub">{sub}</div>{extra_html}</div>"#,
         label = esc(label),
         used = esc(&format_bytes_precise(lang, n as u64)),
         sub = esc(&sub),
@@ -272,11 +287,28 @@ fn cache(storage: &BrowserStorage, http: &HttpClient, lang: Language) -> String 
         lead = esc(t.cache_snapshot_lead),
         refresh = esc(t.reload),
     );
+    let ram_extra = (stats.compressed_entries > 0 && stats.logical_bytes > stats.total_bytes).then(
+        || {
+            let pct = ((stats.logical_bytes - stats.total_bytes) * 100) / stats.logical_bytes;
+            t.cache_meter_uncompressed_label(
+                &format_bytes_precise(lang, stats.logical_bytes as u64),
+                pct,
+            )
+        },
+    );
+    let disk_extra = (stats.prefetched_entries > 0).then(|| {
+        t.cache_meter_prefetched_label(
+            stats.prefetched_entries,
+            &format_bytes_precise(lang, stats.prefetched_bytes),
+        )
+    });
     out.push_str(&meter(
         t.cache_http_memory,
         stats.total_bytes,
         stats.memory_limit,
         stats.entries,
+        stats.adaptive_limits,
+        ram_extra.as_deref(),
         lang,
     ));
     out.push_str(&meter(
@@ -284,6 +316,8 @@ fn cache(storage: &BrowserStorage, http: &HttpClient, lang: Language) -> String 
         stats.disk_bytes,
         stats.disk_limit,
         stats.disk_entries,
+        stats.adaptive_limits,
+        disk_extra.as_deref(),
         lang,
     ));
     let _ = write!(
@@ -600,5 +634,50 @@ mod tests {
         assert_eq!(file_icon("summits.png"), "photo");
         assert_eq!(file_icon("icons.zip"), "archive");
         assert_eq!(file_icon("brandbook.pdf"), "file");
+    }
+
+    #[test]
+    fn about_cache_shows_adaptive_badge_and_uncompressed_savings() {
+        let mut storage = BrowserStorage::in_memory();
+        storage.settings.language = Language::Ru;
+        let dir = std::env::temp_dir().join(format!(
+            "ferrum-about-cache-ui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut http = HttpClient::new();
+        http.cache = ferrum_net::HttpCache::new_persistent(dir.clone());
+        let url = "https://example.test/bundle.js";
+        let resp = ferrum_net::HttpResponse {
+            final_url: Url::parse(url).unwrap(),
+            status: 200,
+            reason: "OK".into(),
+            headers: vec![
+                ("Cache-Control".into(), "public, max-age=600".into()),
+                ("Content-Type".into(), "application/javascript".into()),
+            ],
+            body: b"function renderItem(x) { return '<p>' + x + '</p>'; }\n".repeat(300),
+            encoded_body_size: 4000,
+            duration_ms: 1,
+            timing: Default::default(),
+            from_cache: false,
+            origin_tainted: false,
+            csp: None,
+            nosniff: false,
+            version: None,
+            tls_info: None,
+        };
+        http.cache.store(url, &resp);
+
+        let (_, html) = view("cache", &storage, &http, true);
+        assert!(html.contains("Без сжатия"), "expected uncompressed logical size line in about:cache");
+        assert!(html.contains("−"), "expected compression savings percentage in about:cache");
+        if http.cache.stats().adaptive_limits {
+            assert!(html.contains("Авто"), "expected adaptive Auto badge in about:cache");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

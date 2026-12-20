@@ -1002,9 +1002,10 @@ impl Tab {
     }
 
     fn empty(
-        id: u32, initial_url: Url, http: HttpClient, storage: &BrowserStorage,
+        id: u32, initial_url: Url, mut http: HttpClient, storage: &BrowserStorage,
         viewport_w: f32, viewport_h: f32,
     ) -> Self {
+        http.cache_tab = Some(id);
         let (tx, rx) = mpsc::channel();
         let dark_mode = storage.settings.dark_mode;
         let reduced_motion = storage.settings.effective_reduced_motion();

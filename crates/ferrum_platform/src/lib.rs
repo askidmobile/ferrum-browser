@@ -25,10 +25,12 @@ pub mod schannel;
 #[cfg(windows)]
 pub mod shm;
 pub mod socket_wait;
+pub mod system;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
 pub use socket_wait::{SocketWaiter, SocketWaker, WaitResult};
+pub use system::{DiskSpaceInfo, SystemMemoryInfo, disk_space_info, system_memory_info};
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;

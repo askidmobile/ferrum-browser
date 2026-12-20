@@ -179,6 +179,7 @@ pub struct BrowserApp {
     last_focused_node: Option<ferrum_html::NodeId>,
     last_effective_reduced_motion: bool,
     last_reduced_motion_check: Option<Instant>,
+    last_cache_focus: Option<(u32, u64, String)>,
 }
 
 impl BrowserApp {
@@ -255,7 +256,7 @@ impl BrowserApp {
             &mut fonts,
         ).for_page(&first_tab);
 
-        Self {
+        let mut app = Self {
             threaded,
             ui_wake,
             retiring: Vec::new(),
@@ -318,7 +319,10 @@ impl BrowserApp {
             last_focused_node: None,
             last_effective_reduced_motion: effective_reduced_motion,
             last_reduced_motion_check: Some(Instant::now()),
-        }
+            last_cache_focus: None,
+        };
+        app.sync_cache_active_tab();
+        app
     }
 
     /// Attaches the native window's cross-thread event-loop waker so tab workers
@@ -458,11 +462,28 @@ impl BrowserApp {
         self.tabs.iter().filter_map(|tab| tab.time_until_tick(now)).fold(cap, Duration::min)
     }
 
+    fn sync_cache_active_tab(&mut self) {
+        let tab = &self.tabs[self.active_tab];
+        let tab_id = tab.id;
+        let nav_gen = tab.nav_generation;
+        if let Some((prev_id, prev_gen, prev_host)) = &self.last_cache_focus
+            && *prev_id == tab_id
+            && *prev_gen == nav_gen
+            && *prev_host == tab.url.host
+        {
+            return;
+        }
+        let url = tab.url.clone();
+        self.last_cache_focus = Some((tab_id, nav_gen, url.host.clone()));
+        self.http.cache.set_active_tab(tab_id, Some(&url));
+    }
+
     pub fn sync_omnibox_from_active_tab(&mut self) {
         if self.focus != ActiveFocus::Omnibox {
             let u = self.cur_tab().url.to_string();
             self.omnibox.set_text(&u);
         }
+        self.sync_cache_active_tab();
     }
 
     fn refresh_after_tab_switch(&mut self) {
@@ -590,6 +611,7 @@ impl BrowserApp {
             return;
         }
         let mut removed = self.tabs.remove(index);
+        self.http.cache.on_tab_closed(removed.id);
         self.devtools_console.remove(removed.id);
         self.devtools_network.remove(removed.id);
         if let Some(handle) = removed.stop_renderer() {
@@ -1012,6 +1034,8 @@ impl BrowserApp {
             self.sync_omnibox_from_active_tab();
             window.set_title(&self.window_title());
             self.needs_redraw = true;
+        } else {
+            self.sync_cache_active_tab();
         }
         if self.show_devtools {
             let _ = self.cur_tab_mut().process_memory_bytes();
