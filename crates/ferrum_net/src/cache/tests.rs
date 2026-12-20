@@ -1031,11 +1031,31 @@ fn cold_restart_prefetch_warms_active_site_partition_without_leaking_urls() {
     assert!(reopened.list_entries().is_empty());
 
     // Subsequent lookup hits RAM directly (including Vary resolution) and populates URL.
+    let bytes_before_url = reopened.stats().total_bytes;
+    let logical_before_url = reopened.stats().logical_bytes;
     let CacheLookup::Fresh(hit) = reopened.find(&key, false) else {
         panic!("cold-prefetched Vary entry must hit RAM cleanly");
     };
     assert_eq!(hit.body, body);
     assert_eq!(reopened.list_entries().len(), 1);
+    assert_eq!(
+        reopened.stats().total_bytes,
+        bytes_before_url + asset_url.len(),
+        "attaching URL to cold-prefetched entry must update stored byte accounting"
+    );
+    assert_eq!(
+        reopened.stats().logical_bytes,
+        logical_before_url + asset_url.len(),
+        "attaching URL to cold-prefetched entry must update logical byte accounting"
+    );
+
+    // Clearing the site scope afterwards must drain counters back to exact zero without underflow.
+    let scope = SiteDataScope::site(&site).unwrap();
+    assert!(reopened.clear_scope(&scope));
+    let after_clear = reopened.stats();
+    assert_eq!(after_clear.entries, 0);
+    assert_eq!(after_clear.total_bytes, 0);
+    assert_eq!(after_clear.logical_bytes, 0);
 }
 
 #[test]

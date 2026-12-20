@@ -2142,6 +2142,8 @@ impl HttpCache {
         let seq = g.seq;
         let now_inst = Instant::now();
         let mut record_working = false;
+        let mut added_url_bytes = 0usize;
+        let mut added_group = 0usize;
         let outcome = if let Some(entry) = g.entries.get_mut(&variant_name) {
             let identity_ok = entry.base_name == key.name
                 && !(key.sensitive && entry.from_disk)
@@ -2149,8 +2151,10 @@ impl HttpCache {
             if !identity_ok {
                 None
             } else {
-                if entry.url.is_empty() {
+                if entry.url.is_empty() && !key.url.is_empty() {
                     entry.url = key.url.clone();
+                    added_url_bytes = entry.url.len();
+                    added_group = (entry.status == 206) as usize;
                 }
                 entry.last_access_seq = seq;
                 entry.last_access_at = now_inst;
@@ -2203,6 +2207,12 @@ impl HttpCache {
         } else {
             None
         };
+
+        if added_url_bytes > 0 {
+            g.sizes[added_group] += added_url_bytes;
+            g.logical_sizes[added_group] += added_url_bytes;
+            g.evict_to_budget();
+        }
 
         if record_working && let Some(tid) = tab_id {
             g.record_tab_working_set(tid, &variant_name, &key.url, &key.partition, seq);
