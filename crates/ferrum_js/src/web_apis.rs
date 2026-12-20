@@ -1836,7 +1836,7 @@ fn uadata_brand(rt: &JsRuntime, this: &JsVal) -> bool {
 /// None of them is `[Serializable]` (HTML §2.7.3), so the structured clone
 /// algorithm must reject them with `DataCloneError` even though they expose
 /// no own enumerable properties.
-const NAVIGATOR_PLATFORM_KEYS: [&str; 18] = [
+const NAVIGATOR_PLATFORM_KEYS: &[&str] = &[
     "@nav.navigator",
     "@nav.userAgentData",
     "@nav.plugins",
@@ -1847,13 +1847,9 @@ const NAVIGATOR_PLATFORM_KEYS: [&str; 18] = [
     "@nav.mediaSession",
     "@nav.connection",
     "@nav.locks",
-    "@nav.usb",
-    "@nav.geolocation",
     "@nav.keyboard",
-    "@nav.bluetooth",
     "@nav.credentials",
     "@nav.clipboard",
-    "@nav.xr",
     "@nav.wakeLock",
 ];
 
@@ -2028,7 +2024,27 @@ fn install_navigator(rt: &mut JsRuntime) {
         |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor")), false);
     let permissions = rt.alloc_obj(Some(permissions_proto), ObjectKind::Ordinary);
     rt.dom_interfaces.insert("@nav.permissions", permissions);
-    rt.set_native_method(permissions_proto, "query", |rt, _this, _args| {
+    rt.set_native_method(permissions_proto, "query", |rt, _this, args| {
+        // Unsupported device APIs cannot request permission. WebIDL conversion
+        // errors also reject the promise, including a throwing name getter.
+        let descriptor = args.first().unwrap_or(&JsVal::Undefined);
+        let name = rt.get_prop(descriptor, "name").and_then(|name| {
+            if matches!(name, JsVal::Undefined) {
+                return Err(rt.throw_str("TypeError: Missing permission name"));
+            }
+            rt.checked_text(&name)
+        });
+        let error = match name {
+            Err(err) => Some(err),
+            Ok(name) if matches!(&*name,
+                "geolocation" | "gamepad" | "bluetooth" | "usb" | "serial" |
+                "xr" | "xr-spatial-tracking" | "gpu" | "webgpu"
+            ) => Some(rt.throw_str("TypeError: Unsupported device permission")),
+            _ => None,
+        };
+        if let Some(err) = error {
+            return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
+        }
         let o = rt.alloc_plain_obj();
         rt.set_prop_raw(o, "state", JsVal::str("prompt"));
         rt.set_prop_raw(o, "onchange", JsVal::Null);
@@ -2387,7 +2403,7 @@ fn install_navigator(rt: &mut JsRuntime) {
         media_session::install_media_session(rt, proto);
     }
     navigator_slot_getter!(rt, proto, "permissions", "get permissions", "@nav.permissions");
-    // Web Locks and WebUSB are `[SecureContext]` (Window + Worker).
+    // Web Locks is `[SecureContext]` (Window + Worker).
     if secure {
         install_navigator_secure_members(rt, proto);
     }
@@ -2443,32 +2459,16 @@ fn install_navigator_secure_members(rt: &mut JsRuntime, proto: ObjId) {
     });
     rt.dom_interfaces.insert("@nav.locks", locks);
     navigator_slot_getter!(rt, proto, "locks", "get locks", "@nav.locks");
-    let usb = rt.alloc_plain_obj();
-    rt.set_native_method(usb, "getDevices", |rt, _, _| { let arr = rt.alloc_array(vec![]); Ok(resolved(rt, JsVal::Object(arr))) });
-    rt.dom_interfaces.insert("@nav.usb", usb);
-    navigator_slot_getter!(rt, proto, "usb", "get usb", "@nav.usb");
 }
 
 /// `[Exposed=Window]` members; those also marked `[SecureContext]` are only
 /// installed in secure contexts.
 fn install_navigator_window_members(rt: &mut JsRuntime, proto: ObjId, secure: bool) {
-    let geo = rt.alloc_plain_obj();
-    rt.set_native_method(geo, "getCurrentPosition", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(geo, "watchPosition", |_, _, _| Ok(JsVal::Number(0.0)));
-    rt.set_native_method(geo, "clearWatch", |_, _, _| Ok(JsVal::Undefined));
-    rt.dom_interfaces.insert("@nav.geolocation", geo);
-    navigator_slot_getter!(rt, proto, "geolocation", "get geolocation", "@nav.geolocation");
     rt.set_native_method(proto, "vibrate", |rt, this, _| {
         if !navigator_brand(rt, &this) {
             return Err(rt.throw_str("TypeError: Illegal invocation"));
         }
         Ok(JsVal::Bool(false))
-    });
-    rt.set_native_method(proto, "getGamepads", |rt, this, _| {
-        if !navigator_brand(rt, &this) {
-            return Err(rt.throw_str("TypeError: Illegal invocation"));
-        }
-        Ok(JsVal::Object(rt.alloc_array(vec![])))
     });
     if !secure {
         return;
@@ -2479,11 +2479,6 @@ fn install_navigator_window_members(rt: &mut JsRuntime, proto: ObjId, secure: bo
     rt.set_native_method(keyboard, "unlock", |_, _, _| Ok(JsVal::Undefined));
     rt.dom_interfaces.insert("@nav.keyboard", keyboard);
     navigator_slot_getter!(rt, proto, "keyboard", "get keyboard", "@nav.keyboard");
-    let bluetooth = rt.alloc_plain_obj();
-    rt.set_native_method(bluetooth, "getAvailability", |rt, _, _| Ok(resolved(rt, JsVal::Bool(false))));
-    rt.set_native_method(bluetooth, "requestDevice", |rt, _, _| { let obj = rt.alloc_plain_obj(); Ok(resolved(rt, JsVal::Object(obj))) });
-    rt.dom_interfaces.insert("@nav.bluetooth", bluetooth);
-    navigator_slot_getter!(rt, proto, "bluetooth", "get bluetooth", "@nav.bluetooth");
     let creds = rt.alloc_plain_obj();
     rt.set_native_method(creds, "get", |rt, _, _| Ok(resolved(rt, JsVal::Null)));
     rt.set_native_method(creds, "store", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
@@ -2498,10 +2493,6 @@ fn install_navigator_window_members(rt: &mut JsRuntime, proto: ObjId, secure: bo
     rt.set_native_method(clipboard, "write", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
     rt.dom_interfaces.insert("@nav.clipboard", clipboard);
     navigator_slot_getter!(rt, proto, "clipboard", "get clipboard", "@nav.clipboard");
-    let xr = rt.alloc_plain_obj();
-    rt.set_native_method(xr, "isSessionSupported", |rt, _, _| Ok(resolved(rt, JsVal::Bool(false))));
-    rt.dom_interfaces.insert("@nav.xr", xr);
-    navigator_slot_getter!(rt, proto, "xr", "get xr", "@nav.xr");
     let wake = rt.alloc_plain_obj();
     rt.set_native_method(wake, "request", |rt, _, _| {
         let lock = rt.alloc_plain_obj();
