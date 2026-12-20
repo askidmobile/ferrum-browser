@@ -450,6 +450,7 @@ pub fn submit(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>, fire:
                 navigate_if_reused: true,
                 creator_base_url: None,
                 creator_origin: None,
+                session_storage_snapshot: None,
                 seq: crate::popup::alloc_popup_seq(),
             });
         }

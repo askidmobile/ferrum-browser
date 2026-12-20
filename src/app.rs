@@ -576,9 +576,12 @@ impl BrowserApp {
             .iter()
             .map(|t| (t.id, t.nav_generation))
             .collect();
-        self.tabs[tab_idx]
-            .popup_aliases
+        let tab = &mut self.tabs[tab_idx];
+        tab.popup_aliases
             .retain(|&(oid, ogen, _)| live_gens.contains(&(oid, ogen)));
+        let live_aliases = &tab.popup_aliases;
+        tab.popup_alias_origins
+            .retain(|key, _| live_aliases.contains(key));
     }
 
     pub fn open_new_tab_request(
@@ -603,25 +606,49 @@ impl BrowserApp {
                     self.prune_obsolete_popup_aliases(idx);
                     if !self.tabs[idx].matches_popup_key(key) {
                         if self.tabs[idx].popup_aliases.len() < 32 {
-                            self.tabs[idx].popup_aliases.push(key);
-                            if !request.navigate_if_reused
-                                && let Some((target_url, target_origin)) =
-                                    self.tabs[idx].committed_popup_location()
-                                && let Some(caller) = self.tabs.iter_mut().find(|t| {
-                                    t.id == opener_key.0 && t.nav_generation == opener_key.1
-                                })
+                            let alias_origin = if request
+                                .sandbox
+                                .is_none_or(|sb| sb.allow_same_origin)
                             {
-                                let same = target_origin != "null"
-                                    && caller.effective_origin() == target_origin;
-                                if same {
-                                    caller.notify_popup_navigated(
-                                        opener_key.1,
-                                        pid,
-                                        &target_url,
-                                        &target_origin,
-                                    );
-                                } else {
-                                    caller.notify_popup_navigated(opener_key.1, pid, "", "null");
+                                request
+                                    .creator_origin
+                                    .clone()
+                                    .filter(|o| !o.is_empty() && o != "null")
+                            } else {
+                                None
+                            };
+                            self.tabs[idx].popup_aliases.push(key);
+                            if let Some(ref ao) = alias_origin {
+                                self.tabs[idx].popup_alias_origins.insert(key, ao.clone());
+                            }
+                            let target_closable = self.tabs[idx].is_script_closable();
+                            let committed = (!request.navigate_if_reused)
+                                .then(|| self.tabs[idx].committed_popup_location())
+                                .flatten();
+                            if let Some(caller) = self.tabs.iter_mut().find(|t| {
+                                t.id == opener_key.0 && t.nav_generation == opener_key.1
+                            }) {
+                                if !target_closable {
+                                    caller.notify_popup_closable(opener_key.1, pid, false);
+                                }
+                                if let Some((target_url, target_origin)) = committed {
+                                    let same = target_origin != "null"
+                                        && alias_origin.as_deref() == Some(target_origin.as_str());
+                                    if same {
+                                        caller.notify_popup_navigated(
+                                            opener_key.1,
+                                            pid,
+                                            &target_url,
+                                            &target_origin,
+                                        );
+                                    } else {
+                                        caller.notify_popup_navigated(
+                                            opener_key.1,
+                                            pid,
+                                            "",
+                                            "null",
+                                        );
+                                    }
                                 }
                             }
                         } else if let Some(caller) = self
@@ -678,6 +705,7 @@ impl BrowserApp {
         let sandbox = request.sandbox;
         let req_creator_base = request.creator_base_url.clone();
         let req_creator_origin = request.creator_origin.clone();
+        let req_session_snapshot = request.session_storage_snapshot.clone();
         let http_req = request.into_http_request();
         let vp = self.chrome_layout.webpage_viewport;
         let width = vp.width + crate::ui::scrollbar_gutter(&self.cur_tab().url)
@@ -705,34 +733,24 @@ impl BrowserApp {
             req_creator_origin
                 .clone()
                 .filter(|o| !o.is_empty() && o != "null")
-                .or_else(|| {
-                    http_req
-                        .initiator_url
-                        .as_ref()
-                        .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
-                        .map(Url::web_origin)
-                })
-                .or_else(|| {
-                    opener.and_then(|(oid, _)| {
-                        self.tabs
-                            .iter()
-                            .find(|t| t.id == oid)
-                            .map(Tab::effective_origin)
-                            .filter(|o| o != "null")
-                    })
-                })
         } else {
             None
         };
         let cloned_session = if tab_opener.is_some()
             && sandbox.is_none_or(|sb| sb.allow_same_origin)
         {
-            opener.and_then(|(oid, _)| {
-                self.tabs
-                    .iter()
-                    .find(|t| t.id == oid)
-                    .map(Tab::snapshot_session_storage)
-            })
+            let session = opener
+                .and_then(|(oid, _)| {
+                    self.tabs
+                        .iter()
+                        .find(|t| t.id == oid)
+                        .map(Tab::snapshot_session_storage)
+                })
+                .unwrap_or_default();
+            if let Some((snap_origin, snap_entries)) = req_session_snapshot {
+                session.replace_encoded_entries(&snap_origin, snap_entries);
+            }
+            Some(session)
         } else {
             None
         };
@@ -775,6 +793,7 @@ impl BrowserApp {
             )
         };
         tab.opener_origin = opener_origin;
+        tab.opened_by_script = tab_opener.is_some();
         if has_named_link {
             tab.named_opener = opener;
             if let Some((oid, _)) = opener {
@@ -794,8 +813,9 @@ impl BrowserApp {
 
     pub(crate) fn sync_popup_window_names(&mut self) {
         let mut notifications: Vec<(u32, u64, u64, String)> = Vec::new();
-        let mut loc_notifications: Vec<(u32, u64, u64, String, String, Option<String>, bool)> =
+        let mut loc_notifications: Vec<(u32, u64, u64, String, String, Option<String>)> =
             Vec::new();
+        let mut closable_notifications: Vec<(u32, u64, u64, bool)> = Vec::new();
         for tab in &mut self.tabs {
             let cur_name = tab.current_window_name();
             if cur_name != tab.last_reported_window_name {
@@ -805,6 +825,16 @@ impl BrowserApp {
                     tab.opener.into_iter().chain(tab.popup_aliases.iter().copied())
                 {
                     notifications.push((oid, ogen, pid, new_name.clone()));
+                }
+            }
+            let cur_closable = Some(tab.is_script_closable());
+            if cur_closable != tab.last_reported_script_closable {
+                tab.last_reported_script_closable = cur_closable;
+                let closable = cur_closable.unwrap_or(true);
+                for (oid, ogen, pid) in
+                    tab.opener.into_iter().chain(tab.popup_aliases.iter().copied())
+                {
+                    closable_notifications.push((oid, ogen, pid, closable));
                 }
             }
             let cur_loc = tab.committed_popup_location();
@@ -817,14 +847,18 @@ impl BrowserApp {
                 for key @ (oid, ogen, pid) in
                     tab.opener.into_iter().chain(tab.popup_aliases.iter().copied())
                 {
+                    let handle_origin = if primary == Some(key) {
+                        opener_orig.clone()
+                    } else {
+                        tab.popup_alias_origins.get(&key).cloned()
+                    };
                     loc_notifications.push((
                         oid,
                         ogen,
                         pid,
                         url_str.clone(),
                         origin_str.clone(),
-                        opener_orig.clone(),
-                        primary == Some(key),
+                        handle_origin,
                     ));
                 }
             }
@@ -838,18 +872,23 @@ impl BrowserApp {
                 opener.notify_popup_renamed(ogen, pid, &new_name);
             }
         }
-        for (oid, ogen, pid, url_str, origin_str, primary_opener_orig, is_primary) in
-            loc_notifications
-        {
+        for (oid, ogen, pid, closable) in closable_notifications {
+            if let Some(opener) = self
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == oid && t.nav_generation == ogen)
+            {
+                opener.notify_popup_closable(ogen, pid, closable);
+            }
+        }
+        for (oid, ogen, pid, url_str, origin_str, handle_origin) in loc_notifications {
             if let Some(opener) = self
                 .tabs
                 .iter_mut()
                 .find(|t| t.id == oid && t.nav_generation == ogen)
             {
                 let same_origin = origin_str != "null"
-                    && (opener.effective_origin() == origin_str
-                        || (is_primary
-                            && primary_opener_orig.as_deref() == Some(origin_str.as_str())));
+                    && handle_origin.as_deref() == Some(origin_str.as_str());
                 if same_origin {
                     opener.notify_popup_navigated(ogen, pid, &url_str, &origin_str);
                 } else {
@@ -857,7 +896,7 @@ impl BrowserApp {
                 }
             }
         }
-        let snapshot: Vec<(u32, u64, Option<ferrum_js::PopupSandbox>, Option<String>)> = self
+        let snapshot: Vec<(u32, u64, Option<ferrum_js::PopupSandbox>, Option<String>, bool)> = self
             .tabs
             .iter()
             .map(|t| {
@@ -866,22 +905,23 @@ impl BrowserApp {
                     t.browsing_group_id,
                     t.popup_sandbox,
                     t.current_window_name(),
+                    t.is_script_closable(),
                 )
             })
             .collect();
-        for (idx, (tab_id, group_id, sandbox, _)) in snapshot.iter().enumerate() {
-            let mut reachable: Vec<String> = snapshot
-                .iter()
-                .filter_map(|(other_id, other_group, other_sb, other_name)| {
-                    (*other_id != *tab_id && *other_group == *group_id && *other_sb == *sandbox)
-                        .then_some(other_name.as_ref())
-                        .flatten()
-                        .filter(|n| !n.is_empty())
-                        .cloned()
-                })
-                .collect();
-            reachable.sort();
-            reachable.dedup();
+        for (idx, (tab_id, group_id, sandbox, _, _)) in snapshot.iter().enumerate() {
+            let mut reachable: Vec<(String, bool)> = Vec::new();
+            for (other_id, other_group, other_sb, other_name, other_closable) in &snapshot {
+                if *other_id != *tab_id
+                    && *other_group == *group_id
+                    && *other_sb == *sandbox
+                    && let Some(name) = other_name.as_ref().filter(|n| !n.is_empty())
+                    && !reachable.iter().any(|(existing, _)| existing == name)
+                {
+                    reachable.push((name.clone(), *other_closable));
+                }
+            }
+            reachable.sort_by(|a, b| a.0.cmp(&b.0));
             let tab_gen = self.tabs[idx].nav_generation;
             if reachable != self.tabs[idx].last_synced_host_names
                 || tab_gen != self.tabs[idx].last_synced_host_gen
@@ -989,7 +1029,15 @@ impl BrowserApp {
                     .iter()
                     .position(|t| t.matches_popup_key((opener_tab_id, opener_nav_gen, popup_id)))
                 {
-                    self.close_tab(idx);
+                    if self.tabs[idx].is_script_closable() {
+                        self.close_tab(idx);
+                    } else if let Some(caller) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == opener_tab_id && t.nav_generation == opener_nav_gen)
+                    {
+                        caller.notify_popup_closable(opener_nav_gen, popup_id, false);
+                    }
                 }
             }
             ferrum_js::PopupOp::Focus(popup_id) => {
@@ -1075,16 +1123,26 @@ impl BrowserApp {
                                     if let Some(sender_idx) =
                                         self.tabs.iter().position(|t| t.id == opener_tab_id)
                                     {
+                                        let target_eff_origin = self.tabs[target_idx].effective_origin();
                                         self.prune_obsolete_popup_aliases(sender_idx);
                                         let sender_tab = &mut self.tabs[sender_idx];
                                         sender_tab.popup_aliases.retain(|&(tid, _, pid)| {
                                             !(tid == target_tab_id && pid >= REBOUND_POPUP_ID_BASE)
                                         });
+                                        let live_aliases = &sender_tab.popup_aliases;
+                                        sender_tab
+                                            .popup_alias_origins
+                                            .retain(|k, _| live_aliases.contains(k));
                                         let rebound = (target_tab_id, target_gen, id);
                                         if sender_tab.matches_popup_key(rebound) {
                                             Some(id)
                                         } else if sender_tab.popup_aliases.len() < 32 {
                                             sender_tab.popup_aliases.push(rebound);
+                                            if target_eff_origin != "null" {
+                                                sender_tab
+                                                    .popup_alias_origins
+                                                    .insert(rebound, target_eff_origin);
+                                            }
                                             Some(id)
                                         } else {
                                             None
@@ -1105,29 +1163,42 @@ impl BrowserApp {
                             source_origin,
                             target_origin,
                         );
-                        if let ferrum_js::PopupSource::ReboundPopup(rebound_id) = source
-                            && let Some((sender_url, sender_origin)) = self
+                        if let ferrum_js::PopupSource::ReboundPopup(rebound_id) = source {
+                            let sender_closable = self
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == opener_tab_id)
+                                .is_none_or(Tab::is_script_closable);
+                            if !sender_closable {
+                                self.tabs[target_idx].notify_popup_closable(
+                                    target_gen,
+                                    rebound_id,
+                                    false,
+                                );
+                            }
+                            if let Some((sender_url, sender_origin)) = self
                                 .tabs
                                 .iter()
                                 .find(|t| t.id == opener_tab_id)
                                 .and_then(Tab::committed_popup_location)
-                        {
-                            let same = sender_origin != "null"
-                                && self.tabs[target_idx].effective_origin() == sender_origin;
-                            if same {
-                                self.tabs[target_idx].notify_popup_navigated(
-                                    target_gen,
-                                    rebound_id,
-                                    &sender_url,
-                                    &sender_origin,
-                                );
-                            } else {
-                                self.tabs[target_idx].notify_popup_navigated(
-                                    target_gen,
-                                    rebound_id,
-                                    "",
-                                    "null",
-                                );
+                            {
+                                let same = sender_origin != "null"
+                                    && self.tabs[target_idx].effective_origin() == sender_origin;
+                                if same {
+                                    self.tabs[target_idx].notify_popup_navigated(
+                                        target_gen,
+                                        rebound_id,
+                                        &sender_url,
+                                        &sender_origin,
+                                    );
+                                } else {
+                                    self.tabs[target_idx].notify_popup_navigated(
+                                        target_gen,
+                                        rebound_id,
+                                        "",
+                                        "null",
+                                    );
+                                }
                             }
                         }
                     }
@@ -1205,7 +1276,10 @@ impl BrowserApp {
         if self.tabs.len() <= 1 {
             self.tabs[0].opener = None;
             self.tabs[0].popup_aliases.clear();
+            self.tabs[0].popup_alias_origins.clear();
             self.tabs[0].named_opener = None;
+            self.tabs[0].opened_by_script = false;
+            self.tabs[0].last_reported_script_closable = None;
             self.tabs[0].browsing_group_id = self.tabs[0].id as u64;
             let home = self.storage.settings.home();
             self.tabs[0].navigate(home, true, &mut self.storage);
@@ -1236,6 +1310,7 @@ impl BrowserApp {
                 }
             });
             for (oid, ogen, pid) in removed_aliases {
+                tab.popup_alias_origins.remove(&(oid, ogen, pid));
                 tab.notify_opener_closed(oid, ogen, pid);
             }
             if tab.named_opener.is_some_and(|(oid, _)| oid == removed.id) {

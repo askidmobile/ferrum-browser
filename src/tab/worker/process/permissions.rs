@@ -352,7 +352,10 @@ impl Permissions {
             } else if let Some(co) = origin.as_deref()
                 && (co.is_empty()
                     || co == "null"
-                    || (!net.permits_origin(co) && blank_creator_origin != Some(co)))
+                    || (!net.permits_origin(co)
+                        && blank_creator_origin != Some(co)
+                        && !(matches!(url.scheme.as_str(), "http" | "https")
+                            && url.origin() == co)))
             {
                 *origin = None;
             }
@@ -388,6 +391,22 @@ impl Permissions {
             }
             sanitize_creator_origin(&mut req.creator_origin);
             sanitize_initiator(&mut req.initiator_url);
+            if opaque_tab || req.popup_id.is_none() {
+                req.session_storage_snapshot = None;
+            } else if let Some((ref origin, ref entries)) = req.session_storage_snapshot {
+                let total_bytes: usize = entries
+                    .iter()
+                    .map(|(k, v)| k.len().saturating_add(v.len()))
+                    .sum();
+                let origin_allowed = !origin.is_empty()
+                    && origin != "null"
+                    && (net.permits_origin(origin)
+                        || (matches!(url.scheme.as_str(), "http" | "https")
+                            && url.origin() == *origin));
+                if !origin_allowed || entries.len() > 65536 || total_bytes > 5 * 1024 * 1024 {
+                    req.session_storage_snapshot = None;
+                }
+            }
             true
         });
         update.opened.truncate(8);
@@ -652,7 +671,7 @@ fn popup_message_origin_validation_respects_sandbox_and_iframe_origins() {
         opener: Some((1, 2, 3)),
         window_name: Some(String::from("sibA")),
         sandbox: Some(opaque_sb),
-        host_named_windows: vec![String::from("sibB")],
+        host_named_windows: vec![(String::from("sibB"), true)],
         creator_base_url: Some(Url::parse("https://creator.example/assets/").unwrap()),
         creator_origin: Some(String::from("https://creator.example")),
     };

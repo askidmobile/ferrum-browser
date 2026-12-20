@@ -7747,3 +7747,266 @@ fn popup_batch_order_blank_history_back_session_storage_clone_and_live_location_
     drop(task);
     drop(xo_task);
 }
+
+#[test]
+fn popup_iframe_alias_origin_creation_session_snapshot_and_script_closable() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+    let (base_b, task_b) = common::server(32, |req| {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let body = match path {
+            "/frame1" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<button id='open' style='display:block;width:200px;height:40px' ",
+                "onclick=\"window.__p = window.open('/popup1', 'preview');\">open</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/frame2" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<script>",
+                "window.__r = window.open('', 'preview');",
+                "window.addEventListener('message', (e) => {",
+                "  if (e.data === 'read-href') {",
+                "    let out;",
+                "    try { out = window.__r.location.href; } catch (err) { out = err.name; }",
+                "    window.parent.postMessage('href:' + out, '*');",
+                "  }",
+                "});",
+                "</script>frame2</body></html>",
+            )
+            .to_owned(),
+            "/popup1" => "<!doctype html><html><body>popup1</body></html>".to_owned(),
+            "/popup2" => "<!doctype html><html><body>popup2</body></html>".to_owned(),
+            _ => format!("<!doctype html><html><body>b:{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+    let base_b_clone = base_b.clone();
+    let (base_a, task_a) = common::server(32, move |req| {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let body = match path {
+            "/r1" => format!(
+                concat!(
+                    "<!doctype html><html><body style='margin:0'>",
+                    "<script>window.__lastHref = ''; window.addEventListener('message', (e) => {{ if (String(e.data).startsWith('href:')) window.__lastHref = String(e.data).slice(5); }});</script>",
+                    "<iframe id='f' src='{}/frame1' style='display:block;width:240px;height:60px;border:0'></iframe>",
+                    "<button id='snap' style='display:block;width:200px;height:30px' ",
+                    "onclick=\"sessionStorage.setItem('k','at-open');window.__c1=window.open('/child1');sessionStorage.setItem('k','mutated');sessionStorage.removeItem('k');\">snap</button>",
+                    "<button id='empty-snap' style='display:block;width:200px;height:30px' ",
+                    "onclick=\"sessionStorage.clear();window.__c2=window.open('/child2');sessionStorage.setItem('k','after-open');\">empty</button>",
+                    "<button id='pop' style='display:block;width:200px;height:30px' ",
+                    "onclick=\"window.__pop=window.open('/pop1','scriptPop');\">pop</button>",
+                    "</body></html>",
+                ),
+                base_b_clone,
+            ),
+            "/r2" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<script>window.name = 'rootWin';</script>",
+                "<button id='pop' style='display:block;width:200px;height:30px' ",
+                "onclick=\"window.__pop=window.open('/pop1','scriptPop');\">pop</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/child1" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__seen = String(sessionStorage.getItem('k'));",
+                "</script>child1</body></html>",
+            )
+            .to_owned(),
+            "/child2" => concat!(
+                "<!doctype html><html><body><script>",
+                "window.__seen = String(sessionStorage.getItem('k'));",
+                "</script>child2</body></html>",
+            )
+            .to_owned(),
+            "/pop1" => "<!doctype html><html><body>pop1</body></html>".to_owned(),
+            "/pop2" => "<!doctype html><html><body>pop2</body></html>".to_owned(),
+            "/secret" => "<!doctype html><html><body>secret-a</body></html>".to_owned(),
+            _ => format!("<!doctype html><html><body>a:{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base_a}/r1"));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..12 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let read_iframe_href = |p: &mut Page| -> String {
+        p.app.active_tab = 0;
+        p.eval("window.__lastHref = ''; document.getElementById('f').contentWindow.postMessage('read-href', '*');");
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        p.eval("window.__lastHref")
+    };
+
+    // 1. Cross-origin host-managed iframe (origin B inside top-level origin A) opens
+    //    B-origin popup `'preview'`, reloads to `/frame2`, recovers `'preview'` via
+    //    `window.open('', 'preview')`, and checks SOP against origin B (not outer A).
+    click_at(&mut p, 40.0, 20.0); // click button inside iframe B -> tabs[1] (`preview`)
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.to_string(), format!("{base_b}/popup1"));
+
+    p.app.active_tab = 0;
+    p.eval(&format!("document.getElementById('f').src = '{base_b}/frame2';"));
+    for _ in 0..14 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        read_iframe_href(&mut p),
+        format!("{base_b}/popup1"),
+        "reloaded origin-B iframe alias must be allowed to read same-origin B popup location"
+    );
+
+    // Navigate `'preview'` to another origin-B URL -> iframe B alias sees live update.
+    p.app.active_tab = 1;
+    p.eval(&format!("location.href = '{base_b}/popup2';"));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        read_iframe_href(&mut p),
+        format!("{base_b}/popup2"),
+        "subsequent same-origin B navigation must keep updating origin-B iframe alias location"
+    );
+
+    // Navigate `'preview'` to outer tab's origin A -> iframe B alias MUST throw SecurityError!
+    p.app.active_tab = 1;
+    p.eval(&format!("location.href = '{base_a}/secret';"));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        read_iframe_href(&mut p),
+        "SecurityError",
+        "origin-B iframe alias must NOT read outer tab origin-A URL after cross-origin navigation"
+    );
+    p.app.close_tab(1);
+    assert_eq!(p.app.tabs.len(), 1);
+
+    // 2. `sessionStorage` is snapshotted at `window.open()` request time before later mutations
+    //    in the same JS task take effect.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 75.0); // snap -> tabs[1] (`/child1`)
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.active_tab = 1;
+    assert_eq!(
+        p.eval("window.__seen"),
+        "at-open",
+        "popup must receive sessionStorage snapshot from window.open() call time, not post-call removal"
+    );
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(sessionStorage.getItem('k'))"), "null");
+
+    click_at(&mut p, 40.0, 105.0); // empty-snap -> tabs[2] (`/child2`)
+    assert_eq!(p.app.tabs.len(), 3);
+    p.app.active_tab = 2;
+    assert_eq!(
+        p.eval("window.__seen"),
+        "null",
+        "writes after window.open() in the same JS task must not leak into an empty creation-time snapshot"
+    );
+    p.app.close_tab(2);
+    p.app.close_tab(1);
+    assert_eq!(p.app.tabs.len(), 1);
+
+    // 3. Browser-created root tab with >1 history entries is NOT script-closable via named reuse,
+    //    and a rejected `close()` must leave the tab open AND the handle `closed === false`.
+    p.app.active_tab = 0;
+    p.eval(&format!("location.href = '{base_a}/r2';"));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.path, "/r2");
+    click_at(&mut p, 40.0, 15.0); // open scriptPop -> tabs[1] (`/pop1`)
+    assert_eq!(p.app.tabs.len(), 2);
+
+    p.app.active_tab = 1;
+    p.eval("window.__root = window.open('', 'rootWin'); window.__root.close();");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.app.tabs.len(),
+        2,
+        "non-script-closable browser-created tab with >1 history entries must NOT be closed by named alias"
+    );
+    assert_eq!(p.app.tabs[0].url.path, "/r2");
+    p.app.active_tab = 1;
+    assert_eq!(
+        p.eval("String(window.__root.closed)"),
+        "false",
+        "rejected close() on non-script-closable tab must keep handle.closed === false"
+    );
+
+    // Script-opened popup WITH >1 history entries MUST still remain script-closable!
+    p.app.active_tab = 1;
+    p.eval(&format!("location.href = '{base_a}/pop2';"));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[1].url.path, "/pop2");
+    p.app.active_tab = 0;
+    p.eval("window.__pop.close();");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.app.tabs.len(),
+        1,
+        "script-opened popup with multiple history entries must remain script-closable"
+    );
+
+    drop(task_a);
+    drop(task_b);
+}

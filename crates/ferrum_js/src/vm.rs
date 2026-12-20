@@ -330,7 +330,8 @@ pub struct JsRuntime {
     pub(crate) popup_handles: HashMap<u64, ObjId>,
     pub(crate) popup_realms: HashMap<u64, u16>,
     pub(crate) named_popups: HashMap<String, u64>,
-    pub(crate) host_named_windows: std::collections::HashSet<String>,
+    pub(crate) host_named_windows: HashMap<String, bool>,
+    pub(crate) rejected_close_handles: HashMap<u64, (ObjId, u16, Option<String>)>,
     pub(crate) opener_reply_handles: HashMap<(u32, u64, u64, Option<u16>), ObjId>,
     pub(crate) submitting: Vec<NodeId>,
     pub(crate) form_data_stack: Vec<NodeId>,
@@ -688,7 +689,8 @@ impl JsRuntime {
             popup_handles: HashMap::new(),
             popup_realms: HashMap::new(),
             named_popups: HashMap::new(),
-            host_named_windows: std::collections::HashSet::new(),
+            host_named_windows: HashMap::new(),
+            rejected_close_handles: HashMap::new(),
             opener_reply_handles: HashMap::new(),
             submitting: Vec::new(),
             form_data_stack: Vec::new(),
@@ -1625,10 +1627,41 @@ impl JsRuntime {
         )
     }
 
-    /// Marks the popup handle associated with `popup_id` as closed and releases
-    /// its named-popup registration so future calls with the same name open a fresh tab.
+    /// Marks the popup handle associated with `popup_id` as closed by the host
+    /// and releases its named-popup registration so future calls with the same
+    /// name open a fresh tab.
     pub fn mark_popup_closed(&mut self, popup_id: u64) {
-        if let Some(win) = self.popup_handles.remove(&popup_id)
+        let removed_win = self.popup_handles.remove(&popup_id);
+        let rejected_win = self
+            .rejected_close_handles
+            .remove(&popup_id)
+            .map(|(win, _, _)| win);
+        for win in removed_win.into_iter().chain(rejected_win) {
+            if self.heap.get(win.0).is_some_and(|o| o.alive) {
+                self.set_hidden(win, "@@opened_closed", JsVal::Bool(true));
+            }
+        }
+        let mut closed_names = Vec::new();
+        self.named_popups.retain(|name, id| {
+            if *id == popup_id {
+                closed_names.push(name.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for name in &closed_names {
+            self.host_named_windows.remove(name);
+        }
+        self.popup_realms.remove(&popup_id);
+    }
+
+    /// Optimistically marks a popup handle closed after a local `win.close()` call,
+    /// retaining it briefly so a host rejection on a non-script-closable target
+    /// can restore `closed = false`.
+    pub(crate) fn mark_popup_closed_optimistic(&mut self, popup_id: u64) {
+        let removed_win = self.popup_handles.remove(&popup_id);
+        if let Some(win) = removed_win
             && self.heap.get(win.0).is_some_and(|o| o.alive)
         {
             self.set_hidden(win, "@@opened_closed", JsVal::Bool(true));
@@ -1642,10 +1675,48 @@ impl JsRuntime {
                 true
             }
         });
-        for name in closed_names {
-            self.host_named_windows.remove(&name);
+        for name in &closed_names {
+            self.host_named_windows.remove(name);
         }
-        self.popup_realms.remove(&popup_id);
+        let removed_realm = self.popup_realms.remove(&popup_id).unwrap_or(0);
+        if let Some(win) = removed_win {
+            if self.rejected_close_handles.len() >= 32
+                && let Some(&evict_key) = self.rejected_close_handles.keys().next()
+            {
+                self.rejected_close_handles.remove(&evict_key);
+            }
+            self.rejected_close_handles
+                .insert(popup_id, (win, removed_realm, closed_names.into_iter().next()));
+        }
+    }
+
+    /// Updates script-closability of an opened popup handle. When the host rejects
+    /// a close on a non-script-closable browsing context, restores `closed = false`
+    /// and returns `true`.
+    pub fn mark_popup_closable(&mut self, popup_id: u64, closable: bool) -> bool {
+        if let Some(&win) = self.popup_handles.get(&popup_id)
+            && self.heap.get(win.0).is_some_and(|o| o.alive)
+        {
+            self.set_hidden(win, "@@opened_closable", JsVal::Bool(closable));
+            return false;
+        }
+        if !closable
+            && let Some((win, realm, name)) = self.rejected_close_handles.remove(&popup_id)
+            && self.heap.get(win.0).is_some_and(|o| o.alive)
+        {
+            self.set_hidden(win, "@@opened_closed", JsVal::Bool(false));
+            self.set_hidden(win, "@@opened_closable", JsVal::Bool(false));
+            self.popup_handles.insert(popup_id, win);
+            self.popup_realms.insert(popup_id, realm);
+            if let Some(n) = name
+                && !n.is_empty()
+            {
+                self.named_popups.insert(n.clone(), popup_id);
+                self.host_named_windows.insert(n, false);
+            }
+            return true;
+        }
+        false
     }
 
     /// Synchronizes `named_popups` when an opened popup changes its live `window.name`.
@@ -1684,13 +1755,12 @@ impl JsRuntime {
     }
 
     /// Updates the set of live host-managed named windows reachable in this
-    /// tab's browsing-context group (so existing named targets can be resolved
-    /// without requiring fresh transient user activation).
-    pub fn set_host_named_windows(&mut self, names: &[String]) {
+    /// tab's browsing-context group along with whether each is script-closable.
+    pub fn set_host_named_windows(&mut self, names: &[(String, bool)]) {
         self.host_named_windows.clear();
-        for name in names.iter().take(64) {
+        for (name, closable) in names.iter().take(64) {
             if !name.is_empty() && name.len() <= 4096 {
-                self.host_named_windows.insert(name.clone());
+                self.host_named_windows.insert(name.clone(), *closable);
             }
         }
     }
@@ -2309,6 +2379,9 @@ impl JsRuntime {
         }
 
         for &handle in self.popup_handles.values() {
+            mark_obj(handle, &mut obj_marked, &mut obj_work);
+        }
+        for &(handle, _, _) in self.rejected_close_handles.values() {
             mark_obj(handle, &mut obj_marked, &mut obj_work);
         }
         for &handle in self.opener_reply_handles.values() {

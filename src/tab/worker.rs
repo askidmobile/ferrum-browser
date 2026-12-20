@@ -3600,7 +3600,9 @@ impl Tab {
                 Some(self.session_storage.clone()),
             );
             restart.popup_aliases = self.popup_aliases.clone();
+            restart.popup_alias_origins = self.popup_alias_origins.clone();
             restart.named_opener = self.named_opener;
+            restart.opened_by_script = self.opened_by_script;
             restart.browsing_group_id = self.browsing_group_id;
             restart.opener_origin = self.opener_origin.clone();
             *self = restart;

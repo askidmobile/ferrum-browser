@@ -4186,6 +4186,7 @@ impl Tab {
                             navigate_if_reused: true,
                             creator_base_url: None,
                             creator_origin: None,
+                            session_storage_snapshot: None,
                             seq: ferrum_js::alloc_popup_seq(),
                         });
                     }
@@ -4294,6 +4295,7 @@ impl Tab {
                                         navigate_if_reused: true,
                                         creator_base_url: None,
                                         creator_origin: None,
+                                        session_storage_snapshot: None,
                                         seq: ferrum_js::alloc_popup_seq(),
                                     });
                                 }
@@ -4336,6 +4338,7 @@ impl Tab {
                                             navigate_if_reused: true,
                                             creator_base_url: None,
                                             creator_origin: None,
+                                            session_storage_snapshot: None,
                                             seq: ferrum_js::alloc_popup_seq(),
                                         });
                                     }

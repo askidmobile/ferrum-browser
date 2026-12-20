@@ -626,6 +626,7 @@ fn make_opened_window_handle(
     rt.set_hidden(win, "@@opened_loc", JsVal::Object(loc));
     rt.set_hidden(win, "@@opened_popup_id", JsVal::Number(popup_id as f64));
     rt.set_hidden(win, "@@opened_closed", JsVal::Bool(false));
+    rt.set_hidden(win, "@@opened_closable", JsVal::Bool(true));
     let closed_get = rt.alloc_native_fn("get closed", |rt, this, _| {
         if let JsVal::Object(id) = this {
             return Ok(JsVal::Bool(popup_handle_is_closed(rt, id)));
@@ -681,6 +682,10 @@ fn make_opened_window_handle(
     rt.set_native_method(win, "close", |rt, this, _| {
         if let JsVal::Object(id) = this
             && !popup_handle_is_closed(rt, id)
+            && !matches!(
+                rt.get_hidden(id, "@@opened_closable"),
+                Some(JsVal::Bool(false))
+            )
             && let Some(popup_id) = popup_handle_id(rt, id)
             && crate::popup::enqueue_popup_op(
                 &mut rt.pending_popup_ops,
@@ -689,7 +694,7 @@ fn make_opened_window_handle(
                 64,
             )
         {
-            rt.mark_popup_closed(popup_id);
+            rt.mark_popup_closed_optimistic(popup_id);
         }
         Ok(JsVal::Undefined)
     });
@@ -1024,7 +1029,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
     // requires sandbox `allow-popups` and transient user activation.
     let host_known_target = !target.eq_ignore_ascii_case("_blank")
         && !noopener
-        && rt.host_named_windows.contains(target);
+        && rt.host_named_windows.contains_key(target);
     if !host_known_target && !crate::realms::sandbox_allows_popup(rt, caller_realm) {
         return Ok(JsVal::Null);
     }
@@ -1067,13 +1072,26 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
         rt.fullscreen.consume_transient();
     }
     let is_blank = resolved.scheme == "about" && resolved.opaque.as_deref() == Some("blank");
-    let creator_origin = is_blank
-        .then(|| effective_creator_origin(rt, caller_realm))
-        .flatten();
+    let creator_origin = effective_creator_origin(rt, caller_realm);
     let creator_base_url = (is_blank
         && creator_origin.is_some()
         && matches!(base_url.scheme.as_str(), "http" | "https"))
     .then(|| base_url.clone());
+    let session_storage_snapshot = if allow_create
+        && popup_id.is_some()
+        && sandbox.is_none_or(|sb| sb.allow_same_origin)
+        && creator_origin.is_some()
+        && matches!(rt.base_url.scheme.as_str(), "http" | "https")
+    {
+        Some((rt.base_url.origin(), rt.snapshot_session_entries()))
+    } else {
+        None
+    };
+    let target_closable = if target.eq_ignore_ascii_case("_blank") {
+        true
+    } else {
+        rt.host_named_windows.get(target).copied().unwrap_or(true)
+    };
     rt.pending_open_tabs.push_back(crate::OpenTabRequest {
         url: resolved.clone(),
         initiator_url,
@@ -1085,6 +1103,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
         navigate_if_reused,
         creator_base_url,
         creator_origin,
+        session_storage_snapshot,
         seq: crate::popup::alloc_popup_seq(),
     });
     match popup_id {
@@ -1097,6 +1116,9 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                 caller_global,
                 caller_realm,
             );
+            if !target_closable {
+                rt.set_hidden(win, "@@opened_closable", JsVal::Bool(false));
+            }
             if !target.eq_ignore_ascii_case("_blank") {
                 rt.named_popups.insert(target.to_owned(), id);
             }
@@ -3541,7 +3563,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                         let host_known_target = is_named_iframe
                             && !has_noopener
                             && (rt.named_popups.contains_key(target)
-                                || rt.host_named_windows.contains(target));
+                                || rt.host_named_windows.contains_key(target));
                         let can_create = rt.fullscreen.transient()
                             && crate::realms::sandbox_allows_popup(rt, target_realm);
                         if (can_create || host_known_target)
@@ -3575,6 +3597,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                                 navigate_if_reused: true,
                                 creator_base_url: None,
                                 creator_origin: None,
+                                session_storage_snapshot: None,
                                 seq: crate::popup::alloc_popup_seq(),
                             });
                         }

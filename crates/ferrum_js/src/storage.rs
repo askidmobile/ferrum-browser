@@ -203,6 +203,9 @@ impl StorageNamespace {
     pub fn replace(&self, origin: &str, values: Data) {
         self.replace_encoded(origin, Self::encode_area(values))
     }
+    pub fn replace_encoded_entries(&self, origin: &str, entries: Vec<(String, String)>) {
+        self.replace_encoded(origin, entries.into_iter().collect());
+    }
     fn replace_encoded(&self, origin: &str, values: Data) {
         let area = self.area(origin);
         let mut store = area.bucket.lock().unwrap_or_else(|e| e.into_inner());
@@ -585,6 +588,23 @@ impl JsRuntime {
         state.session = tab.area(&key);
         state.local.subscribe(&state.inbox);
         state.session.subscribe(&state.inbox);
+    }
+
+    pub(crate) fn snapshot_session_entries(&self) -> Vec<(String, String)> {
+        if let Some(replica) = &self.web_storage.remote {
+            replica.poll(&self.web_storage);
+        }
+        let store = self
+            .web_storage
+            .session
+            .bucket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        store
+            .values
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 
     pub(crate) fn storage(&self, persistent: bool) -> impl Deref<Target = Data> + '_ {

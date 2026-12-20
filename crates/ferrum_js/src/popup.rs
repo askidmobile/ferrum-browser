@@ -127,6 +127,9 @@ pub struct OpenTabRequest {
     /// Creator document's serialized effective web origin inherited by an unsandboxed
     /// `about:blank` popup (including when opened from another inherited-origin blank document).
     pub creator_origin: Option<String>,
+    /// Independent snapshot of the calling origin's `sessionStorage` captured at
+    /// `window.open()` call time (`(storage_origin, encoded_entries)`) for non-`noopener` popups.
+    pub session_storage_snapshot: Option<(String, Vec<(String, String)>)>,
     /// Monotonic per-process sequence number shared with `PopupOp` to preserve exact
     /// JS call order when opens and closes/ops are drained in the same batch.
     pub seq: u64,
@@ -146,6 +149,7 @@ impl OpenTabRequest {
             navigate_if_reused: true,
             creator_base_url: None,
             creator_origin: None,
+            session_storage_snapshot: None,
             seq: 0,
         }
     }
@@ -170,6 +174,7 @@ wire_fields!(OpenTabRequest {
     navigate_if_reused,
     creator_base_url,
     creator_origin,
+    session_storage_snapshot,
     seq
 });
 

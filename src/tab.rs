@@ -526,7 +526,7 @@ pub(crate) struct TabPopupInit {
     pub opener: Option<(u32, u64, u64)>,
     pub window_name: Option<String>,
     pub sandbox: Option<ferrum_js::PopupSandbox>,
-    pub host_named_windows: Vec<String>,
+    pub host_named_windows: Vec<(String, bool)>,
     /// Creator document's effective base URL (including `<base href>` / `pushState`)
     /// inherited by an unsandboxed initial `about:blank` popup.
     pub creator_base_url: Option<Url>,
@@ -1026,10 +1026,17 @@ pub struct Tab {
     /// Additional `(caller_tab_id, caller_nav_gen, popup_id)` handle aliases
     /// bound when another tab reuses this browsing context via a named `window.open()`.
     pub(crate) popup_aliases: Vec<(u32, u64, u64)>,
+    /// Calling browsing context's effective origin per popup alias (for SOP location sync).
+    pub(crate) popup_alias_origins: HashMap<(u32, u64, u64), String>,
     /// `(opener_tab_id, opener_nav_gen)` for auxiliary tabs opened with a target
     /// browsing-context name (including `<a target="name">` without `noopener`),
     /// used to resolve subsequent named target navigations.
     pub(crate) named_opener: Option<(u32, u64)>,
+    /// Whether this top-level tab was created by page script (`window.open` / target link)
+    /// rather than directly by the browser UI (WHATWG HTML §7.2.3 script-closable).
+    pub(crate) opened_by_script: bool,
+    /// Last script-closability state synchronized to opener/alias handles.
+    pub(crate) last_reported_script_closable: Option<bool>,
     /// Stable browsing-context group ID inherited by opener/named-linked tabs so
     /// closing an intermediate opener never disconnects surviving tabs in the group.
     pub(crate) browsing_group_id: u64,
@@ -1042,10 +1049,10 @@ pub struct Tab {
     /// Serialized effective origin of the opening browsing context (used to enforce
     /// same-origin policy when reporting live popup URLs to the opener).
     pub(crate) opener_origin: Option<String>,
-    /// Live host-managed named windows reachable in this tab's browsing-context group.
-    pub(crate) host_named_windows: Vec<String>,
+    /// Live host-managed named windows `(name, script_closable)` reachable in this tab's group.
+    pub(crate) host_named_windows: Vec<(String, bool)>,
     /// Last `host_named_windows` snapshot and `nav_generation` sent to this tab / worker.
-    pub(crate) last_synced_host_names: Vec<String>,
+    pub(crate) last_synced_host_names: Vec<(String, bool)>,
     pub(crate) last_synced_host_gen: u64,
     /// Inherited sandbox restrictions active on this tab or host-managed iframe.
     pub(crate) popup_sandbox: Option<ferrum_js::PopupSandbox>,
@@ -1151,6 +1158,19 @@ impl Tab {
     /// for initializing a newly opened non-`noopener` popup browsing context.
     pub(crate) fn snapshot_session_storage(&self) -> ferrum_js::StorageNamespace {
         self.session_storage.deep_clone()
+    }
+
+    /// Returns whether this top-level tab is script-closable (WHATWG HTML §7.2.3):
+    /// true if created by script or if its session history has at most one entry.
+    pub(crate) fn is_script_closable(&self) -> bool {
+        if self.opened_by_script {
+            return true;
+        }
+        if self.worker.is_some() {
+            !self.can_go_back() && !self.can_go_forward()
+        } else {
+            self.history.len() <= 1
+        }
     }
 
     /// Returns whether this tab has committed its current document URL.
@@ -1340,7 +1360,10 @@ impl Tab {
             net_waker: None,
             opener: None,
             popup_aliases: Vec::new(),
+            popup_alias_origins: HashMap::new(),
             named_opener: None,
+            opened_by_script: false,
+            last_reported_script_closable: None,
             browsing_group_id: id as u64,
             window_name: None,
             last_reported_window_name: None,
@@ -1428,6 +1451,7 @@ impl Tab {
             navigate_if_reused: true,
             creator_base_url: None,
             creator_origin: None,
+            session_storage_snapshot: None,
             seq: ferrum_js::alloc_popup_seq(),
         }
     }
@@ -1621,7 +1645,39 @@ impl Tab {
         }
     }
 
-    fn set_host_named_windows_recursive(&mut self, names: &[String]) {
+    fn mark_popup_closable_recursive(&mut self, popup_id: u64, closable: bool) {
+        if let Some(js) = &mut self.js
+            && js.mark_popup_closable(popup_id, closable)
+        {
+            self.record_owned_popup(popup_id);
+        }
+        for child in self.frames.child_tabs_mut() {
+            if !child.frames.is_visual_mirror {
+                child.mark_popup_closable_recursive(popup_id, closable);
+            }
+        }
+    }
+
+    pub(crate) fn notify_popup_closable(
+        &mut self,
+        expected_nav_gen: u64,
+        popup_id: u64,
+        closable: bool,
+    ) {
+        if let Some(worker) = &self.worker {
+            worker.post(worker::Command::PopupClosable(
+                expected_nav_gen,
+                popup_id,
+                closable,
+            ));
+            return;
+        }
+        if self.nav_generation == expected_nav_gen {
+            self.mark_popup_closable_recursive(popup_id, closable);
+        }
+    }
+
+    fn set_host_named_windows_recursive(&mut self, names: &[(String, bool)]) {
         self.host_named_windows.clear();
         self.host_named_windows.extend(names.iter().cloned());
         if let Some(js) = &mut self.js {
@@ -1634,7 +1690,7 @@ impl Tab {
         }
     }
 
-    pub(crate) fn notify_host_named_windows(&mut self, names: Vec<String>) {
+    pub(crate) fn notify_host_named_windows(&mut self, names: Vec<(String, bool)>) {
         if let Some(worker) = &self.worker {
             worker.post(worker::Command::SyncNamedWindows(names));
             return;

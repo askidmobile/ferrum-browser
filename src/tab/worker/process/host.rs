@@ -1136,7 +1136,7 @@ fn run_document(
         matches!(resource.url.scheme.as_str(), "http" | "https" | "file").then_some(resource);
     let mut activated = session.user_activated;
     let mut opener_closed = false;
-    let mut latest_host_names: Option<Vec<String>> = None;
+    let mut latest_host_names: Option<Vec<(String, bool)>> = None;
     let shm_reg: Arc<Mutex<ShmRegistry>> = Arc::default();
     let mut host = Host {
         pipe: pipe.clone(),
