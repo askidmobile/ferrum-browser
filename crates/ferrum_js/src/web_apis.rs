@@ -1126,7 +1126,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
     } else {
         rt.host_named_windows.get(target).copied().unwrap_or(true)
     };
-    rt.pending_open_tabs.push_back(crate::OpenTabRequest {
+    let open = crate::OpenTabRequest {
         url: resolved.clone(),
         initiator_url,
         referrer_policy,
@@ -1139,7 +1139,8 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
         creator_origin,
         session_storage_snapshot,
         seq: crate::popup::alloc_popup_seq(),
-    });
+    };
+    rt.pending_open_tabs.push_back((open, false));
     match popup_id {
         None => Ok(JsVal::Null),
         Some(id) => {
@@ -3355,21 +3356,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         if rt.doc.shadow(nid).is_some() {
             return Err(throw_dom_exception(rt, 9, "NotSupportedError"));
         }
-        let mut pairs = Vec::new();
-        let cloned = rt.doc.clone_node_with_pairs(nid, deep, &mut pairs);
-        for (src_id, dst_id) in pairs {
-            if is_script_element(rt, dst_id) {
-                if rt.created_scripts.contains(&src_id) {
-                    rt.created_scripts.insert(dst_id);
-                }
-                if is_html_script(rt, dst_id)
-                    && (rt.force_async_scripts.contains(&src_id)
-                        || rt.doc.get_attribute(dst_id, "async").is_none())
-                {
-                    rt.force_async_scripts.insert(dst_id);
-                }
-            }
-        }
+        let cloned = clone_with_script_state(rt, nid, deep);
         let owner = rt.doc.nodes[cloned.0].owner_doc;
         if owner == rt.doc.root() {
             rt.with_realm(0, |rt| crate::components::upgrade_tree(rt, cloned));
@@ -3552,8 +3539,15 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                         }
                     })
             };
+            // HTML "Following hyperlinks" allows a detached HTML <a> to
+            // navigate. The owning document must still be active after
+            // dispatch, since a click handler can detach an entire frame.
             if let Some((aid, url)) = anchor
-                && rt.doc.composed_root(aid) == owner_doc
+                && (owner_doc == rt.doc.root()
+                    || rt.realms.active_realm_for_doc(owner_doc) == Some(target_realm))
+                && (rt.doc.as_element(aid).is_some_and(|el| {
+                    el.namespace_uri.as_deref() == Some(ferrum_html::dom::HTML_NAMESPACE_URI)
+                }) || rt.doc.composed_root(aid) == owner_doc)
             {
                 let target = rt.doc.get_attribute(aid, "target").unwrap_or_default();
                 let target = target.trim();
@@ -3661,7 +3655,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                             } else {
                                 None
                             };
-                            rt.pending_open_tabs.push_back(crate::OpenTabRequest {
+                            let open = crate::OpenTabRequest {
                                 url: resolved,
                                 initiator_url,
                                 referrer_policy: ref_pol,
@@ -3674,7 +3668,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                                 creator_origin,
                                 session_storage_snapshot,
                                 seq: crate::popup::alloc_popup_seq(),
-                            });
+                            };
+                            let focus = can_create && target.eq_ignore_ascii_case("_blank");
+                            rt.pending_open_tabs.push_back((open, focus));
                         }
                     } else if target_realm == 0 {
                         if rt.frames.depth > 0
@@ -5846,13 +5842,57 @@ fn is_html_script(rt: &JsRuntime, nid: NodeId) -> bool {
 }
 
 fn is_script_element(rt: &JsRuntime, nid: NodeId) -> bool {
-    rt.doc.as_element(nid).is_some_and(|el| {
-        el.local_name() == "script"
-            && matches!(
-                el.namespace_uri.as_deref(),
-                Some("http://www.w3.org/1999/xhtml" | "http://www.w3.org/2000/svg")
-            )
-    })
+    rt.doc.as_element(nid).is_some_and(is_script_tag)
+}
+
+/// Both cloneNode and importNode copy the script's "already started" state.
+/// Use the actual clone pairs: ordinary descendants omit template contents.
+pub(crate) fn clone_with_script_state(rt: &mut JsRuntime, source: NodeId, deep: bool) -> NodeId {
+    let mut pairs = Vec::new();
+    let cloned = rt.doc.clone_node_with_pairs(source, deep, &mut pairs);
+    for (src, dst) in pairs {
+        if !is_script_element(rt, dst) {
+            continue;
+        }
+        if rt.created_scripts.contains(&src) {
+            rt.created_scripts.insert(dst);
+        }
+        if is_html_script(rt, dst)
+            && (rt.force_async_scripts.contains(&src) || rt.doc.get_attribute(dst, "async").is_none())
+        {
+            rt.force_async_scripts.insert(dst);
+        }
+    }
+    cloned
+}
+
+fn is_script_tag(el: &ferrum_html::ElementData) -> bool {
+    el.local_name() == "script"
+        && matches!(
+            el.namespace_uri.as_deref(),
+            Some("http://www.w3.org/1999/xhtml" | "http://www.w3.org/2000/svg")
+        )
+}
+
+/// Scripts in a document parser's template contents have not started.
+/// Register them before any page script can clone or move the fragment.
+/// Fragment parsing for innerHTML does not use this path.
+pub fn parsed_template_scripts(doc: &ferrum_html::Document, template: NodeId) -> Vec<NodeId> {
+    let mut scripts = Vec::new();
+    let mut templates = vec![template];
+    while let Some(host) = templates.pop() {
+        if let Some(content) = doc.template_contents(host) {
+            for id in doc.descendant_ids(content) {
+                let Some(el) = doc.as_element(id) else { continue };
+                if is_script_tag(el) {
+                    scripts.push(id);
+                } else if el.tag_name == "template" {
+                    templates.push(id);
+                }
+            }
+        }
+    }
+    scripts
 }
 
 fn script_is_async(rt: &JsRuntime, nid: NodeId) -> bool {

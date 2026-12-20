@@ -4359,7 +4359,7 @@ pub(crate) fn run_parsed_subdoc_scripts(
         .filter(|&id| {
             rt.doc.as_element(id).is_some_and(|el| {
                 el.namespace == ferrum_html::Namespace::Html
-                    && matches!(el.tag_name.as_str(), "script" | "link" | "style")
+                    && matches!(el.tag_name.as_str(), "script" | "link" | "style" | "template")
             }) && !rt.doc.ancestors(id).iter().any(|&a| {
                 rt.doc
                     .as_element(a)
@@ -4367,6 +4367,12 @@ pub(crate) fn run_parsed_subdoc_scripts(
             })
         })
         .collect();
+    // A parser script may use a template that follows it in this tree.
+    for &id in &nodes {
+        if rt.doc.template_contents(id).is_some() {
+            rt.created_scripts.extend(crate::web_apis::parsed_template_scripts(&rt.doc, id));
+        }
+    }
     for sid in nodes {
         let tag = rt.doc.as_element(sid).map(|el| el.tag_name.clone());
         match tag.as_deref() {

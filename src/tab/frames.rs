@@ -4539,7 +4539,7 @@ impl Tab {
                             }
                         }
                         if matches!(tab_action, TabAction::None)
-                            && let Some(mut open_req) = js.pending_open_tabs.pop_front()
+                            && let Some((mut open_req, _)) = js.pending_open_tabs.pop_front()
                             && (matches!(open_req.url.scheme.as_str(), "http" | "https")
                                 || (open_req.url.scheme == "about"
                                     && open_req.url.opaque.as_deref() == Some("blank")))

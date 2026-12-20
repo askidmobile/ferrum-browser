@@ -207,6 +207,48 @@ fn script_lifecycle_dynamic_script_and_inert_markup() {
     );
 }
 #[test]
+fn parsed_template_scripts_start_on_connection_and_keep_csp_and_clone_state() {
+    let mut page = Page::new(
+        r#"<!doctype html><meta http-equiv="Content-Security-Policy" content="script-src 'nonce-ok'">
+        <body><script nonce="ok">var log = [];</script>
+        <template id="cards"><section>
+            <script nonce="ok">log.push('first')</script>
+            <script>log.push('blocked')</script>
+            <template><script nonce="ok">log.push('nested')</script></template>
+            <script nonce="ok">log.push('second')</script>
+        </section></template>"#,
+    );
+    assert_eq!(page.eval("log.join()"), "");
+    assert_eq!(
+        page.eval(
+            r#"const cards = document.getElementById('cards').content;
+               const panel = document.createElement('div');
+               panel.appendChild(cards.cloneNode(true));
+               log.join()"#,
+        ),
+        ""
+    );
+    assert_eq!(
+        page.eval("document.body.appendChild(panel); log.join()"),
+        "first,second"
+    );
+    assert_eq!(
+        page.eval(
+            r#"panel.remove();
+               document.body.appendChild(panel);
+               document.body.appendChild(panel.cloneNode(true));
+               const copy = document.importNode(panel.querySelector('template'), true);
+               document.body.appendChild(copy.content);
+               document.body.appendChild(panel.querySelector('template').content);
+               document.body.appendChild(cards);
+               log.join()"#,
+        ),
+        "first,second,nested,nested,first,second"
+    );
+}
+
+
+#[test]
 fn keyboard_defaults_are_cancellable_and_spaces_do_not_scroll() {
     let mut p = Page::new(
         r#"<!doctype html><form action="https://example.test/search"><textarea role="combobox" id="q" name="q" autofocus></textarea></form>
@@ -4787,6 +4829,45 @@ fn pseudo_element_stretched_link_and_target_blank_open_product_card_in_new_tab()
         p.app.cur_tab().url.to_string(),
         "https://shop.example/product/42"
     );
+}
+
+#[test]
+fn canceled_card_click_can_open_a_detached_html_anchor_once() {
+    let mut p = Page::new(
+        r#"<!doctype html><base href="https://shop.example/catalog/">
+        <a id="card" style="display:block;width:160px;height:120px"
+           href="fallback" target="_blank"><div id="photo" style="height:100%"></div></a>
+        <script>
+            function openProduct(doc, path, cancel) {
+                const link = doc.createElement('a');
+                link.href = path;
+                link.target = '_blank';
+                link.rel = 'noopener';
+                if (cancel) link.addEventListener('click', e => e.preventDefault());
+                link.click();
+            }
+            openProduct(document, 'unsolicited', false);
+            document.getElementById('card').addEventListener('click', e => {
+                e.preventDefault();
+                setTimeout(() => {
+                    openProduct(document.implementation.createHTMLDocument(''), 'https://shop.example/inactive', false);
+                    openProduct(document, 'canceled', true);
+                    openProduct(document, 'product', false);
+                    openProduct(document, 'duplicate', false);
+                }, 0);
+            });
+        </script>"#,
+    );
+    assert_eq!(p.app.tabs.len(), 1);
+    click_node(&mut p, "photo");
+    let start = Instant::now();
+    while p.app.tabs.len() == 1 && start.elapsed() < Duration::from_secs(1) {
+        p.frame();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.active_tab, 1);
+    assert_eq!(p.app.cur_tab().url.to_string(), "https://shop.example/catalog/product");
 }
 
 #[test]

@@ -1622,7 +1622,7 @@ impl Tab {
                 64,
             );
         }
-        for mut req in raw_opens {
+        for (mut req, focus) in raw_opens {
             if !allows_popup {
                 if req.window_name.is_none() {
                     continue;
@@ -1641,7 +1641,7 @@ impl Tab {
                     self.record_owned_popup(pid);
                 }
                 self.pending_open_tabs
-                    .push_back((issuing_gen, req, focus_new_tabs));
+                    .push_back((issuing_gen, req, focus_new_tabs || focus));
             }
         }
     }
@@ -3669,6 +3669,9 @@ impl Tab {
                         }
                     }
                 }
+                "template" => {
+                    unstarted_scripts.extend(ferrum_js::web_apis::parsed_template_scripts(&doc, nid));
+                }
                 "script" if matches!(
                     el.namespace_uri.as_deref(),
                     Some("http://www.w3.org/1999/xhtml" | "http://www.w3.org/2000/svg")
@@ -5559,11 +5562,13 @@ impl Tab {
             action = TabAction::TitleOrUrlChanged;
         }
 
+        // The tick action opens in the background. Keep foreground links
+        // in the queue so opened_by_page preserves their focus request.
         if matches!(action, TabAction::None)
             && self
                 .pending_open_tabs
                 .front()
-                .is_some_and(|(gen_id, _, _)| *gen_id == self.nav_generation)
+                .is_some_and(|(gen_id, _, focus)| *gen_id == self.nav_generation && !focus)
             && let Some((_, open_req, _)) = self.pending_open_tabs.pop_front()
         {
             action = TabAction::OpenNewTab(open_req);

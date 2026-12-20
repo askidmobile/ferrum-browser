@@ -324,7 +324,9 @@ pub struct JsRuntime {
     pub pending_navigation_creator_origin: Option<String>,
     pub pending_navigation_explicit_blank: bool,
     pub pending_form: Option<ferrum_net::HttpRequest>,
-    pub pending_open_tabs: VecDeque<crate::OpenTabRequest>,
+    /// Request and whether an activated link should focus its new tab
+    /// even when queued by a later task rather than the input handler.
+    pub pending_open_tabs: VecDeque<(crate::OpenTabRequest, bool)>,
     pub pending_popup_ops: VecDeque<(u64, crate::PopupOp)>,
     pub popup_sandbox: Option<crate::PopupSandbox>,
     pub(crate) popup_handles: HashMap<u64, ObjId>,
