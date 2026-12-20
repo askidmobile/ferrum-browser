@@ -373,6 +373,55 @@ fn coalesce_row_spans(mut spans: Vec<(u32, u32)>, max_h: u32) -> Vec<(u32, u32)>
     out
 }
 
+/// Transforms accumulated viewport-local dirty row spans `prev_spans` through a subsequent
+/// incremental scroll shift `cur_sh` (whose `rect` is in window coordinates) and appends
+/// `next_spans`:
+/// - The portion of each prior span overlapping `[sh_y0, sh_y1)` shifts by `-cur_sh.dy`,
+///   clamped to `[sh_y0, sh_y1]` (`dy > 0` moves scrollable pixels UP).
+/// - Any stationary pixels outside `cur_sh.rect` (pinned `position: fixed` topbars, footers,
+///   left/right sidebars, or area outside an inner scrollport) remain at their unshifted rows
+///   so GPU `CopySubresourceRegion` + `UpdateSubresource` never drops fixed-bar damage.
+fn shift_dirty_spans_for_scroll(
+    prev_spans: &[(u32, u32)],
+    next_spans: &[(u32, u32)],
+    cur_sh: ferrum_platform::GpuScrollShift,
+    vp_x: u32,
+    vp_y: u32,
+    vp_w: u32,
+    vp_h: u32,
+) -> Vec<(u32, u32)> {
+    let sh_y0 = cur_sh.rect.y.saturating_sub(vp_y).min(vp_h);
+    let sh_y1 = sh_y0.saturating_add(cur_sh.rect.height).min(vp_h);
+    let full_w = cur_sh.rect.x == vp_x && cur_sh.rect.width == vp_w;
+    let mut out = Vec::with_capacity(prev_spans.len() * 2 + next_spans.len());
+    for &(r0, r1) in prev_spans {
+        if r1 <= r0 {
+            continue;
+        }
+        let ir0 = r0.max(sh_y0);
+        let ir1 = r1.min(sh_y1);
+        if ir1 > ir0 {
+            let nr0 = (ir0 as i32 - cur_sh.dy).clamp(sh_y0 as i32, sh_y1 as i32) as u32;
+            let nr1 = (ir1 as i32 - cur_sh.dy).clamp(sh_y0 as i32, sh_y1 as i32) as u32;
+            if nr1 > nr0 {
+                out.push((nr0, nr1));
+            }
+        }
+        if !full_w {
+            out.push((r0, r1));
+        } else {
+            if r0 < sh_y0 {
+                out.push((r0, r1.min(sh_y0)));
+            }
+            if r1 > sh_y1 {
+                out.push((r0.max(sh_y1), r1));
+            }
+        }
+    }
+    out.extend_from_slice(next_spans);
+    coalesce_row_spans(out, vp_h)
+}
+
 #[derive(Clone)]
 enum VideoPlanes {
     Owned(ferrum_platform::Nv12Frame),
@@ -1331,28 +1380,40 @@ impl Client {
                             (_, None) => {
                                 combined_spans.extend_from_slice(&d.dirty_spans);
                             }
+                            (None, Some(cur_sh))
+                                if cur_sh.dy.unsigned_abs() < cur_sh.rect.height =>
+                            {
+                                combined_spans = shift_dirty_spans_for_scroll(
+                                    &combined_spans,
+                                    &d.dirty_spans,
+                                    cur_sh,
+                                    vp_x,
+                                    vp_y,
+                                    vp_w,
+                                    vp_h,
+                                );
+                                combined_shift = Some(cur_sh);
+                            }
                             (Some(prev_sh), Some(cur_sh))
                                 if prev_sh.rect == cur_sh.rect
                                     && (prev_sh.dy + cur_sh.dy).unsigned_abs()
                                         < prev_sh.rect.height =>
                             {
-                                // Shift prior dirty spans by `-cur_sh.dy` (`dy > 0` moves content UP).
-                                let mut shifted_prev = Vec::with_capacity(
-                                    combined_spans.len() + d.dirty_spans.len(),
+                                combined_spans = shift_dirty_spans_for_scroll(
+                                    &combined_spans,
+                                    &d.dirty_spans,
+                                    cur_sh,
+                                    vp_x,
+                                    vp_y,
+                                    vp_w,
+                                    vp_h,
                                 );
-                                for (r0, r1) in combined_spans.drain(..) {
-                                    let nr0 = (r0 as i32 - cur_sh.dy).clamp(0, vp_h as i32) as u32;
-                                    let nr1 = (r1 as i32 - cur_sh.dy).clamp(0, vp_h as i32) as u32;
-                                    if nr1 > nr0 {
-                                        shifted_prev.push((nr0, nr1));
-                                    }
-                                }
-                                shifted_prev.extend_from_slice(&d.dirty_spans);
-                                combined_spans = shifted_prev;
-                                combined_shift = Some(ferrum_platform::GpuScrollShift {
-                                    rect: prev_sh.rect,
-                                    dy: prev_sh.dy + cur_sh.dy,
-                                });
+                                let next_dy = prev_sh.dy + cur_sh.dy;
+                                combined_shift =
+                                    (next_dy != 0).then_some(ferrum_platform::GpuScrollShift {
+                                        rect: prev_sh.rect,
+                                        dy: next_dy,
+                                    });
                             }
                             _ => {
                                 collapse_full_upload = true;
@@ -3386,5 +3447,266 @@ mod frame_present_tests {
         assert_eq!(tab.time_until_tick(Instant::now()), None);
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn paint_viewport_damage_coalesces_partial_deltas_preserving_stationary_fixed_bars() {
+        use ferrum_platform::{GpuScrollShift, PixelBox, PlatformWindow, WindowConfig};
+
+        let (win_w, win_h) = (320u32, 260u32);
+        let vp = Rect {
+            x: 0.0,
+            y: 40.0,
+            width: 300.0,
+            height: 220.0,
+        };
+        let (vp_w, vp_h) = (300u32, 220u32);
+
+        let make_partial_delta = |seq: u64,
+                                  base_seq: u64,
+                                  scroll_shift: Option<GpuScrollShift>,
+                                  spans: &[(u32, u32)],
+                                  paint_row: &dyn Fn(u32, u32) -> u32|
+         -> Frame {
+            // Fill non-dirty rows with sentinel poison bytes to guarantee `apply_incremental`
+            // and `present_damage` never read outside `dirty_spans`!
+            let mut buf = vec![0xDEAD_BEEFu32; (vp_w * vp_h) as usize];
+            let mut dy0 = vp_h;
+            let mut dy1 = 0u32;
+            for &(r0, r1) in spans {
+                dy0 = dy0.min(r0);
+                dy1 = dy1.max(r1);
+                for r in r0..r1 {
+                    for x in 0..vp_w {
+                        buf[(r * vp_w + x) as usize] = paint_row(x, r);
+                    }
+                }
+            }
+            Frame {
+                pixels: FramePixels::Owned(buf),
+                w: vp_w,
+                h: vp_h,
+                seq,
+                base_seq,
+                partial_only: true,
+                scroll_shift,
+                dirty_spans: spans.to_vec(),
+                dirty_y0: dy0.min(dy1),
+                dirty_y1: dy1,
+            }
+        };
+
+        let mut storage = BrowserStorage::in_memory();
+        let mut tab = Tab::desktop(
+            1,
+            Url::parse("about:blank").unwrap(),
+            HttpClient::new(),
+            &mut storage,
+            vp_w as f32,
+            vp_h as f32,
+            false,
+            Arc::default(),
+        );
+        let mut fonts = FontSystem::new();
+
+        // --- Sub-case A: `!full_w` (fixed topbar `0..36` + fixed left sidebar `x: 0..64, y: 36..220`) ---
+        // Coalesces 3 `partial_only` deltas in one UI present:
+        //   Delta 1 (`1 -> 2`): no scroll, mutates fixed topbar (`6..18`), fixed left sidebar (`80..100`),
+        //                       and scrollable content (`130..146`).
+        //   Delta 2 (`2 -> 3`): scrolls `x: 64..300, y: 36..220` down by `+24 px` + mutates topbar (`20..30`)
+        //                       + newly exposed bottom strip (`196..220`).
+        //   Delta 3 (`3 -> 4`): scrolls `x: 64..300, y: 36..220` down by `+16 px`
+        //                       + newly exposed bottom strip (`204..220`).
+        let mut dst = Painter::new(win_w, win_h);
+        for y in 0..win_h {
+            for x in 0..win_w {
+                dst.pixels[(y * win_w + x) as usize] = 0xFF10_0000 | (y << 8) | x;
+            }
+        }
+        let mut win = PlatformWindow::new_headless(WindowConfig {
+            width: win_w,
+            height: win_h,
+            ..Default::default()
+        });
+        win.present(&dst.pixels, win_w, win_h);
+
+        let sub_rect_sidebar = PixelBox {
+            x: 64,
+            y: 36,
+            width: vp_w - 64,
+            height: vp_h - 36,
+        };
+        // Snapshot the post-Delta-0 viewport so Delta 1/2/3 row generators keep untouched columns exact.
+        let base_vp_px = |x: u32, r: u32| -> u32 { 0xFF10_0000 | ((r + 40) << 8) | x };
+        let d1 = make_partial_delta(
+            2,
+            1,
+            None,
+            &[(6, 18), (80, 100), (130, 146)],
+            &|x, r| {
+                if r < 18 {
+                    0xFFA1_0000 | (r << 8) | x
+                } else if r < 100 {
+                    if x < 64 {
+                        0xFFB2_0000 | (r << 8) | x
+                    } else {
+                        base_vp_px(x, r)
+                    }
+                } else if x >= 64 {
+                    0xFFC3_0000 | (r << 8) | x
+                } else {
+                    base_vp_px(x, r)
+                }
+            },
+        );
+        let d2 = make_partial_delta(
+            3,
+            2,
+            Some(GpuScrollShift {
+                rect: sub_rect_sidebar,
+                dy: 24,
+            }),
+            &[(20, 30), (196, 220)],
+            &|x, r| {
+                if r < 30 {
+                    0xFFD4_0000 | (r << 8) | x
+                } else if x < 64 {
+                    base_vp_px(x, r)
+                } else {
+                    0xFFE5_0000 | (r << 8) | x
+                }
+            },
+        );
+        let d3 = make_partial_delta(
+            4,
+            3,
+            Some(GpuScrollShift {
+                rect: sub_rect_sidebar,
+                dy: 16,
+            }),
+            &[(204, 220)],
+            &|x, r| {
+                if x < 64 {
+                    base_vp_px(x, r)
+                } else {
+                    0xFFF6_0000 | (r << 8) | x
+                }
+            },
+        );
+
+        {
+            let client = tab.worker.as_mut().expect("worker client");
+            client.frame = None;
+            client.pending_deltas.clear();
+            client.committed_seq = Some(1);
+            client.pending_deltas.push_back(d1);
+            client.pending_deltas.push_back(d2);
+            client.pending_deltas.push_back(d3);
+
+            let res = client.paint_viewport_damage(
+                &mut dst,
+                &mut fonts,
+                vp,
+                false,
+                true,
+                false,
+                crate::i18n::Language::En,
+                Some(1),
+            );
+            assert_eq!(res.new_seq, Some(4));
+            assert_eq!(
+                res.gpu_shift,
+                Some(GpuScrollShift {
+                    rect: PixelBox {
+                        x: 64,
+                        y: 40 + 36,
+                        width: vp_w - 64,
+                        height: vp_h - 36,
+                    },
+                    dy: 40,
+                }),
+                "coalesced partial deltas must preserve combined GpuScrollShift without full-upload fallback"
+            );
+            win.present_damage(&dst.pixels, win_w, win_h, res.gpu_shift, &res.dirty_boxes, None);
+        }
+        let PlatformWindow::Headless(hw) = &win else {
+            panic!("expected HeadlessWindow");
+        };
+        assert_eq!(
+            hw.framebuffer, dst.pixels,
+            "!full_w (fixed topbar + left sidebar) multi-delta coalescing must keep GPU backbuffer 100% identical to CPU painter"
+        );
+
+        // --- Sub-case B: `full_w` (fixed topbar `0..32` + fixed footer `192..220`, scrollable `32..192`) ---
+        // Delta 1 (`4 -> 5`): scrolls `+28 px` AND mutates fixed topbar (`4..16`), boundary-straddling
+        //                     rows (`26..44`), scrollable content (`110..124`), and fixed footer (`198..214`).
+        // Delta 2 (`5 -> 6`): scrolls `+20 px` + newly exposed strip (`172..192`).
+        let sub_rect_full_w = PixelBox {
+            x: 0,
+            y: 32,
+            width: vp_w,
+            height: 160,
+        };
+        let b1 = make_partial_delta(
+            5,
+            4,
+            Some(GpuScrollShift {
+                rect: sub_rect_full_w,
+                dy: 28,
+            }),
+            &[(4, 16), (26, 44), (110, 124), (164, 192), (198, 214)],
+            &|x, r| 0xFF55_0000 | (r << 8) | x,
+        );
+        let b2 = make_partial_delta(
+            6,
+            5,
+            Some(GpuScrollShift {
+                rect: sub_rect_full_w,
+                dy: 20,
+            }),
+            &[(172, 192)],
+            &|x, r| 0xFF77_0000 | (r << 8) | x,
+        );
+        {
+            let client = tab.worker.as_mut().expect("worker client");
+            client.pending_deltas.push_back(b1);
+            client.pending_deltas.push_back(b2);
+            let res = client.paint_viewport_damage(
+                &mut dst,
+                &mut fonts,
+                vp,
+                false,
+                true,
+                false,
+                crate::i18n::Language::En,
+                Some(4),
+            );
+            assert_eq!(res.new_seq, Some(6));
+            assert_eq!(
+                res.gpu_shift,
+                Some(GpuScrollShift {
+                    rect: PixelBox {
+                        x: 0,
+                        y: 40 + 32,
+                        width: vp_w,
+                        height: 160,
+                    },
+                    dy: 48,
+                })
+            );
+            let uploaded_rows: u32 = res.dirty_boxes.iter().map(|b| b.height).sum();
+            assert!(
+                uploaded_rows < vp_h,
+                "full_w coalescing must upload only dirty+stationary spans ({uploaded_rows} < {vp_h})"
+            );
+            win.present_damage(&dst.pixels, win_w, win_h, res.gpu_shift, &res.dirty_boxes, None);
+        }
+        let PlatformWindow::Headless(hw) = &win else {
+            panic!("expected HeadlessWindow");
+        };
+        assert_eq!(
+            hw.framebuffer, dst.pixels,
+            "full_w (fixed topbar + footer) multi-delta coalescing must keep GPU backbuffer 100% identical to CPU painter"
+        );
     }
 }

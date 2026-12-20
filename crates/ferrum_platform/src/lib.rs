@@ -90,7 +90,7 @@ pub fn screen_metrics() -> Option<(f64, f64, f64, f64)> {
     { None }
 }
 
-/// Active monitor vertical refresh rate in Hz (clamped to `30..=240`, default `60`).
+/// Active monitor vertical refresh rate in Hz (clamped to `30..=360`, default `60`).
 #[inline]
 pub fn display_refresh_hz() -> u32 {
     #[cfg(windows)]
@@ -106,7 +106,7 @@ pub fn display_refresh_hz() -> u32 {
 /// Target active frame interval matching the monitor refresh rate (`1 / display_refresh_hz()`).
 #[inline]
 pub fn frame_interval() -> std::time::Duration {
-    let hz = display_refresh_hz().clamp(30, 240) as u64;
+    let hz = display_refresh_hz().clamp(30, 360) as u64;
     std::time::Duration::from_nanos(1_000_000_000 / hz)
 }
 
