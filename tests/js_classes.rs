@@ -505,6 +505,32 @@ fn getter_setter_decorators_accept_only_their_own_access_operation() {
 }
 
 #[test]
+fn decorator_access_requires_an_object_even_for_a_public_property() {
+    // TC39 CreateDecoratorAccessObject checks the receiver before it
+    // selects an ordinary property key or a private name.
+    let mut rt = runtime();
+    assert_eq!(
+        run(&mut rt, r#"
+            let access;
+            function capture(_, c) { access = c.access; }
+            class C { @capture length; }
+            let rejected = 0;
+            for (const fn of [access.get, access.set, access.has]) {
+                for (const value of ["abc", 1, null, undefined]) {
+                    try { fn(value, 5) } catch(e) {
+                        if (e instanceof TypeError) rejected++;
+                    }
+                }
+            }
+            const obj = {};
+            access.set(obj, 7);
+            [access.get(new String("abc")), access.has(obj), access.get(obj), rejected].join()
+        "#),
+        "3,true,7,12"
+    );
+}
+
+#[test]
 fn invalid_decorators_fail_early_and_initializer_capability_expires() {
     for source in [
         "@d let x", "@d class {}", "@d function f(){}", "@d()() class C{}",
