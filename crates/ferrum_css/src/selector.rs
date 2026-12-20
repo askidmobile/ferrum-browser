@@ -36,6 +36,7 @@ pub enum PseudoElement {
     Before,
     After,
     Placeholder,
+    WebkitScrollbar,
     FirstLetter,
     FirstLine,
 }
@@ -405,6 +406,11 @@ fn parse_compound(
                     i = next;
                     continue;
                 }
+                if double_colon && lname == "-webkit-scrollbar" && next == s.len() && pseudo_el.is_none() {
+                    pseudo_el = Some(PseudoElement::WebkitScrollbar);
+                    i = next;
+                    continue;
+                }
                 if lname == "before" {
                     pseudo_el = Some(PseudoElement::Before);
                     i = next;
@@ -438,7 +444,7 @@ fn parse_compound(
                     continue;
                 }
                 if double_colon {
-                    // Unsupported pseudo-element (e.g. `::-webkit-scrollbar`) -> guarantee non-match
+                    // Unsupported pseudo-elements must not match the originating element.
                     comp.pseudos.push(PseudoClass::Unknown(lname));
                     if next < bytes.len() && bytes[next] == b'(' {
                         let (_, after_paren) = read_balanced_parens(s, next)?;
