@@ -77,6 +77,11 @@ const APP_ICON_VERSION: DWORD = 0x0003_0000;
 /// Фирменная иконка Ferrum Browser, вшитая в exe (10 кадров PNG в ICO).
 const APP_ICON_ICO: &[u8] = include_bytes!("../../../assets/brand/ferrum.ico");
 const WM_NCMOUSEMOVE: UINT = 0x00A0;
+const WM_NCLBUTTONDOWN: UINT = 0x00A1;
+const WM_CANCELMODE: UINT = 0x001F;
+const WM_CAPTURECHANGED: UINT = 0x0215;
+const MIN_CLIENT_W: i32 = 480;
+const MIN_CLIENT_H: i32 = 360;
 const WM_KEYDOWN: UINT = 0x0100;
 const WM_KEYUP: UINT = 0x0101;
 const WM_CHAR: UINT = 0x0102;
@@ -405,6 +410,8 @@ unsafe extern "system" {
     fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
     fn TrackMouseEvent(tracking: *mut TrackMouse) -> BOOL;
     fn SetCapture(hWnd: HWND) -> HWND;
+    fn GetCapture() -> HWND;
+    fn ClientToScreen(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
     fn ReleaseCapture() -> BOOL;
     fn GetKeyState(nVirtKey: i32) -> i16;
     fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
@@ -942,6 +949,43 @@ impl Drop for DibBackbuffer {
     }
 }
 
+// DefWindowProc runs a nested sizing loop on a border press. While it owns
+// the thread the browser cannot consume WM_SIZE or present newly laid out
+// frames. Capture only pointer drags on the custom frame's eight handles.
+#[derive(Clone, Copy)]
+struct ResizeDrag {
+    edge: isize,
+    origin: POINT,
+    initial: RECT,
+}
+
+impl ResizeDrag {
+    fn bounds(self, screen: POINT) -> RECT {
+        let mut rect = self.initial;
+        let dx = screen.x - self.origin.x;
+        let dy = screen.y - self.origin.y;
+        match self.edge {
+            HTLEFT | HTTOPLEFT | HTBOTTOMLEFT => {
+                rect.left = (rect.left + dx).min(rect.right - MIN_CLIENT_W);
+            }
+            HTRIGHT | HTTOPRIGHT | HTBOTTOMRIGHT => {
+                rect.right = (rect.right + dx).max(rect.left + MIN_CLIENT_W);
+            }
+            _ => {}
+        }
+        match self.edge {
+            HTTOP | HTTOPLEFT | HTTOPRIGHT => {
+                rect.top = (rect.top + dy).min(rect.bottom - MIN_CLIENT_H);
+            }
+            HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT => {
+                rect.bottom = (rect.bottom + dy).max(rect.top + MIN_CLIENT_H);
+            }
+            _ => {}
+        }
+        rect
+    }
+}
+
 struct Win32State {
     width: u32,
     height: u32,
@@ -955,6 +999,8 @@ struct Win32State {
     high_surrogate: Option<u16>,
     mouse_buttons_down: u8,
     tracking_leave: bool,
+    resize_drag: Option<ResizeDrag>,
+    pending_bounds: Option<RECT>,
     /// Draggable custom titlebar strip `(x0, x1, height)` in client pixels (empty space in tab bar).
     caption_drag: (f32, f32, f32),
     fullscreen: bool,
@@ -1010,8 +1056,8 @@ impl Win32Window {
                 let _ = RegisterClassExW(&wc);
             });
 
-            let init_w = config.width.max(480) as i32;
-            let init_h = config.height.max(360) as i32;
+            let init_w = config.width.max(MIN_CLIENT_W as u32) as i32;
+            let init_h = config.height.max(MIN_CLIENT_H as u32) as i32;
             let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 
             let title_w = to_wide_null(&config.title);
@@ -1080,6 +1126,8 @@ impl Win32Window {
                 high_surrogate: None,
                 mouse_buttons_down: 0,
                 tracking_leave: false,
+                resize_drag: None,
+                pending_bounds: None,
                 fullscreen: false,
                 minimized: false,
                 caption_drag: (0.0, (width as f32 - 140.0).max(0.0), 38.0),
@@ -1098,6 +1146,16 @@ impl Win32Window {
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 let _ = TranslateMessage(&msg);
                 let _ = DispatchMessageW(&msg);
+            }
+            // One resize per pump, using the latest screen position. Apply
+            // outside wnd_proc: SetWindowPos synchronously sends WM_SIZE.
+            if let Some(r) = self.state.pending_bounds.take()
+                && !self.state.fullscreen && !self.state.minimized && IsZoomed(self.hwnd) == 0
+            {
+                let _ = SetWindowPos(
+                    self.hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
         }
         std::mem::take(&mut self.state.events)
@@ -1335,7 +1393,9 @@ impl Win32Window {
     pub fn set_cursor(&mut self, cursor: CursorIcon) {
         if self.state.cursor != cursor {
             self.state.cursor = cursor;
-            apply_cursor(cursor);
+            if self.state.resize_drag.is_none() {
+                apply_cursor(cursor);
+            }
         }
     }
 
@@ -1540,8 +1600,8 @@ unsafe extern "system" fn wnd_proc(
 
     if msg == WM_GETMINMAXINFO && lparam != 0 {
         let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
-        mmi.ptMinTrackSize.x = 480;
-        mmi.ptMinTrackSize.y = 360;
+        mmi.ptMinTrackSize.x = MIN_CLIENT_W;
+        mmi.ptMinTrackSize.y = MIN_CLIENT_H;
         let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         if !mon.is_null() {
             let mut mi = MONITORINFO {
@@ -1566,6 +1626,60 @@ unsafe extern "system" fn wnd_proc(
     let state = unsafe { &mut *state_ptr };
 
     match msg {
+        WM_NCLBUTTONDOWN
+            if (HTLEFT..=HTBOTTOMRIGHT).contains(&(wparam as isize))
+                && !state.fullscreen && !state.minimized && state.mouse_buttons_down == 0
+                && unsafe { IsZoomed(hwnd) } == 0 =>
+        {
+            let mut initial = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut initial) } == 0 {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            let (x, y) = lparam_coords(lparam);
+            state.resize_drag = Some(ResizeDrag {
+                edge: wparam as isize,
+                origin: POINT { x: x as i32, y: y as i32 },
+                initial,
+            });
+            unsafe { SetCapture(hwnd) };
+            if unsafe { GetCapture() } != hwnd {
+                unsafe { (*state_ptr).resize_drag = None };
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            0
+        }
+        WM_MOUSEMOVE | WM_LBUTTONUP if state.resize_drag.is_some() => {
+            let drag = state.resize_drag.unwrap();
+            let (x, y) = lparam_coords(lparam);
+            let mut pt = POINT { x: x as i32, y: y as i32 };
+            if unsafe { ClientToScreen(hwnd, &mut pt) } != 0 {
+                state.pending_bounds = Some(drag.bounds(pt));
+            }
+            if msg == WM_LBUTTONUP {
+                state.resize_drag = None;
+                unsafe { ReleaseCapture() };
+            }
+            0
+        }
+        WM_CAPTURECHANGED if state.resize_drag.is_some() => {
+            state.resize_drag = None;
+            state.pending_bounds = None;
+            0
+        }
+        WM_KEYDOWN if wparam as u32 == VK_ESCAPE && state.resize_drag.is_some() => {
+            state.pending_bounds = state.resize_drag.take().map(|drag| drag.initial);
+            unsafe { ReleaseCapture() };
+            0
+        }
+        WM_CANCELMODE if state.resize_drag.is_some() => {
+            state.resize_drag = None;
+            state.pending_bounds = None;
+            unsafe { ReleaseCapture() };
+            0
+        }
+        WM_SETCURSOR if state.resize_drag.is_some() => 1,
+        WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP
+            if state.resize_drag.is_some() => 0,
         WM_NCHITTEST if state.fullscreen => HTCLIENT,
         WM_NCHITTEST => {
             let sx = (lparam & 0xFFFF) as i16 as i32;
@@ -1674,6 +1788,11 @@ unsafe extern "system" fn wnd_proc(
             if w != state.width || h != state.height {
                 state.width = w;
                 state.height = h;
+                // A resize already implies a repaint. Do not let interleaved
+                // WM_PAINT messages split a burst into obsolete viewports.
+                if matches!(state.events.last(), Some(WindowEvent::RedrawRequested)) {
+                    state.events.pop();
+                }
                 if let Some(WindowEvent::Resized {
                     width,
                     height,
@@ -1766,6 +1885,10 @@ unsafe extern "system" fn wnd_proc(
         WM_KILLFOCUS => {
             state.mouse_buttons_down = 0;
             state.events.push(WindowEvent::FocusChanged(false));
+            if state.resize_drag.take().is_some() {
+                state.pending_bounds = None;
+                unsafe { ReleaseCapture() };
+            }
             0
         }
         WM_MOUSELEAVE => {
@@ -2185,6 +2308,54 @@ pub fn load_system_font_ttf(family: &str, bold: bool, italic: bool) -> Option<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resizing_keeps_the_opposite_edge_and_uses_absolute_screen_deltas() {
+        let initial = RECT { left: -900, top: 40, right: -100, bottom: 640 };
+        let origin = POINT { x: -899, y: 41 };
+        for edge in HTLEFT..=HTBOTTOMRIGHT {
+            let drag = ResizeDrag { edge, initial, origin };
+            let r = drag.bounds(POINT { x: -844, y: 92 });
+            assert_eq!(r.left, if matches!(edge, HTLEFT | HTTOPLEFT | HTBOTTOMLEFT) { -845 } else { -900 });
+            assert_eq!(r.right, if matches!(edge, HTRIGHT | HTTOPRIGHT | HTBOTTOMRIGHT) { -45 } else { -100 });
+            assert_eq!(r.top, if matches!(edge, HTTOP | HTTOPRIGHT | HTTOPLEFT) { 91 } else { 40 });
+            assert_eq!(r.bottom, if matches!(edge, HTBOTTOM | HTBOTTOMRIGHT | HTBOTTOMLEFT) { 691 } else { 640 });
+            let tiny = drag.bounds(POINT { x: -2, y: 580 });
+            assert!(tiny.right - tiny.left >= MIN_CLIENT_W && tiny.bottom - tiny.top >= MIN_CLIENT_H);
+            let tiny = drag.bounds(POINT { x: -1900, y: -900 });
+            assert!(tiny.right - tiny.left >= MIN_CLIENT_W && tiny.bottom - tiny.top >= MIN_CLIENT_H);
+        }
+    }
+
+    #[test]
+    fn border_drag_delivers_resize_before_release_and_escape_restores_bounds() {
+        let mut win = Win32Window::new(WindowConfig {
+            title: String::from("Ferrum resize test"),
+            width: 820, height: 540, dark_mode: false,
+        }).unwrap();
+        win.poll_events();
+        let (w, h) = win.size();
+        let mut rect = RECT::default();
+        let pack = |x: i32, y: i32| (x as u16 as isize) | ((y as u16 as isize) << 16);
+        // Deliver the native messages to this test window only. No global
+        // mouse movement or synthesized desktop input.
+        unsafe {
+            assert_ne!(GetWindowRect(win.hwnd, &mut rect), 0);
+            SendMessageW(win.hwnd, WM_NCLBUTTONDOWN, HTBOTTOMRIGHT as usize,
+                         pack(rect.right - 1, rect.bottom - 1));
+            SendMessageW(win.hwnd, WM_MOUSEMOVE, 1, pack(w as i32 - 15, h as i32 - 11));
+            SendMessageW(win.hwnd, WM_MOUSEMOVE, 1, pack(w as i32 - 35, h as i32 - 21));
+        }
+        let during = win.poll_events();
+        assert!(win.state.resize_drag.is_some());
+        assert!(during.iter().any(|e| matches!(
+            e, WindowEvent::Resized { width, height, .. } if (*width, *height) == (w-34, h-20)
+        )));
+        unsafe { SendMessageW(win.hwnd, WM_KEYDOWN, VK_ESCAPE as usize, 0); }
+        win.poll_events();
+        assert_eq!(win.size(), (w, h));
+        assert!(win.state.resize_drag.is_none());
+    }
 
     #[test]
     fn embedded_brand_icon_creates_valid_hicons() {

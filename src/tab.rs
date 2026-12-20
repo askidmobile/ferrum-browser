@@ -4333,11 +4333,12 @@ impl Tab {
                         let (tx, rx) = mpsc::channel();
                         let src = inline_code.clone();
                         let doc_url = rt.base_url.to_string();
+                        let wake = self.net_waker.clone();
                         pool::TabPool::global().spawn(move || {
-                            let _ = tx.send(ferrum_js::pre_parse_script_with_url(
-                                &src,
-                                Some(&doc_url),
-                            ));
+                            let parsed = ferrum_js::pre_parse_script_with_url(&src, Some(&doc_url));
+                            if tx.send(parsed).is_ok() && let Some(wake) = wake {
+                                wake();
+                            }
                         });
                         Some(rx)
                     } else {
@@ -5597,10 +5598,14 @@ impl Tab {
     }
 
     pub fn tick_input(&mut self, storage: &mut BrowserStorage) -> TabAction {
+        self.tick_input_frame(storage, false)
+    }
+
+    fn tick_input_frame(&mut self, storage: &mut BrowserStorage, presentation_only: bool) -> TabAction {
         if self.worker.is_some() {
             return TabAction::None;
         }
-        self.deferred_tick_work = false;
+        self.deferred_tick_work = presentation_only;
         let mut action = TabAction::None;
         let tick_start = std::time::Instant::now();
         let image_anim_changed = self.advance_animated_images();
@@ -5609,13 +5614,15 @@ impl Tab {
         // loaded images and subresources are never trapped in `self.rx`
         // during scroll gestures, without ever falling back to an unbounded
         // full `self.tick()` mid-scroll.
-        self.drain_net_rx(
-            storage,
-            tick_start,
-            Some(2),
-            Some(tick_start + std::time::Duration::from_millis(2)),
-            &mut action,
-        );
+        if !presentation_only {
+            self.drain_net_rx(
+                storage,
+                tick_start,
+                Some(2),
+                Some(tick_start + std::time::Duration::from_millis(2)),
+                &mut action,
+            );
+        }
         if ferrum_js::Interrupt::requested() {
             return action;
         }
@@ -5665,6 +5672,8 @@ impl Tab {
                 || self.frames.has_same_origin_descendant_microtasks(js)
             {
                 self.frames.with_children(js, JsRuntime::tick_microtasks_only);
+            } else if presentation_only {
+                self.frames.with_children(js, JsRuntime::tick_scroll_presentation);
             } else {
                 self.frames.with_children(js, JsRuntime::tick_scroll_frame);
             }
@@ -8149,10 +8158,21 @@ impl Tab {
                         pre_parsed,
                     } => {
                         if js.script_can_execute_in_current_doc(nid) {
+                            // Keep the parser barrier, not a blocking receive on
+                            // the thread that paints and dispatches page input.
+                            let parsed = match pre_parsed.as_ref().map(Receiver::try_recv) {
+                                Some(Ok(parsed)) => Some(parsed),
+                                Some(Err(mpsc::TryRecvError::Empty)) => {
+                                    self.ordered_scripts.push_front(PendingScript::Inline {
+                                        nid, code, pre_parsed,
+                                    });
+                                    break;
+                                }
+                                // Fall back to local parsing if a pool job failed.
+                                Some(Err(mpsc::TryRecvError::Disconnected)) | None => None,
+                            };
                             let saved_cs = js.push_current_script(Some(nid));
-                            if let Some(rx) = pre_parsed
-                                && let Ok(parsed) = rx.recv()
-                            {
+                            if let Some(parsed) = parsed {
                                 let _ = js.eval_pre_parsed_result(parsed);
                             } else {
                                 let _ = js.eval_script(&code);
@@ -13046,6 +13066,48 @@ fn set_clipboard(http:&HttpClient,text:&str)->bool{
 #[cfg(test)]
 mod scroll_blit_tests {
     use super::*;
+
+    #[test]
+    fn pending_background_parse_does_not_block_frames_or_reorder_scripts() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 420., 320.);
+        tab.install_html_document(
+            url,
+            "<!doctype html><body><script id=a></script><script id=b></script>".into(),
+            None, None, &mut storage,
+        );
+        let js = tab.js.as_mut().unwrap();
+        let a = js.doc.get_element_by_id("a").unwrap();
+        let b = js.doc.get_element_by_id("b").unwrap();
+        js.record_script_prepared(a);
+        js.record_script_prepared(b);
+        let (tx, rx) = mpsc::channel();
+        let first = "document.title += '1'";
+        js.eval_script("document.title = 'start'").unwrap();
+        tab.ordered_scripts.push_back(PendingScript::Inline {
+            nid: a, code: first.into(), pre_parsed: Some(rx),
+        });
+        tab.ordered_scripts.push_back(PendingScript::Inline {
+            nid: b, code: "document.title += '2'".into(), pre_parsed: None,
+        });
+        // Keep a bounded escape even if a regression blocks in recv().
+        let (resume, gate) = mpsc::channel();
+        let parse = std::thread::spawn(move || {
+            let _ = gate.recv_timeout(std::time::Duration::from_secs(2));
+            let _ = tx.send(ferrum_js::pre_parse_script_with_url(first, None));
+        });
+        tab.flush_ordered_scripts_budgeted(None);
+        assert_eq!(tab.ordered_scripts.len(), 2);
+        tab.ensure_layout(&mut FontSystem::new());
+        assert!(tab.layout.is_some());
+        assert_eq!(tab.doc().unwrap().title().as_deref(), Some("start"));
+        resume.send(()).unwrap();
+        parse.join().unwrap();
+        tab.flush_ordered_scripts_budgeted(None);
+        assert!(tab.ordered_scripts.is_empty());
+        assert_eq!(tab.doc().unwrap().title().as_deref(), Some("start12"));
+    }
 
     #[test]
     fn canvas_paints_only_when_pixels_change_and_does_not_require_layout() {

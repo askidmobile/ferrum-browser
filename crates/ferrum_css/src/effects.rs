@@ -4,7 +4,7 @@
 use crate::values::{
     CssColor, UnitContext, parse_color, parse_number, parse_px, split_top_level_spaces,
 };
-use std::rc::Rc;
+use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Effect {
     Blur(f32),
@@ -23,7 +23,7 @@ pub enum Effect {
         color: CssColor,
     },
 }
-pub type Filters = Rc<[Effect]>;
+pub type Filters = Arc<[Effect]>;
 const GREY: [f32; 3] = [0.2126, 0.7152, 0.0722];
 const LUMA: [f32; 3] = [0.213, 0.715, 0.072];
 fn adjust_matrix(mul: f32, bias: f32) -> [[f32; 4]; 3] {

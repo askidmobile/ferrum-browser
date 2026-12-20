@@ -4,7 +4,7 @@ use crate::values::{
     CssColor, LengthVal, UnitContext, parse_color_themed, parse_length, split_top_level_commas,
     split_top_level_spaces,
 };
-use std::rc::Rc;
+use std::sync::Arc;
 
 mod paint;
 pub use paint::Resolved;
@@ -328,7 +328,7 @@ pub fn parse_layers(
     current: CssColor,
     dark: bool,
     ctx: UnitContext,
-) -> Option<Rc<[Gradient]>> {
+) -> Option<Arc<[Gradient]>> {
     if raw.len() < 15 || !raw.as_bytes().contains(&b'(') {
         return None;
     }
@@ -350,5 +350,5 @@ pub fn parse_layers(
             break;
         }
     }
-    (!layers.is_empty()).then(|| Rc::from(layers))
+    (!layers.is_empty()).then(|| Arc::from(layers))
 }

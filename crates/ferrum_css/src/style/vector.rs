@@ -2,7 +2,7 @@
 //! Omitted values remain distinct from explicit initials. A <use> instance
 //! inherits omitted properties from its instance parent during painting.
 use super::{ComputedStyle, LengthVal, UnitContext, parse_length};
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VectorStyle {
@@ -38,7 +38,7 @@ impl ComputedStyle {
     }
 
     fn vector_mut(&mut self) -> &mut VectorStyle {
-        Rc::make_mut(self.vector.get_or_insert_with(Default::default))
+        Arc::make_mut(self.vector.get_or_insert_with(Default::default))
     }
 
     pub fn set_fill_url(&mut self, value: Option<String>) {

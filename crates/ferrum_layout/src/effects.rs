@@ -32,7 +32,7 @@ struct Layer {
     opacity: f32,
     absolute_opacity: f32,
     effects: Option<Filters>,
-    mask: Option<(Rect, std::rc::Rc<[ferrum_css::gradient::Gradient]>)>,
+    mask: Option<(Rect, std::sync::Arc<[ferrum_css::gradient::Gradient]>)>,
 }
 
 fn rect(r: Rect, z: f32, vp: Rect, extra: f32) -> ClipRect {

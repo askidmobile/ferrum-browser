@@ -614,10 +614,10 @@ impl SvgPaint {
 /// animations must not mutate other snapshots. This handle never crosses
 /// document threads.
 #[derive(Debug, Clone, Default)]
-pub struct ComputedStyle(std::rc::Rc<StyleData>);
+pub struct ComputedStyle(std::sync::Arc<StyleData>);
 impl PartialEq for ComputedStyle {
     fn eq(&self, other: &Self) -> bool {
-        std::rc::Rc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
     }
 }
 impl std::ops::Deref for ComputedStyle {
@@ -625,7 +625,7 @@ impl std::ops::Deref for ComputedStyle {
     fn deref(&self) -> &Self::Target { &self.0 }
 }
 impl std::ops::DerefMut for ComputedStyle {
-    fn deref_mut(&mut self) -> &mut Self::Target { std::rc::Rc::make_mut(&mut self.0) }
+    fn deref_mut(&mut self) -> &mut Self::Target { std::sync::Arc::make_mut(&mut self.0) }
 }
 
 /// Bitmask of `::first-line`-relevant text properties explicitly specified
@@ -721,7 +721,7 @@ pub struct StyleData {
     pub border_radius_len: [LengthVal; 4],
 
     pub background_color: CssColor,
-    pub background_gradient: Option<std::rc::Rc<[Gradient]>>,
+    pub background_gradient: Option<std::sync::Arc<[Gradient]>>,
     pub background_image_url: Option<String>,
     pub background_layers: Vec<BackgroundLayer>,
     pub background_pattern: BgPattern,
@@ -731,7 +731,7 @@ pub struct StyleData {
     pub background_pos_y: BgPos,
     pub has_mask_image: bool,
     pub mask_image_url: Option<String>,
-    pub mask_gradients: Option<std::rc::Rc<[Gradient]>>,
+    pub mask_gradients: Option<std::sync::Arc<[Gradient]>>,
     pub content_url: Option<String>,
     pub appearance_none: bool,
     pub accent_color: Option<CssColor>,
@@ -742,7 +742,7 @@ pub struct StyleData {
     pub color: CssColor,
     pub fill: SvgPaint,
     pub stroke: SvgPaint,
-    pub vector: Option<std::rc::Rc<VectorStyle>>,
+    pub vector: Option<std::sync::Arc<VectorStyle>>,
     pub opacity: f32,
     pub filters: Option<crate::effects::Filters>,
     pub visibility_hidden: bool,
@@ -1291,7 +1291,7 @@ impl ComputedStyle {
     }
 
     pub fn inherit_from(parent: &ComputedStyle) -> Self {
-        Self(std::rc::Rc::new(StyleData {
+        Self(std::sync::Arc::new(StyleData {
             color: parent.color,
             fill: parent.fill,
             stroke: parent.stroke,

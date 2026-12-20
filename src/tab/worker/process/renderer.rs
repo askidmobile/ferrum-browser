@@ -1,4 +1,5 @@
 use super::*;
+mod motion;
 use ferrum_platform::shm::{ShmWorkerRegion, align_up};
 use std::io::{StdinLock, Stdout};
 use std::sync::{
@@ -723,6 +724,7 @@ fn incoming(
                     state.video_gaps.clear();
                     state.output = Output::default();
                 }
+                let resized = (state.view.w, state.view.h) != (work.view.w, work.view.h);
                 state.view = work.view;
                 state.serial = work.serial;
                 state.force_full_paint |= work.force_full_paint;
@@ -736,7 +738,7 @@ fn incoming(
                     }
                     state.enqueue(event);
                 }
-                if urgent_scroll {
+                if urgent_scroll || resized {
                     pipe.interrupt.request_yield();
                 }
                 pipe.wake.notify_one();
@@ -801,6 +803,7 @@ fn paint(
     let mut scratch = Vec::new();
     let mut last_ack = None;
     let mut reported = (0, 0);
+    let mut motion = motion::MotionPump::default();
     while let Some(work) = pipe.work() {
         let version = work.version;
         let may_move_video = work.view.w != last_view.w
@@ -878,6 +881,9 @@ fn paint(
         if out.video.is_some() || renderer.video_target.is_none() {
             direct_video.pause();
         }
+        // The compositor may keep presenting the last committed scene during
+        // JS. Stop it before sending a new surface so no older sample can win.
+        motion.pause(&link, out.frame.as_mut());
 
         let mut frame_shm = None;
         if let Some(frame) = out.frame.as_ref() {
@@ -971,6 +977,9 @@ fn paint(
         }
         if let Some(frame) = frame {
             if used_frame_shm {
+                if let Some(status) = &update.status {
+                    motion.arm(&mut renderer, &frame, &link, &shm, version, &update, status);
+                }
                 // Immediately recycle the single retained buffer back to `Renderer`
                 // so scroll-blit and partial repaints always hit the clean retained buffer!
                 previous = None;

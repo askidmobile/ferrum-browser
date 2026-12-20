@@ -32,6 +32,7 @@ fn main() {
     run!(data_worker_module_keeps_opaque_origin_and_creator_profiling_policy);
     run!(form_redirect_and_history_use_separate_processes_and_preserve_document_state);
     run!(window_and_second_tab_progress_while_first_script_is_running);
+    run!(css_loader_keeps_moving_during_a_blocking_page_callback);
     run!(navigation_interrupts_a_script_and_prevents_old_status_or_pixels);
     run!(frames_pixels_input_scrolling_and_navigation_are_in_order);
     run!(trusted_fullscreen_ui_exits_and_cannot_reenter_from_a_stale_frame);
@@ -43,6 +44,59 @@ fn main() {
     run!(stop_loading_aborts_running_module_and_clears_loading_state_cleanly);
     run!(reduced_motion_ipc_and_scroll_animations_work_across_renderer);
     run!(oop_scroll_pacing_idle_wake_shm_shift_exactness_and_burst_fetch);
+}
+
+#[cfg(windows)]
+fn css_loader_keeps_moving_during_a_blocking_page_callback() {
+    let (url, server) = common::server(1, |_| {
+        common::response("200 OK", "Content-Type: text/html\r\n", r#"<!doctype html><title>ready</title>
+        <style>
+            body { margin:0; background:white }
+            .spinner { position:absolute; left:50px; top:50px; width:36px; height:36px;
+                border-radius:50%; border:5px solid transparent; border-top-color:#222;
+                animation: spin 900ms linear infinite }
+            @keyframes spin { from { transform:rotate(0deg) } to { transform:rotate(360deg) } }
+        </style><div class="spinner" id="spinner"></div>
+        <div class="spinner" style="left:640px;top:330px"></div>
+        <button style="position:absolute;left:120px;top:100px;width:80px;height:40px">Run</button>
+        <script>
+            document.addEventListener('click', () => {
+                localStorage.running = 'yes';
+                while (localStorage.gate !== 'go') {}
+                document.getElementById('spinner').remove();
+                document.title = 'done';
+            });
+        </script>"#)
+    });
+    let mut d = Desktop::open(&url);
+    let sample = |app: &BrowserApp| {
+        let vp = app.chrome_layout.webpage_viewport;
+        let mut ink = 0;
+        for y in 43..103 {
+            let offset = (vp.y as usize + y) * app.painter.width as usize + vp.x as usize;
+            for x in 43..103 {
+                let pixel = app.painter.pixels[offset + x];
+                if pixel & 255 < 128 { ink += 1 + x + 100 * y; }
+            }
+        }
+        ink
+    };
+    d.until(|a| a.cur_tab().title == "ready" && !a.cur_tab().is_loading() && sample(a) != 0);
+    server.join().unwrap();
+    d.click(135., 115.);
+    d.until(|a| a.storage.origin_storage.snapshot(&url).contains_key("running"));
+    let start = Instant::now();
+    let mut pictures = std::collections::HashSet::new();
+    while start.elapsed() < Duration::from_secs(3) && pictures.len() < 4 {
+        d.pump();
+        if d.app.cur_tab().title == "ready" {
+            pictures.insert(sample(&d.app));
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    d.app.storage.origin_storage.replace(&url, [("gate".into(), "go".into())].into());
+    assert_eq!(pictures.len(), 4, "the CSS timeline stopped with the JS thread");
+    d.until(|a| a.cur_tab().title == "done" && sample(a) == 0);
 }
 
 #[cfg(windows)]

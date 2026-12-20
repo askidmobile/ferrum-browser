@@ -605,6 +605,7 @@ impl VideoLayer {
     }
 }
 
+#[derive(Clone)]
 struct Status {
     title: String,
     preferences_request: u64,
@@ -1255,6 +1256,9 @@ impl Client {
         let old = state.view;
         f(&mut state.view);
         if state.view != old {
+            if (old.w, old.h) != (state.view.w, state.view.h) {
+                self.pipe.interrupt.request_yield();
+            }
             state.serial = state.serial.wrapping_add(1);
             state.tick = true;
             if self.work_dispatched_at.get().is_none() {
@@ -2361,6 +2365,7 @@ struct Renderer {
     #[cfg(windows)]
     video_target: Option<(u64, Rect, Rect)>,
     last_scroll_input: Option<Instant>,
+    last_scroll_service: Option<Instant>,
     next_frame_seq: u64,
     last_committed_buf: Option<(usize, u64, u32, u32, u64)>,
     last_net_gen: u64,
@@ -2421,6 +2426,7 @@ impl Renderer {
             #[cfg(windows)]
             video_target: None,
             last_scroll_input: None,
+            last_scroll_service: None,
             next_frame_seq: 1,
             last_committed_buf: None,
             last_net_gen: 0,
@@ -2503,6 +2509,7 @@ impl Renderer {
             _ => false,
         });
         let pre_scroll = (self.tab.scroll_x, self.tab.scroll_y);
+        let resized = self.last.is_some_and(|prev| (prev.w, prev.h) != (view.w, view.h));
         let changed = self.last.is_none_or(|prev| {
             let mut a = prev;
             let mut b = view;
@@ -2612,18 +2619,20 @@ impl Renderer {
         if !has_non_scroll_task && tab.advance_smooth_scroll(std::time::Instant::now()) {
             has_scroll_input = true;
         }
+        let now = Instant::now();
+        let continuing_scroll = self.last_scroll_input
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(120));
         if has_scroll_input {
-            self.last_scroll_input = Some(std::time::Instant::now());
+            if !continuing_scroll {
+                self.last_scroll_service = Some(now);
+            }
+            self.last_scroll_input = Some(now);
         }
         // While a wheel/scroll gesture is active, run the lightweight scroll tick
         // (CSS/WAAPI animations, budgeted rAF, IntersectionObserver/ResizeObserver,
         // and playing media) while deferring heavy setTimeout/idle hydration work;
         // non-transient input commands (clicks, keys, navigation) still run the full tick.
-        let scroll_gesture = !has_non_scroll_task
-            && (has_scroll_input
-                || self
-                    .last_scroll_input
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(120)));
+        let scroll_gesture = !has_non_scroll_task && (has_scroll_input || continuing_scroll);
         if self.sticky_media_activated
             && self.activated_gen != Some(tab.nav_generation)
             && let Some(js) = &mut tab.js
@@ -2634,8 +2643,23 @@ impl Renderer {
         self.attach_media_waker();
         let tab = &mut self.tab;
         let pre_tick_gen = tab.nav_generation;
-        let tick_action = if scroll_gesture {
-            tab.tick_input(&mut self.store)
+        // Present a real change of scroll position before starting the next
+        // download callback. The wheel default action has already run, so
+        // cancelable listeners and nested scroll routing still take precedence.
+        // An input-only burst must not starve observers, media or requests.
+        let present_scroll = scroll_gesture
+            && (tab.scroll_x, tab.scroll_y) != pre_scroll
+            && view.visible && !changed && !tab.needs_style_and_layout
+            && tab.layout.is_some()
+            && self.last_scroll_service.is_some_and(|last| {
+                now.duration_since(last) < Duration::from_millis(48)
+            });
+        let tick_action = if present_scroll {
+            tab.tick_input_frame(&mut self.store, true)
+        } else if scroll_gesture || (resized && !has_non_scroll_task && tab.layout.is_some()) {
+            let action = tab.tick_input(&mut self.store);
+            self.last_scroll_service = Some(Instant::now());
+            action
         } else {
             tab.tick(&mut self.store)
         };
