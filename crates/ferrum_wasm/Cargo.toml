@@ -3,3 +3,4 @@ name = "ferrum_wasm"
 version = "0.1.0"
 edition = "2024"
 description = "Scratch-built pure-Rust x64 WebAssembly 1.0 + extensions binary decoder, validator, and execution VM"
+license-file.workspace = true

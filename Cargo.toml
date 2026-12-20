@@ -5,6 +5,7 @@ edition = "2024"
 description = "Full-fledged x64 web browser and modular browser engine written from scratch in pure Rust (HTML5, CSS3, ECMAScript 2026, WebGL 1/2, WebAssembly, zero external crates)"
 repository = "https://github.com/askidmobile/ferrum-browser"
 readme = "README.md"
+license-file.workspace = true
 
 [workspace]
 members = [
@@ -24,6 +25,7 @@ resolver = "2"
 
 [workspace.package]
 version = "0.3.0"
+license-file = "LICENSE"
 
 [dependencies]
 ferrum_platform = { path = "crates/ferrum_platform" }

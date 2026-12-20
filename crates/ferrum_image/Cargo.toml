@@ -3,6 +3,7 @@ name = "ferrum_image"
 version = "0.1.0"
 edition = "2024"
 description = "Scratch-built pure-Rust PNG, JPEG, GIF, BMP, ICO, and SVG image decoders"
+license-file.workspace = true
 
 [dependencies]
 ferrum_css = { path = "../ferrum_css" }

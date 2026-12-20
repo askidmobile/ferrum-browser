@@ -3,6 +3,7 @@ name = "ferrum_js"
 version.workspace = true
 edition = "2024"
 description = "Scratch-built ES6+ JavaScript engine with TypedArrays, Promises/async-await, WebAssembly, WebGL 1/2, Canvas 2D, and DOM APIs"
+license-file.workspace = true
 
 [features]
 conformance = []

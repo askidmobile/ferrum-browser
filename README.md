@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-2ea44f"></a>
+  <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-red.svg"></a>
   <img alt="Rust edition 2024" src="https://img.shields.io/badge/Rust-Edition%202024-orange?logo=rust&amp;logoColor=white">
   <img alt="Zero external crates" src="https://img.shields.io/badge/external%20crates-0-blue">
   <img alt="Platform: Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64%20(primary)-0078D6?logo=windows&amp;logoColor=white">
@@ -53,7 +53,7 @@ The browser shell and 11 library crates live in this repository. On Windows, Fer
 - **As an HTML/CSS extraction toolkit** — for price monitors, Telegram bots, crawlers and document processors: parse an HTML page with `ferrum_html`, query elements with `ferrum_css`, and get structured data without a browser runtime or crates.io dependencies.
 - **As a web engine for Rust apps** — embed a full page renderer, a JS runtime or a WebAssembly VM in your own desktop tool, dashboard, documentation viewer or testing harness.
 - **For browser engineering and education** — a readable end-to-end implementation of the pieces browsers are made of: network protocols, parsers, layout, graphics, garbage collection, media and GPU-style pipelines.
-- **As a foundation for your own browser** — reuse the crates, replace the shell or extend the engine; MIT license, zero external dependencies.
+- **As a foundation for your own browser** — reuse the crates, replace the shell or extend the engine; MIT + NO CLAUDE (`MITNC-1.0`) license, zero external dependencies.
 
 ## Recent changes
 
@@ -187,7 +187,7 @@ Start with [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md). Change
 
 ## License
 
-MIT © Anton Pavlov. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for embedded standard tables and notices (WHATWG Encoding, Unicode CLDR, IANA TZDB, Public Suffix List, Brotli RFC 7932).
+MIT + NO CLAUDE (`MITNC-1.0`, `LicenseRef-MITNC-1.0`) © Anton Pavlov. See [LICENSE](LICENSE) for full terms (MIT-style permissive terms excluding Anthropic, PBC) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for embedded standard tables and their original open licenses (WHATWG Encoding, Unicode CLDR, IANA TZDB, Public Suffix List, Brotli RFC 7932).
 
 ## Community and contacts
 

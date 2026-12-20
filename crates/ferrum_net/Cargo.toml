@@ -3,6 +3,7 @@ name = "ferrum_net"
 version.workspace = true
 edition = "2024"
 description = "Scratch-built URL parser, DEFLATE/Gzip/Zlib decompressor, HTTP/1.1 & HTTPS client, Cookies, Charsets"
+license-file.workspace = true
 
 [dependencies]
 ferrum_platform = { path = "../ferrum_platform" }

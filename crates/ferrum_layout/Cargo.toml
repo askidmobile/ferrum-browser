@@ -3,6 +3,7 @@ name = "ferrum_layout"
 version = "0.1.0"
 edition = "2024"
 description = "Scratch-built CSS layout engine (Block, Inline, Flex, Grid, Table, Positioned) and DisplayList painter"
+license-file.workspace = true
 
 [dependencies]
 ferrum_platform = { path = "../ferrum_platform" }
