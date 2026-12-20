@@ -773,7 +773,11 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
     }
     let is_top_name = !target.eq_ignore_ascii_case("_blank")
         && !target.eq_ignore_ascii_case("_parent")
-        && crate::frames::window_name_for_realm(rt, 0).as_deref() == Some(target);
+        && if rt.frames.depth == 0 {
+            crate::frames::window_name_for_realm(rt, 0).as_deref() == Some(target)
+        } else {
+            !rt.frames.opaque && rt.frames.top_window_name.as_deref() == Some(target)
+        };
     if target.eq_ignore_ascii_case("_top") || is_top_name {
         if caller_realm != 0 && !crate::realms::sandbox_allows_top_nav(rt, caller_realm, user_activation) {
             return Ok(JsVal::Null);
@@ -821,7 +825,14 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                 .unwrap_or(JsVal::Null)
         });
     }
-    if target.eq_ignore_ascii_case("_parent") {
+    let is_parent_name = !target.eq_ignore_ascii_case("_blank")
+        && !target.eq_ignore_ascii_case("_self")
+        && !target.eq_ignore_ascii_case("_top")
+        && rt.frames.depth > 1
+        && !rt.frames.opaque
+        && rt.frames.same_origin_parent
+        && rt.frames.parent_window_name.as_deref() == Some(target);
+    if target.eq_ignore_ascii_case("_parent") || is_parent_name {
         if caller_realm == 0 && rt.frames.depth > 0 {
             if !raw_url.trim().is_empty()
                 && let Ok(url) = ferrum_net::Url::parse_web(&resolved_for_frame, Some(&base_url))
@@ -1088,9 +1099,9 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
         && popup_id.is_some()
         && sandbox.is_none_or(|sb| sb.allow_same_origin)
         && creator_origin.is_some()
-        && matches!(rt.base_url.scheme.as_str(), "http" | "https")
+        && let Some(storage_url) = crate::storage::storage_origin_url(rt)
     {
-        Some((rt.base_url.origin(), rt.snapshot_session_entries()))
+        Some((storage_url.origin(), rt.snapshot_session_entries()))
     } else {
         None
     };
@@ -3542,7 +3553,11 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                     && !target.eq_ignore_ascii_case("_blank")
                     && !target.eq_ignore_ascii_case("_self")
                     && !target.eq_ignore_ascii_case("_parent")
-                    && crate::frames::window_name_for_realm(rt, 0).as_deref() == Some(target);
+                    && if rt.frames.depth == 0 {
+                        crate::frames::window_name_for_realm(rt, 0).as_deref() == Some(target)
+                    } else {
+                        !rt.frames.opaque && rt.frames.top_window_name.as_deref() == Some(target)
+                    };
                 let is_named_iframe = !target.is_empty()
                     && !is_self_name
                     && !is_top_name
@@ -3610,14 +3625,41 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                             });
                         }
                     } else if target_realm == 0 {
-                        let _ = crate::realms::navigate_location_with_referrer(
-                            rt,
-                            0,
-                            resolved_str,
-                            false,
-                            rt.fullscreen.transient(),
-                            ref_pol,
-                        );
+                        if rt.frames.depth > 0
+                            && (target.eq_ignore_ascii_case("_top")
+                                || is_top_name
+                                || target.eq_ignore_ascii_case("_parent"))
+                        {
+                            let ep = if target.eq_ignore_ascii_case("_parent") {
+                                crate::frames::Endpoint::Parent
+                            } else {
+                                crate::frames::Endpoint::Top
+                            };
+                            if let Ok(nav_url) =
+                                ferrum_net::Url::parse_web(&resolved_str, Some(&node_base))
+                                && !nav_url.scheme.eq_ignore_ascii_case("javascript")
+                                && rt.frames.nav_outbox.len() < 64
+                            {
+                                rt.frames.nav_outbox.push_back(crate::frames::RemoteNav {
+                                    to: ep,
+                                    url: nav_url,
+                                    replace: false,
+                                    referrer_policy: ref_pol,
+                                    creator_base_url: None,
+                                    creator_origin: None,
+                                    user_activation: rt.fullscreen.transient(),
+                                });
+                            }
+                        } else {
+                            let _ = crate::realms::navigate_location_with_referrer(
+                                rt,
+                                0,
+                                resolved_str,
+                                false,
+                                rt.fullscreen.transient(),
+                                ref_pol,
+                            );
+                        }
                     } else {
                         let nav_realm = if target.eq_ignore_ascii_case("_top") || is_top_name {
                             Some(0)

@@ -401,6 +401,7 @@ impl Permissions {
                 let origin_allowed = !origin.is_empty()
                     && origin != "null"
                     && (net.permits_origin(origin)
+                        || blank_creator_origin == Some(origin.as_str())
                         || (matches!(url.scheme.as_str(), "http" | "https")
                             && url.origin() == *origin));
                 if !origin_allowed || entries.len() > 65536 || total_bytes > 5 * 1024 * 1024 {

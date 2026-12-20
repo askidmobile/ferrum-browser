@@ -175,6 +175,8 @@ pub struct FrameState {
     pub parent_path: FramePath,
     pub grandparent_path: FramePath,
     pub frame_name: String,
+    pub parent_window_name: Option<String>,
+    pub top_window_name: Option<String>,
     pub same_origin_parent: bool,
     pub parent_frames: Vec<FrameEntry>,
     pub top_frames: Vec<FrameEntry>,
@@ -3305,11 +3307,23 @@ pub fn sync_remote_state(
     parent_frames: Vec<FrameEntry>,
     top_frames: Vec<FrameEntry>,
     same_origin_parent: bool,
+    parent_window_name: Option<String>,
+    top_window_name: Option<String>,
 ) {
     rt.frames.parent_frames = parent_frames;
     rt.frames.top_frames = top_frames;
     rt.frames.parent_frames_synced = true;
     rt.frames.same_origin_parent = same_origin_parent && !rt.frames.opaque;
+    rt.frames.parent_window_name = if rt.frames.same_origin_parent {
+        parent_window_name.filter(|n| !n.is_empty())
+    } else {
+        None
+    };
+    rt.frames.top_window_name = if !rt.frames.opaque {
+        top_window_name.filter(|n| !n.is_empty())
+    } else {
+        None
+    };
     if !rt.frames.same_origin_parent {
         rt.frames.frame_element_proxy = None;
     }

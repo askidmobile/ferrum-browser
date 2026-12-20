@@ -291,6 +291,8 @@ pub(super) struct Context {
     pub src_origin: Option<String>,
     pub initial_parent_frames: Vec<bridge::FrameEntry>,
     pub initial_top_frames: Vec<bridge::FrameEntry>,
+    pub initial_parent_window_name: Option<String>,
+    pub initial_top_window_name: Option<String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct InheritPolicy {
@@ -672,6 +674,15 @@ impl Tab {
                 (pp, bridge::FramePath::default(), bridge::FramePath::default())
             };
         self_path.push_back(id);
+        let initial_parent_window_name = self.current_window_name().filter(|n| !n.is_empty());
+        let initial_top_window_name = if self.frames.context.is_none() {
+            initial_parent_window_name.clone()
+        } else {
+            self.frames
+                .context
+                .as_ref()
+                .and_then(|c| c.initial_top_window_name.clone())
+        };
         tab.frames.context = Some(Context {
             frame_id: id,
             policy,
@@ -691,6 +702,8 @@ impl Tab {
             src_origin: src_origin.clone(),
             initial_parent_frames,
             initial_top_frames,
+            initial_parent_window_name,
+            initial_top_window_name,
         });
         tab.frames.is_visual_mirror = is_visual_mirror;
         tab.frames.tree = self.frames.tree.clone();
@@ -1345,6 +1358,15 @@ impl Tab {
                 child_name_for_parent,
             ));
         }
+        let self_window_name = self.current_window_name().filter(|n| !n.is_empty());
+        let top_window_name_raw = if self.frames.context.is_none() {
+            self_window_name.clone()
+        } else {
+            self.frames
+                .context
+                .as_ref()
+                .and_then(|c| c.initial_top_window_name.clone())
+        };
         for (
             id,
             parent_entries,
@@ -1372,9 +1394,21 @@ impl Tab {
                     && !child_opaque
                     && parent_http
                     && self.url.same_origin(&child.tab.url);
+                let same_origin_top = !child.tab.frames.denied
+                    && !child_opaque
+                    && matches!(child.tab.url.scheme.as_str(), "http" | "https")
+                    && child
+                        .tab
+                        .frames
+                        .context
+                        .as_ref()
+                        .and_then(|c| c.policy.ancestors.first())
+                        .is_some_and(|top| top.same_origin(&child.tab.url));
                 if let Some(ctx) = child.tab.frames.context.as_mut() {
                     ctx.initial_parent_frames = parent_entries.clone();
                     ctx.initial_top_frames = top_entries.clone();
+                    ctx.initial_parent_window_name = self_window_name.clone();
+                    ctx.initial_top_window_name = top_window_name_raw.clone();
                     ctx.container_allow = container_allow;
                     ctx.container_allow_fullscreen = container_allow_fs;
                     ctx.src_origin = container_src_origin;
@@ -1385,6 +1419,12 @@ impl Tab {
                         parent_entries,
                         top_entries,
                         same_origin_parent,
+                        same_origin_parent
+                            .then(|| self_window_name.clone())
+                            .flatten(),
+                        same_origin_top
+                            .then(|| top_window_name_raw.clone())
+                            .flatten(),
                     );
                 }
             }

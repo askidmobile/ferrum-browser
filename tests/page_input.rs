@@ -8199,3 +8199,169 @@ fn lazy_anchor_popup_event_source_location_and_srcdoc_top_named_target() {
     drop(task);
     drop(xo_task);
 }
+
+#[test]
+fn alias_redirect_back_blank_popup_storage_and_same_origin_iframe_top_name_open() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+    let (base, task) = common::server(40, |req| {
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        if path == "/redir-callback" {
+            return concat!(
+                "HTTP/1.1 302 Found\r\n",
+                "Location: /callback\r\n",
+                "Content-Length: 0\r\n",
+                "Connection: close\r\n\r\n",
+            )
+            .to_owned();
+        }
+        let body = match path {
+            "/main" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<script>",
+                "window.name = 'main';",
+                "sessionStorage.setItem('s', 'from-opener');",
+                "localStorage.setItem('l', 'persisted-val');",
+                "window.__topMsgs = [];",
+                "window.addEventListener('message', (e) => { window.__topMsgs.push(e.data); });",
+                "</script>",
+                "<iframe id='sf' src='/same-frame' style='display:block;width:220px;height:40px;border:0'></iframe>",
+                "<button id='open-cb' style='display:block;width:200px;height:25px' ",
+                "onclick=\"window.__p = window.open('/callback', 'preview');\">open-cb</button>",
+                "<button id='open-sib' style='display:block;width:200px;height:25px' ",
+                "onclick=\"window.__sib = window.open('/sib', 'sibWin');\">open-sib</button>",
+                "<button id='open-blank' style='display:block;width:200px;height:25px' ",
+                "onclick=\"window.__blank = window.open('about:blank', 'blankPop');\">open-blank</button>",
+                "<button id='open-noop-blank' style='display:block;width:200px;height:25px' ",
+                "onclick=\"window.open('about:blank', '_blank', 'noopener');\">open-noop-blank</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/same-frame" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<button id='msg-main' style='display:block;width:200px;height:40px' ",
+                "onclick=\"const w = window.open('', 'main'); window.__sameTop = (w === window.top); if (w) w.postMessage('ready-from-frame', '*');\">msg</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/callback" => "<!doctype html><html><body>callback</body></html>".to_owned(),
+            "/sib" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<button id='reuse-redir' style='display:block;width:200px;height:40px' ",
+                "onclick=\"window.__alias = window.open('/redir-callback', 'preview');\">reuse</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/main"));
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..14 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Same-origin host-managed HTTP(S) iframe clicking `window.open('', 'main')`
+    //    must bind to the existing top window (not drop postMessage or spawn a duplicate tab).
+    click_at(&mut p, 40.0, 20.0);
+    assert_eq!(
+        p.app.tabs.len(),
+        1,
+        "window.open('', 'main') from same-origin iframe must not open a second tab"
+    );
+    assert_eq!(
+        p.eval("window.__topMsgs.join(',')"),
+        "ready-from-frame",
+        "postMessage on handle returned by window.open('', 'main') in same-origin iframe must reach top"
+    );
+
+    // 2. Sibling opens existing named popup `'preview'` (already committed at `/callback`)
+    //    with `/redir-callback` which 302-redirects right back to `/callback`:
+    //    sibling's alias handle must update from `/redir-callback` to `/callback`!
+    click_at(&mut p, 40.0, 52.0); // tabs[1] = preview (`/callback`)
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 77.0); // tabs[2] = sibWin (`/sib`)
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[1].url.path, "/callback");
+
+    p.app.active_tab = 2;
+    click_at(&mut p, 40.0, 20.0); // sib clicks `window.open('/redir-callback', 'preview')`
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[1].url.path, "/callback");
+    p.app.active_tab = 2;
+    assert_eq!(
+        p.eval("window.__alias.location.href"),
+        format!("{base}/callback"),
+        "alias opened with URL redirecting back to unchanged committed URL must still sync to /callback"
+    );
+
+    // 3a. Unsandboxed inherited-origin `about:blank` popup must access copied `sessionStorage` and `localStorage`.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 102.0); // tabs[3] = about:blank (inherits origin)
+    assert_eq!(p.app.tabs.len(), 4);
+    assert_eq!(p.app.tabs[3].url.to_string(), "about:blank");
+    p.app.active_tab = 3;
+    assert_eq!(
+        p.eval("sessionStorage.getItem('s') + '|' + localStorage.getItem('l')"),
+        "from-opener|persisted-val",
+        "inherited-origin about:blank popup must be connected to copied sessionStorage and origin localStorage"
+    );
+    p.eval("sessionStorage.setItem('s', 'blank-only');");
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("sessionStorage.getItem('s')"),
+        "from-opener",
+        "sessionStorage edits in inherited-origin about:blank popup must not mutate opener"
+    );
+
+    // 3b. Opaque `noopener` `about:blank` popup must STILL throw SecurityError for storage.
+    p.app.active_tab = 0;
+    click_at(&mut p, 40.0, 127.0); // tabs[4] = opaque about:blank
+    assert_eq!(p.app.tabs.len(), 5);
+    p.app.active_tab = 4;
+    assert_eq!(
+        p.eval("(() => { try { return String(sessionStorage.length); } catch (e) { return e.name; } })()"),
+        "SecurityError",
+        "opaque about:blank popup must still reject sessionStorage with SecurityError"
+    );
+    assert_eq!(
+        p.eval("(() => { try { return String(localStorage.length); } catch (e) { return e.name; } })()"),
+        "SecurityError",
+        "opaque about:blank popup must still reject localStorage with SecurityError"
+    );
+
+    drop(task);
+}

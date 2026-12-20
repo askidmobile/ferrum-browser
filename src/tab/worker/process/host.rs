@@ -445,9 +445,13 @@ impl Host {
                         if opaque_sandbox {
                             return Err(ipc::invalid());
                         }
-                        let reply = self.session.storage.handle(
+                        let blank_origin = (!opaque_sandbox)
+                            .then(|| self.session.popup.creator_origin.as_deref())
+                            .flatten();
+                        let reply = self.session.storage.handle_with_blank_origin(
                             &self.session.profile.origin_storage,
                             net,
+                            blank_origin,
                             data,
                         )?;
                         if self.last_save.elapsed() >= Duration::from_millis(800) {

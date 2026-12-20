@@ -95,6 +95,15 @@ impl StorageBroker {
         net: &Network,
         bytes: &[u8],
     ) -> ipc::Result<Vec<u8>> {
+        self.handle_with_blank_origin(profile, net, None, bytes)
+    }
+    pub fn handle_with_blank_origin(
+        &mut self,
+        profile: &StorageNamespace,
+        net: &Network,
+        blank_origin: Option<&str>,
+        bytes: &[u8],
+    ) -> ipc::Result<Vec<u8>> {
         let (document, op) = <(u64, Action)>::decode(bytes)?;
         if document != net.document {
             return Reply::default().encode();
@@ -102,14 +111,20 @@ impl StorageBroker {
         let answer = match op {
             Action::Open(url) => {
                 let top = net.top();
+                let is_inherited_blank = top.scheme == "about"
+                    && top.opaque.as_deref() == Some("blank")
+                    && matches!(url.scheme.as_str(), "http" | "https")
+                    && blank_origin == Some(url.origin().as_str());
+                let effective_top = if is_inherited_blank { url.clone() } else { top };
                 if self.clients.len() >= 64
-                    || !net.permits(&url)
-                    || !matches!(url.scheme.as_str(), "http" | "https")
-                    || !matches!(top.scheme.as_str(), "http" | "https")
+                    || (!is_inherited_blank
+                        && (!net.permits(&url)
+                            || !matches!(url.scheme.as_str(), "http" | "https")
+                            || !matches!(effective_top.scheme.as_str(), "http" | "https")))
                 {
                     return Reply::default().encode();
                 }
-                let key = partition_key(&top, &url);
+                let key = partition_key(&effective_top, &url);
                 let sub = Subscriber {
                     url,
                     inbox: Arc::default(),

@@ -622,9 +622,7 @@ impl BrowserApp {
                                 self.tabs[idx].popup_alias_origins.insert(key, ao.clone());
                             }
                             let target_closable = self.tabs[idx].is_script_closable();
-                            let committed = (!request.navigate_if_reused)
-                                .then(|| self.tabs[idx].committed_popup_location())
-                                .flatten();
+                            let committed = self.tabs[idx].committed_popup_location();
                             if let Some(caller) = self.tabs.iter_mut().find(|t| {
                                 t.id == opener_key.0 && t.nav_generation == opener_key.1
                             }) {
@@ -671,6 +669,7 @@ impl BrowserApp {
                         req_creator_base.as_ref(),
                         req_creator_origin.as_deref(),
                     );
+                    self.tabs[idx].last_reported_popup_location = None;
                     self.tabs[idx].send_request_with_blank_creator(
                         http_req,
                         true,
@@ -1013,6 +1012,7 @@ impl BrowserApp {
                     let mut req = ferrum_net::HttpRequest::get(url);
                     req.initiator_url = initiator_url;
                     req.referrer_policy = referrer_policy;
+                    tab.last_reported_popup_location = None;
                     tab.send_request_with_blank_creator(
                         req,
                         !replace,

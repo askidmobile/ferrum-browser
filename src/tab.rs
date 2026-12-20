@@ -1168,7 +1168,40 @@ impl Tab {
         } else {
             true
         };
+        if let Some(pid) = req.popup_id {
+            let key = (self.id, self.nav_generation, pid);
+            if !self.matches_popup_key(key) {
+                if self.popup_aliases.len() < 32 {
+                    self.popup_aliases.push(key);
+                    let alias_origin = if req.sandbox.is_none_or(|sb| sb.allow_same_origin) {
+                        req.creator_origin
+                            .clone()
+                            .filter(|o| !o.is_empty() && o != "null")
+                    } else {
+                        None
+                    };
+                    if let Some(ref ao) = alias_origin {
+                        self.popup_alias_origins.insert(key, ao.clone());
+                    }
+                    if !self.is_script_closable() {
+                        self.mark_popup_closable_recursive(pid, false);
+                    }
+                    if let Some((target_url, target_origin)) = self.committed_popup_location() {
+                        if target_origin != "null"
+                            && alias_origin.as_deref() == Some(target_origin.as_str())
+                        {
+                            self.mark_popup_navigated_recursive(pid, &target_url, &target_origin);
+                        } else {
+                            self.mark_popup_navigated_recursive(pid, "", "null");
+                        }
+                    }
+                } else {
+                    self.mark_popup_closed_recursive(pid);
+                }
+            }
+        }
         if can_nav && req.navigate_if_reused && self.is_allowed_open_target(&req.url) {
+            self.last_reported_popup_location = None;
             let blank_creator = (req.url.scheme == "about"
                 && req.url.opaque.as_deref() == Some("blank")
                 && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin))
@@ -3966,11 +3999,24 @@ impl Tab {
                     }
                 }
             }
+            let same_origin_top = !context.opaque
+                && matches!(final_url.scheme.as_str(), "http" | "https")
+                && context
+                    .policy
+                    .ancestors
+                    .first()
+                    .is_some_and(|top| top.same_origin(&final_url));
             ferrum_js::frames::sync_remote_state(
                 &mut rt,
                 context.initial_parent_frames.clone(),
                 context.initial_top_frames.clone(),
                 same_origin_parent,
+                same_origin_parent
+                    .then(|| context.initial_parent_window_name.clone())
+                    .flatten(),
+                same_origin_top
+                    .then(|| context.initial_top_window_name.clone())
+                    .flatten(),
             );
             if let Some(parent_cell) = self.frames.parent.upgrade()
                 && let Ok(mut outer) = parent_cell.try_borrow_mut()
