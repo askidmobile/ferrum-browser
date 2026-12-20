@@ -120,7 +120,7 @@ impl FontSet {
         viewport: MediaViewport,
         base: &Url,
     ) -> Vec<Url> {
-        js.fonts.clear_web_faces();
+        let mut desired: HashMap<String, Vec<WebFace>> = HashMap::new();
         let mut faces: HashMap<String, Vec<_>> = HashMap::new();
         for face in sheets.iter().flat_map(|s| &s.font_faces).take(2048) {
             if face
@@ -128,19 +128,21 @@ impl FontSet {
                 .as_ref()
                 .is_none_or(|v| matches_media_query(v, viewport))
             {
-                faces
-                    .entry(face.family.to_ascii_lowercase())
-                    .or_default()
-                    .push(face);
+                let key = face
+                    .family
+                    .trim()
+                    .trim_matches(['"', '\''])
+                    .to_ascii_lowercase();
+                faces.entry(key).or_default().push(face);
             }
         }
         if faces.is_empty() {
+            js.fonts.set_web_faces(desired);
             return Vec::new();
         }
         let mut needed = HashMap::<String, BTreeSet<(u16, bool)>>::new();
-        let mut chars = BTreeSet::new();
         let mut seen = HashSet::new();
-        for (&id, style) in styles {
+        for style in styles.values() {
             if style.display == ferrum_css::Display::None {
                 continue;
             }
@@ -156,23 +158,13 @@ impl FontSet {
                     }
                 }
             }
-            if let Some(el) = js.doc.as_element(id) {
-                chars.extend(el.input_value.chars().take(4096).map(u32::from));
-                if let Some(hint) = el.get_attr("placeholder") {
-                    chars.extend(hint.chars().take(512).map(u32::from));
-                }
-            }
-        }
-        for node in &js.doc.nodes {
-            if let ferrum_html::NodeKind::Text(s) = &node.kind
-                && let Some(style) = node.parent.and_then(|id| styles.get(&id))
-                && style.display != ferrum_css::Display::None
-            {
-                chars.extend(s.chars().take(16384).map(u32::from));
-            }
         }
 
-        let mut pending = Vec::new();
+        // First pick active weight/italic faces per family, and collect only those
+        // that actually carry `unicode-range` constraints so we skip the full DOM
+        // text scan when no active `@font-face` uses `unicode-range`.
+        let mut selected: Vec<(String, Vec<_>)> = Vec::new();
+        let mut range_checks: Vec<&[(u32, u32)]> = Vec::new();
         for (name, group) in faces {
             let Some(wants) = needed.get(&name) else {
                 continue;
@@ -187,14 +179,99 @@ impl FontSet {
                     *used |= best == Some(WebFace::score(weight, italic, face.weight, face.italic));
                 }
             }
-            for (face, used) in group.iter().zip(active) {
-                if !used
-                    || (!face.ranges.is_empty()
-                        && !face
-                            .ranges
-                            .iter()
-                            .any(|&(a, b)| chars.range(a..=b).next().is_some()))
-                {
+            let mut active_faces = Vec::new();
+            for (face, used) in group.into_iter().zip(active) {
+                if !used {
+                    continue;
+                }
+                let range_idx = if face.ranges.is_empty() {
+                    None
+                } else {
+                    let idx = range_checks.len();
+                    range_checks.push(face.ranges.as_slice());
+                    Some(idx)
+                };
+                active_faces.push((face, range_idx));
+            }
+            if !active_faces.is_empty() {
+                selected.push((name, active_faces));
+            }
+        }
+
+        let mut range_matched = vec![false; range_checks.len()];
+        if !range_checks.is_empty() {
+            let mut unmatched = range_checks.len();
+            let mut seen_ascii = 0u128;
+            let mut seen_cyrillic = 0u128;
+            let mut feed_char = |ch: char| -> bool {
+                let cp = u32::from(ch);
+                if cp < 128 {
+                    let bit = 1u128 << cp;
+                    if seen_ascii & bit != 0 {
+                        return false;
+                    }
+                    seen_ascii |= bit;
+                } else if (0x0400..0x0480).contains(&cp) {
+                    let bit = 1u128 << (cp - 0x0400);
+                    if seen_cyrillic & bit != 0 {
+                        return false;
+                    }
+                    seen_cyrillic |= bit;
+                }
+                for (ranges, matched) in range_checks.iter().zip(&mut range_matched) {
+                    if !*matched && ranges.iter().any(|&(a, b)| cp >= a && cp <= b) {
+                        *matched = true;
+                        unmatched -= 1;
+                        if unmatched == 0 {
+                            return true;
+                        }
+                    }
+                }
+                false
+            };
+
+            let mut all_matched = false;
+            'scan_inputs: for (&id, style) in styles {
+                if style.display == ferrum_css::Display::None {
+                    continue;
+                }
+                if let Some(el) = js.doc.as_element(id) {
+                    for ch in el.input_value.chars().take(4096) {
+                        if feed_char(ch) {
+                            all_matched = true;
+                            break 'scan_inputs;
+                        }
+                    }
+                    if let Some(hint) = el.get_attr("placeholder") {
+                        for ch in hint.chars().take(512) {
+                            if feed_char(ch) {
+                                all_matched = true;
+                                break 'scan_inputs;
+                            }
+                        }
+                    }
+                }
+            }
+            if !all_matched {
+                'scan_text: for node in &js.doc.nodes {
+                    if let ferrum_html::NodeKind::Text(s) = &node.kind
+                        && let Some(style) = node.parent.and_then(|id| styles.get(&id))
+                        && style.display != ferrum_css::Display::None
+                    {
+                        for ch in s.chars().take(16384) {
+                            if feed_char(ch) {
+                                break 'scan_text;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut pending = Vec::new();
+        for (name, group) in selected {
+            for (face, range_idx) in group {
+                if range_idx.is_some_and(|idx| !range_matched[idx]) {
                     continue;
                 }
                 for src in &face.sources {
@@ -210,15 +287,16 @@ impl FontSet {
                     let key = url.to_string();
                     match self.resources.get(&key) {
                         Some(State::Failed) => continue,
-                        Some(State::Ready(slot)) => js.fonts.expose_face(
-                            &name,
-                            WebFace {
-                                slot: *slot,
-                                weights: face.weight,
-                                italic: face.italic,
-                                ranges: face.ranges.clone(),
-                            },
-                        ),
+                        Some(State::Ready(slot)) => {
+                            if js.fonts.has_font_slot(*slot) {
+                                desired.entry(name.clone()).or_default().push(WebFace {
+                                    slot: *slot,
+                                    weights: face.weight,
+                                    italic: face.italic,
+                                    ranges: face.ranges.clone(),
+                                });
+                            }
+                        }
                         Some(State::Loading) => {}
                         None if self.resources.len() < MAX_RESOURCES && self.bytes < MAX_BYTES => {
                             self.resources.insert(key, State::Loading);
@@ -230,6 +308,7 @@ impl FontSet {
                 }
             }
         }
+        js.fonts.set_web_faces(desired);
         pending
     }
 }

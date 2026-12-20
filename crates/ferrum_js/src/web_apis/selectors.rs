@@ -5,13 +5,15 @@ use ferrum_css::{InteractionState, selector::DomQuery};
 use ferrum_html::Document;
 use std::{collections::HashMap, rc::Rc};
 
-const MAX_QUERIES: usize = 64;
+const MAX_QUERIES: usize = 512;
+const EVICT_BATCH: usize = 128;
 const MAX_SELECTOR_BYTES: usize = 256;
 const MAX_SNAPSHOT: usize = 2048;
 
 #[derive(Default)]
 pub(crate) struct Cache {
     entries: HashMap<JsString, Entry>,
+    clock: u64,
     ids: IdIndex,
 }
 
@@ -67,6 +69,7 @@ impl IdIndex {
 struct Entry {
     query: DomQuery,
     snapshot: Option<Snapshot>,
+    stamp: u64,
 }
 
 struct Snapshot {
@@ -77,10 +80,11 @@ struct Snapshot {
 }
 
 impl Entry {
-    fn parse(text: &str) -> Result<Self, String> {
+    fn parse(text: &str, stamp: u64) -> Result<Self, String> {
         Ok(Self {
             query: DomQuery::parse(text)?,
             snapshot: None,
+            stamp,
         })
     }
 
@@ -124,19 +128,43 @@ impl Entry {
 }
 
 impl Cache {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub(crate) fn document_id(&mut self, doc: &Document, name: &str) -> Option<NodeId> {
         self.ids.lookup(doc, name)
     }
 
-    fn entry(entries: &mut HashMap<JsString, Entry>, text: JsString) -> Result<&mut Entry, String> {
+    fn entry<'a>(
+        entries: &'a mut HashMap<JsString, Entry>,
+        clock: &mut u64,
+        text: JsString,
+    ) -> Result<&'a mut Entry, String> {
         use std::collections::hash_map::Entry as Slot;
+        *clock = clock.wrapping_add(1);
+        let stamp = *clock;
         if entries.len() >= MAX_QUERIES && !entries.contains_key(&text) {
-            entries.clear();
+            let mut stamps: Vec<u64> = entries.values().map(|e| e.stamp).collect();
+            let evict_n = EVICT_BATCH.min(stamps.len());
+            if evict_n > 0 {
+                let (_, nth, _) = stamps.select_nth_unstable(evict_n - 1);
+                let cutoff = *nth;
+                entries.retain(|_, e| e.stamp > cutoff);
+            }
+            if entries.len() >= MAX_QUERIES {
+                entries.clear();
+            }
         }
         Ok(match entries.entry(text) {
-            Slot::Occupied(slot) => slot.into_mut(),
+            Slot::Occupied(slot) => {
+                let entry = slot.into_mut();
+                entry.stamp = stamp;
+                entry
+            }
             Slot::Vacant(slot) => {
-                let entry = Entry::parse(slot.key())?;
+                let entry = Entry::parse(slot.key(), stamp)?;
                 slot.insert(entry)
             }
         })
@@ -203,10 +231,10 @@ fn run(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], method: Method) -> Resul
         .or_else(|| crate::realms::focused_node_for_root(rt, owner_doc));
     let mut transient;
     let entry = if text.len() > MAX_SELECTOR_BYTES {
-        transient = Entry::parse(&text).map_err(|_| throw_dom_exception(rt, 12, "SyntaxError"))?;
+        transient = Entry::parse(&text, 0).map_err(|_| throw_dom_exception(rt, 12, "SyntaxError"))?;
         &mut transient
     } else {
-        match Cache::entry(&mut rt.dom_queries.entries, text) {
+        match Cache::entry(&mut rt.dom_queries.entries, &mut rt.dom_queries.clock, text) {
             Ok(entry) => entry,
             Err(_) => return Err(throw_dom_exception(rt, 12, "SyntaxError")),
         }

@@ -395,6 +395,72 @@ fn keyword<T: std::fmt::Debug>(name: T) -> String {
         _ => camel_to_kebab(&s).trim_start_matches('-').into(),
     }
 }
+fn is_layout_independent_computed_prop(k: &str) -> bool {
+    matches!(
+        k,
+        "display"
+            | "visibility"
+            | "opacity"
+            | "color"
+            | "background-color"
+            | "background-image"
+            | "position"
+            | "float"
+            | "clear"
+            | "z-index"
+            | "overflow"
+            | "overflow-x"
+            | "overflow-y"
+            | "cursor"
+            | "pointer-events"
+            | "box-sizing"
+            | "direction"
+            | "unicode-bidi"
+            | "white-space"
+            | "text-align"
+            | "text-transform"
+            | "text-overflow"
+            | "font-family"
+            | "font-weight"
+            | "font-style"
+            | "flex-direction"
+            | "flex-wrap"
+            | "justify-content"
+            | "align-items"
+            | "align-content"
+            | "align-self"
+            | "border-top-style"
+            | "border-right-style"
+            | "border-bottom-style"
+            | "border-left-style"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
+            | "outline-style"
+            | "outline-color"
+            | "content"
+            | "fill"
+            | "stroke"
+            | "fill-opacity"
+            | "stroke-opacity"
+            | "transition"
+            | "transition-property"
+            | "transition-duration"
+            | "transition-timing-function"
+            | "transition-delay"
+            | "animation"
+            | "animation-name"
+            | "animation-duration"
+            | "animation-timing-function"
+            | "animation-delay"
+            | "animation-iteration-count"
+            | "animation-direction"
+            | "animation-fill-mode"
+            | "animation-play-state"
+    )
+}
+
 pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> String {
     let needs_layout_box = k.starts_with("margin") || k.starts_with("padding") || matches!(
         k,
@@ -417,6 +483,8 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
     );
     if needs_layout_box {
         rt.flush_element_layout(n);
+    } else if is_layout_independent_computed_prop(k) {
+        rt.flush_element_style_only(n);
     } else {
         rt.flush_element_style(n);
     }

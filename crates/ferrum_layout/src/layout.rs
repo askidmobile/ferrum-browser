@@ -464,9 +464,32 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
 /// alter box geometry, text wrapping, overflow scrolling, transforms, or
 /// generated pseudo-boxes — allowing an in-place paint-only tree update.
 pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    is_paint_only_change_inner(old, new, false)
+}
+
+/// Like [`is_paint_only_change`], but also permits changes in `motion`
+/// (`transition` / `animation` declarations reconciled by `sample_animations_for_nodes`)
+/// and layer-only `transform` value updates whose `transforms.active()` containing-block
+/// status did not flip — allowing in-place `update_layers` + `update_paint_styles`
+/// without rebuilding the layout tree.
+pub fn is_paint_or_layer_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    is_paint_only_change_inner(old, new, true)
+}
+
+fn is_paint_only_change_inner(
+    old: &ComputedStyle,
+    new: &ComputedStyle,
+    allow_motion_and_layer_transform: bool,
+) -> bool {
     if std::ptr::eq(&**old, &**new) {
         return true;
     }
+    let transform_ok = if allow_motion_and_layer_transform {
+        old.transforms.active() == new.transforms.active()
+    } else {
+        old.transforms == new.transforms
+    };
+    let motion_ok = allow_motion_and_layer_transform || old.motion == new.motion;
     old.display == new.display
         && old.original_display_inline == new.original_display_inline
         && old.own_text_props == new.own_text_props
@@ -478,8 +501,8 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         && old.left == new.left
         && old.z_index == new.z_index
         && old.has_z_index == new.has_z_index
-        && old.transforms == new.transforms
-        && old.motion == new.motion
+        && transform_ok
+        && motion_ok
         && old.isolate == new.isolate
         && old.stacking_context_flags() == new.stacking_context_flags()
         && old.float == new.float
@@ -9560,6 +9583,22 @@ mod overlay_and_scroll_tests {
         let mut diff_motion = base[&a].clone();
         diff_motion.motion = None;
         assert!(!is_paint_only_change(&base[&a], &diff_motion));
+        assert!(is_paint_or_layer_only_change(&base[&a], &diff_motion));
+
+        // Active-to-active transform change is layer-only; none-to-active flips containing block.
+        let t_sheet = parse_stylesheet(
+            "#a { transform: translateX(0px); } #a:hover { transform: translateX(12px); }",
+        );
+        let t0 = compute_styles(
+            &doc,
+            std::slice::from_ref(&t_sheet),
+            vp,
+            &InteractionState::default(),
+        );
+        let t1 = compute_styles(&doc, std::slice::from_ref(&t_sheet), vp, &hovered_a);
+        assert!(!is_paint_only_change(&t0[&a], &t1[&a]));
+        assert!(is_paint_or_layer_only_change(&t0[&a], &t1[&a]));
+        assert!(!is_paint_or_layer_only_change(&base[&a], &t1[&a]));
         let mut with_ap = base[&a].clone();
         with_ap.after_positioned = Some(Box::new(ferrum_css::style::PositionedPseudo {
             content: "x".into(),

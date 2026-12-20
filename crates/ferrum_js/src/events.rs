@@ -54,6 +54,9 @@ pub(crate) struct State {
     anim_attr_gen: Option<u64>,
     has_anim_attr: bool,
     pub(crate) pending_scroll: Vec<(u16, Option<NodeId>)>,
+    /// Conservative superset of `NodeId`s present in `JsRuntime::node_listeners`
+    /// so event dispatch and wheel checks skip non-listened ancestors with zero `String` allocations.
+    pub(crate) listened_nodes: HashSet<NodeId>,
 }
 #[derive(Default)]
 struct Signal {
@@ -63,6 +66,15 @@ struct Signal {
 }
 
 impl State {
+    pub(crate) fn rebuild_listened_nodes(
+        &mut self,
+        node_listeners: &crate::value::fxhash::FxHashMap<(NodeId, String), Vec<Listener>>,
+    ) {
+        self.listened_nodes.clear();
+        for &(nid, _) in node_listeners.keys() {
+            self.listened_nodes.insert(nid);
+        }
+    }
     pub(crate) fn has_signals(&self) -> bool {
         !self.signals.is_empty()
     }
@@ -177,7 +189,10 @@ fn list<'a>(rt: &'a mut JsRuntime, id: ObjId, name: &str) -> &'a mut Vec<Listene
     }
     match kind(rt, id) {
         Some(n) if n == rt.doc.root() => rt.doc_listeners.entry(name.to_owned()).or_default(),
-        Some(n) => rt.node_listeners.entry((n, name.to_owned())).or_default(),
+        Some(n) => {
+            rt.events.listened_nodes.insert(n);
+            rt.node_listeners.entry((n, name.to_owned())).or_default()
+        }
         None => rt
             .events
             .other
@@ -193,7 +208,12 @@ fn get_list<'a>(rt: &'a JsRuntime, id: ObjId, name: &str) -> Option<&'a Vec<List
     }
     match kind(rt, id) {
         Some(n) if n == rt.doc.root() => rt.doc_listeners.get(name),
-        Some(n) => rt.node_listeners.get(&(n, name.to_string())),
+        Some(n) => {
+            if !rt.events.listened_nodes.contains(&n) {
+                return None;
+            }
+            rt.node_listeners.get(&(n, name.to_string()))
+        }
         None => rt.events.other.get(&id)?.get(name),
     }
 }
@@ -363,6 +383,7 @@ pub(crate) fn clear_reopened_document_listeners(
         sub_nodes.insert(nid);
     }
     rt.node_listeners.retain(|(nid, _), _| !sub_nodes.contains(nid));
+    rt.events.rebuild_listened_nodes(&rt.node_listeners);
 
     let mut targets: Vec<ObjId> = Vec::new();
     if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid)
@@ -527,8 +548,9 @@ impl JsRuntime {
                     {
                         return true;
                     }
-                } else if check_list(self.node_listeners.get(&(node, "wheel".to_owned())))
-                    || check_list(self.node_listeners.get(&(node, "mousewheel".to_owned())))
+                } else if self.events.listened_nodes.contains(&node)
+                    && (check_list(self.node_listeners.get(&(node, "wheel".to_owned())))
+                        || check_list(self.node_listeners.get(&(node, "mousewheel".to_owned()))))
                 {
                     return true;
                 }
@@ -798,16 +820,27 @@ fn call(rt: &mut JsRuntime, callback: ObjId, id: ObjId, event: ObjId, handler: b
     rt.drain_microtasks();
 }
 fn property(rt: &mut JsRuntime, id: ObjId, name: &str, event: ObjId) {
-    let key = format!("on{name}");
-    if let Some(&f)=rt.requests.targets.get(&id).and_then(|handlers|handlers.get(key.as_str())){
+    let mut stack_buf = [0u8; 64];
+    let owned_key;
+    let key: &str = if name.len() <= 62 {
+        stack_buf[0] = b'o';
+        stack_buf[1] = b'n';
+        stack_buf[2..2 + name.len()].copy_from_slice(name.as_bytes());
+        // SAFETY: "on" is ASCII and `name` is valid UTF-8.
+        std::str::from_utf8(&stack_buf[..2 + name.len()]).unwrap()
+    } else {
+        owned_key = format!("on{name}");
+        owned_key.as_str()
+    };
+    if let Some(&f)=rt.requests.targets.get(&id).and_then(|handlers|handlers.get(key)){
         call(rt,f,id,event,true);
         return;
     }
-    if let Some(f) = rt.indexed.callback(id, &key) {
+    if let Some(f) = rt.indexed.callback(id, key) {
         call(rt, f, id, event, true);
         return;
     }
-    if let Some(prop) = rt.heap[id.0].props.get(&key) {
+    if let Some(prop) = rt.heap[id.0].props.get(key) {
         if let JsVal::Object(f) = prop.value
             && rt.is_callable(f)
         {
@@ -855,8 +888,8 @@ fn property(rt: &mut JsRuntime, id: ObjId, name: &str, event: ObjId) {
     } else {
         rt.realms.current
     };
-    if crate::trusted::handler(&key)
-        && let Some(code) = node.and_then(|n| rt.doc.get_attribute(n, &key))
+    if crate::trusted::handler(key)
+        && let Some(code) = node.and_then(|n| rt.doc.get_attribute(n, key))
     {
         let is_window_handler = rt.realms.realm_for_global(id).is_some();
         let compiled = rt.with_realm(target_realm, |rt| {
@@ -2379,11 +2412,13 @@ impl JsRuntime {
                 .get(&self.global_obj)
                 .and_then(|m| m.get(name))
         };
-        let doc_lookup = (self.current_doc_root(), name.to_owned());
+        let doc_root = self.current_doc_root();
         let doc_list = if self.realms.current == 0 {
             self.doc_listeners.get(name)
+        } else if self.events.listened_nodes.contains(&doc_root) {
+            self.node_listeners.get(&(doc_root, name.to_owned()))
         } else {
-            self.node_listeners.get(&doc_lookup)
+            None
         };
         if listens(win_list, false)
             || listens(doc_list, false)
@@ -2391,10 +2426,16 @@ impl JsRuntime {
         {
             return true;
         }
-        let mut lookup = (target, name.to_owned());
+        let mut lookup: Option<(NodeId, String)> = None;
         let mut observes = |id: NodeId| {
-            lookup.0 = id;
-            listens(self.node_listeners.get(&lookup), id == target)
+            let has_node_listener = if self.events.listened_nodes.contains(&id) {
+                let pair = lookup.get_or_insert_with(|| (id, name.to_owned()));
+                pair.0 = id;
+                listens(self.node_listeners.get(pair), id == target)
+            } else {
+                false
+            };
+            has_node_listener
                 || (bubbles || id == target)
                     && (self
                         .dom_wrappers

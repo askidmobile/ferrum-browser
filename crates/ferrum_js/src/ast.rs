@@ -484,6 +484,13 @@ pub enum ClassConstructor {
     Derived,
 }
 #[derive(Debug, Clone)]
+pub struct CallHoistPlan {
+    pub lexicals: Vec<crate::value::JsString>,
+    pub vars: Vec<crate::value::JsString>,
+    pub funcs: Vec<(crate::value::JsString, Arc<FunctionAst>)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct FunctionAst {
     pub constructor: Option<ClassConstructor>,
     pub implicit: bool,
@@ -504,8 +511,11 @@ pub struct FunctionAst {
     pub simple_params: bool,
     /// Parsed pure numeric expression body for allocation-free helper calls.
     pub fast_num: Option<crate::fastnum::NumCode>,
-    /// Cached pre-order list of simple `var` bindings hoisted on every call.
-    pub simple_hoists: std::sync::OnceLock<Option<Vec<crate::value::JsString>>>,
+    /// Cached declaration-instantiation plan for ES6 `let`/`const`/`class`/`var`/function bodies.
+    pub hoist_plan: std::sync::OnceLock<Option<CallHoistPlan>>,
+    /// Cached lowered coroutine bytecode for `async` and generator functions.
+    pub(crate) coroutine_code:
+        std::sync::OnceLock<Result<crate::vm::coroutine::CompiledCoroutine, ()>>,
 }
 
 impl FunctionAst {

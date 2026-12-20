@@ -68,6 +68,7 @@ fn observe(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsV
 fn take(rt: &mut JsRuntime, id: ObjId) -> JsVal {
     let pending = rt.doc.mutations.take(id.0);
     let mut items = Vec::with_capacity(pending.len());
+    let empty_nodes: std::rc::Rc<Vec<ferrum_html::NodeId>> = std::rc::Rc::new(Vec::new());
     for record in pending {
         let obj = rt.alloc_obj(
             Some(rt.dom_interfaces["MutationRecord"]),
@@ -75,8 +76,8 @@ fn take(rt: &mut JsRuntime, id: ObjId) -> JsVal {
         );
         let mut prev = JsVal::Null;
         let mut next = JsVal::Null;
-        let mut added = Vec::new();
-        let mut removed = Vec::new();
+        let mut added: Option<Vec<ferrum_html::NodeId>> = None;
+        let mut removed: Option<Vec<ferrum_html::NodeId>> = None;
         let mut name = JsVal::Null;
         let mut attr_ns = JsVal::Null;
         let ty = match record.change.as_ref() {
@@ -98,14 +99,20 @@ fn take(rt: &mut JsRuntime, id: ObjId) -> JsVal {
                 if let Some(n) = kids.next {
                     next = wrap_dom_node(rt, n);
                 }
-                added = kids.added.clone();
-                removed = kids.removed.clone();
+                if !kids.added.is_empty() {
+                    added = Some(kids.added.clone());
+                }
+                if !kids.removed.is_empty() {
+                    removed = Some(kids.removed.clone());
+                }
                 "childList"
             }
         };
         let target = wrap_dom_node(rt, record.target);
-        let added = collections::create(rt, record.target, Source::Snapshot(added.into()));
-        let removed = collections::create(rt, record.target, Source::Snapshot(removed.into()));
+        let added_rc = added.map(std::rc::Rc::new).unwrap_or_else(|| std::rc::Rc::clone(&empty_nodes));
+        let removed_rc = removed.map(std::rc::Rc::new).unwrap_or_else(|| std::rc::Rc::clone(&empty_nodes));
+        let added = collections::create(rt, record.target, Source::Snapshot(added_rc));
+        let removed = collections::create(rt, record.target, Source::Snapshot(removed_rc));
         for (k, v) in [
             ("target", target),
             ("type", JsVal::str(ty)),

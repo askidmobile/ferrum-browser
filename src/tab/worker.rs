@@ -2623,7 +2623,7 @@ impl Renderer {
             && (has_scroll_input
                 || self
                     .last_scroll_input
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(40)));
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(120)));
         if self.sticky_media_activated
             && self.activated_gen != Some(tab.nav_generation)
             && let Some(js) = &mut tab.js

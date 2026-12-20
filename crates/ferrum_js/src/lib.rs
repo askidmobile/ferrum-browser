@@ -1621,4 +1621,149 @@ mod tests {
         assert!(rt.console_counts.len() <= crate::vm::MAX_CONSOLE_ENTRIES);
         assert!(rt.console_timers.len() <= crate::vm::MAX_CONSOLE_ENTRIES);
     }
+
+    #[test]
+    fn es6_hoist_plan_and_coroutine_code_cache_preserve_semantics() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let out = rt
+            .eval_script(
+                r#"
+                "use strict";
+                function es6(a, b) {
+                    const c = a + b;
+                    let tdz = false;
+                    class Box { constructor(v) { this.v = v; } }
+                    var v = helper(c);
+                    function helper(x) { return x * 2; }
+                    if (c > 0) {
+                        function blockOnly() { return 99; }
+                        tdz = blockOnly() === 99;
+                    }
+                    return new Box(v).v + (tdz ? 1 : 0);
+                }
+                function tdzCheck() {
+                    try { return x; } catch (e) { let x = 1; return e.name; }
+                }
+                function defParam(a = 5) {
+                    var a;
+                    const b = a + 1;
+                    return b;
+                }
+                function* gen(n) {
+                    const base = n * 10;
+                    yield base + 1;
+                    yield base + 2;
+                }
+                async function asyncAdd(x) {
+                    const y = await Promise.resolve(x + 3);
+                    return y * 2;
+                }
+                let sum = 0;
+                for (let i = 0; i < 8; i++) {
+                    sum += es6(i, 1);
+                }
+                let gsum = 0;
+                for (let i = 0; i < 4; i++) {
+                    const it = gen(i);
+                    gsum += it.next().value + it.next().value;
+                }
+                window.__asyncOut = 0;
+                asyncAdd(4).then(v => { window.__asyncOut += v; });
+                asyncAdd(10).then(v => { window.__asyncOut += v; });
+                `${sum}|${tdzCheck()}|${defParam()}|${defParam(9)}|${gsum}`;
+                "#,
+            )
+            .expect("es6 hoist and coroutine eval");
+        rt.drain_microtasks();
+        let async_out = rt.eval_script("window.__asyncOut").unwrap();
+        assert_eq!(rt.val_to_string(&out), "80|ReferenceError|6|10|132");
+        assert_eq!(rt.val_to_string(&async_out), "40");
+    }
+
+    #[test]
+    fn dom_ic_with_react_expandos_and_noop_classlist_and_style_only_gcss() {
+        let mut rt = new_test_rt(
+            "<!doctype html><html><body><div id='card' class='a b' style='width:100px;height:40px;color:rgb(1,2,3)'>Hi</div></body></html>",
+        );
+        rt.flush_layout();
+        rt.dom_mutated = false;
+
+        // 1. DOM IC works even when React-style expando properties exist on the wrapper.
+        let ic_res = rt
+            .eval_script(
+                r#"
+                var el = document.getElementById('card');
+                el['__reactFiber$xyz'] = { tag: 5 };
+                el['__reactProps$xyz'] = { onClick: null };
+                var ok = 0;
+                for (var i = 0; i < 16; i++) {
+                    if (el.tagName === 'DIV' && el.nodeType === 1 && el['__reactFiber$xyz'].tag === 5) {
+                        ok++;
+                    }
+                }
+                ok;
+                "#,
+            )
+            .expect("DOM IC with expandos");
+        assert_eq!(rt.val_to_string(&ic_res), "16");
+
+        // 2. No-op classList.add / remove must NOT bump dirty_generation or set dom_mutated,
+        // while still delivering MutationObserver attribute records per WHATWG DOM.
+        let gen_before = rt.doc.dirty_generation;
+        rt.dom_mutated = false;
+        rt.eval_script(
+            r#"
+            window.__muts = 0;
+            var mo = new MutationObserver(recs => { window.__muts += recs.length; });
+            mo.observe(el, { attributes: true });
+            el.classList.add('a');
+            el.classList.remove('not-present');
+            "#,
+        )
+        .expect("no-op classList");
+        rt.drain_microtasks();
+        assert_eq!(rt.doc.dirty_generation, gen_before);
+        assert!(!rt.dom_mutated);
+        let muts = rt.eval_script("window.__muts").unwrap();
+        assert_eq!(rt.val_to_string(&muts), "2");
+
+        // 3. Layout-independent getComputedStyle(el).color updates styles WITHOUT flushing layout.
+        let color_res = rt
+            .eval_script(
+                r#"
+                el.style.color = 'rgb(10, 20, 30)';
+                getComputedStyle(el).color;
+                "#,
+            )
+            .expect("style-only getComputedStyle");
+        assert_eq!(rt.val_to_string(&color_res), "rgb(10, 20, 30)");
+        assert!(
+            rt.pending_layout(),
+            "style-only getComputedStyle(color) must not run full layout"
+        );
+        // Subsequent geometry read still flushes layout cleanly.
+        let w = rt
+            .eval_script("document.getElementById('card').offsetWidth")
+            .expect("offsetWidth");
+        assert_eq!(rt.val_to_string(&w), "100");
+        assert!(!rt.pending_layout());
+    }
+
+    #[test]
+    fn selector_cache_holds_over_64_queries_with_bounded_eviction() {
+        let mut rt = new_test_rt("<!doctype html><html><body><div id='a' class='x'></div></body></html>");
+        rt.eval_script(
+            r#"
+            for (let i = 0; i < 600; i++) {
+                document.querySelector('.q' + i);
+            }
+            "#,
+        )
+        .expect("selector queries");
+        let n = rt.dom_queries.len();
+        assert!(
+            n > 64 && n <= 512,
+            "selector cache must retain >64 entries with bounded eviction <=512, got {n}"
+        );
+    }
 }

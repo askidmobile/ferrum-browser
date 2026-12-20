@@ -6155,15 +6155,31 @@ impl Tab {
         {
             let tick = js.take_js_tick_telemetry();
             let tick_total = tick.total_us();
-            if tick_total > 0 {
-                self.telemetry.js_eval_us = tick.eval_us;
-                self.telemetry.js_timers_us = tick.timers_us;
-                self.telemetry.js_raf_us = tick.raf_us;
-                self.telemetry.js_events_us = tick.events_us;
-                self.telemetry.js_microtasks_obs_us = tick.microtasks_obs_us;
-                self.telemetry.js_gc_us = tick.gc_us;
-                self.telemetry.cum_js_us =
-                    self.telemetry.cum_js_us.wrapping_add(u64::from(tick_total));
+            if tick_total > 0 || tick.forced_style_us > 0 || tick.forced_layout_us > 0 {
+                if tick_total > 0 {
+                    self.telemetry.js_eval_us = tick.eval_us;
+                    self.telemetry.js_timers_us = tick.timers_us;
+                    self.telemetry.js_raf_us = tick.raf_us;
+                    self.telemetry.js_events_us = tick.events_us;
+                    self.telemetry.js_microtasks_obs_us = tick.microtasks_obs_us;
+                    self.telemetry.js_gc_us = tick.gc_us;
+                    self.telemetry.cum_js_us =
+                        self.telemetry.cum_js_us.wrapping_add(u64::from(tick_total));
+                }
+                if tick.forced_style_us > 0 {
+                    self.telemetry.style_us = tick.forced_style_us;
+                    self.telemetry.cum_style_us = self
+                        .telemetry
+                        .cum_style_us
+                        .wrapping_add(u64::from(tick.forced_style_us));
+                }
+                if tick.forced_layout_us > 0 {
+                    self.telemetry.layout_us = tick.forced_layout_us;
+                    self.telemetry.cum_layout_us = self
+                        .telemetry
+                        .cum_layout_us
+                        .wrapping_add(u64::from(tick.forced_layout_us));
+                }
                 self.telemetry_seq = self.telemetry_seq.wrapping_add(1);
             }
         }
@@ -7092,7 +7108,7 @@ impl Tab {
                     &mut js.fonts,
                 );
             }
-            if !ferrum_layout::is_paint_only_change(old_st, new_st) {
+            if !ferrum_layout::is_paint_or_layer_only_change(old_st, new_st) {
                 need_full = true;
                 break;
             }
@@ -7116,6 +7132,7 @@ impl Tab {
         }
 
         let mut changed: HashMap<NodeId, ComputedStyle> = HashMap::new();
+        let mut motion_only_updates: Vec<(NodeId, ComputedStyle)> = Vec::new();
         let mut svg_affected = false;
         let mut any_transform_changed = false;
         if !need_full {
@@ -7127,7 +7144,7 @@ impl Tab {
                 if std::ptr::eq(&**old_st, &**new_st) {
                     continue;
                 }
-                if !ferrum_layout::is_paint_only_change(old_st, new_st) {
+                if !ferrum_layout::is_paint_or_layer_only_change(old_st, new_st) {
                     need_full = true;
                     break;
                 }
@@ -7145,6 +7162,8 @@ impl Tab {
                         svg_affected = true;
                     }
                     changed.insert(nid, new_st.clone());
+                } else if old_st.motion != new_st.motion {
+                    motion_only_updates.push((nid, new_st.clone()));
                 }
             }
         }
@@ -7156,6 +7175,11 @@ impl Tab {
             return;
         }
         if changed.is_empty() {
+            if !motion_only_updates.is_empty() {
+                js.view.styles = Rc::default();
+                Rc::make_mut(&mut self.styles).extend(motion_only_updates);
+                js.view.styles = Rc::clone(&self.styles);
+            }
             return;
         }
         if tree.affects_typographic_pseudo_runs(&changed) {
@@ -7192,6 +7216,7 @@ impl Tab {
         // (and forcing a full-page repaint!) when paint-only nodes (including cards
         // with `:hover` `box-shadow`, `outline`, `text-shadow`, and transitions) changed.
         let mut localized_hover_ok = !svg_changed
+            && !any_transform_changed
             && !self.retained_scroll_bufs.is_empty()
             && self
                 .retained_scroll_bufs
@@ -7309,12 +7334,16 @@ impl Tab {
         js.view.layout = None;
         js.view.styles = Rc::default();
         let bounds_changed = if any_transform_changed {
-            Rc::make_mut(tree).update_layers(&changed)
+            let moved = Rc::make_mut(tree).update_layers(&changed);
+            Rc::make_mut(tree).update_paint_styles(&changed);
+            moved
         } else {
             Rc::make_mut(tree).update_paint_styles(&changed);
             false
         };
-        Rc::make_mut(&mut self.styles).extend(changed);
+        let styles_mut = Rc::make_mut(&mut self.styles);
+        styles_mut.extend(changed);
+        styles_mut.extend(motion_only_updates);
         if svg_changed {
             self.svg_cache.clear();
             self.svg_cache_fingerprints.clear();
@@ -15175,5 +15204,68 @@ mod scroll_blit_tests {
         assert_eq!(tab_memory_limit_for_total_ram(Some(64 * GIB)), 8 * GIB);
         assert_eq!(tab_memory_limit_for_total_ram(Some(128 * GIB)), 8 * GIB);
         assert!(tab_memory_limit_bytes() >= 2 * GIB);
+    }
+
+    #[test]
+    fn hover_with_transition_and_active_transform_updates_without_full_relayout() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff;}
+            #card{
+                width:120px;height:80px;background:#eeeeee;color:#111111;
+                transform:translateX(0px);
+            }
+            #card:hover{
+                transition:color 0.2s linear;
+                transform:translateX(16px);
+                color:#ff0000;
+            }
+        </style></head><body><div id="card">Card</div></body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/hover-transform-motion").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 300.0, height: 160.0 };
+        let mut tab = Tab::empty(97, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(300, 160);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        assert!(!tab.needs_style_and_layout);
+
+        tab.handle_mouse_move(vp, 40.0, 30.0, Modifiers::default(), &mut fonts);
+        tab.apply_hover_styles();
+        assert!(
+            !tab.needs_style_and_layout,
+            "hovering active-transform + transition element must update in-place without full relayout"
+        );
+        let card_id = tab.doc().unwrap().get_element_by_id("card").unwrap();
+        let bounds = tab.layout.as_ref().unwrap().node_bounds[&card_id];
+        assert!(
+            (bounds.x - 16.0).abs() < 0.5,
+            "update_layers must translate hovered card bounds to x=16, got {bounds:?}"
+        );
+    }
+
+    #[test]
+    fn font_resolve_is_idempotent_and_preserves_web_faces_without_churn() {
+        let html = "<!doctype html><html><head><style>\
+            @font-face { font-family: 'TestWebFont'; src: url('https://example.test/f.woff2'); }\
+            body { font-family: 'TestWebFont', sans-serif; }\
+            </style></head><body><p>Hello world</p></body></html>";
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/fonts").unwrap();
+        let mut tab = Tab::empty(98, url.clone(), http, &storage, 300.0, 160.0);
+        tab.install_html_document(url.clone(), html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(300, 160);
+        tab.paint(&mut painter, &mut fonts, Rect { x: 0.0, y: 0.0, width: 300.0, height: 160.0 }, false);
+
+        // Calling `FontSet::resolve` again with no changes must leave `set_web_faces` idempotent.
+        let sheets: Vec<Rc<Stylesheet>> = tab.stylesheets.iter().map(|(_, s)| Rc::clone(s)).collect();
+        let vp = MediaViewport { width: 300.0, height: 160.0, dark_mode: false, reduced_motion: false };
+        let js = tab.js.as_mut().unwrap();
+        let pending = tab.font_set.resolve(js, &tab.styles, &sheets, vp, &url);
+        assert!(pending.is_empty());
+        assert!(!js.fonts.set_web_faces(HashMap::new()));
     }
 }

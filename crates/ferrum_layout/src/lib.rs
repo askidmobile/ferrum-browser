@@ -27,8 +27,8 @@ pub use box_model::{
     ScrollExtent, SearchMatch, TextRun,
 };
 pub use layout::{
-    build_layout_tree, is_paint_only_change, InnerScrollBlitSpec, LayoutContext,
-    ScrollBlitFixedPlan,
+    build_layout_tree, is_paint_only_change, is_paint_or_layer_only_change, InnerScrollBlitSpec,
+    LayoutContext, ScrollBlitFixedPlan,
 };
 pub use paint_and_hit::{
     find_scrollable_container_at, hit_test_webpage, hit_test_webpage_scrolled,

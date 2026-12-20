@@ -30,6 +30,7 @@ pub struct View {
     pub cascade: ferrum_css::style::StyleCache,
     generation: Option<u64>,
     visual_generation: Option<u64>,
+    style_generation: Option<u64>,
     pub(crate) capture_epoch: u64,
     prepared: bool,
     layout_cost: std::time::Duration,
@@ -77,6 +78,7 @@ impl View {
         self.fallback_key = None;
         self.generation = Some(generation);
         self.visual_generation = Some(visual_generation);
+        self.style_generation = Some(visual_generation);
     }
 
     pub(crate) fn scroll_axes(&self) -> ferrum_layout::ScrollAxes<'_> {
@@ -392,6 +394,15 @@ pub(crate) fn get(rt: &mut JsRuntime, id: NodeId, k: &str) -> Option<JsVal> {
     if rt.doc.as_element(id).is_none() {
         return None;
     }
+    if matches!(k, "scrollTop" | "scrollLeft") {
+        // When layout is already up to date on the main document, `scrollTop`/`scrollLeft`
+        // can return immediately without re-scanning animations or building box metrics.
+        if rt.pending_layout() || !crate::web_apis::is_connected_to_main_doc(&rt.doc, id) {
+            rt.flush_element_layout(id);
+        }
+        let (x, y) = position(rt, Some(id));
+        return Some(JsVal::Number(if k == "scrollLeft" { x } else { y } as f64));
+    }
     rt.flush_box_metric(id, k);
     let m = metrics(rt, id);
     let b = rt.node_bounds.get(&id).copied().unwrap_or_default();
@@ -502,7 +513,9 @@ pub(crate) fn set(rt: &mut JsRuntime, id: NodeId, key: &str, v: &JsVal) -> bool 
     if !matches!(key, "scrollTop" | "scrollLeft") {
         return false;
     }
-    rt.flush_element_layout(id);
+    if rt.pending_layout() || !crate::web_apis::is_connected_to_main_doc(&rt.doc, id) {
+        rt.flush_element_layout(id);
+    }
     let (x, y) = position(rt, Some(id));
     let (x, y) = if key == "scrollTop" {
         (x, num(v))

@@ -1423,6 +1423,20 @@ impl Document {
         };
         self.component_attribute(node, &canonical, Some(value));
         self.attribute_record(node, &canonical, false);
+        // Check unchanged writes read-only before `as_element_mut` (`Arc::make_mut`)
+        // so repeated identical `setAttribute` / `classList` writes do not clone `ElementFields`.
+        if let Some(el) = self.as_element(node) {
+            let has_cssom = canonical.eq_ignore_ascii_case("style") && el.cssom_style.is_some();
+            if !has_cssom
+                && let Some(index) = el.find_attr_by_qname(&canonical, false)
+                && el.attributes[index].1 == value
+                && !(el.tag_name == "canvas"
+                    && (canonical.eq_ignore_ascii_case("width")
+                        || canonical.eq_ignore_ascii_case("height")))
+            {
+                return;
+            }
+        }
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
             let had_cssom =

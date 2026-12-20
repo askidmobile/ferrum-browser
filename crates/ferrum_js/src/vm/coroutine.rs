@@ -948,8 +948,19 @@ struct Frame {
     items: Option<Items>,
     in_body: bool,
 }
+#[derive(Clone)]
+pub(crate) struct CompiledCoroutine(Arc<[Op]>);
+
+impl std::fmt::Debug for CompiledCoroutine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledCoroutine")
+            .field("ops", &self.0.len())
+            .finish()
+    }
+}
+
 pub(super) struct Execution {
-    code: Vec<Op>,
+    code: Arc<[Op]>,
     pc: usize,
     root: EnvId,
     env: EnvId,
@@ -1299,18 +1310,25 @@ pub(super) fn start(
     this: JsVal,
 ) -> Result<JsVal, JsVal> {
     rt.retain_scope(env);
-    let mut compiler = Compiler {
-        async_generator: ast.is_async && ast.is_generator,
-        ..Default::default()
-    };
-    compiler.list(ast.body.clone());
-    if compiler.too_deep {
+    let compiled = ast.coroutine_code.get_or_init(|| {
+        let mut compiler = Compiler {
+            async_generator: ast.is_async && ast.is_generator,
+            ..Default::default()
+        };
+        compiler.list(ast.body.clone());
+        if compiler.too_deep {
+            Err(())
+        } else {
+            Ok(CompiledCoroutine(Arc::from(compiler.ops)))
+        }
+    });
+    let Ok(compiled) = compiled else {
         return Err(rt.throw_str("RangeError: coroutine nesting limit"));
-    }
+    };
     let origin = ast.source.as_ref().map(|s| Arc::clone(&s.origin));
     let start_pos = ast.source.as_ref().map_or(0, |s| s.start);
     let exec = Execution::new(
-        compiler.ops,
+        Arc::clone(&compiled.0),
         env,
         this,
         func,
@@ -1357,7 +1375,7 @@ impl ModuleCode {
     }
     pub(super) fn run(self, rt: &mut JsRuntime, env: EnvId, promise: ObjId) -> Result<(), JsVal> {
         let exec = Execution::new(
-            self.ops,
+            Arc::from(self.ops),
             env,
             JsVal::Undefined,
             None,
@@ -1375,7 +1393,7 @@ impl ModuleCode {
 impl Execution {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        code: Vec<Op>,
+        code: Arc<[Op]>,
         env: EnvId,
         this: JsVal,
         func: Option<ObjId>,
