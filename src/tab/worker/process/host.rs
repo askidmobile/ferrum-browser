@@ -1202,7 +1202,11 @@ fn run_document(
         activated |= work_activates_media(&first);
         for item in &first.input {
             match item {
-                Input::Task(Command::OpenerClosed(..)) => opener_closed = true,
+                Input::Task(Command::OpenerClosed(oid, ogen, pid))
+                    if init.popup.opener == Some((*oid, *ogen, *pid)) =>
+                {
+                    opener_closed = true;
+                }
                 Input::Task(Command::SyncNamedWindows(names)) => {
                     latest_host_names = Some(names.clone());
                 }
@@ -1225,7 +1229,11 @@ fn run_document(
                 activated |= work_activates_media(&work);
                 for item in &work.input {
                     match item {
-                        Input::Task(Command::OpenerClosed(..)) => opener_closed = true,
+                        Input::Task(Command::OpenerClosed(oid, ogen, pid))
+                            if init.popup.opener == Some((*oid, *ogen, *pid)) =>
+                        {
+                            opener_closed = true;
+                        }
                         Input::Task(Command::SyncNamedWindows(names)) => {
                             latest_host_names = Some(names.clone());
                         }

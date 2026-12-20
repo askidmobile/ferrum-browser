@@ -7485,6 +7485,11 @@ fn chained_blank_origin_remote_frame_blank_top_origin_and_alias_peer_close_notif
         "true",
         "closing alias sender A must mark B's retained event.source reply proxy as closed"
     );
+    assert_eq!(
+        p.eval("String(Boolean(window.opener) && !window.opener.closed)"),
+        "true",
+        "closing alias sender A must leave B's primary opener alive"
+    );
 
     // 3. Cross-origin host-managed iframe (`frame_base`) navigating `_top` to `about:blank`
     // must give the top tab `frame_base` as its origin and `/xo-dir/` as its base, NOT `base`.
