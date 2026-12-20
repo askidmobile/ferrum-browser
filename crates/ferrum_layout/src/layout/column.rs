@@ -18,19 +18,47 @@ fn measure(item: &LayoutNode, main: f32) -> Size {
     };
     let limit = |val: &LengthVal| resolve_height_len(val, main).map(outer);
     let measured = item.dims.margin_box().height;
+    let natural_outer = item.natural_height.map_or(measured, |height| height + edges);
     let preferred = limit(&s.height);
     let max = limit(&s.max_height).unwrap_or(f32::INFINITY);
     let min = limit(&s.min_height).unwrap_or_else(|| {
         if !matches!(s.overflow_y, Overflow::Visible | Overflow::Clip) {
             return edges;
         }
-        let content = item
-            .natural_height
-            .map_or(measured, |height| height + edges);
-        content.min(preferred.unwrap_or(f32::INFINITY)).min(max)
+        natural_outer.min(preferred.unwrap_or(f32::INFINITY)).min(max)
     });
+    let intrinsic_basis = (s.flex_basis.is_auto() && s.flex_basis_intrinsic.is_intrinsic()).then(
+        || match s.flex_basis_intrinsic {
+            IntrinsicSize::FitContent => {
+                if main > 0.0 {
+                    natural_outer.min(main.max(natural_outer))
+                } else {
+                    natural_outer
+                }
+            }
+            IntrinsicSize::FitContentFn => s
+                .get_sizing_fn("flex-basis")
+                .and_then(limit)
+                .map_or(natural_outer, |arg| natural_outer.min(arg.max(edges))),
+            IntrinsicSize::Stretch => {
+                if main > 0.0 {
+                    main.max(edges)
+                } else {
+                    natural_outer
+                }
+            }
+            IntrinsicSize::StretchFn => s
+                .get_sizing_fn("flex-basis")
+                .and_then(limit)
+                .unwrap_or(natural_outer),
+            _ => natural_outer,
+        },
+    );
     Size {
-        base: limit(&s.flex_basis).or(preferred).unwrap_or(measured),
+        base: limit(&s.flex_basis)
+            .or(intrinsic_basis)
+            .or(preferred)
+            .unwrap_or(measured),
         edges,
         min,
         max,
@@ -84,7 +112,10 @@ fn clamp_stretched_content_width(
             ctx,
             id,
             style,
+            "max-width",
             style.max_width_intrinsic,
+            cw,
+            pb,
             avail_c,
             true,
         );
@@ -105,7 +136,10 @@ fn clamp_stretched_content_width(
             ctx,
             id,
             style,
+            "min-width",
             style.min_width_intrinsic,
+            cw,
+            pb,
             avail_c,
             true,
         );
@@ -390,6 +424,20 @@ pub(super) fn arrange(
         } else {
             distribute(parent.style.justify_content, free, count, reverse, false)
         };
+        let baseline_group_width = boxes
+            .iter()
+            .filter(|b| {
+                b.style.align_self.unwrap_or(parent.style.align_items) == AlignItems::Baseline
+                    && !b.style.margin_left.is_auto()
+                    && !b.style.margin_right.is_auto()
+            })
+            .map(|b| b.dims.margin_box().width)
+            .fold(0.0f32, f32::max);
+        let baseline_group_dx = if cross_reverse && baseline_group_width > 0.0 {
+            (line_width - baseline_group_width).max(0.0)
+        } else {
+            0.0
+        };
         let mut cursor = space.start;
         for mut item in boxes {
             let mb = item.dims.margin_box();
@@ -398,13 +446,14 @@ pub(super) fn arrange(
             if if reverse { bottom } else { top } {
                 cursor += unit;
             }
+            let align = item.style.align_self.unwrap_or(parent.style.align_items);
             let dx = cross_offset(
-                item.style.align_self.unwrap_or(parent.style.align_items),
+                align,
                 line_width - mb.width,
                 item.style.margin_left.is_auto(),
                 item.style.margin_right.is_auto(),
                 cross_reverse,
-                0.,
+                baseline_group_dx,
             );
             let y = parent.dims.content.y + physical(reverse, main, cursor, mb.height);
             item.translate_subtree(x + dx - mb.x, y - mb.y);

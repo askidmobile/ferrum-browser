@@ -26,6 +26,7 @@ pub struct AnimationFrame {
 pub struct ImageResource {
     inner: ResourceInner,
     tainted: bool,
+    has_intrinsic_size: (bool, bool),
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +120,7 @@ impl From<RgbaImage> for ImageResource {
         Self {
             inner: ResourceInner::Static(Arc::new(Level::new(image))),
             tainted: false,
+            has_intrinsic_size: (true, true),
         }
     }
 }
@@ -244,7 +246,18 @@ impl ImageResource {
                 frame: 0,
             },
             tainted: false,
+            has_intrinsic_size: (true, true),
         })
+    }
+
+    pub fn with_intrinsic_size_flags(mut self, has_width: bool, has_height: bool) -> Self {
+        self.has_intrinsic_size = (has_width, has_height);
+        self
+    }
+
+    #[inline]
+    pub fn has_intrinsic_size(&self) -> (bool, bool) {
+        self.has_intrinsic_size
     }
 
     /// Taint follows the decoded pixels through aliases, thumbnails and

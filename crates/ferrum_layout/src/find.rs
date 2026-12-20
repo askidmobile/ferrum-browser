@@ -29,8 +29,11 @@ impl Chunk<'_> {
     }
 }
 fn run_is_rtl(run: &TextRun) -> bool {
+    if run.style.unicode_bidi.is_override() {
+        return run.style.direction_rtl;
+    }
     let mut saw_digit = false;
-    for ch in run.text.chars() {
+    for ch in run.search_text().chars() {
         let cp = ch as u32;
         if ch.is_ascii_digit() || matches!(cp, 0x0660..=0x0669 | 0x06F0..=0x06F9) {
             saw_digit = true;
@@ -87,14 +90,15 @@ fn collect(
         let mut stream = String::new();
         let mut chunks: Vec<Chunk> = Vec::new();
         for run in &node.text_runs {
-            if run.style.visibility_hidden || run.text.is_empty() {
+            let search_txt = run.search_text();
+            if run.style.visibility_hidden || search_txt.is_empty() {
                 continue;
             }
             if !chunks.is_empty() && run.space_before {
                 append_space(&mut stream);
             }
             let start = stream.len();
-            normalize(&mut stream, &run.text);
+            normalize(&mut stream, search_txt);
             let end = stream.len();
             if start != end {
                 let chars = stream[start..end].chars().count();

@@ -518,6 +518,7 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         && old.letter_spacing == new.letter_spacing
         && old.text_align == new.text_align
         && old.direction_rtl == new.direction_rtl
+        && old.unicode_bidi == new.unicode_bidi
         && old.text_transform == new.text_transform
         && old.white_space == new.white_space
         && old.container_type == new.container_type
@@ -568,6 +569,10 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         && old.min_width_intrinsic == new.min_width_intrinsic
         && old.max_width_intrinsic == new.max_width_intrinsic
         && old.height_intrinsic == new.height_intrinsic
+        && old.min_height_intrinsic == new.min_height_intrinsic
+        && old.max_height_intrinsic == new.max_height_intrinsic
+        && old.flex_basis_intrinsic == new.flex_basis_intrinsic
+        && old.sizing_fns == new.sizing_fns
         && old.clip_rect == new.clip_rect
         && old.clip_inset == new.clip_inset
         && old.clip_path == new.clip_path
@@ -2250,6 +2255,17 @@ fn collect_flow_items(
     depth: usize,
     out: &mut Vec<FlowItem>,
 ) {
+    collect_flow_items_ex(doc, styles, parent_id, depth, false, out);
+}
+
+fn collect_flow_items_ex(
+    doc: &Document,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    parent_id: NodeId,
+    depth: usize,
+    keep_oof_pseudos: bool,
+    out: &mut Vec<FlowItem>,
+) {
     if depth > 16 {
         return;
     }
@@ -2264,18 +2280,18 @@ fn collect_flow_items(
                 if st
                     .before_block
                     .as_deref()
-                    .is_some_and(|b| b.display != Display::None && !is_out_of_flow(b))
+                    .is_some_and(|b| b.display != Display::None && (keep_oof_pseudos || !is_out_of_flow(b)))
                 {
                     out.push(FlowItem::Pseudo {
                         owner: cid,
                         before: true,
                     });
                 }
-                collect_flow_items(doc, styles, cid, depth + 1, out);
+                collect_flow_items_ex(doc, styles, cid, depth + 1, keep_oof_pseudos, out);
                 if st
                     .after_block
                     .as_deref()
-                    .is_some_and(|a| a.display != Display::None && !is_out_of_flow(a))
+                    .is_some_and(|a| a.display != Display::None && (keep_oof_pseudos || !is_out_of_flow(a)))
                 {
                     out.push(FlowItem::Pseudo {
                         owner: cid,
@@ -2311,18 +2327,18 @@ fn collect_flow_items(
                 if st
                     .before_block
                     .as_deref()
-                    .is_some_and(|b| b.display != Display::None && !is_out_of_flow(b))
+                    .is_some_and(|b| b.display != Display::None && (keep_oof_pseudos || !is_out_of_flow(b)))
                 {
                     out.push(FlowItem::Pseudo {
                         owner: cid,
                         before: true,
                     });
                 }
-                collect_flow_items(doc, styles, cid, depth + 1, out);
+                collect_flow_items_ex(doc, styles, cid, depth + 1, keep_oof_pseudos, out);
                 if st
                     .after_block
                     .as_deref()
-                    .is_some_and(|a| a.display != Display::None && !is_out_of_flow(a))
+                    .is_some_and(|a| a.display != Display::None && (keep_oof_pseudos || !is_out_of_flow(a)))
                 {
                     out.push(FlowItem::Pseudo {
                         owner: cid,
@@ -2493,10 +2509,22 @@ fn intrinsic_replaced_size(
     containing_w: f32,
     containing_h: f32,
 ) -> Option<(f32, f32)> {
+    intrinsic_replaced_size_ex(ctx, node_id, style, containing_w, containing_h, None)
+}
+
+fn intrinsic_replaced_size_ex(
+    ctx: &mut LayoutContext<'_>,
+    node_id: NodeId,
+    style: &ComputedStyle,
+    containing_w: f32,
+    containing_h: f32,
+    fill_w: Option<f32>,
+) -> Option<(f32, f32)> {
     let el = ctx.doc.as_element(node_id)?;
     let tag = el.tag_name.as_str();
 
     let mut button_input = false;
+    let mut aspect_only_no_intrinsic_size = false;
     let (nat_w, nat_h) = if let Some(ref content_url) = style.content_url {
         if let Some(img) = ctx.images.get(content_url) {
             (img.width as f32, img.height as f32)
@@ -2534,6 +2562,10 @@ fn intrinsic_replaced_size(
             let (src, density) = crate::responsive::current_image(ctx.doc,node_id).unwrap_or(("",1.));
             let img_opt = ctx.images.get(src);
             if let Some(img) = img_opt {
+                let (hw, hh) = img.has_intrinsic_size();
+                if !hw && !hh && el.get_attr("width").is_none() && el.get_attr("height").is_none() {
+                    aspect_only_no_intrinsic_size = true;
+                }
                 (img.width as f32 / density, img.height as f32 / density)
             } else {
                 let aw = el
@@ -2555,9 +2587,9 @@ fn intrinsic_replaced_size(
             {
                 let nums: Vec<f32> = vb
                     .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                    .filter_map(|x| x.parse::<f32>().ok())
+                    .filter_map(|x| x.parse::<f32>().ok().filter(|n| n.is_finite()))
                     .collect();
-                if nums.len() >= 4 {
+                if nums.len() >= 4 && nums[2] > 0.0 && nums[3] > 0.0 {
                     w = w.or(Some(nums[2]));
                     h = h.or(Some(nums[3]));
                 }
@@ -2706,6 +2738,23 @@ fn intrinsic_replaced_size(
         (None, None) => {
             if is_form_control {
                 ((nat_w - horiz_pb).max(12.0), (nat_h - vert_pb).max(12.0))
+            } else if aspect_only_no_intrinsic_size {
+                // SVG with `viewBox` only (intrinsic aspect ratio, no intrinsic width or height):
+                // per CSS Sizing 3 §5.1 & CSS 2.1 §10.3.2, min-content contribution (`containing_w <= 0`)
+                // is `0px`, inline default object width is `300px`, and block/flex/grid fill-available
+                // uses the available content width (`fill_w` when shrink-to-fit constrained, else `containing_w`).
+                let avail_w = fill_w.unwrap_or(containing_w);
+                let used_w = if avail_w <= 0.0 && containing_w <= 0.0 {
+                    0.0
+                } else if style.display.is_block_outside() || fill_w.is_some() {
+                    let mh = style.margin_left.resolve_or(containing_w, 0.0)
+                        + style.margin_right.resolve_or(containing_w, 0.0);
+                    (avail_w - horiz_pb - mh).max(0.0)
+                } else {
+                    300.0
+                };
+                let used_h = if aspect > 0.01 { used_w / aspect } else { used_w * 0.5 };
+                (used_w, used_h)
             } else {
                 (nat_w, nat_h)
             }
@@ -3162,9 +3211,21 @@ fn apply_intrinsic_max_constraints(
         result = result.min(cap);
     } else {
         match st.max_width_intrinsic {
-            IntrinsicSize::None => {}
-            IntrinsicSize::MaxContent | IntrinsicSize::FitContent => {
+            IntrinsicSize::None | IntrinsicSize::Stretch | IntrinsicSize::StretchFn => {}
+            IntrinsicSize::MaxContent | IntrinsicSize::Content | IntrinsicSize::FitContent => {
                 let cap = get_raw_max(ctx);
+                result = result.min(cap);
+            }
+            IntrinsicSize::FitContentFn => {
+                let max_c = get_raw_max(ctx);
+                let min_c = intrinsic_min_content_box_width(ctx, node_id, st, true) + extra;
+                let cap = st
+                    .get_sizing_fn("max-width")
+                    .and_then(|l| match l {
+                        LengthVal::Px(p) => Some(*p + extra),
+                        _ => None,
+                    })
+                    .map_or(max_c, |arg| max_c.min(arg.max(min_c)));
                 result = result.min(cap);
             }
             IntrinsicSize::MinContent => {
@@ -3184,9 +3245,21 @@ fn apply_intrinsic_max_constraints(
         result = result.max(floor);
     } else {
         match st.min_width_intrinsic {
-            IntrinsicSize::None => {}
-            IntrinsicSize::MaxContent | IntrinsicSize::FitContent => {
+            IntrinsicSize::None | IntrinsicSize::Stretch | IntrinsicSize::StretchFn => {}
+            IntrinsicSize::MaxContent | IntrinsicSize::Content | IntrinsicSize::FitContent => {
                 let floor = get_raw_max(ctx);
+                result = result.max(floor);
+            }
+            IntrinsicSize::FitContentFn => {
+                let max_c = get_raw_max(ctx);
+                let min_c = intrinsic_min_content_box_width(ctx, node_id, st, true) + extra;
+                let floor = st
+                    .get_sizing_fn("min-width")
+                    .and_then(|l| match l {
+                        LengthVal::Px(p) => Some(*p + extra),
+                        _ => None,
+                    })
+                    .map_or(min_c, |arg| max_c.min(arg.max(min_c)));
                 result = result.max(floor);
             }
             IntrinsicSize::MinContent => {
@@ -3217,11 +3290,11 @@ fn apply_intrinsic_min_constraints(
         content = content.min(cap.max(0.));
     } else {
         match style.max_width_intrinsic {
-            IntrinsicSize::None => {}
-            IntrinsicSize::MinContent | IntrinsicSize::FitContent => {
+            IntrinsicSize::None | IntrinsicSize::Stretch | IntrinsicSize::StretchFn => {}
+            IntrinsicSize::MinContent | IntrinsicSize::FitContent | IntrinsicSize::FitContentFn => {
                 content = content.min(raw_min);
             }
-            IntrinsicSize::MaxContent => {
+            IntrinsicSize::MaxContent | IntrinsicSize::Content => {
                 let cap = intrinsic_max_content_box_width(ctx, id, style, true);
                 content = content.min(cap);
             }
@@ -3239,11 +3312,11 @@ fn apply_intrinsic_min_constraints(
         content = content.max(floor);
     } else {
         match style.min_width_intrinsic {
-            IntrinsicSize::None => {}
-            IntrinsicSize::MinContent | IntrinsicSize::FitContent => {
+            IntrinsicSize::None | IntrinsicSize::Stretch | IntrinsicSize::StretchFn => {}
+            IntrinsicSize::MinContent | IntrinsicSize::FitContent | IntrinsicSize::FitContentFn => {
                 content = content.max(raw_min);
             }
-            IntrinsicSize::MaxContent => {
+            IntrinsicSize::MaxContent | IntrinsicSize::Content => {
                 let floor = intrinsic_max_content_box_width(ctx, id, style, true);
                 content = content.max(floor);
             }
@@ -3266,7 +3339,7 @@ fn measure_grid_intrinsic_width(
     st: &ComputedStyle,
     min_only: bool,
 ) -> f32 {
-    let items = grid::flow_items(ctx, node_id);
+    let items = collect_box_flow_children(ctx, node_id, st);
     if let Some(min_px) = st.grid_auto_fit_min {
         if min_only {
             return min_px.max(0.0);
@@ -3522,17 +3595,33 @@ fn intrinsic_min_content_box_width(
     (outer - pad.horizontal() - bdr.horizontal() - mar.horizontal()).max(0.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_intrinsic_content_width(
     ctx: &mut LayoutSession<'_, '_>,
     id: NodeId,
     style: &ComputedStyle,
+    prop_name: &str,
     kind: IntrinsicSize,
+    containing_w: f32,
+    horizontal_pb: f32,
     avail_content: f32,
     ignore_self_width: bool,
 ) -> f32 {
+    let to_content = |px: f32| {
+        if style.box_sizing == BoxSizing::BorderBox {
+            (px - horizontal_pb).max(0.0)
+        } else {
+            px.max(0.0)
+        }
+    };
     match kind {
-        IntrinsicSize::None => avail_content.max(0.0),
-        IntrinsicSize::MaxContent => {
+        IntrinsicSize::None | IntrinsicSize::Stretch => avail_content.max(0.0),
+        IntrinsicSize::StretchFn => style
+            .get_sizing_fn(prop_name)
+            .and_then(|l| l.resolve(containing_w.max(0.0)))
+            .map(to_content)
+            .unwrap_or(avail_content.max(0.0)),
+        IntrinsicSize::MaxContent | IntrinsicSize::Content => {
             intrinsic_max_content_box_width(ctx, id, style, ignore_self_width)
         }
         IntrinsicSize::MinContent => {
@@ -3542,6 +3631,16 @@ fn resolve_intrinsic_content_width(
             let max_c = intrinsic_max_content_box_width(ctx, id, style, ignore_self_width);
             let min_c = intrinsic_min_content_box_width(ctx, id, style, ignore_self_width);
             max_c.min(avail_content.max(0.0).max(min_c))
+        }
+        IntrinsicSize::FitContentFn => {
+            let arg = style
+                .get_sizing_fn(prop_name)
+                .and_then(|l| l.resolve(containing_w.max(0.0)))
+                .map(to_content)
+                .unwrap_or(avail_content.max(0.0));
+            let max_c = intrinsic_max_content_box_width(ctx, id, style, ignore_self_width);
+            let min_c = intrinsic_min_content_box_width(ctx, id, style, ignore_self_width);
+            max_c.min(arg.max(min_c))
         }
     }
 }
@@ -3637,9 +3736,14 @@ fn layout_normal_flow(
 
     // Check if this is a replaced element (`<img>`, `<canvas>`, `<svg>`, `<input>`, etc.)
     if let Some(dom_id) = ln.dom_node {
-        if let Some((rw, rh)) =
-            intrinsic_replaced_size(ctx, dom_id, &ln.style, containing_w, pos_cb.height)
-        {
+        if let Some((rw, rh)) = intrinsic_replaced_size_ex(
+            ctx,
+            dom_id,
+            &ln.style,
+            containing_w,
+            pos_cb.height,
+            shrink_to_fit,
+        ) {
             ctx.consumed_first_line = true;
             // Apply horizontal `margin: auto` centering for block-level replaced elements (`svg { display: block; margin: auto; }`)
             if ln.style.display.is_block_outside() && shrink_to_fit.is_none() {
@@ -3675,7 +3779,8 @@ fn layout_normal_flow(
     }
 
     let allow_auto_margins = shrink_to_fit.is_none();
-    let avail_content = (available_w - pad.horizontal() - bdr.horizontal() - mar.horizontal()).max(0.0);
+    let h_pb = pad.horizontal() + bdr.horizontal();
+    let avail_content = (available_w - h_pb - mar.horizontal()).max(0.0);
     let intrinsic = IntrinsicWidths {
         width: if shrink_to_fit.is_none()
             && ln.style.width.is_auto()
@@ -3686,7 +3791,10 @@ fn layout_normal_flow(
                     ctx,
                     id,
                     &ln.style,
+                    "width",
                     ln.style.width_intrinsic,
+                    containing_w,
+                    h_pb,
                     avail_content,
                     false,
                 )
@@ -3700,7 +3808,10 @@ fn layout_normal_flow(
                     ctx,
                     id,
                     &ln.style,
+                    "min-width",
                     ln.style.min_width_intrinsic,
+                    containing_w,
+                    h_pb,
                     avail_content,
                     true,
                 )
@@ -3716,7 +3827,10 @@ fn layout_normal_flow(
                     ctx,
                     id,
                     &ln.style,
+                    "max-width",
                     ln.style.max_width_intrinsic,
+                    containing_w,
+                    h_pb,
                     avail_content,
                     true,
                 )
@@ -3982,6 +4096,14 @@ fn layout_positioned(
                     width: pw,
                     height: ph,
                 };
+                let (paint_text, logical_text) =
+                    if pst.unicode_bidi.is_override() && pst.direction_rtl {
+                        let vis = reverse_rtl_override_clusters(&ap.content);
+                        let log = (vis != ap.content).then(|| ap.content.clone());
+                        (vis, log)
+                    } else {
+                        (ap.content.clone(), None)
+                    };
                 pnode.text_runs.push(TextRun {
                     text_node: child_id,
                     style_node: child_id,
@@ -3993,7 +4115,8 @@ fn layout_positioned(
                         height: ph,
                     },
                     baseline_y: py + asc.min(ph),
-                    text: ap.content.clone(),
+                    text: paint_text,
+                    logical_text,
                     inline_bg: None,
                     space_before: false,
                     has_typographic_pseudo: false,
@@ -4121,13 +4244,22 @@ fn place_oof_pseudo_blocks(
             if let (Some(owner), Some(text)) = (owner, text) {
                 let baseline = Strut::new(ctx.fonts, style).baseline;
                 let rect = generated.dims.content;
+                let (paint_text, logical_text) =
+                    if style.unicode_bidi.is_override() && style.direction_rtl {
+                        let vis = reverse_rtl_override_clusters(text);
+                        let log = (vis != text).then(|| text.to_owned());
+                        (vis, log)
+                    } else {
+                        (text.to_owned(), None)
+                    };
                 generated.text_runs.push(TextRun {
                     text_node: owner,
                     style_node: owner,
                     style: style.clone(),
                     rect,
                     baseline_y: rect.y + baseline,
-                    text: text.to_owned(),
+                    text: paint_text,
+                    logical_text,
                     inline_bg: None,
                     space_before: false,
                     has_typographic_pseudo: false,
@@ -4795,7 +4927,7 @@ fn layout_block_and_inline_children(
     let mut first_line_open = true;
 
     let mut raw_kids = Vec::new();
-    collect_flow_items(ctx.doc, ctx.styles, dom_id, 0, &mut raw_kids);
+    collect_flow_items_ex(ctx.doc, ctx.styles, dom_id, 0, true, &mut raw_kids);
     let mut cursor_y = 0.0f32;
     let mut prev_margin_bottom = 0.0f32;
     let mut has_prev_block = false;
@@ -5662,6 +5794,49 @@ fn needs_inline_position(style: &ComputedStyle) -> bool {
             || (style.left.is_auto() && style.right.is_auto()))
 }
 
+/// Propagates an active outer `unicode-bidi: bidi-override` / `isolate-override` (and its
+/// governing `direction`) onto participating inline elements and text runs whose own
+/// `unicode-bidi` is `normal`, walking any intermediate `display: contents` ancestors up to
+/// `stop_at` (CSS Writing Modes 3 §§2.1–2.2).
+fn apply_active_bidi_override(
+    styles: &HashMap<NodeId, ComputedStyle>,
+    doc: &Document,
+    mut cur: Option<NodeId>,
+    stop_at: NodeId,
+    inherited_style: &ComputedStyle,
+    target: &mut ComputedStyle,
+) {
+    if target.unicode_bidi != ferrum_css::UnicodeBidi::Normal {
+        return;
+    }
+    let mut steps = 0usize;
+    let mut reached_stop = false;
+    while let Some(anc) = cur {
+        if anc == stop_at {
+            reached_stop = true;
+            break;
+        }
+        if steps > 64 {
+            break;
+        }
+        if let Some(st) = styles.get(&anc)
+            && st.unicode_bidi != ferrum_css::UnicodeBidi::Normal
+        {
+            if st.unicode_bidi.is_override() {
+                target.unicode_bidi = st.unicode_bidi;
+                target.direction_rtl = st.direction_rtl;
+            }
+            return;
+        }
+        cur = doc.nodes.get(anc.0).and_then(|n| n.parent);
+        steps += 1;
+    }
+    if reached_stop && inherited_style.unicode_bidi.is_override() {
+        target.unicode_bidi = inherited_style.unicode_bidi;
+        target.direction_rtl = inherited_style.direction_rtl;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_inline_atoms(
     ctx: &mut LayoutSession<'_, '_>,
@@ -5681,7 +5856,15 @@ fn collect_inline_atoms(
     for &item in items {
         let nid = match item {
             FlowItem::Pseudo { owner, before } => {
-                if let Some(ost) = ctx.styles.get(&owner).cloned() {
+                if let Some(mut ost) = ctx.styles.get(&owner).cloned() {
+                    apply_active_bidi_override(
+                        ctx.styles,
+                        ctx.doc,
+                        Some(owner),
+                        inherited_style_node,
+                        inherited_style,
+                        &mut ost,
+                    );
                     let mut owner_blocked = blocked_text_props;
                     let mut cur = Some(owner);
                     let mut steps = 0usize;
@@ -5714,7 +5897,7 @@ fn collect_inline_atoms(
         match &ctx.doc.nodes[nid.0].kind {
             NodeKind::Text(raw_text) => {
                 let owner_id = text_style_owner(ctx.doc, ctx.styles, nid, inherited_style_node);
-                let (eff_node, eff_style, no_inline_box) = if owner_id != inherited_style_node
+                let (eff_node, mut eff_style, no_inline_box) = if owner_id != inherited_style_node
                     && let Some(ost) = ctx.styles.get(&owner_id)
                 {
                     let nib = ost.display == Display::Contents
@@ -5723,6 +5906,14 @@ fn collect_inline_atoms(
                 } else {
                     (inherited_style_node, inherited_style.clone(), false)
                 };
+                apply_active_bidi_override(
+                    ctx.styles,
+                    ctx.doc,
+                    Some(eff_node),
+                    inherited_style_node,
+                    inherited_style,
+                    &mut eff_style,
+                );
                 // Accumulate explicit text property declarations from any flattened
                 // `display: contents` ancestors between this text node and `inherited_style_node`.
                 let mut text_blocked = blocked_text_props;
@@ -5755,7 +5946,16 @@ fn collect_inline_atoms(
                                 let saved_raw = (eff_style.text_transform != TextTransform::None
                                     && text_owned != clean)
                                     .then_some(clean);
-                                let w = ctx.fonts.measure_style(&text_owned, &eff_style);
+                                let w = if eff_style.unicode_bidi.is_override()
+                                    && eff_style.direction_rtl
+                                {
+                                    ctx.fonts.measure_style(
+                                        &reverse_rtl_override_clusters(&text_owned),
+                                        &eff_style,
+                                    )
+                                } else {
+                                    ctx.fonts.measure_style(&text_owned, &eff_style)
+                                };
                                 out.push(InlineAtom::Word {
                                     text_node: nid,
                                     style_node: eff_node,
@@ -5822,6 +6022,14 @@ fn collect_inline_atoms(
                     continue;
                 }
                 if cst.display == Display::Contents {
+                    apply_active_bidi_override(
+                        ctx.styles,
+                        ctx.doc,
+                        ctx.doc.nodes.get(nid.0).and_then(|n| n.parent),
+                        inherited_style_node,
+                        inherited_style,
+                        &mut cst,
+                    );
                     let next_blocked = blocked_text_props | cst.own_text_props;
                     generated::append(
                         ctx,
@@ -5902,6 +6110,19 @@ fn collect_inline_atoms(
                     out.push(InlineAtom::AtomicBox { node: abox, outer_ws });
                     continue;
                 }
+
+                // CSS Writing Modes 3 §§2.1–2.2: `bidi-override` orders participating inline
+                // descendants sequentially according to the override's direction (even if a
+                // `unicode-bidi: normal` descendant specifies `direction`), while atomic inlines
+                // above establish independent formatting contexts.
+                apply_active_bidi_override(
+                    ctx.styles,
+                    ctx.doc,
+                    ctx.doc.nodes.get(nid.0).and_then(|n| n.parent),
+                    inherited_style_node,
+                    inherited_style,
+                    &mut cst,
+                );
 
                 ctx.inline_insets |= cst.position==Position::Relative;
                 let container = cst.position != Position::Static || cst.establishes_containing_block();
@@ -6159,6 +6380,41 @@ pub(super) fn min_content_text_width(
     max_w
 }
 
+fn reverse_rtl_override_clusters(s: &str) -> String {
+    let shaped = ferrum_render::text::shape_arabic_logical_str(s);
+    let s = shaped.as_str();
+    let mirror = |ch: char| -> char {
+        match ch {
+            '(' => ')',
+            ')' => '(',
+            '[' => ']',
+            ']' => '[',
+            '{' => '}',
+            '}' => '{',
+            '<' => '>',
+            '>' => '<',
+            other => other,
+        }
+    };
+    let bounds: Vec<usize> = ferrum_render::text::grapheme_boundaries(s).collect();
+    if bounds.len() <= 2 {
+        return s.chars().map(mirror).collect();
+    }
+    let mut out = String::with_capacity(s.len());
+    for win in bounds.windows(2).rev() {
+        let cluster = &s[win[0]..win[1]];
+        let mut chars = cluster.chars();
+        if let Some(first) = chars.next() {
+            if chars.as_str().is_empty() {
+                out.push(mirror(first));
+            } else {
+                out.push_str(cluster);
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_wrappable_words(
     ctx: &mut LayoutContext<'_>,
@@ -6215,11 +6471,19 @@ fn push_wrappable_words(
             vec![*word]
         };
 
+        let rtl_override = st.unicode_bidi.is_override() && st.direction_rtl;
         for (u_idx, raw_unit) in units.into_iter().enumerate() {
             let lead = if u_idx == 0 { word_lead } else { 0.0 };
             let transformed = apply_text_transform(raw_unit, st.text_transform);
             let unit = transformed.as_ref();
-            let w = ctx.fonts.measure_style(unit, st);
+            let measure_chunk = |fonts: &mut FontSystem, s: &str| {
+                if rtl_override {
+                    fonts.measure_style(&reverse_rtl_override_clusters(s), st)
+                } else {
+                    fonts.measure_style(s, st)
+                }
+            };
+            let w = measure_chunk(ctx.fonts, unit);
 
             // Break super-long unbroken tokens (like 150-char URLs) at grapheme boundaries.
             if w > max_line_w && max_line_w > st.font_size * 3.0 && allow_wrap {
@@ -6236,10 +6500,10 @@ fn push_wrappable_words(
                 for (gi, &b) in bounds.iter().enumerate().skip(1) {
                     let start = bounds[start_g];
                     let candidate = &unit[start..b];
-                    let cw = ctx.fonts.measure_style(candidate, st);
+                    let cw = measure_chunk(ctx.fonts, candidate);
                     if cw > max_line_w * 0.92 && prev_g > start_g {
                         let fit = &unit[start..bounds[prev_g]];
-                        let w_fit = ctx.fonts.measure_style(fit, st);
+                        let w_fit = measure_chunk(ctx.fonts, fit);
                         let raw_chunk = if same_grapheme_count {
                             let rf = &raw_unit[raw_bounds[start_g]..raw_bounds[prev_g]];
                             (rf != fit).then(|| rf.to_owned())
@@ -6268,7 +6532,7 @@ fn push_wrappable_words(
                 let start = bounds[start_g];
                 if start < unit.len() {
                     let tail = &unit[start..];
-                    let cw = ctx.fonts.measure_style(tail, st);
+                    let cw = measure_chunk(ctx.fonts, tail);
                     let raw_chunk = if same_grapheme_count {
                         let rt = &raw_unit[raw_bounds[start_g]..];
                         (rt != tail).then(|| rt.to_owned())
@@ -7325,9 +7589,13 @@ fn layout_inline_atoms_ex(
         }
         let para_has_rtl = lines[p_start..p_end].iter().any(|line| {
             line.items.iter().any(|p| match &p.atom {
-                InlineAtom::Word { text, .. } => text
-                    .chars()
-                    .any(|ch| ferrum_render::text::is_rtl_char(ch) || matches!(ch, '\u{0660}'..='\u{0669}')),
+                InlineAtom::Word { text, style, .. } => {
+                    (style.unicode_bidi.is_override() && style.direction_rtl)
+                        || text.chars().any(|ch| {
+                            ferrum_render::text::is_rtl_char(ch)
+                                || matches!(ch, '\u{0660}'..='\u{0669}')
+                        })
+                }
                 InlineAtom::AtomicBox { .. } => classify_atom(&p.atom) == LineDir::R,
                 _ => false,
             })
@@ -7367,16 +7635,29 @@ fn layout_inline_atoms_ex(
                 };
                 let char_start = char_pos;
                 match &placed.atom {
-                    InlineAtom::Word { text, .. } => {
-                        para_text.push_str(text);
-                        char_pos += text.chars().count();
+                    InlineAtom::Word { text, style, .. } => {
+                        if style.unicode_bidi.is_override() {
+                            let rep = if style.direction_rtl { '\u{05D0}' } else { 'A' };
+                            let n = text.chars().count().max(1);
+                            for _ in 0..n {
+                                para_text.push(rep);
+                            }
+                            char_pos += n;
+                        } else {
+                            para_text.push_str(text);
+                            char_pos += text.chars().count();
+                        }
                     }
                     _ => {
-                        let rep = match classify_atom(&placed.atom) {
-                            LineDir::L => 'A',
-                            LineDir::R => '\u{05D0}',
-                            LineDir::Num => '0',
-                            LineDir::Neutral => '\u{FFFC}',
+                        let rep = if parent.style.unicode_bidi.is_override() {
+                            if parent.style.direction_rtl { '\u{05D0}' } else { 'A' }
+                        } else {
+                            match classify_atom(&placed.atom) {
+                                LineDir::L => 'A',
+                                LineDir::R => '\u{05D0}',
+                                LineDir::Num => '0',
+                                LineDir::Neutral => '\u{FFFC}',
+                            }
                         };
                         para_text.push(rep);
                         char_pos += 1;
@@ -7798,6 +8079,14 @@ fn layout_inline_atoms_ex(
                         (0., 0.)
                     };
                     let top = line_y + placed.vertical.top(line_asc, line_h, w_lh) + dy;
+                    let (paint_text, logical_text) =
+                        if style.unicode_bidi.is_override() && style.direction_rtl {
+                            let vis = reverse_rtl_override_clusters(&text);
+                            let log = (vis != text).then_some(text);
+                            (vis, log)
+                        } else {
+                            (text, None)
+                        };
                     parent.text_runs.push(TextRun {
                         text_node,
                         style_node,
@@ -7809,7 +8098,8 @@ fn layout_inline_atoms_ex(
                             height: w_lh.min(line_h),
                         },
                         baseline_y: top + ascent,
-                        text,
+                        text: paint_text,
+                        logical_text,
                         inline_bg,
                         space_before: placed.space_before,
                         has_typographic_pseudo: placed.has_typographic_pseudo,
@@ -7965,23 +8255,14 @@ impl FlexChild {
     }
 }
 
-fn layout_flex_children(
-    ctx: &mut LayoutSession<'_, '_>,
-    ln: &mut LayoutNode,
-    pos_cb: Rect,
-    definite_height: Option<f32>,
-    containing_height:f32,
-) -> f32 {
-    let Some(dom_id) = ln.dom_node else {
-        return 0.0;
-    };
-    let is_row = matches!(ln.style.flex_direction,FlexDirection::Row | FlexDirection::RowReverse);
-
-    // Collect normal-flow flex items (elements, pseudo-elements, and contiguous runs of
-    // text nodes across `display: contents` boundaries per CSS Flexbox §4).
-    let mut raw_flex_kids = Vec::new();
-    collect_flow_items(ctx.doc, ctx.styles, dom_id, 0, &mut raw_flex_kids);
-    let mut item_ids: Vec<FlexChild> = Vec::with_capacity(raw_flex_kids.len() + 2);
+fn collect_box_flow_children(
+    ctx: &LayoutSession<'_, '_>,
+    dom_id: NodeId,
+    host_style: &ComputedStyle,
+) -> Vec<FlexChild> {
+    let mut raw_kids = Vec::new();
+    collect_flow_items_ex(ctx.doc, ctx.styles, dom_id, 0, true, &mut raw_kids);
+    let mut item_ids: Vec<FlexChild> = Vec::with_capacity(raw_kids.len() + 2);
     let mut text_run: Vec<FlowItem> = Vec::new();
     let flush_text_run =
         |doc: &Document,
@@ -8017,18 +8298,24 @@ fn layout_flex_children(
             }
         };
 
-    if let Some(p) = ln.style.before_block.as_deref()
+    if let Some(p) = host_style.before_block.as_deref()
         && p.display != Display::None
         && !is_out_of_flow(p)
-        && ln.style.before_content.is_some()
+        && host_style.before_content.is_some()
     {
         if p.display == Display::Contents {
-            text_run.push(FlowItem::Pseudo { owner: dom_id, before: true });
+            text_run.push(FlowItem::Pseudo {
+                owner: dom_id,
+                before: true,
+            });
         } else {
-            item_ids.push(FlexChild::Pseudo { owner: None, before: true });
+            item_ids.push(FlexChild::Pseudo {
+                owner: None,
+                before: true,
+            });
         }
     }
-    for flow in raw_flex_kids {
+    for flow in raw_kids {
         match flow {
             FlowItem::Pseudo { owner, before } => {
                 let Some(ost) = ctx.styles.get(&owner) else {
@@ -8042,9 +8329,16 @@ fn layout_flex_children(
                 if let Some(p) = pst {
                     if p.display == Display::Contents {
                         text_run.push(flow);
-                    } else if p.display != Display::None && !is_out_of_flow(p) {
-                        flush_text_run(ctx.doc, ctx.styles, &ln.style, &mut text_run, &mut item_ids);
-                        item_ids.push(FlexChild::Pseudo { owner: Some(owner), before });
+                    } else if p.display != Display::None {
+                        // CSS Grid §6.1 / Flexbox §4: an out-of-flow box still splits the
+                        // surrounding text into separate anonymous items.
+                        flush_text_run(ctx.doc, ctx.styles, host_style, &mut text_run, &mut item_ids);
+                        if !is_out_of_flow(p) {
+                            item_ids.push(FlexChild::Pseudo {
+                                owner: Some(owner),
+                                before,
+                            });
+                        }
                     }
                 }
             }
@@ -8052,9 +8346,17 @@ fn layout_flex_children(
                 NodeKind::Element(_) => {
                     if let Some(st) = ctx.styles.get(&cid) {
                         let used = used_display(ctx.doc, cid, st);
-                        if used != Display::None && !is_out_of_flow(st) {
-                            flush_text_run(ctx.doc, ctx.styles, &ln.style, &mut text_run, &mut item_ids);
-                            item_ids.push(FlexChild::Node(cid));
+                        if used != Display::None {
+                            flush_text_run(
+                                ctx.doc,
+                                ctx.styles,
+                                host_style,
+                                &mut text_run,
+                                &mut item_ids,
+                            );
+                            if !is_out_of_flow(st) {
+                                item_ids.push(FlexChild::Node(cid));
+                            }
                         }
                     }
                 }
@@ -8063,32 +8365,54 @@ fn layout_flex_children(
             },
         }
     }
-    if let Some(p) = ln.style.after_block.as_deref()
+    if let Some(p) = host_style.after_block.as_deref()
         && p.display != Display::None
         && !is_out_of_flow(p)
-        && ln.style.after_content.is_some()
+        && host_style.after_content.is_some()
     {
         if p.display == Display::Contents {
-            text_run.push(FlowItem::Pseudo { owner: dom_id, before: false });
-            flush_text_run(ctx.doc, ctx.styles, &ln.style, &mut text_run, &mut item_ids);
+            text_run.push(FlowItem::Pseudo {
+                owner: dom_id,
+                before: false,
+            });
+            flush_text_run(ctx.doc, ctx.styles, host_style, &mut text_run, &mut item_ids);
         } else {
-            flush_text_run(ctx.doc, ctx.styles, &ln.style, &mut text_run, &mut item_ids);
-            item_ids.push(FlexChild::Pseudo { owner: None, before: false });
+            flush_text_run(ctx.doc, ctx.styles, host_style, &mut text_run, &mut item_ids);
+            item_ids.push(FlexChild::Pseudo {
+                owner: None,
+                before: false,
+            });
         }
     } else {
-        flush_text_run(ctx.doc, ctx.styles, &ln.style, &mut text_run, &mut item_ids);
+        flush_text_run(ctx.doc, ctx.styles, host_style, &mut text_run, &mut item_ids);
     }
-    if item_ids.is_empty() {
-        return 0.0;
-    }
-    // CSS Flexbox §5.4: sort items stably by `order`
     let order = |item: &FlexChild| match item {
         FlexChild::Node(id) => ctx.styles.get(id).map_or(0, |style| style.order),
         FlexChild::TextRun(_) => 0,
-        FlexChild::Pseudo { .. } => item.generated(ctx.styles, &ln.style).map_or(0, |(style, _)| style.order),
+        FlexChild::Pseudo { .. } => item
+            .generated(ctx.styles, host_style)
+            .map_or(0, |(style, _)| style.order),
     };
     if item_ids.iter().any(|item| order(item) != 0) {
         item_ids.sort_by_key(order);
+    }
+    item_ids
+}
+
+fn layout_flex_children(
+    ctx: &mut LayoutSession<'_, '_>,
+    ln: &mut LayoutNode,
+    pos_cb: Rect,
+    definite_height: Option<f32>,
+    containing_height:f32,
+) -> f32 {
+    let Some(dom_id) = ln.dom_node else {
+        return 0.0;
+    };
+    let is_row = matches!(ln.style.flex_direction,FlexDirection::Row | FlexDirection::RowReverse);
+    let item_ids = collect_box_flow_children(ctx, dom_id, &ln.style);
+    if item_ids.is_empty() {
+        return 0.0;
     }
     if is_row {
         row::arrange(ctx,ln,item_ids,pos_cb,definite_height,containing_height)

@@ -29,6 +29,11 @@ pub(crate) fn needs_bidi_or_shaping(text: &str, rtl: Option<bool>) -> bool {
     rtl == Some(true) || text.chars().any(is_rtl_char)
 }
 
+#[inline]
+pub(crate) fn needs_arabic_shaping(text: &str) -> bool {
+    text.chars().any(|ch| arabic_forms(ch).is_some())
+}
+
 /// One visually ordered glyph-input scalar produced from logical input.
 /// `logical_start` and `count` identify the original Unicode scalar span
 /// (normally `count == 1`, `count >= 2` for a mandatory Lam-Alef ligature,
@@ -653,6 +658,43 @@ pub(crate) fn shape_and_reorder(text: &str, explicit_rtl: Option<bool>) -> Vec<V
         shape_and_reorder_line(&chars[line_start..], line_start, explicit_rtl, &mut out);
     }
     out
+}
+
+/// Shapes Arabic contextual forms and mandatory Lam-Alef ligatures across lines without
+/// applying UAX #9 bidirectional reordering or bracket mirroring (for `unicode-bidi: bidi-override`).
+pub(crate) fn shape_visual_without_reorder(text: &str) -> Vec<VisualChar> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::with_capacity(chars.len());
+    let mut line_start = 0;
+    for i in 0..chars.len() {
+        if chars[i] == '\n' {
+            out.extend(shape_arabic_logical(&chars[line_start..i], line_start));
+            out.push(VisualChar {
+                ch: '\n',
+                source_ch: '\n',
+                logical_start: i,
+                count: 1,
+                rtl: false,
+            });
+            line_start = i + 1;
+        }
+    }
+    if line_start < chars.len() {
+        out.extend(shape_arabic_logical(&chars[line_start..], line_start));
+    }
+    out
+}
+
+/// Converts logical Arabic code points into contextual Presentation Forms-B (including
+/// mandatory Lam-Alef ligatures) while preserving logical character order.
+pub fn shape_arabic_logical_str(text: &str) -> String {
+    if !needs_arabic_shaping(text) {
+        return text.to_owned();
+    }
+    shape_visual_without_reorder(text)
+        .into_iter()
+        .map(|vc| vc.ch)
+        .collect()
 }
 
 #[cfg(test)]

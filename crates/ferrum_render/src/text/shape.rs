@@ -29,6 +29,9 @@ pub(crate) struct Run<'a> {
     pub spacing: f32,
     pub features: FontFeatures,
     pub rtl: Option<bool>,
+    /// Text already in visual order (`unicode-bidi: bidi-override`): paint as-is without
+    /// running the bidi algorithm or contextual reordering again.
+    pub visual: bool,
 }
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct Face {
@@ -214,6 +217,7 @@ impl FontSystem {
                 spacing: 0.,
                 features: FontFeatures::default(),
                 rtl: None,
+                visual: false,
             },
         );
         self.store.raster(shape.key(size_px))
@@ -262,10 +266,11 @@ impl FontSystem {
             spacing: run.spacing.to_bits(),
             kern: run.features.kerning_enabled(),
             liga: run.features.ligatures_enabled(run.spacing),
-            rtl: match run.rtl {
-                None => 0,
-                Some(false) => 1,
-                Some(true) => 2,
+            rtl: match (run.visual, run.rtl) {
+                (true, _) => 3,
+                (false, None) => 0,
+                (false, Some(false)) => 1,
+                (false, Some(true)) => 2,
             },
         }
     }
@@ -332,7 +337,13 @@ impl FontSystem {
         if run.size <= 0.1 || !run.size.is_finite() || text.is_empty() {
             return 0.;
         }
-        if arabic::needs_bidi_or_shaping(text, run.rtl) {
+        if run.visual {
+            if arabic::needs_arabic_shaping(text) {
+                self.walk_bidi(text, run, key, output)
+            } else {
+                self.walk_ltr(text, run, key, output)
+            }
+        } else if arabic::needs_bidi_or_shaping(text, run.rtl) {
             self.walk_bidi(text, run, key, output)
         } else {
             self.walk_ltr(text, run, key, output)
@@ -479,7 +490,11 @@ impl FontSystem {
         key: StyleKey,
         mut output: impl FnMut(&mut GlyphStore, Placement),
     ) -> f32 {
-        let visual = arabic::shape_and_reorder(text, run.rtl);
+        let visual = if run.visual {
+            arabic::shape_visual_without_reorder(text)
+        } else {
+            arabic::shape_and_reorder(text, run.rtl)
+        };
         let mut pen = 0.;
         let mut emit = |store: &mut GlyphStore, c: Cluster| {
             let advance = c.advance + c.offset.advance * c.scale;
@@ -639,6 +654,7 @@ impl FontSystem {
                 spacing: letter_spacing,
                 features: Default::default(),
                 rtl: None,
+                visual: false,
             },
         )
     }
@@ -653,6 +669,7 @@ impl FontSystem {
                 spacing: style.letter_spacing,
                 features: style.font_features,
                 rtl: Some(style.direction_rtl),
+                visual: style.unicode_bidi.is_override(),
             },
         )
     }
@@ -690,6 +707,7 @@ impl FontSystem {
                 spacing: letter_spacing,
                 features: Default::default(),
                 rtl: None,
+                visual: false,
             },
         )
     }
@@ -709,6 +727,7 @@ impl FontSystem {
                 spacing: style.letter_spacing * zoom,
                 features: style.font_features,
                 rtl: Some(style.direction_rtl),
+                visual: style.unicode_bidi.is_override(),
             },
         )
     }
@@ -717,7 +736,7 @@ impl FontSystem {
         if n == 0 {
             return vec![0.];
         }
-        if !arabic::needs_bidi_or_shaping(text, run.rtl) {
+        if run.visual || !arabic::needs_bidi_or_shaping(text, run.rtl) {
             let mut stops = Vec::with_capacity(n + 1);
             stops.push(0.);
             self.place(text, run, |_, p| {
@@ -812,6 +831,7 @@ impl FontSystem {
                 spacing: letter_spacing,
                 features: Default::default(),
                 rtl: None,
+                visual: false,
             },
         )
     }
@@ -835,6 +855,7 @@ impl FontSystem {
                 spacing: style.letter_spacing * zoom,
                 features: style.font_features,
                 rtl: Some(style.direction_rtl),
+                visual: style.unicode_bidi.is_override(),
             },
         )
     }
@@ -991,6 +1012,7 @@ mod tests {
                     spacing: 0.0,
                     features: FontFeatures::default(),
                     rtl: None,
+                    visual: false,
                 };
                 for sample in samples {
                     for ch in sample.chars().filter(|c| !c.is_whitespace()) {
@@ -1110,6 +1132,7 @@ mod tests {
                 spacing: 0.0,
                 features: FontFeatures::default(),
                 rtl: Some(true),
+                visual: false,
             },
             |_, p| ar_places.push(p),
         );
@@ -1130,6 +1153,7 @@ mod tests {
             spacing: 0.0,
             features: FontFeatures::default(),
             rtl: Some(true),
+            visual: false,
         };
         fonts.place("الإعدادات", run, |_, p| placements.push(p));
         assert_eq!(placements.len(), 8, "9 scalars collapse to 8 placements via Lam-Alef");
@@ -1149,6 +1173,7 @@ mod tests {
             spacing: 2.0,
             features: FontFeatures::default(),
             rtl: None,
+            visual: false,
         };
 
         // "ตั้ง" = ต (base) + ั (above-vowel) + ้ (tone mark, must lift) + ง

@@ -848,10 +848,30 @@ impl Value {
             (_, Self::Transform(list)) => s.transforms.set(name, list),
             (_, Self::Length(v)) => {
                 match name {
-                    "width" => s.width_intrinsic = IntrinsicSize::None,
-                    "min-width" => s.min_width_intrinsic = IntrinsicSize::None,
-                    "max-width" => s.max_width_intrinsic = IntrinsicSize::None,
-                    "height" => s.height_intrinsic = IntrinsicSize::None,
+                    "width" => {
+                        s.width_intrinsic = IntrinsicSize::None;
+                        s.set_sizing_fn("width", None);
+                    }
+                    "min-width" => {
+                        s.min_width_intrinsic = IntrinsicSize::None;
+                        s.set_sizing_fn("min-width", None);
+                    }
+                    "max-width" => {
+                        s.max_width_intrinsic = IntrinsicSize::None;
+                        s.set_sizing_fn("max-width", None);
+                    }
+                    "height" => {
+                        s.height_intrinsic = IntrinsicSize::None;
+                        s.set_sizing_fn("height", None);
+                    }
+                    "min-height" => {
+                        s.min_height_intrinsic = IntrinsicSize::None;
+                        s.set_sizing_fn("min-height", None);
+                    }
+                    "max-height" => {
+                        s.max_height_intrinsic = IntrinsicSize::None;
+                        s.set_sizing_fn("max-height", None);
+                    }
                     _ => {}
                 }
                 lengths!(name, s, slot, *slot = v, (), &mut)

@@ -2490,7 +2490,7 @@ impl Painter {
         rgba: [u8; 4],
     ) -> f32 {
         self.draw_run(fonts,x,baseline_y,text,crate::text::shape::Run{
-            family,size:size_px,weight,italic,spacing:letter_spacing,features:Default::default(),rtl:None,
+            family,size:size_px,weight,italic,spacing:letter_spacing,features:Default::default(),rtl:None,visual:false,
         },rgba)
     }
 
@@ -2500,7 +2500,7 @@ impl Painter {
         self.draw_run(fonts,x,baseline_y,text,crate::text::shape::Run{
             family:&style.font_family,size:style.font_size*zoom,weight:style.font_weight,
             italic:style.italic,spacing:style.letter_spacing*zoom,features:style.font_features,
-            rtl:Some(style.direction_rtl),
+            rtl:Some(style.direction_rtl),visual:style.unicode_bidi.is_override(),
         },rgba)
     }
 

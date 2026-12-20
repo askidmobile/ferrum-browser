@@ -326,6 +326,47 @@ impl Budget {
     }
 }
 
+pub(super) fn root_intrinsic_dimensions(bytes: &[u8]) -> Option<(bool, bool)> {
+    if bytes.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let scene = Scene::parse(text, &[]).ok()?;
+    Some(scene_intrinsic_dimensions(&scene))
+}
+
+fn scene_intrinsic_dimensions(scene: &Scene) -> (bool, bool) {
+    let Some(root) = scene.nodes.first() else {
+        return (true, true);
+    };
+    if geometry::view_box(root).is_none() {
+        return (true, true);
+    }
+    let is_definite = |val: Option<&str>| -> bool {
+        let Some(v) = val.map(str::trim) else {
+            return false;
+        };
+        !v.is_empty()
+            && !v.ends_with('%')
+            && !v.eq_ignore_ascii_case("auto")
+            && parse_svg_len(v).is_some_and(|n| n.is_finite() && n > 0.0)
+    };
+    (
+        is_definite(root.attr("width")),
+        is_definite(root.attr("height")),
+    )
+}
+
+pub(super) fn decode_with_intrinsic(bytes: &[u8]) -> Result<(RgbaImage, (bool, bool)), String> {
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err("SVG input is too large".into());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| "SVG is not valid UTF-8")?;
+    let scene = Scene::parse_with_viewport(text, &[], (None, None))?;
+    let flags = scene_intrinsic_dimensions(&scene);
+    Ok((rasterize(&scene, None, None, [20, 22, 28, 255]), flags))
+}
+
 pub(super) fn decode(
     bytes: &[u8],
     width: Option<u32>,
