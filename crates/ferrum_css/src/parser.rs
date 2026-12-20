@@ -369,7 +369,7 @@ fn split_unescaped_commas(s: &str) -> Vec<&str> {
 /// Validates and canonicalizes a single CSS rule string passed to `CSSStyleSheet.insertRule`.
 /// Returns `None` if `raw` is not a syntactically valid single CSS rule (triggering `SyntaxError`).
 pub fn validate_and_canonicalize_inserted_rule(raw: &str) -> Option<String> {
-    let clean = strip_css_comments(raw);
+    let clean = without_comments(raw);
     let s = clean.trim();
     if s.is_empty() || !crate::validate::has_balanced_delimiters(s) {
         return None;
@@ -526,6 +526,24 @@ impl Default for MediaViewport {
 }
 
 pub fn strip_css_comments(input: &str) -> String {
+    without_comments(input).into_owned()
+}
+
+#[test]
+fn clean_declarations_borrow_input_and_quoted_comments_remain_text() {
+    let clean = "content:'текст'; color:blue";
+    assert!(matches!(without_comments(clean), std::borrow::Cow::Borrowed(_)));
+    let quoted = r#"content:"α\"/*β*/";/*注*/color:blue"#;
+    assert_eq!(without_comments(quoted), r#"content:"α\"/*β*/"; color:blue"#);
+    assert_eq!(parse_declarations(quoted).len(), 2);
+}
+
+fn without_comments(input: &str) -> std::borrow::Cow<'_, str> {
+    // Declarations usually come from a stylesheet whose comments were
+    // already removed. Avoid copying the whole block a second time.
+    if !input.contains("/*") {
+        return std::borrow::Cow::Borrowed(input);
+    }
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0usize;
@@ -572,7 +590,7 @@ pub fn strip_css_comments(input: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 const MAX_SINGLE_SELECTOR_BYTES: usize = 65_536;
@@ -673,7 +691,7 @@ pub fn parse_stylesheet_with_limits(
     max_rules: usize,
     materialized_budget: &mut usize,
 ) -> Stylesheet {
-    let clean = strip_css_comments(source);
+    let clean = without_comments(source);
     let mut sheet = Stylesheet::default();
     let mut budget = ParseBudget {
         nesting_bytes: MAX_NESTED_SELECTOR_TOTAL_BYTES.min(*materialized_budget),
@@ -1549,7 +1567,7 @@ fn parse_single_declaration(item: &str) -> Option<Declaration> {
 }
 
 pub fn parse_declarations(input: &str) -> Vec<Declaration> {
-    let clean = strip_css_comments(input);
+    let clean = without_comments(input);
     let mut out = Vec::new();
     let bytes = clean.as_bytes();
     let mut start = 0usize;
