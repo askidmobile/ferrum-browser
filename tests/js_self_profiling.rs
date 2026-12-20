@@ -144,16 +144,51 @@ fn script_visibility_survives_async_calls_and_ignores_source_url_pragmas() {
 }
 
 #[test]
+fn inferred_names_are_read_without_calling_user_getters() {
+    let mut rt = runtime();
+    rt.set_js_profiling_allowed(true);
+    eval(
+        &mut rt,
+        r#"
+        let reads = 0;
+        const busy = () => {
+            for (const end = performance.now()+45; performance.now()<end;) {}
+        };
+        const expression = function () { busy(); };
+        const wrapped = () => { expression(); };
+        Object.defineProperty(wrapped, 'name', {get() { reads++; return 'trap'; }});
+        const p = new Profiler({sampleInterval:1, maxBufferSize:100});
+        wrapped();
+        p.stop().then(t => {
+            const names = t.frames.map(f => f.name);
+            globalThis.result = [names.includes('busy'), names.includes('expression'),
+                names.includes('trap'), reads].join();
+        });
+    "#,
+    );
+    wait(&mut rt, "true,true,false,0");
+}
+
+#[test]
 fn document_policy_and_inline_positions_come_from_the_http_document() {
-    let (base, srv) = server(1, |_| {
+    for (tag, expected) in [
+        ("<script>", "3,28,true"),
+        ("<script type=module>", "3,40,true"),
+    ] {
+        check_inline_position(tag, expected);
+    }
+}
+
+fn check_inline_position(tag: &'static str, expected: &str) {
+    let (base, srv) = server(1, move |_| {
         response(
             "200 OK",
             "Content-Type: text/html; charset=utf-8\r\nDocument-Policy: js-profiling-mode=lazy\r\nDocument-Policy-Report-Only: js-profiling=?0\r\n",
-            "<!doctype html>\r\n<!-- <script> -->\r\n<script>/*🦀*/function burn() {\r\n\
+            &"<!doctype html>\r\n<!-- <script> -->\r\nTAG/*🦀*/function burn() {\r\n\
         for (const end = performance.now()+45; performance.now()<end;) {}\r\n\
         }\r\nconst p = new Profiler({sampleInterval:1, maxBufferSize:100});burn();\r\n\
         p.stop().then(t => {const f=t.frames.find(f=>f.name==='burn');\r\n\
-        window.result=[f.line,f.column,t.resources[f.resourceId]===location.href].join()});</script>",
+        window.result=[f.line,f.column,t.resources[f.resourceId]===location.href].join()});</script>".replace("TAG", tag),
         )
     });
     let mut window = PlatformWindow::new_headless(WindowConfig::default());
@@ -164,7 +199,7 @@ fn document_policy_and_inline_positions_come_from_the_http_document() {
         if let Some(rt) = app.cur_tab_mut().js.as_mut()
             && eval(rt, "typeof result") == "string"
         {
-            assert_eq!(eval(rt, "result"), "3,28,true");
+            assert_eq!(eval(rt, "result"), expected);
             break;
         }
         assert!(start.elapsed() < Duration::from_secs(6));

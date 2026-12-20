@@ -127,9 +127,10 @@ impl Trace {
                     continue;
                 }
                 let Some(source) = &ast.source else { continue };
-                // Methods include computed names and the get/set prefix.
+                // The own data property holds inferred names, computed keys
+                // and get/set prefixes. Never invoke an accessor while sampling.
                 let mut name = ast.name.as_deref().unwrap_or("");
-                if ast.is_method
+                if (ast.is_method || ast.name.is_none())
                     && let Some(slot) = object.props.get("name")
                     && !slot.accessor
                     && let JsVal::Str(s) = &slot.value
