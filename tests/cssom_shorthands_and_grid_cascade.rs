@@ -298,3 +298,202 @@ fn insert_rule_validates_layer_import_rules_all_reset_and_anonymous_grid_text_he
         "theme.css|base.ui|display: grid|SyntaxError:12,SyntaxError:12,SyntaxError:12|rtl|bidi-override|keep|true"
     );
 }
+
+#[test]
+fn review_regressions_important_all_var_shorthand_computed_spacing_oof_grid_and_at_rules() {
+    let mut rt = make_rt(
+        r#"<!doctype html>
+        <style id="s">
+          @layer pre;
+          @import url(data:text/css;base64,ZGl2e30=) supports(display: grid);
+          .rule-before { color: green; }
+          @import "ignored-after-style.css";
+          @media screen { @import "ignored-nested.css"; }
+          #rtl_parent { direction: rtl; }
+          #unset_dir { direction: ltr; direction: unset; }
+          #wk {
+            display: flex;
+            -webkit-flex-direction: column;
+            -webkit-align-items: center;
+            -webkit-justify-content: flex-end;
+            -webkit-order: 7;
+            gap: 24px;
+            row-gap: normal;
+          }
+          #wk2 { gap: normal 14px; -webkit-flex-direction: inherit; }
+          #prec {
+            display: none;
+            font-size: 16px;
+            top: calc(0.2em + 0.1em);
+            grid-template-columns: calc(0.2em + 0.1em);
+          }
+        </style>
+        <body>
+          <div id="imp_attr" style="margin-top: 10px !important; margin: 5px"></div>
+          <div id="all_box"></div>
+          <div id="var_partial" style="--x: 8px; margin: var(--x); margin-top: 10px"></div>
+          <div id="sp" style="direction: rtl; margin: 4px 8px 12px 16px; padding: 2px 6px"></div>
+          <div id="max_box"></div>
+          <div id="g_one" style="display:grid;width:200px;font-size:20px;line-height:24px">Oneline</div>
+          <div id="g_oof" style="display:grid;width:200px;font-size:20px;line-height:24px">Two <span style="position:absolute"></span>lines</div>
+          <div id="rtl_parent"><div id="unset_dir"></div></div>
+          <div id="wk"><div id="wk2"></div></div>
+          <div id="prec"></div>
+          <svg id="bad_vb" viewBox="0 0 0 0"></svg>
+        </body>"#,
+    );
+    let res = eval_str(
+        &mut rt,
+        r#"
+        const out = [];
+
+        // P1-1: Declaration-block `!important` preserved across shorthand & unrelated CSSOM writes,
+        // while imperative `setProperty` overwrites it.
+        const ia = document.getElementById('imp_attr');
+        out.push(
+          ia.style.marginTop,
+          ia.style.getPropertyPriority('margin-top'),
+          ia.style.marginRight,
+          ia.style.margin
+        );
+        ia.style.color = 'rgb(1, 2, 3)';
+        out.push(getComputedStyle(ia).marginTop, getComputedStyle(ia).marginRight);
+        ia.style.setProperty('margin', '5px');
+        out.push(ia.style.marginTop, ia.style.getPropertyPriority('margin-top'), ia.style.margin);
+
+        // P1-2: `el.style.all = "initial"` clears prior non-excluded props and subsequent overrides win.
+        const ab = document.getElementById('all_box');
+        ab.style.color = 'rgb(255, 0, 0)';
+        ab.style.direction = 'rtl';
+        ab.style.unicodeBidi = 'bidi-override';
+        ab.style.setProperty('--tok', '99');
+        ab.style.all = 'initial';
+        out.push(ab.style.color, ab.style.direction, ab.style.unicodeBidi, ab.style.getPropertyValue('--tok'), ab.style.all);
+        ab.style.color = 'rgb(0, 0, 255)';
+        out.push(ab.style.all, getComputedStyle(ab).color);
+
+        // P1-3: Partial override after `var()` shorthand preserves `var(--x)` in cascade on remaining longhands
+        // and enumerates constituent longhand names via `length` / `item(i)`.
+        const vp = document.getElementById('var_partial');
+        vp.style.color = 'rgb(10, 20, 30)';
+        const vps = getComputedStyle(vp);
+        out.push(
+          vp.style.margin,
+          vp.style.marginTop,
+          vp.style.marginRight,
+          vps.marginTop,
+          vps.marginRight,
+          vps.marginBottom,
+          vps.marginLeft
+        );
+        const vi = document.createElement('div');
+        vi.style.margin = 'var(--m)';
+        out.push(vi.style.length, vi.style.item(0), vi.style.item(3));
+
+        // P1-4: `getComputedStyle` on `margin*` / `padding*` shorthands & logical longhands + no `max-size` collapsing in `cssText`.
+        const sp = getComputedStyle(document.getElementById('sp'));
+        out.push(sp.margin, sp.padding, sp.marginBlock, sp.marginInline, sp.paddingInlineStart);
+        const mb = document.getElementById('max_box');
+        mb.style.maxWidth = '100px';
+        mb.style.maxHeight = '200px';
+        out.push(mb.style.cssText, mb.style.getPropertyValue('max-size'));
+
+        // P1-5: Out-of-flow child splits surrounding text into 2 anonymous grid rows.
+        const h1 = Math.round(document.getElementById('g_one').getBoundingClientRect().height);
+        const h2 = Math.round(document.getElementById('g_oof').getBoundingClientRect().height);
+        out.push(h2 >= h1 * 2 - 2);
+
+        // P1-6: `direction: unset` inherits RTL from parent.
+        out.push(getComputedStyle(document.getElementById('unset_dir')).direction);
+
+        // P2-7: Unquoted `url(data:...;base64,...)` `@import`, ignored post-rule `@import`, and `HierarchyRequestError` (code 3).
+        const sheet = document.getElementById('s').sheet;
+        out.push(sheet.cssRules[1].href.startsWith('data:text/css;base64,'));
+        let lateImportErr = 'ok';
+        try {
+          sheet.insertRule('@import "late.css";', 3);
+        } catch (e) {
+          lateImportErr = `${e.name}:${e.code}`;
+        }
+        sheet.insertRule('@import "after-layer.css";', 1);
+        out.push(lateImportErr, sheet.cssRules[1].href);
+
+        // P2-8 & P2-9: `row-gap: normal`, `gap: normal 14px`, and `-webkit-flex-*` / `-webkit-order` aliases.
+        const wks = getComputedStyle(document.getElementById('wk'));
+        const wk2s = getComputedStyle(document.getElementById('wk2'));
+        out.push(wks.flexDirection, wks.alignItems, wks.justifyContent, wks.order, wks.rowGap, wks.columnGap, wk2s.rowGap, wk2s.columnGap, wk2s.flexDirection);
+
+        // P2-10: `f32` rounding in `LengthVal::css_text` / `GridTrack::css_text` & zero `viewBox` fallback safety.
+        const ps = getComputedStyle(document.getElementById('prec'));
+        const svgr = document.getElementById('bad_vb').getBoundingClientRect();
+        out.push(ps.top, ps.gridTemplateColumns, svgr.width > 0 && Number.isFinite(svgr.width));
+
+        out.join('|')
+        "#,
+    );
+    assert_eq!(
+        res,
+        [
+            // P1-1
+            "10px",
+            "important",
+            "5px",
+            "",
+            "10px",
+            "5px",
+            "5px",
+            "",
+            "5px",
+            // P1-2
+            "initial",
+            "rtl",
+            "bidi-override",
+            "99",
+            "initial",
+            "",
+            "rgb(0, 0, 255)",
+            // P1-3
+            "",
+            "10px",
+            "",
+            "10px",
+            "8px",
+            "8px",
+            "8px",
+            "4",
+            "margin-top",
+            "margin-left",
+            // P1-4
+            "4px 8px 12px 16px",
+            "2px 6px",
+            "4px 12px",
+            "8px 16px",
+            "6px",
+            "max-width: 100px; max-height: 200px;",
+            "100px 200px",
+            // P1-5
+            "true",
+            // P1-6
+            "rtl",
+            // P2-7
+            "true",
+            "HierarchyRequestError:3",
+            "after-layer.css",
+            // P2-8 & P2-9
+            "column",
+            "center",
+            "flex-end",
+            "7",
+            "0px",
+            "24px",
+            "0px",
+            "14px",
+            "column",
+            // P2-10
+            "4.8px",
+            "4.8px",
+            "true",
+        ]
+        .join("|")
+    );
+}

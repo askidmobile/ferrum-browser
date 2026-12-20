@@ -4,9 +4,9 @@ use crate::JsRuntime;
 use crate::value::{JsVal, ObjectKind};
 use crate::web_apis::{camel_to_kebab, unwrap_dom_node};
 use ferrum_css::shorthand::{
-    apply_declaration_to_list, canonical_property_alias, expand_declaration_list,
-    remove_property_from_list, serialize_cssom_declarations, serialize_shorthand,
-    shorthand_longhands,
+    apply_declaration_to_list, canonical_property_alias, declared_property_names,
+    excluded_from_all, expand_declaration_list, property_value, remove_property_from_list,
+    serialize_cssom_declarations, serialize_declarations_for_attribute,
 };
 use ferrum_css::{BoxSizing, CssColor, Declaration, GridTrack, LengthVal, parse_declarations};
 use ferrum_html::NodeId;
@@ -148,17 +148,7 @@ fn declarations(rt: &JsRuntime, n: NodeId) -> Vec<Declaration> {
         .as_element(n)
         .and_then(|e| e.get_attr("style"))
         .unwrap_or_default();
-    let mut list: Vec<Declaration> = Vec::new();
-    for d in expand_declaration_list(parse_declarations(raw)) {
-        if let Some(slot) = list.iter_mut().find(|existing| existing.property == d.property) {
-            if d.important || !slot.important {
-                *slot = d;
-            }
-        } else {
-            list.push(d);
-        }
-    }
-    list
+    expand_declaration_list(parse_declarations(raw))
 }
 fn receiver(rt: &mut JsRuntime, t: &JsVal) -> Result<(NodeId, Option<i8>), JsVal> {
     if let JsVal::Object(id) = t {
@@ -179,8 +169,16 @@ pub(crate) fn read_only(rt: &mut JsRuntime) -> JsVal {
     )
 }
 
+/// `style` attribute text for a declaration list (the attribute is the backing store).
 fn serialize(decls: &[Declaration]) -> String {
-    serialize_cssom_declarations(decls)
+    serialize_declarations_for_attribute(decls)
+}
+
+/// Specified value and priority of `canon`, letting longhands reset by `all` report the
+/// `all` keyword only for real CSS properties.
+fn specified(list: &[Declaration], canon: &str) -> (String, bool) {
+    let known = !excluded_from_all(canon) && crate::web_apis::is_css_property_name(canon);
+    property_value(list, canon, known)
 }
 
 pub(crate) fn update(rt: &mut JsRuntime, n: NodeId, k: &str, s: &str, priority: &str) {
@@ -242,7 +240,7 @@ fn item(rt: &JsRuntime, n: NodeId, computed: bool, i: usize) -> Option<String> {
     if computed {
         RESOLVED.get(i).map(|s| s.to_string())
     } else {
-        declarations(rt, n).get(i).map(|d| d.property.clone())
+        declared_property_names(&declarations(rt, n)).into_iter().nth(i)
     }
 }
 fn color(c: CssColor) -> String {
@@ -377,7 +375,7 @@ fn keyword<T: std::fmt::Debug>(name: T) -> String {
     }
 }
 pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> String {
-    let needs_layout_box = matches!(
+    let needs_layout_box = k.starts_with("margin") || k.starts_with("padding") || matches!(
         k,
         "width"
             | "height"
@@ -727,8 +725,52 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "padding-bottom" => spacing(&s.padding_bottom),
         "margin-left" => margin(&s.margin_left, |m| m.left),
         "margin-right" => margin(&s.margin_right, |m| m.right),
-        "margin-top" => margin(&s.margin_top, |m| m.top),
-        "margin-bottom" => margin(&s.margin_bottom, |m| m.bottom),
+        "margin-top" | "margin-block-start" => margin(&s.margin_top, |m| m.top),
+        "margin-bottom" | "margin-block-end" => margin(&s.margin_bottom, |m| m.bottom),
+        "padding-block-start" => spacing(&s.padding_top),
+        "padding-block-end" => spacing(&s.padding_bottom),
+        "margin-inline-start" | "margin-inline-end" | "padding-inline-start" | "padding-inline-end" => {
+            // Horizontal writing mode: the inline-start edge is the left edge unless `rtl`.
+            let start = k.ends_with("-start") != s.direction_rtl;
+            match (k.starts_with("margin"), start) {
+                (true, true) => margin(&s.margin_left, |m| m.left),
+                (true, false) => margin(&s.margin_right, |m| m.right),
+                (false, true) => spacing(&s.padding_left),
+                (false, false) => spacing(&s.padding_right),
+            }
+        }
+        "margin" => ferrum_css::shorthand::serialize_box_4(
+            &margin(&s.margin_top, |m| m.top),
+            &margin(&s.margin_right, |m| m.right),
+            &margin(&s.margin_bottom, |m| m.bottom),
+            &margin(&s.margin_left, |m| m.left),
+        ),
+        "padding" => ferrum_css::shorthand::serialize_box_4(
+            &spacing(&s.padding_top),
+            &spacing(&s.padding_right),
+            &spacing(&s.padding_bottom),
+            &spacing(&s.padding_left),
+        ),
+        "margin-block" | "padding-block" | "margin-inline" | "padding-inline" => {
+            let (a, b) = match k {
+                "margin-block" => (
+                    margin(&s.margin_top, |m| m.top),
+                    margin(&s.margin_bottom, |m| m.bottom),
+                ),
+                "padding-block" => (spacing(&s.padding_top), spacing(&s.padding_bottom)),
+                "margin-inline" => {
+                    let l = margin(&s.margin_left, |m| m.left);
+                    let r = margin(&s.margin_right, |m| m.right);
+                    if s.direction_rtl { (r, l) } else { (l, r) }
+                }
+                _ => {
+                    let l = spacing(&s.padding_left);
+                    let r = spacing(&s.padding_right);
+                    if s.direction_rtl { (r, l) } else { (l, r) }
+                }
+            };
+            if a == b { a } else { format!("{a} {b}") }
+        }
         "border-top-width" => px(s.border_top_width),
         "border-left-width" => px(s.border_left_width),
         "border-bottom-width" => px(s.border_bottom_width),
@@ -861,17 +903,7 @@ fn read(rt: &mut JsRuntime, n: NodeId, pseudo: Option<i8>, key: &str) -> String 
     if let Some(p) = pseudo {
         resolved(rt, n, p, canon)
     } else {
-        let list = declarations(rt, n);
-        if shorthand_longhands(canon).is_some() {
-            serialize_shorthand(canon, &list)
-                .map(|(v, _)| v)
-                .unwrap_or_default()
-        } else {
-            list.into_iter()
-                .find(|d| d.property == canon)
-                .map(|d| d.value)
-                .unwrap_or_default()
-        }
+        specified(&declarations(rt, n), canon).0
     }
 }
 pub(crate) fn get(rt: &mut JsRuntime, n: NodeId, pseudo: Option<i8>, key: &str) -> Option<JsVal> {
@@ -881,14 +913,14 @@ pub(crate) fn get(rt: &mut JsRuntime, n: NodeId, pseudo: Option<i8>, key: &str) 
             return Some(JsVal::Number(if computed {
                 RESOLVED.len()
             } else {
-                declarations(rt, n).len()
+                declared_property_names(&declarations(rt, n)).len()
             } as f64));
         }
         "cssText" => {
             return Some(JsVal::str(if computed {
                 String::new()
             } else {
-                serialize(&declarations(rt, n))
+                serialize_cssom_declarations(&declarations(rt, n))
             }));
         }
         "parentRule" => return Some(JsVal::Null),
@@ -965,16 +997,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         } else {
             canonical_property_alias(&k)
         };
-        let imp = if p.is_some() {
-            false
-        } else {
-            let list = declarations(rt, n);
-            if shorthand_longhands(canon).is_some() {
-                serialize_shorthand(canon, &list).is_some_and(|(_, imp)| imp)
-            } else {
-                list.iter().any(|d| d.property == canon && d.important)
-            }
-        };
+        let imp = p.is_none() && specified(&declarations(rt, n), canon).1;
         Ok(JsVal::str(if imp { "important" } else { "" }))
     });
     rt.set_native_method(proto, "setProperty", |rt, t, args| {

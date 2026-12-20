@@ -2194,6 +2194,17 @@ fn collect_flow_items(
     depth: usize,
     out: &mut Vec<FlowItem>,
 ) {
+    collect_flow_items_ex(doc, styles, parent_id, depth, false, out);
+}
+
+fn collect_flow_items_ex(
+    doc: &Document,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    parent_id: NodeId,
+    depth: usize,
+    keep_oof_pseudos: bool,
+    out: &mut Vec<FlowItem>,
+) {
     if depth > 16 {
         return;
     }
@@ -2208,18 +2219,18 @@ fn collect_flow_items(
                 if st
                     .before_block
                     .as_deref()
-                    .is_some_and(|b| b.display != Display::None && !is_out_of_flow(b))
+                    .is_some_and(|b| b.display != Display::None && (keep_oof_pseudos || !is_out_of_flow(b)))
                 {
                     out.push(FlowItem::Pseudo {
                         owner: cid,
                         before: true,
                     });
                 }
-                collect_flow_items(doc, styles, cid, depth + 1, out);
+                collect_flow_items_ex(doc, styles, cid, depth + 1, keep_oof_pseudos, out);
                 if st
                     .after_block
                     .as_deref()
-                    .is_some_and(|a| a.display != Display::None && !is_out_of_flow(a))
+                    .is_some_and(|a| a.display != Display::None && (keep_oof_pseudos || !is_out_of_flow(a)))
                 {
                     out.push(FlowItem::Pseudo {
                         owner: cid,
@@ -2255,18 +2266,18 @@ fn collect_flow_items(
                 if st
                     .before_block
                     .as_deref()
-                    .is_some_and(|b| b.display != Display::None && !is_out_of_flow(b))
+                    .is_some_and(|b| b.display != Display::None && (keep_oof_pseudos || !is_out_of_flow(b)))
                 {
                     out.push(FlowItem::Pseudo {
                         owner: cid,
                         before: true,
                     });
                 }
-                collect_flow_items(doc, styles, cid, depth + 1, out);
+                collect_flow_items_ex(doc, styles, cid, depth + 1, keep_oof_pseudos, out);
                 if st
                     .after_block
                     .as_deref()
-                    .is_some_and(|a| a.display != Display::None && !is_out_of_flow(a))
+                    .is_some_and(|a| a.display != Display::None && (keep_oof_pseudos || !is_out_of_flow(a)))
                 {
                     out.push(FlowItem::Pseudo {
                         owner: cid,
@@ -2504,9 +2515,9 @@ fn intrinsic_replaced_size(
             {
                 let nums: Vec<f32> = vb
                     .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                    .filter_map(|x| x.parse::<f32>().ok())
+                    .filter_map(|x| x.parse::<f32>().ok().filter(|n| n.is_finite()))
                     .collect();
-                if nums.len() >= 4 {
+                if nums.len() >= 4 && nums[2] > 0.0 && nums[3] > 0.0 {
                     w = w.or(Some(nums[2]));
                     h = h.or(Some(nums[3]));
                 }
@@ -4800,7 +4811,7 @@ fn layout_block_and_inline_children(
     let mut first_line_open = true;
 
     let mut raw_kids = Vec::new();
-    collect_flow_items(ctx.doc, ctx.styles, dom_id, 0, &mut raw_kids);
+    collect_flow_items_ex(ctx.doc, ctx.styles, dom_id, 0, true, &mut raw_kids);
     let mut cursor_y = 0.0f32;
     let mut prev_margin_bottom = 0.0f32;
     let mut has_prev_block = false;
@@ -8041,7 +8052,7 @@ fn collect_box_flow_children(
     host_style: &ComputedStyle,
 ) -> Vec<FlexChild> {
     let mut raw_kids = Vec::new();
-    collect_flow_items(ctx.doc, ctx.styles, dom_id, 0, &mut raw_kids);
+    collect_flow_items_ex(ctx.doc, ctx.styles, dom_id, 0, true, &mut raw_kids);
     let mut item_ids: Vec<FlexChild> = Vec::with_capacity(raw_kids.len() + 2);
     let mut text_run: Vec<FlowItem> = Vec::new();
     let flush_text_run =
@@ -8109,12 +8120,16 @@ fn collect_box_flow_children(
                 if let Some(p) = pst {
                     if p.display == Display::Contents {
                         text_run.push(flow);
-                    } else if p.display != Display::None && !is_out_of_flow(p) {
+                    } else if p.display != Display::None {
+                        // CSS Grid §6.1 / Flexbox §4: an out-of-flow box still splits the
+                        // surrounding text into separate anonymous items.
                         flush_text_run(ctx.doc, ctx.styles, host_style, &mut text_run, &mut item_ids);
-                        item_ids.push(FlexChild::Pseudo {
-                            owner: Some(owner),
-                            before,
-                        });
+                        if !is_out_of_flow(p) {
+                            item_ids.push(FlexChild::Pseudo {
+                                owner: Some(owner),
+                                before,
+                            });
+                        }
                     }
                 }
             }
@@ -8122,7 +8137,7 @@ fn collect_box_flow_children(
                 NodeKind::Element(_) => {
                     if let Some(st) = ctx.styles.get(&cid) {
                         let used = used_display(ctx.doc, cid, st);
-                        if used != Display::None && !is_out_of_flow(st) {
+                        if used != Display::None {
                             flush_text_run(
                                 ctx.doc,
                                 ctx.styles,
@@ -8130,7 +8145,9 @@ fn collect_box_flow_children(
                                 &mut text_run,
                                 &mut item_ids,
                             );
-                            item_ids.push(FlexChild::Node(cid));
+                            if !is_out_of_flow(st) {
+                                item_ids.push(FlexChild::Node(cid));
+                            }
                         }
                     }
                 }

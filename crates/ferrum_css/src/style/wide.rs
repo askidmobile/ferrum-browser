@@ -11,6 +11,7 @@ fn inherited(name: &str) -> bool {
     matches!(
         name,
         "color"
+            | "direction"
             | "color-scheme"
             | "fill"
             | "stroke"
@@ -68,6 +69,7 @@ fn text_prop_mask(name: &str) -> u16 {
 }
 
 pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &str) {
+    let name = crate::shorthand::canonical_property_alias(name);
     let unset = value.eq_ignore_ascii_case("unset")
         || value.eq_ignore_ascii_case("revert")
         || value.eq_ignore_ascii_case("revert-layer");
@@ -130,6 +132,7 @@ pub(super) fn copy_all(st: &mut ComputedStyle, from: &ComputedStyle) {
 }
 
 pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
+    let name = crate::shorthand::canonical_property_alias(name);
     macro_rules! fields {
         ($($field:ident),+) => {{ $(st.$field=from.$field.clone();)+ }};
     }

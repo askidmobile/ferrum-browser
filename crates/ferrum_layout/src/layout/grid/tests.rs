@@ -550,4 +550,61 @@ fn column_flex_wrap_reverse_baseline_and_viewbox_only_svg_clamping() {
     let vimg = tree.node_bounds[&doc.get_element_by_id("vimg").unwrap()];
     assert!((vimg.width - 100.0).abs() < 0.5, "vimg.width={}", vimg.width);
     assert!((vimg.height - 100.0).abs() < 0.5, "vimg.height={}", vimg.height);
+
+    // Zero or negative viewBox dimensions must not mark SVG as aspect-only or produce NaN/0 division.
+    let zero_vb = ferrum_image::decode_image_resource(
+        b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 0 0'><rect width='1' height='1'/></svg>",
+    )
+    .expect("zero viewBox SVG decodes to default size");
+    assert_eq!(zero_vb.has_intrinsic_size(), (true, true));
+}
+
+#[test]
+fn bidi_override_renders_visual_order_without_double_reordering_punctuation_or_rtl() {
+    let html = r#"
+    <body style="margin:0">
+      <bdo id="r" dir="rtl">(abc!)</bdo>
+      <bdo id="l" dir="ltr">אבג</bdo>
+    </body>
+    "#;
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let mut fonts = FontSystem::new();
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut fonts,
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    let mut runs = Vec::new();
+    fn collect_runs<'a>(n: &'a LayoutNode, out: &mut Vec<(&'a str, &'a ComputedStyle)>) {
+        for r in &n.text_runs {
+            out.push((r.text.as_str(), &r.style));
+        }
+        for c in &n.children {
+            collect_runs(c, out);
+        }
+    }
+    collect_runs(&tree.root, &mut runs);
+    assert!(runs.iter().any(|(t, s)| *t == "(!cba)" && s.unicode_bidi.is_override()));
+    assert!(runs.iter().any(|(t, s)| *t == "אבג" && s.unicode_bidi.is_override()));
+    // Verify `styled_positions` walks left-to-right monotonically on `unicode-bidi: bidi-override`
+    // without triggering UAX #9 reversal a second time on RTL codepoints or punctuation.
+    for (t, s) in runs {
+        let pos = fonts.styled_positions(t, s, 1.0);
+        for pair in pos.windows(2) {
+            assert!(pair[1] >= pair[0], "non-monotonic override glyph stops for {t}: {pos:?}");
+        }
+    }
 }

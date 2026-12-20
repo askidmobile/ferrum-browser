@@ -629,6 +629,9 @@ fn parse_rules_into(
     }
     let bytes = src.as_bytes();
     let mut i = 0usize;
+    // CSS Cascade 4/5 §2.1: `@import` rules are only valid at top level before any rules
+    // other than `@charset` and statement `@layer <names>;` rules.
+    let mut imports_allowed = depth == 0;
 
     while i < bytes.len() && budget.rules_remaining > 0 && budget.materialized_bytes > 0 {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -650,42 +653,64 @@ fn parse_rules_into(
         if bytes[i] == b'@' {
             let header_start = i;
             let mut quote: Option<u8> = None;
+            let mut paren_depth = 0i32;
             while i < bytes.len() {
                 if let Some(q) = quote {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
                     if bytes[i] == q {
                         quote = None;
                     }
-                } else if bytes[i] == b'"' || bytes[i] == b'\'' {
-                    quote = Some(bytes[i]);
-                } else if bytes[i] == b';' || bytes[i] == b'{' {
-                    break;
+                } else {
+                    match bytes[i] {
+                        b'\\' if i + 1 < bytes.len() => {
+                            i += 2;
+                            continue;
+                        }
+                        b'"' | b'\'' => quote = Some(bytes[i]),
+                        b'(' | b'[' => paren_depth += 1,
+                        b')' | b']' => paren_depth = (paren_depth - 1).max(0),
+                        b';' | b'{' if paren_depth == 0 => break,
+                        _ => {}
+                    }
                 }
                 i += 1;
             }
             let header = src[header_start..i].trim();
             if i < bytes.len() && bytes[i] == b';' {
                 i += 1;
+                let low_hdr = header.to_ascii_lowercase();
+                if low_hdr.starts_with("@charset") || low_hdr.starts_with("@layer") {
+                    continue;
+                }
                 if let Some(mut imp) = ImportRule::parse(header) {
-                    if let Some(enclosing_media) = media {
-                        imp.media = Some(match imp.media {
-                            Some(m) => format!("({enclosing_media}) and ({m})"),
-                            None => enclosing_media.to_owned(),
-                        });
-                    }
-                    let cost = imp.url.len().saturating_add(96);
-                    if let Some(rem) = budget.materialized_bytes.checked_sub(cost) {
-                        budget.materialized_bytes = rem;
-                        if imp.supports_ok {
-                            sheet.imports.push(imp.url.clone());
+                    if imports_allowed {
+                        if let Some(enclosing_media) = media {
+                            imp.media = Some(match imp.media {
+                                Some(m) => format!("({enclosing_media}) and ({m})"),
+                                None => enclosing_media.to_owned(),
+                            });
                         }
-                        sheet.import_rules.push(imp);
-                    } else {
-                        budget.materialized_bytes = 0;
+                        let cost = imp.url.len().saturating_add(96);
+                        if let Some(rem) = budget.materialized_bytes.checked_sub(cost) {
+                            budget.materialized_bytes = rem;
+                            if imp.supports_ok {
+                                sheet.imports.push(imp.url.clone());
+                            }
+                            sheet.import_rules.push(imp);
+                        } else {
+                            budget.materialized_bytes = 0;
+                        }
                     }
+                } else {
+                    imports_allowed = false;
                 }
                 continue;
             }
             if i < bytes.len() && bytes[i] == b'{' {
+                imports_allowed = false;
                 let (block_inner, after_block) = read_balanced_braces(src, i);
                 i = after_block;
                 let lower_hdr = header.to_ascii_lowercase();
@@ -790,6 +815,7 @@ fn parse_rules_into(
         let sel_text = trim_css_selector(&src[sel_start..i]);
         let (decl_text, after_block) = read_balanced_braces(src, i);
         i = after_block;
+        imports_allowed = false;
 
         parse_style_block(decl_text, sel_text, media, sheet, depth + 1, budget);
     }

@@ -452,7 +452,8 @@ impl LengthVal {
 
     pub fn css_text(&self) -> String {
         let num = |n: f32| {
-            let v = if n == 0.0 { 0.0 } else { n };
+            let r = (n * 1000.0).round() / 1000.0;
+            let v = if r == 0.0 { 0.0 } else { r };
             format!("{v}")
         };
         match self {

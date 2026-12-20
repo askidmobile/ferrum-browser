@@ -90,7 +90,6 @@ const SERIALIZABLE_SHORTHANDS: &[&str] = &[
     "padding-block",
     "padding-inline",
     "overflow",
-    "max-size",
 ];
 
 pub fn serialize_box_4(t: &str, r: &str, b: &str, l: &str) -> String {
@@ -590,116 +589,277 @@ pub fn expand_declaration(decl: &Declaration) -> Vec<Declaration> {
     })
 }
 
-/// Applies an expanded declaration sequence onto an existing CSSOM declaration list,
-/// preserving CSSOM §6.7.3 order and cleaning up overlapping pending-substitution (`var()`)
-/// shorthands or constituent longhands.
-pub fn apply_declaration_to_list(list: &mut Vec<Declaration>, decl: &Declaration) {
-    let expanded = expand_declaration(decl);
-    for item in expanded {
-        if let Some(longhands) = shorthand_longhands(&item.property) {
-            // `item` is an unexpanded `var()` shorthand: remove its constituent longhands
-            // and any sub-shorthand whose longhands overlap with `longhands`.
-            list.retain(|existing| {
-                if longhands.contains(&existing.property.as_str()) {
-                    return false;
-                }
-                if let Some(other_lh) = shorthand_longhands(&existing.property)
-                    && existing.property != item.property
-                    && other_lh.iter().any(|lh| longhands.contains(lh))
-                {
-                    return false;
-                }
-                true
-            });
-        } else {
-            // `item` is a longhand: drop any pending-substitution `var()` shorthand that
-            // covers this longhand.
-            list.retain(|existing| {
-                if let Some(sh_lh) = shorthand_longhands(&existing.property) {
-                    !sh_lh.contains(&item.property.as_str())
-                } else {
-                    true
-                }
-            });
+/// Properties that `all` never resets (CSS Cascade 4 §3.1): `direction`, `unicode-bidi`
+/// and custom properties.
+pub fn excluded_from_all(prop: &str) -> bool {
+    prop.starts_with("--") || matches!(prop, "direction" | "unicode-bidi")
+}
+
+/// A shorthand entry that stays unexpanded in a declaration list holds a pending-substitution
+/// value (CSS Variables 1 §3.2): its longhands are resolved only at computed-value time.
+fn pending_longhands(d: &Declaration) -> Option<&'static [&'static str]> {
+    shorthand_longhands(&d.property)
+}
+
+/// Where the specified value of a longhand comes from inside a declaration list.
+#[derive(Clone, Copy)]
+enum Slot<'a> {
+    Explicit(&'a Declaration),
+    /// Owned by the pending-substitution shorthand at this index.
+    Pending(usize),
+    /// Reset by an `all` declaration.
+    All(&'a Declaration),
+    Absent,
+}
+
+fn longhand_slot<'a>(list: &'a [Declaration], prop: &str) -> Slot<'a> {
+    if let Some(d) = list.iter().find(|d| d.property == prop) {
+        return Slot::Explicit(d);
+    }
+    if let Some(i) = list
+        .iter()
+        .rposition(|d| pending_longhands(d).is_some_and(|lh| lh.contains(&prop)))
+    {
+        return Slot::Pending(i);
+    }
+    if !excluded_from_all(prop)
+        && let Some(d) = list.iter().find(|d| d.property == "all")
+    {
+        return Slot::All(d);
+    }
+    Slot::Absent
+}
+
+/// Longhands still owned by the pending-substitution shorthand at `idx` (not overridden by an
+/// explicit longhand or by a later pending shorthand).
+fn owned_longhands(list: &[Declaration], idx: usize) -> Vec<&'static str> {
+    let Some(longhands) = pending_longhands(&list[idx]) else {
+        return Vec::new();
+    };
+    longhands
+        .iter()
+        .copied()
+        .filter(|lh| matches!(longhand_slot(list, lh), Slot::Pending(i) if i == idx))
+        .collect()
+}
+
+fn is_intact_pending(list: &[Declaration], idx: usize) -> bool {
+    pending_longhands(&list[idx])
+        .is_some_and(|lh| owned_longhands(list, idx).len() == lh.len())
+}
+
+/// Applies one expanded declaration. `block` selects declaration-block parsing semantics
+/// (`style=""`, `cssText = ...`), where a later normal declaration never overrides an earlier
+/// `!important` one; otherwise CSSOM `setProperty` semantics replace the value unconditionally.
+fn apply_item(list: &mut Vec<Declaration>, item: Declaration, block: bool) {
+    let blocked_by = |d: &Declaration| block && d.important && !item.important;
+
+    if item.property == "all" {
+        if list.iter().any(|d| d.property == "all" && blocked_by(d)) {
+            return;
         }
-        if let Some(slot) = list.iter_mut().find(|d| d.property == item.property) {
-            slot.value = item.value;
-            slot.important = item.important;
-        } else {
+        list.retain(|d| excluded_from_all(&d.property) || blocked_by(d));
+        list.push(item);
+        return;
+    }
+
+    let resets_with_all = !excluded_from_all(&item.property);
+    if resets_with_all && list.iter().any(|d| d.property == "all" && blocked_by(d)) {
+        return;
+    }
+
+    if let Some(longhands) = shorthand_longhands(&item.property) {
+        // A pending-substitution shorthand replaces its own longhands and any pending shorthand
+        // that it fully covers; partially overlapping shorthands keep their other longhands.
+        if list.iter().any(|d| d.property == item.property && blocked_by(d)) {
+            return;
+        }
+        list.retain(|d| {
+            if d.property == item.property {
+                return false;
+            }
+            if longhands.contains(&d.property.as_str()) {
+                return blocked_by(d);
+            }
+            if let Some(other) = pending_longhands(d)
+                && other.iter().all(|lh| longhands.contains(lh))
+            {
+                return blocked_by(d);
+            }
+            true
+        });
+        list.push(item);
+        return;
+    }
+
+    let prop = item.property.clone();
+    if list.iter().any(|d| d.property == prop && blocked_by(d)) {
+        return;
+    }
+    if let Some(si) = list
+        .iter()
+        .rposition(|d| pending_longhands(d).is_some_and(|lh| lh.contains(&prop.as_str())))
+    {
+        if blocked_by(&list[si]) {
+            return;
+        }
+        if !block && list[si].important && !item.important {
+            // A `style` attribute cannot express a normal longhand overriding one longhand of an
+            // `!important` pending substitution, so the pending shorthand is replaced.
+            list.remove(si);
+        }
+    }
+
+    // The declaration must follow every entry it overrides in the attribute's cascade order:
+    // an `all` reset and any pending shorthand that covers it.
+    let must_follow = list
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| {
+            (resets_with_all && d.property == "all")
+                || pending_longhands(d).is_some_and(|lh| lh.contains(&prop.as_str()))
+        })
+        .map(|(i, _)| i)
+        .max();
+    match list.iter().position(|d| d.property == prop) {
+        Some(i) if must_follow.is_none_or(|m| i > m) => list[i] = item,
+        Some(i) => {
+            list.remove(i);
             list.push(item);
         }
+        None => list.push(item),
+    }
+
+    // Pending shorthands whose longhands are all explicitly overridden no longer contribute.
+    let explicit = |lh: &&str| list.iter().any(|d| d.property == *lh);
+    let dead: Vec<usize> = list
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| pending_longhands(d).is_some_and(|lh| lh.iter().all(explicit)))
+        .map(|(i, _)| i)
+        .collect();
+    for i in dead.into_iter().rev() {
+        list.remove(i);
     }
 }
 
-/// Expands a raw list of parsed declarations into a normalized CSSOM longhand list.
+/// Applies a declaration with CSSOM `setProperty` semantics (CSSOM §6.7.3), expanding
+/// shorthands into longhands and keeping pending-substitution shorthands unexpanded.
+pub fn apply_declaration_to_list(list: &mut Vec<Declaration>, decl: &Declaration) {
+    for item in expand_declaration(decl) {
+        apply_item(list, item, false);
+    }
+}
+
+/// Parses a declaration block (`style` attribute, `cssText` setter) into a normalized CSSOM
+/// list. Later declarations override earlier ones unless the earlier one is `!important`
+/// and the later one is not.
 pub fn expand_declaration_list(raw: Vec<Declaration>) -> Vec<Declaration> {
     let mut out = Vec::with_capacity(raw.len());
     for d in raw {
-        apply_declaration_to_list(&mut out, &d);
+        for item in expand_declaration(&d) {
+            apply_item(&mut out, item, true);
+        }
     }
     out
 }
 
-/// Removes `prop` (and all constituent longhands / overlapping sub-shorthands if `prop` is a
-/// shorthand) from `list`, returning the previous serialized value (or `""` if absent).
+/// Longhand property names exposed by `CSSStyleDeclaration.length` / `item()` in order;
+/// a pending-substitution shorthand contributes the longhands it still owns.
+pub fn declared_property_names(list: &[Declaration]) -> Vec<String> {
+    let mut out = Vec::with_capacity(list.len());
+    for (i, d) in list.iter().enumerate() {
+        if pending_longhands(d).is_some() {
+            out.extend(owned_longhands(list, i).into_iter().map(str::to_owned));
+        } else {
+            out.push(d.property.clone());
+        }
+    }
+    out
+}
+
+/// Reads the specified value and priority of `prop` (`getPropertyValue` /
+/// `getPropertyPriority`). A longhand owned by a pending-substitution shorthand reads as the
+/// empty string with the shorthand's priority. `known_property` allows longhands reset by `all`
+/// to report the `all` keyword.
+pub fn property_value(list: &[Declaration], prop: &str, known_property: bool) -> (String, bool) {
+    let canon = canonical_property_alias(prop);
+    if canon == "all" {
+        return list
+            .iter()
+            .find(|d| d.property == "all")
+            .filter(|_| {
+                list.iter()
+                    .all(|o| o.property == "all" || excluded_from_all(&o.property))
+            })
+            .map(|d| (d.value.clone(), d.important))
+            .unwrap_or_default();
+    }
+    if shorthand_longhands(canon).is_some() {
+        return serialize_shorthand(canon, list).unwrap_or_default();
+    }
+    match longhand_slot(list, canon) {
+        Slot::Explicit(d) => (d.value.clone(), d.important),
+        Slot::Pending(i) => (String::new(), list[i].important),
+        Slot::All(d) if known_property => (d.value.clone(), d.important),
+        _ => Default::default(),
+    }
+}
+
+/// Removes `prop` (and all constituent longhands / overlapping pending shorthands if `prop` is a
+/// shorthand, or every property reset by `all`) from `list`, returning the previous value.
 pub fn remove_property_from_list(list: &mut Vec<Declaration>, prop: &str) -> String {
     let canon = canonical_property_alias(prop);
-    if shorthand_longhands(canon).is_some() {
-        let old = serialize_shorthand(canon, list)
-            .map(|(v, _)| v)
-            .unwrap_or_default();
-        let longhands = shorthand_longhands(canon).unwrap();
+    let old = property_value(list, canon, true).0;
+    if canon == "all" {
+        list.retain(|d| excluded_from_all(&d.property));
+        return old;
+    }
+    if let Some(longhands) = shorthand_longhands(canon) {
         list.retain(|d| {
             if d.property == canon || longhands.contains(&d.property.as_str()) {
                 return false;
             }
-            if let Some(other_lh) = shorthand_longhands(&d.property)
-                && other_lh.iter().any(|lh| longhands.contains(lh))
-            {
-                return false;
-            }
-            true
+            !pending_longhands(d).is_some_and(|other| other.iter().any(|lh| longhands.contains(lh)))
         });
-        old
-    } else {
-        // If covered by a pending-substitution `var()` shorthand, removing a single longhand
-        // cannot split `var()`, so clear that pending shorthand.
-        let mut old = String::new();
-        if let Some(idx) = list.iter().position(|d| d.property == canon) {
-            old = list.remove(idx).value;
-        } else {
-            list.retain(|d| {
-                if let Some(sh_lh) = shorthand_longhands(&d.property) {
-                    !sh_lh.contains(&canon)
-                } else {
-                    true
-                }
-            });
-        }
-        old
+        return old;
     }
+    if let Some(idx) = list.iter().position(|d| d.property == canon) {
+        list.remove(idx);
+    } else {
+        // A single longhand cannot be split out of a pending `var()` substitution.
+        list.retain(|d| !pending_longhands(d).is_some_and(|lh| lh.contains(&canon)));
+    }
+    old
 }
 
 /// Serializes a shorthand property from a CSSOM declaration list per CSSOM §6.7.2.
-/// Returns `Some((value, important))` iff all constituent longhands are present with matching
-/// `!important` flags (or a pending-substitution `var()` entry exists for the shorthand itself).
+/// Returns `Some((value, important))` iff all constituent longhands have values with matching
+/// `!important` flags, or all of them are still owned by this shorthand's pending substitution.
 pub fn serialize_shorthand(prop: &str, decls: &[Declaration]) -> Option<(String, bool)> {
     let canon = canonical_property_alias(prop);
-    if let Some(direct) = decls.iter().find(|d| d.property == canon) {
-        return Some((direct.value.clone(), direct.important));
-    }
     let longhands = shorthand_longhands(canon)?;
+    let slots: Vec<Slot<'_>> = longhands.iter().map(|lh| longhand_slot(decls, lh)).collect();
+    if let Some(Slot::Pending(owner)) = slots.first().copied() {
+        if slots.iter().all(|s| matches!(s, Slot::Pending(i) if *i == owner)) {
+            let d = &decls[owner];
+            // Only the shorthand that declared the pending value serializes it.
+            return (canonical_property_alias(&d.property) == canon)
+                .then(|| (d.value.clone(), d.important));
+        }
+        return None;
+    }
     let mut vals: Vec<&str> = Vec::with_capacity(longhands.len());
     let mut expected_imp: Option<bool> = None;
-    for &lh in longhands {
-        let d = decls.iter().find(|d| d.property == lh)?;
-        if let Some(imp) = expected_imp {
-            if d.important != imp {
-                return None;
-            }
-        } else {
-            expected_imp = Some(d.important);
+    for slot in &slots {
+        let d = match slot {
+            Slot::Explicit(d) | Slot::All(d) => *d,
+            Slot::Pending(_) | Slot::Absent => return None,
+        };
+        if expected_imp.is_some_and(|imp| imp != d.important) {
+            return None;
         }
+        expected_imp = Some(d.important);
         vals.push(d.value.as_str());
     }
     let imp = expected_imp.unwrap_or(false);
@@ -751,17 +911,25 @@ pub fn serialize_shorthand(prop: &str, decls: &[Declaration]) -> Option<(String,
     Some((serialized, imp))
 }
 
-/// Serializes a CSSOM declaration list into canonical `cssText` / `style=""` text per CSSOM §6.7.2,
-/// collapsing complete matching longhand groups back into their shortest shorthand form.
-pub fn serialize_cssom_declarations(decls: &[Declaration]) -> String {
+fn serialize_list(decls: &[Declaration], keep_partial_pending: bool) -> String {
     let mut consumed = vec![false; decls.len()];
     let mut out = Vec::with_capacity(decls.len());
+    let prio = |imp: bool| if imp { " !important" } else { "" };
 
     for i in 0..decls.len() {
         if consumed[i] {
             continue;
         }
         let d = &decls[i];
+        if pending_longhands(d).is_some() {
+            consumed[i] = true;
+            // CSSOM omits longhands whose pending substitution was partially overridden; the
+            // `style` attribute keeps the shorthand so the remaining longhands still cascade.
+            if keep_partial_pending || is_intact_pending(decls, i) {
+                out.push(format!("{}: {}{};", d.property, d.value, prio(d.important)));
+            }
+            continue;
+        }
         let mut collapsed = false;
         for &sh in SERIALIZABLE_SHORTHANDS {
             let Some(longhands) = shorthand_longhands(sh) else {
@@ -770,9 +938,7 @@ pub fn serialize_cssom_declarations(decls: &[Declaration]) -> String {
             if !longhands.contains(&d.property.as_str()) {
                 continue;
             }
-            // Verify all constituent longhands are still unconsumed.
             let mut indices = Vec::with_capacity(longhands.len());
-            let mut all_available = true;
             for &lh in longhands {
                 if let Some(pos) = decls
                     .iter()
@@ -780,32 +946,49 @@ pub fn serialize_cssom_declarations(decls: &[Declaration]) -> String {
                     .position(|(idx, item)| !consumed[idx] && item.property == lh)
                 {
                     indices.push(pos);
-                } else {
-                    all_available = false;
-                    break;
                 }
             }
-            if !all_available {
+            if indices.len() != longhands.len() {
                 continue;
             }
-            if let Some((val, imp)) = serialize_shorthand(sh, decls) {
+            let lo = *indices.iter().min().unwrap_or(&i);
+            let hi = *indices.iter().max().unwrap_or(&i);
+            // Collapsing must not move a longhand across an `all` reset or a pending shorthand.
+            if decls[lo..=hi]
+                .iter()
+                .any(|x| x.property == "all" || pending_longhands(x).is_some())
+            {
+                continue;
+            }
+            let group: Vec<Declaration> = indices.iter().map(|&k| decls[k].clone()).collect();
+            if let Some((val, imp)) = serialize_shorthand(sh, &group) {
                 for idx in indices {
                     consumed[idx] = true;
                 }
-                let prio = if imp { " !important" } else { "" };
-                out.push(format!("{sh}: {val}{prio};"));
+                out.push(format!("{sh}: {val}{};", prio(imp)));
                 collapsed = true;
                 break;
             }
         }
         if !collapsed {
             consumed[i] = true;
-            let prio = if d.important { " !important" } else { "" };
-            out.push(format!("{}: {}{prio};", d.property, d.value));
+            out.push(format!("{}: {}{};", d.property, d.value, prio(d.important)));
         }
     }
 
     out.join(" ")
+}
+
+/// Serializes a CSSOM declaration list into canonical `cssText` per CSSOM §6.7.2, collapsing
+/// complete matching longhand groups back into their shortest shorthand form.
+pub fn serialize_cssom_declarations(decls: &[Declaration]) -> String {
+    serialize_list(decls, false)
+}
+
+/// Serializes a CSSOM declaration list into `style` attribute text that reproduces the same
+/// list (and cascade) when parsed again, including partially overridden pending shorthands.
+pub fn serialize_declarations_for_attribute(decls: &[Declaration]) -> String {
+    serialize_list(decls, true)
 }
 
 #[cfg(test)]

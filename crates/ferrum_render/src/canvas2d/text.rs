@@ -102,6 +102,7 @@ impl Canvas2dContext {
             spacing: 0.,
             features: Default::default(),
             rtl: None,
+            visual: false,
         };
         let width = fonts.measure_run_width(text, run);
         if width < 0. || !width.is_finite() {

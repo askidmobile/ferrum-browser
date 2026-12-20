@@ -301,7 +301,8 @@ pub enum GridTrack {
 impl GridTrack {
     pub fn css_text(&self) -> String {
         let num = |n: f32| {
-            let v = if n == 0.0 { 0.0 } else { n };
+            let r = (n * 1000.0).round() / 1000.0;
+            let v = if r == 0.0 { 0.0 } else { r };
             format!("{v}")
         };
         match self {
@@ -3120,7 +3121,7 @@ fn apply_declaration(
     ctx: UnitContext,
     parent_ctx: UnitContext,
 ) {
-    let prop = map_logical_prop(prop, st.direction_rtl);
+    let prop = crate::shorthand::canonical_property_alias(map_logical_prop(prop, st.direction_rtl));
     if val.eq_ignore_ascii_case("inherit")
         || val.eq_ignore_ascii_case("initial")
         || val.eq_ignore_ascii_case("unset")
@@ -4646,18 +4647,38 @@ fn apply_declaration(
             st.multicol.set(prop, val, ctx);
         }
         "gap" | "grid-gap" => {
-            let parts: Vec<f32> = split_top_level_spaces(val)
-                .into_iter()
-                .filter_map(|p| parse_px(p, ctx))
-                .collect();
-            if let Some(&rg) = parts.first() {
-                st.row_gap = rg.max(0.0);
-                st.column_gap = parts.get(1).copied().unwrap_or(rg).max(0.0);
-                st.multicol.explicit_gap = true;
+            let parse_gap_tok = |t: &str| -> Option<(f32, bool)> {
+                if t.eq_ignore_ascii_case("normal") {
+                    Some((0.0, true))
+                } else {
+                    parse_px(t, ctx).map(|g| (g.max(0.0), false))
+                }
+            };
+            let toks = split_top_level_spaces(val);
+            match toks.as_slice() {
+                [a] => {
+                    if let Some((rg, is_norm)) = parse_gap_tok(a) {
+                        st.row_gap = rg;
+                        st.column_gap = rg;
+                        st.multicol.explicit_gap = !is_norm;
+                    }
+                }
+                [a, b] => {
+                    if let (Some((rg, _)), Some((cg, col_norm))) =
+                        (parse_gap_tok(a), parse_gap_tok(b))
+                    {
+                        st.row_gap = rg;
+                        st.column_gap = cg;
+                        st.multicol.explicit_gap = !col_norm;
+                    }
+                }
+                _ => {}
             }
         }
         "row-gap" | "grid-row-gap" => {
-            if let Some(g) = parse_px(val, ctx) {
+            if val.eq_ignore_ascii_case("normal") {
+                st.row_gap = 0.0;
+            } else if let Some(g) = parse_px(val, ctx) {
                 st.row_gap = g.max(0.0);
             }
         }

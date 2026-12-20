@@ -3506,12 +3506,13 @@ fn split_css_rule_blocks(css: &str) -> Vec<String> {
     let mut i = 0;
     let mut start = 0;
     let mut depth = 0usize;
+    let mut paren_depth = 0usize;
     let mut in_str: Option<u8> = None;
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = in_str {
             if b == b'\\' {
-                i += 2;
+                i = (i + 2).min(bytes.len());
                 continue;
             }
             if b == q {
@@ -3529,9 +3530,15 @@ fn split_css_rule_blocks(css: &str) -> Vec<String> {
             continue;
         }
         match b {
+            b'\\' => {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
             b'"' | b'\'' => in_str = Some(b),
-            b'{' => depth += 1,
-            b'}' => {
+            b'(' | b'[' => paren_depth += 1,
+            b')' | b']' => paren_depth = paren_depth.saturating_sub(1),
+            b'{' if paren_depth == 0 => depth += 1,
+            b'}' if paren_depth == 0 => {
                 if depth > 0 {
                     depth -= 1;
                     if depth == 0 {
@@ -3543,7 +3550,7 @@ fn split_css_rule_blocks(css: &str) -> Vec<String> {
                     }
                 }
             }
-            b';' if depth == 0 => {
+            b';' if depth == 0 && paren_depth == 0 => {
                 let seg = css[start..=i].trim();
                 if !seg.is_empty() {
                     blocks.push(seg.to_owned());
@@ -3603,6 +3610,21 @@ pub(crate) fn stylesheet_insert_rule(
     let mut blocks = split_css_rule_blocks(&cur);
     if idx > blocks.len() {
         return Err(throw_dom_exception(rt, 1, "INDEX_SIZE_ERR"));
+    }
+    if canonical_rule
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("@import"))
+    {
+        let valid_prefix = blocks[..idx].iter().all(|prev| {
+            let p = prev.trim().to_ascii_lowercase();
+            p.ends_with(';')
+                && (p.starts_with("@charset")
+                    || p.starts_with("@import")
+                    || p.starts_with("@layer"))
+        });
+        if !valid_prefix {
+            return Err(throw_dom_exception(rt, 3, "HierarchyRequestError"));
+        }
     }
     blocks.insert(idx, canonical_rule);
     crate::realms::detach_children(rt, snid);

@@ -197,7 +197,21 @@ pub fn svg_has_intrinsic_dimensions(bytes: &[u8]) -> (bool, bool) {
         return (true, true);
     };
     let attrs = parse_xml_attrs(rest[..close].trim_end_matches('/'));
-    let has_viewbox = get_attr(&attrs, "viewBox").is_some();
+    let has_viewbox = get_attr(&attrs, "viewBox").is_some_and(|vb| {
+        let mut nums = vb
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty());
+        let (Some(a), Some(b), Some(c), Some(d), None) = (
+            nums.next().and_then(|s| s.parse::<f32>().ok()),
+            nums.next().and_then(|s| s.parse::<f32>().ok()),
+            nums.next().and_then(|s| s.parse::<f32>().ok()),
+            nums.next().and_then(|s| s.parse::<f32>().ok()),
+            nums.next(),
+        ) else {
+            return false;
+        };
+        a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite() && c > 0.0 && d > 0.0
+    });
     if !has_viewbox {
         return (true, true);
     }
@@ -205,7 +219,10 @@ pub fn svg_has_intrinsic_dimensions(bytes: &[u8]) -> (bool, bool) {
         let Some(v) = val.map(str::trim) else {
             return false;
         };
-        !v.is_empty() && !v.ends_with('%') && !v.eq_ignore_ascii_case("auto") && parse_svg_len(v).is_some_and(|n| n > 0.0)
+        !v.is_empty()
+            && !v.ends_with('%')
+            && !v.eq_ignore_ascii_case("auto")
+            && parse_svg_len(v).is_some_and(|n| n.is_finite() && n > 0.0)
     };
     (
         is_definite(get_attr(&attrs, "width")),
