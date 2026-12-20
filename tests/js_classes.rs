@@ -364,3 +364,210 @@ fn generator_yields_during_class_key_evaluation_and_preserves_home() {
         "name,3"
     );
 }
+
+#[test]
+fn decorators_evaluate_once_and_apply_in_reverse_with_receiver() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(&mut rt, r#"
+            const log = [];
+            const ns = {
+                get replace() {
+                    log.push("read");
+                    return function (C, ctx) {
+                        log.push(this===ns, ctx.kind, ctx.name);
+                        ctx.addInitializer(function(){log.push("class-init", this.ready)});
+                        return class extends C { answer(){return 42} };
+                    };
+                }
+            };
+            function outer(x) {
+                log.push("factory",x);
+                return C => { log.push("outer", new C().answer()); };
+            }
+            const Result = @outer(1) @ns.replace class {
+                static ready = 7;
+                static { log.push("static",this.ready) }
+            };
+            log.push(new Result().answer());
+            log.join()
+        "#),
+        "factory,1,read,true,class,Result,outer,42,static,7,class-init,7,42"
+    );
+    assert_eq!(
+        run(&mut rt, "function identity(c) {return c} @identity class Named {} Named.toString()"),
+        "@identity class Named {}"
+    );
+}
+
+#[test]
+fn decorators_order_keys_methods_fields_and_extra_initializers() {
+    let mut rt = runtime();
+    run(&mut rt, r#"
+        const log = [];
+        function mark(s) {
+            log.push('eval'+s);
+            return (value,c) => {
+                log.push('apply'+s, c.static);
+                c.addInitializer(function(){log.push('extra'+s)});
+                if(c.kind==='field') {
+                    if(value!==undefined) throw new Error('field input');
+                    return function(n){log.push('init'+s); return n+s};
+                }
+                return function(...args){ return value.apply(this,args)*2 };
+            };
+        }
+        function key(){log.push('key');return 'm'}
+        class C {
+            @mark('a') @mark('b') f='x';
+            @mark('i') [key()](x){return this.n + x}
+            @mark('s') static n=2;
+            @mark('t') static twice(x){return x;}
+            n=3;
+            constructor(){log.push('body')}
+        }
+    "#);
+    rt.collect_garbage();
+    assert_eq!(
+        run(&mut rt, r#"
+            const c = new C();
+            log.push(c.f,c.m(4),C.n,C.twice(4));
+            log.join()
+        "#),
+        "evala,evalb,evali,key,evals,evalt,applyt,true,applyi,false,applys,true,applyb,false,applya,false,extrat,inits,extras,extrai,inita,initb,extrab,extraa,body,xab,14,2s,8"
+    );
+}
+
+#[test]
+fn decorated_accessors_and_private_access_keep_the_original_brand() {
+    let mut rt = runtime();
+    run(&mut rt, r#"
+        let field, method, pub;
+        const sym = Symbol("method");
+        function capture(v,c) {
+            if(c.name==='#x' && c.private) field=c.access;
+            if(c.name==='#read' && c.private) method=c.access;
+            if(c.name===sym && !c.private) pub=c.access;
+        }
+        function wrap({get,set}, c) {
+            if(c.kind!=='accessor') throw new Error(c.kind);
+            return {
+                init(x) {return x+1},
+                get() {return get.call(this)*2},
+                set(x) {set.call(this,x+3)}
+            }
+        }
+        class Box {
+            @capture #x=1;
+            @capture #read(){return this.#x}
+            @capture [sym]() {return 4}
+            @wrap accessor amount = 5;
+        }
+    "#);
+    rt.collect_garbage();
+    assert_eq!(
+        run(&mut rt, r#"
+            const b = new Box(), first=b.amount;
+            b.amount=8; field.set(b,9);
+            let wrong;
+            try {field.get({'#x':8})} catch(e){wrong=e.name}
+            [first,b.amount,field.has(b),field.has({}),field.get(b),method.get(b).call(b),
+             typeof method.set,pub.has(b),pub.get(b)===b[sym],wrong].join()
+        "#),
+        "12,22,true,false,9,9,undefined,true,true,TypeError"
+    );
+}
+
+#[test]
+fn getter_setter_decorators_accept_only_their_own_access_operation() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(&mut rt, r#"
+            let read, write;
+            function change(f,c) {
+                if(c.kind==='getter') {
+                    read=c.access;
+                    return function(){return f.call(this)+1}
+                }
+                write=c.access;
+                return function(n){f.call(this,n*3)}
+            }
+            class B {
+                @change get value(){return this.n}
+                @change set value(x){this.n=x}
+            }
+            const b = new B();
+            write.set(b,4);
+            [read.get(b),typeof read.set,typeof write.get].join()
+        "#),
+        "13,undefined,undefined"
+    );
+}
+
+#[test]
+fn invalid_decorators_fail_early_and_initializer_capability_expires() {
+    for source in [
+        "@d let x", "@d class {}", "@d function f(){}", "@d()() class C{}",
+        "@d?.x class C{}", "@d[x] class C{}", "class C{@d constructor(){}}",
+        "class C{@d static {}}", "class C{@d;}", "class C{static @d x;}",
+        "@C.#unknown class D{}", "'use strict'; @yield class C{}",
+        "async function f(){@await class C{}}", "class C{ @x get y(a){} }",
+    ] {
+        assert!(ferrum_js::parser::parse_script(source).is_err(), "{source}");
+    }
+    let mut rt = runtime();
+    assert_eq!(
+        run(&mut rt, r#"
+            let late, abrupt;
+            function bad(v,c) {late=c.addInitializer;return 123}
+            function fail(v,c) {abrupt=c.addInitializer;throw new RangeError()}
+            function wrong(f,c){c.addInitializer(1)}
+            function error(fn){try{fn()}catch(e){return e.name}}
+            [error(()=>{ @bad class C{} }),error(()=>late(()=>{})),
+             error(()=>{class C{@fail x}}),error(()=>abrupt(()=>{})),
+             error(()=>{class C{@wrong m(){}}}),error(()=>{class C{@bad x}}),
+             error(()=>{class C{@bad accessor x}}),error(()=>{ @missing class C{} })].join()
+        "#),
+        "TypeError,TypeError,RangeError,TypeError,TypeError,TypeError,TypeError,ReferenceError"
+    );
+}
+
+#[test]
+fn decorator_evaluation_keeps_receiver_across_generator_suspension() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(&mut rt, r#"
+            let seen = [];
+            const ns = { f(v,c){seen.push(this===ns, c.name)} };
+            function* make(){
+                @ns.f class C {
+                    @(yield 'decorator') [yield 'key'](){}
+                }
+                return C;
+            }
+            let it=make(), a=it.next().value;
+            let b=it.next((v,c)=>{seen.push(c.name)}).value;
+            it.next('method');
+            [a,b,...seen].join()
+        "#),
+        "decorator,key,method,true,C"
+    );
+}
+
+#[test]
+fn decorators_can_precede_or_follow_a_module_export() {
+    for source in [
+        "@d export class C {}", "export @d class C {}", "@d export default class {}",
+        "export default @d class C {}", "export default @d class {}",
+    ] {
+        let mut rt = runtime();
+        rt.set_conformance_modules(Default::default());
+        let code = format!("function d(v,c){{globalThis.called=c.kind}} {source}");
+        let id = rt.link_conformance_module(&code).unwrap();
+        assert!(rt.poll_conformance_module(id).unwrap());
+        assert_eq!(run(&mut rt, "called"), "class", "{source}");
+    }
+    for source in ["@d export @e class C {}", "@d export default @e class {}", "@d export let x=1"] {
+        assert!(JsRuntime::parse_conformance_module(source).is_err(), "{source}");
+    }
+}

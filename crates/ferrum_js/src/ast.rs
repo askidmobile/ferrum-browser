@@ -254,14 +254,23 @@ pub enum ClassKey {
 }
 
 #[derive(Debug, Clone)]
+pub struct Decorator {
+    pub expr: JsExpr,
+    /// A resumable expression may have already saved the reference base.
+    pub receiver: Option<JsExpr>,
+}
+
+#[derive(Debug, Clone)]
 pub enum ClassElement {
     Field {
+        decorators: Vec<Decorator>,
         key: ClassKey,
         init: Option<JsExpr>,
         is_static: bool,
         auto: bool,
     },
     Method {
+        decorators: Vec<Decorator>,
         key: ClassKey,
         func: Arc<FunctionAst>,
         is_static: bool,
@@ -731,6 +740,7 @@ impl JsAssignOp {
 // reserves space for the largest declaration in the grammar.
 #[derive(Debug, Clone)]
 pub struct ClassExpr {
+    pub decorators: Vec<Decorator>,
     pub source: Option<FunctionSource>,
     pub name: Option<String>,
     pub super_class: Option<Box<JsExpr>>,
@@ -1396,6 +1406,15 @@ fn push_array_elems(stack: &mut Vec<DropNode>, elems: Vec<ArrayElem>) {
     }
 }
 
+fn drain_decorators(decorators: &mut Vec<Decorator>, stack: &mut Vec<DropNode>) {
+    for decorator in std::mem::take(decorators) {
+        push_expr(stack, decorator.expr);
+        if let Some(receiver) = decorator.receiver {
+            push_expr(stack, receiver);
+        }
+    }
+}
+
 fn drain_expr_fields(expr: &mut JsExpr, stack: &mut Vec<DropNode>) {
     match expr {
         JsExpr::Binary(_, l, r) => {
@@ -1511,6 +1530,7 @@ fn drain_expr_fields(expr: &mut JsExpr, stack: &mut Vec<DropNode>) {
         }
         JsExpr::Function(f) => drain_func_arc(stack, f),
         JsExpr::Class(cls) => {
+            drain_decorators(&mut cls.decorators, stack);
             if let Some(mut sc) = cls.super_class.take() {
                 push_expr(stack, take_expr(&mut sc));
             }
@@ -1519,7 +1539,8 @@ fn drain_expr_fields(expr: &mut JsExpr, stack: &mut Vec<DropNode>) {
             }
             for el in std::mem::take(&mut cls.elements) {
                 match el {
-                    ClassElement::Field { key, init, .. } => {
+                    ClassElement::Field { key, init, mut decorators, .. } => {
+                        drain_decorators(&mut decorators, stack);
                         if let ClassKey::Computed(ke) = key {
                             push_expr(stack, ke);
                         }
@@ -1527,7 +1548,8 @@ fn drain_expr_fields(expr: &mut JsExpr, stack: &mut Vec<DropNode>) {
                             push_expr(stack, ie);
                         }
                     }
-                    ClassElement::Method { key, mut func, .. } => {
+                    ClassElement::Method { key, mut func, mut decorators, .. } => {
+                        drain_decorators(&mut decorators, stack);
                         if let ClassKey::Computed(ke) = key {
                             push_expr(stack, ke);
                         }

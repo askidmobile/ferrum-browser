@@ -729,6 +729,7 @@ impl<'src> Parser<'src> {
                 7
             }
             Some(Keyword::Class) => 8,
+            None if self.peek() == &LexTok::At => 8,
             Some(Keyword::If) => 9,
             Some(Keyword::While) => 10,
             Some(Keyword::Do) => 11,
@@ -2584,6 +2585,7 @@ impl<'src> Parser<'src> {
                 Ok(JsExpr::Regex(parsed))
             }
             LexTok::Template(_) => self.parse_template_primary(),
+            LexTok::At => self.parse_class(false).map(|(_, class)| class),
             LexTok::LParen => {
                 self.bump();
                 let cover = self.cover_inits;

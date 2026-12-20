@@ -95,6 +95,14 @@ impl Compiler {
         let e = self.expr(expr);
         self.store(e)
     }
+    fn capture_decorators(&mut self, decorators: &mut [Decorator]) {
+        for decorator in decorators {
+            let expr = std::mem::replace(&mut decorator.expr, JsExpr::Undefined);
+            let (value, receiver) = self.reference(expr);
+            decorator.expr = self.store(value);
+            decorator.receiver = Some(receiver);
+        }
+    }
     fn args(&mut self, args: Vec<ArrayElem>) -> Vec<ArrayElem> {
         args.into_iter()
             .map(|arg| match arg {
@@ -399,12 +407,18 @@ impl Compiler {
                 Array(self.args(items))
             }
             Class(class) => {
+                self.capture_decorators(&mut class.decorators);
                 if let Some(base) = &mut class.super_class {
                     **base = self.capture(std::mem::replace(base.as_mut(), Undefined));
                 }
-                // Only computed names and the heritage run in the
-                // surrounding resumable context, not field initializers.
+                // Decorators precede the corresponding computed key. Field
+                // initializers execute later, outside this continuation.
                 for e in &mut class.elements {
+                    if let ClassElement::Field { decorators, .. }
+                        | ClassElement::Method { decorators, .. } = e
+                    {
+                        self.capture_decorators(decorators);
+                    }
                     if let ClassElement::Field {
                         key: ClassKey::Computed(k),
                         ..
@@ -905,10 +919,16 @@ fn suspends(root: &JsExpr) -> bool {
                 stack.push(&tt.tag);
             }
             Class(class) => {
+                stack.extend(class.decorators.iter().map(|d| &d.expr));
                 if let Some(sc) = class.super_class.as_deref() {
                     stack.push(sc);
                 }
                 for e in &class.elements {
+                    if let ClassElement::Field { decorators, .. }
+                        | ClassElement::Method { decorators, .. } = e
+                    {
+                        stack.extend(decorators.iter().map(|d| &d.expr));
+                    }
                     if let ClassElement::Field {
                         key: ClassKey::Computed(k),
                         ..

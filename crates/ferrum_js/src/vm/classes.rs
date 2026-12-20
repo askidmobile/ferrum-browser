@@ -3,6 +3,7 @@
 //! minted for each evaluation of a class, including repeated factory calls.
 use super::*;
 use std::collections::HashMap;
+mod decorators;
 
 pub(super) const HOME: &str = "\0home";
 pub(super) const NEW_TARGET: &str = "\0new.target";
@@ -37,12 +38,14 @@ enum Initializer {
         key: String,
         brand: Option<Brand>,
         expr: Option<JsExpr>,
+        callbacks: Option<Box<decorators::FieldCallbacks>>,
     },
     Block(Vec<JsStmt>),
 }
 #[derive(Default)]
 struct Elements {
     methods: Vec<(Brand, Private)>,
+    before_fields: Vec<ObjId>,
     fields: Vec<Initializer>,
 }
 impl Elements {
@@ -84,6 +87,16 @@ impl State {
         if let Some(plan) = self.instances.get(&owner) {
             for (_, method) in &plan.methods {
                 method.trace(&mut mark)
+            }
+            for &id in &plan.before_fields {
+                mark(id);
+            }
+            for field in &plan.fields {
+                if let Initializer::Field { callbacks: Some(callbacks), .. } = field {
+                    for &id in callbacks.init.iter().chain(&callbacks.after) {
+                        mark(id);
+                    }
+                }
             }
         }
         if let Some(slots) = self.slots.get(&owner) {
@@ -400,24 +413,31 @@ impl JsRuntime {
         home: ObjId,
         id: ObjId,
     ) -> Result<(), JsVal> {
-        for (name, v) in &plan.methods {
-            self.private_add(id, *name, v.clone())?;
-        }
         let instance = JsVal::Object(id);
+        self.run_extra_initializers(&plan.before_fields, &instance)?;
         for item in &plan.fields {
             self.check_budget()?;
             match item {
-                Initializer::Field { key, brand, expr } => {
-                    let value = if let Some(init) = expr {
+                Initializer::Field { key, brand, expr, callbacks } => {
+                    let mut value = if let Some(init) = expr {
                         let local = self.initializer_scope(scope, home);
                         self.named_init(init, key, local, &instance)?
                     } else {
                         JsVal::Undefined
                     };
+                    if let Some(callbacks) = callbacks {
+                        for &init in callbacks.init.iter().rev() {
+                            self.check_budget()?;
+                            value = self.call_function(init, instance.clone(), &[value])?;
+                        }
+                    }
                     if let Some(b) = brand {
                         self.private_add(id, *b, Private::Field(value))?;
                     } else {
                         self.define_field(id, key, value)?;
+                    }
+                    if let Some(callbacks) = callbacks {
+                        self.run_extra_initializers(&callbacks.after, &instance)?;
                     }
                 }
                 Initializer::Block(body) => {
@@ -449,6 +469,9 @@ impl JsRuntime {
             && let Some(home) = extra.home
         {
             let scope = *closure;
+            for (brand, value) in &plan.methods {
+                self.private_add(*id, *brand, value.clone())?;
+            }
             self.initialize_elements(&plan, scope, home, *id)?;
         }
         Ok(())
@@ -459,12 +482,10 @@ impl JsRuntime {
     // its place in the initialization order even for a computed key.
     fn auto_accessor(
         &mut self,
-        plan: &mut Elements,
         scope: EnvId,
         home: ObjId,
         key: &str,
-        public_name: Option<Brand>,
-    ) -> Result<Brand, JsVal> {
+    ) -> (Brand, ObjId, ObjId) {
         self.classes.last += 1;
         let storage = self.classes.last;
         let internal = format!("#\0{storage}");
@@ -474,10 +495,7 @@ impl JsRuntime {
             JsVal::Number(storage as f64),
             VarKind::Const,
         );
-        if public_name.is_none() && self.own_slot(home, key).is_some_and(|v| !v.configurable) {
-            return Err(self.throw_str("TypeError: cannot define class accessor"));
-        }
-        for kind in [MethodKind::Getter, MethodKind::Setter] {
+        let [get, set] = [MethodKind::Getter, MethodKind::Setter].map(|kind| {
             let getter = kind == MethodKind::Getter;
             let access = JsExpr::Member(Box::new(MemberExpr {
                 object: JsExpr::This,
@@ -526,13 +544,9 @@ impl JsRuntime {
                 unreachable!()
             };
             self.name_function(f, key, kind);
-            if let Some(id) = public_name {
-                plan.method(id, kind, f);
-            } else {
-                self.heap[home.0].accessor(key, f, getter, false);
-            }
-        }
-        Ok(storage)
+            f
+        });
+        (storage, get, set)
     }
 
     fn class_key(
@@ -559,6 +573,7 @@ impl JsRuntime {
         outer_this: &JsVal,
     ) -> Result<JsVal, JsVal> {
         let name = class.name.as_deref();
+        let decorators = self.evaluate_decorators(&class.decorators, env, outer_this)?;
         let scope = self.alloc_env(Some(env), false);
         self.envs[scope.0].strict = true;
         if let Some(n) = name {
@@ -639,95 +654,21 @@ impl JsRuntime {
             },
         );
         self.set_hidden(proto, "constructor", ctor_val.clone());
-        let mut instance = Elements::default();
-        let mut statics = Elements::default();
-        // Property keys are evaluated once, in source order, using the
-        // surrounding this. Initializers run only after every method exists.
-        for element in &class.elements {
-            self.check_budget()?;
-            match element {
-                ClassElement::StaticBlock(body) => {
-                    statics.fields.push(Initializer::Block(body.clone()))
-                }
-                ClassElement::Field {
-                    auto,
-                    key,
-                    init,
-                    is_static,
-                } => {
-                    let (key, brand) = self.class_key(key, scope, outer_this)?;
-                    let plan = if *is_static {
-                        &mut statics
-                    } else {
-                        &mut instance
-                    };
-                    let brand = if *auto {
-                        Some(self.auto_accessor(
-                            plan,
-                            scope,
-                            if *is_static { ctor } else { proto },
-                            &key,
-                            brand,
-                        )?)
-                    } else {
-                        brand
-                    };
-                    plan.fields.push(Initializer::Field {
-                        key,
-                        brand,
-                        expr: init.clone(),
-                    });
-                }
-                ClassElement::Method {
-                    key,
-                    func,
-                    is_static,
-                    kind,
-                } => {
-                    let (key, brand) = self.class_key(key, scope, outer_this)?;
-                    let home = if *is_static { ctor } else { proto };
-                    let method = self.instantiate_user_fn(func.clone(), scope, None, Some(home));
-                    let JsVal::Object(id) = method else {
-                        unreachable!()
-                    };
-                    if func.name.is_none() || *kind != MethodKind::Method {
-                        self.name_function(id, &key, *kind);
-                    }
-                    if let Some(b) = brand {
-                        let plan = if *is_static {
-                            &mut statics
-                        } else {
-                            &mut instance
-                        };
-                        plan.method(b, *kind, id);
-                    } else {
-                        if self
-                            .own_slot(home, &key)
-                            .is_some_and(|old| !old.configurable)
-                        {
-                            return Err(self.throw_str("TypeError: cannot redefine class property"));
-                        }
-                        match kind {
-                            MethodKind::Method => self.set_hidden(home, &key, method),
-                            _ => self.heap[home.0].accessor(
-                                &key,
-                                id,
-                                *kind == MethodKind::Getter,
-                                false,
-                            ),
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(n) = name {
-            self.define_var(scope, n, ctor_val.clone(), VarKind::Const);
-        }
-        if !instance.fields.is_empty() || !instance.methods.is_empty() {
+        let (instance, statics) = self.class_elements(class, scope, outer_this, ctor, proto)?;
+        if !instance.fields.is_empty() || !instance.methods.is_empty() || !instance.before_fields.is_empty() {
             self.classes.instances.insert(ctor, Rc::new(instance));
         }
-        self.initialize_elements(&statics, scope, ctor, ctor)?;
-        Ok(ctor_val)
+        for (brand, value) in &statics.methods {
+            self.private_add(ctor, *brand, value.clone())?;
+        }
+        let (result, extra) = self.decorate_class(ctor, name.or(inferred).unwrap_or(""), decorators)?;
+        let value = JsVal::Object(result);
+        if let Some(n) = name {
+            self.define_var(scope, n, value.clone(), VarKind::Const);
+        }
+        self.initialize_elements(&statics, scope, ctor, result)?;
+        self.run_extra_initializers(&extra, &value)?;
+        Ok(value)
     }
 
     pub(super) fn resolve_this(&mut self, value: &JsVal) -> Result<JsVal, JsVal> {

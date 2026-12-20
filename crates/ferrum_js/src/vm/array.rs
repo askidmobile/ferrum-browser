@@ -4,7 +4,7 @@ use super::*;
 pub(super) mod join;
 pub(super) mod species;
 use species::{Output, receiver};
-const MAX_ELEMENTS: usize = 2_000_000;
+pub(super) const MAX_ELEMENTS: usize = 2_000_000;
 type ValueResult = Result<JsVal, JsVal>;
 
 fn valid_length(rt: &mut JsRuntime, n: f64) -> Result<usize, JsVal> {
