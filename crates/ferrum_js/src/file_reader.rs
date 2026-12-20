@@ -115,18 +115,18 @@ fn finish(rt: &mut JsRuntime, read: Read) {
         output,
     } = read;
     let realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
-    if !current(rt, id, serial) || (realm != 0 && !rt.realms.is_active(realm)) {
+    if !current(rt, id, serial) || !rt.is_live_context_realm(realm) {
         return;
     }
     let bytes = blob.bytes();
     let total = bytes.len();
     fire(rt, id, "loadstart", 0, total);
-    if !current(rt, id, serial) || (realm != 0 && !rt.realms.is_active(realm)) {
+    if !current(rt, id, serial) || !rt.is_live_context_realm(realm) {
         return;
     }
     if total != 0 {
         fire(rt, id, "progress", total, total);
-        if !current(rt, id, serial) || (realm != 0 && !rt.realms.is_active(realm)) {
+        if !current(rt, id, serial) || !rt.is_live_context_realm(realm) {
             return;
         }
     }
@@ -144,7 +144,7 @@ fn finish(rt: &mut JsRuntime, read: Read) {
     };
     update(rt, id, serial, 2, result);
     fire(rt, id, "load", total, total);
-    if current(rt, id, serial) && (realm == 0 || rt.realms.is_active(realm)) {
+    if current(rt, id, serial) && rt.is_live_context_realm(realm) {
         fire(rt, id, "loadend", total, total);
     }
 }
@@ -180,7 +180,7 @@ fn tick_inner(rt: &mut JsRuntime, deadline: f64, max_reads: usize, respect_yield
             break;
         };
         let realm = rt.heap.get(task.id.0).map_or(0, |o| o.realm);
-        if realm != 0 && !rt.realms.is_active(realm) {
+        if !rt.is_live_context_realm(realm) {
             continue;
         }
         ran = true;

@@ -192,7 +192,7 @@ impl JsRuntime {
             let Some(task) = self.timers.get(&id).cloned() else {
                 continue;
             };
-            if !self.realms.is_active(task.realm) {
+            if !self.is_live_context_realm(task.realm) {
                 self.timers.remove(&id);
                 continue;
             }
@@ -235,7 +235,7 @@ impl JsRuntime {
             }
             if let Some(cb) = self.raf_queue.remove(&id) {
                 let realm = self.scheduling.raf_realms.remove(&id).unwrap_or(0);
-                if !self.realms.is_active(realm) {
+                if !self.is_live_context_realm(realm) {
                     continue;
                 }
                 self.with_realm(realm, |rt| {
@@ -313,7 +313,7 @@ impl JsRuntime {
             let Some((cb, _, realm)) = self.scheduling.idle.remove(&id) else {
                 continue;
             };
-            if !self.realms.is_active(realm) {
+            if !self.is_live_context_realm(realm) {
                 continue;
             }
             self.with_realm(realm, |rt| {
