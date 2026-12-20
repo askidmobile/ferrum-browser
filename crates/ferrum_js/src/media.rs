@@ -989,10 +989,12 @@ fn fail(rt: &mut JsRuntime, id: NodeId, code: u32, message: &str) {
     trace_element(rt, id, "element_error", match code {
         1 => "aborted", 2 => "network", 3 => "decode", _ => "unsupported",
     });
-    rt.console.push(ConsoleEntry {
-        level: LogLevel::Warn,
-        text: format!("Media error (code {code}): {message}"),
-    });
+    if code != 1 {
+        rt.console.push(ConsoleEntry {
+            level: LogLevel::Warn,
+            text: format!("Media error (code {code}): {message}"),
+        });
+    }
     let error = rt.alloc_plain_obj();
     for (n, label) in [
         "MEDIA_ERR_ABORTED",
@@ -1024,7 +1026,11 @@ fn fail(rt: &mut JsRuntime, id: NodeId, code: u32, message: &str) {
     e.player = None;
     e.request = false;
     e.pending_seek = None;
-    post_play_result(rt, id, Some("error"), Some("NotSupportedError"));
+    if code == 1 {
+        post_play_result(rt, id, Some("abort"), Some("AbortError"));
+    } else {
+        post_play_result(rt, id, Some("error"), Some("NotSupportedError"));
+    }
 }
 fn candidate(rt: &JsRuntime, id: NodeId) -> Option<String> {
     if let Some(src) = rt.doc.get_attribute(id, "src") {
@@ -1714,16 +1720,15 @@ impl JsRuntime {
     }
 
     pub(crate) fn cancel_pending_media_transfers(&mut self) {
-        let mut any = false;
-        for e in self.media.items.values_mut() {
-            if let Some(t) = e.net_transfer.take() {
-                let start = t.started_at;
-                self.transfers.push(t.cancel(start));
-                any = true;
-            }
-        }
-        if any {
-            self.media.activity_gen = self.media.activity_gen.wrapping_add(1);
+        let mut ids: Vec<NodeId> = self
+            .media
+            .items
+            .iter()
+            .filter_map(|(&id, e)| e.net_transfer.is_some().then_some(id))
+            .collect();
+        ids.sort_unstable_by_key(|n| n.0);
+        for id in ids {
+            fail(self, id, 1, "Media fetching aborted by user");
         }
     }
 

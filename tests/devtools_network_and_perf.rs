@@ -2131,3 +2131,267 @@ fn preserve_log_enabled_before_iframe_creation_preserves_subsequent_child_naviga
         );
     }
 }
+
+#[test]
+fn stop_loading_stops_range_backed_media_player_and_halts_subsequent_range_fetches() {
+    use std::sync::atomic::AtomicUsize;
+
+    // Build a valid 2 MiB 8 kHz 16-bit mono PCM WAV (> 256 KiB `BLOCK` size so
+    // `Remote` uses 206 Range requests and remains partially downloaded / Streaming).
+    let data_len: usize = 2 * 1024 * 1024;
+    let mut wav = Vec::with_capacity(44 + data_len);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // 1 channel
+    wav.extend_from_slice(&8000u32.to_le_bytes());
+    wav.extend_from_slice(&16000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(data_len as u32).to_le_bytes());
+    wav.resize(44 + data_len, 0u8);
+    let wav = Arc::new(wav);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let range_hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&range_hits);
+    let wav_srv = Arc::clone(&wav);
+
+    thread::spawn(move || {
+        for incoming in listener.incoming().flatten() {
+            let hits = Arc::clone(&hits_srv);
+            let wav_buf = Arc::clone(&wav_srv);
+            thread::spawn(move || {
+                let mut reader = BufReader::new(incoming);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    return;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let mut range_hdr: Option<(usize, usize)> = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(rest) = lower.strip_prefix("range: bytes=") {
+                        let rest = rest.trim();
+                        if let Some((a, b)) = rest.split_once('-') {
+                            let lo = a.parse::<usize>().unwrap_or(0);
+                            let hi = if b.is_empty() {
+                                wav_buf.len() - 1
+                            } else {
+                                b.parse::<usize>().unwrap_or(wav_buf.len() - 1).min(wav_buf.len() - 1)
+                            };
+                            if lo <= hi && lo < wav_buf.len() {
+                                range_hdr = Some((lo, hi));
+                            }
+                        }
+                    }
+                }
+                let mut stream = reader.into_inner();
+                match path {
+                    "/media-page" => write_http(
+                        &mut stream,
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        br#"<!doctype html><html><body>
+                            <audio id="a" src="/stream.wav" preload="auto" muted autoplay></audio>
+                        </body></html>"#,
+                    ),
+                    "/stream.wav" => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let total = wav_buf.len();
+                        if let Some((lo, hi)) = range_hdr {
+                            let slice = &wav_buf[lo..=hi];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {lo}-{hi}/{total}\r\nContent-Length: {}\r\nETag: \"w1\"\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(slice);
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                        } else {
+                            write_http(&mut stream, "200 OK", "audio/wav", &wav_buf);
+                        }
+                    }
+                    _ => write_http(&mut stream, "404 Not Found", "text/plain", b"404"),
+                }
+            });
+        }
+    });
+
+    let mut storage = BrowserStorage::in_memory();
+    let url = Url::parse(&format!("http://{addr}/media-page")).unwrap();
+    let mut tab = Tab::new(1, url, HttpClient::new(), &mut storage, 800.0, 600.0);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_active_media = false;
+    while Instant::now() < deadline {
+        let _ = tab.tick(&mut storage);
+        let net = tab.inspector(DevToolsTab::Network).network.clone();
+        if net.iter().any(|e| {
+            e.url.ends_with("/stream.wav")
+                && e.kind == NetInitiatorKind::Media
+                && e.state.is_active()
+        }) {
+            saw_active_media = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_active_media, "expected /stream.wav active (Pending/Streaming) before Stop");
+
+    tab.stop_loading();
+    // Wait briefly for any already-dispatched initial open call to unwind on `Cancel::stop()`.
+    thread::sleep(Duration::from_millis(40));
+    let hits_after_stop = range_hits.load(Ordering::SeqCst);
+
+    let net_after = tab.inspector(DevToolsTab::Network).network.clone();
+    assert!(
+        net_after
+            .iter()
+            .any(|e| e.url.ends_with("/stream.wav") && e.state == NetReqState::Canceled),
+        "expected /stream.wav marked Canceled after Stop: {net_after:?}"
+    );
+    assert_eq!(
+        tab.active_network_counts(),
+        (0, 0),
+        "expected zero active network transfers after Stop"
+    );
+
+    // Tick repeatedly for 160 ms: because `Player` was dropped (`Cancel::stop()`) and
+    // `MEDIA_ERR_ABORTED` was set, no background range fetches or silent re-opens may occur.
+    for _ in 0..16 {
+        let _ = tab.tick(&mut storage);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        range_hits.load(Ordering::SeqCst),
+        hits_after_stop,
+        "stopped range-backed media player must not continue fetching ranges in the background"
+    );
+}
+
+#[test]
+fn child_iframe_long_task_and_js_timings_aggregate_into_parent_perf_snapshot_and_frame_deltas() {
+    let child_timer_ran = Arc::new(AtomicBool::new(false));
+    let ctr = Arc::clone(&child_timer_ran);
+
+    // Cross-origin child server (distinct port -> distinct origin -> isolated child `Tab` runtime).
+    let child_srv = FlexServer::start(move |path, stream| match path {
+        "/x-child" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body>
+                <p>cross-origin child</p>
+                <script>
+                    setTimeout(function xOriginHeavyTimer() {
+                        const t0 = performance.now();
+                        while (performance.now() - t0 < 58) {}
+                        fetch('/x-done');
+                    }, 60);
+                </script>
+            </body></html>"#,
+        ),
+        "/x-done" => {
+            ctr.store(true, Ordering::SeqCst);
+            write_http(stream, "200 OK", "text/plain", b"done");
+        }
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+
+    let child_url = format!("{}/x-child", child_srv.base);
+    let parent_srv = FlexServer::start(move |path, stream| match path {
+        "/parent" => {
+            let html = format!(
+                r#"<!doctype html><html><body>
+                    <iframe id="xo" src="{child_url}"></iframe>
+                    <iframe id="so" srcdoc="<p>same-origin mirror</p>"></iframe>
+                </body></html>"#
+            );
+            write_http(stream, "200 OK", "text/html; charset=utf-8", html.as_bytes());
+        }
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+
+    let mut window = PlatformWindow::new_headless(WindowConfig {
+        width: 1024,
+        height: 700,
+        ..Default::default()
+    });
+    let mut app = BrowserApp::new_isolated_desktop(
+        1024,
+        700,
+        Some(&format!("{}/parent", parent_srv.base)),
+    );
+    // Open DevTools on the `Нагрузка` (`Performance`) tab via Ctrl+Shift+M.
+    app.handle_event(
+        WindowEvent::KeyDown {
+            key: Key::Char('m'),
+            code: String::from("KeyM"),
+            key_code: 77,
+            modifiers: Modifiers {
+                ctrl: true,
+                shift: true,
+                alt: false,
+            },
+            repeat: false,
+        },
+        &mut window,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut saw_child_long_task = false;
+    let mut saw_child_frame_js_delta = false;
+    while Instant::now() < deadline {
+        app.tick(&mut window);
+        app.render_and_present(&mut window);
+        if app.perf_state.history.iter().any(|s| s.js_us >= 50_000) {
+            saw_child_frame_js_delta = true;
+        }
+        if child_timer_ran.load(Ordering::SeqCst)
+            && let Some(snap) = app.cur_tab().inspector(DevToolsTab::Performance).perf.clone()
+            && snap.js_timers_us >= 50_000
+            && snap
+                .long_tasks
+                .iter()
+                .any(|t| t.is_long_task && t.duration_us >= 50_000)
+        {
+            // Verify 1 cross-origin child `Tab` + 1 same-origin `srcdoc` realm == 2 subframes
+            // (not 3 — visual mirror must not double-count the same-origin realm).
+            assert_eq!(
+                snap.active_subframes, 2,
+                "same-origin mirrored realm must not be double-counted in active_subframes: {snap:?}"
+            );
+            saw_child_long_task = true;
+            if saw_child_frame_js_delta {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(12));
+    }
+
+    let final_snap = app
+        .cur_tab()
+        .inspector(DevToolsTab::Performance)
+        .perf
+        .clone();
+    assert!(
+        saw_child_long_task,
+        "cross-origin child iframe >= 50 ms timer must appear in parent PerfSnapshot: {final_snap:?}"
+    );
+    assert!(
+        saw_child_frame_js_delta,
+        "cross-origin child iframe cum_js_us delta must propagate via Status to AppPerfState: {:?}",
+        app.perf_state.history
+    );
+    app.shutdown();
+}

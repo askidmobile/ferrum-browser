@@ -74,6 +74,7 @@ impl Drop for LinkedChild<'_> {
             self.tab.bump_paint_epoch();
         }
         self.tab.js = Some(vm);
+        self.tab.harvest_js_telemetry();
     }
 }
 
@@ -936,7 +937,7 @@ impl Tab {
             stale.push((id, child.is_visual_mirror()));
         }
         let mut preserved_names: HashMap<NodeId, (String, Option<String>)> = HashMap::new();
-        let mut absorbed_children: Vec<Box<Tab>> = Vec::new();
+        let mut retired_children: Vec<(Box<Tab>, bool)> = Vec::new();
         for (id, was_mirror) in stale {
             let removed = self.frames.children.remove(&id);
             if let Some(prev_child) = removed {
@@ -952,9 +953,7 @@ impl Tab {
                         .unwrap_or_else(|| prev_ctx.frame_name.clone());
                     preserved_names.insert(id, (name, prev_ctx.prev_origin.clone()));
                 }
-                if !was_mirror && self.preserve_net_log {
-                    absorbed_children.push(prev_child.tab);
-                }
+                retired_children.push((prev_child.tab, was_mirror));
             }
             self.frames.surfaces.remove(&id);
             if self.frames.focus == Some(id) {
@@ -979,8 +978,11 @@ impl Tab {
             .values()
             .filter(|f| f.loaded.is_none())
             .count();
-        for mut child_tab in absorbed_children {
-            self.absorb_removed_child_net_logs(&mut child_tab);
+        for (mut child_tab, was_mirror) in retired_children {
+            self.retire_child_telemetry(&mut child_tab, true);
+            if !was_mirror && self.preserve_net_log {
+                self.absorb_removed_child_net_logs(&mut child_tab);
+            }
         }
         let mirror_updated = !mirror_updates.is_empty();
         for (id, spec, mirror) in mirror_updates {

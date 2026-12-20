@@ -834,6 +834,7 @@ pub struct Tab {
     pub(super) preserve_net_log: bool,
     pub telemetry: RenderTelemetry,
     pub(super) telemetry_seq: u32,
+    pub(super) retained_child_long_tasks: Vec<PerfLongTask>,
     last_ram_poll: Option<std::time::Instant>,
     cached_ram_bytes: (u64, u64),
 
@@ -1006,6 +1007,7 @@ impl Tab {
             preserve_net_log: false,
             telemetry: RenderTelemetry::default(),
             telemetry_seq: 0,
+            retained_child_long_tasks: Vec::new(),
             last_ram_poll: None,
             cached_ram_bytes: (0, 0),
             external_stylesheets: Vec::new(),
@@ -1672,6 +1674,8 @@ impl Tab {
         if self.preserve_net_log {
             self.preserve_outgoing_runtime_net_logs(0);
         }
+        self.retire_all_children_telemetry();
+        self.retained_child_long_tasks.clear();
         self.js = None;
         self.frames.reset();
         self.raw_html.clear();
@@ -4870,22 +4874,149 @@ impl Tab {
     }
 
     pub(super) fn harvest_js_telemetry(&mut self) {
-        let Some(js) = &mut self.js else {
-            return;
-        };
-        let tick = js.take_js_tick_telemetry();
-        let tick_total = tick.total_us();
-        if tick_total == 0 {
+        self.harvest_js_telemetry_tree(0);
+    }
+
+    fn harvest_js_telemetry_tree(&mut self, depth: usize) {
+        if depth > 4 {
             return;
         }
-        self.telemetry.js_eval_us = tick.eval_us;
-        self.telemetry.js_timers_us = tick.timers_us;
-        self.telemetry.js_raf_us = tick.raf_us;
-        self.telemetry.js_events_us = tick.events_us;
-        self.telemetry.js_microtasks_obs_us = tick.microtasks_obs_us;
-        self.telemetry.js_gc_us = tick.gc_us;
-        self.telemetry.cum_js_us = self.telemetry.cum_js_us.wrapping_add(u64::from(tick_total));
-        self.telemetry_seq = self.telemetry_seq.wrapping_add(1);
+        if !self.frames.is_visual_mirror
+            && let Some(js) = &mut self.js
+        {
+            let tick = js.take_js_tick_telemetry();
+            let tick_total = tick.total_us();
+            if tick_total > 0 {
+                self.telemetry.js_eval_us = tick.eval_us;
+                self.telemetry.js_timers_us = tick.timers_us;
+                self.telemetry.js_raf_us = tick.raf_us;
+                self.telemetry.js_events_us = tick.events_us;
+                self.telemetry.js_microtasks_obs_us = tick.microtasks_obs_us;
+                self.telemetry.js_gc_us = tick.gc_us;
+                self.telemetry.cum_js_us =
+                    self.telemetry.cum_js_us.wrapping_add(u64::from(tick_total));
+                self.telemetry_seq = self.telemetry_seq.wrapping_add(1);
+            }
+        }
+        for child in self.frames.child_tabs_mut() {
+            child.harvest_js_telemetry_tree(depth + 1);
+        }
+    }
+
+    fn collect_long_tasks_tree(tab: &Tab, depth: usize, out: &mut Vec<PerfLongTask>) {
+        if depth > 4 {
+            return;
+        }
+        out.extend(tab.retained_child_long_tasks.iter().cloned());
+        if let Some(js) = &tab.js {
+            let mirror = tab.frames.is_visual_mirror;
+            for r in js.long_tasks() {
+                let stage = r.stage as u8;
+                // Same-runtime visual mirrors do not run JS; only include external
+                // Style/Layout/Paint (>= 7) records from mirror carrier runtimes.
+                if mirror && stage < 7 {
+                    continue;
+                }
+                out.push(PerfLongTask {
+                    at_ms: r.at_ms,
+                    duration_us: r.duration_us,
+                    stage,
+                    is_long_task: r.is_long_task,
+                    detail: r.detail.chars().take(120).collect(),
+                });
+            }
+        }
+        for child in tab.frames.child_tabs() {
+            Self::collect_long_tasks_tree(child, depth + 1, out);
+        }
+    }
+
+    fn trim_long_tasks(tasks: &mut Vec<PerfLongTask>) {
+        tasks.sort_by_key(|t| t.at_ms);
+        if tasks.len() > 24 {
+            let drop_n = tasks.len() - 24;
+            tasks.drain(..drop_n);
+        }
+    }
+
+    pub(super) fn tree_stage_timings(&self) -> (u64, u64, u64, u64, bool, u8, u32) {
+        fn walk(tab: &Tab, depth: usize, acc: &mut (u64, u64, u64, u64, u32)) {
+            if depth > 4 {
+                return;
+            }
+            if !tab.frames.is_visual_mirror {
+                acc.0 = acc.0.wrapping_add(tab.telemetry.cum_js_us);
+            }
+            acc.1 = acc.1.wrapping_add(tab.telemetry.cum_style_us);
+            acc.2 = acc.2.wrapping_add(tab.telemetry.cum_layout_us);
+            acc.3 = acc.3.wrapping_add(tab.telemetry.cum_paint_us);
+            acc.4 = acc.4.wrapping_add(tab.telemetry_seq);
+            for child in tab.frames.child_tabs() {
+                walk(child, depth + 1, acc);
+            }
+        }
+        let mut acc = (0u64, 0u64, 0u64, 0u64, 0u32);
+        walk(self, 0, &mut acc);
+        (
+            acc.0,
+            acc.1,
+            acc.2,
+            acc.3,
+            self.telemetry.scroll_blit_hit,
+            self.telemetry.dirty_pixels_pct,
+            acc.4,
+        )
+    }
+
+    pub(super) fn retire_child_telemetry(&mut self, child: &mut Tab, keep_long_tasks: bool) {
+        child.harvest_js_telemetry_tree(0);
+        let (c_js, c_style, c_layout, c_paint, _, _, c_seq) = child.tree_stage_timings();
+        let any = c_js != 0 || c_style != 0 || c_layout != 0 || c_paint != 0 || c_seq != 0;
+        self.telemetry.cum_js_us = self.telemetry.cum_js_us.wrapping_add(c_js);
+        self.telemetry.cum_style_us = self.telemetry.cum_style_us.wrapping_add(c_style);
+        self.telemetry.cum_layout_us = self.telemetry.cum_layout_us.wrapping_add(c_layout);
+        self.telemetry.cum_paint_us = self.telemetry.cum_paint_us.wrapping_add(c_paint);
+        if any {
+            self.telemetry_seq = self.telemetry_seq.wrapping_add(c_seq.max(1));
+        }
+        fn zero_tree(tab: &mut Tab, depth: usize) {
+            if depth > 4 {
+                return;
+            }
+            tab.telemetry.cum_js_us = 0;
+            tab.telemetry.cum_style_us = 0;
+            tab.telemetry.cum_layout_us = 0;
+            tab.telemetry.cum_paint_us = 0;
+            tab.telemetry_seq = 0;
+            for sub in tab.frames.child_tabs_mut() {
+                zero_tree(sub, depth + 1);
+            }
+        }
+        zero_tree(child, 0);
+        if keep_long_tasks {
+            Self::collect_long_tasks_tree(child, 0, &mut self.retained_child_long_tasks);
+            Self::trim_long_tasks(&mut self.retained_child_long_tasks);
+        }
+    }
+
+    fn retire_all_children_telemetry(&mut self) {
+        let mut total = (0u64, 0u64, 0u64, 0u64, 0u32);
+        for child in self.frames.child_tabs_mut() {
+            child.harvest_js_telemetry_tree(0);
+            let (c_js, c_style, c_layout, c_paint, _, _, c_seq) = child.tree_stage_timings();
+            total.0 = total.0.wrapping_add(c_js);
+            total.1 = total.1.wrapping_add(c_style);
+            total.2 = total.2.wrapping_add(c_layout);
+            total.3 = total.3.wrapping_add(c_paint);
+            total.4 = total.4.wrapping_add(c_seq);
+        }
+        if total != (0, 0, 0, 0, 0) {
+            self.telemetry.cum_js_us = self.telemetry.cum_js_us.wrapping_add(total.0);
+            self.telemetry.cum_style_us = self.telemetry.cum_style_us.wrapping_add(total.1);
+            self.telemetry.cum_layout_us = self.telemetry.cum_layout_us.wrapping_add(total.2);
+            self.telemetry.cum_paint_us = self.telemetry.cum_paint_us.wrapping_add(total.3);
+            self.telemetry_seq = self.telemetry_seq.wrapping_add(total.4.max(1));
+        }
     }
 
     fn local_active_network_counts(&self, depth: usize) -> (usize, usize) {
@@ -4938,68 +5069,130 @@ impl Tab {
     }
 
     pub(super) fn collect_perf_snapshot(&self) -> PerfSnapshot {
-        let (js_live_objects, js_heap_bytes, retained_media, active_workers, in_heap_children, long_tasks) =
-            if let Some(js) = &self.js {
-                let (objs, heap_b) = js.approx_heap_stats();
-                let lt: Vec<PerfLongTask> = js
-                    .long_tasks()
-                    .iter()
-                    .map(|r| PerfLongTask {
-                        at_ms: r.at_ms,
-                        duration_us: r.duration_us,
-                        stage: r.stage as u8,
-                        is_long_task: r.is_long_task,
-                        detail: r.detail.chars().take(120).collect(),
-                    })
-                    .collect();
-                (
-                    objs,
-                    heap_b,
-                    js.retained_media_bytes(),
-                    js.active_worker_count(),
-                    js.active_child_realm_count(),
-                    lt,
-                )
-            } else {
-                (0, 0, 0, 0, 0, Vec::new())
-            };
-        let mut dom_nodes = self.doc().map_or(0, |d| d.nodes.len() as u32);
-        let mut child_tabs = 0usize;
-        let mut image_bytes = self.image_queue.bytes as u64;
-        for svg in self.svg_cache.values() {
-            image_bytes = image_bytes.saturating_add(svg.data.len() as u64);
+        #[derive(Default)]
+        struct TreePerfAcc {
+            js_eval_us: u32,
+            js_timers_us: u32,
+            js_raf_us: u32,
+            js_events_us: u32,
+            js_microtasks_obs_us: u32,
+            js_gc_us: u32,
+            style_us: u32,
+            layout_us: u32,
+            paint_us: u32,
+            style_recalcs: u32,
+            layout_passes: u32,
+            paint_passes: u32,
+            dom_nodes: u32,
+            styled_nodes: u32,
+            layout_boxes: u32,
+            decoded_images: u32,
+            child_tabs: usize,
+            in_heap_children: usize,
+            active_workers: usize,
+            js_live_objects: u32,
+            js_heap_bytes: u64,
+            image_bytes: u64,
+            retained_media: u64,
         }
-        for child in self.frames.child_tabs() {
-            child_tabs += 1;
-            dom_nodes = dom_nodes.saturating_add(child.doc().map_or(0, |d| d.nodes.len() as u32));
-            image_bytes = image_bytes.saturating_add(child.image_queue.bytes as u64);
+
+        fn walk(tab: &Tab, depth: usize, acc: &mut TreePerfAcc) {
+            if depth > 4 {
+                return;
+            }
+            let mirror = tab.frames.is_visual_mirror;
+            acc.style_us = acc.style_us.saturating_add(tab.telemetry.style_us);
+            acc.layout_us = acc.layout_us.saturating_add(tab.telemetry.layout_us);
+            acc.paint_us = acc.paint_us.saturating_add(tab.telemetry.paint_us);
+            acc.style_recalcs = acc
+                .style_recalcs
+                .saturating_add(tab.telemetry.style_recalcs);
+            acc.layout_passes = acc
+                .layout_passes
+                .saturating_add(tab.telemetry.layout_passes);
+            acc.paint_passes = acc.paint_passes.saturating_add(tab.telemetry.paint_passes);
+            acc.styled_nodes = acc.styled_nodes.saturating_add(tab.styles.len() as u32);
+            acc.layout_boxes = acc.layout_boxes.saturating_add(
+                tab.layout
+                    .as_ref()
+                    .map_or(0, |l| l.node_bounds.len() as u32),
+            );
+            acc.decoded_images = acc.decoded_images.saturating_add(tab.images.len() as u32);
+            acc.image_bytes = acc.image_bytes.saturating_add(tab.image_queue.bytes as u64);
+            for svg in tab.svg_cache.values() {
+                acc.image_bytes = acc.image_bytes.saturating_add(svg.data.len() as u64);
+            }
+            if !mirror {
+                if depth > 0 {
+                    acc.child_tabs += 1;
+                }
+                acc.dom_nodes = acc
+                    .dom_nodes
+                    .saturating_add(tab.doc().map_or(0, |d| d.nodes.len() as u32));
+                acc.js_eval_us = acc.js_eval_us.saturating_add(tab.telemetry.js_eval_us);
+                acc.js_timers_us = acc
+                    .js_timers_us
+                    .saturating_add(tab.telemetry.js_timers_us);
+                acc.js_raf_us = acc.js_raf_us.saturating_add(tab.telemetry.js_raf_us);
+                acc.js_events_us = acc
+                    .js_events_us
+                    .saturating_add(tab.telemetry.js_events_us);
+                acc.js_microtasks_obs_us = acc
+                    .js_microtasks_obs_us
+                    .saturating_add(tab.telemetry.js_microtasks_obs_us);
+                acc.js_gc_us = acc.js_gc_us.saturating_add(tab.telemetry.js_gc_us);
+                if let Some(js) = &tab.js {
+                    let (objs, heap_b) = js.approx_heap_stats();
+                    acc.js_live_objects = acc.js_live_objects.saturating_add(objs);
+                    acc.js_heap_bytes = acc.js_heap_bytes.saturating_add(heap_b);
+                    acc.retained_media = acc
+                        .retained_media
+                        .saturating_add(js.retained_media_bytes());
+                    acc.active_workers = acc
+                        .active_workers
+                        .saturating_add(js.active_worker_count());
+                    acc.in_heap_children = acc
+                        .in_heap_children
+                        .saturating_add(js.active_child_realm_count());
+                }
+            }
+            for child in tab.frames.child_tabs() {
+                walk(child, depth + 1, acc);
+            }
         }
+
+        let mut acc = TreePerfAcc::default();
+        walk(self, 0, &mut acc);
+        let mut long_tasks = Vec::new();
+        Self::collect_long_tasks_tree(self, 0, &mut long_tasks);
+        Self::trim_long_tasks(&mut long_tasks);
+
         PerfSnapshot {
-            js_eval_us: self.telemetry.js_eval_us,
-            js_timers_us: self.telemetry.js_timers_us,
-            js_raf_us: self.telemetry.js_raf_us,
-            js_events_us: self.telemetry.js_events_us,
-            js_microtasks_obs_us: self.telemetry.js_microtasks_obs_us,
-            js_gc_us: self.telemetry.js_gc_us,
-            style_us: self.telemetry.style_us,
-            layout_us: self.telemetry.layout_us,
-            paint_us: self.telemetry.paint_us,
+            js_eval_us: acc.js_eval_us,
+            js_timers_us: acc.js_timers_us,
+            js_raf_us: acc.js_raf_us,
+            js_events_us: acc.js_events_us,
+            js_microtasks_obs_us: acc.js_microtasks_obs_us,
+            js_gc_us: acc.js_gc_us,
+            style_us: acc.style_us,
+            layout_us: acc.layout_us,
+            paint_us: acc.paint_us,
             scroll_blit_hit: self.telemetry.scroll_blit_hit,
             scroll_blit_hit_pct: self.telemetry.scroll_blit_hit_pct(),
             dirty_pixels_pct: self.telemetry.dirty_pixels_pct,
             gpu_nv12_active: self.promoted_video_node.is_some(),
-            style_recalcs: self.telemetry.style_recalcs,
-            layout_passes: self.telemetry.layout_passes,
-            paint_passes: self.telemetry.paint_passes,
-            dom_nodes,
-            styled_nodes: self.styles.len() as u32,
-            layout_boxes: self.layout.as_ref().map_or(0, |l| l.node_bounds.len() as u32),
-            decoded_images: self.images.len() as u32,
-            active_subframes: (child_tabs + in_heap_children).min(u16::MAX as usize) as u16,
-            active_workers: active_workers.min(u16::MAX as usize) as u16,
-            js_live_objects,
-            js_heap_bytes,
-            image_media_bytes: image_bytes.saturating_add(retained_media),
+            style_recalcs: acc.style_recalcs,
+            layout_passes: acc.layout_passes,
+            paint_passes: acc.paint_passes,
+            dom_nodes: acc.dom_nodes,
+            styled_nodes: acc.styled_nodes,
+            layout_boxes: acc.layout_boxes,
+            decoded_images: acc.decoded_images,
+            active_subframes: (acc.child_tabs + acc.in_heap_children).min(u16::MAX as usize) as u16,
+            active_workers: acc.active_workers.min(u16::MAX as usize) as u16,
+            js_live_objects: acc.js_live_objects,
+            js_heap_bytes: acc.js_heap_bytes,
+            image_media_bytes: acc.image_bytes.saturating_add(acc.retained_media),
             long_tasks,
         }
     }
@@ -5051,15 +5244,7 @@ impl Tab {
         if let Some(worker) = &self.worker {
             return worker.latest_stage_timings();
         }
-        (
-            self.telemetry.cum_js_us,
-            self.telemetry.cum_style_us,
-            self.telemetry.cum_layout_us,
-            self.telemetry.cum_paint_us,
-            self.telemetry.scroll_blit_hit,
-            self.telemetry.dirty_pixels_pct,
-            self.telemetry_seq,
-        )
+        self.tree_stage_timings()
     }
 
     pub fn set_viewport(&mut self, w: f32, h: f32, dark_mode: bool) {
@@ -7469,6 +7654,7 @@ impl Tab {
         let prev_layout_ptr = self.layout.as_ref().map(|l| Rc::as_ptr(l) as usize);
         self.set_viewport(vp_rect.width, vp_rect.height, self.dark_mode);
         self.ensure_layout(fonts);
+        self.render_frames(fonts, caret_visible);
         let paint_t0 = std::time::Instant::now();
         let (did_partial, blit_hit, dirty_pct) = self.paint_after_layout(
             painter,
@@ -7519,7 +7705,6 @@ impl Tab {
         dirty_rect: Option<Rect>,
         prev_layout_ptr: Option<usize>,
     ) -> (bool, bool, u8) {
-        self.render_frames(fonts, caret_visible);
         self.sync_select_popup();
 
         // Synchronize GPU NV12 video overlay surfaces so only a single eligible visible

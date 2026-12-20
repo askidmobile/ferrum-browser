@@ -329,6 +329,7 @@ fn clear_perf_log_tree(tab: &mut Tab, depth: usize) {
     if let Some(js) = &mut tab.js {
         js.clear_long_tasks();
     }
+    tab.retained_child_long_tasks.clear();
     tab.telemetry.scroll_blit_attempts = 0;
     tab.telemetry.scroll_blit_hits_window = 0;
     tab.telemetry.style_recalcs = 0;

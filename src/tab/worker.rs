@@ -475,6 +475,15 @@ struct Status {
 impl Status {
     fn new(tab: &Tab) -> Self {
         let (pending_doc_net, pending_bg_net) = tab.active_network_counts();
+        let (
+            cum_js_us,
+            cum_style_us,
+            cum_layout_us,
+            cum_paint_us,
+            scroll_blit_hit,
+            dirty_pixels_pct,
+            telemetry_seq,
+        ) = tab.tree_stage_timings();
         Self {
             title: tab.title.chars().take(4096).collect(),
             preferences_request: tab.preferences_request,
@@ -504,13 +513,13 @@ impl Status {
             active_match: tab.active_match,
             pending_doc_net,
             pending_bg_net,
-            cum_js_us: tab.telemetry.cum_js_us,
-            cum_style_us: tab.telemetry.cum_style_us,
-            cum_layout_us: tab.telemetry.cum_layout_us,
-            cum_paint_us: tab.telemetry.cum_paint_us,
-            scroll_blit_hit: tab.telemetry.scroll_blit_hit,
-            dirty_pixels_pct: tab.telemetry.dirty_pixels_pct,
-            telemetry_seq: tab.telemetry_seq,
+            cum_js_us,
+            cum_style_us,
+            cum_layout_us,
+            cum_paint_us,
+            scroll_blit_hit,
+            dirty_pixels_pct,
+            telemetry_seq,
         }
     }
 }
@@ -2192,8 +2201,9 @@ impl Renderer {
         let net_gen = tab.combined_net_activity_gen();
         let net_changed = net_gen != self.last_net_gen;
         self.last_net_gen = net_gen;
-        let tel_changed = tab.telemetry_seq != self.last_telemetry_seq;
-        self.last_telemetry_seq = tab.telemetry_seq;
+        let cur_tel_seq = tab.tree_stage_timings().6;
+        let tel_changed = cur_tel_seq != self.last_telemetry_seq;
+        self.last_telemetry_seq = cur_tel_seq;
         let active_net = tab.active_network_counts() != (0, 0);
         let panel_changed = view.panel != self.last_inspector_panel;
         self.last_inspector_panel = view.panel;
