@@ -163,7 +163,7 @@ pub struct BrowserApp {
     pub needs_redraw: bool,
     gpu_video_overlay: bool,
     top_chrome_dirty: bool,
-    last_had_toolbar_pill: bool,
+    last_toolbar_pill_sig: Option<(bool, u32)>,
     last_present_sig: Option<(u32, u32, u32, u64, u32)>,
     last_present_scrollbar: (u32, Option<u32>, bool),
     last_present_hovered_link: Option<String>,
@@ -300,7 +300,7 @@ impl BrowserApp {
             needs_redraw: true,
             gpu_video_overlay: false,
             top_chrome_dirty: true,
-            last_had_toolbar_pill: false,
+            last_toolbar_pill_sig: None,
             last_present_sig: None,
             last_present_scrollbar: (0, None, false),
             last_present_hovered_link: None,
@@ -704,6 +704,19 @@ impl BrowserApp {
         self.sync_console_view();
     }
 
+    fn active_toolbar_pill_sig(&self, now: Instant) -> Option<(bool, u32)> {
+        let tab = &self.tabs[self.active_tab];
+        let stall_ms = tab.live_stall_ms(now);
+        if stall_ms >= 120 {
+            Some((true, stall_ms / 100))
+        } else if !tab.is_loading() {
+            let (_, bg_net) = tab.active_network_counts();
+            (bg_net > 0).then_some((false, u32::from(bg_net)))
+        } else {
+            None
+        }
+    }
+
     fn notify_active_devtools_panel(&mut self) {
         if self.tabs.is_empty() {
             return;
@@ -997,9 +1010,8 @@ impl BrowserApp {
         }
         let now_tick = Instant::now();
         let stall_ms = self.cur_tab().live_stall_ms(now_tick);
-        let (_, bg_net) = self.cur_tab().active_network_counts();
-        let has_pill = stall_ms >= 120 || (!self.cur_tab().is_loading() && bg_net > 0);
-        if has_pill != self.last_had_toolbar_pill {
+        let pill_sig = self.active_toolbar_pill_sig(now_tick);
+        if pill_sig != self.last_toolbar_pill_sig {
             self.top_chrome_dirty = true;
             self.needs_redraw = true;
         }
@@ -2643,11 +2655,9 @@ impl BrowserApp {
         if self.show_devtools {
             let _ = self.tabs[self.active_tab].process_memory_bytes();
         }
-        let has_toolbar_pill = self.tabs[self.active_tab].live_stall_ms(chrome_t0) >= 120
-            || (!self.tabs[self.active_tab].is_loading()
-                && self.tabs[self.active_tab].active_network_counts().1 > 0);
-        if has_toolbar_pill != self.last_had_toolbar_pill {
-            self.last_had_toolbar_pill = has_toolbar_pill;
+        let pill_sig = self.active_toolbar_pill_sig(chrome_t0);
+        if pill_sig != self.last_toolbar_pill_sig {
+            self.last_toolbar_pill_sig = pill_sig;
             self.top_chrome_dirty = true;
         }
         let floating_or_panel = self.show_find
@@ -2655,8 +2665,7 @@ impl BrowserApp {
             || self.show_site_info
             || self.context_menu.is_some()
             || self.focus != ActiveFocus::Page
-            || self.tabs[self.active_tab].is_loading()
-            || has_toolbar_pill;
+            || self.tabs[self.active_tab].is_loading();
         let can_reuse_chrome = !self.top_chrome_dirty
             && !floating_or_panel
             && self.last_present_sig == Some(cur_sig)

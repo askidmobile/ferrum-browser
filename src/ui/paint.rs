@@ -1573,6 +1573,7 @@ fn paint_devtools_panel(
                 body,
                 &info.network,
                 tab.preserve_net_log(),
+                tab.net_snapshot_elapsed_ms(now),
                 state.network_view,
                 &mut layout.devtools_network_hits,
                 state.mouse_pos,

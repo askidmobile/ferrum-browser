@@ -211,6 +211,35 @@ pub struct PerfHitRects {
     pub max_long_task_scroll: usize,
 }
 
+/// Computes pixel heights of the 4 stacked sparkline segments
+/// (`JS`, `Style + Layout`, `Paint`, `UI / GPU`) within `inner_h`.
+///
+/// Every non-zero segment gets at least `1 px` while headroom remains, and the
+/// total never exceeds `inner_h`. Never panics, even when an earlier dominant
+/// segment consumes nearly all headroom or inputs are degenerate.
+pub fn stacked_segment_heights(segment_us: [u32; 4], max_us: u32, inner_h: f32) -> [f32; 4] {
+    let mut out = [0.0f32; 4];
+    if !inner_h.is_finite() || inner_h <= 0.0 {
+        return out;
+    }
+    let scale = max_us.max(1) as f32;
+    let mut remaining = inner_h;
+    for (slot, &us) in out.iter_mut().zip(segment_us.iter()) {
+        if us == 0 {
+            continue;
+        }
+        if remaining <= 0.2 {
+            break;
+        }
+        let raw = (us as f32 / scale) * inner_h;
+        let raw = if raw.is_finite() { raw } else { inner_h };
+        let h = raw.max(1.0).min(remaining);
+        *slot = h;
+        remaining -= h;
+    }
+    out
+}
+
 pub fn stage_tag(stage: u8) -> &'static str {
     match stage {
         1 => "JS",
@@ -620,21 +649,15 @@ pub fn paint_panel(
     for (idx, sample) in perf.history.iter().enumerate() {
         let bx = inner_x + ((start_slot + idx) as f32) * slot_w;
         let mut cur_bottom = inner_bottom;
-        let segments = [
-            (sample.js_us, color_js),
-            (sample.style_us.saturating_add(sample.layout_us), color_layout),
-            (sample.paint_us, color_paint),
-            (
-                sample.ui_chrome_us.saturating_add(sample.present_us),
-                color_gpu,
-            ),
+        let segment_us = [
+            sample.js_us,
+            sample.style_us.saturating_add(sample.layout_us),
+            sample.paint_us,
+            sample.ui_chrome_us.saturating_add(sample.present_us),
         ];
-        for (seg_us, seg_col) in segments {
-            if seg_us == 0 {
-                continue;
-            }
-            let h = ((seg_us as f32 / max_sample_us as f32) * inner_h)
-                .clamp(1.0, (cur_bottom - (y + 3.0)).max(0.0));
+        let colors = [color_js, color_layout, color_paint, color_gpu];
+        let heights = stacked_segment_heights(segment_us, max_sample_us, inner_h);
+        for (h, seg_col) in heights.into_iter().zip(colors) {
             if h > 0.2 {
                 p.fill_rect(bx, cur_bottom - h, bar_w, h, seg_col);
                 cur_bottom -= h;
@@ -717,7 +740,7 @@ pub fn paint_panel(
         let fill_w = if us == 0 {
             0.0
         } else {
-            ((us as f32 / stage_scale_us as f32) * bar_max_w).clamp(2.0, bar_max_w)
+            ((us as f32 / stage_scale_us as f32) * bar_max_w).max(2.0).min(bar_max_w)
         };
         if fill_w > 0.0 {
             p.fill_rounded_rect(bar_x, y + 3.0, fill_w, 8.0, [3.0; 4], bar_color);
@@ -904,7 +927,7 @@ pub fn paint_panel(
         let frac = if cap_bytes == 0 {
             0.0
         } else {
-            (used_bytes as f32 / cap_bytes as f32).clamp(0.0, 1.0)
+            (used_bytes as f32 / cap_bytes as f32).max(0.0).min(1.0)
         };
         if used_bytes > 0 {
             let c = if frac > 0.85 {
@@ -1132,7 +1155,7 @@ pub fn paint_panel(
 
     if ordered.len() > visible_rows {
         let thumb_h =
-            ((visible_rows as f32 / ordered.len() as f32) * list_h).clamp(14.0, list_h);
+            ((visible_rows as f32 / ordered.len() as f32) * list_h).max(14.0).min(list_h);
         let frac = if max_scroll == 0 {
             0.0
         } else {

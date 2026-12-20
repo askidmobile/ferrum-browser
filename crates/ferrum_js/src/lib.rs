@@ -70,6 +70,7 @@ pub use parser::{pre_parse_script, PreParsedScript};
 pub use realms::{InHeapRemoteFrame, MirrorDoc};
 pub use requests::{
     Transfer, TransferKind, TransferState, current_net_request_id, next_net_request_id,
+    seed_net_request_namespace,
 };
 pub use value::{ConsoleEntry, JsVal, LogLevel, ObjId};
 pub use vm::{

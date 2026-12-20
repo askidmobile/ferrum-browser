@@ -25,6 +25,7 @@ struct View {
     h: u32,
     dark: bool,
     reduced_motion: bool,
+    preserve_net_log: bool,
     lang: crate::i18n::Language,
     caret: bool,
     visible: bool,
@@ -767,6 +768,7 @@ pub(super) struct Client {
     preserve_net_log: bool,
     saved_preserved_network: Vec<NetLogEntry>,
     provisional_nav_entry: Option<NetLogEntry>,
+    inspector_received_at: Option<Instant>,
     pending_doc_net: u16,
     pending_bg_net: u16,
     last_stage_timings: (u32, u32, u32, u32, bool, u8, u32),
@@ -783,7 +785,41 @@ impl Drop for Client {
     }
 }
 
+const BROKER_PROVISIONAL_ID_BIT: u64 = 1u64 << 63;
+
 impl Client {
+    pub(super) fn net_snapshot_elapsed_ms(&self, now: Instant) -> u64 {
+        self.inspector_received_at
+            .map_or(0, |t| now.saturating_duration_since(t).as_millis() as u64)
+    }
+
+    fn clear_provisional_nav_entry(&mut self) {
+        if let Some(prov) = self.provisional_nav_entry.take() {
+            self.inspector.network.retain(|e| e.id != prov.id);
+        }
+    }
+
+    fn fold_into_preserved_network(&mut self, entries: Vec<NetLogEntry>, cancel_active: bool, elapsed_ms: u64) {
+        for mut entry in entries {
+            if cancel_active && entry.state.is_active() {
+                entry.state = NetReqState::Canceled;
+                entry.duration_ms = entry.duration_ms.saturating_add(elapsed_ms);
+            }
+            if entry.id != 0
+                && let Some(existing) = self
+                    .saved_preserved_network
+                    .iter_mut()
+                    .find(|m| m.id == entry.id)
+            {
+                *existing = entry;
+            } else {
+                self.saved_preserved_network.push(entry);
+            }
+        }
+        let max_kept = crate::tab::inspector::MAX_INSPECTOR_NET_ROWS.saturating_sub(1);
+        Inspector::trim_network_entries(&mut self.saved_preserved_network, max_kept);
+    }
+
     fn send(&self, input: Input) {
         let mut state = self.pipe.lock();
         if state.closed {
@@ -812,40 +848,30 @@ impl Client {
         let old_output = {
             let mut state = self.pipe.lock();
             self.pipe.interrupt.cancel();
+            state.view.preserve_net_log = preserve;
             state.input.clear();
             state.video_gaps.clear();
             state.input.push_back(Input::Task(command));
-            if preserve {
-                state
-                    .input
-                    .push_back(Input::Task(Command::SetPreserveNetLog(true)));
-            }
             state.serial = state.serial.wrapping_add(1);
             let old_out = std::mem::take(&mut state.output);
             self.pipe.wake.notify_one();
             old_out
         };
         drop(old_output);
+        let now_inst = Instant::now();
         let now_ms = net_now_ms();
+        let elapsed_ms = self.net_snapshot_elapsed_ms(now_inst);
         if preserve {
-            for entry in &mut self.inspector.network {
-                if entry.state.is_active() {
-                    entry.state = NetReqState::Canceled;
-                    entry.duration_ms = now_ms.saturating_sub(entry.started_ms);
-                }
-            }
-            self.saved_preserved_network = std::mem::take(&mut self.inspector.network);
-            let max_kept = crate::tab::inspector::MAX_INSPECTOR_NET_ROWS.saturating_sub(1);
-            if self.saved_preserved_network.len() > max_kept {
-                let extra = self.saved_preserved_network.len() - max_kept;
-                self.saved_preserved_network.drain(..extra);
-            }
+            let prev_rows = std::mem::take(&mut self.inspector.network);
+            self.fold_into_preserved_network(prev_rows, true, elapsed_ms);
+            self.provisional_nav_entry = None;
         } else {
             self.saved_preserved_network.clear();
+            self.provisional_nav_entry = None;
             self.inspector.network.clear();
         }
         self.provisional_nav_entry = nav_preview.map(|(method, url)| NetLogEntry {
-            id: ferrum_js::next_net_request_id(),
+            id: BROKER_PROVISIONAL_ID_BIT | ferrum_js::next_net_request_id(),
             state: NetReqState::Pending,
             kind: NetInitiatorKind::Document,
             method,
@@ -864,6 +890,8 @@ impl Client {
         if let Some(prov) = &self.provisional_nav_entry {
             self.inspector.network.push(prov.clone());
         }
+        self.inspector.network_collected = true;
+        self.inspector_received_at = Some(now_inst);
         self.committed_url = None;
         self.back_same_doc = false;
         self.forward_same_doc = false;
@@ -916,7 +944,7 @@ impl Client {
         if !preserve {
             self.saved_preserved_network.clear();
         }
-        self.post(Command::SetPreserveNetLog(preserve));
+        self.configure(|v| v.preserve_net_log = preserve);
     }
     pub(super) fn clear_perf_log(&mut self) {
         if let Some(perf) = &mut self.inspector.perf {
@@ -942,16 +970,21 @@ impl Client {
         let old_output = {
             let mut state = self.pipe.lock();
             self.pipe.interrupt.cancel();
-            let had_clear_console = state
-                .input
-                .iter()
-                .any(|item| matches!(item, Input::Task(Command::ClearConsole)));
-            let had_clear_net = state
-                .input
-                .iter()
-                .any(|item| matches!(item, Input::Task(Command::ClearNetLog)));
-            state.input.clear();
+            let mut had_clear_console = false;
+            let mut had_clear_net = false;
+            let mut pending_nav: Option<Input> = None;
+            for item in state.input.drain(..) {
+                match item {
+                    Input::Task(Command::ClearConsole) => had_clear_console = true,
+                    Input::Task(Command::ClearNetLog) => had_clear_net = true,
+                    nav @ Input::Task(Command::Navigate(..)) => pending_nav = Some(nav),
+                    _ => {}
+                }
+            }
             state.video_gaps.clear();
+            if let Some(nav) = pending_nav {
+                state.input.push_back(nav);
+            }
             if had_clear_console {
                 state.input.push_back(Input::Task(Command::ClearConsole));
             }
@@ -971,17 +1004,19 @@ impl Client {
             old_out
         };
         drop(old_output);
-        let now_ms = net_now_ms();
+        let now_inst = Instant::now();
+        let elapsed_ms = self.net_snapshot_elapsed_ms(now_inst);
         self.provisional_nav_entry = None;
         for entry in &mut self.inspector.network {
             if entry.state.is_active() {
                 entry.state = NetReqState::Canceled;
-                entry.duration_ms = now_ms.saturating_sub(entry.started_ms);
+                entry.duration_ms = entry.duration_ms.saturating_add(elapsed_ms);
             }
         }
+        self.inspector_received_at = Some(now_inst);
         self.pending_doc_net = 0;
         self.pending_bg_net = 0;
-        self.work_dispatched_at.set(Some(Instant::now()));
+        self.work_dispatched_at.set(Some(now_inst));
         self.busy = true;
         self.image_anim_deadline = None;
     }
@@ -1073,7 +1108,7 @@ impl Client {
             return 0;
         };
         let state = self.pipe.lock();
-        if state.closed || self.ack >= state.serial {
+        if state.closed || self.ack.max(state.output.ack) >= state.serial {
             return 0;
         }
         now.saturating_duration_since(since)
@@ -1258,6 +1293,7 @@ impl Client {
                 self.inspector = Inspector::default();
                 self.saved_preserved_network.clear();
                 self.provisional_nav_entry = None;
+                self.inspector_received_at = None;
                 self.pending_doc_net = 0;
                 self.pending_bg_net = 0;
                 self.work_dispatched_at.set(None);
@@ -1287,8 +1323,10 @@ impl Client {
                 return TabAction::TitleOrUrlChanged;
             }
         }
+        let prev_ack = self.ack;
         let (mut out, video_visible, latest_serial) = {
             let mut state = self.pipe.lock();
+            self.ack = self.ack.max(state.output.ack);
             if !state.closed {
                 let now = Instant::now();
                 let mut scheduled_tick = false;
@@ -1336,7 +1374,6 @@ impl Client {
                 state.serial,
             )
         };
-        let prev_ack = self.ack;
         self.ack = self.ack.max(out.ack);
         if self.ack >= latest_serial {
             self.work_dispatched_at.set(None);
@@ -1366,6 +1403,7 @@ impl Client {
                 || self.matches != status.matches
                 || tab.active_match != status.active_match;
             if navigated {
+                let cross_origin_swap = tab.url.origin() != status.url.origin();
                 self.pointer = None;
                 self.frame = None;
                 self.video = None;
@@ -1377,12 +1415,28 @@ impl Client {
                 self.inspector.computed.clear();
                 self.inspector.console.clear();
                 self.inspector.perf = None;
-                if !self.preserve_net_log && out.inspector.is_some() {
+                if self.preserve_net_log {
+                    let elapsed_ms = self.net_snapshot_elapsed_ms(Instant::now());
+                    let keep_from_current: Vec<NetLogEntry> = self
+                        .inspector
+                        .network
+                        .iter()
+                        .filter(|e| (e.id & BROKER_PROVISIONAL_ID_BIT) == 0)
+                        .cloned()
+                        .collect();
+                    if !keep_from_current.is_empty() {
+                        self.fold_into_preserved_network(
+                            keep_from_current,
+                            cross_origin_swap,
+                            elapsed_ms,
+                        );
+                    }
+                } else if out.inspector.as_ref().is_some_and(|i| i.network_collected) {
                     self.inspector.network.clear();
                 }
             }
             if !status.loading {
-                self.provisional_nav_entry = None;
+                self.clear_provisional_nav_entry();
             }
             self.pending_doc_net = status.pending_doc_net;
             self.pending_bg_net = status.pending_bg_net;
@@ -1444,23 +1498,47 @@ impl Client {
             if self.ack < self.suppress_console {
                 inspector.console.clear();
             }
-            if self.ack < self.suppress_network {
-                inspector.network.retain(|e| e.state.is_active());
-            } else {
-                self.provisional_nav_entry = None;
-                if self.preserve_net_log && !self.saved_preserved_network.is_empty() {
-                    let mut merged = self.saved_preserved_network.clone();
-                    for entry in inspector.network {
-                        if entry.id == 0 || !merged.iter().any(|m| m.id == entry.id) {
-                            merged.push(entry);
+            if inspector.network_collected {
+                if self.ack < self.suppress_network {
+                    inspector.network.retain(|e| e.state.is_active());
+                } else {
+                    self.provisional_nav_entry = None;
+                    if self.preserve_net_log && !self.saved_preserved_network.is_empty() {
+                        // Drop any synthetic broker-provisional Canceled Document row whose
+                        // URL was also recorded directly by the renderer's own MainDocument task.
+                        let mut merged: Vec<NetLogEntry> = self
+                            .saved_preserved_network
+                            .iter()
+                            .filter(|m| {
+                                !((m.id & BROKER_PROVISIONAL_ID_BIT) != 0
+                                    && m.kind == NetInitiatorKind::Document
+                                    && inspector.network.iter().any(|e| {
+                                        e.kind == NetInitiatorKind::Document && e.url == m.url
+                                    }))
+                            })
+                            .cloned()
+                            .collect();
+                        for entry in inspector.network {
+                            if entry.id != 0
+                                && let Some(existing) =
+                                    merged.iter_mut().find(|m| m.id == entry.id)
+                            {
+                                *existing = entry;
+                            } else {
+                                merged.push(entry);
+                            }
                         }
+                        Inspector::trim_network_entries(
+                            &mut merged,
+                            crate::tab::inspector::MAX_INSPECTOR_NET_ROWS,
+                        );
+                        inspector.network = merged;
                     }
-                    Inspector::trim_network_entries(
-                        &mut merged,
-                        crate::tab::inspector::MAX_INSPECTOR_NET_ROWS,
-                    );
-                    inspector.network = merged;
                 }
+                self.inspector_received_at = Some(Instant::now());
+            } else {
+                inspector.network = std::mem::take(&mut self.inspector.network);
+                inspector.network_collected = self.inspector.network_collected;
             }
             if self.ack < self.suppress_perf
                 && let Some(perf) = &mut inspector.perf
@@ -1469,13 +1547,6 @@ impl Client {
             }
             self.inspector = inspector;
             tab.needs_repaint = true;
-        } else if let Some(prov) = &mut self.provisional_nav_entry {
-            prov.duration_ms = net_now_ms().saturating_sub(prov.started_ms);
-            if let Some(last) = self.inspector.network.last_mut()
-                && last.id == prov.id
-            {
-                last.duration_ms = prov.duration_ms;
-            }
         }
         if let Some(frame) = out.frame {
             let new_dirty = (frame.dirty_y0, frame.dirty_y1);
@@ -1694,6 +1765,7 @@ impl Renderer {
     ) -> Self {
         let mut tab = Tab::empty(id, url, http, &store, initial.w as f32, initial.h as f32);
         tab.set_reduced_motion(initial.reduced_motion);
+        tab.set_preserve_net_log(initial.preserve_net_log);
         tab.set_smooth_wheel_enabled(true);
         tab.set_gpu_video_overlay_enabled(initial.gpu_video);
         let weak = Arc::downgrade(&pipe);
@@ -1805,6 +1877,9 @@ impl Renderer {
         );
         let previous_busy = tab.has_active_work();
         let previous_anim_deadline = tab.next_image_animation_deadline();
+        if tab.preserve_net_log != view.preserve_net_log {
+            tab.set_preserve_net_log(view.preserve_net_log);
+        }
         if changed {
             tab.set_page_activity(view.visible, view.focused);
             tab.set_gpu_video_overlay_enabled(view.gpu_video);
@@ -1842,10 +1917,7 @@ impl Renderer {
                 Input::Task(task) => {
                     let dev_cmd = matches!(
                         task,
-                        Command::ClearConsole
-                            | Command::ClearNetLog
-                            | Command::SetPreserveNetLog(_)
-                            | Command::ClearPerfLog
+                        Command::ClearConsole | Command::ClearNetLog | Command::ClearPerfLog
                     );
                     match task.run(tab, &mut self.store, &mut self.fonts) {
                         TabAction::OpenNewTab(url) => opened.push_back((url, true)),
@@ -2150,16 +2222,17 @@ impl Renderer {
                 || periodic_inspector_due;
         let status = report.then(|| Status::new(tab));
         let context = tab.context_reply.take().filter(|_| old.0 == tab.nav_generation);
-        let want_inspector = view.visible
+        let want_inspector = (view.visible
             && view.panel.is_some()
-            && (report || panel_changed || net_changed || periodic_inspector_due);
-        let inspector = view
-            .panel
-            .filter(|_| want_inspector)
-            .map(|panel| {
-                self.last_inspector_at = Some(now);
-                Inspector::collect(tab, panel)
-            });
+            && (report || panel_changed || net_changed || periodic_inspector_due))
+            || (tab.preserve_net_log && net_changed);
+        let inspector = if want_inspector {
+            let panel = view.panel.unwrap_or(DevToolsTab::Network);
+            self.last_inspector_at = Some(now);
+            Some(Inspector::collect(tab, panel))
+        } else {
+            None
+        };
         let should_wake = {
             let mut state = self.pipe.lock();
             if state.closed || version != self.pipe.interrupt.version() {
@@ -2203,8 +2276,15 @@ impl Renderer {
             if context.is_some() {
                 out.context = context;
             }
-            if inspector.is_some() {
-                out.inspector = inspector;
+            if let Some(mut incoming) = inspector {
+                if !incoming.network_collected
+                    && let Some(prev) = &mut out.inspector
+                    && prev.network_collected
+                {
+                    incoming.network = std::mem::take(&mut prev.network);
+                    incoming.network_collected = true;
+                }
+                out.inspector = Some(incoming);
             }
             let free = MAX_INPUT.saturating_sub(out.opened.len());
             out.opened.extend(opened.into_iter().take(free));
@@ -2249,6 +2329,7 @@ impl Tab {
             h: height.round().max(1.) as u32,
             dark: shell.dark_mode,
             reduced_motion: shell.reduced_motion,
+            preserve_net_log: false,
             lang: shell.language,
             visible,
             focused: visible,
@@ -2310,6 +2391,7 @@ impl Tab {
             preserve_net_log: false,
             saved_preserved_network: Vec::new(),
             provisional_nav_entry: None,
+            inspector_received_at: None,
             pending_doc_net: 0,
             pending_bg_net: 0,
             last_stage_timings: (0, 0, 0, 0, false, 0, 0),
@@ -2503,7 +2585,7 @@ impl Tab {
         );
         if state.view.visible {
             if let Some(since) = client.work_dispatched_at.get()
-                && client.ack < state.serial
+                && client.ack.max(state.output.ack) < state.serial
             {
                 let elapsed = now.saturating_duration_since(since);
                 if elapsed >= Duration::from_millis(120) {
@@ -2933,7 +3015,7 @@ mod frame_present_tests {
             video_gaps: vec![(7, (1 << 40) | 10, (1 << 40) | 13)],
             view: View {
                 w: 640, h: 480, visible: true, focused: true,
-                dark: false, reduced_motion: true, lang: crate::i18n::Language::En, caret: false, panel: None, gpu_video: true,
+                dark: false, reduced_motion: true, preserve_net_log: false, lang: crate::i18n::Language::En, caret: false, panel: None, gpu_video: true,
             },
         };
         let decoded = Work::decode(&work.encode().unwrap()).unwrap();

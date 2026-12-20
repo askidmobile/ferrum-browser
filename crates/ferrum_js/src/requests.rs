@@ -20,6 +20,16 @@ type Response = Result<HttpResponse, String>;
 
 static NEXT_NET_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Seeds the high 30 bits (`bits 32..62`, leaving bit 63 reserved for broker
+/// provisional navigation rows) of [`NEXT_NET_REQ_ID`] for a freshly spawned
+/// out-of-process renderer incarnation so request IDs never collide across
+/// cross-origin process swaps under `preserve_net_log`.
+#[inline]
+pub fn seed_net_request_namespace(epoch: u32) {
+    let base = ((u64::from(epoch) & 0x3FFF_FFFF) << 32) | 1;
+    NEXT_NET_REQ_ID.store(base, Ordering::Relaxed);
+}
+
 /// Allocates a globally unique, strictly monotonic network request ID across
 /// document tabs, child frames, `JsRuntime` realms, and Web Worker threads.
 #[inline]

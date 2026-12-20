@@ -247,7 +247,10 @@ impl State {
             }
         }
     }
-    fn cancel_pipe_transfers(pipe: &Pipe, transfers: &mut Vec<Transfer>) -> bool {
+    /// Moves still-active worker transfers into `transfers` as `Canceled`,
+    /// skipping any ID already recorded in `transfers[skip_from..]` (e.g. a
+    /// completion drained from the worker mailbox during `terminate()`).
+    fn cancel_pipe_transfers(pipe: &Pipe, transfers: &mut Vec<Transfer>, skip_from: usize) -> bool {
         let mut guard = pipe
             .active_transfers
             .lock()
@@ -255,7 +258,13 @@ impl State {
         if guard.is_empty() {
             return false;
         }
+        let skip_from = skip_from.min(transfers.len());
+        let already: std::collections::HashSet<u64> =
+            transfers[skip_from..].iter().map(|t| t.id).collect();
         for item in guard.drain(..) {
+            if already.contains(&item.id) {
+                continue;
+            }
             let start = item.started_at;
             transfers.push(item.cancel(start));
         }
@@ -495,16 +504,20 @@ fn sync_worker_transfers(
     last_gen: &mut u64,
 ) {
     let mut notify = false;
-    if !rt.transfers.is_empty() {
-        let batch = std::mem::take(&mut rt.transfers);
-        out.send(Task::Transfers(batch));
-        notify = true;
-    }
+    let has_batch = !rt.transfers.is_empty();
     let cur_gen = rt.net_activity_gen();
-    if cur_gen != *last_gen {
+    // Publish the active snapshot BEFORE emitting completions, so a racing
+    // `terminate()` on the owner thread never sees a transfer both as a
+    // drained completion and as a stale in-flight entry.
+    if has_batch || cur_gen != *last_gen {
         *last_gen = cur_gen;
         let active = rt.collect_active_transfers();
         *active_slot.lock().unwrap_or_else(|e| e.into_inner()) = active;
+        notify = true;
+    }
+    if has_batch {
+        let batch = std::mem::take(&mut rt.transfers);
+        out.send(Task::Transfers(batch));
         notify = true;
     }
     if notify {
@@ -703,12 +716,13 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         if let Some(Some(pipe)) = rt.workers.children.insert(id, None) {
             // Drain any already-emitted transfers before tearing down the pipe,
             // and mark still-active worker transfers as Canceled.
+            let drained_from = rt.transfers.len();
             while let Some(task) = pipe.output.receive() {
                 if let Task::Transfers(items) = task {
                     rt.transfers.extend(items);
                 }
             }
-            State::cancel_pipe_transfers(&pipe, &mut rt.transfers);
+            State::cancel_pipe_transfers(&pipe, &mut rt.transfers, drained_from);
             rt.workers.local_activity_gen = rt.workers.local_activity_gen.wrapping_add(1);
         }
         Ok(JsVal::Undefined)

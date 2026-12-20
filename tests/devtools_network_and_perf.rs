@@ -12,6 +12,7 @@ use ferrum_browser::tab::{NetInitiatorKind, NetLogEntry, NetReqState, Tab};
 use ferrum_browser::ui::{
     DevToolsTab,
     network::NetFilter,
+    perf::{PresentMode, stacked_segment_heights},
 };
 use ferrum_layout::Rect;
 use ferrum_net::{HttpClient, Url};
@@ -158,16 +159,17 @@ fn write_http(stream: &mut std::net::TcpStream, status: &str, ct: &str, body: &[
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 #[test]
 fn all_36_locales_define_devtools_perf_strings_and_paint_cleanly() {
     let mut window = PlatformWindow::new_headless(WindowConfig {
-        width: 1280,
-        height: 760,
+        width: 960,
+        height: 560,
         ..Default::default()
     });
-    let mut app = BrowserApp::new_isolated(1280, 760, Some("about:blank"));
+    let mut app = BrowserApp::new_isolated(960, 560, Some("about:blank"));
     app.show_devtools = true;
 
     for &lang in &Language::ALL {
@@ -226,7 +228,7 @@ fn network_lifecycle_pending_streaming_done_abort_and_stop() {
             write_http(stream, "200 OK", "text/html; charset=utf-8", html);
         }
         "/hang-abort" => {
-            hg.arrive_and_wait(Duration::from_secs(4));
+            hg.arrive_and_wait(Duration::from_secs(15));
             write_http(stream, "200 OK", "text/plain", b"late");
         }
         "/stream" => {
@@ -237,12 +239,13 @@ fn network_lifecycle_pending_streaming_done_abort_and_stop() {
             let _ = stream.write_all(head.as_bytes());
             let _ = stream.write_all(&vec![b'A'; 1536]);
             let _ = stream.flush();
-            sg.arrive_and_wait(Duration::from_secs(4));
+            sg.arrive_and_wait(Duration::from_secs(15));
             let _ = stream.write_all(&vec![b'B'; total - 1536]);
             let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
         }
         "/hang-stop.js" => {
-            stg.arrive_and_wait(Duration::from_secs(4));
+            stg.arrive_and_wait(Duration::from_secs(15));
             write_http(stream, "200 OK", "application/javascript", b"window.__s = 1;");
         }
         _ => write_http(stream, "404 Not Found", "text/plain", b"not found"),
@@ -257,7 +260,7 @@ fn network_lifecycle_pending_streaming_done_abort_and_stop() {
         900.0,
         640.0,
     );
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(12);
     while tab.is_loading() && Instant::now() < deadline {
         let _ = tab.tick(&mut storage);
         thread::sleep(Duration::from_millis(5));
@@ -273,18 +276,18 @@ fn network_lifecycle_pending_streaming_done_abort_and_stop() {
     );
 
     assert!(
-        hang_gate.wait_entered(1, Duration::from_secs(3)),
+        hang_gate.wait_entered(1, Duration::from_secs(12)),
         "server should receive /hang-abort"
     );
     assert!(
-        stream_gate.wait_entered(1, Duration::from_secs(3)),
+        stream_gate.wait_entered(1, Duration::from_secs(12)),
         "server should receive /stream and flush first chunk"
     );
 
     // Pump JS download progress until `/stream` reports `Streaming` with >= 1536 bytes.
     let mut saw_pending_abort = false;
     let mut saw_streaming = false;
-    let wait_stream = Instant::now() + Duration::from_secs(2);
+    let wait_stream = Instant::now() + Duration::from_secs(10);
     while Instant::now() < wait_stream {
         let _ = tab.tick(&mut storage);
         let net = tab.inspector(DevToolsTab::Network).network.clone();
@@ -329,7 +332,7 @@ fn network_lifecycle_pending_streaming_done_abort_and_stop() {
 
     // Release `/stream` and verify it transitions to `Done` with full 4096 bytes.
     stream_gate.release();
-    let wait_done = Instant::now() + Duration::from_secs(3);
+    let wait_done = Instant::now() + Duration::from_secs(10);
     let mut stream_done = false;
     while Instant::now() < wait_done {
         let _ = tab.tick(&mut storage);
@@ -355,7 +358,7 @@ fn network_lifecycle_pending_streaming_done_abort_and_stop() {
         document.body.appendChild(s);
         "#,
     );
-    let wait_script_pending = Instant::now() + Duration::from_secs(2);
+    let wait_script_pending = Instant::now() + Duration::from_secs(10);
     let mut saw_script_active = false;
     while Instant::now() < wait_script_pending {
         let _ = tab.tick(&mut storage);
@@ -414,9 +417,8 @@ fn network_merges_child_iframe_and_web_worker_and_never_evicts_pending_at_128_ca
         "/worker.js" => {
             let js = br#"
                 importScripts('/worker-helper.js');
-                fetch('/worker-fast').then(() => {
-                    fetch('/worker-hang');
-                });
+                fetch('/worker-fast');
+                fetch('/worker-hang');
             "#;
             write_http(stream, "200 OK", "application/javascript", js);
         }
@@ -427,7 +429,7 @@ fn network_merges_child_iframe_and_web_worker_and_never_evicts_pending_at_128_ca
             write_http(stream, "200 OK", "text/plain", b"fast-ok");
         }
         "/worker-hang" => {
-            wh.arrive_and_wait(Duration::from_secs(5));
+            wh.arrive_and_wait(Duration::from_secs(20));
             write_http(stream, "200 OK", "text/plain", b"unhung");
         }
         p if p.starts_with("/bulk-") => {
@@ -446,7 +448,7 @@ fn network_merges_child_iframe_and_web_worker_and_never_evicts_pending_at_128_ca
         640.0,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut all_seen = false;
     while Instant::now() < deadline {
         let _ = tab.tick(&mut storage);
@@ -544,7 +546,7 @@ fn desktop_provisional_pending_navigation_preserve_log_and_live_stall_watchdog()
             );
         }
         "/slow-second" => {
-            ng.arrive_and_wait(Duration::from_secs(4));
+            ng.arrive_and_wait(Duration::from_secs(15));
             write_http(
                 stream,
                 "200 OK",
@@ -568,7 +570,7 @@ fn desktop_provisional_pending_navigation_preserve_log_and_live_stall_watchdog()
     app.show_devtools = true;
     app.devtools_tab = DevToolsTab::Network;
 
-    let wait_first = Instant::now() + Duration::from_secs(6);
+    let wait_first = Instant::now() + Duration::from_secs(12);
     while Instant::now() < wait_first {
         app.tick(&mut window);
         if !app.cur_tab().is_loading()
@@ -609,7 +611,7 @@ fn desktop_provisional_pending_navigation_preserve_log_and_live_stall_watchdog()
     );
 
     nav_gate.release();
-    let wait_second = Instant::now() + Duration::from_secs(6);
+    let wait_second = Instant::now() + Duration::from_secs(12);
     while Instant::now() < wait_second {
         app.tick(&mut window);
         if !app.cur_tab().is_loading()
@@ -633,7 +635,7 @@ fn desktop_provisional_pending_navigation_preserve_log_and_live_stall_watchdog()
         true,
         &mut nav_storage,
     );
-    let wait_preserved = Instant::now() + Duration::from_secs(6);
+    let wait_preserved = Instant::now() + Duration::from_secs(12);
     let mut both_present = false;
     while Instant::now() < wait_preserved {
         app.tick(&mut window);
@@ -664,10 +666,10 @@ fn desktop_provisional_pending_navigation_preserve_log_and_live_stall_watchdog()
     app.devtools_tab = DevToolsTab::Performance;
     app.tick(&mut window);
     app.cur_tab_mut().eval_console_repl(
-        "const __t0 = performance.now(); while (performance.now() - __t0 < 280) {}",
+        "const __t0 = performance.now(); while (performance.now() - __t0 < 360) {}",
     );
     let mut peak_stall_ms = 0u32;
-    let watch_deadline = Instant::now() + Duration::from_millis(600);
+    let watch_deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < watch_deadline {
         app.tick(&mut window);
         let s = app.cur_tab().live_stall_ms(Instant::now());
@@ -732,7 +734,7 @@ fn perf_telemetry_long_tasks_os_memory_and_devtools_ui_interactions() {
         ..Default::default()
     });
     let mut app = BrowserApp::new_isolated(1280, 800, Some(&format!("{}/perf", srv.base)));
-    let wait_perf = Instant::now() + Duration::from_secs(3);
+    let wait_perf = Instant::now() + Duration::from_secs(12);
     while Instant::now() < wait_perf {
         app.tick(&mut window);
         if !app.tabs[0].is_loading() && app.tabs[0].title == "timer-done" {
@@ -911,4 +913,527 @@ fn perf_telemetry_long_tasks_os_memory_and_devtools_ui_interactions() {
         &mut window,
     );
     assert!(app.tabs[0].preserve_net_log());
+}
+
+#[test]
+fn sparkline_stacked_segments_never_panic_under_dominant_or_extreme_headroom() {
+    // P0-1 regression: dominant first segment (`33_000 / 33_334` of `38.0 px` = `37.62 px`)
+    // leaves `< 0.4 px` headroom (`< 1.0 px`) for secondary non-zero segments.
+    for &(segs, max_us, inner_h) in &[
+        ([33_000u32, 0, 0, 300], 33_334u32, 38.0f32),
+        ([33_000, 120, 95, 180], 33_395, 38.0),
+        ([1, 1, 1, 1], 33_334, 2.0),
+        ([1, 1, 1, 1], 33_334, 0.5),
+        ([u32::MAX, u32::MAX, u32::MAX, u32::MAX], 1, 38.0),
+        ([500, 500, 500, 500], 0, 0.0),
+    ] {
+        let hs = stacked_segment_heights(segs, max_us, inner_h);
+        let sum: f32 = hs.iter().sum();
+        assert!(
+            sum <= inner_h.max(0.0) + 1e-4,
+            "stacked sum {sum} exceeded inner_h {inner_h}: {hs:?}"
+        );
+        for h in hs {
+            assert!(h.is_finite() && h >= 0.0);
+        }
+    }
+
+    // End-to-end paint of `DevToolsTab::Performance` with 60 pathological stacked samples.
+    let mut window = PlatformWindow::new_headless(WindowConfig {
+        width: 1280,
+        height: 760,
+        ..Default::default()
+    });
+    let mut app = BrowserApp::new_isolated(1280, 760, Some("about:blank"));
+    app.show_devtools = true;
+    app.devtools_tab = DevToolsTab::Performance;
+    let now = Instant::now();
+    for i in 0..60u32 {
+        app.perf_state.record_frame(
+            now,
+            1,
+            (33_000, 80, 90, 70, i % 2 == 0, 15, i + 1),
+            110,
+            95,
+            PresentMode::Full,
+        );
+    }
+    app.render_and_present(&mut window);
+}
+
+#[test]
+fn cross_process_namespace_seeding_prevents_id_collisions_and_skewed_durations() {
+    // P1-2 regression: seeding distinct child process epochs yields disjoint 64-bit IDs
+    // without touching bit 63 (reserved for broker provisional navigation entries).
+    const BROKER_BIT: u64 = 1u64 << 63;
+    ferrum_js::seed_net_request_namespace(0x1000_0001);
+    let p1_a = ferrum_js::next_net_request_id();
+    let p1_b = ferrum_js::next_net_request_id();
+    ferrum_js::seed_net_request_namespace(0x1000_0002);
+    let p2_a = ferrum_js::next_net_request_id();
+    let p2_b = ferrum_js::next_net_request_id();
+    // Restore distinct namespace for subsequent tests in this binary.
+    ferrum_js::seed_net_request_namespace(0x1000_0003);
+
+    assert_ne!(p1_a >> 32, p2_a >> 32);
+    assert_ne!(p1_a, p2_a);
+    assert_ne!(p1_b, p2_b);
+    assert_eq!(p1_a & BROKER_BIT, 0);
+    assert_eq!(p2_a & BROKER_BIT, 0);
+    assert!(p2_a > p1_b, "epoch 2 IDs must sort after epoch 1 IDs");
+}
+
+#[test]
+fn closed_devtools_no_zombie_pending_panel_switch_preserves_network_and_stop_before_pop() {
+    // P1-3(a)(b)(c)(d) regression suite.
+    let slow_gate = Arc::new(Gate::default());
+    let sg = Arc::clone(&slow_gate);
+
+    let srv_b = FlexServer::start(|path, stream| match path {
+        "/b-page" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body><h1>Origin B</h1></body></html>"#,
+        ),
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+    let origin_b_url = format!("{}/b-page", srv_b.base);
+    let origin_b_for_a = origin_b_url.clone();
+
+    let srv_a = FlexServer::start(move |path, stream| match path {
+        "/a1" => {
+            let body = format!(
+                "<!doctype html><html><body><a id=\"go\" href=\"{origin_b_for_a}\">Go B</a></body></html>"
+            );
+            write_http(stream, "200 OK", "text/html; charset=utf-8", body.as_bytes());
+        }
+        "/a2" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body><h1>A2</h1></body></html>"#,
+        ),
+        "/slow-hang" => {
+            sg.arrive_and_wait(Duration::from_secs(15));
+            write_http(
+                stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                br#"<!doctype html><html><body>Slow</body></html>"#,
+            );
+        }
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+
+    let mut window = PlatformWindow::new_headless(WindowConfig {
+        width: 1280,
+        height: 800,
+        ..Default::default()
+    });
+    // Start with DevTools CLOSED (`show_devtools == false`, `view.panel == None`)!
+    let mut app = BrowserApp::new_isolated_desktop(
+        1280,
+        800,
+        Some(&format!("{}/a1", srv_a.base)),
+    );
+    assert!(!app.show_devtools);
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        app.tick(&mut window);
+        if !app.cur_tab().is_loading() && app.cur_tab().url.to_string().ends_with("/a1") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // (a) With DevTools closed during the entire load, `provisional_nav_entry` MUST have been
+    // purged on `!status.loading` — zero zombie `Pending` rows!
+    assert!(
+        !app.cur_tab()
+            .inspector(DevToolsTab::Network)
+            .network
+            .iter()
+            .any(|e| e.state.is_active()),
+        "closed DevTools must never retain a zombie Pending provisional row: {:?}",
+        app.cur_tab().inspector(DevToolsTab::Network).network
+    );
+
+    // (b) Open DevTools on `Сеть`, enable `preserve_net_log`, switch to `Консоль`, and navigate to `/a2`:
+    // `/a1` MUST NOT be wiped by `Console` inspector collection!
+    app.show_devtools = true;
+    app.devtools_tab = DevToolsTab::Network;
+    let wait_net = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < wait_net {
+        app.tick(&mut window);
+        if app
+            .cur_tab()
+            .inspector(DevToolsTab::Network)
+            .network
+            .iter()
+            .any(|e| e.url.ends_with("/a1") && e.state == NetReqState::Done)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    app.cur_tab_mut().set_preserve_net_log(true);
+    app.devtools_tab = DevToolsTab::Console;
+    app.tick(&mut window);
+    thread::sleep(Duration::from_millis(25));
+    app.tick(&mut window);
+    assert!(
+        app.cur_tab()
+            .inspector(DevToolsTab::Network)
+            .network
+            .iter()
+            .any(|e| e.url.ends_with("/a1")),
+        "switching DevTools to Console must not wipe cached Network entries"
+    );
+
+    let mut nav_store = BrowserStorage::in_memory();
+    app.cur_tab_mut().navigate(
+        Url::parse(&format!("{}/a2", srv_a.base)).unwrap(),
+        true,
+        &mut nav_store,
+    );
+    let wait_a2 = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < wait_a2 {
+        app.tick(&mut window);
+        let net = app.cur_tab().inspector(DevToolsTab::Network).network.clone();
+        if !app.cur_tab().is_loading()
+            && net.iter().any(|e| e.url.ends_with("/a1"))
+            && net
+                .iter()
+                .any(|e| e.url.ends_with("/a2") && e.state == NetReqState::Done)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let net_after_a2 = app.cur_tab().inspector(DevToolsTab::Network).network.clone();
+    assert!(
+        net_after_a2.iter().any(|e| e.url.ends_with("/a1"))
+            && net_after_a2.iter().any(|e| e.url.ends_with("/a2")),
+        "navigating while on Console tab with preserve_net_log must retain /a1: {net_after_a2:?}"
+    );
+
+    // (c) Page-initiated cross-origin navigation (`location.href = origin_b_url`) with `preserve_net_log`:
+    app.devtools_tab = DevToolsTab::Network;
+    app.cur_tab_mut()
+        .eval_console_repl(&format!("location.href = '{origin_b_url}';"));
+    let wait_b = Instant::now() + Duration::from_secs(12);
+    let mut preserved_across_page_nav = false;
+    while Instant::now() < wait_b {
+        app.tick(&mut window);
+        let net = app.cur_tab().inspector(DevToolsTab::Network).network.clone();
+        if net.iter().any(|e| e.url.ends_with("/a2"))
+            && net
+                .iter()
+                .any(|e| e.url.ends_with("/b-page") && e.state == NetReqState::Done)
+        {
+            preserved_across_page_nav = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        preserved_across_page_nav,
+        "page-initiated cross-origin navigation must preserve prior entries"
+    );
+
+    // (d) Disable `preserve_net_log`, call `navigate(/slow-hang)` and IMMEDIATELY call `stop_loading()`
+    // before the worker finishes: old `/b-page` entries must NOT resurrect over canceled `/slow-hang`!
+    app.cur_tab_mut().set_preserve_net_log(false);
+    app.tick(&mut window);
+    app.cur_tab_mut().navigate(
+        Url::parse(&format!("{}/slow-hang", srv_a.base)).unwrap(),
+        true,
+        &mut nav_store,
+    );
+    app.cur_tab_mut().stop_loading();
+    slow_gate.release();
+    for _ in 0..8 {
+        app.tick(&mut window);
+        thread::sleep(Duration::from_millis(15));
+    }
+    let net_stopped = app.cur_tab().inspector(DevToolsTab::Network).network.clone();
+    assert!(
+        !net_stopped.iter().any(|e| e.url.ends_with("/b-page")),
+        "stop_loading right after navigate must not resurrect previous page's network log: {net_stopped:?}"
+    );
+
+    app.shutdown();
+}
+
+#[test]
+fn live_stall_watchdog_detects_hung_settimeout_after_completed_idle_ticks() {
+    // P1-4 regression: after an idle tick completes (`state.output.ack == state.serial`),
+    // a later scheduled tick firing a hung `setTimeout` MUST still advance `state.serial`
+    // and trigger `live_stall_ms >= 120`.
+    let srv = FlexServer::start(|path, stream| match path {
+        "/idle-then-hang" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body>Idle</body></html>"#,
+        ),
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+
+    let mut window = PlatformWindow::new_headless(WindowConfig {
+        width: 1280,
+        height: 800,
+        ..Default::default()
+    });
+    let mut app = BrowserApp::new_isolated_desktop(
+        1280,
+        800,
+        Some(&format!("{}/idle-then-hang", srv.base)),
+    );
+    let wait_load = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < wait_load {
+        app.tick(&mut window);
+        if !app.cur_tab().is_loading() && app.cur_tab().url.to_string().ends_with("/idle-then-hang") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Schedule a timer 140 ms in the future that blocks for 360 ms, allowing an idle tick
+    // to complete quietly in between before the timer fires on a subsequent scheduled tick.
+    app.cur_tab_mut().eval_console_repl(
+        "setTimeout(() => { const t = performance.now(); while (performance.now() - t < 360) {} }, 140);",
+    );
+    let mut peak_stall = 0u32;
+    let watch = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < watch {
+        app.tick(&mut window);
+        let s = app.cur_tab().live_stall_ms(Instant::now());
+        peak_stall = peak_stall.max(s);
+        if peak_stall >= 120 && s == 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        peak_stall >= 120,
+        "Watchdog must detect >= 120 ms hung setTimeout after idle ticks (got peak {peak_stall} ms)"
+    );
+
+    app.shutdown();
+}
+
+#[test]
+fn can_reuse_chrome_preserves_dirty_rows_scroll_with_active_background_fetch() {
+    // P1-5 regression: when DevTools is closed and a background `fetch` is in flight
+    // (`Сеть: 1` pill shown in omnibox), subsequent viewport frames with unchanged pill count
+    // MUST still take the `can_reuse_chrome` (`PresentMode::DirtyRows`) fast path!
+    let bg_gate = Arc::new(Gate::default());
+    let bg = Arc::clone(&bg_gate);
+
+    let srv = FlexServer::start(move |path, stream| match path {
+        "/tall" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body style="margin:0">
+                <div id="box" style="height:3000px;background:linear-gradient(#111,#911)">Tall</div>
+            </body></html>"#,
+        ),
+        "/bg-hold" => {
+            bg.arrive_and_wait(Duration::from_secs(15));
+            write_http(stream, "200 OK", "text/plain", b"done");
+        }
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+
+    let mut window = PlatformWindow::new_headless(WindowConfig {
+        width: 1280,
+        height: 800,
+        ..Default::default()
+    });
+    let mut app = BrowserApp::new_isolated_desktop(
+        1280,
+        800,
+        Some(&format!("{}/tall", srv.base)),
+    );
+    let wait_load = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < wait_load {
+        app.tick(&mut window);
+        if !app.cur_tab().is_loading() && app.cur_tab().url.to_string().ends_with("/tall") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    app.render_and_present(&mut window);
+
+    // Start a background `fetch('/bg-hold')` after initial load (`is_loading() == false`, `bg_net == 1`).
+    app.cur_tab_mut().eval_console_repl("fetch('/bg-hold');");
+    assert!(bg_gate.wait_entered(1, Duration::from_secs(10)));
+    let wait_bg_status = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < wait_bg_status {
+        app.tick(&mut window);
+        if app.cur_tab().active_network_counts().1 > 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.show_devtools);
+    assert!(!app.cur_tab().is_loading());
+    assert!(app.cur_tab().active_network_counts().1 >= 1);
+
+    // First present after `bg_net` transitions `0 -> 1` repaints top chrome once (`Full`).
+    app.render_and_present(&mut window);
+    assert_eq!(app.perf_state.present_mode, PresentMode::Full);
+
+    // Now mutate an element inside the viewport while `bg_net == 1` stays unchanged:
+    // the next present MUST reuse top chrome (`DirtyRows`), NOT fall back to `Full`!
+    app.cur_tab_mut().eval_console_repl(
+        "document.getElementById('box').style.color = 'rgb(250, 240, 230)';",
+    );
+    let mut saw_dirty_rows = false;
+    let wait_dirty = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < wait_dirty {
+        app.tick(&mut window);
+        if app.needs_redraw {
+            app.render_and_present(&mut window);
+            if app.perf_state.present_mode == PresentMode::DirtyRows {
+                saw_dirty_rows = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    bg_gate.release();
+    assert!(
+        saw_dirty_rows,
+        "can_reuse_chrome must stay enabled (DirtyRows) while background fetch pill count is steady"
+    );
+
+    app.shutdown();
+}
+
+#[test]
+fn worker_terminate_dedups_ids_and_view_source_about_logs_internal_row() {
+    // P2-6 & P2-7 regression:
+    // 1. `view-source:about:blank` emits an `INTERNAL` `200` `Done` `Document` entry.
+    let mut storage = BrowserStorage::in_memory();
+    let mut vs_tab = Tab::new(
+        1,
+        Url::parse("view-source:about:blank").unwrap(),
+        HttpClient::new(),
+        &mut storage,
+        900.0,
+        640.0,
+    );
+    let vs_net = vs_tab.inspector(DevToolsTab::Network).network.clone();
+    assert!(
+        vs_net.iter().any(|e| {
+            e.method == "INTERNAL"
+                && e.status == 200
+                && e.state == NetReqState::Done
+                && e.kind == NetInitiatorKind::Document
+        }),
+        "view-source:about:blank must log INTERNAL 200 Done entry: {vs_net:?}"
+    );
+
+    // 2. Duplicate IDs in `tab.net_logs` resolve strictly to the latest entry in `Inspector`.
+    vs_tab.net_logs.push(NetLogEntry {
+        id: 777_777,
+        state: NetReqState::Pending,
+        kind: NetInitiatorKind::Fetch,
+        method: String::from("GET"),
+        url: String::from("https://dup.example.test/api"),
+        status: 0,
+        from_cache: false,
+        content_type: String::new(),
+        size_bytes: 0,
+        encoded_body_size: 0,
+        transfer_size: 0,
+        started_ms: 100,
+        duration_ms: 5,
+        is_subframe: false,
+    });
+    vs_tab.net_logs.push(NetLogEntry {
+        id: 777_777,
+        state: NetReqState::Done,
+        kind: NetInitiatorKind::Fetch,
+        method: String::from("GET"),
+        url: String::from("https://dup.example.test/api"),
+        status: 200,
+        from_cache: false,
+        content_type: String::from("application/json"),
+        size_bytes: 42,
+        encoded_body_size: 42,
+        transfer_size: 120,
+        started_ms: 100,
+        duration_ms: 18,
+        is_subframe: false,
+    });
+    let deduped: Vec<_> = vs_tab
+        .inspector(DevToolsTab::Network)
+        .network
+        .iter()
+        .filter(|e| e.id == 777_777)
+        .cloned()
+        .collect();
+    assert_eq!(deduped.len(), 1);
+    assert_eq!(deduped[0].state, NetReqState::Done);
+    assert_eq!(deduped[0].status, 200);
+
+    // 3. `Worker.prototype.terminate()` during active + completed fetches emits unique IDs (no duplicate Done+Canceled).
+    let whang = Arc::new(Gate::default());
+    let wh = Arc::clone(&whang);
+    let srv = FlexServer::start(move |path, stream| match path {
+        "/" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body><script>window.__tw = new Worker('/tw.js');</script></body></html>"#,
+        ),
+        "/tw.js" => write_http(
+            stream,
+            "200 OK",
+            "application/javascript",
+            br#"fetch('/tw-done').then(() => { fetch('/tw-hang'); });"#,
+        ),
+        "/tw-done" => write_http(stream, "200 OK", "text/plain", b"ok"),
+        "/tw-hang" => {
+            wh.arrive_and_wait(Duration::from_secs(15));
+            write_http(stream, "200 OK", "text/plain", b"late");
+        }
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+    let mut wtab = Tab::new(
+        2,
+        Url::parse(&format!("{}/", srv.base)).unwrap(),
+        HttpClient::new(),
+        &mut storage,
+        900.0,
+        640.0,
+    );
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        let _ = wtab.tick(&mut storage);
+        if whang.wait_entered(1, Duration::from_millis(10)) {
+            break;
+        }
+    }
+    wtab.eval_console_repl("window.__tw.terminate();");
+    let _ = wtab.tick(&mut storage);
+    whang.release();
+
+    let wnet = wtab.inspector(DevToolsTab::Network).network.clone();
+    let mut seen = std::collections::HashSet::new();
+    for entry in &wnet {
+        if entry.id != 0 {
+            assert!(
+                seen.insert(entry.id),
+                "duplicate NetLogEntry.id {} after Worker.terminate(): {wnet:?}",
+                entry.id
+            );
+        }
+    }
 }

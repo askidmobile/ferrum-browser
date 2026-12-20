@@ -15,6 +15,7 @@ pub struct Inspector {
     pub computed: Vec<String>,
     pub console: Vec<ConsoleEntry>,
     pub network: Vec<NetLogEntry>,
+    pub network_collected: bool,
     pub perf: Option<PerfSnapshot>,
 }
 
@@ -119,9 +120,11 @@ impl Inspector {
             .net_logs
             .len()
             .saturating_sub(MAX_INSPECTOR_NET_ROWS * 2);
-        for entry in &tab.net_logs[slice_start..] {
-            if entry.id != 0 {
-                seen_ids.insert(entry.id);
+        // Iterate newest-first so duplicate IDs in `tab.net_logs` resolve to
+        // the latest state (`trim_network_entries` restores chronological order).
+        for entry in tab.net_logs[slice_start..].iter().rev() {
+            if entry.id != 0 && !seen_ids.insert(entry.id) {
+                continue;
             }
             let duration_ms = if entry.state.is_active() {
                 now_ms.saturating_sub(entry.started_ms)
@@ -146,12 +149,12 @@ impl Inspector {
             });
         }
         // Also make sure any older still-active rows before `slice_start` are retained!
-        for entry in &tab.net_logs[..slice_start] {
+        for entry in tab.net_logs[..slice_start].iter().rev() {
             if !entry.state.is_active() {
                 continue;
             }
-            if entry.id != 0 {
-                seen_ids.insert(entry.id);
+            if entry.id != 0 && !seen_ids.insert(entry.id) {
+                continue;
             }
             out.push(NetLogEntry {
                 id: entry.id,
@@ -219,13 +222,15 @@ impl Inspector {
 
     pub(super) fn collect(tab: &Tab, panel: DevToolsTab) -> Self {
         let mut info = Self::default();
+        if panel == DevToolsTab::Network || tab.preserve_net_log {
+            info.network = Self::collect_network_tree(tab);
+            info.network_collected = true;
+        }
         match panel {
             DevToolsTab::Console => {
                 Self::collect_console(tab, "", 0, &mut info.console);
             }
-            DevToolsTab::Network => {
-                info.network = Self::collect_network_tree(tab);
-            }
+            DevToolsTab::Network => {}
             DevToolsTab::Performance => {
                 info.perf = Some(tab.collect_perf_snapshot());
             }
@@ -309,6 +314,9 @@ fn set_preserve_net_log_tree(tab: &mut Tab, preserve: bool, depth: usize) {
         return;
     }
     tab.preserve_net_log = preserve;
+    if preserve {
+        tab.bump_net_ledger();
+    }
     for child in tab.frames.child_tabs_mut() {
         set_preserve_net_log_tree(child, preserve, depth + 1);
     }

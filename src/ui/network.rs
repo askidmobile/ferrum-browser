@@ -6,7 +6,7 @@
 use super::*;
 use crate::assets::{FONT_MONO, FONT_UI};
 use crate::i18n::{Language, format_bytes, format_duration_ms};
-use crate::tab::{NetInitiatorKind, NetLogEntry, NetReqState, net_now_ms};
+use crate::tab::{NetInitiatorKind, NetLogEntry, NetReqState};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -122,11 +122,9 @@ pub fn kind_tag(kind: NetInitiatorKind) -> &'static str {
     }
 }
 
-fn live_duration_ms(entry: &NetLogEntry, now_ms: u64) -> u64 {
-    if entry.state.is_active() && entry.started_ms > 0 {
-        now_ms
-            .saturating_sub(entry.started_ms)
-            .max(entry.duration_ms)
+fn live_duration_ms(entry: &NetLogEntry, snapshot_elapsed_ms: u64) -> u64 {
+    if entry.state.is_active() {
+        entry.duration_ms.saturating_add(snapshot_elapsed_ms)
     } else {
         entry.duration_ms
     }
@@ -136,7 +134,7 @@ fn columns(
     entry: &NetLogEntry,
     lang: Language,
     pal: &UiPalette,
-    now_ms: u64,
+    snapshot_elapsed_ms: u64,
 ) -> (String, [u8; 4], String, [u8; 4], String, [u8; 4]) {
     let s = lang.strings();
     let (status, status_color) = match entry.state {
@@ -209,7 +207,7 @@ fn columns(
         }
     };
 
-    let dur = format_duration_ms(lang, live_duration_ms(entry, now_ms));
+    let dur = format_duration_ms(lang, live_duration_ms(entry, snapshot_elapsed_ms));
     let dur_color = if entry.state.is_active() {
         pal.warning
     } else {
@@ -225,6 +223,7 @@ pub(super) fn paint(
     area: Rect,
     entries: &[NetLogEntry],
     preserve_log: bool,
+    snapshot_elapsed_ms: u64,
     view: Option<&NetworkViewState>,
     hits: &mut NetworkHitRects,
     mouse: (f32, f32),
@@ -235,7 +234,6 @@ pub(super) fn paint(
     let s = lang.strings();
     let default_view = NetworkViewState::default();
     let view = view.unwrap_or(&default_view);
-    let now_ms = net_now_ms();
     let left = area.x + 4.0;
     let right = area.right() - 8.0;
 
@@ -468,7 +466,7 @@ pub(super) fn paint(
         }
 
         let (code, code_color, size, size_color, time, time_color) =
-            columns(entry, lang, pal, now_ms);
+            columns(entry, lang, pal, snapshot_elapsed_ms);
         let line = y + row_h * 0.5 + 3.8;
 
         if entry.state.is_active() {
@@ -536,7 +534,9 @@ pub(super) fn paint(
     // Thin scrollbar indicator when filtered list overflows viewport.
     if filtered.len() > visible_rows {
         let track_h = list_h;
-        let thumb_h = ((visible_rows as f32 / filtered.len() as f32) * track_h).clamp(18.0, track_h);
+        let thumb_h = ((visible_rows as f32 / filtered.len() as f32) * track_h)
+            .max(18.0)
+            .min(track_h);
         let frac = if max_scroll == 0 {
             0.0
         } else {
@@ -553,10 +553,11 @@ pub(super) fn paint(
         );
     }
 
-    // 4. Details footer (hovered -> pinned -> newest visible).
+    // 4. Details footer (hovered -> pinned matching filter -> newest visible).
     let pinned_entry = view
         .pinned_id
-        .and_then(|id| entries.iter().find(|e| e.id == id));
+        .and_then(|id| entries.iter().find(|e| e.id == id))
+        .filter(|e| view.filter.matches(e));
     if details
         && let Some(entry) = hovered_entry
             .or(pinned_entry)
@@ -595,7 +596,7 @@ pub(super) fn paint(
             }
         };
 
-        let dur_str = format_duration_ms(lang, live_duration_ms(entry, now_ms));
+        let dur_str = format_duration_ms(lang, live_duration_ms(entry, snapshot_elapsed_ms));
         let line3 = match entry.state {
             NetReqState::Queued | NetReqState::Pending => dur_str,
             NetReqState::Streaming => format!(

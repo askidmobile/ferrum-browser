@@ -150,6 +150,43 @@ struct Flights {
     bytes: usize,
 }
 
+fn live_flight_count(used: &Flights) -> u16 {
+    used.active
+        .values()
+        .filter(|t| t.is_some())
+        .count()
+        .min(u16::MAX as usize) as u16
+}
+
+struct FlightGuard {
+    id: u64,
+    size: usize,
+    permits: Arc<Mutex<Flights>>,
+    inflight_count: Arc<std::sync::atomic::AtomicU16>,
+    pipe: Arc<Pipe>,
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        let rem = {
+            let mut used = lock(&self.permits);
+            used.active.remove(&self.id);
+            used.bytes = used.bytes.saturating_sub(self.size);
+            live_flight_count(&used)
+        };
+        self.inflight_count
+            .store(rem, std::sync::atomic::Ordering::Relaxed);
+        self.pipe.wake_ui();
+    }
+}
+
+fn next_child_net_epoch_id() -> u32 {
+    static NEXT_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    NEXT_EPOCH
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .max(1)
+}
+
 struct Host {
     pipe: Arc<Pipe>,
     gate: Gate,
@@ -217,13 +254,18 @@ impl Host {
             used.active.insert(id, Some(token));
             used.bytes += size;
             self.inflight_count
-                .store(used.active.len() as u16, std::sync::atomic::Ordering::Relaxed);
+                .store(live_flight_count(&used), std::sync::atomic::Ordering::Relaxed);
             alive
         };
         self.pipe.wake_ui();
         let progress_writer = writer.clone();
-        let inflight_count = Arc::clone(&self.inflight_count);
-        let pipe_wake = Arc::clone(&self.pipe);
+        let flight_guard = FlightGuard {
+            id,
+            size,
+            permits,
+            inflight_count: Arc::clone(&self.inflight_count),
+            pipe: Arc::clone(&self.pipe),
+        };
         ferrum_net::dispatch_http(
             move || {
                 if live.upgrade().is_none() {
@@ -241,6 +283,7 @@ impl Host {
                 )
             },
             move |response| {
+                let _guard = flight_guard;
                 let payload = Packet::new(REPLY, id, &response).or_else(|_| {
                     let error =
                         Err::<HttpResponse, _>(String::from("NetworkError: response too large"));
@@ -249,14 +292,6 @@ impl Host {
                 if let Ok(packet) = payload {
                     let _ = write_packet(&writer, packet);
                 }
-                let rem = {
-                    let mut used = lock(&permits);
-                    used.active.remove(&id);
-                    used.bytes -= size;
-                    used.active.len() as u16
-                };
-                inflight_count.store(rem, std::sync::atomic::Ordering::Relaxed);
-                pipe_wake.wake_ui();
             },
         );
         Ok(())
@@ -691,8 +726,21 @@ impl Host {
                 VIDEO_FRAME => self.direct_video(message)?,
                 CALL => self.service(message)?,
                 ABANDON if message.bytes.is_empty() => {
-                    if let Some(token) = lock(&self.inflight).active.get_mut(&message.id) {
-                        *token = None;
+                    let changed = {
+                        let mut used = lock(&self.inflight);
+                        if let Some(token) = used.active.get_mut(&message.id)
+                            && token.take().is_some()
+                        {
+                            let live = live_flight_count(&used);
+                            self.inflight_count
+                                .store(live, std::sync::atomic::Ordering::Relaxed);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        self.pipe.wake_ui();
                     }
                 }
                 _ => return Err(ipc::invalid()),
@@ -807,6 +855,8 @@ pub(super) fn launch(
         init.zoom = session.zoom;
         init.view = work.view;
         init.user_activated = session.user_activated;
+        init.net_epoch_id = next_child_net_epoch_id();
+        init.net_clock_base_ms = crate::tab::net_now_ms();
         // Do not expose the previous URL, a form's body or the addresses
         // behind the Back/Forward buttons to this fresh process.
         work.input.push_front(Input::Task(Command::Navigate(

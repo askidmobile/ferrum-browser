@@ -89,10 +89,19 @@ pub enum NetInitiatorKind {
     Other = 13,
 }
 
+static NET_CLOCK_BASE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn seed_net_clock_base_ms(base_ms: u64) {
+    NET_CLOCK_BASE_MS.store(base_ms, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn net_clock_ms(at: std::time::Instant) -> u64 {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let origin = *EPOCH.get_or_init(std::time::Instant::now);
-    at.saturating_duration_since(origin).as_millis() as u64
+    NET_CLOCK_BASE_MS
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .saturating_add(at.saturating_duration_since(origin).as_millis() as u64)
 }
 
 pub(crate) fn net_now_ms() -> u64 {
@@ -1772,6 +1781,27 @@ impl Tab {
                     self.dark_mode,
                     self.language,
                 );
+                self.net_logs.push(NetLogEntry {
+                    id: ferrum_js::next_net_request_id(),
+                    state: NetReqState::Done,
+                    kind: if self.frames.context.is_some() {
+                        NetInitiatorKind::Iframe
+                    } else {
+                        NetInitiatorKind::Document
+                    },
+                    method: String::from("INTERNAL"),
+                    url: url.to_string(),
+                    status: 200,
+                    from_cache: false,
+                    content_type: String::from("text/html"),
+                    size_bytes: vs_html.len(),
+                    encoded_body_size: 0,
+                    transfer_size: 0,
+                    started_ms: net_now_ms(),
+                    duration_ms: 0,
+                    is_subframe: self.frames.context.is_some(),
+                });
+                self.bump_net_ledger();
                 self.install_html_document(
                     url,
                     vs_html,
@@ -4908,6 +4938,14 @@ impl Tab {
         self.worker
             .as_ref()
             .map_or(0, |w| w.live_stall_ms(now))
+    }
+
+    /// Milliseconds elapsed on the UI thread since the latest remote `Inspector`
+    /// network snapshot arrived (`0` for synchronous in-process tabs).
+    pub fn net_snapshot_elapsed_ms(&self, now: std::time::Instant) -> u64 {
+        self.worker
+            .as_ref()
+            .map_or(0, |w| w.net_snapshot_elapsed_ms(now))
     }
 
     /// Returns `(js_us, style_us, layout_us, paint_us, scroll_blit_hit, dirty_pixels_pct, telemetry_seq)`

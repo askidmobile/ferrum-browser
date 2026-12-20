@@ -127,6 +127,8 @@ pub(super) struct Init {
     pub seed: process::Seed,
     pub search_template: String,
     pub user_activated: bool,
+    pub net_epoch_id: u32,
+    pub net_clock_base_ms: u64,
 }
 wire_fields!(Init {
     tab,
@@ -136,7 +138,9 @@ wire_fields!(Init {
     zoom,
     seed,
     search_template,
-    user_activated
+    user_activated,
+    net_epoch_id,
+    net_clock_base_ms
 });
 wire_enum!(DevToolsTab{0=>Elements,1=>Console,2=>Network,3=>Performance});
 wire_enum!(NetReqState{0=>Queued,1=>Pending,2=>Streaming,3=>Done,4=>Failed,5=>Canceled,6=>Opaque});
@@ -149,6 +153,7 @@ wire_fields!(View {
     h,
     dark,
     reduced_motion,
+    preserve_net_log,
     lang,
     caret,
     visible,
@@ -259,6 +264,7 @@ wire_fields!(Inspector {
     computed,
     console,
     network,
+    network_collected,
     perf
 });
 wire_fields!(crate::storage::DownloadItem {
@@ -423,6 +429,9 @@ impl Update {
             && (panel.rows.len() > 320
                 || panel.console.len() > 320
                 || panel.network.len() > crate::tab::inspector::MAX_INSPECTOR_NET_ROWS
+                || panel.network.iter().any(|e| {
+                    e.method.len() > 96 || e.url.len() > 16384 || e.content_type.len() > 1024
+                })
                 || panel.perf.as_ref().is_some_and(|p| {
                     p.long_tasks.len() > ferrum_js::LONG_TASK_RING_CAP
                         || p.long_tasks.iter().any(|t| t.detail.len() > 512)
@@ -522,8 +531,15 @@ impl Output {
         if other.context.is_some() {
             self.context = other.context;
         }
-        if other.inspector.is_some() {
-            self.inspector = other.inspector;
+        if let Some(mut incoming) = other.inspector {
+            if !incoming.network_collected
+                && let Some(prev) = &mut self.inspector
+                && prev.network_collected
+            {
+                incoming.network = std::mem::take(&mut prev.network);
+                incoming.network_collected = true;
+            }
+            self.inspector = Some(incoming);
         }
         self.opened.extend(
             other

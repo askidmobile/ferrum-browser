@@ -51,6 +51,8 @@ pub(super) fn start(
         seed: Seed::default(),
         search_template: store.settings.search_template.clone(),
         user_activated: false,
+        net_epoch_id: 0,
+        net_clock_base_ms: 0,
     };
     let result = host::launch(pipe.clone(), http, store, init);
     if let Err(error) = result {

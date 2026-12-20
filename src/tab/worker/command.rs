@@ -21,7 +21,6 @@ pub(in crate::tab) enum Command {
     Console(String),
     ClearConsole,
     ClearNetLog,
-    SetPreserveNetLog(bool),
     ClearPerfLog,
     KeyUp(Key, String, u32, Modifiers),
     KeyDown(Key, String, u32, Modifiers, bool),
@@ -68,7 +67,6 @@ impl Command {
             Self::Console(code) => tab.eval_console_repl(&code),
             Self::ClearConsole => tab.clear_console(),
             Self::ClearNetLog => tab.clear_net_log(),
-            Self::SetPreserveNetLog(preserve) => tab.set_preserve_net_log(preserve),
             Self::ClearPerfLog => tab.clear_perf_log(),
             Self::KeyUp(key, code, n, m) => tab.handle_key_up(key, &code, n, m),
             Self::KeyDown(key, code, n, m, repeat) => {
@@ -87,5 +85,5 @@ ferrum_platform::wire_enum!(Command{
     11=>ResetFind,12=>Inspect(version,node),13=>Reflow(restore,x,y),
     14=>MouseDown(vp,b,x,y,m),15=>MouseUp(vp,b,x,y,m,menu),16=>Console(code),
     17=>KeyUp(k,code,n,m),18=>KeyDown(k,code,n,m,repeat),19=>Char(c),20=>ClearConsole,
-    21=>ClearNetLog,22=>SetPreserveNetLog(preserve),23=>ClearPerfLog
+    21=>ClearNetLog,22=>ClearPerfLog
 });
