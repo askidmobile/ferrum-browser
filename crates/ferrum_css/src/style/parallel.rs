@@ -337,6 +337,13 @@ impl<'a> Pass<'a> {
     }
 }
 
+pub(super) fn available_lanes(doc: &Document, busy: Option<fn() -> bool>) -> usize {
+    if !(MIN_DIRTY..=MAX_ARENA).contains(&doc.nodes.len()) || busy.is_some_and(|probe| probe()) {
+        return 1;
+    }
+    lanes()
+}
+
 pub(super) fn lanes() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -439,9 +446,28 @@ mod tests {
     #[test]
     fn small_or_single_lane_passes_stay_serial() {
         let (doc, _) = catalog(10);
+        assert_eq!(available_lanes(&doc, Some(|| panic!("small document"))), 1);
         assert!(Partition::plan(&doc, doc.document_element().unwrap(), None, 4).is_none());
         let (doc, _) = catalog(160);
+        assert_eq!(available_lanes(&doc, Some(|| true)), 1);
+        assert_eq!(available_lanes(&doc, Some(|| false)), lanes());
         assert!(Partition::plan(&doc, doc.document_element().unwrap(), None, 1).is_none());
+    }
+
+    #[test]
+    fn switching_parallelism_keeps_the_cached_cascade_valid() {
+        let (mut doc, sheet) = catalog(160);
+        let feed = doc.get_element_by_id("feed").unwrap();
+        let mut cache = StyleCache::default();
+        let state = InteractionState::default();
+        cache.set_cpu_pressure_probe(|| true);
+        compare(&doc, &sheet, &state, &mut cache);
+        doc.set_attribute(feed, "class", "alt");
+        cache.set_cpu_pressure_probe(|| false);
+        compare(&doc, &sheet, &state, &mut cache);
+        doc.set_attribute(feed, "class", "");
+        cache.set_cpu_pressure_probe(|| true);
+        compare(&doc, &sheet, &state, &mut cache);
     }
 
     #[test]
