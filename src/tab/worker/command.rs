@@ -26,6 +26,7 @@ pub(in crate::tab) enum Command {
     KeyDown(Key, String, u32, Modifiers, bool),
     Char(char),
     PopupClosed(u64, u64),
+    PopupRenamed(u64, u64, String),
     OpenerClosed(u32, u64, u64),
     DeliverPopupMessage(ferrum_js::PopupSource, Vec<u8>, String, String),
 }
@@ -81,6 +82,9 @@ impl Command {
             Self::PopupClosed(expected_gen, popup_id) => {
                 tab.notify_popup_closed(expected_gen, popup_id);
             }
+            Self::PopupRenamed(expected_gen, popup_id, new_name) => {
+                tab.notify_popup_renamed(expected_gen, popup_id, &new_name);
+            }
             Self::OpenerClosed(tab_id, nav_gen, popup_id) => {
                 tab.notify_opener_closed(tab_id, nav_gen, popup_id);
             }
@@ -99,5 +103,6 @@ ferrum_platform::wire_enum!(Command{
     17=>KeyUp(k,code,n,m),18=>KeyDown(k,code,n,m,repeat),19=>Char(c),20=>ClearConsole,
     21=>ClearNetLog,22=>ClearPerfLog,23=>PopupClosed(expected_gen,id),
     24=>DeliverPopupMessage(source,payload,source_origin,target_origin),
-    25=>OpenerClosed(tab_id,nav_gen,popup_id)
+    25=>OpenerClosed(tab_id,nav_gen,popup_id),
+    26=>PopupRenamed(expected_gen,id,name)
 });

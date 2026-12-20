@@ -550,10 +550,15 @@ impl BrowserApp {
                                 || t.opener
                                     .is_some_and(|(oid, ogen, _)| Some((oid, ogen)) == opener_parent))))
             }) {
-                if let Some(pid) = request.popup_id
-                    && self.tabs[idx].opener.is_none()
-                {
-                    self.tabs[idx].opener = Some((opener_key.0, opener_key.1, pid));
+                if let Some(pid) = request.popup_id {
+                    let key = (opener_key.0, opener_key.1, pid);
+                    if self.tabs[idx].opener.is_none() {
+                        self.tabs[idx].opener = Some(key);
+                    } else if !self.tabs[idx].matches_popup_key(key)
+                        && self.tabs[idx].popup_aliases.len() < 32
+                    {
+                        self.tabs[idx].popup_aliases.push(key);
+                    }
                 }
                 let http_req = request.into_http_request();
                 self.tabs[idx].send_request(http_req, true, &mut self.storage);
@@ -625,6 +630,31 @@ impl BrowserApp {
         self.needs_redraw = true;
     }
 
+    pub(crate) fn sync_popup_window_names(&mut self) {
+        let mut notifications: Vec<(u32, u64, u64, String)> = Vec::new();
+        for tab in &mut self.tabs {
+            let cur_name = tab.current_window_name();
+            if cur_name != tab.last_reported_window_name {
+                tab.last_reported_window_name = cur_name.clone();
+                let new_name = cur_name.unwrap_or_default();
+                for (oid, ogen, pid) in
+                    tab.opener.into_iter().chain(tab.popup_aliases.iter().copied())
+                {
+                    notifications.push((oid, ogen, pid, new_name.clone()));
+                }
+            }
+        }
+        for (oid, ogen, pid, new_name) in notifications {
+            if let Some(opener) = self
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == oid && t.nav_generation == ogen)
+            {
+                opener.notify_popup_renamed(ogen, pid, &new_name);
+            }
+        }
+    }
+
     pub(crate) fn apply_popup_op(
         &mut self,
         opener_tab_id: u32,
@@ -636,7 +666,7 @@ impl BrowserApp {
                 if let Some(tab) = self
                     .tabs
                     .iter_mut()
-                    .find(|t| t.opener == Some((opener_tab_id, opener_nav_gen, popup_id)))
+                    .find(|t| t.matches_popup_key((opener_tab_id, opener_nav_gen, popup_id)))
                 {
                     let mut req = ferrum_net::HttpRequest::get(url);
                     req.initiator_url = initiator_url;
@@ -650,7 +680,7 @@ impl BrowserApp {
                 if let Some(idx) = self
                     .tabs
                     .iter()
-                    .position(|t| t.opener == Some((opener_tab_id, opener_nav_gen, popup_id)))
+                    .position(|t| t.matches_popup_key((opener_tab_id, opener_nav_gen, popup_id)))
                 {
                     self.close_tab(idx);
                 }
@@ -659,7 +689,7 @@ impl BrowserApp {
                 if let Some(idx) = self
                     .tabs
                     .iter()
-                    .position(|t| t.opener == Some((opener_tab_id, opener_nav_gen, popup_id)))
+                    .position(|t| t.matches_popup_key((opener_tab_id, opener_nav_gen, popup_id)))
                 {
                     self.active_tab = idx;
                     self.refresh_after_tab_switch();
@@ -671,7 +701,7 @@ impl BrowserApp {
                 if let Some(tab) = self
                     .tabs
                     .iter_mut()
-                    .find(|t| t.opener == Some((opener_tab_id, opener_nav_gen, popup_id)))
+                    .find(|t| t.matches_popup_key((opener_tab_id, opener_nav_gen, popup_id)))
                 {
                     tab.deliver_popup_message(
                         ferrum_js::PopupSource::Opener(opener_tab_id, opener_nav_gen, popup_id),
@@ -691,7 +721,7 @@ impl BrowserApp {
             ) => {
                 let authorized = self.tabs.iter().any(|t| {
                     t.id == opener_tab_id
-                        && t.opener == Some((target_tab_id, target_nav_gen, popup_id))
+                        && t.matches_popup_key((target_tab_id, target_nav_gen, popup_id))
                 });
                 if authorized
                     && let Some(target_tab) = self
@@ -766,6 +796,8 @@ impl BrowserApp {
         }
         if self.tabs.len() <= 1 {
             self.tabs[0].opener = None;
+            self.tabs[0].popup_aliases.clear();
+            self.tabs[0].named_opener = None;
             let home = self.storage.settings.home();
             self.tabs[0].navigate(home, true, &mut self.storage);
             self.refresh_after_tab_switch();
@@ -773,15 +805,19 @@ impl BrowserApp {
             return;
         }
         let mut removed = self.tabs.remove(index);
-        if let Some((opener_tab_id, opener_nav_gen, popup_id)) = removed.opener
-            && let Some(opener) = self
+        for (opener_tab_id, opener_nav_gen, popup_id) in
+            removed.opener.into_iter().chain(removed.popup_aliases.iter().copied())
+        {
+            if let Some(opener) = self
                 .tabs
                 .iter_mut()
                 .find(|t| t.id == opener_tab_id && t.nav_generation == opener_nav_gen)
-        {
-            opener.notify_popup_closed(opener_nav_gen, popup_id);
+            {
+                opener.notify_popup_closed(opener_nav_gen, popup_id);
+            }
         }
         for tab in &mut self.tabs {
+            tab.popup_aliases.retain(|&(oid, _, _)| oid != removed.id);
             if let Some((opener_tab_id, opener_nav_gen, popup_id)) = tab.opener
                 && opener_tab_id == removed.id
             {
@@ -1185,6 +1221,7 @@ impl BrowserApp {
             }
         }
 
+        self.sync_popup_window_names();
         self.check_panel();
         if preferences && !self.is_fullscreen() && self.context_menu.is_none() {
             self.open_menu(crate::ui::MenuPage::Preferences, Some(1));
@@ -1195,6 +1232,7 @@ impl BrowserApp {
         for ((opener_id, opener_nav_gen), op) in popup_ops {
             self.apply_popup_op(opener_id, opener_nav_gen, op);
         }
+        self.sync_popup_window_names();
         let (x, y) = self.mouse_pos;
         if self.has_console_edge_autoscroll() {
             self.sync_console_view();
@@ -1495,6 +1533,7 @@ impl BrowserApp {
                 let vp = self.chrome_layout.webpage_viewport;
                 let inside_vp = vp.contains(x, y) && !self.is_point_in_floating_ui(x, y);
                 if inside_vp || had_page_press || self.tabs[self.active_tab].is_capturing_pointer() {
+                    self.sync_popup_window_names();
                     let menu = if inside_vp {
                         self.release_page_menu(button, x, y)
                     } else {

@@ -1624,6 +1624,22 @@ impl JsRuntime {
             self.set_hidden(win, "@@opened_closed", JsVal::Bool(true));
         }
         self.named_popups.retain(|_, id| *id != popup_id);
+        self.popup_realms.remove(&popup_id);
+    }
+
+    /// Synchronizes `named_popups` when an opened popup changes its live `window.name`.
+    pub fn mark_popup_renamed(&mut self, popup_id: u64, new_name: &str) {
+        self.named_popups.retain(|_, id| *id != popup_id);
+        if !new_name.is_empty()
+            && let Some(&win) = self.popup_handles.get(&popup_id)
+            && self.heap.get(win.0).is_some_and(|o| o.alive)
+            && !matches!(
+                self.get_hidden(win, "@@opened_closed"),
+                Some(JsVal::Bool(true))
+            )
+        {
+            self.named_popups.insert(new_name.to_owned(), popup_id);
+        }
     }
 
     /// Marks the opener reply proxy for `(opener_tab_id, opener_nav_gen, popup_id)`

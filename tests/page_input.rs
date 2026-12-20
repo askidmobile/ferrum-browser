@@ -5827,3 +5827,160 @@ fn anchor_target_reuses_existing_named_popup_and_tracks_window_name_updates() {
 
     drop(task);
 }
+
+#[test]
+fn sibling_popup_alias_handle_and_script_open_after_window_name_change() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(24, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/host" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="open-a" style="display:block;width:200px;height:30px"
+                          onclick="window.__wa = window.open('/pop-a', 'winA')">A</button>
+                  <button id="open-b" style="display:block;width:200px;height:30px"
+                          onclick="window.__wb = window.open('/pop-b', 'winB')">B</button>
+                  <button id="open-preview" style="display:block;width:200px;height:30px"
+                          onclick="window.__wp = window.open('/p-first', 'preview')">P1</button>
+                  <button id="open-preview-2" style="display:block;width:200px;height:30px"
+                          onclick="window.__wp2 = window.open('/p-second', 'preview')">P2</button>
+                  <button id="open-renamed" style="display:block;width:200px;height:30px"
+                          onclick="window.__wp3 = window.open('/p-third', 'renamed')">P3</button>
+                </body>"#,
+            ),
+            "/pop-a" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="reuse-b" style="display:block;width:200px;height:30px"
+                          onclick="window.__aliasB = window.open('/pop-b-2', 'winB')">ReuseB</button>
+                  <script>
+                    window.__replies = [];
+                    window.addEventListener('message', (e) => { window.__replies.push(e.data); });
+                  </script>
+                </body>"#,
+            ),
+            "/pop-b" | "/pop-b-2" | "/pop-b-3" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!(
+                    r#"<!doctype html><body><script>
+                      window.__msgs = [];
+                      window.addEventListener('message', (e) => {{
+                        window.__msgs.push(e.data);
+                        if (e.source) e.source.postMessage('ack:' + e.data, '*');
+                      }});
+                    </script>{path}</body>"#
+                ),
+            ),
+            "/p-first" | "/p-second" | "/p-third" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!("<!doctype html><body><script>window.__n = window.name;</script>{path}</body>"),
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/host"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Host opens sibling popups `winA` (tab 1) and `winB` (tab 2).
+    click_at(&mut p, 50.0, 15.0);
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 45.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[1].url.path, "/pop-a");
+    assert_eq!(p.app.tabs[2].url.path, "/pop-b");
+
+    // 2. `winA` calls `window.open('/pop-b-2', 'winB')`: must reuse tab 2 AND bind alias handle!
+    p.app.active_tab = 1;
+    click_at(&mut p, 50.0, 15.0);
+    assert_eq!(p.app.tabs.len(), 3, "sibling window.open('winB') must reuse tab 2");
+    assert_eq!(p.app.tabs[2].url.path, "/pop-b-2");
+
+    // Alias handle controls tab 2: postMessage + reply, navigate, and close.
+    p.app.active_tab = 1;
+    p.eval("window.__aliasB.postMessage('from-A', '*');");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.eval("window.__replies.join(',')"), "ack:from-A");
+    p.eval("window.__aliasB.location.href = '/pop-b-3';");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[2].url.path, "/pop-b-3");
+    p.eval("window.__aliasB.close();");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 2, "alias handle close() must close reused tab 2");
+    assert_eq!(p.eval("String(window.__aliasB.closed)"), "true");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(window.__wb.closed)"), "true", "original opener handle must also see closed=true");
+
+    // 3. Script `window.open` after popup changes `window.name` from `'preview'` to `'renamed'`.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 75.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.path, "/p-first");
+    assert_eq!(p.eval("window.__n"), "preview");
+    p.eval("window.name = 'renamed';");
+    for _ in 0..6 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Opening `'preview'` again must create a new tab (tab 3) instead of navigating renamed tab 2.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 105.0);
+    assert_eq!(p.app.tabs.len(), 4, "window.open('preview') must open a new tab after rename");
+    assert_eq!(p.app.tabs[2].url.path, "/p-first");
+    assert_eq!(p.app.tabs[3].url.path, "/p-second");
+
+    // Opening `'renamed'` reuses tab 2 and returns the original handle.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 135.0);
+    assert_eq!(p.app.tabs.len(), 4, "window.open('renamed') must reuse renamed tab 2");
+    assert_eq!(p.app.tabs[2].url.path, "/p-third");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(window.__wp3 === window.__wp)"), "true");
+
+    drop(task);
+}

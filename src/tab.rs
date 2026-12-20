@@ -1004,12 +1004,17 @@ pub struct Tab {
     /// `(opener_tab_id, opener_nav_gen, popup_id)` when this tab was opened by
     /// script via `window.open()` without `noopener`.
     pub(crate) opener: Option<(u32, u64, u64)>,
+    /// Additional `(caller_tab_id, caller_nav_gen, popup_id)` handle aliases
+    /// bound when another tab reuses this browsing context via a named `window.open()`.
+    pub(crate) popup_aliases: Vec<(u32, u64, u64)>,
     /// `(opener_tab_id, opener_nav_gen)` for auxiliary tabs opened with a target
     /// browsing-context name (including `<a target="name">` without `noopener`),
     /// used to resolve subsequent named target navigations.
     pub(crate) named_opener: Option<(u32, u64)>,
     /// Browsing-context name (`window.name`) for this top-level tab.
     pub(crate) window_name: Option<String>,
+    /// Last `window.name` synchronized back to opener/alias `named_popups` tables.
+    pub(crate) last_reported_window_name: Option<String>,
     /// Inherited sandbox restrictions active on this tab or host-managed iframe.
     pub(crate) popup_sandbox: Option<ferrum_js::PopupSandbox>,
     pending_open_tabs: VecDeque<(ferrum_js::OpenTabRequest, bool)>,
@@ -1061,11 +1066,16 @@ impl Tab {
 
     pub(super) fn apply_popup_init(&mut self, popup: TabPopupInit) {
         self.opener = popup.opener;
+        self.last_reported_window_name = popup.window_name.clone();
         self.window_name = popup.window_name;
         self.popup_sandbox = popup.sandbox;
         if let Some(sb) = popup.sandbox {
             self.js_enabled &= sb.allow_scripts;
         }
+    }
+
+    pub(crate) fn matches_popup_key(&self, key: (u32, u64, u64)) -> bool {
+        self.opener == Some(key) || self.popup_aliases.contains(&key)
     }
 
     /// Returns the live top-level browsing-context name (`window.name`), reading
@@ -1230,8 +1240,10 @@ impl Tab {
             smooth_scroll: SmoothWheelAnimator::default(),
             net_waker: None,
             opener: None,
+            popup_aliases: Vec::new(),
             named_opener: None,
             window_name: None,
+            last_reported_window_name: None,
             popup_sandbox: None,
             pending_open_tabs: VecDeque::new(),
             pending_popup_ops: VecDeque::new(),
@@ -1389,6 +1401,36 @@ impl Tab {
         }
         if self.nav_generation == expected_nav_gen {
             self.mark_popup_closed_recursive(popup_id);
+        }
+    }
+
+    fn mark_popup_renamed_recursive(&mut self, popup_id: u64, new_name: &str) {
+        if let Some(js) = &mut self.js {
+            js.mark_popup_renamed(popup_id, new_name);
+        }
+        for child in self.frames.child_tabs_mut() {
+            if !child.frames.is_visual_mirror {
+                child.mark_popup_renamed_recursive(popup_id, new_name);
+            }
+        }
+    }
+
+    pub(crate) fn notify_popup_renamed(
+        &mut self,
+        expected_nav_gen: u64,
+        popup_id: u64,
+        new_name: &str,
+    ) {
+        if let Some(worker) = &self.worker {
+            worker.post(worker::Command::PopupRenamed(
+                expected_nav_gen,
+                popup_id,
+                new_name.to_owned(),
+            ));
+            return;
+        }
+        if self.nav_generation == expected_nav_gen {
+            self.mark_popup_renamed_recursive(popup_id, new_name);
         }
     }
 
