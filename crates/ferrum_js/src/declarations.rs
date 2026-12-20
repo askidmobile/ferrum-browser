@@ -116,6 +116,9 @@ const RESOLVED: &[&str] = &[
     "vertical-align",
     "text-overflow",
     "text-transform",
+    "text-wrap",
+    "text-wrap-mode",
+    "text-wrap-style",
     "top",
     "transform",
     "transition-behavior",
@@ -419,6 +422,9 @@ fn is_layout_independent_computed_prop(k: &str) -> bool {
             | "direction"
             | "unicode-bidi"
             | "white-space"
+            | "text-wrap"
+            | "text-wrap-mode"
+            | "text-wrap-style"
             | "text-align"
             | "text-transform"
             | "text-overflow"
@@ -604,6 +610,14 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "position" => keyword(s.position),
         "float" => keyword(s.float),
         "white-space" => keyword(s.white_space),
+        "text-wrap-mode" => if s.white_space.allows_wrap() { "wrap" } else { "nowrap" }.into(),
+        "text-wrap-style" => if s.text_wrap_balance { "balance" } else { "auto" }.into(),
+        "text-wrap" => match (s.white_space.allows_wrap(), s.text_wrap_balance) {
+            (true, false) => "wrap",
+            (true, true) => "balance",
+            (false, false) => "nowrap",
+            (false, true) => "nowrap balance",
+        }.into(),
         "visibility" => if s.visibility_hidden {
             "hidden"
         } else {

@@ -667,6 +667,7 @@ fn is_paint_only_change_inner(
         && old.unicode_bidi == new.unicode_bidi
         && old.text_transform == new.text_transform
         && old.white_space == new.white_space
+        && old.text_wrap_balance == new.text_wrap_balance
         && old.container_type == new.container_type
         && old.container_name == new.container_name
         && old.flex_direction == new.flex_direction
@@ -6913,6 +6914,73 @@ fn layout_inline_atoms(
     )
 }
 
+/// Pick the narrowest wrap limit which still fits the original number of
+/// lines. Only the break opportunities change, not the formatting box used
+/// for alignment or positioning. Avoid additional shaping and layout passes.
+fn balanced_wrap_limit(atoms: &[InlineAtom], available: f32) -> f32 {
+    if atoms.len() > 1024 || available <= 0.0 {
+        return available;
+    }
+    let mut runs = Vec::with_capacity(atoms.len());
+    let mut space = 0.0f32;
+    for atom in atoms {
+        let width = match atom {
+            InlineAtom::Word { text, width, leading_space, style, .. }
+                if style.white_space == WhiteSpace::Normal => {
+                    if text.is_empty() {
+                        space = space.max(leading_space + width);
+                        continue;
+                    }
+                    space = space.max(*leading_space);
+                    *width
+                }
+            InlineAtom::AtomicBox { node, outer_ws: WhiteSpace::Normal } => {
+                node.dims.margin_box().width
+            }
+            InlineAtom::Anchor(_) => continue,
+            // A forced break or a no-wrap span needs independent segments.
+            _ => return available,
+        };
+        if width < 0.0 || width > available {
+            return available;
+        }
+        runs.push((space, width));
+        space = 0.0;
+    }
+    let count = |limit: f32| {
+        let mut lines = 1;
+        let mut used = 0.0;
+        for (i, &(gap, width)) in runs.iter().enumerate() {
+            let next = used + (if i == 0 { 0.0 } else { gap }) + width;
+            if i > 0 && next > limit + 0.5 {
+                lines += 1;
+                used = width;
+            } else {
+                used = next;
+            }
+        }
+        lines
+    };
+    let lines = count(available);
+    if !(2..=6).contains(&lines) {
+        return available;
+    }
+    let mut min = runs.iter().map(|&(_, w)| w).fold(0.0, f32::max);
+    let mut max = available;
+    for _ in 0..20 {
+        if max - min < 0.05 {
+            break;
+        }
+        let mid = (min + max) * 0.5;
+        if count(mid) > lines {
+            min = mid;
+        } else {
+            max = mid;
+        }
+    }
+    max
+}
+
 #[allow(clippy::too_many_arguments)]
 fn layout_inline_atoms_ex(
     ctx: &mut LayoutSession<'_, '_>,
@@ -7053,6 +7121,16 @@ fn layout_inline_atoms_ex(
     let first_line_chain: &[InheritedTypoPseudo] = typo.map_or(&[], |t| &t.first_line);
     let first_letter_chain: &[InheritedTypoPseudo] = typo.map_or(&[], |t| &t.first_letter);
     let mut applied_first_letter = false;
+
+    let wrap_limit = if parent.style.text_wrap_balance
+        && parent.style.white_space == WhiteSpace::Normal
+        && floats.is_empty() && columns.is_none()
+        && first_line_chain.is_empty() && first_letter_chain.is_empty()
+    {
+        balanced_wrap_limit(&atoms, avail_w)
+    } else {
+        f32::INFINITY
+    };
 
     let mut area = float_band(&floats, start_y, 1.);
     let mut lines = Vec::new();
@@ -7224,7 +7302,7 @@ fn layout_inline_atoms_ex(
                     pending_space.max(eff_lead)
                 };
                 let mut fl_applied = false;
-                if !no_break_before && !cur_line.is_empty() && pen_x + sp + eff_w > area.2 + 0.5 {
+                if !no_break_before && !cur_line.is_empty() && pen_x + sp + eff_w > area.2.min(wrap_limit) + 0.5 {
                     finish_line(
                         &floats,
                         &mut lines,
@@ -7562,7 +7640,7 @@ fn layout_inline_atoms_ex(
                 });
                 let no_break_before =
                     !pending_space_wrappable && no_soft_wrap(outer_ws) && prev_is_nowrap;
-                if !no_break_before && !cur_line.is_empty() && pen_x + sp + mb.width > area.2 + 0.5 {
+                if !no_break_before && !cur_line.is_empty() && pen_x + sp + mb.width > area.2.min(wrap_limit) + 0.5 {
                     finish_line(
                         &floats,
                         &mut lines,
@@ -10057,6 +10135,34 @@ mod overlay_and_scroll_tests {
             2,
             "expected uppercase 'IXED' tails for #p2 and #p3, got {texts:?}"
         );
+    }
+
+    #[test]
+    fn balanced_inline_rows_preserve_line_count_and_alignment() {
+        let cells = |name: &str| (1..=6)
+            .map(|i| format!(r#"<i id="{name}{i}"></i>"#))
+            .collect::<String>();
+        let html = format!(
+            r#"<main><div id="a">{}</div><div id="b">{}</div><div id="c">{}</div></main>"#,
+            cells("a"), cells("b"), cells("c")
+        );
+        let (doc, tree) = layout_for(
+            &html,
+            "body{margin:0}main{text-wrap:balance}div{width:168px;text-align:center}
+             i{display:inline-block;width:40px;height:15px}
+             #a{text-wrap:wrap}#c{text-wrap-mode:nowrap}",
+            400.0, 400.0,
+        );
+        let rect = |id| tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("a1").y, rect("a4").y);
+        assert!(rect("a5").y > rect("a4").y);
+        assert_eq!(rect("b1").y, rect("b3").y);
+        assert!(rect("b4").y > rect("b3").y);
+        assert_eq!(rect("b4").y, rect("b6").y);
+        assert_eq!(rect("a").height, rect("b").height);
+        assert_eq!(rect("b1").x - rect("b").x, 24.);
+        assert_eq!(rect("b4").x, rect("b1").x);
+        assert_eq!(rect("c6").y, rect("c1").y);
     }
 
     #[test]

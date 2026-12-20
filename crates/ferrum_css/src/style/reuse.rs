@@ -865,6 +865,7 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.line_through != new.line_through
         || old.text_transform != new.text_transform
         || old.white_space != new.white_space
+        || old.text_wrap_balance != new.text_wrap_balance
         || old.list_style_type != new.list_style_type
         || old.border_collapse != new.border_collapse
         || old.border_spacing != new.border_spacing

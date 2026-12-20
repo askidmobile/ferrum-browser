@@ -56,6 +56,24 @@ fn css_color_supports_matches_computed_styles_and_keeps_valid_fallbacks() {
 }
 
 #[test]
+fn text_wrap_balance_validates_modes_and_persists_across_inheritance() {
+    let mut rt = make_rt(r#"<!doctype html>
+        <style>body { text-wrap: balance } #off { text-wrap-mode:nowrap }
+        #plain { text-wrap: wrap } #balanced { text-wrap:unknown }</style>
+        <body><div id="balanced"></div><div id="off"></div><div id="plain"></div>"#);
+    let result = eval_str(&mut rt, r#"
+        const wrap = id => getComputedStyle(document.getElementById(id));
+        [
+          CSS.supports('text-wrap','balance'), CSS.supports('text-wrap','unknown'),
+          CSS.supports('text-wrap-mode','balance'), CSS.supports('text-wrap','wrap nowrap'),
+          wrap('balanced').textWrap,wrap('off').textWrapMode,
+          wrap('off').textWrapStyle,wrap('plain').textWrapStyle
+        ].join('|')
+    "#);
+    assert_eq!(result, "true|false|false|false|balance|nowrap|balance|auto");
+}
+
+#[test]
 fn cssom_shorthand_expansion_serialization_priority_and_removal() {
     let mut rt = make_rt("<!doctype html><body><div id='box'></div></body>");
     let res = eval_str(

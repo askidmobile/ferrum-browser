@@ -256,6 +256,21 @@ pub enum WhiteSpace {
     PreWrap,
 }
 
+impl WhiteSpace {
+    pub fn allows_wrap(self) -> bool {
+        matches!(self, Self::Normal | Self::PreWrap)
+    }
+
+    fn with_wrap(self, wrap: bool) -> Self {
+        match (matches!(self, Self::Pre | Self::PreWrap), wrap) {
+            (true, true) => Self::PreWrap,
+            (true, false) => Self::Pre,
+            (false, true) => Self::Normal,
+            (false, false) => Self::Nowrap,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlexDirection {
     Row,
@@ -770,6 +785,7 @@ pub struct StyleData {
     pub line_through: bool,
     pub text_transform: TextTransform,
     pub white_space: WhiteSpace,
+    pub text_wrap_balance: bool,
 
     pub container_type: crate::ContainerType,
     pub container_name: String,
@@ -965,6 +981,7 @@ impl Default for StyleData {
             line_through: false,
             text_transform: TextTransform::None,
             white_space: WhiteSpace::Normal,
+            text_wrap_balance: false,
 
             container_type: crate::ContainerType::Normal,
             container_name: String::new(),
@@ -1311,6 +1328,7 @@ impl ComputedStyle {
             line_through: parent.line_through,
             text_transform: parent.text_transform,
             white_space: parent.white_space,
+            text_wrap_balance: parent.text_wrap_balance,
             list_style_type: parent.list_style_type,
             border_collapse: parent.border_collapse,
             border_spacing: parent.border_spacing,
@@ -4544,16 +4562,15 @@ fn apply_declaration(
                 st.own_text_props |= text_prop_bits::TEXT_TRANSFORM;
             }
         }
-        "text-wrap" | "text-wrap-mode" => {
-            // Changing wrap mode leaves the space-collapsing mode intact.
-            let preserve = matches!(st.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
-            st.white_space = match (val.to_ascii_lowercase().as_str(), preserve) {
-                ("nowrap", true) => WhiteSpace::Pre,
-                ("nowrap", false) => WhiteSpace::Nowrap,
-                ("wrap", true) => WhiteSpace::PreWrap,
-                ("wrap", false) => WhiteSpace::Normal,
-                _ => st.white_space,
-            };
+        "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
+            if let Some((wrap, balance)) = crate::validate::text_wrap(prop, val) {
+                if prop != "text-wrap-style" {
+                    st.white_space = st.white_space.with_wrap(wrap);
+                }
+                if prop != "text-wrap-mode" {
+                    st.text_wrap_balance = balance;
+                }
+            }
         }
         "white-space" => {
             st.white_space = match val.to_ascii_lowercase().as_str() {

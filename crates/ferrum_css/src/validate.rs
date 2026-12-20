@@ -1366,6 +1366,25 @@ fn validate_flex_shorthand(val: &str) -> Option<String> {
     Some(format!("{g} {s} {b}"))
 }
 
+/// The shorthand resets both longhands, unlike white-space which changes
+/// only the mode. Defer variable substitution to the cascade as usual.
+pub(crate) fn text_wrap(prop: &str, val: &str) -> Option<(bool, bool)> {
+    let mut mode = None;
+    let mut style = None;
+    for word in val.split_ascii_whitespace() {
+        match word.to_ascii_lowercase().as_str() {
+            s @ ("nowrap" | "wrap") if mode.is_none() && prop != "text-wrap-style" => {
+                mode = Some(s == "wrap");
+            }
+            s @ ("auto" | "balance") if style.is_none() && prop != "text-wrap-mode" => {
+                style = Some(s == "balance");
+            }
+            _ => return None,
+        }
+    }
+    (mode.is_some() || style.is_some()).then_some((mode.unwrap_or(true), style.unwrap_or(false)))
+}
+
 /// Validates and canonicalizes a single CSS declaration value.
 /// Returns `Some(canonical)` if valid, `None` if syntactically invalid for `property`.
 pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String> {
@@ -1392,6 +1411,9 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
         // `all` ONLY accepts CSS-wide keywords (`initial`, `inherit`, `unset`, `revert`, `revert-layer`)
         // or `var(--...)`/`env(...)`, both handled above. Any other value is invalid!
         "all" => None,
+        "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
+            text_wrap(property, val).map(|_| val.to_ascii_lowercase())
+        }
         "accent-color" if val.eq_ignore_ascii_case("auto") => Some("auto".to_owned()),
         "color" | "background-color" | "accent-color" | "outline-color"
         | "border-top-color" | "border-right-color" | "border-bottom-color"
@@ -2046,6 +2068,7 @@ pub fn is_supported_css_property(prop: &str) -> bool {
             | "text-transform"
             | "text-wrap"
             | "text-wrap-mode"
+            | "text-wrap-style"
             | "white-space"
             | "vertical-align"
             | "list-style"
