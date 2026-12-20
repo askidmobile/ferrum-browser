@@ -22,6 +22,40 @@ fn eval_str(rt: &mut JsRuntime, script: &str) -> String {
 }
 
 #[test]
+fn css_color_supports_matches_computed_styles_and_keeps_valid_fallbacks() {
+    let mut rt = make_rt(
+        r#"<!doctype html>
+        <style>
+          body { color: rgb(1,2,3); --hue:120; }
+          #mix { color:red; color:color-mix(in srgb,red,blue); }
+          #bad { color:blue; color:oklch(.5 .2 bogus); }
+          @supports (color:oklch(0.5 0.2 120)) {
+            #lch { color:oklch(50% .2 var(--hue)); }
+          }
+          @supports not (color:color-mix(in xyz,red,blue)) {
+            #fallback { color:lime; }
+          }
+        </style>
+        <body><div id="mix"></div><div id="lch"></div><div id="bad"></div><div id="fallback"></div>"#,
+    );
+    let result = eval_str(&mut rt, r#"
+        const computed = id => getComputedStyle(document.getElementById(id)).color;
+        const style = document.createElement('div').style;
+        style.color = 'red';
+        style.color = 'color-mix(in srgb, blue 0%, white 0%)';
+        [
+          CSS.supports('color','color-mix(in srgb,red,blue)'),
+          CSS.supports('(color: oklch(0.5 0.2 120))'),
+          CSS.supports('color','oklch(.5 .2 120px)'),
+          CSS.supports('background-color','color-mix(in xyz,red,blue)'),
+          CSS.supports('border-color','color-mix(in srgb,red,blue) #333'),
+          computed('mix'), computed('lch'), computed('bad'), computed('fallback'), style.color
+        ].join('|')
+    "#);
+    assert_eq!(result, "true|true|false|false|true|rgb(128, 0, 128)|rgb(87, 112, 0)|rgb(0, 0, 255)|rgb(0, 255, 0)|red");
+}
+
+#[test]
 fn cssom_shorthand_expansion_serialization_priority_and_removal() {
     let mut rt = make_rt("<!doctype html><body><div id='box'></div></body>");
     let res = eval_str(

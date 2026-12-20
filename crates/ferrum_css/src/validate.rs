@@ -436,7 +436,7 @@ fn is_math_fn(tok: &str) -> bool {
         && has_balanced_delimiters(tok)
 }
 
-fn is_valid_number(tok: &str) -> Option<f64> {
+pub(crate) fn is_valid_number(tok: &str) -> Option<f64> {
     let bytes = tok.as_bytes();
     if bytes.is_empty() {
         return None;
@@ -1392,6 +1392,18 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
         // `all` ONLY accepts CSS-wide keywords (`initial`, `inherit`, `unset`, `revert`, `revert-layer`)
         // or `var(--...)`/`env(...)`, both handled above. Any other value is invalid!
         "all" => None,
+        "accent-color" if val.eq_ignore_ascii_case("auto") => Some("auto".to_owned()),
+        "color" | "background-color" | "accent-color" | "outline-color"
+        | "border-top-color" | "border-right-color" | "border-bottom-color"
+        | "border-left-color" | "border-inline-start-color" | "border-inline-end-color" => {
+            crate::values::parse_color(val, crate::CssColor::BLACK).map(|_| val.to_owned())
+        }
+        "border-color" => {
+            let tokens = crate::values::split_top_level_spaces(val);
+            ((1..=4).contains(&tokens.len()) && tokens.iter().all(|c| {
+                crate::values::parse_color(c, crate::CssColor::BLACK).is_some()
+            })).then(|| val.to_owned())
+        }
         "direction" => {
             let low = val.to_ascii_lowercase();
             matches!(low.as_str(), "ltr" | "rtl").then_some(low)
