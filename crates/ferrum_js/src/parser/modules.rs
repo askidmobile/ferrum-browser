@@ -32,6 +32,7 @@ pub(crate) enum Phase {
 
 #[derive(Default)]
 pub(crate) struct Module {
+    pub origin: Option<Arc<ScriptOrigin>>,
     pub body: Vec<JsStmt>,
     pub requests: Vec<(String, ModuleType, Phase)>,
     pub imports: Vec<Import>,
@@ -387,9 +388,11 @@ impl Parser<'_> {
         Ok(m)
     }
 }
-pub(crate) fn parse(source: &str) -> Result<Module, String> {
+pub(crate) fn parse_with_url(source: &str, source_url: Option<&str>) -> Result<Module, String> {
     let mut parser = Parser {
-        source_arc: None,
+        origin: None,
+        source_url: source_url.map(str::to_owned),
+        pos_override: None,
         source,
         stream: TokenStream::new(source, true, false)?,
         depth: 0,
@@ -407,8 +410,9 @@ pub(crate) fn parse(source: &str) -> Result<Module, String> {
         max_ast_bytes: MAX_AST_BYTES,
         no_in: false,
     };
-    let result = parser.module().and_then(|m| {
+    let result = parser.module().and_then(|mut m| {
         parser.finish_cover()?;
+        m.origin = Some(parser.script_origin());
         Ok(m)
     });
     parser.finish_stream(result)

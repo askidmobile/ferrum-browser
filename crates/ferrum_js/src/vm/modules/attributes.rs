@@ -98,7 +98,8 @@ impl JsRuntime {
     ) -> Result<(Module, Option<JsVal>), JsVal> {
         let value = match self.modules.entries[id].options.kind {
             ModuleType::JavaScript => {
-                let program = parser::parse(text).map_err(|msg| {
+                let module_url = self.modules.entries[id].base.to_string();
+                let program = parser::parse_with_url(text, Some(&module_url)).map_err(|msg| {
                     self.throw_str(crate::parser::format_compile_error(&msg).into_owned())
                 })?;
                 return Ok((program, None));

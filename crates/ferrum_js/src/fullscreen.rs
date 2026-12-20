@@ -671,15 +671,49 @@ impl JsRuntime {
     }
 }
 
-pub(crate) fn activation(rt: &mut JsRuntime, nav: ObjId) {
-    let obj = rt.alloc_plain_obj();
-    rt.native_getter(obj, "hasBeenActive", "get hasBeenActive", |rt, _, _| {
+fn user_activation_brand(rt: &JsRuntime, this: &JsVal) -> bool {
+    let JsVal::Object(id) = *this else {
+        return false;
+    };
+    let Some(obj) = rt.heap.get(id.0) else {
+        return false;
+    };
+    rt.dom_interface_in_realm(obj.realm, "@nav.userActivation") == Some(id)
+}
+
+pub(crate) fn activation(rt: &mut JsRuntime, nav_proto: ObjId) {
+    let (_, ua_proto) = crate::channels::interface(
+        rt,
+        "UserActivation",
+        |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor")),
+        false,
+    );
+    rt.native_getter(ua_proto, "hasBeenActive", "get hasBeenActive", |rt, this, _| {
+        if !user_activation_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
         Ok(JsVal::Bool(rt.fullscreen.activated))
     });
-    rt.native_getter(obj, "isActive", "get isActive", |rt, _, _| {
+    rt.native_getter(ua_proto, "isActive", "get isActive", |rt, this, _| {
+        if !user_activation_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
         Ok(JsVal::Bool(rt.fullscreen.transient()))
     });
-    rt.set_prop_raw(nav, "userActivation", JsVal::Object(obj));
+    crate::web_apis::idl::finish(rt, "UserActivation", None, 0, "", "");
+    let obj = rt.alloc_obj(Some(ua_proto), crate::value::ObjectKind::Ordinary);
+    rt.dom_interfaces.insert("@nav.userActivation", obj);
+    let getter = rt.alloc_native_fn("get userActivation", |rt, this, _| {
+        let Some(recv_realm) = crate::web_apis::navigator_realm(rt, &this) else {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        };
+        match rt.dom_interface_in_realm(recv_realm, "@nav.userActivation") {
+            Some(id) => Ok(JsVal::Object(id)),
+            None => Err(rt.throw_str("TypeError: Illegal invocation")),
+        }
+    });
+    rt.heap[getter.0].constructible = false;
+    rt.heap[nav_proto.0].accessor("userActivation", getter, true, true);
 }
 
 fn exposed(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> ResultVal {

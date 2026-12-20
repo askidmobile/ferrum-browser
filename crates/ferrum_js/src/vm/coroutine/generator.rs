@@ -191,8 +191,15 @@ pub(in crate::vm) fn dynamic_with_target(
             all_trusted,
         )?;
     }
-    let ast = crate::parser::dynamic_function(&source, close, asynchronous, generator)
-        .map_err(|e| rt.throw_str(crate::parser::format_compile_error(&e).into_owned()))?;
+    let caller_origin = rt.current_eval_origin_url();
+    let ast = crate::parser::dynamic_function(
+        &source,
+        close,
+        asynchronous,
+        generator,
+        Some(caller_origin.as_str()),
+    )
+    .map_err(|e| rt.throw_str(crate::parser::format_compile_error(&e).into_owned()))?;
     let fallback = function_proto(rt, &ast);
     let proto = match target {
         Some(t) => Some(rt.prototype_from_target(t, fallback)?),
@@ -273,7 +280,7 @@ fn method_entry<const ASYNC: bool, const METHOD: u8>(
         return Err(rt.throw_str("TypeError: generator is running"));
     }
     state.running = true;
-    drive(rt, owner, output, input, true)
+    drive(rt, owner, output, input, true, false)
 }
 fn invalid(rt: &mut JsRuntime, asynchronous: bool) -> Result<JsVal, JsVal> {
     let e = rt.throw_str("TypeError: expected a compatible generator");
@@ -303,7 +310,7 @@ fn resume(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVa
         } else {
             Input::Next(value.clone())
         };
-        drive(rt, owner, *output, input, false)?;
+        drive(rt, owner, *output, input, false, false)?;
     }
     Ok(JsVal::Undefined)
 }
@@ -339,9 +346,12 @@ pub(super) fn drive(
     first: ObjId,
     input: Input,
     request: bool,
+    caller_has_frame: bool,
 ) -> Result<JsVal, JsVal> {
     let owner_realm = rt.heap[owner.0].realm;
-    rt.with_realm(owner_realm, |rt| drive_in_realm(rt, owner, first, input, request))
+    rt.with_realm(owner_realm, |rt| {
+        drive_in_realm(rt, owner, first, input, request, caller_has_frame)
+    })
 }
 fn drive_in_realm(
     rt: &mut JsRuntime,
@@ -349,6 +359,7 @@ fn drive_in_realm(
     first: ObjId,
     mut input: Input,
     mut request: bool,
+    mut caller_has_frame: bool,
 ) -> Result<JsVal, JsVal> {
     let mut output = first;
     let mut budget = 100_000;
@@ -371,7 +382,29 @@ fn drive_in_realm(
             break;
         }
         let outcome = if let Some(mut exec) = rt.continuations.remove(&owner) {
-            match exec.run(rt, input) {
+            let skip_push = std::mem::replace(&mut caller_has_frame, false)
+                && exec.func.is_some_and(|f| {
+                    rt.active_calls.last().and_then(|c| c.fn_obj) == Some(f)
+                });
+            let pushed_frame = if skip_push {
+                false
+            } else if exec.func.is_some() || exec.origin.is_some() {
+                rt.active_calls.push(CallFrame {
+                    fn_obj: exec.func,
+                    label: None,
+                    origin: exec.origin.clone(),
+                    pos: exec.start_pos,
+                    is_constructor: false,
+                });
+                true
+            } else {
+                false
+            };
+            let run_stop = exec.run(rt, input);
+            if pushed_frame {
+                rt.active_calls.pop();
+            }
+            match run_stop {
                 Stop::Yield(value) if exec.generator => {
                     rt.continuations.insert(owner, exec);
                     Ok(result(rt, value, false))
