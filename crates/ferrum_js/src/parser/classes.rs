@@ -397,6 +397,7 @@ impl Parser<'_> {
             name.clone(),
             JsExpr::Class(Box::new(ClassExpr {
                 decorators,
+                suspended_scope: None,
                 source,
                 name,
                 super_class,

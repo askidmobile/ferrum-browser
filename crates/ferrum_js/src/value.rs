@@ -541,6 +541,7 @@ pub enum ObjectKind {
     Stream,
     ModuleNamespace { deferred: Option<usize> },
     DerivedThis(Box<DerivedThisData>),
+    ClassScope(EnvId),
     Boxed(JsVal),
     Intl(Rc<crate::intl::Instance>),
     Arguments { owner: Option<EnvId>, names: Box<[Option<JsString>]> },

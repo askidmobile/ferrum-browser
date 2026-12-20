@@ -35,6 +35,8 @@ enum Op {
     Jump(usize),
     Branch(Test, JsExpr, usize),
     PushScope,
+    PushClassScope(String, Option<String>),
+    BindPrivateNames(Vec<String>),
     BlockFunction(Arc<FunctionAst>),
     WithObject(JsExpr),
     PopScope,
@@ -419,8 +421,16 @@ impl Compiler {
             }
             Class(class) => {
                 self.capture_decorators(&mut class.decorators);
+                // Class decorators use the outer scope. Heritage sees the
+                // uninitialized class name. Only elements see private names.
+                let key = self.temp();
+                self.emit(Op::PushClassScope(key.clone(), class.name.clone()));
+                class.suspended_scope = Some(key);
                 if let Some(base) = &mut class.super_class {
                     **base = self.capture(std::mem::replace(base.as_mut(), Undefined));
+                }
+                if !class.private_names.is_empty() {
+                    self.emit(Op::BindPrivateNames(std::mem::take(&mut class.private_names)));
                 }
                 // Decorators precede the corresponding computed key. Field
                 // initializers execute later, outside this continuation.
@@ -442,6 +452,7 @@ impl Compiler {
                         *k = self.capture(std::mem::replace(k, Undefined));
                     }
                 }
+                self.emit(Op::PopScope);
                 expr
             }
             Object(properties) => {
@@ -1319,6 +1330,13 @@ impl Execution {
                 self.env = rt.alloc_env(Some(self.env), false);
                 rt.retain_scope(self.env);
             }
+            Op::PushClassScope(key, name) => {
+                self.env = rt.class_scope(self.env, name.as_deref());
+                rt.retain_scope(self.env);
+                let saved = rt.alloc_obj(None, ObjectKind::ClassScope(self.env));
+                rt.define_var(self.root, key, JsVal::Object(saved), VarKind::Let);
+            }
+            Op::BindPrivateNames(names) => rt.bind_private_names(self.env, names),
             Op::PopScope => self.env = rt.envs[self.env.0].parent.unwrap_or(self.root),
             Op::Enter(handler) => self.frames.push(Frame {
                 env: self.env,

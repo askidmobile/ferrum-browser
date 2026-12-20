@@ -741,6 +741,8 @@ impl JsAssignOp {
 #[derive(Debug, Clone)]
 pub struct ClassExpr {
     pub decorators: Vec<Decorator>,
+    /// Coroutine temporary holding this evaluation's lexical environment.
+    pub(crate) suspended_scope: Option<String>,
     pub source: Option<FunctionSource>,
     pub name: Option<String>,
     pub super_class: Option<Box<JsExpr>>,

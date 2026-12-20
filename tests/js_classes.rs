@@ -608,6 +608,41 @@ fn generator_decorator_captures_with_binding_and_receiver_before_yield() {
 }
 
 #[test]
+fn element_decorators_close_over_the_class_across_suspension_and_gc() {
+    let mut rt = runtime();
+    run(&mut rt, r#"
+        const C = 'outer';
+        function* make() {
+            return class C {
+                #field = 40;
+                @((v, ctx) => function(){ return [C===this.constructor, this.#field + 2]; })
+                [yield 'method']() {}
+            };
+        }
+        const it = make();
+        it.next();
+    "#);
+    rt.collect_garbage();
+    assert_eq!(
+        run(&mut rt, r#"
+            const Built = it.next('read').value;
+            const result = new Built().read();
+            [C,...result].join()
+        "#),
+        "outer,true,42"
+    );
+    assert_eq!(
+        run(&mut rt, r#"
+            function* invalid() {
+                return class C { @(C) [yield 0](){} };
+            }
+            try { invalid().next(); "no error" } catch(e) { e.name }
+        "#),
+        "ReferenceError"
+    );
+}
+
+#[test]
 fn decorators_can_precede_or_follow_a_module_export() {
     for source in [
         "@d export class C {}", "export @d class C {}", "@d export default class {}",

@@ -570,15 +570,7 @@ impl JsRuntime {
         })
     }
 
-    pub(super) fn eval_class_expr(
-        &mut self,
-        class: &ClassExpr,
-        inferred: Option<&str>,
-        env: EnvId,
-        outer_this: &JsVal,
-    ) -> Result<JsVal, JsVal> {
-        let name = class.name.as_deref();
-        let decorators = self.evaluate_decorators(&class.decorators, env, outer_this)?;
+    pub(super) fn class_scope(&mut self, env: EnvId, name: Option<&str>) -> EnvId {
         let scope = self.alloc_env(Some(env), false);
         self.envs[scope.0].strict = true;
         if let Some(n) = name {
@@ -589,6 +581,46 @@ impl JsRuntime {
                 .unwrap()
                 .uninitialized = true;
         }
+        scope
+    }
+
+    pub(super) fn bind_private_names(&mut self, scope: EnvId, names: &[String]) {
+        for key in names {
+            self.classes.last += 1;
+            self.define_var(scope, key, JsVal::Number(self.classes.last as f64), VarKind::Const);
+        }
+    }
+
+    fn saved_class_scope(&mut self, mut env: EnvId, key: &str) -> Result<EnvId, JsVal> {
+        // This is an internal temporary, not an identifier: a 'with' object
+        // must not be able to intercept it, including through a Proxy.
+        loop {
+            if let Some(entry) = self.envs[env.0].bindings.get(key)
+                && let JsVal::Object(id) = entry.val
+                && let ObjectKind::ClassScope(scope) = self.heap[id.0].kind
+            {
+                return Ok(scope);
+            }
+            let Some(parent) = self.envs[env.0].parent else {
+                return Err(self.throw_str("ReferenceError: missing class environment"));
+            };
+            env = parent;
+        }
+    }
+
+    pub(super) fn eval_class_expr(
+        &mut self,
+        class: &ClassExpr,
+        inferred: Option<&str>,
+        env: EnvId,
+        outer_this: &JsVal,
+    ) -> Result<JsVal, JsVal> {
+        let name = class.name.as_deref();
+        let decorators = self.evaluate_decorators(&class.decorators, env, outer_this)?;
+        let scope = match &class.suspended_scope {
+            Some(key) => self.saved_class_scope(env, key)?,
+            None => self.class_scope(env, name),
+        };
         let (parent, base) = if let Some(expr) = &class.super_class {
             let super_class = self.eval_expr(expr, scope, outer_this)?;
             if let JsVal::Object(id) = super_class
@@ -609,15 +641,7 @@ impl JsRuntime {
             (self.function_proto, Some(self.object_proto))
         };
 
-        for key in &class.private_names {
-            self.classes.last += 1;
-            self.define_var(
-                scope,
-                key,
-                JsVal::Number(self.classes.last as f64),
-                VarKind::Const,
-            );
-        }
+        self.bind_private_names(scope, &class.private_names);
         let proto = self.alloc_obj(base, ObjectKind::Ordinary);
         let ast = class.constructor.clone().unwrap_or_else(|| {
             std::sync::Arc::new(FunctionAst {
