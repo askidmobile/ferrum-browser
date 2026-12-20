@@ -1062,6 +1062,9 @@ fn large_upload_receives_early_413_with_large_peer_windows() {
 
     let peer = thread::spawn(move || {
         let (mut s, _) = listener.accept().unwrap();
+        // Match handshake(): deliver the small 413 frames immediately,
+        // even while earlier SETTINGS are awaiting a TCP acknowledgement.
+        s.set_nodelay(true).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut preface = [0; 24];
         s.read_exact(&mut preface).unwrap();

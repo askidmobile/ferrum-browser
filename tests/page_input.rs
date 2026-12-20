@@ -6867,10 +6867,9 @@ fn noreferrer_self_nav_reused_blank_creator_and_obsolete_alias_pruning() {
             false,
             &mut p.app.storage,
         );
-        for _ in 0..4 {
-            p.frame();
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        // Each navigation replaces the JS runtime. The loopback response
+        // may still be in flight after a fixed number of rendered frames.
+        p.load();
         p.eval(&format!(
             "window.__b = window.open('', 'winB'); window.__b.postMessage('r{round}', '*');"
         ));

@@ -251,6 +251,10 @@ fn binary_post_stream_chunks_and_offset_byob_views_survive_http2() {
         socket
             .write_all(&[0, 0, 7, 0, 1, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7])
             .unwrap();
+        // END_STREAM terminates the response. Keep the connection alive
+        // until the reader observes it: closing with unread control frames
+        // can reset the socket before the final DATA reaches the client.
+        gate.recv_timeout(WAIT).unwrap();
     });
     let mut rt = JsRuntime::new(
         ferrum_html::parse_html("<body>"),
@@ -292,6 +296,7 @@ fn binary_post_stream_chunks_and_offset_byob_views_survive_http2() {
         &mut rt,
         "200,0|false,true,2,0,255,128,1,2,3,4,5|false,true,2,2,6,7|true",
     );
+    permit.send(()).unwrap();
     peer.join().unwrap();
     assert_eq!(rt.transfers.last().unwrap().size_bytes, 10);
 }
