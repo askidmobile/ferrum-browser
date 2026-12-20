@@ -200,9 +200,9 @@ impl ImportRule {
             .is_some_and(|p| p.eq_ignore_ascii_case("layer("))
         {
             let close_idx = find_matching_paren(rem, 5)?;
-            let inner = rem[6..close_idx].trim();
-            if is_valid_layer_name(inner) {
-                layer = Some(inner.to_owned());
+            let inner = trim_unescaped_ws(&rem[6..close_idx]);
+            if let Some(canon_layer) = canonical_layer_name(inner) {
+                layer = Some(canon_layer);
                 rem = rem[close_idx + 1..].trim();
             }
             // Note: per CSS Cascade 5 & WPT `layer-import-parsing.html`, an invalid `layer(...)`
@@ -264,8 +264,8 @@ fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
             continue;
         }
         match b {
-            b'\\' if i + 1 < bytes.len() => {
-                i += 2;
+            b'\\' => {
+                i = crate::values::advance_css_escape(s, i);
                 continue;
             }
             b'"' | b'\'' => quote = Some(b),
@@ -283,14 +283,87 @@ fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
     None
 }
 
-/// Validates a CSS Cascade 5 `<layer-name>`: `<ident> [ '.' <ident> ]*` with no whitespace
-/// around `.` and no CSS-wide keywords.
-pub fn is_valid_layer_name(s: &str) -> bool {
-    if s.is_empty() || s.bytes().any(|b| b.is_ascii_whitespace()) {
-        return false;
+/// Validates and canonicalizes a CSS Cascade 5 `<layer-name>`: `<ident> [ '.' <ident> ]*`
+/// with no unescaped whitespace around `.`, respecting CSS identifier escapes (e.g. `foo\.bar`,
+/// `\31 st`) and rejecting CSS-wide keywords.
+pub fn canonical_layer_name(s: &str) -> Option<String> {
+    if s.is_empty() {
+        return None;
     }
-    s.split('.')
-        .all(|seg| !seg.is_empty() && crate::validate::canonical_custom_ident(seg).is_some())
+    let bytes = s.as_bytes();
+    let mut segs = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 >= bytes.len() || matches!(bytes[i + 1], b'\n' | b'\r' | 0x0c) {
+                    return None;
+                }
+                i = crate::values::advance_css_escape(s, i);
+            }
+            b if b.is_ascii_whitespace() => return None,
+            b'.' => {
+                let raw_seg = &s[seg_start..i];
+                if raw_seg.is_empty() {
+                    return None;
+                }
+                segs.push(crate::validate::canonical_custom_ident(raw_seg)?);
+                i += 1;
+                seg_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    let last_seg = &s[seg_start..];
+    if last_seg.is_empty() {
+        return None;
+    }
+    segs.push(crate::validate::canonical_custom_ident(last_seg)?);
+    Some(segs.join("."))
+}
+
+pub fn is_valid_layer_name(s: &str) -> bool {
+    canonical_layer_name(s).is_some()
+}
+
+fn trim_unescaped_ws(s: &str) -> &str {
+    let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let bytes = s.as_bytes();
+    let mut last_non_ws_end = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = crate::values::advance_css_escape(s, i);
+            last_non_ws_end = i;
+        } else {
+            if !bytes[i].is_ascii_whitespace() {
+                last_non_ws_end = i + 1;
+            }
+            i += 1;
+        }
+    }
+    &s[..last_non_ws_end]
+}
+
+fn split_unescaped_commas(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = crate::values::advance_css_escape(s, i),
+            b',' => {
+                out.push(&s[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push(&s[start..]);
+    out
 }
 
 /// Validates and canonicalizes a single CSS rule string passed to `CSSStyleSheet.insertRule`.
@@ -323,8 +396,8 @@ pub fn validate_and_canonicalize_inserted_rule(raw: &str) -> Option<String> {
             continue;
         }
         match b {
-            b'\\' if i + 1 < bytes.len() => {
-                i += 2;
+            b'\\' => {
+                i = crate::values::advance_css_escape(s, i);
                 continue;
             }
             b'"' | b'\'' => quote = Some(b),
@@ -364,17 +437,15 @@ pub fn validate_and_canonicalize_inserted_rule(raw: &str) -> Option<String> {
                 if semi + 1 != s.len() {
                     return None;
                 }
-                let names_raw = s[6..semi].trim();
-                if names_raw.is_empty() || names_raw.ends_with(',') {
+                let names_raw = trim_unescaped_ws(&s[6..semi]);
+                if names_raw.is_empty() {
                     return None;
                 }
-                let mut names = Vec::new();
-                for part in names_raw.split(',') {
-                    let n = part.trim();
-                    if !is_valid_layer_name(n) {
-                        return None;
-                    }
-                    names.push(n);
+                let parts = split_unescaped_commas(names_raw);
+                let mut names = Vec::with_capacity(parts.len());
+                for part in parts {
+                    let n = trim_unescaped_ws(part);
+                    names.push(canonical_layer_name(n)?);
                 }
                 return (!names.is_empty()).then(|| format!("@layer {};", names.join(", ")));
             }
@@ -383,14 +454,11 @@ pub fn validate_and_canonicalize_inserted_rule(raw: &str) -> Option<String> {
                 if after != s.len() {
                     return None;
                 }
-                let name_raw = s[6..open].trim();
-                if !name_raw.is_empty() && !is_valid_layer_name(name_raw) {
-                    return None;
-                }
+                let name_raw = trim_unescaped_ws(&s[6..open]);
                 let prefix = if name_raw.is_empty() {
                     "@layer".to_owned()
                 } else {
-                    format!("@layer {name_raw}")
+                    format!("@layer {}", canonical_layer_name(name_raw)?)
                 };
                 if inner.trim().is_empty() {
                     return Some(format!("{prefix} {{\n}}"));
@@ -665,8 +733,8 @@ fn parse_rules_into(
                     }
                 } else {
                     match bytes[i] {
-                        b'\\' if i + 1 < bytes.len() => {
-                            i += 2;
+                        b'\\' => {
+                            i = crate::values::advance_css_escape(src, i);
                             continue;
                         }
                         b'"' | b'\'' => quote = Some(bytes[i]),
@@ -678,7 +746,7 @@ fn parse_rules_into(
                 }
                 i += 1;
             }
-            let header = src[header_start..i].trim();
+            let header = trim_unescaped_ws(&src[header_start..i]);
             if i < bytes.len() && bytes[i] == b';' {
                 i += 1;
                 let low_hdr = header.to_ascii_lowercase();
@@ -750,7 +818,7 @@ fn parse_rules_into(
                         sheet.keyframes.push(frames);
                     }
                 } else if lower_hdr.starts_with("@layer") {
-                    let layer_name = header["@layer".len()..].trim();
+                    let layer_name = trim_unescaped_ws(&header["@layer".len()..]);
                     if layer_name.is_empty() || is_valid_layer_name(layer_name) {
                         parse_rules_into(block_inner, media, sheet, depth + 1, budget);
                     }

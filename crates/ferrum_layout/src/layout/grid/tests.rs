@@ -640,3 +640,67 @@ fn bidi_override_renders_visual_order_without_double_reordering_punctuation_or_r
         }
     }
 }
+
+#[test]
+fn grid_pseudo_element_percentage_width_and_padding_resolve_against_grid_area() {
+    let html = r#"
+    <body style="margin:0">
+      <div id="g"></div>
+    </body>
+    "#;
+    let css = parse_stylesheet(
+        r#"
+        #g {
+            display: grid;
+            width: 400px;
+            grid-template-columns: 150px 200px;
+        }
+        #g::before {
+            content: "";
+            grid-column: 2;
+            width: 50%;
+            padding-left: 10%;
+            height: 12px;
+        }
+        "#,
+    );
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[css],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut FontSystem::new(),
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    let gid = doc.get_element_by_id("g").unwrap();
+    fn find_node(n: &LayoutNode, target: NodeId) -> Option<&LayoutNode> {
+        if n.dom_node == Some(target) {
+            return Some(n);
+        }
+        n.children.iter().find_map(|c| find_node(c, target))
+    }
+    let g_node = find_node(&tree.root, gid).expect("grid node");
+    assert_eq!(g_node.children.len(), 1);
+    let before = &g_node.children[0];
+    // Grid area in column 2 is 200px wide: `width: 50%` -> 100px content, `padding-left: 10%` -> 20px,
+    // total border-box width = 120px at x = 150px (NOT 200px + 40px = 240px against the 400px container).
+    assert!(
+        (before.dims.content.width - 100.0).abs() < 0.1
+            && (before.dims.padding.left - 20.0).abs() < 0.1
+            && (before.dims.border_box().x - 150.0).abs() < 0.1
+            && (before.dims.border_box().width - 120.0).abs() < 0.1,
+        "unexpected ::before dims in grid area: {:?}",
+        before.dims
+    );
+}

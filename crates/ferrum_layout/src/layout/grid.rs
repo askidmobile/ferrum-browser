@@ -154,7 +154,8 @@ pub(super) fn layout_grid_child(
                 && pst.width.is_auto()
                 && !pst.width_intrinsic.is_intrinsic())
             .then_some(width);
-            let mut pbox = generated::flex_box(ctx, parent_ln, child, outer, height.unwrap_or(0.));
+            let mut pbox =
+                generated::flex_box_in_area(ctx, parent_ln, child, width, outer, height.unwrap_or(0.));
             let mb = pbox.dims.margin_box();
             let gap = (width - mb.width).max(0.0);
             let dx = match justify {

@@ -711,13 +711,18 @@ fn apply_item(list: &mut Vec<Declaration>, item: Declaration, block: bool) {
     }
 
     // The declaration must follow every entry it overrides in the attribute's cascade order:
-    // an `all` reset and any pending shorthand that covers it.
+    // an `all` reset, any pending shorthand that covers it, and any earlier property in the
+    // same physical/logical resolution group (CSSOM §6.7.3).
+    let item_group = mapping_group(&prop);
     let must_follow = list
         .iter()
         .enumerate()
         .filter(|(_, d)| {
             (resets_with_all && d.property == "all")
                 || pending_longhands(d).is_some_and(|lh| lh.contains(&prop.as_str()))
+                || (d.property != prop
+                    && item_group.is_some()
+                    && mapping_group(&d.property) == item_group)
         })
         .map(|(i, _)| i)
         .max();
@@ -938,6 +943,17 @@ fn mapping_group(prop: &str) -> Option<u8> {
         | "inset-inline-start"
         | "inset-inline-end" => Some(3),
         "max-width" | "max-height" | "max-inline-size" | "max-block-size" => Some(4),
+        "min-width" | "min-height" | "min-inline-size" | "min-block-size" => Some(5),
+        "width" | "height" | "inline-size" | "block-size" => Some(6),
+        p if p.starts_with("border-top")
+            || p.starts_with("border-right")
+            || p.starts_with("border-bottom")
+            || p.starts_with("border-left")
+            || p.starts_with("border-block")
+            || p.starts_with("border-inline") =>
+        {
+            Some(7)
+        }
         _ => None,
     }
 }

@@ -327,6 +327,9 @@ fn review_regressions_important_all_var_shorthand_computed_spacing_oof_grid_and_
             top: calc(0.2em + 0.1em);
             grid-template-columns: calc(0.2em + 0.1em);
           }
+          @layer foo\.bar {
+            #escaped_layer { width: 123px; }
+          }
         </style>
         <body>
           <div id="imp_attr" style="margin-top: 10px !important; margin: 5px"></div>
@@ -341,6 +344,8 @@ fn review_regressions_important_all_var_shorthand_computed_spacing_oof_grid_and_
           <div id="prec"></div>
           <svg id="bad_vb" viewBox="0 0 0 0"></svg>
           <div id="interleaved" style="margin-top: 1px; margin-inline-start: 20px; margin-right: 1px; margin-bottom: 1px; margin-left: 1px"></div>
+          <div id="mapped_override" style="margin: 1px; margin-inline-start: 20px; margin-left: 3px"></div>
+          <div id="escaped_layer" style="display: none"></div>
           <div id="max_fc" style="width: 400px; max-width: fit-content(100px); font-size: 16px">aa bb cc dd ee ff gg hh ii jj kk ll mm nn</div>
         </body>"#,
     );
@@ -430,10 +435,21 @@ fn review_regressions_important_all_var_shorthand_computed_spacing_oof_grid_and_
         const svgr = document.getElementById('bad_vb').getBoundingClientRect();
         out.push(ps.top, ps.gridTemplateColumns, svgr.width > 0 && Number.isFinite(svgr.width));
 
-        // Codex P2 regressions: interleaved logical/physical cascade order & `max-width: fit-content(100px)` own argument.
+        // Codex P2 regressions: interleaved logical/physical cascade order, partial override after
+        // logical property, escaped `@layer` names, & `max-width: fit-content(100px)` own argument.
         const il = document.getElementById('interleaved');
         il.style.color = 'rgb(4, 5, 6)';
         out.push(getComputedStyle(il).marginLeft);
+        const mo = document.getElementById('mapped_override');
+        mo.style.color = 'rgb(7, 8, 9)';
+        out.push(getComputedStyle(mo).marginLeft);
+        out.push(getComputedStyle(document.getElementById('escaped_layer')).width);
+        let escapedLayerRuleOk = false;
+        try {
+          sheet.insertRule('@layer \\31 st, foo\\.bar;', sheet.cssRules.length);
+          escapedLayerRuleOk = true;
+        } catch (_) {}
+        out.push(escapedLayerRuleOk);
         const mfcW = Math.round(document.getElementById('max_fc').getBoundingClientRect().width);
         out.push(mfcW === 100);
 
@@ -504,6 +520,9 @@ fn review_regressions_important_all_var_shorthand_computed_spacing_oof_grid_and_
             "true",
             // Codex P2s
             "1px",
+            "3px",
+            "123px",
+            "true",
             "true",
         ]
         .join("|")

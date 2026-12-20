@@ -316,6 +316,24 @@ pub(super) fn flex_box(
     outer_width: Option<f32>,
     containing_height: f32,
 ) -> LayoutNode {
+    flex_box_in_area(
+        ctx,
+        parent,
+        item,
+        parent.dims.content.width,
+        outer_width,
+        containing_height,
+    )
+}
+
+pub(super) fn flex_box_in_area(
+    ctx: &mut LayoutSession<'_, '_>,
+    parent: &LayoutNode,
+    item: &FlexChild,
+    cw: f32,
+    outer_width: Option<f32>,
+    containing_height: f32,
+) -> LayoutNode {
     let (pseudo, text) = item.generated(ctx.styles, &parent.style).unwrap();
     let owner = item.pseudo_owner().or(parent.dom_node).unwrap_or(NodeId(0));
     let pseudo_before = match item {
@@ -326,7 +344,6 @@ pub(super) fn flex_box(
     let text = text.to_owned();
     style.display = style.display.blockify();
     style.float = FloatMode::None;
-    let cw = parent.dims.content.width;
     let (pad, border, mut margin) = resolve_edges(&style, cw);
     let edges = pad.horizontal() + border.horizontal() + margin.horizontal();
     let width = if let Some(outer) = outer_width {
