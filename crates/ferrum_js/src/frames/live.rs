@@ -1449,7 +1449,6 @@ pub(crate) fn insert_batch_into_mirror(
 
     let mut snap = Document::new();
     let mut batch = Vec::with_capacity(nodes_local.len());
-    let mut any_imported = false;
     for &node_local in nodes_local {
         let existing_remote = rt
             .frames
@@ -1459,7 +1458,6 @@ pub(crate) fn insert_batch_into_mirror(
         if let Some(rem_node) = existing_remote {
             batch.push(MirrorBatchItem::Existing(rem_node));
         } else {
-            any_imported = true;
             let mut snap_to_local = HashMap::new();
             let snap_root = snap.import_mirror_subtree(&rt.doc, node_local, &mut snap_to_local);
             let mut unstarted_snap = HashSet::new();
@@ -1481,16 +1479,19 @@ pub(crate) fn insert_batch_into_mirror(
         }
     }
 
-    let mapped_pairs = invoke(rt, parent_local, |dest_child, remote_parent| {
+    // Phase 1: Insert the entire batch into `dest_child.doc` without running script
+    // connection steps yet, so identity mappings can be registered on `mirror` first.
+    let inserted = invoke(rt, parent_local, |dest_child, remote_parent| {
         let child_doc_root = dest_child.doc.root();
         let mut pairs = Vec::new();
-        let mut imported_roots = Vec::new();
+        let mut connected_roots = Vec::with_capacity(batch.len());
         for item in batch {
             match item {
                 MirrorBatchItem::Existing(rem_node) => {
                     dest_child
                         .doc
                         .insert_before(remote_parent, rem_node, remote_before);
+                    connected_roots.push(rem_node);
                 }
                 MirrorBatchItem::Imported {
                     snap_root,
@@ -1520,30 +1521,40 @@ pub(crate) fn insert_batch_into_mirror(
                     dest_child
                         .doc
                         .insert_before(remote_parent, imported_root, remote_before);
-                    imported_roots.push(imported_root);
+                    connected_roots.push(imported_root);
                 }
             }
         }
         dest_child.dom_mutated = true;
-        for imported_root in imported_roots {
-            crate::web_apis::process_connected_nodes(dest_child, imported_root);
-        }
-        pairs
+        (pairs, connected_roots)
     });
 
-    if let Some(pairs) = mapped_pairs
-        && let Some(mirror) = rt.frames.mirrors.get_mut(&sub)
-    {
+    let Some((pairs, connected_roots)) = inserted else {
+        return;
+    };
+
+    // Register identity mappings BEFORE executing connection steps so synchronous
+    // callbacks from an inserted script (e.g. `capture(document.currentScript)`)
+    // resolve newly inserted nodes in `mirror.local`.
+    if let Some(mirror) = rt.frames.mirrors.get_mut(&sub) {
         for (child_id, local_id) in pairs {
             mirror.remember(child_id, local_id);
         }
-        if any_imported {
-            mirror.generation = None;
-            if let Some(cell) = mirror.child.upgrade()
-                && let Ok(c) = cell.try_borrow()
-            {
-                mirror.sync(&mut rt.doc, &c.doc, sub);
-            }
+    }
+
+    // Phase 2: Run connection steps on all inserted roots (both existing and imported).
+    let _ = invoke(rt, parent_local, |dest_child, _| {
+        for root_id in connected_roots {
+            crate::web_apis::process_connected_nodes(dest_child, root_id);
+        }
+    });
+
+    if let Some(mirror) = rt.frames.mirrors.get_mut(&sub) {
+        mirror.generation = None;
+        if let Some(cell) = mirror.child.upgrade()
+            && let Ok(c) = cell.try_borrow()
+        {
+            mirror.sync(&mut rt.doc, &c.doc, sub);
         }
     }
 }

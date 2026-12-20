@@ -105,11 +105,22 @@ struct Target {
     previous: Previous,
 }
 #[derive(Clone)]
+pub struct IntersectionEntryData {
+    pub time: f64,
+    pub root_bounds: JsVal,
+    pub bounding_client_rect: JsVal,
+    pub intersection_rect: JsVal,
+    pub is_intersecting: bool,
+    pub intersection_ratio: f64,
+    pub target: JsVal,
+}
+
+#[derive(Clone)]
 enum Entry {
     Resize(NodeId, Rect, Rect),
     Intersection {
         node: NodeId,
-        root: Rect,
+        root: Option<Rect>,
         bounds: Rect,
         intersection: Rect,
         visible: bool,
@@ -366,13 +377,15 @@ impl Observer {
                     connected = false;
                 }
             }
-            let [t, r, b, l] = info.margins.map(|m| m.resolve(root.width));
-            root = Rect {
-                x: root.x - l,
-                y: root.y - t,
-                width: root.width + l + r,
-                height: root.height + t + b,
-            };
+            if connected {
+                let [t, r, b, l] = info.margins.map(|m| m.resolve(root.width));
+                root = Rect {
+                    x: root.x - l,
+                    y: root.y - t,
+                    width: root.width + l + r,
+                    height: root.height + t + b,
+                };
+            }
         }
         for target in &mut self.targets {
             let node = target.node;
@@ -408,11 +421,12 @@ impl Observer {
                 };
                 let threshold = info.thresholds.partition_point(|v| *v <= ratio);
                 let state = Previous::Ratio(threshold, visible);
+                let entry_root = connected.then_some(root);
                 if target.previous != state {
                     target.previous = state;
                     self.pending.push(Entry::Intersection {
                         node,
-                        root,
+                        root: entry_root,
                         bounds,
                         intersection: rect,
                         visible,
@@ -457,7 +471,7 @@ fn object(rt: &mut JsRuntime, name: &str) -> ObjId {
     rt.alloc_obj(Some(rt.dom_interfaces[name]), ObjectKind::Ordinary)
 }
 fn entry(rt: &mut JsRuntime, entry: Entry) -> JsVal {
-    let (id, node) = match entry {
+    match entry {
         Entry::Resize(node, bounds, content) => {
             let id = object(rt, "ResizeObserverEntry");
             let content_rect = rect(rt, content);
@@ -477,7 +491,9 @@ fn entry(rt: &mut JsRuntime, entry: Entry) -> JsVal {
                 let items = rt.alloc_array(vec![JsVal::Object(size)]);
                 rt.set_prop_raw(id, key, JsVal::Object(items));
             }
-            (id, node)
+            let wrapped = wrap_dom_node(rt, node);
+            rt.set_prop_raw(id, "target", wrapped);
+            JsVal::Object(id)
         }
         Entry::Intersection {
             node,
@@ -487,24 +503,27 @@ fn entry(rt: &mut JsRuntime, entry: Entry) -> JsVal {
             visible,
             ratio,
         } => {
-            let id = object(rt, "IntersectionObserverEntry");
-            for (name, r) in [
-                ("rootBounds", root),
-                ("boundingClientRect", bounds),
-                ("intersectionRect", intersection),
-            ] {
-                let value = rect(rt, r);
-                rt.set_prop_raw(id, name, value);
-            }
-            rt.set_prop_raw(id, "intersectionRatio", JsVal::Number(ratio));
-            rt.set_prop_raw(id, "isIntersecting", JsVal::Bool(visible));
-            rt.set_prop_raw(id, "time", JsVal::Number(rt.now_ms()));
-            (id, node)
+            let root_bounds = root.map_or(JsVal::Null, |r| rect(rt, r));
+            let bounding_client_rect = rect(rt, bounds);
+            let intersection_rect = rect(rt, intersection);
+            let target = wrap_dom_node(rt, node);
+            let time = rt.now_ms();
+            let proto = rt.dom_interfaces["IntersectionObserverEntry"];
+            let id = rt.alloc_obj(
+                Some(proto),
+                ObjectKind::IntersectionObserverEntry(Box::new(IntersectionEntryData {
+                    time,
+                    root_bounds,
+                    bounding_client_rect,
+                    intersection_rect,
+                    is_intersecting: visible,
+                    intersection_ratio: ratio,
+                    target,
+                })),
+            );
+            JsVal::Object(id)
         }
-    };
-    let wrapped = wrap_dom_node(rt, node);
-    rt.set_prop_raw(id, "target", wrapped);
-    JsVal::Object(id)
+    }
 }
 fn take(rt: &mut JsRuntime, id: ObjId) -> JsVal {
     let ObjectKind::LayoutObserver(o) = &mut rt.heap[id.0].kind else {
@@ -811,6 +830,27 @@ pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bo
     rt.view.observers.dirty = true;
     ran
 }
+fn intersection_entry_getter<const FIELD: u8>(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    _: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    if let JsVal::Object(id) = this
+        && let ObjectKind::IntersectionObserverEntry(data) = &rt.heap[id.0].kind
+    {
+        return Ok(match FIELD {
+            0 => JsVal::Number(data.time),
+            1 => data.root_bounds.clone(),
+            2 => data.bounding_client_rect.clone(),
+            3 => data.intersection_rect.clone(),
+            4 => JsVal::Bool(data.is_intersecting),
+            5 => JsVal::Number(data.intersection_ratio),
+            _ => data.target.clone(),
+        });
+    }
+    Err(rt.throw_str("TypeError: Illegal invocation"))
+}
+
 pub(crate) fn install(rt: &mut JsRuntime) {
     for name in [
         "ResizeObserverEntry",
@@ -826,13 +866,46 @@ pub(crate) fn install(rt: &mut JsRuntime) {
                 rt.alloc_native_fn(name, |rt, _, args| create(rt, args, true))
             }
             _ => rt.alloc_native_fn(name, |rt, _, _| {
-                Err(rt.throw_str("TypeError: illegal constructor"))
+                Err(rt.throw_str("TypeError: Illegal constructor"))
             }),
         };
         rt.set_hidden(proto, "constructor", JsVal::Object(ctor));
+        rt.set_hidden(proto, "@@toStringTag", JsVal::str(name));
         rt.set_prop_raw(ctor, "prototype", JsVal::Object(proto));
         rt.set_global(name, JsVal::Object(ctor));
         rt.dom_interfaces.insert(name, proto);
+        if name == "IntersectionObserverEntry" {
+            let getters: [(&str, &'static str, crate::value::NativeFn); 7] = [
+                ("time", "get time", intersection_entry_getter::<0>),
+                ("rootBounds", "get rootBounds", intersection_entry_getter::<1>),
+                (
+                    "boundingClientRect",
+                    "get boundingClientRect",
+                    intersection_entry_getter::<2>,
+                ),
+                (
+                    "intersectionRect",
+                    "get intersectionRect",
+                    intersection_entry_getter::<3>,
+                ),
+                (
+                    "isIntersecting",
+                    "get isIntersecting",
+                    intersection_entry_getter::<4>,
+                ),
+                (
+                    "intersectionRatio",
+                    "get intersectionRatio",
+                    intersection_entry_getter::<5>,
+                ),
+                ("target", "get target", intersection_entry_getter::<6>),
+            ];
+            for (prop, gname, func) in getters {
+                let g = rt.alloc_native_fn(gname, func);
+                rt.heap[g.0].constructible = false;
+                rt.heap[proto.0].accessor(prop, g, true, true);
+            }
+        }
         if name.ends_with("Observer") {
             rt.set_native_method(proto, "observe", observe);
             rt.set_native_method(proto, "unobserve", |rt, this, args| {
@@ -843,9 +916,13 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             if name == "IntersectionObserver" {
                 rt.set_native_method(proto, "takeRecords", |rt, this, _| {
                     let id = receiver(rt, &this)?;
-                    Ok(take(rt, id))
+                    let obs_realm = rt.heap[id.0].realm;
+                    Ok(rt.with_realm(obs_realm, |rt| take(rt, id)))
                 });
             }
+            crate::web_apis::idl::finish(rt, name, None, 1, "observe unobserve", "");
+        } else {
+            crate::web_apis::idl::finish(rt, name, None, 0, "", "");
         }
     }
 }

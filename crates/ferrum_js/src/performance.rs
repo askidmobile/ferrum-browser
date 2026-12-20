@@ -31,6 +31,7 @@ pub(crate) struct Timeline {
     resource_limit: usize,
     origin: f64,
     timing: Option<ObjId>,
+    timing_values: [u64; 21],
     old_navigation: Option<ObjId>,
     navigation: Option<ObjId>,
     performance: Option<ObjId>,
@@ -45,11 +46,25 @@ impl Default for Timeline {
             resource_limit: 250,
             origin: 0.,
             timing: None,
+            timing_values: [0; 21],
             old_navigation: None,
             navigation: None,
             performance: None,
             painted: false,
         }
+    }
+}
+
+fn timing_index(name: &str) -> Option<usize> {
+    TIMING_JSON.iter().position(|&k| k == name)
+}
+
+#[inline]
+fn to_legacy_ms(stamp: f64) -> u64 {
+    if stamp.is_finite() && stamp > 0.0 {
+        stamp.floor() as u64
+    } else {
+        0
     }
 }
 
@@ -69,6 +84,16 @@ impl Timeline {
     }
     pub(crate) fn is_platform_object(&self, id: ObjId) -> bool {
         Some(id) == self.performance || Some(id) == self.timing || Some(id) == self.old_navigation
+    }
+    #[inline]
+    pub(crate) fn set_timing(&mut self, name: &str, stamp: f64) {
+        if let Some(idx) = timing_index(name) {
+            self.timing_values[idx] = to_legacy_ms(stamp);
+        }
+    }
+    #[inline]
+    pub(crate) fn get_timing(&self, name: &str) -> u64 {
+        timing_index(name).map_or(0, |idx| self.timing_values[idx])
     }
 }
 fn queue(rt: &mut JsRuntime, e: Entry) {
@@ -145,13 +170,12 @@ fn legacy_time(rt: &mut JsRuntime, name: &str) -> Result<f64, JsVal> {
     if name == "navigationStart" {
         return Ok(0.);
     }
-    if let Some(id) = rt.timeline.timing
-        && let Some(slot) = rt.heap[id.0].props.get(name)
-        && !slot.accessor
-        && let JsVal::Number(value) = slot.value
-        && value.is_finite() && value > 0.
-    {
-        return Ok(value - rt.timeline.origin);
+    if rt.timeline.timing.is_some() {
+        let value = rt.timeline.get_timing(name);
+        if value > 0 {
+            let nav_start = rt.timeline.timing_values[0];
+            return Ok((value as f64 - nav_start as f64).max(0.));
+        }
     }
     Err(throw_dom_exception(rt, 15, "InvalidAccessError"))
 }
@@ -495,6 +519,44 @@ fn illegal(rt: &mut JsRuntime) -> JsVal {
     rt.throw_str("TypeError: Illegal invocation")
 }
 
+fn performance_realm(rt: &JsRuntime, this: &JsVal) -> Option<u16> {
+    let JsVal::Object(id) = *this else {
+        return None;
+    };
+    let realm = rt.heap.get(id.0)?.realm;
+    (rt.timeline_in_realm(realm)?.performance == Some(id)).then_some(realm)
+}
+
+fn timing_realm(rt: &JsRuntime, this: &JsVal) -> Option<(ObjId, u16)> {
+    let JsVal::Object(id) = *this else {
+        return None;
+    };
+    let realm = rt.heap.get(id.0)?.realm;
+    (rt.timeline_in_realm(realm)?.timing == Some(id)).then_some((id, realm))
+}
+
+fn old_navigation_realm(rt: &JsRuntime, this: &JsVal) -> Option<(ObjId, u16)> {
+    let JsVal::Object(id) = *this else {
+        return None;
+    };
+    let realm = rt.heap.get(id.0)?.realm;
+    (rt.timeline_in_realm(realm)?.old_navigation == Some(id)).then_some((id, realm))
+}
+
+fn timing_getter<const I: usize>(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    _: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let Some((_, realm)) = timing_realm(rt, &this) else {
+        return Err(illegal(rt));
+    };
+    let v = rt
+        .timeline_in_realm(realm)
+        .map_or(0, |tl| tl.timing_values[I]);
+    Ok(JsVal::Number(v as f64))
+}
+
 fn entry_brand(rt: &JsRuntime, this: &JsVal) -> Option<(ObjId, &'static str)> {
     if let JsVal::Object(id) = *this
         && let ObjectKind::PerformanceEntry(kind) = rt.heap[id.0].kind
@@ -599,42 +661,37 @@ impl JsRuntime {
     pub fn navigation_clock(&mut self, start: Instant, response: Option<(u64, usize, Option<ferrum_net::HttpVersion>)>) {
         self.start_instant = start;
         self.timeline.origin = wall_ms() - self.now_ms();
-        let (Some(timing), Some(nav)) = (
+        let (Some(_), Some(nav)) = (
             self.timeline.timing,
             self.timeline.navigation,
         ) else {
             return;
         };
-        self.set_prop_raw(
-            timing,
-            "navigationStart",
-            JsVal::Number(self.timeline.origin),
-        );
-        self.set_prop_raw(timing, "fetchStart", JsVal::Number(self.timeline.origin));
-        self.set_prop_raw(timing, "domLoading", JsVal::Number(self.timeline.origin + self.now_ms()));
+        let origin = self.timeline.origin;
+        let now = self.now_ms();
+        self.timeline.set_timing("navigationStart", origin);
+        self.timeline.set_timing("fetchStart", origin);
+        self.timeline.set_timing("domLoading", origin + now);
         if let Some((duration, decoded, version)) = response {
             self.set_prop_raw(nav, "nextHopProtocol", JsVal::str(version.map(|v| v.alpn()).unwrap_or_default()));
-            let response_end = (duration as f64).min(self.now_ms());
+            let response_end = (duration as f64).min(now);
             self.set_prop_raw(nav, "responseEnd", JsVal::Number(response_end));
-            self.set_prop_raw(
-                timing,
-                "responseEnd",
-                JsVal::Number(self.timeline.origin + response_end),
-            );
+            self.timeline.set_timing("responseEnd", origin + response_end);
             self.set_prop_raw(nav, "decodedBodySize", JsVal::Number(decoded as f64));
         }
     }
     pub fn navigation_network(&mut self, network: NetworkTiming, status: u16) {
-        let (Some(nav), Some(legacy)) = (self.timeline.navigation, self.timeline.timing) else { return };
+        let (Some(nav), Some(_)) = (self.timeline.navigation, self.timeline.timing) else { return };
         if network.masked || !matches!(self.base_url.scheme.as_str(), "http" | "https") {
             return;
         }
+        let origin = self.timeline.origin;
         let (start, end) = network_interval(self.now_ms(), network, 0);
         for (name, stamp) in phases(network, start, end, self.base_url.is_https(), true)
             .into_iter().chain([("responseEnd", Some(end))])
         {
             self.set_prop_raw(nav, name, JsVal::Number(stamp.unwrap_or(0.)));
-            self.set_prop_raw(legacy, name, JsVal::Number(stamp.map_or(0., |v| self.timeline.origin + v)));
+            self.timeline.set_timing(name, stamp.map_or(0., |v| origin + v));
         }
         self.set_prop_raw(nav, "responseStatus", JsVal::Number(status as f64));
         let count = JsVal::Number(network.redirect_count as f64);
@@ -651,10 +708,11 @@ impl JsRuntime {
         }
     }
     pub fn navigation_event(&mut self, name: &'static str) {
-        if let (Some(id), Some(legacy)) = (self.timeline.navigation, self.timeline.timing) {
+        if let (Some(id), Some(_)) = (self.timeline.navigation, self.timeline.timing) {
             let now = self.now_ms();
+            let origin = self.timeline.origin;
             self.set_prop_raw(id, name, JsVal::Number(now));
-            self.set_prop_raw(legacy, name, JsVal::Number(self.timeline.origin + now));
+            self.timeline.set_timing(name, origin + now);
             if name == "loadEventEnd" {
                 self.set_prop_raw(id, "duration", JsVal::Number(now));
             }
@@ -864,10 +922,11 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     rt.set_global("performance", JsVal::Object(perf));
     getters(rt, perf_proto);
     getter_enum(rt, perf_proto, "timeOrigin", "get timeOrigin", |rt, this, _| {
-        if !matches!(this, JsVal::Object(id) if rt.timeline.performance == Some(id)) {
+        let Some(realm) = performance_realm(rt, &this) else {
             return Err(illegal(rt));
-        }
-        Ok(JsVal::Number(rt.timeline.origin))
+        };
+        let origin = rt.timeline_in_realm(realm).map_or(0., |tl| tl.origin);
+        Ok(JsVal::Number(origin))
     });
     rt.set_native_method(perf_proto, "now", |rt, _, _| Ok(JsVal::Number(rt.now_ms())));
     rt.set_native_method(perf_proto, "mark", |rt, _, args| user(rt, args, "mark"));
@@ -885,15 +944,19 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(perf_proto, "toJSON", |rt, this, _| {
-        if !matches!(this, JsVal::Object(id) if rt.timeline.performance == Some(id)) {
+        let Some(realm) = performance_realm(rt, &this) else {
             return Err(illegal(rt));
-        }
+        };
+        let (origin, timing, old_nav) = match rt.timeline_in_realm(realm) {
+            Some(tl) => (tl.origin, tl.timing, tl.old_navigation),
+            None => return Err(illegal(rt)),
+        };
         let out = rt.alloc_plain_obj();
-        rt.set_prop_raw(out, "timeOrigin", JsVal::Number(rt.timeline.origin));
-        if let Some(timing) = rt.timeline.timing {
+        rt.set_prop_raw(out, "timeOrigin", JsVal::Number(origin));
+        if let Some(timing) = timing {
             rt.set_prop_raw(out, "timing", JsVal::Object(timing));
         }
-        if let Some(nav) = rt.timeline.old_navigation {
+        if let Some(nav) = old_nav {
             rt.set_prop_raw(out, "navigation", JsVal::Object(nav));
         }
         Ok(JsVal::Object(out))
@@ -902,14 +965,52 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     if !rt.workers.dedicated() {
         let (_, timing_proto) =
             crate::channels::interface(rt, "PerformanceTiming", illegal_ctor, false);
+        let timing_getters: [(&str, &'static str, crate::value::NativeFn); 21] = [
+            ("navigationStart", "get navigationStart", timing_getter::<0>),
+            ("unloadEventStart", "get unloadEventStart", timing_getter::<1>),
+            ("unloadEventEnd", "get unloadEventEnd", timing_getter::<2>),
+            ("redirectStart", "get redirectStart", timing_getter::<3>),
+            ("redirectEnd", "get redirectEnd", timing_getter::<4>),
+            ("fetchStart", "get fetchStart", timing_getter::<5>),
+            ("domainLookupStart", "get domainLookupStart", timing_getter::<6>),
+            ("domainLookupEnd", "get domainLookupEnd", timing_getter::<7>),
+            ("connectStart", "get connectStart", timing_getter::<8>),
+            ("secureConnectionStart", "get secureConnectionStart", timing_getter::<9>),
+            ("connectEnd", "get connectEnd", timing_getter::<10>),
+            ("requestStart", "get requestStart", timing_getter::<11>),
+            ("responseStart", "get responseStart", timing_getter::<12>),
+            ("responseEnd", "get responseEnd", timing_getter::<13>),
+            ("domLoading", "get domLoading", timing_getter::<14>),
+            ("domInteractive", "get domInteractive", timing_getter::<15>),
+            (
+                "domContentLoadedEventStart",
+                "get domContentLoadedEventStart",
+                timing_getter::<16>,
+            ),
+            (
+                "domContentLoadedEventEnd",
+                "get domContentLoadedEventEnd",
+                timing_getter::<17>,
+            ),
+            ("domComplete", "get domComplete", timing_getter::<18>),
+            ("loadEventStart", "get loadEventStart", timing_getter::<19>),
+            ("loadEventEnd", "get loadEventEnd", timing_getter::<20>),
+        ];
+        for (prop, gname, func) in timing_getters {
+            getter_enum(rt, timing_proto, prop, gname, func);
+        }
         rt.set_native_method(timing_proto, "toJSON", |rt, this, _| {
-            let JsVal::Object(id) = this else {
+            let Some((_, realm)) = timing_realm(rt, &this) else {
                 return Err(illegal(rt));
             };
-            if rt.timeline.timing != Some(id) {
-                return Err(illegal(rt));
+            let values = rt
+                .timeline_in_realm(realm)
+                .map_or([0; 21], |tl| tl.timing_values);
+            let out = rt.alloc_plain_obj();
+            for (i, &key) in TIMING_JSON.iter().enumerate() {
+                rt.set_prop_raw(out, key, JsVal::Number(values[i] as f64));
             }
-            Ok(copy_own_fields(rt, id, &[&TIMING_JSON]))
+            Ok(JsVal::Object(out))
         });
         crate::web_apis::idl::finish(rt, "PerformanceTiming", None, 0, "", "");
 
@@ -931,12 +1032,9 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             }
         }
         rt.set_native_method(oldnav_proto, "toJSON", |rt, this, _| {
-            let JsVal::Object(id) = this else {
+            let Some((id, _)) = old_navigation_realm(rt, &this) else {
                 return Err(illegal(rt));
             };
-            if rt.timeline.old_navigation != Some(id) {
-                return Err(illegal(rt));
-            }
             Ok(copy_own_fields(rt, id, &[&LEGACY_NAV_JSON]))
         });
         crate::web_apis::idl::finish(rt, "PerformanceNavigation", None, 0, "", "");
@@ -949,10 +1047,10 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             .unwrap_or_else(|| rt.base_url.to_string());
         let nav = entry(rt, "navigation", &nav_url, 0., 0.);
         rt.timeline.timing = Some(legacy);
+        rt.timeline.timing_values = [0; 21];
         rt.timeline.navigation = Some(nav.id);
         for key in NAV_TIMES {
             rt.set_prop_raw(nav.id, key, JsVal::Number(0.));
-            rt.set_prop_raw(legacy, key, JsVal::Number(0.));
         }
         for key in [
             "workerStart",
@@ -975,10 +1073,10 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         rt.timeline.old_navigation = Some(oldnav);
 
         getter_enum(rt, perf_proto, "timing", "get timing", |rt, this, _| {
-            if !matches!(this, JsVal::Object(id) if rt.timeline.performance == Some(id)) {
+            let Some(realm) = performance_realm(rt, &this) else {
                 return Err(illegal(rt));
-            }
-            match rt.timeline.timing {
+            };
+            match rt.timeline_in_realm(realm).and_then(|tl| tl.timing) {
                 Some(id) => Ok(JsVal::Object(id)),
                 None => Err(illegal(rt)),
             }
@@ -989,10 +1087,10 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             "navigation",
             "get navigation",
             |rt, this, _| {
-                if !matches!(this, JsVal::Object(id) if rt.timeline.performance == Some(id)) {
+                let Some(realm) = performance_realm(rt, &this) else {
                     return Err(illegal(rt));
-                }
-                match rt.timeline.old_navigation {
+                };
+                match rt.timeline_in_realm(realm).and_then(|tl| tl.old_navigation) {
                     Some(id) => Ok(JsVal::Object(id)),
                     None => Err(illegal(rt)),
                 }

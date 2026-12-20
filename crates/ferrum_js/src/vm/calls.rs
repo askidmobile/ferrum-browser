@@ -43,18 +43,21 @@ impl JsRuntime {
                 if m.optional && recv.is_nullish() {
                     return Ok(None);
                 }
+                self.set_frame_pos(m.pos);
                 (self.get_member_ic(&recv, &m.prop, &m.ic)?, recv)
             }
             JsExpr::Index {
                 object,
                 index,
                 optional,
+                pos,
             } => {
                 let recv = self.eval_expr(object, env, this_val)?;
                 if *optional && recv.is_nullish() {
                     return Ok(None);
                 }
                 let key = self.eval_expr(index, env, this_val)?;
+                self.set_frame_pos(*pos);
                 (self.get_computed(&recv, key)?, recv)
             }
             JsExpr::OptionalChain(chain) => self
@@ -62,6 +65,7 @@ impl JsRuntime {
                 .unwrap_or((JsVal::Undefined, JsVal::Undefined)),
             JsExpr::Super => (self.super_base(this_val)?, this_val.clone()),
             JsExpr::Ident(name) => {
+                self.set_frame_pos(name.pos);
                 let mut base = None;
                 let value = self.lookup_receiver_impl(env, name, &mut base, false, Some(callee as *const JsExpr as usize))?;
                 (value, base.map_or(JsVal::Undefined, JsVal::Object))
@@ -75,6 +79,7 @@ impl JsRuntime {
         callee: &JsExpr,
         args: &[ArrayElem],
         optional: bool,
+        call_pos: u32,
         env: EnvId,
         this_val: &JsVal,
     ) -> Result<Prepared, JsVal> {
@@ -85,6 +90,7 @@ impl JsRuntime {
             return Ok(Prepared::Value(JsVal::Undefined));
         }
         let values = self.eval_arg_list(args, env, this_val)?;
+        self.set_frame_pos(call_pos);
         let JsVal::Object(function) = target else {
             self.recycle_args(values);
             return Err(self.not_callable(callee));
@@ -116,7 +122,7 @@ impl JsRuntime {
 
     pub(super) fn not_callable(&mut self, callee: &JsExpr) -> JsVal {
         let hint = match callee {
-            JsExpr::Ident(n) => n.clone(),
+            JsExpr::Ident(n) => n.as_str().to_owned(),
             JsExpr::Member(m) => format!(".{}", m.prop),
             _ => String::from("<expr>"),
         };
@@ -151,6 +157,7 @@ impl JsRuntime {
         tag: &JsExpr,
         parts: &std::sync::Arc<TemplateParts>,
         exprs: &[JsExpr],
+        tag_pos: u32,
         env: EnvId,
         this: &JsVal,
     ) -> Result<Prepared, JsVal> {
@@ -163,6 +170,7 @@ impl JsRuntime {
         for expr in exprs {
             args.push(self.eval_expr(expr, env, this)?);
         }
+        self.set_frame_pos(tag_pos);
         let JsVal::Object(function) = target else {
             return Err(self.not_callable(tag));
         };
@@ -185,7 +193,7 @@ impl JsRuntime {
             let prepared = match expr {
                 JsExpr::Call(call) => {
                     self.check_budget()?;
-                    self.prepare_call(&call.callee, &call.args, call.optional, env, this)?
+                    self.prepare_call(&call.callee, &call.args, call.optional, call.pos, env, this)?
                 }
                 JsExpr::OptionalChain(chain) if matches!(&**chain, JsExpr::Call(_)) => {
                     self.check_budget()?;
@@ -200,6 +208,7 @@ impl JsRuntime {
                         return Ok(StmtFlow::Return(JsVal::Undefined));
                     }
                     let args = self.eval_arg_list(&call.args, env, this)?;
+                    self.set_frame_pos(call.pos);
                     let JsVal::Object(function) = f else {
                         return Err(self.not_callable(&call.callee));
                     };
@@ -211,7 +220,7 @@ impl JsRuntime {
                 }
                 JsExpr::TaggedTemplate(tt) => {
                     self.check_budget()?;
-                    self.prepare_tag(&tt.tag, &tt.parts, &tt.exprs, env, this)?
+                    self.prepare_tag(&tt.tag, &tt.parts, &tt.exprs, tt.pos, env, this)?
                 }
                 JsExpr::Ternary(cond, yes, no) => {
                     self.check_budget()?;

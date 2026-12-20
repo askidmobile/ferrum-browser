@@ -54,7 +54,7 @@ impl Compiler {
         default: Option<JsExpr>,
     ) {
         if let Some(default) = default {
-            let skip = self.emit(Op::Branch(Test::Defined, JsExpr::Ident(key.clone()), 0));
+            let skip = self.emit(Op::Branch(Test::Defined, JsExpr::Ident(key.clone().into()), 0));
             let expr = self.expr(default);
             let name = match &pat {
                 BindingPattern::Ident(name) => Some(name.clone()),
@@ -63,7 +63,7 @@ impl Compiler {
             self.pattern_op(Pattern::Default(key.clone(), name, expr));
             self.patch(skip);
         }
-        self.pattern(pat, kind, JsExpr::Ident(key))
+        self.pattern(pat, kind, JsExpr::Ident(key.into()))
     }
     pub(super) fn pattern(&mut self, pat: BindingPattern, kind: Option<VarKind>, value: JsExpr) {
         if ferrum_platform::stack_is_low() {
@@ -87,7 +87,7 @@ impl Compiler {
                     let pat = self.reference_pattern(*p);
                     let key = self.temp();
                     self.pattern_op(Pattern::Rest(key.clone()));
-                    self.pattern(pat, kind, JsExpr::Ident(key))
+                    self.pattern(pat, kind, JsExpr::Ident(key.into()))
                 }
                 self.pattern_op(Pattern::Close);
             }
@@ -101,7 +101,7 @@ impl Compiler {
                             let key = self.temp();
                             let expr = self.expr(e);
                             self.pattern_op(Pattern::Key(key.clone(), expr));
-                            JsExpr::Ident(key)
+                            JsExpr::Ident(key.into())
                         }
                     };
                     if rest.is_some() {
@@ -115,6 +115,7 @@ impl Compiler {
                             object: Box::new(value.clone()),
                             index: Box::new(index),
                             optional: false,
+                            pos: NO_POS,
                         },
                     ));
                     self.field(pat, kind, key, default);
@@ -123,7 +124,7 @@ impl Compiler {
                     let pat = self.reference_pattern(*p);
                     let k = self.temp();
                     self.pattern_op(Pattern::Copy(k.clone(), value, used));
-                    self.pattern(pat, kind, JsExpr::Ident(k));
+                    self.pattern(pat, kind, JsExpr::Ident(k.into()));
                 }
             }
             other => {

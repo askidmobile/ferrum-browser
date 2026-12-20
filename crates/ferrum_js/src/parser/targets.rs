@@ -23,15 +23,24 @@ impl Parser<'_> {
         (self.in_async, self.in_generator, self.no_suspend) = (is_async, is_generator, true);
         let outer = self.allow_target;
         self.allow_target |= !arrow;
+        let prev_pos = self.pos_override.take();
         let result = self.parse_params();
+        self.pos_override = prev_pos;
         self.allow_target = outer;
         (self.in_async, self.in_generator, self.no_suspend) = context;
         result
     }
 
-    pub(super) fn interpolation(&mut self, source: &str) -> Result<JsExpr, String> {
+    pub(super) fn interpolation(&mut self, source: &str, outer_pos: u32) -> Result<JsExpr, String> {
+        let parent_origin = self.script_origin();
+        let sub_origin = ScriptOrigin::new_subslice(Arc::from(source), parent_origin, outer_pos);
+        let mapped_pos = self
+            .pos_override
+            .map_or(outer_pos, |base| base.saturating_add(outer_pos));
         let mut p = Parser {
-            source_arc: None,
+            origin: Some(sub_origin),
+            source_url: None,
+            pos_override: Some(mapped_pos),
             source,
             stream: TokenStream::new(source, false, true)?,
             depth: self.depth,
@@ -172,6 +181,7 @@ impl Parser<'_> {
         let old_generator = std::mem::replace(&mut self.in_generator, is_generator);
         let old_forbidden = std::mem::replace(&mut self.no_suspend, false);
         let allow_return=std::mem::replace(&mut self.allow_return,true);
+        let prev_pos = self.pos_override.take();
         let body = self
             .validate_params(params, simple_duplicates && simple)
             .and_then(|()| self.parse_block())
@@ -179,6 +189,7 @@ impl Parser<'_> {
                 self.validate_scope(&stmts,params,false)?;
                 Ok(stmts)
             });
+        self.pos_override = prev_pos;
         self.allow_return=allow_return;
         self.no_suspend = old_forbidden;
         self.strict = outer;
@@ -347,9 +358,11 @@ impl Parser<'_> {
         if !self.plain_keyword(Keyword::Import) {
             return Err("SyntaxError: escaped import keyword".into());
         }
+        let pos = self.node_pos(self.current_start());
         self.bump();
-        let mut import = JsExpr::Ident("import".into());
+        let mut import = JsExpr::Ident(IdentExpr::new("import", pos));
         if self.eat(&LexTok::Dot) {
+            let member_pos = self.node_pos(self.current_start());
             let plain = !self.current_escaped();
             let name = self.expect_ident()?;
             if !plain {
@@ -363,6 +376,7 @@ impl Parser<'_> {
                 object: import,
                 prop: name,
                 optional: false,
+                pos: member_pos,
                 ic: MemberIc::new(),
             }));
             if meta {
@@ -381,12 +395,13 @@ impl Parser<'_> {
             callee: import,
             args: args.into_boxed_slice(),
             optional: false,
+            pos,
         })))
     }
 }
 fn simple(expr: &JsExpr) -> Option<BindingPattern> {
     match expr {
-        JsExpr::Ident(name) => Some(BindingPattern::Ident(name.clone())),
+        JsExpr::Ident(name) => Some(BindingPattern::Ident(name.as_str().to_owned())),
         JsExpr::Member(m) if !m.optional => Some(BindingPattern::Target(Box::new(expr.clone()))),
         JsExpr::Index {
             optional: false, ..
@@ -401,6 +416,7 @@ fn element(expr: &JsExpr) -> Option<(BindingPattern, Option<JsExpr>)> {
             infer_name: _,
             target,
             value,
+            ..
         } => Some((pattern(target)?, Some((**value).clone()))),
         JsExpr::DestructureAssign { pattern, value } => {
             Some(((**pattern).clone(), Some((**value).clone())))

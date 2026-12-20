@@ -526,21 +526,29 @@ fn upgrade(rt: &mut JsRuntime, id: NodeId, def: &Rc<Definition>) {
     {
         return;
     }
-    let observed = rt
-        .doc
-        .as_element(id)
-        .unwrap()
-        .attributes
-        .iter()
-        .filter(|(k, _)| def.observed.contains(k))
-        .cloned()
-        .collect::<Vec<_>>();
+    let observed = {
+        let el = rt.doc.as_element(id).unwrap();
+        el.attributes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (k, v))| {
+                let local = el.attr_local_name(i).unwrap_or(k);
+                def.observed.iter().any(|o| o == local).then(|| {
+                    (
+                        local.to_owned(),
+                        v.clone(),
+                        el.attr_namespace(i).map(str::to_owned),
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+    };
     let connected = rt.doc.composed_root(id) == rt.current_doc_root();
     if let Err(error) = initialize(rt, id, def, &[]) {
         report(rt, id, error);
         return;
     }
-    for (name, value) in observed {
+    for (name, value, ns) in observed {
         invoke(
             rt,
             id,
@@ -549,7 +557,7 @@ fn upgrade(rt: &mut JsRuntime, id: NodeId, def: &Rc<Definition>) {
                 JsVal::str(name),
                 JsVal::Null,
                 JsVal::str(value),
-                JsVal::Null,
+                ns.map_or(JsVal::Null, JsVal::str),
             ],
         );
     }
@@ -651,7 +659,7 @@ pub(crate) fn flush(rt: &mut JsRuntime) {
                     rt.with_realm(r, |rt| upgrade_node(rt, id));
                 }
             }
-            Reaction::Attribute(id, k, old, new) => {
+            Reaction::Attribute(id, k, old, new, ns) => {
                 if let Some((def_realm, def)) = rt.custom.elements.get(&id).cloned()
                     && let Some(f) = def.attribute
                     && rt.realms.meta(def_realm).is_some()
@@ -665,7 +673,7 @@ pub(crate) fn flush(rt: &mut JsRuntime) {
                                 JsVal::str(k),
                                 old.map_or(JsVal::Null, JsVal::str),
                                 new.map_or(JsVal::Null, JsVal::str),
-                                JsVal::Null,
+                                ns.map_or(JsVal::Null, JsVal::str),
                             ],
                         );
                     });

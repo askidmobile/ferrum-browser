@@ -18,6 +18,7 @@ pub struct TemplateTok {
     pub parts: Vec<Option<crate::value::JsString>>,
     pub raw_parts: Vec<String>,
     pub expr_sources: Vec<String>,
+    pub expr_offsets: Vec<u32>,
 }
 
 /// Public owned token enum retained for [`tokenize_js`] callers and scanner tests.
@@ -610,6 +611,9 @@ pub(crate) struct Lexer<'src> {
     /// token, `prev[1]` the one before it, up to `prev[4]`.
     prev: [PrevTok; 5],
     seen_count: usize,
+    /// Byte span of the URL in the last `//# sourceURL=` / `/*# sourceURL= */`
+    /// pragma found in a real comment (never inside strings or templates).
+    source_url: Option<(u32, u32)>,
 }
 
 impl<'src> Lexer<'src> {
@@ -655,12 +659,54 @@ impl<'src> Lexer<'src> {
             had_nl: false,
             prev: [PrevTok::NONE; 5],
             seen_count: 0,
+            source_url: None,
         })
+    }
+
+    /// Span of the URL of the last `sourceURL` pragma comment lexed so far.
+    #[inline]
+    pub(crate) fn source_url_span(&self) -> Option<(u32, u32)> {
+        self.source_url
+    }
+
+    /// Records a `# sourceURL=<url>` / `@ sourceURL=<url>` pragma from the body
+    /// of a comment spanning `body` (byte offsets into `self.src`). The URL ends
+    /// at the first ASCII whitespace; quotes make the pragma invalid.
+    fn note_comment_pragma(&mut self, body_start: usize, body_end: usize) {
+        let bytes = self.bytes;
+        if !matches!(bytes.get(body_start), Some(b'#' | b'@')) {
+            return;
+        }
+        let mut i = body_start + 1;
+        let ws_start = i;
+        while i < body_end && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        const KEY: &[u8] = b"sourceURL=";
+        if i == ws_start || !bytes[i..body_end].starts_with(KEY) {
+            return;
+        }
+        let url_start = i + KEY.len();
+        let mut end = url_start;
+        while end < body_end && !bytes[end].is_ascii_whitespace() {
+            if matches!(bytes[end], b'"' | b'\'') {
+                return;
+            }
+            end += 1;
+        }
+        if end > url_start && self.src.is_char_boundary(url_start) && self.src.is_char_boundary(end) {
+            self.source_url = Some((url_start as u32, end as u32));
+        }
     }
 
     #[inline]
     pub(crate) fn pos(&self) -> usize {
         self.pos
+    }
+
+    #[inline]
+    pub(crate) fn src(&self) -> &'src str {
+        self.src
     }
 
     #[inline]
@@ -886,6 +932,7 @@ impl<'src> Lexer<'src> {
                             && (self.seen_count == 0 || self.had_nl)
                             && bytes[self.pos..].starts_with(b"-->"))))
             {
+                let comment_start = self.pos;
                 while self.pos < bytes.len() {
                     self.pos += scanners::scan_line_comment(&bytes[self.pos..]);
                     if self.pos >= bytes.len() || line_at(self.pos) {
@@ -893,10 +940,14 @@ impl<'src> Lexer<'src> {
                     }
                     self.pos += 1;
                 }
+                if b == b'/' {
+                    self.note_comment_pragma(comment_start + 2, self.pos);
+                }
                 continue;
             }
             // Block comments `/* ... */`
             if self.pos + 1 < bytes.len() && b == b'/' && bytes[self.pos + 1] == b'*' {
+                let comment_start = self.pos;
                 self.pos += 2;
                 loop {
                     self.pos += scanners::scan_block_comment(&bytes[self.pos..]);
@@ -907,6 +958,7 @@ impl<'src> Lexer<'src> {
                     if cur == b'*' {
                         if bytes[self.pos + 1] == b'/' {
                             self.pos += 2;
+                            self.note_comment_pragma(comment_start + 2, self.pos - 2);
                             break;
                         }
                         self.pos += 1;
@@ -1489,6 +1541,7 @@ fn read_template_literal(
     let mut parts = Vec::new();
     let mut raw_parts = Vec::new();
     let mut expr_sources = Vec::new();
+    let mut expr_offsets = Vec::new();
     let mut cur = String::new();
     let mut raw_cur = String::new();
     use crate::value::JsString;
@@ -1515,6 +1568,7 @@ fn read_template_literal(
                     parts,
                     raw_parts,
                     expr_sources,
+                    expr_offsets,
                 })),
                 i + 1,
             ));
@@ -1580,6 +1634,7 @@ fn read_template_literal(
                 return Err(format!("Unclosed substitution in template at byte {expr_start}"));
             }
             push_aux(&mut expr_sources, alloc_str(&src[expr_start..i])?)?;
+            push_aux(&mut expr_offsets, (expr_start - start) as u32)?;
             i += 1; // consume `}`
             continue;
         }

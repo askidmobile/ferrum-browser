@@ -498,7 +498,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     rt.set_global("crossOriginIsolated", JsVal::Bool(rt.workers.isolated));
     rt.set_global(
         "isSecureContext",
-        JsVal::Bool(rt.base_url.is_https() || rt.base_url.is_loopback()),
+        JsVal::Bool(crate::webcrypto::is_secure_context(rt)),
     );
 }
 fn install_scope(rt: &mut JsRuntime, name: String) {

@@ -808,7 +808,7 @@ fn codex_round1_live_attr_clone_adopt_mirror_script_reconcile_and_xpath_pi() {
     let main_html = r#"<!doctype html><html><body>
         <iframe id="child" src="/child.html"></iframe>
     </body></html>"#;
-    let child_html = r#"<!doctype html><html><body><div id="box"></div></body></html>"#;
+    let child_html = r#"<!doctype html><html><body><div id="box"></div><script id="empty-seed"></script></body></html>"#;
 
     let (base, server) = common::server(3, move |req| {
         let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
@@ -960,6 +960,42 @@ fn codex_round1_live_attr_clone_adopt_mirror_script_reconcile_and_xpath_pi() {
                 childDoc.body.append(batchSc, batchMarker);
                 if (document.getElementById("child").contentWindow.__sawBatchMarker !== true) {
                     return "mirror-batch-order-broken";
+                }
+
+                // 9. Codex Round 4a: Reinserting an initially empty mirrored <script> runs connection steps
+                const childWin = document.getElementById("child").contentWindow;
+                const seedSc = childDoc.getElementById("empty-seed");
+                seedSc.remove();
+                seedSc.textContent = "window.__seedReinsertedRan = 1;";
+                childDoc.body.appendChild(seedSc);
+                if (childWin.__seedReinsertedRan !== 1) {
+                    return "mirror-reinsert-did-not-run";
+                }
+
+                // 10. Codex Round 4b: Synchronous callback from inserted script resolves document.currentScript identity
+                let capturedScript = null;
+                childWin.captureCurrent = (node) => { capturedScript = node; };
+                const idSc = childDoc.createElement("script");
+                idSc.textContent = "captureCurrent(document.currentScript);";
+                childDoc.body.appendChild(idSc);
+                if (capturedScript !== idSc) {
+                    return "mirror-current-script-identity-null";
+                }
+
+                // 11. Codex Round 4c: Custom element attributeChangedCallback fires with namespace on setAttributeNS/removeAttributeNS
+                const ceLog = [];
+                class NsBox extends HTMLElement {
+                    static get observedAttributes() { return ["color"]; }
+                    attributeChangedCallback(name, oldVal, newVal, ns) {
+                        ceLog.push(`${name}|${oldVal}|${newVal}|${ns}`);
+                    }
+                }
+                customElements.define("x-ns-box", NsBox);
+                const ce = document.createElement("x-ns-box");
+                ce.setAttributeNS("urn:test", "p:color", "blue");
+                ce.removeAttributeNS("urn:test", "color");
+                if (ceLog.join(";") !== "color|null|blue|urn:test;color|blue|null|urn:test") {
+                    return "ce-ns-callback:" + ceLog.join(";");
                 }
 
                 return "ok";

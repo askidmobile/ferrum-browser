@@ -1435,9 +1435,7 @@ impl Document {
         let old_value = self
             .as_element(node)
             .and_then(|el| el.find_attr_ns(ns, local).map(|i| el.attributes[i].1.clone()));
-        if ns.is_none() {
-            self.component_attribute(node, local, Some(value));
-        }
+        self.component_attribute_ns(node, ns, local, old_value.as_deref(), Some(value));
         self.attribute_ns_record(node, ns, local, old_value.as_deref());
         let change = self.dirty_generation.wrapping_add(1);
         let mut stored_qname = None;
@@ -1497,9 +1495,7 @@ impl Document {
             let idx = el.find_attr_ns(ns, local_name)?;
             (idx, el.attributes[idx].0.clone(), el.attributes[idx].1.clone())
         };
-        if ns.is_none() {
-            self.component_attribute(node, local_name, None);
-        }
+        self.component_attribute_ns(node, ns, local_name, Some(&old_val), None);
         self.attribute_ns_record(node, ns, local_name, Some(&old_val));
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {

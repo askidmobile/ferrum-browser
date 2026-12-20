@@ -797,6 +797,70 @@ impl RealmTable {
             .map_or(current_base, |i| &i.document_base_url)
     }
 
+    #[inline]
+    pub(crate) fn dom_interface_for(
+        &self,
+        realm: RealmId,
+        current: &FxHashMap<&'static str, ObjId>,
+        key: &str,
+    ) -> Option<ObjId> {
+        if realm == self.current {
+            return current.get(key).copied();
+        }
+        self.slots
+            .get(realm as usize)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.saved.as_ref())
+            .and_then(|i| i.dom_interfaces.get(key).copied())
+    }
+
+    #[inline]
+    pub(crate) fn timeline_for<'a>(
+        &'a self,
+        realm: RealmId,
+        current: &'a crate::performance::Timeline,
+    ) -> Option<&'a crate::performance::Timeline> {
+        if realm == self.current {
+            return Some(current);
+        }
+        self.slots
+            .get(realm as usize)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.saved.as_ref())
+            .map(|i| &i.timeline)
+    }
+
+    #[inline]
+    pub(crate) fn indexed_buckets_for(
+        &self,
+        realm: RealmId,
+        current: [Option<ObjId>; 3],
+    ) -> Option<[Option<ObjId>; 3]> {
+        if realm == self.current {
+            return Some(current);
+        }
+        self.slots
+            .get(realm as usize)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.saved.as_ref())
+            .map(|i| i.indexed_buckets_handles)
+    }
+
+    pub(crate) fn timeline_is_platform_object_any_realm(
+        &self,
+        current: &crate::performance::Timeline,
+        id: ObjId,
+    ) -> bool {
+        if current.is_platform_object(id) {
+            return true;
+        }
+        self.slots
+            .iter()
+            .flatten()
+            .filter_map(|s| s.saved.as_ref())
+            .any(|i| i.timeline.is_platform_object(id))
+    }
+
     pub(crate) fn set_document_base_url_for(&mut self, realm: RealmId, url: Url, current_base: &mut Url) {
         if realm == self.current {
             *current_base = url;
