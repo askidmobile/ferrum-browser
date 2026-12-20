@@ -97,13 +97,17 @@ impl FontSet {
         let loaded = slot.is_some();
         *state = slot.map_or(State::Failed, State::Ready);
         js.view.invalidate();
-        let now = std::time::Instant::now();
-        if loaded {
-            self.coalesced_since.get_or_insert(now);
+        if !loaded {
+            // Immediately trigger `FontSet::resolve()` on failure so fallback
+            // `src: url(bad), url(valid)` candidates start downloading right away.
+            self.coalesced_since = None;
+            return true;
         }
+        let now = std::time::Instant::now();
+        self.coalesced_since.get_or_insert(now);
         if !allow_coalesce {
             self.coalesced_since = None;
-            return loaded;
+            return true;
         }
         self.take_coalesced_flush(now)
     }

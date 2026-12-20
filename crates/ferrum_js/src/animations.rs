@@ -1515,9 +1515,13 @@ impl JsRuntime {
                 }
             }
         }
+        // Prune inactive `underlying` entries ONLY for nodes in `delta` (whose fresh
+        // unanimated cascade style is already in `delta`); retain non-`delta` entries
+        // so recently stopped or cancelled animations on other nodes still emit their
+        // restoring unanimated sample on the next `animation_samples()` pass.
         self.animations
             .underlying
-            .retain(|n, _| active_nodes.contains(n));
+            .retain(|n, _| !delta.contains_key(n) || active_nodes.contains(n));
         for &n in &active_nodes {
             if let Some(st) = delta.get(&n) {
                 self.animations.underlying.insert(n, st.clone());

@@ -122,7 +122,10 @@ fn assert_matches_full_repaint_reference_with_tol(
         ..Default::default()
     });
     // Force a full page & chrome repaint on `app` into `ref_win` via 1px height wobble and back,
-    // preserving exact scroll_y, zoom, and hovered_link.
+    // preserving exact scroll_y, zoom, and hovered_link. For in-process tabs, avoid calling
+    // `app.tick()` during reference generation so suppressed scroll-hover retests, JS timers,
+    // and animations remain frozen at the exact state of `actual_snapshot`.
+    let is_remote = app.cur_tab().js.is_none();
     let saved_sy = app.cur_tab().scroll_y;
     app.handle_event(
         WindowEvent::Resized {
@@ -132,7 +135,9 @@ fn assert_matches_full_repaint_reference_with_tol(
         },
         &mut ref_win,
     );
-    app.tick(&mut ref_win);
+    if is_remote {
+        app.tick(&mut ref_win);
+    }
     app.render_and_present(&mut ref_win);
     app.handle_event(
         WindowEvent::Resized {
@@ -144,17 +149,12 @@ fn assert_matches_full_repaint_reference_with_tol(
     );
     // Restore exact scroll_y in case height+2 clamped near document bottom.
     if (app.cur_tab().scroll_y - saved_sy).abs() > 0.01 {
-        let vp = ferrum_layout::Rect {
-            x: 0.0,
-            y: 0.0,
-            width: app.cur_tab().viewport_w,
-            height: app.cur_tab().viewport_h,
-        };
         let delta = saved_sy - app.cur_tab().scroll_y;
         app.cur_tab_mut().scroll_by(0.0, delta);
-        let _ = vp;
     }
-    app.tick(&mut ref_win);
+    if is_remote {
+        app.tick(&mut ref_win);
+    }
     app.render_and_present(&mut ref_win);
     // Sync `actual_win` back to the post-reference state so subsequent incremental steps continue cleanly.
     match actual_win {
@@ -698,6 +698,92 @@ fn active_scroll_suppresses_hover_cascade_and_localizes_settled_hover_transition
         &mut scaled_win,
         "after transform: scale(3) :hover box-shadow + outline localized repaint",
     );
+
+    // 4. Cancelling an animation on an unrelated element `#other` right before hovering a
+    //    motion-bearing element `#mover` (`sample_animations_for_nodes`) must preserve
+    //    `#other`'s underlying base style so `#other` restores cleanly to its unanimated opacity!
+    let cancel_html = r#"<!doctype html><html><head><meta charset="utf-8"><style>
+        body { margin: 0; background: #0f172a; }
+        #other { width: 80px; height: 60px; background: rgb(239, 68, 68); opacity: 1; }
+        #mover {
+            width: 100px; height: 60px; margin-top: 20px;
+            background-color: rgb(30, 41, 59);
+            transition: background-color 0.04s linear;
+        }
+        #mover:hover { background-color: rgb(59, 130, 246); }
+    </style></head><body><div id="other"></div><div id="mover"></div></body></html>"#;
+    let mut cancel_win = PlatformWindow::new_headless(WindowConfig {
+        width: 400,
+        height: 300,
+        ..Default::default()
+    });
+    let mut cancel_app = BrowserApp::new_isolated(400, 300, Some(&data_url(cancel_html)));
+    wait_ready(&mut cancel_app, &mut cancel_win);
+    {
+        let js = cancel_app.cur_tab_mut().js.as_mut().unwrap();
+        js.eval_script(
+            "window.__a = document.getElementById('other').animate([{opacity: 0.2}, {opacity: 0.2}], {duration: 5000});",
+        )
+        .unwrap();
+    }
+    cancel_app.tick(&mut cancel_win);
+    cancel_app.render_and_present(&mut cancel_win);
+    let cancel_epoch_before = cancel_app.cur_tab().paint_epoch();
+    {
+        let js = cancel_app.cur_tab_mut().js.as_mut().unwrap();
+        let op = js
+            .eval_script("getComputedStyle(document.getElementById('other')).opacity")
+            .unwrap();
+        assert_eq!(js.val_to_string(&op), "0.2");
+        // Cancel `#other`'s animation without flushing layout yet, then immediately hover `#mover`!
+        js.eval_script("window.__a.cancel();").unwrap();
+    }
+    let cvp = cancel_app.chrome_layout.webpage_viewport;
+    cancel_app.handle_event(
+        WindowEvent::MouseMove {
+            x: cvp.x + 40.0,
+            y: cvp.y + 100.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut cancel_win,
+    );
+    cancel_app.tick(&mut cancel_win);
+    cancel_app.render_and_present(&mut cancel_win);
+    let restored_op = {
+        let js = cancel_app.cur_tab_mut().js.as_mut().unwrap();
+        let op = js
+            .eval_script("getComputedStyle(document.getElementById('other')).opacity")
+            .unwrap();
+        js.val_to_string(&op)
+    };
+    assert_eq!(
+        restored_op, "1",
+        "cancelled animation on non-delta node must restore unanimated opacity after hover reconciliation"
+    );
+    let other_px_y = (cvp.y as u32) + 20;
+    let other_px = headless_fb(&cancel_win)[(other_px_y * 400 + 20) as usize];
+    assert_eq!(
+        other_px, 0xFFEF4444,
+        "cancelled #other pixel must immediately repaint at full opacity 1.0 (0xFFEF4444), got 0x{other_px:08X}"
+    );
+    // Let `#mover`'s 40ms localized transition finish so `assert_matches_full_repaint_reference`
+    // compares settled pixels (without any in-flight wall-clock transition drift) while
+    // `paint_epoch` confirms no full-document cascade ever occurred.
+    thread::sleep(Duration::from_millis(60));
+    cancel_app.tick(&mut cancel_win);
+    if cancel_app.needs_redraw {
+        cancel_app.render_and_present(&mut cancel_win);
+    }
+    assert_eq!(
+        cancel_app.cur_tab().paint_epoch(),
+        cancel_epoch_before,
+        "non-delta animation cancel + localized hover transition must not bump paint_epoch"
+    );
+    assert_matches_full_repaint_reference(
+        &mut cancel_app,
+        &mut cancel_win,
+        "after non-delta animation cancel + localized hover transition",
+    );
 }
 
 #[test]
@@ -941,13 +1027,26 @@ fn large_data_and_blob_images_decode_off_thread_in_threaded_worker_tab() {
     let port = listener.local_addr().unwrap().port();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_srv = Arc::clone(&stop);
+    let good_font_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let good_font_srv = Arc::clone(&good_font_hits);
     let html = Arc::new(format!(
-        r#"<!doctype html><html><head><meta charset="utf-8"><title>Pending</title></head><body>
+        r#"<!doctype html><html><head><meta charset="utf-8"><title>Pending</title><style>
+            @font-face {{
+                font-family: "DynFallback";
+                src: url("/bad.ttf"), url("/good.ttf");
+            }}
+        </style></head><body>
+            <div id="ftxt">Проверка фолбэка шрифта</div>
             <img id="dimg" src="data:image/png;base64,{b64}" width="120" height="80">
             <img id="bimg" width="120" height="80">
             <script>
               const dimg = document.getElementById("dimg");
               const bimg = document.getElementById("bimg");
+              window.addEventListener("load", () => {{
+                setTimeout(() => {{
+                  document.getElementById("ftxt").style.fontFamily = "DynFallback, sans-serif";
+                }}, 20);
+              }});
               function check() {{
                 if (dimg.complete && dimg.naturalWidth === 120 && bimg.complete && bimg.naturalWidth === 120) {{
                   document.title = "InlineAsyncOk:" + dimg.naturalHeight + ":" + bimg.naturalHeight;
@@ -969,6 +1068,7 @@ fn large_data_and_blob_images_decode_off_thread_in_threaded_worker_tab() {
                 break;
             };
             let html = Arc::clone(&html);
+            let good_font_srv = Arc::clone(&good_font_srv);
             thread::spawn(move || {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut buf = [0u8; 2048];
@@ -986,6 +1086,15 @@ fn large_data_and_blob_images_decode_off_thread_in_threaded_worker_tab() {
                     );
                     let _ = s.write_all(hdr.as_bytes());
                     let _ = s.write_all(html.as_bytes());
+                } else if req.starts_with("GET /bad.ttf ") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else if req.starts_with("GET /good.ttf ") {
+                    good_font_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
                 } else {
                     let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
                 }
@@ -994,7 +1103,8 @@ fn large_data_and_blob_images_decode_off_thread_in_threaded_worker_tab() {
     });
 
     // `BrowserApp::new_isolated_desktop` uses a dedicated worker thread with `net_waker` active,
-    // exercising the async `TabPool` decode path for both `data:` and `blob:` >= 16 KB images!
+    // exercising the async `TabPool` decode path for both `data:` and `blob:` >= 16 KB images
+    // and dynamic post-load `@font-face` fallback advancement when the first URL fails!
     let mut win = PlatformWindow::new_headless(WindowConfig {
         width: 800,
         height: 600,
@@ -1009,7 +1119,9 @@ fn large_data_and_blob_images_decode_off_thread_in_threaded_worker_tab() {
         if app.needs_redraw {
             app.render_and_present(&mut win);
         }
-        if app.cur_tab().title == "InlineAsyncOk:80:80" {
+        if app.cur_tab().title == "InlineAsyncOk:80:80"
+            && good_font_hits.load(Ordering::SeqCst) >= 1
+        {
             break;
         }
         thread::sleep(Duration::from_millis(5));
@@ -1018,6 +1130,10 @@ fn large_data_and_blob_images_decode_off_thread_in_threaded_worker_tab() {
         app.cur_tab().title,
         "InlineAsyncOk:80:80",
         "large >=16KB data: and blob: images must decode off-thread on TabPool and fire onload"
+    );
+    assert!(
+        good_font_hits.load(Ordering::SeqCst) >= 1,
+        "failed dynamic @font-face primary URL must immediately advance FontSet::resolve to fallback URL"
     );
     app.shutdown();
     stop.store(true, Ordering::Relaxed);
