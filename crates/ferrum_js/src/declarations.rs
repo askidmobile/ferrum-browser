@@ -5,8 +5,8 @@ use crate::value::{JsVal, ObjectKind};
 use crate::web_apis::{camel_to_kebab, unwrap_dom_node};
 use ferrum_css::shorthand::{
     apply_declaration_to_list, canonical_property_alias, declared_property_names,
-    excluded_from_all, expand_declaration_list, property_value, remove_property_from_list,
-    serialize_cssom_declarations, serialize_declarations_for_attribute,
+    excluded_from_all, expand_declaration_list, needs_cssom_override, property_value,
+    remove_property_from_list, serialize_cssom_declarations,
 };
 use ferrum_css::{BoxSizing, CssColor, Declaration, GridTrack, LengthVal, parse_declarations};
 use ferrum_html::NodeId;
@@ -143,6 +143,16 @@ fn css_name(key: &str) -> String {
     }
 }
 fn declarations(rt: &JsRuntime, n: NodeId) -> Vec<Declaration> {
+    if let Some(items) = rt.doc.as_element(n).and_then(|e| e.cssom_style.as_ref()) {
+        return items
+            .iter()
+            .map(|(p, v, imp)| Declaration {
+                property: p.clone(),
+                value: v.clone(),
+                important: *imp,
+            })
+            .collect();
+    }
     let raw = rt
         .doc
         .as_element(n)
@@ -169,9 +179,15 @@ pub(crate) fn read_only(rt: &mut JsRuntime) -> JsVal {
     )
 }
 
-/// `style` attribute text for a declaration list (the attribute is the backing store).
-fn serialize(decls: &[Declaration]) -> String {
-    serialize_declarations_for_attribute(decls)
+fn write_style(rt: &mut JsRuntime, n: NodeId, list: &[Declaration]) {
+    let css_text = serialize_cssom_declarations(list);
+    let override_decls = needs_cssom_override(list).then(|| {
+        list.iter()
+            .map(|d| (d.property.clone(), d.value.clone(), d.important))
+            .collect()
+    });
+    rt.doc.set_cssom_style(n, &css_text, override_decls);
+    rt.dom_mutated = true;
 }
 
 /// Specified value and priority of `canon`, letting longhands reset by `all` report the
@@ -191,10 +207,18 @@ pub(crate) fn update(rt: &mut JsRuntime, n: NodeId, k: &str, s: &str, priority: 
         canonical_property_alias(k)
     };
     let mut list = declarations(rt, n);
+    let prev = list.clone();
     if s.is_empty() {
-        let before_len = list.len();
         let old = remove_property_from_list(&mut list, canon);
-        if old.is_empty() && list.len() == before_len {
+        if old.is_empty()
+            && list.len() == prev.len()
+            && list
+                .iter()
+                .zip(prev.iter())
+                .all(|(a, b)| {
+                    a.property == b.property && a.value == b.value && a.important == b.important
+                })
+        {
             return;
         }
     } else {
@@ -208,7 +232,6 @@ pub(crate) fn update(rt: &mut JsRuntime, n: NodeId, k: &str, s: &str, priority: 
         }
         let mut value = values.remove(0);
         value.important = important;
-        let prev = list.clone();
         apply_declaration_to_list(&mut list, &value);
         if list.len() == prev.len()
             && list
@@ -219,8 +242,7 @@ pub(crate) fn update(rt: &mut JsRuntime, n: NodeId, k: &str, s: &str, priority: 
             return;
         }
     }
-    rt.doc.set_attribute(n, "style", &serialize(&list));
-    rt.dom_mutated = true;
+    write_style(rt, n, &list);
 }
 pub(crate) fn set(rt: &mut JsRuntime, n: NodeId, key: &str, v: &JsVal) {
     let text = if matches!(v, JsVal::Null) {
@@ -230,8 +252,7 @@ pub(crate) fn set(rt: &mut JsRuntime, n: NodeId, key: &str, v: &JsVal) {
     };
     if key == "cssText" {
         let expanded = expand_declaration_list(parse_declarations(&text));
-        rt.doc.set_attribute(n, "style", &serialize(&expanded));
-        rt.dom_mutated = true;
+        write_style(rt, n, &expanded);
     } else if key != "length" && crate::vm::array::index(key).is_none() {
         update(rt, n, &property(key), &text, "")
     }

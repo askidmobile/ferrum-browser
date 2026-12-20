@@ -704,3 +704,63 @@ fn grid_pseudo_element_percentage_width_and_padding_resolve_against_grid_area() 
         before.dims
     );
 }
+
+#[test]
+fn inline_grid_pseudo_definite_width_and_rtl_override_find_in_page() {
+    let html = r#"
+    <body style="margin:0">
+      <div id="ig"><div id="cell"></div></div>
+      <div><bdo id="b" dir="rtl">hello</bdo></div>
+    </body>
+    "#;
+    let css = parse_stylesheet(
+        r#"
+        #ig {
+            display: inline-grid;
+            grid-template-columns: auto auto;
+        }
+        #ig::before {
+            content: "";
+            width: 100px;
+            height: 20px;
+        }
+        #cell {
+            width: 50px;
+            height: 20px;
+        }
+        "#,
+    );
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[css],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut FontSystem::new(),
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    let ig_rect = tree.node_bounds[&doc.get_element_by_id("ig").unwrap()];
+    let cell_rect = tree.node_bounds[&doc.get_element_by_id("cell").unwrap()];
+    assert!(
+        (ig_rect.width - 150.0).abs() < 0.1
+            && (cell_rect.x - 100.0).abs() < 0.1
+            && (cell_rect.width - 50.0).abs() < 0.1,
+        "expected inline-grid 150px wide with #cell at x=100, got ig={ig_rect:?}, cell={cell_rect:?}"
+    );
+
+    // Find-in-page must search logical text `"hello"` even when `<bdo dir="rtl">` paints `"olleh"`.
+    let logical_hits = tree.find_text_matches("hello");
+    let reversed_hits = tree.find_text_matches("olleh");
+    assert_eq!(logical_hits.len(), 1, "expected 1 find-in-page match for logical 'hello'");
+    assert!(reversed_hits.is_empty(), "visual reversal 'olleh' must not match find-in-page");
+}

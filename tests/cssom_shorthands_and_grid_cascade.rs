@@ -330,6 +330,7 @@ fn review_regressions_important_all_var_shorthand_computed_spacing_oof_grid_and_
           @layer foo\.bar {
             #escaped_layer { width: 123px; }
           }
+          #pending_rm { display: grid; row-gap: 6px; column-gap: 8px; }
         </style>
         <body>
           <div id="imp_attr" style="margin-top: 10px !important; margin: 5px"></div>
@@ -346,6 +347,9 @@ fn review_regressions_important_all_var_shorthand_computed_spacing_oof_grid_and_
           <div id="interleaved" style="margin-top: 1px; margin-inline-start: 20px; margin-right: 1px; margin-bottom: 1px; margin-left: 1px"></div>
           <div id="mapped_override" style="margin: 1px; margin-inline-start: 20px; margin-left: 3px"></div>
           <div id="escaped_layer" style="display: none"></div>
+          <div id="no_all" style="width: 100px; color: rgb(255, 0, 0)"></div>
+          <div id="all_override" style="all: initial; color: rgb(0, 128, 0)"></div>
+          <div id="pending_rm" style="--g: 10px 24px; gap: var(--g)"></div>
           <div id="max_fc" style="width: 400px; max-width: fit-content(100px); font-size: 16px">aa bb cc dd ee ff gg hh ii jj kk ll mm nn</div>
         </body>"#,
     );
@@ -453,6 +457,19 @@ fn review_regressions_important_all_var_shorthand_computed_spacing_oof_grid_and_
         const mfcW = Math.round(document.getElementById('max_fc').getBoundingClientRect().width);
         out.push(mfcW === 100);
 
+        // Round-3 Codex P2s: removing `all` without wiping unrelated declarations & removing one
+        // longhand of a pending `var()` shorthand without wiping remaining pending longhands.
+        const na = document.getElementById('no_all');
+        const naRemoved = na.style.removeProperty('all');
+        out.push(naRemoved, na.style.width, na.style.color);
+        const ao = document.getElementById('all_override');
+        ao.style.all = '';
+        out.push(ao.style.color, getComputedStyle(ao).color);
+        const pr = document.getElementById('pending_rm');
+        pr.style.removeProperty('row-gap');
+        const prs = getComputedStyle(pr);
+        out.push(pr.style.length, prs.rowGap, prs.columnGap);
+
         out.join('|')
         "#,
     );
@@ -524,6 +541,14 @@ fn review_regressions_important_all_var_shorthand_computed_spacing_oof_grid_and_
             "123px",
             "true",
             "true",
+            "",
+            "100px",
+            "rgb(255, 0, 0)",
+            "rgb(0, 128, 0)",
+            "rgb(0, 128, 0)",
+            "2",
+            "6px",
+            "24px",
         ]
         .join("|")
     );

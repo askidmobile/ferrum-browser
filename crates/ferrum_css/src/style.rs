@@ -2173,11 +2173,18 @@ fn compute_node<'a, 'b>(
         });
     }
 
-    // 3. Inline `style="..."` attribute
-    let inline_decls = el
-        .get_attr("style")
-        .map(parse_declarations)
-        .unwrap_or_default();
+    // 3. Inline `style="..."` attribute (or live CSSOM declaration list when partial pending
+    // `var()` substitutions / longhand removals are active).
+    let (inline_decls, inline_subsets) = if let Some(items) = el.cssom_style.as_ref() {
+        crate::shorthand::inline_cascade_declarations(items)
+    } else {
+        (
+            el.get_attr("style")
+                .map(parse_declarations)
+                .unwrap_or_default(),
+            Vec::new(),
+        )
+    };
     for (di, d) in inline_decls.iter().enumerate() {
         matched.push(MatchedDecl {
             key: (
@@ -2372,6 +2379,9 @@ fn compute_node<'a, 'b>(
             prev_inline_c = m.key.2 == 1;
         }
         let val = style.custom_props.substitute(&m.decl.value);
+        let inline_owned = (m.key.2 == 1)
+            .then(|| inline_subsets.get(m.key.5 as usize).and_then(Option::as_deref))
+            .flatten();
         if m.pseudo_el.is_none() {
             let trimmed = val.trim();
             if trimmed.eq_ignore_ascii_case("revert") || trimmed.eq_ignore_ascii_case("revert-layer") {
@@ -2388,7 +2398,15 @@ fn compute_node<'a, 'b>(
                         &fallback
                     }
                 };
-                if m.decl.property == "all" {
+                if let Some(owned) = inline_owned {
+                    for &lh in owned {
+                        let prop = map_logical_prop(lh, style.direction_rtl);
+                        wide::copy(&mut style, target_style, prop);
+                        if prop == "display" {
+                            legacy_box = false;
+                        }
+                    }
+                } else if m.decl.property == "all" {
                     wide::copy_all(&mut style, target_style);
                     legacy_box = false;
                 } else {
@@ -2528,6 +2546,53 @@ fn compute_node<'a, 'b>(
             continue;
         }
         let trimmed_val = val.trim();
+        if let Some(owned) = inline_owned {
+            let expanded = crate::shorthand::expand_declaration(&Declaration {
+                property: m.decl.property.clone(),
+                value: trimmed_val.to_owned(),
+                important: m.decl.important,
+            });
+            if expanded.len() > 1
+                || expanded
+                    .first()
+                    .is_some_and(|e| e.property != m.decl.property)
+            {
+                for item in expanded {
+                    if !owned.contains(&item.property.as_str()) {
+                        continue;
+                    }
+                    let iv = item.value.trim();
+                    if matches!(
+                        item.property.as_str(),
+                        "grid-row-start"
+                            | "grid-row-end"
+                            | "grid-column-start"
+                            | "grid-column-end"
+                    ) && iv.to_ascii_lowercase().contains("sibling-index")
+                    {
+                        let sib_idx = *cached_sibling_index.get_or_insert_with(|| {
+                            doc.nodes[node.0]
+                                .parent
+                                .and_then(|p| {
+                                    doc.element_children(p).into_iter().position(|cid| cid == node)
+                                })
+                                .map_or(1, |idx| idx as i32 + 1)
+                        });
+                        grid::apply(&mut style, &item.property, iv, unit_ctx, sib_idx);
+                    } else {
+                        apply_declaration(
+                            &mut style,
+                            parent_style,
+                            &item.property,
+                            iv,
+                            unit_ctx,
+                            parent_unit_ctx,
+                        );
+                    }
+                }
+            }
+            continue;
+        }
         if matches!(
             m.decl.property.as_str(),
             "grid-area"

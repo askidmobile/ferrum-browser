@@ -612,9 +612,19 @@ enum Slot<'a> {
     Absent,
 }
 
+/// A non-custom declaration with an empty value acts as an internal CSSOM tombstone masking a
+/// single longhand that was removed from an active pending-substitution `var()` shorthand.
+fn is_tombstone(d: &Declaration) -> bool {
+    !d.property.starts_with("--") && d.value.is_empty()
+}
+
 fn longhand_slot<'a>(list: &'a [Declaration], prop: &str) -> Slot<'a> {
     if let Some(d) = list.iter().find(|d| d.property == prop) {
-        return Slot::Explicit(d);
+        return if is_tombstone(d) {
+            Slot::Absent
+        } else {
+            Slot::Explicit(d)
+        };
     }
     if let Some(i) = list
         .iter()
@@ -699,15 +709,9 @@ fn apply_item(list: &mut Vec<Declaration>, item: Declaration, block: bool) {
     if let Some(si) = list
         .iter()
         .rposition(|d| pending_longhands(d).is_some_and(|lh| lh.contains(&prop.as_str())))
+        && blocked_by(&list[si])
     {
-        if blocked_by(&list[si]) {
-            return;
-        }
-        if !block && list[si].important && !item.important {
-            // A `style` attribute cannot express a normal longhand overriding one longhand of an
-            // `!important` pending substitution, so the pending shorthand is replaced.
-            list.remove(si);
-        }
+        return;
     }
 
     // The declaration must follow every entry it overrides in the attribute's cascade order:
@@ -735,17 +739,32 @@ fn apply_item(list: &mut Vec<Declaration>, item: Declaration, block: bool) {
         None => list.push(item),
     }
 
-    // Pending shorthands whose longhands are all explicitly overridden no longer contribute.
-    let explicit = |lh: &&str| list.iter().any(|d| d.property == *lh);
+    prune_dead_pending(list);
+}
+
+fn prune_dead_pending(list: &mut Vec<Declaration>) {
+    // Pending shorthands whose longhands are all explicitly overridden or removed no longer contribute.
     let dead: Vec<usize> = list
         .iter()
         .enumerate()
-        .filter(|(_, d)| pending_longhands(d).is_some_and(|lh| lh.iter().all(explicit)))
+        .filter(|(i, d)| pending_longhands(d).is_some() && owned_longhands(list, *i).is_empty())
         .map(|(i, _)| i)
         .collect();
     for i in dead.into_iter().rev() {
         list.remove(i);
     }
+    // Drop tombstones that no longer mask any active pending shorthand.
+    let covered_by_pending: Vec<bool> = list
+        .iter()
+        .map(|d| {
+            !is_tombstone(d)
+                || list
+                    .iter()
+                    .any(|p| pending_longhands(p).is_some_and(|lh| lh.contains(&d.property.as_str())))
+        })
+        .collect();
+    let mut keep = covered_by_pending.into_iter();
+    list.retain(|_| keep.next().unwrap_or(true));
 }
 
 /// Applies a declaration with CSSOM `setProperty` semantics (CSSOM §6.7.3), expanding
@@ -774,6 +793,9 @@ pub fn expand_declaration_list(raw: Vec<Declaration>) -> Vec<Declaration> {
 pub fn declared_property_names(list: &[Declaration]) -> Vec<String> {
     let mut out = Vec::with_capacity(list.len());
     for (i, d) in list.iter().enumerate() {
+        if is_tombstone(d) {
+            continue;
+        }
         if pending_longhands(d).is_some() {
             out.extend(owned_longhands(list, i).into_iter().map(str::to_owned));
         } else {
@@ -811,13 +833,15 @@ pub fn property_value(list: &[Declaration], prop: &str, known_property: bool) ->
     }
 }
 
-/// Removes `prop` (and all constituent longhands / overlapping pending shorthands if `prop` is a
-/// shorthand, or every property reset by `all`) from `list`, returning the previous value.
+/// Removes `prop` (and all constituent longhands if `prop` is a shorthand, or the `all`
+/// declaration itself when `prop == "all"`) from `list`, preserving any remaining longhands of
+/// partially overlapping pending-substitution `var()` shorthands.
 pub fn remove_property_from_list(list: &mut Vec<Declaration>, prop: &str) -> String {
     let canon = canonical_property_alias(prop);
     let old = property_value(list, canon, true).0;
     if canon == "all" {
-        list.retain(|d| excluded_from_all(&d.property));
+        list.retain(|d| d.property != "all");
+        prune_dead_pending(list);
         return old;
     }
     if let Some(longhands) = shorthand_longhands(canon) {
@@ -825,16 +849,35 @@ pub fn remove_property_from_list(list: &mut Vec<Declaration>, prop: &str) -> Str
             if d.property == canon || longhands.contains(&d.property.as_str()) {
                 return false;
             }
-            !pending_longhands(d).is_some_and(|other| other.iter().any(|lh| longhands.contains(lh)))
+            !pending_longhands(d).is_some_and(|other| other.iter().all(|lh| longhands.contains(lh)))
         });
+        for &lh in longhands {
+            let needs_mask = list
+                .iter()
+                .any(|d| pending_longhands(d).is_some_and(|other| other.contains(&lh)));
+            if needs_mask {
+                list.push(Declaration {
+                    property: lh.to_owned(),
+                    value: String::new(),
+                    important: false,
+                });
+            }
+        }
+        prune_dead_pending(list);
         return old;
     }
-    if let Some(idx) = list.iter().position(|d| d.property == canon) {
-        list.remove(idx);
-    } else {
-        // A single longhand cannot be split out of a pending `var()` substitution.
-        list.retain(|d| !pending_longhands(d).is_some_and(|lh| lh.contains(&canon)));
+    list.retain(|d| d.property != canon);
+    let needs_mask = list
+        .iter()
+        .any(|d| pending_longhands(d).is_some_and(|lh| lh.contains(&canon)));
+    if needs_mask {
+        list.push(Declaration {
+            property: canon.to_owned(),
+            value: String::new(),
+            important: false,
+        });
     }
+    prune_dead_pending(list);
     old
 }
 
@@ -968,6 +1011,10 @@ fn serialize_list(decls: &[Declaration], keep_partial_pending: bool) -> String {
             continue;
         }
         let d = &decls[i];
+        if is_tombstone(d) {
+            consumed[i] = true;
+            continue;
+        }
         if pending_longhands(d).is_some() {
             consumed[i] = true;
             // CSSOM omits longhands whose pending substitution was partially overridden; the
@@ -1002,10 +1049,11 @@ fn serialize_list(decls: &[Declaration], keep_partial_pending: bool) -> String {
             let hi = *indices.iter().max().unwrap_or(&i);
             let sh_group = mapping_group(longhands[0]);
             // Collapsing must not move a longhand across an `all` reset, a pending shorthand,
-            // or an intervening logical/physical property from the same resolution group.
+            // a removal tombstone, or an intervening logical/physical property from the same group.
             if decls[lo..=hi].iter().enumerate().any(|(off, x)| {
                 !indices.contains(&(lo + off))
                     && (x.property == "all"
+                        || is_tombstone(x)
                         || pending_longhands(x).is_some()
                         || (sh_group.is_some() && mapping_group(&x.property) == sh_group))
             }) {
@@ -1040,6 +1088,49 @@ pub fn serialize_cssom_declarations(decls: &[Declaration]) -> String {
 /// list (and cascade) when parsed again, including partially overridden pending shorthands.
 pub fn serialize_declarations_for_attribute(decls: &[Declaration]) -> String {
     serialize_list(decls, true)
+}
+
+/// Returns `true` when `decls` carries CSSOM-only state (a partial pending `var()` shorthand
+/// override or a per-longhand removal tombstone) that cannot be round-tripped losslessly through
+/// canonical `cssText` alone.
+pub fn needs_cssom_override(decls: &[Declaration]) -> bool {
+    decls.iter().enumerate().any(|(i, d)| {
+        is_tombstone(d) || (pending_longhands(d).is_some() && !is_intact_pending(decls, i))
+    })
+}
+
+/// Converts an element's stored `cssom_style` tuples into inline cascade declarations plus an
+/// optional owned-longhand allowlist for each entry (restricting partially-owned pending `var()`
+/// shorthands to only their remaining unremoved/unoverridden longhands).
+pub fn inline_cascade_declarations(
+    items: &[(String, String, bool)],
+) -> (Vec<Declaration>, Vec<Option<Vec<&'static str>>>) {
+    let list: Vec<Declaration> = items
+        .iter()
+        .map(|(p, v, imp)| Declaration {
+            property: p.clone(),
+            value: v.clone(),
+            important: *imp,
+        })
+        .collect();
+    let mut out_decls = Vec::with_capacity(list.len());
+    let mut out_subsets = Vec::with_capacity(list.len());
+    for (i, d) in list.iter().enumerate() {
+        if is_tombstone(d) {
+            continue;
+        }
+        if pending_longhands(d).is_some() && !is_intact_pending(&list, i) {
+            let owned = owned_longhands(&list, i);
+            if !owned.is_empty() {
+                out_decls.push(d.clone());
+                out_subsets.push(Some(owned));
+            }
+        } else {
+            out_decls.push(d.clone());
+            out_subsets.push(None);
+        }
+    }
+    (out_decls, out_subsets)
 }
 
 #[cfg(test)]

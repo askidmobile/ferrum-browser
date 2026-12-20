@@ -46,14 +46,84 @@ pub(super) fn measure_grid_child(
         FlexChild::Pseudo { .. } => {
             if let Some((pst, txt)) = child.generated(ctx.styles, parent_style) {
                 let (pad, bdr, mar) = resolve_edges(pst, 0.);
-                let edges = pad.horizontal() + bdr.horizontal() + mar.horizontal();
+                let horizontal_pb = pad.horizontal() + bdr.horizontal();
+                let edges = horizontal_pb + mar.horizontal();
                 let vis = apply_text_transform(txt, pst.text_transform);
-                let tw = if min_only {
-                    min_content_text_width(ctx.fonts, &vis, pst)
-                } else {
-                    ctx.fonts.measure_style(&vis, pst)
+                let raw_min = min_content_text_width(ctx.fonts, &vis, pst);
+                let raw_max = ctx.fonts.measure_style(&vis, pst);
+                let definite = |l: &LengthVal| match l {
+                    LengthVal::Percent(_) | LengthVal::Math(_) | LengthVal::Calc { .. } => None,
+                    _ => l.resolve(ctx.viewport_w),
                 };
-                tw + edges
+                let to_content = |px: f32| {
+                    if pst.box_sizing == BoxSizing::BorderBox {
+                        (px - horizontal_pb).max(0.0)
+                    } else {
+                        px.max(0.0)
+                    }
+                };
+                let mut content = if let Some(ew) = definite(&pst.width) {
+                    to_content(ew)
+                } else if pst.width.is_auto() {
+                    match pst.width_intrinsic {
+                        IntrinsicSize::MaxContent | IntrinsicSize::Content => raw_max,
+                        IntrinsicSize::MinContent => raw_min,
+                        IntrinsicSize::FitContentFn => pst
+                            .get_sizing_fn("width")
+                            .and_then(&definite)
+                            .map_or(if min_only { raw_min } else { raw_max }, |arg| {
+                                raw_max.min(to_content(arg).max(raw_min))
+                            }),
+                        _ => {
+                            if min_only {
+                                raw_min
+                            } else {
+                                raw_max
+                            }
+                        }
+                    }
+                } else if min_only {
+                    raw_min
+                } else {
+                    raw_max
+                };
+                if let Some(xw) = definite(&pst.max_width) {
+                    content = content.min(to_content(xw));
+                } else {
+                    match pst.max_width_intrinsic {
+                        IntrinsicSize::MinContent => content = content.min(raw_min),
+                        IntrinsicSize::MaxContent
+                        | IntrinsicSize::Content
+                        | IntrinsicSize::FitContent => content = content.min(raw_max),
+                        IntrinsicSize::FitContentFn => {
+                            let cap = pst
+                                .get_sizing_fn("max-width")
+                                .and_then(&definite)
+                                .map_or(raw_max, |arg| raw_max.min(to_content(arg).max(raw_min)));
+                            content = content.min(cap);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(mw) = definite(&pst.min_width) {
+                    content = content.max(to_content(mw));
+                } else {
+                    match pst.min_width_intrinsic {
+                        IntrinsicSize::MinContent => content = content.max(raw_min),
+                        IntrinsicSize::MaxContent
+                        | IntrinsicSize::Content
+                        | IntrinsicSize::FitContent => content = content.max(raw_max),
+                        IntrinsicSize::FitContentFn => {
+                            let floor = pst
+                                .get_sizing_fn("min-width")
+                                .and_then(&definite)
+                                .map_or(raw_min, |arg| raw_max.min(to_content(arg).max(raw_min)));
+                            content = content.max(floor);
+                        }
+                        _ => {}
+                    }
+                }
+                content + edges
             } else {
                 0.0
             }

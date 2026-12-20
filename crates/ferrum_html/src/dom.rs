@@ -79,6 +79,9 @@ pub struct ElementFields {
     pub disabled: bool,
     pub selected: bool,
     pub default_selected: bool,
+    /// Internal CSSOM inline declaration list (`(property, value, important)`) when pending
+    /// `var()` shorthand substitutions were partially overridden or partially removed via `el.style`.
+    pub cssom_style: Option<Vec<(String, String, bool)>>,
 }
 
 impl ElementData {
@@ -121,6 +124,7 @@ impl ElementData {
             disabled: false,
             selected: false,
             default_selected: false,
+            cssom_style: None,
         }));
         elem.sync_fast_fields(true);
         elem
@@ -977,6 +981,7 @@ impl Document {
         self.attribute_record(node,name,false);
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
+            let had_cssom = name.eq_ignore_ascii_case("style") && el.cssom_style.take().is_some();
             if let Some(index) = el
                 .attributes
                 .iter()
@@ -984,8 +989,11 @@ impl Document {
             {
                 // Identical writes still enqueue mutation records and custom
                 // element reactions. Canvas dimensions reset even if unchanged.
-                if el.attributes[index].1 == value && !(el.tag_name == "canvas"
-                    && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height"))) {
+                if !had_cssom
+                    && el.attributes[index].1 == value
+                    && !(el.tag_name == "canvas"
+                        && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height")))
+                {
                     return;
                 }
                 el.attributes[index].1 = value.to_owned();
@@ -1008,7 +1016,8 @@ impl Document {
         self.attribute_record(node,name,true);
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
-            if el.get_attr(name).is_none() { return; }
+            let had_cssom = name.eq_ignore_ascii_case("style") && el.cssom_style.take().is_some();
+            if el.get_attr(name).is_none() && !had_cssom { return; }
             el.attribute_generation = change;
             el.attributes.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
             if matches!(el.tag_name.as_str(), "input" | "button")
@@ -1027,6 +1036,23 @@ impl Document {
         self.mark_tree_mutated(node);
         if name.eq_ignore_ascii_case("id") {
             self.id_generation = self.dirty_generation;
+        }
+    }
+
+    pub fn set_cssom_style(
+        &mut self,
+        node: NodeId,
+        attr_text: &str,
+        override_decls: Option<Vec<(String, String, bool)>>,
+    ) {
+        self.set_attribute(node, "style", attr_text);
+        if let Some(decls) = override_decls {
+            let change = self.dirty_generation.wrapping_add(1);
+            if let Some(el) = self.as_element_mut(node) {
+                el.cssom_style = Some(decls);
+                el.attribute_generation = change;
+            }
+            self.mark_tree_mutated(node);
         }
     }
 

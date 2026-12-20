@@ -4007,6 +4007,14 @@ fn layout_positioned(
                     width: pw,
                     height: ph,
                 };
+                let (paint_text, logical_text) =
+                    if pst.unicode_bidi.is_override() && pst.direction_rtl {
+                        let vis = reverse_rtl_override_clusters(&ap.content);
+                        let log = (vis != ap.content).then(|| ap.content.clone());
+                        (vis, log)
+                    } else {
+                        (ap.content.clone(), None)
+                    };
                 pnode.text_runs.push(TextRun {
                     text_node: child_id,
                     style_node: child_id,
@@ -4018,7 +4026,8 @@ fn layout_positioned(
                         height: ph,
                     },
                     baseline_y: py + asc.min(ph),
-                    text: ap.content.clone(),
+                    text: paint_text,
+                    logical_text,
                     inline_bg: None,
                     space_before: false,
                     has_typographic_pseudo: false,
@@ -4146,13 +4155,22 @@ fn place_oof_pseudo_blocks(
             if let (Some(owner), Some(text)) = (owner, text) {
                 let baseline = Strut::new(ctx.fonts, style).baseline;
                 let rect = generated.dims.content;
+                let (paint_text, logical_text) =
+                    if style.unicode_bidi.is_override() && style.direction_rtl {
+                        let vis = reverse_rtl_override_clusters(text);
+                        let log = (vis != text).then(|| text.to_owned());
+                        (vis, log)
+                    } else {
+                        (text.to_owned(), None)
+                    };
                 generated.text_runs.push(TextRun {
                     text_node: owner,
                     style_node: owner,
                     style: style.clone(),
                     rect,
                     baseline_y: rect.y + baseline,
-                    text: text.to_owned(),
+                    text: paint_text,
+                    logical_text,
                     inline_bg: None,
                     space_before: false,
                     has_typographic_pseudo: false,
@@ -5779,16 +5797,22 @@ fn collect_inline_atoms(
                         let clean = line_str.trim_end_matches('\r').replace('\t', "    ");
                         if !clean.is_empty() {
                             if eff_style.white_space == WhiteSpace::Pre {
-                                let mut text_owned =
+                                let text_owned =
                                     apply_text_transform(&clean, eff_style.text_transform)
                                         .into_owned();
-                                if eff_style.unicode_bidi.is_override() && eff_style.direction_rtl {
-                                    text_owned = reverse_rtl_override_clusters(&text_owned);
-                                }
                                 let saved_raw = (eff_style.text_transform != TextTransform::None
                                     && text_owned != clean)
                                     .then_some(clean);
-                                let w = ctx.fonts.measure_style(&text_owned, &eff_style);
+                                let w = if eff_style.unicode_bidi.is_override()
+                                    && eff_style.direction_rtl
+                                {
+                                    ctx.fonts.measure_style(
+                                        &reverse_rtl_override_clusters(&text_owned),
+                                        &eff_style,
+                                    )
+                                } else {
+                                    ctx.fonts.measure_style(&text_owned, &eff_style)
+                                };
                                 out.push(InlineAtom::Word {
                                     text_node: nid,
                                     style_node: eff_node,
@@ -6288,17 +6312,19 @@ fn push_wrappable_words(
             vec![*word]
         };
 
+        let rtl_override = st.unicode_bidi.is_override() && st.direction_rtl;
         for (u_idx, raw_unit) in units.into_iter().enumerate() {
             let lead = if u_idx == 0 { word_lead } else { 0.0 };
             let transformed = apply_text_transform(raw_unit, st.text_transform);
-            let overridden;
-            let unit = if st.unicode_bidi.is_override() && st.direction_rtl {
-                overridden = reverse_rtl_override_clusters(transformed.as_ref());
-                overridden.as_str()
-            } else {
-                transformed.as_ref()
+            let unit = transformed.as_ref();
+            let measure_chunk = |fonts: &mut FontSystem, s: &str| {
+                if rtl_override {
+                    fonts.measure_style(&reverse_rtl_override_clusters(s), st)
+                } else {
+                    fonts.measure_style(s, st)
+                }
             };
-            let w = ctx.fonts.measure_style(unit, st);
+            let w = measure_chunk(ctx.fonts, unit);
 
             // Break super-long unbroken tokens (like 150-char URLs) at grapheme boundaries.
             if w > max_line_w && max_line_w > st.font_size * 3.0 && allow_wrap {
@@ -6315,10 +6341,10 @@ fn push_wrappable_words(
                 for (gi, &b) in bounds.iter().enumerate().skip(1) {
                     let start = bounds[start_g];
                     let candidate = &unit[start..b];
-                    let cw = ctx.fonts.measure_style(candidate, st);
+                    let cw = measure_chunk(ctx.fonts, candidate);
                     if cw > max_line_w * 0.92 && prev_g > start_g {
                         let fit = &unit[start..bounds[prev_g]];
-                        let w_fit = ctx.fonts.measure_style(fit, st);
+                        let w_fit = measure_chunk(ctx.fonts, fit);
                         let raw_chunk = if same_grapheme_count {
                             let rf = &raw_unit[raw_bounds[start_g]..raw_bounds[prev_g]];
                             (rf != fit).then(|| rf.to_owned())
@@ -6347,7 +6373,7 @@ fn push_wrappable_words(
                 let start = bounds[start_g];
                 if start < unit.len() {
                     let tail = &unit[start..];
-                    let cw = ctx.fonts.measure_style(tail, st);
+                    let cw = measure_chunk(ctx.fonts, tail);
                     let raw_chunk = if same_grapheme_count {
                         let rt = &raw_unit[raw_bounds[start_g]..];
                         (rt != tail).then(|| rt.to_owned())
@@ -7890,6 +7916,14 @@ fn layout_inline_atoms_ex(
                         (0., 0.)
                     };
                     let top = line_y + placed.vertical.top(line_asc, line_h, w_lh) + dy;
+                    let (paint_text, logical_text) =
+                        if style.unicode_bidi.is_override() && style.direction_rtl {
+                            let vis = reverse_rtl_override_clusters(&text);
+                            let log = (vis != text).then_some(text);
+                            (vis, log)
+                        } else {
+                            (text, None)
+                        };
                     parent.text_runs.push(TextRun {
                         text_node,
                         style_node,
@@ -7901,7 +7935,8 @@ fn layout_inline_atoms_ex(
                             height: w_lh.min(line_h),
                         },
                         baseline_y: top + ascent,
-                        text,
+                        text: paint_text,
+                        logical_text,
                         inline_bg,
                         space_before: placed.space_before,
                         has_typographic_pseudo: placed.has_typographic_pseudo,
