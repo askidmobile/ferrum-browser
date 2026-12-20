@@ -6174,3 +6174,98 @@ fn non_activated_sibling_lookup_preserves_empty_url_doc_and_opener_messaging_sur
 
     drop(task);
 }
+
+#[test]
+fn popup_consumes_activation_resolves_live_base_and_avoids_opener_cycle() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(24, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/old/host" | "/new/dir/index.html" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="double-open" style="display:block;width:200px;height:30px"
+                          onclick="window.__first = window.open('/pop', 'p1'); window.__second = window.open('/pop2', '_blank');">Open</button>
+                  <script>
+                    window.name = 'mainHost';
+                    window.__hostOpener = String(window.opener);
+                  </script>
+                </body>"#,
+            ),
+            "/pop" | "/pop2" | "/new/dir/leaf" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!("<!doctype html><body>{path}</body>"),
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/old/host"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let (x, y) = (vp.x + 50.0, vp.y + 15.0);
+    for ev in [
+        WindowEvent::MouseDown {
+            x,
+            y,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+        WindowEvent::MouseUp {
+            x,
+            y,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        },
+    ] {
+        p.app.handle_event(ev, &mut p.window);
+    }
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // 1. One trusted click creates only the first popup and consumes transient activation.
+    assert_eq!(p.app.tabs.len(), 2, "second window.open in same click must be blocked after consuming activation");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("String(window.__first !== null && window.__second === null)"), "true");
+
+    // 2. SPA `history.pushState` changes caller base URL; relative `w.location.href` uses live base!
+    p.eval("history.pushState({}, '', '/new/dir/index.html'); window.__first.location.href = 'leaf';");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[1].url.path, "/new/dir/leaf");
+
+    // 3. Popup targeting named top-level `'mainHost'` registers an alias without setting `tabs[0].opener`
+    // (avoiding an opener cycle and preserving `window.opener === null` across reload).
+    p.app.active_tab = 1;
+    assert_eq!(
+        p.eval("const h = window.open('', 'mainHost'); String(h !== null && !h.closed)"),
+        "true"
+    );
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.tabs[0].reload(&mut p.app.storage);
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("window.__hostOpener"), "null", "reloading original top-level tab must not fabricate window.opener");
+
+    drop(task);
+}

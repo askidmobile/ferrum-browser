@@ -559,9 +559,7 @@ impl BrowserApp {
             }) {
                 if let Some(pid) = request.popup_id {
                     let key = (opener_key.0, opener_key.1, pid);
-                    if self.tabs[idx].opener.is_none() {
-                        self.tabs[idx].opener = Some(key);
-                    } else if !self.tabs[idx].matches_popup_key(key)
+                    if !self.tabs[idx].matches_popup_key(key)
                         && self.tabs[idx].popup_aliases.len() < 32
                     {
                         self.tabs[idx].popup_aliases.push(key);

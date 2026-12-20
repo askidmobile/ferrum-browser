@@ -509,6 +509,9 @@ impl State {
         self.gesture
             .is_some_and(|then| then.elapsed() < Duration::from_secs(5))
     }
+    pub(crate) fn consume_transient(&mut self) {
+        self.gesture = None;
+    }
     fn event(&mut self, name: &'static str, node: NodeId) {
         if self.pending.len() < 512 {
             self.pending.push((name, node))

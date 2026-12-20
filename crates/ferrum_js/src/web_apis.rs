@@ -180,17 +180,10 @@ fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str, replac
     let Some(popup_id) = popup_handle_id(rt, win_id) else {
         return;
     };
-    let realm = match rt.get_hidden(loc_id, "@@opened_realm") {
-        Some(JsVal::Number(n)) => n as u16,
-        _ => 0,
-    };
-    if !crate::realms::sandbox_allows_popup(rt, realm) {
+    let caller_realm = rt.realms.current;
+    if !crate::realms::sandbox_allows_popup(rt, caller_realm) {
         return;
     }
-    let base_str = match rt.get_hidden(loc_id, "@@opened_base") {
-        Some(JsVal::Str(s)) => s.to_string(),
-        _ => rt.document_base_url.to_string(),
-    };
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed
@@ -200,10 +193,8 @@ fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str, replac
     {
         return;
     }
-    let resolved = ferrum_net::Url::parse(&base_str)
-        .ok()
-        .and_then(|base| base.join(trimmed).ok().map(|u| (base, u)));
-    if let Some((base, url)) = resolved
+    let base = rt.document_base_url.clone();
+    if let Ok(url) = base.join(trimmed)
         && matches!(url.scheme.as_str(), "http" | "https")
         && base.allows_navigation_to(&url)
         && rt.base_url.allows_navigation_to(&url)
@@ -383,25 +374,21 @@ pub(crate) fn opener_reply_proxy(
 }
 
 pub(crate) fn rebind_popup_window_handle(rt: &mut JsRuntime, popup_id: u64) -> ObjId {
-    let base_url = rt.base_url.clone();
     let initial_url = ferrum_net::Url::parse("about:blank").expect("about:blank is valid");
     let global = rt.global_obj;
-    make_opened_window_handle(rt, popup_id, base_url, initial_url, global, 0)
+    make_opened_window_handle(rt, popup_id, initial_url, global, 0)
 }
 
 fn make_opened_window_handle(
     rt: &mut JsRuntime,
     popup_id: u64,
-    base_url: ferrum_net::Url,
     initial_url: ferrum_net::Url,
     opener: ObjId,
     realm: u16,
 ) -> ObjId {
     let win = rt.alloc_plain_obj();
     let loc = rt.alloc_plain_obj();
-    rt.set_hidden(loc, "@@opened_base", JsVal::str(base_url.to_string()));
     rt.set_hidden(loc, "@@opened_href", JsVal::str(initial_url.to_string()));
-    rt.set_hidden(loc, "@@opened_realm", JsVal::Number(realm as f64));
     rt.set_hidden(loc, "@@opened_win", JsVal::Object(win));
 
     let href_get = rt.alloc_native_fn("get href", |rt, this, _| {
@@ -817,6 +804,10 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
     };
     let window_name = (!target.eq_ignore_ascii_case("_blank")).then(|| target.to_owned());
     let sandbox = crate::realms::inherited_sandbox_for_popup(rt, caller_realm);
+    let allow_create = user_activation && crate::realms::sandbox_allows_popup(rt, caller_realm);
+    if !host_known_target {
+        rt.fullscreen.consume_transient();
+    }
     rt.pending_open_tabs.push_back(crate::OpenTabRequest {
         url: resolved.clone(),
         initiator_url,
@@ -824,7 +815,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
         popup_id,
         window_name,
         sandbox,
-        allow_create: user_activation && crate::realms::sandbox_allows_popup(rt, caller_realm),
+        allow_create,
         navigate_if_reused,
     });
     match popup_id {
@@ -833,7 +824,6 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
             let win = make_opened_window_handle(
                 rt,
                 id,
-                base_url,
                 resolved,
                 caller_global,
                 caller_realm,
@@ -3297,6 +3287,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                                 .then(|| target.to_owned());
                             let sandbox =
                                 crate::realms::inherited_sandbox_for_popup(rt, target_realm);
+                            if !host_known_target {
+                                rt.fullscreen.consume_transient();
+                            }
                             rt.pending_open_tabs.push_back(crate::OpenTabRequest {
                                 url: resolved,
                                 initiator_url,
