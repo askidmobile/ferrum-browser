@@ -3,6 +3,7 @@ name = "ferrum_media"
 version = "0.1.0"
 edition = "2024"
 description = "Ferrum media containers, byte ranges, timeline and playback"
+license-file.workspace = true
 
 [dependencies]
 ferrum_platform = { path = "../ferrum_platform" }

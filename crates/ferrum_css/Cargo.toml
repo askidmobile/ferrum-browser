@@ -3,6 +3,7 @@ name = "ferrum_css"
 version = "0.1.0"
 edition = "2024"
 description = "Scratch-built CSS3 tokenizer, parser, selector engine, cascade, variables, calc(), and media queries"
+license-file.workspace = true
 
 [dependencies]
 ferrum_html = { path = "../ferrum_html" }

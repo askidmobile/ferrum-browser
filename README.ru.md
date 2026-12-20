@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="Лицензия: MIT" src="https://img.shields.io/badge/license-MIT-2ea44f"></a>
+  <a href="LICENSE"><img alt="Лицензия: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-red.svg"></a>
   <img alt="Rust edition 2024" src="https://img.shields.io/badge/Rust-Edition%202024-orange?logo=rust&amp;logoColor=white">
   <img alt="Внешних крейтов: 0" src="https://img.shields.io/badge/external%20crates-0-blue">
   <img alt="Платформа: Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64%20(primary)-0078D6?logo=windows&amp;logoColor=white">
@@ -53,7 +53,7 @@
 - **Как инструмент извлечения данных из HTML/CSS** — мониторинг цен, Telegram-боты, краулеры и обработка документов: разобрать страницу через `ferrum_html`, найти элементы через `ferrum_css` и получить структурированные данные без браузерного рантайма и зависимостей с crates.io.
 - **Как веб-движок для Rust-приложений** — встроить полноценный рендерер страниц, JS-рантайм или WebAssembly-машину в свой десктопный инструмент, панель, просмотрщик документации или тестовый стенд.
 - **Для изучения браузерных технологий** — понятная сквозная реализация того, из чего состоят браузеры: сетевые протоколы, парсеры, вёрстка, графика, сборка мусора, медиа и GPU-подобные конвейеры.
-- **Как основа для собственного браузера** — переиспользуйте крейты, заменяйте оболочку или расширяйте движок; лицензия MIT, ноль внешних зависимостей.
+- **Как основа для собственного браузера** — переиспользуйте крейты, заменяйте оболочку или расширяйте движок; лицензия MIT + NO CLAUDE (`MITNC-1.0`), ноль внешних зависимостей.
 
 ## Последние изменения
 
@@ -187,7 +187,7 @@ cargo check --workspace --locked --all-targets --target aarch64-pc-windows-msvc
 
 ## Лицензия
 
-MIT © Anton Pavlov. См. [LICENSE](LICENSE) и [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — уведомления о встроенных таблицах стандартов (WHATWG Encoding, Unicode CLDR, IANA TZDB, Public Suffix List, Brotli RFC 7932).
+MIT + NO CLAUDE (`MITNC-1.0`, `LicenseRef-MITNC-1.0`) © Anton Pavlov. Полный текст условий (в стиле MIT с исключением Anthropic, PBC) см. в [LICENSE](LICENSE), а исходные открытые лицензии встроенных таблиц стандартов — в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (WHATWG Encoding, Unicode CLDR, IANA TZDB, Public Suffix List, Brotli RFC 7932).
 
 ## Сообщество и контакты
 

@@ -3,3 +3,4 @@ name = "ferrum_html"
 version = "0.1.0"
 edition = "2024"
 description = "Scratch-built HTML5 tokenizer, error-tolerant parser, entity decoder, and DOM arena"
+license-file.workspace = true

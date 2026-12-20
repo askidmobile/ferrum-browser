@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### Лицензия и метаданные
+
+- **Переход на лицензию MIT + NO CLAUDE (`MITNC-1.0`, `LicenseRef-MITNC-1.0`) (`LICENSE`, `Cargo.toml`, `crates/*/Cargo.toml`, `README.md`, `README.ru.md`)**:
+  - В корневой `LICENSE` добавлены условия `MIT + NO CLAUDE License (MITNC-1.0)` по тексту [`the-shop/mitnc`](https://github.com/the-shop/mitnc) (исключение Anthropic, PBC, его аффилированных лиц и систем/краулеров/пайплайнов обучения и оценки, включая оговорку об отказе от TDM по ст. 4(3) Директивы ЕС 2019/790) при сохранении копирайта `Copyright (c) 2026 Ferrum Browser Contributors` и исходных открытых лицензий встроенных таблиц стандартов в `THIRD_PARTY_NOTICES.md`.
+  - В `[workspace.package]` и манифестах всех крейтов `Cargo.toml` настроено поле `license-file = "LICENSE"` (`license-file.workspace = true`), обновлены бейджи и разделы лицензии в `README.md` и `README.ru.md`.
+
 ### Инструменты разработчика (DevTools)
 
 - **Живой жизненный цикл `Pending` / `Streaming` / `Canceled` во вкладке `Сеть` (`src/tab.rs`, `src/tab/inspector.rs`, `src/tab/worker.rs`, `src/tab/worker/wire.rs`, `src/ui/network.rs`, `src/app.rs`, `crates/ferrum_js`, `crates/ferrum_media`)**:
