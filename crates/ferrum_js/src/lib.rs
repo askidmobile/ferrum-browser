@@ -32,7 +32,10 @@ mod observers;
 mod performance;
 pub mod frames;
 pub mod popup;
-pub use popup::{MAX_POPUP_MESSAGE_BYTES, OpenTabRequest, PopupOp, PopupSandbox, PopupSource, alloc_popup_id};
+pub use popup::{
+    MAX_POPUP_MESSAGE_BYTES, OpenTabRequest, PopupOp, PopupSandbox, PopupSource, alloc_popup_id,
+    enqueue_popup_op,
+};
 pub(crate) mod realms;
 pub mod fullscreen;
 mod geometry;

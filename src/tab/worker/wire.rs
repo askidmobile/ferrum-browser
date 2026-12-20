@@ -581,12 +581,9 @@ impl Output {
                 .into_iter()
                 .take(MAX_INPUT.saturating_sub(self.opened.len())),
         );
-        self.popup_ops.extend(
-            other
-                .popup_ops
-                .into_iter()
-                .take(MAX_INPUT.saturating_sub(self.popup_ops.len())),
-        );
+        for op in other.popup_ops {
+            let _ = ferrum_js::enqueue_popup_op(&mut self.popup_ops, op, MAX_INPUT);
+        }
         self.ack = other.ack;
         (spare_frames, spare_video)
     }

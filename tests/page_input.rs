@@ -6884,3 +6884,144 @@ fn noreferrer_self_nav_reused_blank_creator_and_obsolete_alias_pruning() {
 
     drop(task);
 }
+
+#[test]
+fn host_iframe_popup_rebinds_across_iframe_nav_and_close_survives_full_op_queue() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+
+    // Separate origin for a host-managed cross-origin child iframe.
+    let (iframe_base, iframe_task) = common::server(24, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let body = match path {
+            "/frame1" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<button id='open-pop' style='display:block;width:180px;height:40px' ",
+                "onclick=\"window.open('/popup', 'framePop'); location.href='/frame2';\">open</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            "/frame2" => concat!(
+                "<!doctype html><html><body>",
+                "<script>",
+                "window.__msgs = [];",
+                "window.addEventListener('message', (e) => {",
+                "  window.__msgs.push(e.data);",
+                "  if (e.source) e.source.postMessage('v2-ack:' + e.data, '*');",
+                "});",
+                "</script>frame2</body></html>",
+            )
+            .to_owned(),
+            "/popup" => concat!(
+                "<!doctype html><html><body>",
+                "<script>",
+                "window.__fromV2 = [];",
+                "window.addEventListener('message', (e) => { window.__fromV2.push(e.data); });",
+                "</script>popup</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let iframe_url = format!("{iframe_base}/frame1");
+    let (outer_base, outer_task) = common::server(24, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let body = match path {
+            "/outer" => format!(
+                "<!doctype html><html><body style='margin:0'>\
+                 <iframe src='{iframe_url}' style='display:block;width:220px;height:60px;border:0'></iframe>\
+                 <button id='flood-close' style='display:block;width:180px;height:40px' \
+                 onclick=\"window.__w = window.open('/flood-pop', 'floodPop');\">open-flood</button>\
+                 </body></html>"
+            ),
+            "/flood-pop" => "<!doctype html><html><body>flood-pop</body></html>".to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{outer_base}/outer"));
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..12 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Click button inside cross-origin host-managed iframe: opens `/popup` AND
+    // navigates the iframe from `/frame1` to `/frame2` while outer tab stays on `/outer`.
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/popup");
+
+    // Popup sends a message to `window.opener`; `/frame2` must receive it and reply!
+    p.app.active_tab = 1;
+    p.eval("window.opener.postMessage('after-iframe-nav', '*');");
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 1;
+    assert_eq!(
+        p.eval("window.__fromV2.join(',')"),
+        "v2-ack:after-iframe-nav",
+        "reloaded host-managed opening iframe must receive opener postMessage and reply via rebound event.source"
+    );
+
+    // 2. Filling `pending_popup_ops` with 64 `postMessage` calls before `w.close()`
+    // must still enqueue `Close` and close the real browser tab.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 80.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.path, "/flood-pop");
+
+    p.app.active_tab = 0;
+    p.eval(
+        "for (let i = 0; i < 64; i++) { window.__w.postMessage('m' + i, '*'); } \
+         window.__w.close();",
+    );
+    assert_eq!(p.eval("String(window.__w.closed)"), "true");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.app.tabs.len(),
+        2,
+        "w.close() after 64 queued postMessages must still close the popup tab"
+    );
+
+    drop(outer_task);
+    drop(iframe_task);
+}

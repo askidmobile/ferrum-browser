@@ -2973,8 +2973,9 @@ impl Renderer {
             }
             let free = MAX_INPUT.saturating_sub(out.opened.len());
             out.opened.extend(opened.into_iter().take(free));
-            let free_ops = MAX_INPUT.saturating_sub(out.popup_ops.len());
-            out.popup_ops.extend(popup_ops.into_iter().take(free_ops));
+            for op in popup_ops {
+                let _ = ferrum_js::enqueue_popup_op(&mut out.popup_ops, op, MAX_INPUT);
+            }
             if let Some(video) = video_update {
                 out.video = Some(video);
             }

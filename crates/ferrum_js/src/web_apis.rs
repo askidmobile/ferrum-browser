@@ -520,11 +520,13 @@ fn make_opened_window_handle(
         if let JsVal::Object(id) = this
             && !popup_handle_is_closed(rt, id)
             && let Some(popup_id) = popup_handle_id(rt, id)
+            && crate::popup::enqueue_popup_op(
+                &mut rt.pending_popup_ops,
+                crate::PopupOp::Close(popup_id),
+                64,
+            )
         {
             rt.mark_popup_closed(popup_id);
-            if rt.pending_popup_ops.len() < 64 {
-                rt.pending_popup_ops.push_back(crate::PopupOp::Close(popup_id));
-            }
         }
         Ok(JsVal::Undefined)
     });

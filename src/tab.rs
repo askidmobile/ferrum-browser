@@ -1045,6 +1045,9 @@ pub struct Tab {
     pub(crate) creator_base_url: Option<Url>,
     /// Creator document web origin inherited by an unsandboxed initial `about:blank` popup.
     pub(crate) creator_origin: Option<String>,
+    /// Popup IDs opened by this browsing context's own JS runtime, retained across
+    /// document replacements in host-managed iframes so popup messages can rebind.
+    pub(super) owned_popup_ids: Vec<u64>,
     pending_open_tabs: VecDeque<(ferrum_js::OpenTabRequest, bool)>,
     pending_popup_ops: VecDeque<ferrum_js::PopupOp>,
     pending_popup_messages: VecDeque<(ferrum_js::PopupSource, Vec<u8>, String, String)>,
@@ -1286,9 +1289,16 @@ impl Tab {
             popup_sandbox: None,
             creator_base_url: None,
             creator_origin: None,
+            owned_popup_ids: Vec::new(),
             pending_open_tabs: VecDeque::new(),
             pending_popup_ops: VecDeque::new(),
             pending_popup_messages: VecDeque::new(),
+        }
+    }
+
+    pub(super) fn record_owned_popup(&mut self, popup_id: u64) {
+        if !self.owned_popup_ids.contains(&popup_id) && self.owned_popup_ids.len() < 32 {
+            self.owned_popup_ids.push(popup_id);
         }
     }
 
@@ -1339,6 +1349,7 @@ impl Tab {
             if let Some(js) = &mut self.js {
                 js.register_anchor_popup(id, 0);
             }
+            self.record_owned_popup(id);
             id
         });
         ferrum_js::OpenTabRequest {
@@ -1372,12 +1383,13 @@ impl Tab {
             )
         };
         for mut op in raw_ops {
+            if let ferrum_js::PopupOp::Close(pid) = op {
+                self.owned_popup_ids.retain(|&id| id != pid);
+            }
             if let ferrum_js::PopupOp::Navigate(_, _, _, _, ref mut rp, _) = op {
                 rp.get_or_insert(doc_ref_pol);
             }
-            if self.pending_popup_ops.len() < 64 {
-                self.pending_popup_ops.push_back(op);
-            }
+            let _ = ferrum_js::enqueue_popup_op(&mut self.pending_popup_ops, op, 64);
         }
         for mut req in raw_opens {
             if !allows_popup {
@@ -1394,6 +1406,9 @@ impl Tab {
                 req.sandbox = Some(req.sandbox.map_or(sb, |inner| sb.intersect(inner)));
             }
             if self.pending_open_tabs.len() < 8 {
+                if let Some(pid) = req.popup_id {
+                    self.record_owned_popup(pid);
+                }
                 self.pending_open_tabs.push_back((req, focus_new_tabs));
             }
         }
@@ -1424,14 +1439,14 @@ impl Tab {
             }
         }
         for op in child_ops {
-            if self.pending_popup_ops.len() < 64 {
-                self.pending_popup_ops.push_back(op);
-            }
+            let _ = ferrum_js::enqueue_popup_op(&mut self.pending_popup_ops, op, 64);
         }
     }
 
     pub(super) fn owns_popup_recursive(&self, popup_id: u64) -> bool {
-        if self.js.as_ref().is_some_and(|js| js.owns_popup(popup_id)) {
+        if self.js.as_ref().is_some_and(|js| js.owns_popup(popup_id))
+            || self.owned_popup_ids.contains(&popup_id)
+        {
             return true;
         }
         self.frames
@@ -1440,6 +1455,7 @@ impl Tab {
     }
 
     fn mark_popup_closed_recursive(&mut self, popup_id: u64) {
+        self.owned_popup_ids.retain(|&id| id != popup_id);
         if let Some(js) = &mut self.js {
             js.mark_popup_closed(popup_id);
         }
@@ -1535,7 +1551,7 @@ impl Tab {
 
     pub(crate) fn deliver_popup_message(
         &mut self,
-        source: ferrum_js::PopupSource,
+        mut source: ferrum_js::PopupSource,
         payload: Vec<u8>,
         source_origin: String,
         target_origin: String,
@@ -1551,6 +1567,7 @@ impl Tab {
         }
         if let ferrum_js::PopupSource::Popup(popup_id, _) = source
             && !self.js.as_ref().is_some_and(|js| js.owns_popup(popup_id))
+            && !self.owned_popup_ids.contains(&popup_id)
         {
             for child in self.frames.child_tabs_mut() {
                 if !child.frames.is_visual_mirror && child.owns_popup_recursive(popup_id) {
@@ -1564,6 +1581,12 @@ impl Tab {
         if self.doc_committed_gen == Some(self.nav_generation)
             && let Some(js) = &mut self.js
         {
+            if let ferrum_js::PopupSource::Popup(popup_id, _) = source
+                && !js.owns_popup(popup_id)
+                && self.owned_popup_ids.contains(&popup_id)
+            {
+                source = ferrum_js::PopupSource::ReboundPopup(popup_id);
+            }
             if js.deliver_popup_message(source, &payload, source_origin, &target_origin) {
                 if js.dom_mutated {
                     self.needs_style_and_layout = true;
@@ -1585,7 +1608,13 @@ impl Tab {
         }
         let queued = std::mem::take(&mut self.pending_popup_messages);
         if let Some(js) = &mut self.js {
-            for (source, payload, source_origin, target_origin) in queued {
+            for (mut source, payload, source_origin, target_origin) in queued {
+                if let ferrum_js::PopupSource::Popup(popup_id, _) = source
+                    && !js.owns_popup(popup_id)
+                    && self.owned_popup_ids.contains(&popup_id)
+                {
+                    source = ferrum_js::PopupSource::ReboundPopup(popup_id);
+                }
                 if js.deliver_popup_message(source, &payload, source_origin, &target_origin) {
                     if js.dom_mutated {
                         self.needs_style_and_layout = true;
@@ -2212,6 +2241,9 @@ impl Tab {
         }
         self.retire_all_children_telemetry();
         self.retained_child_long_tasks.clear();
+        if self.frames.context.is_none() {
+            self.owned_popup_ids.clear();
+        }
         self.js = None;
         self.frames.reset();
         self.raw_html.clear();
@@ -4179,7 +4211,10 @@ impl Tab {
                         let frame_id = context.frame_id;
                         self.finish_net_log_ok(msg.req_id, &msg.req_method, &resp);
                         self.frames.denied = true;
-                        self.js = None;
+                        if self.frames.context.is_none() {
+            self.owned_popup_ids.clear();
+        }
+        self.js = None;
                         self.doc_committed_gen = None;
                         self.synced_parent_doc_gen = None;
                         if !self.frames.is_visual_mirror
@@ -4316,7 +4351,10 @@ impl Tab {
                             false,
                         );
                         self.frames.denied = true;
-                        self.js = None;
+                        if self.frames.context.is_none() {
+            self.owned_popup_ids.clear();
+        }
+        self.js = None;
                         self.doc_committed_gen = None;
                         self.synced_parent_doc_gen = None;
                         if !self.frames.is_visual_mirror
@@ -11124,9 +11162,7 @@ impl Tab {
                     }
                 }
                 for op in child_ops {
-                    if self.pending_popup_ops.len() < 64 {
-                        self.pending_popup_ops.push_back(op);
-                    }
+                    let _ = ferrum_js::enqueue_popup_op(&mut self.pending_popup_ops, op, 64);
                 }
                 if let TabAction::OpenNewTab(req) = action
                     && self.is_allowed_open_target(&req.url)

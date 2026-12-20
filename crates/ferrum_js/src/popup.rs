@@ -200,3 +200,58 @@ wire_enum!(PopupOp {
     3 => PostMessage(popup_id, sender_realm, payload, source_origin, target_origin),
     4 => ReplyMessage(opener_tab_id, opener_nav_gen, popup_id, reply_realm, payload, source_origin, target_origin),
 });
+
+impl PopupOp {
+    /// Returns the target popup handle ID for opener-to-popup operations.
+    pub fn popup_id(&self) -> Option<u64> {
+        match self {
+            Self::Navigate(id, ..)
+            | Self::Close(id)
+            | Self::Focus(id)
+            | Self::PostMessage(id, ..) => Some(*id),
+            Self::ReplyMessage(..) => None,
+        }
+    }
+}
+
+/// Enqueues a host-routed `PopupOp` into a bounded queue, ensuring `Close`
+/// operations are never dropped behind queued non-`Close` operations.
+/// Returns `true` when the operation is retained in `queue`.
+pub fn enqueue_popup_op(
+    queue: &mut std::collections::VecDeque<PopupOp>,
+    op: PopupOp,
+    cap: usize,
+) -> bool {
+    if let PopupOp::Close(popup_id) = op {
+        if queue
+            .iter()
+            .any(|existing| matches!(existing, PopupOp::Close(id) if *id == popup_id))
+        {
+            return true;
+        }
+        if queue.len() >= cap {
+            let victim = queue
+                .iter()
+                .rposition(|existing| {
+                    !matches!(existing, PopupOp::Close(_)) && existing.popup_id() == Some(popup_id)
+                })
+                .or_else(|| {
+                    queue
+                        .iter()
+                        .rposition(|existing| !matches!(existing, PopupOp::Close(_)))
+                });
+            let Some(pos) = victim else {
+                return false;
+            };
+            queue.remove(pos);
+        }
+        queue.push_back(PopupOp::Close(popup_id));
+        return true;
+    }
+    if queue.len() < cap {
+        queue.push_back(op);
+        true
+    } else {
+        false
+    }
+}

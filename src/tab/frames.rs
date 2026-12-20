@@ -1974,9 +1974,7 @@ impl Tab {
                     }
                 }
                 for op in tab.take_popup_ops() {
-                    if self.pending_popup_ops.len() < 64 {
-                        self.pending_popup_ops.push_back(op);
-                    }
+                    let _ = ferrum_js::enqueue_popup_op(&mut self.pending_popup_ops, op, 64);
                 }
                 let js = self.js.as_mut().unwrap();
                 if !tab.frames.denied
@@ -4289,6 +4287,12 @@ impl Tab {
                                             js.register_anchor_popup(id, realm);
                                             id
                                         });
+                                        if let Some(id) = popup_id
+                                            && !self.owned_popup_ids.contains(&id)
+                                            && self.owned_popup_ids.len() < 32
+                                        {
+                                            self.owned_popup_ids.push(id);
+                                        }
                                         tab_action = TabAction::OpenNewTab(ferrum_js::OpenTabRequest {
                                             url: u,
                                             initiator_url,

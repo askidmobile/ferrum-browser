@@ -385,7 +385,18 @@ impl Permissions {
                 true
             }
         });
-        update.popup_ops.truncate(32);
+        while update.popup_ops.len() > 64 {
+            if let Some(pos) = update
+                .popup_ops
+                .iter()
+                .rposition(|op| !matches!(op, ferrum_js::PopupOp::Close(_)))
+            {
+                update.popup_ops.remove(pos);
+            } else {
+                update.popup_ops.truncate(64);
+                break;
+            }
+        }
         true
     }
 }
