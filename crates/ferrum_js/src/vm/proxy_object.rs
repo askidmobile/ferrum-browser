@@ -33,6 +33,19 @@ impl JsRuntime {
         }
         Ok(JsVal::Undefined)
     }
+    pub(crate) fn define_captured_stack(&mut self, id: ObjId, value: JsVal) -> ResultOf<()> {
+        let desc = Descriptor {
+            value: Some(value),
+            writable: Some(true),
+            enumerable: Some(false),
+            configurable: Some(true),
+            ..Descriptor::default()
+        };
+        if !self.checked_define(id, "stack", &desc)? {
+            return Err(self.throw_str("TypeError: Cannot redefine property: stack"));
+        }
+        Ok(())
+    }
     fn proxy_pair(&mut self, id: ObjId) -> ResultOf<Option<(ObjId, ObjId)>> {
         match self.heap[id.0].kind {
             ObjectKind::RevokedProxy { .. } => Err(self.revoked()),

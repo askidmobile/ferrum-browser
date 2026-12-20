@@ -406,6 +406,13 @@ impl<'src> TokenStream<'src> {
         self.lex_err.take()
     }
 
+    /// URL of the last `sourceURL` pragma found in a real comment so far.
+    #[inline]
+    pub(crate) fn source_url_pragma(&self) -> Option<&'src str> {
+        let (start, end) = self.lexer.source_url_span()?;
+        self.lexer.src().get(start as usize..end as usize)
+    }
+
     #[inline]
     pub(crate) fn peek_error_is_range(&self) -> bool {
         self.lex_err

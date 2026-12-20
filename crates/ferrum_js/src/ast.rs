@@ -273,58 +273,18 @@ pub enum ClassElement {
 /// Sentinel byte offset meaning an AST node is compiler-synthesized (no source location).
 pub const NO_POS: u32 = u32::MAX;
 
-/// Extracts a trailing `//# sourceURL=<url>` or `//@ sourceURL=<url>` pragma from `source`
-/// in O(1) bounded tail-scan time without scanning multi-megabyte script bodies.
-pub fn extract_source_url_pragma(source: &str) -> Option<String> {
-    let tail_start = {
-        let mut s = source.len().saturating_sub(2048);
-        while s < source.len() && !source.is_char_boundary(s) {
-            s += 1;
-        }
-        s
-    };
-    let tail = &source[tail_start..];
-    for line in tail.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let body = if let Some(rest) = trimmed.strip_prefix("//") {
-            rest
-        } else if let Some(rest) = trimmed.strip_prefix("/*").and_then(|s| s.strip_suffix("*/")) {
-            rest
-        } else {
-            continue;
-        };
-        let Some(after_tag) = body.strip_prefix('#').or_else(|| body.strip_prefix('@')) else {
-            continue;
-        };
-        let after_ws = after_tag.trim_start_matches([' ', '\t']);
-        if after_ws.len() == after_tag.len() {
-            continue;
-        }
-        if let Some(url_raw) = after_ws.strip_prefix("sourceURL=") {
-            let url: String = url_raw
-                .trim()
-                .chars()
-                .take(512)
-                .filter(|c| !c.is_control())
-                .collect();
-            if !url.is_empty() {
-                return Some(url);
-            }
-        }
-    }
-    None
-}
-
 /// Shared script/module/eval source metadata across a parsed program and all nested closures.
 /// Keeps a single `Arc<str>` for source text, lazy URL binding (`OnceLock`) so background
 /// pre-parsed scripts inherit the document/script URL on handoff in O(1), and a lazy line-start
 /// table computed only when an `Error` stack trace actually queries `:line:column`.
+///
+/// A `//# sourceURL=` pragma is recorded by the lexer from real comments only and bound via
+/// [`ScriptOrigin::set_pragma_url`] once parsing completes; it takes priority over the
+/// explicit/default URL.
 pub struct ScriptOrigin {
     pub text: Arc<str>,
     pub url: std::sync::OnceLock<Arc<str>>,
+    pragma: std::sync::OnceLock<Arc<str>>,
     pub url_parent: Option<Arc<ScriptOrigin>>,
     pub line_offset: u32,
     pub col_offset: u32,
@@ -334,14 +294,13 @@ pub struct ScriptOrigin {
 impl ScriptOrigin {
     pub fn new(text: Arc<str>, explicit_url: Option<&str>) -> Arc<Self> {
         let url_lock = std::sync::OnceLock::new();
-        if let Some(pragma) = extract_source_url_pragma(&text) {
-            let _ = url_lock.set(Arc::from(pragma));
-        } else if let Some(u) = explicit_url.filter(|s| !s.is_empty()) {
+        if let Some(u) = explicit_url.filter(|s| !s.is_empty()) {
             let _ = url_lock.set(Arc::from(u));
         }
         Arc::new(Self {
             text,
             url: url_lock,
+            pragma: std::sync::OnceLock::new(),
             url_parent: None,
             line_offset: 0,
             col_offset: 0,
@@ -358,11 +317,23 @@ impl ScriptOrigin {
         Arc::new(Self {
             text,
             url: std::sync::OnceLock::new(),
+            pragma: std::sync::OnceLock::new(),
             url_parent: Some(parent),
             line_offset,
             col_offset,
             line_starts: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Binds a lexer-recorded `sourceURL` pragma (bounded, control characters removed).
+    pub fn set_pragma_url(&self, raw: &str) {
+        if self.url_parent.is_some() {
+            return;
+        }
+        let url: String = raw.chars().filter(|c| !c.is_control()).take(512).collect();
+        if !url.is_empty() {
+            let _ = self.pragma.set(Arc::from(url));
+        }
     }
 
     #[inline]
@@ -374,7 +345,7 @@ impl ScriptOrigin {
 
     #[inline]
     pub fn resolved_url(&self) -> Option<&str> {
-        if let Some(u) = self.url.get() {
+        if let Some(u) = self.pragma.get().or_else(|| self.url.get()) {
             return Some(u.as_ref());
         }
         self.url_parent.as_deref().and_then(Self::resolved_url)

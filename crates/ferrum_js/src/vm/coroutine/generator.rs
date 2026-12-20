@@ -280,7 +280,7 @@ fn method_entry<const ASYNC: bool, const METHOD: u8>(
         return Err(rt.throw_str("TypeError: generator is running"));
     }
     state.running = true;
-    drive(rt, owner, output, input, true)
+    drive(rt, owner, output, input, true, false)
 }
 fn invalid(rt: &mut JsRuntime, asynchronous: bool) -> Result<JsVal, JsVal> {
     let e = rt.throw_str("TypeError: expected a compatible generator");
@@ -310,7 +310,7 @@ fn resume(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVa
         } else {
             Input::Next(value.clone())
         };
-        drive(rt, owner, *output, input, false)?;
+        drive(rt, owner, *output, input, false, false)?;
     }
     Ok(JsVal::Undefined)
 }
@@ -346,9 +346,12 @@ pub(super) fn drive(
     first: ObjId,
     input: Input,
     request: bool,
+    caller_has_frame: bool,
 ) -> Result<JsVal, JsVal> {
     let owner_realm = rt.heap[owner.0].realm;
-    rt.with_realm(owner_realm, |rt| drive_in_realm(rt, owner, first, input, request))
+    rt.with_realm(owner_realm, |rt| {
+        drive_in_realm(rt, owner, first, input, request, caller_has_frame)
+    })
 }
 fn drive_in_realm(
     rt: &mut JsRuntime,
@@ -356,6 +359,7 @@ fn drive_in_realm(
     first: ObjId,
     mut input: Input,
     mut request: bool,
+    mut caller_has_frame: bool,
 ) -> Result<JsVal, JsVal> {
     let mut output = first;
     let mut budget = 100_000;
@@ -378,7 +382,11 @@ fn drive_in_realm(
             break;
         }
         let outcome = if let Some(mut exec) = rt.continuations.remove(&owner) {
-            let pushed_frame = if exec.func.is_some_and(|f| rt.active_calls.last().and_then(|c| c.fn_obj) == Some(f)) {
+            let skip_push = std::mem::replace(&mut caller_has_frame, false)
+                && exec.func.is_some_and(|f| {
+                    rt.active_calls.last().and_then(|c| c.fn_obj) == Some(f)
+                });
+            let pushed_frame = if skip_push {
                 false
             } else if exec.func.is_some() || exec.origin.is_some() {
                 rt.active_calls.push(CallFrame {

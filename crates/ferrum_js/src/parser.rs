@@ -341,6 +341,17 @@ impl<'src> Parser<'src> {
         Ok(())
     }
 
+    /// Binds a lexer-recorded `sourceURL` comment pragma to this program's origin.
+    fn bind_source_url_pragma(&mut self) {
+        let Some(url) = self.stream.source_url_pragma() else {
+            return;
+        };
+        if self.origin.as_ref().is_some_and(|o| o.url_parent.is_some()) {
+            return;
+        }
+        self.script_origin().set_pragma_url(url);
+    }
+
     fn finish_stream<T>(&mut self, res: Result<T, String>) -> Result<T, String> {
         let lex_err = self.stream.take_error();
         match res {
@@ -348,6 +359,7 @@ impl<'src> Parser<'src> {
                 if let Some((_, err)) = lex_err {
                     return Err(err);
                 }
+                self.bind_source_url_pragma();
                 Ok(val)
             }
             Err(err) => {
@@ -370,6 +382,7 @@ impl<'src> Parser<'src> {
                 if let Some((_, err)) = lex_err {
                     return Err(err);
                 }
+                self.bind_source_url_pragma();
                 Ok(val)
             }
             Err(err) => {
@@ -1720,9 +1733,11 @@ impl<'src> Parser<'src> {
             let old_async = std::mem::replace(&mut self.in_async, is_async);
             let old_generator = std::mem::replace(&mut self.in_generator, false);
             let old_forbidden = std::mem::replace(&mut self.no_suspend, false);
+            let prev_pos = self.pos_override.take();
             let expr = self
                 .validate_params(&params, false)
                 .and_then(|()| self.parse_assign_expr());
+            self.pos_override = prev_pos;
             self.in_async = old_async;
             self.in_generator = old_generator;
             self.no_suspend = old_forbidden;
@@ -2274,6 +2289,7 @@ impl<'src> Parser<'src> {
                             parts,
                             raw_parts,
                             expr_sources,
+                            expr_offsets,
                         } = *tpl;
                         let mut tpl_bytes = std::mem::size_of::<TaggedTemplateExpr>()
                             .saturating_add(std::mem::size_of::<TemplateParts>())
@@ -2294,8 +2310,9 @@ impl<'src> Parser<'src> {
                         }
                         self.charge_ast(tpl_bytes)?;
                         let mut exprs = Vec::with_capacity(expr_sources.len());
-                        for src in expr_sources {
-                            exprs.push(self.interpolation(&src, raw_tpl_start)?);
+                        for (idx, src) in expr_sources.into_iter().enumerate() {
+                            let rel = expr_offsets.get(idx).copied().unwrap_or(0);
+                            exprs.push(self.interpolation(&src, raw_tpl_start.saturating_add(rel))?);
                         }
                         expr = JsExpr::TaggedTemplate(Box::new(TaggedTemplateExpr {
                             tag: expr,
@@ -2396,6 +2413,7 @@ impl<'src> Parser<'src> {
                             parts,
                             raw_parts,
                             expr_sources,
+                            expr_offsets,
                         } = *tpl;
                         let mut tpl_bytes = std::mem::size_of::<TaggedTemplateExpr>()
                             .saturating_add(std::mem::size_of::<TemplateParts>())
@@ -2416,8 +2434,9 @@ impl<'src> Parser<'src> {
                         }
                         self.charge_ast(tpl_bytes)?;
                         let mut exprs = Vec::with_capacity(expr_sources.len());
-                        for src in expr_sources {
-                            exprs.push(self.interpolation(&src, raw_tpl_start)?);
+                        for (idx, src) in expr_sources.into_iter().enumerate() {
+                            let rel = expr_offsets.get(idx).copied().unwrap_or(0);
+                            exprs.push(self.interpolation(&src, raw_tpl_start.saturating_add(rel))?);
                         }
                         expr = JsExpr::TaggedTemplate(Box::new(TaggedTemplateExpr {
                             tag: expr,
@@ -2489,6 +2508,7 @@ impl<'src> Parser<'src> {
         let TemplateTok {
             parts,
             expr_sources,
+            expr_offsets,
             ..
         } = *tpl;
         let mut tpl_bytes = std::mem::size_of::<TemplateExpr>()
@@ -2503,8 +2523,9 @@ impl<'src> Parser<'src> {
         }
         self.charge_ast(tpl_bytes)?;
         let mut exprs = Vec::with_capacity(expr_sources.len());
-        for src in expr_sources {
-            exprs.push(self.interpolation(&src, raw_tpl_start)?);
+        for (idx, src) in expr_sources.into_iter().enumerate() {
+            let rel = expr_offsets.get(idx).copied().unwrap_or(0);
+            exprs.push(self.interpolation(&src, raw_tpl_start.saturating_add(rel))?);
         }
         let parts = parts
             .into_iter()

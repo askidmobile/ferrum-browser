@@ -173,6 +173,7 @@ impl Encoder {
             || rt.events.is_event_or_signal(id)
             || rt.realms.timeline_is_platform_object_any_realm(&rt.timeline, id)
             || crate::web_apis::uadata_realm(rt, &JsVal::Object(id)).is_some()
+            || crate::web_apis::is_navigator_platform_object(rt, id)
         {
             return Err(throw_dom_exception(rt, 25, "DataCloneError"));
         }

@@ -197,6 +197,11 @@ impl State {
         self.buckets.swap_realm_handles(buckets);
         self.cache.swap_realm_handles(cache_global);
     }
+
+    #[inline]
+    pub(crate) fn bucket_handles(&self) -> [Option<ObjId>; 3] {
+        self.buckets.realm_handles()
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {

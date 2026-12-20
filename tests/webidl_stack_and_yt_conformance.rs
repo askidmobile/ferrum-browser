@@ -938,3 +938,326 @@ fn mse_source_buffer_auto_evicts_played_gops_before_quota_exceeded_error() {
         "mse_retained must remain within 96 MiB cap after automatic eviction, got {retained}"
     );
 }
+
+#[test]
+fn navigator_secure_context_and_worker_exposure_isolation_and_dataclone_error() {
+    // 1. Insecure HTTP context (`http://insecure.nav.test/`): ALL `[SecureContext]` members must
+    // be absent from `Navigator.prototype`, while standard non-secure Window members remain present.
+    let mut http_rt = js_rt("http://insecure.nav.test/", "<!doctype html><body></body>");
+    let http_check = eval(
+        &mut http_rt,
+        r#"
+        const secureOnly = [
+            'deviceMemory', 'locks', 'usb', 'keyboard', 'bluetooth', 'credentials',
+            'clipboard', 'xr', 'wakeLock', 'share', 'canShare', 'getBattery',
+            'storage', 'storageBuckets', 'userAgentData'
+        ];
+        const leakedOnHttp = secureOnly.filter(
+            p => (p in navigator) || Object.getOwnPropertyDescriptor(Navigator.prototype, p) !== undefined
+        );
+        const nonSecureWindow = [
+            'userAgent', 'languages', 'hardwareConcurrency', 'pdfViewerEnabled',
+            'plugins', 'mimeTypes', 'geolocation', 'vibrate', 'getGamepads',
+            'sendBeacon', 'javaEnabled', 'permissions', 'mediaCapabilities',
+            'mediaSession', 'userActivation', 'connection'
+        ];
+        const missingOnHttp = nonSecureWindow.filter(p => !(p in Navigator.prototype));
+        [isSecureContext, leakedOnHttp.join(','), missingOnHttp.join(',')].join('|')
+        "#,
+    );
+    assert_eq!(http_check, "false||");
+
+    // 2. Local `file://` URL is a secure context: `storage`, `storageBuckets`, `deviceMemory`, etc. are exposed.
+    let mut file_rt = js_rt("file:///C:/ferrum_test/index.html", "<!doctype html><body></body>");
+    assert_eq!(
+        eval(
+            &mut file_rt,
+            "[isSecureContext, 'storage' in navigator, 'storageBuckets' in navigator, 'deviceMemory' in navigator, 'clipboard' in navigator].join('|')"
+        ),
+        "true|true|true|true|true"
+    );
+
+    // 3. Secure HTTPS context (`https://secure.nav.test/`):
+    //    - Cross-realm `StorageManager` & `StorageBucketManager` calls succeed across `about:blank` iframe.
+    //    - `structuredClone(...)` rejects EVERY non-serializable Navigator / Storage platform singleton with `DataCloneError`.
+    //    - `DedicatedWorker` (`WorkerNavigator.prototype`) excludes ALL `[Exposed=Window]`-only members.
+    let mut https_rt = js_rt(
+        "https://secure.nav.test/",
+        "<!doctype html><body><iframe id='child' src='about:blank'></iframe></body>",
+    );
+    eval(
+        &mut https_rt,
+        r#"
+        const cw = document.getElementById('child').contentWindow;
+        window.__crossStorage = '';
+        Promise.all([
+            StorageManager.prototype.estimate.call(cw.navigator.storage),
+            StorageBucketManager.prototype.keys.call(cw.navigator.storageBuckets)
+        ]).then(([est, keys]) => {
+            window.__crossStorage = [
+                typeof est.usage === 'number',
+                typeof est.quota === 'number',
+                Array.isArray(keys)
+            ].join('|');
+        }).catch(err => {
+            window.__crossStorage = 'ERR:' + err;
+        });
+
+        const singletons = [
+            navigator,
+            navigator.plugins,
+            navigator.mimeTypes,
+            navigator.userActivation,
+            navigator.permissions,
+            navigator.mediaCapabilities,
+            navigator.mediaSession,
+            navigator.connection,
+            navigator.locks,
+            navigator.keyboard,
+            navigator.bluetooth,
+            navigator.credentials,
+            navigator.clipboard,
+            navigator.geolocation,
+            navigator.usb,
+            navigator.xr,
+            navigator.wakeLock,
+            navigator.storage,
+            navigator.storageBuckets,
+            navigator.userAgentData,
+            cw.navigator,
+            cw.navigator.plugins,
+            cw.navigator.storage
+        ];
+        let cloneRejected = 0;
+        for (const obj of singletons) {
+            try {
+                structuredClone(obj);
+            } catch (e) {
+                if (e && e.name === 'DataCloneError') cloneRejected++;
+            }
+        }
+        window.__cloneCheck = cloneRejected + '/' + singletons.length;
+
+        window.__workerExposure = '';
+        const wUrl = URL.createObjectURL(new Blob([`
+            const windowOnly = [
+                'geolocation', 'vibrate', 'getGamepads', 'sendBeacon', 'javaEnabled',
+                'plugins', 'mimeTypes', 'userActivation', 'mediaSession', 'keyboard',
+                'bluetooth', 'credentials', 'clipboard', 'xr', 'wakeLock',
+                'share', 'canShare', 'getBattery'
+            ];
+            const leaked = windowOnly.filter(
+                p => (p in self.navigator) || (p in WorkerNavigator.prototype)
+            );
+            const workerAllowed = [
+                'userAgent', 'languages', 'hardwareConcurrency', 'deviceMemory',
+                'locks', 'usb', 'storage', 'storageBuckets', 'permissions',
+                'mediaCapabilities', 'connection', 'userAgentData'
+            ];
+            const missing = workerAllowed.filter(p => !(p in WorkerNavigator.prototype));
+            let cloneErr = '';
+            try { structuredClone(self.navigator); } catch (e) { cloneErr = e.name; }
+            postMessage([leaked.join(','), missing.join(','), cloneErr].join('|'));
+        `], { type: 'text/javascript' }));
+        const w = new Worker(wUrl);
+        w.onmessage = e => { window.__workerExposure = e.data; };
+        "#,
+    );
+    assert_eq!(eval(&mut https_rt, "window.__cloneCheck"), "23/23");
+    wait_js(
+        &mut https_rt,
+        "window.__crossStorage !== '' && window.__workerExposure !== ''",
+    );
+    assert_eq!(eval(&mut https_rt, "window.__crossStorage"), "true|true|true");
+    assert_eq!(eval(&mut https_rt, "window.__workerExposure"), "||DataCloneError");
+}
+
+#[test]
+fn lexer_source_url_pragma_error_stack_edge_cases_and_observer_root_bounds() {
+    let mut rt = js_rt("https://edge.conformance.test/index.html", "<!doctype html><body></body>");
+
+    // 1. P1-4: Lexer-based `# sourceURL=` pragma extraction — never leaks minified code after `*/`
+    //    and never gets spoofed by multiline template literals containing `//# sourceURL=...`.
+    let minified_pragma = "/*# sourceURL=https://cdn.edge.test/min.js */ function runMin(secret) { return new Error('m').stack; } runMin('TOP_SECRET_123'); /* trailing comment */";
+    let min_val = rt
+        .eval_script_with_url(minified_pragma, Some("https://edge.conformance.test/orig.js"))
+        .expect("minified pragma eval");
+    let min_stack = rt.val_to_string(&min_val);
+    assert!(
+        min_stack.contains("at runMin (https://cdn.edge.test/min.js:1:80)")
+            && !min_stack.contains("TOP_SECRET_123")
+            && !min_stack.contains("trailing"),
+        "minified block pragma must terminate at closing */ without leaking code:\n{min_stack}"
+    );
+
+    let spoof_template = "const s = `line1\n//# sourceURL=https://evil.spoof.test/fake.js\nline3`;\nfunction realFn() { return new Error('real').stack; }\nrealFn();";
+    let spoof_val = rt
+        .eval_script_with_url(spoof_template, Some("https://edge.conformance.test/real.js"))
+        .expect("spoof template eval");
+    let spoof_stack = rt.val_to_string(&spoof_val);
+    assert!(
+        spoof_stack.contains("at realFn (https://edge.conformance.test/real.js:4:28)")
+            && !spoof_stack.contains("evil.spoof.test"),
+        "template literal content must never hijack ScriptOrigin sourceURL:\n{spoof_stack}"
+    );
+
+    // 2. P2-5 & P2-6: Error.captureStackTrace edge cases (frozen Error, non-configurable writable stack,
+    //    Proxy defineProperty trap, skip_until == Error.captureStackTrace, SubError.prototype.name,
+    //    non-string err.stack setter), template `${...}` closure `:line:col`, and recursive `generator.next()`.
+    let stack_edges = eval(
+        &mut rt,
+        r#"
+        let frozenThrew = false;
+        try {
+            Error.captureStackTrace(Object.freeze(new Error('frz')));
+        } catch (e) {
+            frozenThrew = e instanceof TypeError;
+        }
+
+        const ncErr = new Error('nc');
+        Object.defineProperty(ncErr, 'stack', { value: 'old', writable: true, configurable: false });
+        Error.captureStackTrace(ncErr);
+        const ncDesc = Object.getOwnPropertyDescriptor(ncErr, 'stack');
+        const ncOk = ncDesc.configurable === false && ncDesc.writable === true && ncErr.stack.startsWith('Error: nc\n');
+
+        const trapLog = [];
+        const proxyTarget = { name: 'ProxyErr', message: 'trapped' };
+        const proxy = new Proxy(proxyTarget, {
+            defineProperty(t, k, desc) {
+                trapLog.push([k, typeof desc.value, desc.writable, desc.enumerable, desc.configurable].join(':'));
+                return Reflect.defineProperty(t, k, desc);
+            }
+        });
+        Error.captureStackTrace(proxy);
+        const proxyOk = trapLog.join(',') === 'stack:string:true:false:true' && proxyTarget.stack.startsWith('ProxyErr: trapped\n');
+
+        function capSelfCaller() {
+            const holder = { name: 'SelfSkip', message: 'ok' };
+            Error.captureStackTrace(holder, Error.captureStackTrace);
+            return holder.stack;
+        }
+        const selfSkipStack = capSelfCaller();
+        const selfSkipOk = selfSkipStack.includes('capSelfCaller');
+
+        class SubError extends Error {}
+        SubError.prototype.name = 'CustomSubError';
+        let getterCalled = false;
+        class GetterNameError extends Error {}
+        Object.defineProperty(GetterNameError.prototype, 'name', {
+            get() { getterCalled = true; return 'ShouldNotRun'; }
+        });
+        const subOk = (new SubError('submsg')).stack.startsWith('CustomSubError: submsg\n');
+        const noGetterOk = (new GetterNameError('gmsg')).stack.startsWith('Error: gmsg\n') && !getterCalled;
+
+        const setErr = new Error('set');
+        let setNonStrThrew = false;
+        try { setErr.stack = undefined; } catch (e) { setNonStrThrew = e instanceof TypeError; }
+        setErr.stack = 'custom-trace';
+        const setStrOk = setErr.stack === 'custom-trace';
+
+        function* recGen(n) {
+            if (n > 0) return recGen(n - 1).next().value;
+            return new Error('gen').stack;
+        }
+        const genStack = recGen(2).next().value;
+        const genCount = genStack.split('at recGen ').length - 1;
+
+        [frozenThrew, ncOk, proxyOk, selfSkipOk, subOk, noGetterOk, setNonStrThrew, setStrOk, genCount].join('|')
+        "#,
+    );
+    assert_eq!(stack_edges, "true|true|true|true|true|true|true|true|3");
+
+    let tpl_src = "const x = `\n  ${(() => new Error('tpl').stack)()}\n`;\nx;";
+    let tpl_val = rt
+        .eval_script_with_url(tpl_src, Some("https://edge.conformance.test/tpl.js"))
+        .expect("template arrow eval");
+    let tpl_stack = rt.val_to_string(&tpl_val);
+    assert!(
+        tpl_stack.contains("https://edge.conformance.test/tpl.js:2:12"),
+        "arrow closure inside template interpolation must report exact 1-based line:col (2:12), got:\n{tpl_stack}"
+    );
+
+    // 3. P2-7: IntersectionObserverEntry.rootBounds === null when explicit `root` is detached
+    //    or target is not a descendant of explicit `root`, plus cross-realm `takeRecords`.
+    let html = r#"<!doctype html><html><body style="margin:0">
+        <div id="root_box" style="width:200px;height:200px;overflow:hidden">
+          <div id="inside_box" style="width:50px;height:50px"></div>
+        </div>
+        <div id="outside_box" style="width:50px;height:50px"></div>
+        <div id="main_watch" style="width:40px;height:40px"></div>
+        <iframe id="child" src="about:blank"></iframe>
+        <script>
+          window.__ioRootRes = {};
+          const cw = document.getElementById('child').contentWindow;
+          cw.document.body.style.margin = '0';
+          const childBox = cw.document.createElement('div');
+          childBox.style.width = '30px';
+          childBox.style.height = '30px';
+          cw.document.body.appendChild(childBox);
+
+          const detachedRoot = document.createElement('div');
+          const connectedRoot = document.getElementById('root_box');
+          const insideBox = document.getElementById('inside_box');
+          const outsideBox = document.getElementById('outside_box');
+          const mainWatch = document.getElementById('main_watch');
+
+          let childObs = null;
+          const mainDriver = new IntersectionObserver(() => {
+              if (childObs && !window.__ioRootRes.cross) {
+                  const recs = IntersectionObserver.prototype.takeRecords.call(childObs);
+                  window.__ioRootRes.cross = [
+                      recs instanceof cw.Array,
+                      recs.length === 1,
+                      recs[0] instanceof cw.IntersectionObserverEntry,
+                      recs[0].boundingClientRect instanceof cw.DOMRectReadOnly,
+                      recs[0].rootBounds instanceof cw.DOMRectReadOnly
+                  ].join(':');
+              }
+          });
+          mainDriver.observe(mainWatch);
+
+          childObs = new cw.IntersectionObserver(() => {});
+          childObs.observe(childBox);
+
+          new IntersectionObserver(entries => {
+              window.__ioRootRes.detached = [entries[0].rootBounds === null, entries[0].isIntersecting].join(':');
+          }, { root: detachedRoot }).observe(insideBox);
+
+          new IntersectionObserver(entries => {
+              window.__ioRootRes.nonDesc = [entries[0].rootBounds === null, entries[0].isIntersecting].join(':');
+          }, { root: connectedRoot }).observe(outsideBox);
+
+          new IntersectionObserver(entries => {
+              window.__ioRootRes.validDesc = [entries[0].rootBounds instanceof DOMRectReadOnly, entries[0].isIntersecting].join(':');
+          }, { root: connectedRoot }).observe(insideBox);
+        </script>
+    </body></html>"#;
+    let encoded = ferrum_net::url::percent_encode_query(html).replace('+', "%20");
+    let url = format!("data:text/html;charset=utf-8,{encoded}");
+    let mut win = PlatformWindow::new_headless(WindowConfig {
+        width: 800,
+        height: 600,
+        ..Default::default()
+    });
+    let mut app = BrowserApp::new_isolated(800, 600, Some(&url));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.tick(&mut win);
+        app.render_and_present(&mut win);
+        if let Some(app_rt) = app.cur_tab_mut().js.as_mut()
+            && eval(app_rt, "Boolean(window.__ioRootRes && window.__ioRootRes.validDesc)") == "true"
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "IntersectionObserver rootBounds check timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let app_rt = app.cur_tab_mut().js.as_mut().unwrap();
+    assert_eq!(
+        eval(
+            app_rt,
+            "[window.__ioRootRes.detached, window.__ioRootRes.nonDesc, window.__ioRootRes.validDesc, window.__ioRootRes.cross].join('|')"
+        ),
+        "true:false|true:false|true:true|true:true:true:true:true"
+    );
+}

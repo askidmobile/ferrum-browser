@@ -27,6 +27,10 @@ impl Handles {
         std::mem::swap(&mut self.manager, &mut other[1]);
         std::mem::swap(&mut self.storage, &mut other[2]);
     }
+    #[inline]
+    pub(super) fn realm_handles(&self) -> [Option<ObjId>; 3] {
+        [self.navigator, self.manager, self.storage]
+    }
     pub(super) fn roots(&self, visit: &mut dyn FnMut(ObjId)) {
         for id in [self.navigator, self.manager, self.storage]
             .into_iter()
@@ -180,13 +184,13 @@ fn lookup(rt: &mut JsRuntime, this: JsVal, k: &str) -> ResultVal {
 }
 fn call(rt: &mut JsRuntime, this: JsVal, a: &[JsVal], k: &str, global: bool) -> ResultVal {
     let id = receiver(rt, this)?;
-    let h = &rt.indexed.buckets;
     let bucket = if global {
-        if Some(id) != h.storage {
+        // WebIDL brand check: any same-agent realm's StorageManager.
+        if own_handle(rt, id, 2) != Some(id) {
             return Err(illegal(rt));
         }
         0
-    } else if let Some(bucket) = h.buckets.get(&id) {
+    } else if let Some(bucket) = rt.indexed.buckets.buckets.get(&id) {
         bucket.id
     } else {
         return Err(illegal(rt));
@@ -214,8 +218,19 @@ fn call(rt: &mut JsRuntime, this: JsVal, a: &[JsVal], k: &str, global: bool) -> 
         _ => JsVal::Bool(false),
     })
 }
+/// Returns handle `idx` (`0` navigator, `1` manager, `2` storage) registered in
+/// the realm that owns `id`.
+fn own_handle(rt: &JsRuntime, id: ObjId, idx: usize) -> Option<ObjId> {
+    let realm = rt.heap.get(id.0)?.realm;
+    let cur = [
+        rt.indexed.buckets.navigator,
+        rt.indexed.buckets.manager,
+        rt.indexed.buckets.storage,
+    ];
+    rt.realms.indexed_buckets_for(realm, cur)?[idx]
+}
 fn manage(rt: &mut JsRuntime, this: JsVal, a: &[JsVal], k: &str) -> ResultVal {
-    if !matches!(this,JsVal::Object(id) if Some(id)==rt.indexed.buckets.manager) {
+    if !matches!(this, JsVal::Object(id) if own_handle(rt, id, 1) == Some(id)) {
         return Err(illegal(rt));
     }
     match k {
@@ -235,7 +250,7 @@ pub(super) fn task(rt: &mut JsRuntime, r: ResultVal) -> ResultVal {
     Ok(JsVal::Object(p))
 }
 pub(super) fn install(rt: &mut JsRuntime) {
-    if !(rt.base_url.is_https() || rt.base_url.is_loopback()) {
+    if !crate::webcrypto::is_secure_context(rt) {
         return;
     }
     let Some(JsVal::Object(nav)) = rt.heap[rt.global_obj.0]

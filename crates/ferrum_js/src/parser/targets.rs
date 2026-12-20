@@ -23,7 +23,9 @@ impl Parser<'_> {
         (self.in_async, self.in_generator, self.no_suspend) = (is_async, is_generator, true);
         let outer = self.allow_target;
         self.allow_target |= !arrow;
+        let prev_pos = self.pos_override.take();
         let result = self.parse_params();
+        self.pos_override = prev_pos;
         self.allow_target = outer;
         (self.in_async, self.in_generator, self.no_suspend) = context;
         result
@@ -183,6 +185,7 @@ impl Parser<'_> {
         let old_generator = std::mem::replace(&mut self.in_generator, is_generator);
         let old_forbidden = std::mem::replace(&mut self.no_suspend, false);
         let allow_return=std::mem::replace(&mut self.allow_return,true);
+        let prev_pos = self.pos_override.take();
         let body = self
             .validate_params(params, simple_duplicates && simple)
             .and_then(|()| self.parse_block())
@@ -190,6 +193,7 @@ impl Parser<'_> {
                 self.validate_scope(&stmts,params,false)?;
                 Ok(stmts)
             });
+        self.pos_override = prev_pos;
         self.allow_return=allow_return;
         self.no_suspend = old_forbidden;
         self.strict = outer;

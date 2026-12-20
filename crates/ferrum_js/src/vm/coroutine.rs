@@ -1324,7 +1324,7 @@ pub(super) fn start(
     } else {
         let promise = rt.create_promise(PromiseState::Pending);
         rt.continuations.insert(promise, exec);
-        generator::drive(rt, promise, promise, Input::Next(JsVal::Undefined), false)
+        generator::drive(rt, promise, promise, Input::Next(JsVal::Undefined), false, true)
     }
 }
 
@@ -1367,7 +1367,7 @@ impl ModuleCode {
             true,
         );
         rt.continuations.insert(promise, exec);
-        generator::drive(rt, promise, promise, Input::Next(JsVal::Undefined), false)?;
+        generator::drive(rt, promise, promise, Input::Next(JsVal::Undefined), false, false)?;
         Ok(())
     }
 }

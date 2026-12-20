@@ -371,6 +371,12 @@ impl Buffer {
     /// in chronological order until `self.bytes() + incoming_bytes <= limit_bytes`,
     /// preserving the active GOP's keyframe and updating buffered ranges cleanly.
     /// Returns the number of encoded bytes freed.
+    ///
+    /// Video is cut by decode-order keyframe index, so leading B-frames of an
+    /// open GOP (decoded after, but presented before, their keyframe) can never
+    /// re-arm dependency removal and wipe the retained GOP. Audio-only buffers
+    /// are cut only at whole segment boundaries. If no candidate releases any
+    /// bytes the buffer is left untouched.
     pub fn evict_played(
         &mut self,
         current_time_us: i64,
@@ -385,52 +391,92 @@ impl Buffer {
         if safe_limit <= 0 {
             return 0;
         }
-        let mut cutoffs: Vec<i64> = Vec::new();
-        if let Some(video_track) = self.storage.movie.tracks.iter().find(|t| t.is_video()) {
-            let earliest = video_track.frames.first().map_or(0, |f| f.pts);
-            for f in &video_track.frames {
-                if f.key && f.pts > earliest && f.pts <= safe_limit {
-                    cutoffs.push(f.pts);
+        let snapshot = self.storage.clone();
+        let video = self.storage.movie.tracks.iter().position(Track::is_video);
+        let mut changed = false;
+        if let Some(v) = video {
+            // Keyframes in decode order that advance to a newer storage `Unit`,
+            // so every eviction step releases at least one `Arc<[u8]>` chunk.
+            let segment = |offset: u64| {
+                self.storage.bytes.range(..=offset).next_back().map(|(&b, _)| b)
+            };
+            let vframes = &self.storage.movie.tracks[v].frames;
+            let mut prev = vframes.first().and_then(|f| segment(f.offset));
+            let mut keys: Vec<(u64, i64)> = Vec::new();
+            for f in vframes.iter().skip(1) {
+                if f.key && f.pts <= safe_limit {
+                    let seg = segment(f.offset);
+                    if seg != prev {
+                        prev = seg;
+                        keys.push((f.offset, f.pts));
+                    }
+                }
+            }
+            for (offset, pts) in keys {
+                let frames = &mut self.storage.movie.tracks[v].frames;
+                let Some(cut) = frames
+                    .iter()
+                    .position(|f| f.key && f.offset == offset && f.pts == pts)
+                    .filter(|&i| i > 0)
+                else {
+                    continue;
+                };
+                frames.drain(..cut);
+                let retained_min = frames.iter().map(|f| f.pts).min().unwrap_or(pts);
+                for (i, t) in self.storage.movie.tracks.iter_mut().enumerate() {
+                    if i != v {
+                        remove_frames(t, 0, retained_min, false);
+                    }
+                }
+                self.storage.trim();
+                changed = true;
+                if self.storage.len() + self.pending() + incoming_bytes <= limit_bytes {
+                    break;
                 }
             }
         } else {
+            // Audio-only: cut at the first frame of each later segment so a
+            // whole `Arc<[u8]>` unit is released by every step.
+            let mut cuts: Vec<i64> = Vec::new();
             for track in &self.storage.movie.tracks {
-                let earliest = track.frames.first().map_or(0, |f| f.pts);
-                let mut prev_seg = track.frames.first().and_then(|first| {
-                    self.storage
-                        .bytes
-                        .range(..=first.offset)
-                        .next_back()
-                        .map(|(&b, _)| b)
-                });
-                for f in &track.frames {
-                    if f.pts > earliest && f.pts <= safe_limit {
-                        let seg_base = self
-                            .storage
-                            .bytes
-                            .range(..=f.offset)
-                            .next_back()
-                            .map(|(&b, _)| b);
-                        if seg_base != prev_seg {
-                            prev_seg = seg_base;
-                            cutoffs.push(f.pts);
+                let segment = |offset: u64| {
+                    self.storage.bytes.range(..=offset).next_back().map(|(&b, _)| b)
+                };
+                let mut prev = track.frames.first().and_then(|f| segment(f.offset));
+                for f in track.frames.iter().skip(1) {
+                    let seg = segment(f.offset);
+                    if seg != prev {
+                        prev = seg;
+                        if f.pts <= safe_limit {
+                            cuts.push(f.pts);
                         }
                     }
                 }
-                if track.frames.iter().any(|f| f.pts < safe_limit) {
-                    cutoffs.push(safe_limit);
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            for cut in cuts {
+                for t in &mut self.storage.movie.tracks {
+                    remove_frames(t, 0, cut, false);
+                }
+                self.storage.trim();
+                changed = true;
+                if self.storage.len() + self.pending() + incoming_bytes <= limit_bytes {
+                    break;
                 }
             }
         }
-        cutoffs.sort_unstable();
-        cutoffs.dedup();
-        for cutoff in cutoffs {
-            self.remove(0, cutoff);
-            if self.bytes().saturating_add(incoming_bytes) <= limit_bytes {
-                break;
-            }
+        if !changed {
+            return 0;
         }
-        before.saturating_sub(self.bytes())
+        let freed = before.saturating_sub(self.bytes());
+        if freed == 0 {
+            // Never discard playable media without releasing memory.
+            self.storage = snapshot;
+            return 0;
+        }
+        self.timeline_changed();
+        freed
     }
 
     pub fn append(&mut self, data: &[u8]) -> Res<()> {

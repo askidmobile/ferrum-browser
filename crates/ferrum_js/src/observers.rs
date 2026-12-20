@@ -120,7 +120,7 @@ enum Entry {
     Resize(NodeId, Rect, Rect),
     Intersection {
         node: NodeId,
-        root: Rect,
+        root: Option<Rect>,
         bounds: Rect,
         intersection: Rect,
         visible: bool,
@@ -377,13 +377,15 @@ impl Observer {
                     connected = false;
                 }
             }
-            let [t, r, b, l] = info.margins.map(|m| m.resolve(root.width));
-            root = Rect {
-                x: root.x - l,
-                y: root.y - t,
-                width: root.width + l + r,
-                height: root.height + t + b,
-            };
+            if connected {
+                let [t, r, b, l] = info.margins.map(|m| m.resolve(root.width));
+                root = Rect {
+                    x: root.x - l,
+                    y: root.y - t,
+                    width: root.width + l + r,
+                    height: root.height + t + b,
+                };
+            }
         }
         for target in &mut self.targets {
             let node = target.node;
@@ -419,11 +421,12 @@ impl Observer {
                 };
                 let threshold = info.thresholds.partition_point(|v| *v <= ratio);
                 let state = Previous::Ratio(threshold, visible);
+                let entry_root = (connected && descendant).then_some(root);
                 if target.previous != state {
                     target.previous = state;
                     self.pending.push(Entry::Intersection {
                         node,
-                        root,
+                        root: entry_root,
                         bounds,
                         intersection: rect,
                         visible,
@@ -500,7 +503,7 @@ fn entry(rt: &mut JsRuntime, entry: Entry) -> JsVal {
             visible,
             ratio,
         } => {
-            let root_bounds = rect(rt, root);
+            let root_bounds = root.map_or(JsVal::Null, |r| rect(rt, r));
             let bounding_client_rect = rect(rt, bounds);
             let intersection_rect = rect(rt, intersection);
             let target = wrap_dom_node(rt, node);
@@ -913,7 +916,8 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             if name == "IntersectionObserver" {
                 rt.set_native_method(proto, "takeRecords", |rt, this, _| {
                     let id = receiver(rt, &this)?;
-                    Ok(take(rt, id))
+                    let obs_realm = rt.heap[id.0].realm;
+                    Ok(rt.with_realm(obs_realm, |rt| take(rt, id)))
                 });
             }
             crate::web_apis::idl::finish(rt, name, None, 1, "observe unobserve", "");

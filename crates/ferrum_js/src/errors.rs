@@ -170,7 +170,18 @@ fn capture_trace(rt: &JsRuntime, skip_until: Option<ObjId>) -> std::rc::Rc<str> 
     // Never retain a closure/environment or put source text, receiver, or argument
     // values into a page-visible trace.
     let mut trace = String::new();
-    let mut seen_stop = skip_until.is_none();
+    let mut seen_stop = match skip_until {
+        None => true,
+        Some(stop_fn) => {
+            matches!(
+                &rt.heap[stop_fn.0].kind,
+                ObjectKind::Function(JsFunction::Native {
+                    name: "captureStackTrace",
+                    ..
+                })
+            ) && !rt.active_calls.iter().any(|f| f.fn_obj == Some(stop_fn))
+        }
+    };
     let mut emitted = 0usize;
     let fallback_url = rt.current_default_script_url();
     for (idx, frame) in rt.active_calls.iter().rev().enumerate() {
@@ -327,33 +338,60 @@ fn capture_stack_trace(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<J
     };
     let trace = capture_trace(rt, skip_until);
     if matches!(rt.heap[target_id.0].kind, ObjectKind::Error(_)) {
-        if let Some(slot) = rt.heap[target_id.0].props.get("stack")
-            && !slot.configurable
-            && (slot.accessor || !slot.writable)
-        {
-            return Err(rt.throw_str("TypeError: Cannot redefine property: stack"));
+        let existing = rt.heap[target_id.0]
+            .props
+            .get("stack")
+            .map(|s| (s.configurable, s.accessor, s.writable));
+        match existing {
+            Some((false, true, _)) | Some((false, false, false)) => {
+                return Err(rt.throw_str("TypeError: Cannot redefine property: stack"));
+            }
+            Some((false, false, true)) => {
+                if let ObjectKind::Error(err_data) = &mut rt.heap[target_id.0].kind {
+                    err_data.trace = trace;
+                }
+                let formatted = get_stack(rt, JsVal::Object(target_id), &[])?;
+                if let Some(slot) = rt.heap[target_id.0].props.get_mut("stack") {
+                    slot.value = formatted;
+                }
+                return Ok(JsVal::Undefined);
+            }
+            Some((true, _, _)) => {
+                if rt.heap[target_id.0].extensible {
+                    rt.heap[target_id.0].props.remove("stack");
+                    if let ObjectKind::Error(err_data) = &mut rt.heap[target_id.0].kind {
+                        err_data.trace = trace;
+                    }
+                } else {
+                    if let ObjectKind::Error(err_data) = &mut rt.heap[target_id.0].kind {
+                        err_data.trace = trace;
+                    }
+                    let formatted = get_stack(rt, JsVal::Object(target_id), &[])?;
+                    let mut slot = crate::value::PropSlot::data(formatted);
+                    slot.enumerable = false;
+                    slot.writable = true;
+                    slot.configurable = true;
+                    rt.heap[target_id.0].put("stack", slot);
+                }
+                return Ok(JsVal::Undefined);
+            }
+            None => {
+                if !rt.heap[target_id.0].extensible {
+                    return Err(rt.throw_str(
+                        "TypeError: Cannot add property stack, object is not extensible",
+                    ));
+                }
+                if let ObjectKind::Error(err_data) = &mut rt.heap[target_id.0].kind {
+                    err_data.trace = trace;
+                }
+                return Ok(JsVal::Undefined);
+            }
         }
-        rt.heap[target_id.0].props.remove("stack");
-        if let ObjectKind::Error(err_data) = &mut rt.heap[target_id.0].kind {
-            err_data.trace = trace;
-        }
-        return Ok(JsVal::Undefined);
-    }
-    if let Some(slot) = rt.heap[target_id.0].props.get("stack") {
-        if !slot.configurable && (slot.accessor || !slot.writable) {
-            return Err(rt.throw_str("TypeError: Cannot redefine property: stack"));
-        }
-    } else if !rt.heap[target_id.0].extensible {
-        return Err(rt.throw_str("TypeError: Cannot add property stack, object is not extensible"));
     }
     let header_val = stringify(rt, JsVal::Object(target_id), &[])?;
     let header = rt.val_to_string(&header_val);
     let formatted = format!("{header}{trace}");
-    let mut slot = crate::value::PropSlot::data(JsVal::str(formatted));
-    slot.enumerable = false;
-    slot.writable = true;
-    slot.configurable = true;
-    rt.heap[target_id.0].put("stack", slot);
+    rt.define_captured_stack(target_id, JsVal::str(formatted))?;
     Ok(JsVal::Undefined)
 }
 
@@ -460,16 +498,27 @@ fn get_stack(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVa
     };
     let ErrorData { label, trace, dom } = &**err_data;
     if let Some(detail)=dom{return Ok(JsVal::str(format!("{}{}",detail.text(),trace)))}
-    // Reading a trace must not recurse into user-defined accessors.
-    let data = |key: &str| match err.props.get(key) {
-        Some(slot) if !slot.accessor => match &slot.value {
-            JsVal::Str(s) => Some(&**s),
-            _ => None,
-        },
-        _ => None,
+    // Reading a trace must not recurse into user-defined accessors; walk the
+    // bounded prototype chain for plain string data slots (e.g. `SubError.prototype.name`).
+    let lookup_str = |key: &str| -> Option<&str> {
+        let mut cur = Some(id);
+        for _ in 0..=16 {
+            let cur_id = cur?;
+            let obj = &rt.heap[cur_id.0];
+            if let Some(slot) = obj.props.get(key) {
+                if !slot.accessor
+                    && let JsVal::Str(s) = &slot.value
+                {
+                    return Some(&**s);
+                }
+                return None;
+            }
+            cur = obj.proto;
+        }
+        None
     };
-    let mut result = data("name").unwrap_or(label).to_owned();
-    if let Some(message) = data("message").filter(|m| !m.is_empty()) {
+    let mut result = lookup_str("name").unwrap_or(label).to_owned();
+    if let Some(message) = lookup_str("message").filter(|m| !m.is_empty()) {
         if !result.is_empty() {
             result.push_str(": ");
         }
