@@ -71,7 +71,7 @@ mod xpath;
 pub use ferrum_platform::js_kernels::{
     KernelBackend, active_scanner_backend, select_scanner_backend,
 };
-pub use animations::{CssAnimationNotice, PreservedMirrorCssState};
+pub use animations::{CompositorAnimations, CssAnimationNotice, PreservedMirrorCssState};
 pub use parser::{pre_parse_script, pre_parse_script_with_url, PreParsedScript};
 pub use realms::{InHeapRemoteFrame, MirrorDoc};
 pub use requests::{
