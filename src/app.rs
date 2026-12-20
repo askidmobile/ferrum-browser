@@ -111,6 +111,11 @@ impl WheelSpeedModel {
     }
 }
 
+/// Base ID namespace for host-allocated rebound popup handles so they never
+/// collide with per-renderer `NEXT_POPUP_ID` sequences (`1..`) while remaining
+/// exact IEEE 754 `f64` integers (`< 2^53`).
+const REBOUND_POPUP_ID_BASE: u64 = 1u64 << 48;
+
 pub struct BrowserApp {
     threaded: bool,
     ui_wake: Arc<OnceLock<WindowWaker>>,
@@ -122,6 +127,7 @@ pub struct BrowserApp {
     window_visible: bool,
     pub closed_tabs: Vec<Url>,
     next_tab_id: u32,
+    next_rebound_popup_id: u64,
 
     pub storage: BrowserStorage,
     pub http: HttpClient,
@@ -264,6 +270,7 @@ impl BrowserApp {
             active_tab: 0,
             closed_tabs: Vec::new(),
             next_tab_id: 2,
+            next_rebound_popup_id: REBOUND_POPUP_ID_BASE,
             fullscreen: None,
             window_focused: true,
             window_visible: true,
@@ -830,20 +837,41 @@ impl BrowserApp {
                         let source = if target_gen == target_nav_gen {
                             ferrum_js::PopupSource::Popup(popup_id)
                         } else {
-                            if let Some(sender_tab) =
-                                self.tabs.iter_mut().find(|t| t.id == opener_tab_id)
-                            {
-                                sender_tab.popup_aliases.retain(|&(tid, _, pid)| {
-                                    !(tid == target_tab_id && pid == popup_id)
+                            let existing_rebound = self
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == opener_tab_id)
+                                .and_then(|sender_tab| {
+                                    sender_tab.popup_aliases.iter().find_map(|&(tid, tgen, pid)| {
+                                        (tid == target_tab_id
+                                            && tgen == target_gen
+                                            && pid >= REBOUND_POPUP_ID_BASE)
+                                            .then_some(pid)
+                                    })
                                 });
-                                let rebound = (target_tab_id, target_gen, popup_id);
-                                if !sender_tab.matches_popup_key(rebound)
-                                    && sender_tab.popup_aliases.len() < 32
-                                {
-                                    sender_tab.popup_aliases.push(rebound);
+                            let rebound_id = match existing_rebound {
+                                Some(id) => id,
+                                None => {
+                                    let id = self.next_rebound_popup_id;
+                                    self.next_rebound_popup_id =
+                                        self.next_rebound_popup_id.wrapping_add(1).max(REBOUND_POPUP_ID_BASE);
+                                    if let Some(sender_tab) =
+                                        self.tabs.iter_mut().find(|t| t.id == opener_tab_id)
+                                    {
+                                        sender_tab.popup_aliases.retain(|&(tid, _, pid)| {
+                                            !(tid == target_tab_id && pid >= REBOUND_POPUP_ID_BASE)
+                                        });
+                                        let rebound = (target_tab_id, target_gen, id);
+                                        if !sender_tab.matches_popup_key(rebound)
+                                            && sender_tab.popup_aliases.len() < 32
+                                        {
+                                            sender_tab.popup_aliases.push(rebound);
+                                        }
+                                    }
+                                    id
                                 }
-                            }
-                            ferrum_js::PopupSource::ReboundPopup(popup_id)
+                            };
+                            ferrum_js::PopupSource::ReboundPopup(rebound_id)
                         };
                         self.tabs[target_idx].deliver_popup_message(
                             source,

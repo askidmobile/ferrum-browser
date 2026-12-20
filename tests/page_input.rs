@@ -6172,6 +6172,30 @@ fn non_activated_sibling_lookup_preserves_empty_url_doc_and_opener_messaging_sur
     assert_eq!(p.app.tabs.len(), 3);
     assert_eq!(p.app.tabs[2].url.path, "/sib-b-next");
 
+    // 4. Reloaded opener opens a fresh popup and still receives distinct rebound handle
+    // from surviving `sibA` (closing `event.source` closes `sibA`, leaving the new popup open).
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 15.0);
+    assert_eq!(p.app.tabs.len(), 3); // reuses `sibA`
+    p.app.active_tab = 1;
+    p.eval("window.opener.postMessage('again-from-a', '*');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("String(window.__lastSource !== null && window.__lastSource !== window.__wa)"),
+        "true"
+    );
+    p.eval("window.__lastSource.close();");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 2, "rebound handle close() must close surviving sibA cleanly");
+    assert_eq!(p.app.tabs[1].url.path, "/sib-b-next");
+
     drop(task);
 }
 
