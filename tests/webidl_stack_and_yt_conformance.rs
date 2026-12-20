@@ -1203,6 +1203,16 @@ fn lexer_source_url_pragma_error_stack_edge_cases_and_observer_root_bounds() {
         "arrow closure inside template interpolation must report exact 1-based line:col (2:12), got:\n{tpl_stack}"
     );
 
+    let nested_tpl_src = "const y = `${`${(() => new Error('nested-tpl').stack)()}`}`; y;";
+    let nested_tpl_val = rt
+        .eval_script_with_url(nested_tpl_src, Some("https://edge.conformance.test/nested_tpl.js"))
+        .expect("nested template arrow eval");
+    let nested_tpl_stack = rt.val_to_string(&nested_tpl_val);
+    assert!(
+        nested_tpl_stack.contains("https://edge.conformance.test/nested_tpl.js:1:24"),
+        "nested template interpolation closure must report exact 1-based line:col (1:24), got:\n{nested_tpl_stack}"
+    );
+
     // Unicode LineTerminators U+2028 (LS) and U+2029 (PS) in ScriptOrigin line table.
     let ls_ps_src = "function uLine() {\u{2028}return new Error('ls').stack;\u{2029}}\nuLine();";
     let ls_ps_val = rt
