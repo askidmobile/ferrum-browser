@@ -1055,7 +1055,7 @@ impl Client {
     }
     pub(super) fn navigate(&mut self, command: Command) {
         let nav_preview = match &command {
-            Command::Navigate(req, _) => Some((req.method.clone(), req.url.to_string())),
+            Command::Navigate(req, _, _) => Some((req.method.clone(), req.url.to_string())),
             _ => None,
         };
         let preserve = self.preserve_net_log;
@@ -3040,6 +3040,11 @@ impl Tab {
     ) -> Self {
         let url = initial_request.url.clone();
         let mut shell = Self::empty(id, url.clone(), http.clone(), store, width, height);
+        let initial_blank = (popup.creator_base_url.is_some() || popup.creator_origin.is_some())
+            .then(|| BlankCreator {
+                base_url: popup.creator_base_url.clone(),
+                origin: popup.creator_origin.clone(),
+            });
         shell.apply_popup_init(popup.clone());
         let view = View {
             w: width.round().max(1.) as u32,
@@ -3122,7 +3127,7 @@ impl Tab {
             popup_ops: VecDeque::new(),
         }));
         if started {
-            shell.send_request(initial_request, true, store);
+            shell.send_request_with_blank_creator(initial_request, true, initial_blank, store);
         }
         shell
     }
@@ -3516,6 +3521,7 @@ impl Tab {
         &mut self,
         req: HttpRequest,
         push: bool,
+        blank_creator: Option<BlankCreator>,
         storage: &mut BrowserStorage,
     ) {
         if self.worker.as_ref().is_some_and(|c| c.thread.is_none()) {
@@ -3549,7 +3555,7 @@ impl Tab {
         }
         let c = self.worker.as_mut().unwrap();
         if retains_document(c.committed_url.as_ref(), &req, push) {
-            c.post(Command::Navigate(Box::new(req), push));
+            c.post(Command::Navigate(Box::new(req), push, blank_creator));
             return;
         }
         // Never show a previous origin's frame or TLS badge under the
@@ -3571,7 +3577,7 @@ impl Tab {
         self.title = self.language.strings().tab_loading_generic.to_owned();
         self.pending_requests = 1;
         self.needs_repaint = true;
-        c.navigate(Command::Navigate(Box::new(req), push));
+        c.navigate(Command::Navigate(Box::new(req), push, blank_creator));
     }
     pub(crate) fn stop_renderer(&mut self) -> Option<JoinHandle<()>> {
         let c = self.worker.as_mut()?;

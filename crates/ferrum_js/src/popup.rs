@@ -174,8 +174,15 @@ wire_enum!(PopupSource {
 /// Host-routed control operation issued against an opened popup window handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupOp {
-    /// Navigate an existing opened popup tab (`popup_id, url, replace, initiator_url, referrer_policy`).
-    Navigate(u64, Url, bool, Option<Url>, Option<ReferrerPolicy>),
+    /// Navigate an existing opened popup tab (`popup_id, url, replace, initiator_url, referrer_policy, creator_base_url`).
+    Navigate(
+        u64,
+        Url,
+        bool,
+        Option<Url>,
+        Option<ReferrerPolicy>,
+        Option<Url>,
+    ),
     /// Close the opened popup tab (`popup_id`).
     Close(u64),
     /// Focus / activate the opened popup tab (`popup_id`).
@@ -187,7 +194,7 @@ pub enum PopupOp {
 }
 
 wire_enum!(PopupOp {
-    0 => Navigate(popup_id, url, replace, initiator_url, referrer_policy),
+    0 => Navigate(popup_id, url, replace, initiator_url, referrer_policy, creator_base_url),
     1 => Close(popup_id),
     2 => Focus(popup_id),
     3 => PostMessage(popup_id, sender_realm, payload, source_origin, target_origin),

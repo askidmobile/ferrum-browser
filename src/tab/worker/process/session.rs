@@ -10,6 +10,7 @@ pub(in crate::tab::worker) struct Navigation {
     pub push: bool,
     pub traversal: Option<usize>,
     pub version: u64,
+    pub blank_creator: Option<crate::tab::BlankCreator>,
 }
 
 #[derive(Default)]
@@ -218,6 +219,7 @@ impl Ledger {
                             push: false,
                             traversal: Some(index),
                             version,
+                            blank_creator: None,
                         }),
                     ));
                 }

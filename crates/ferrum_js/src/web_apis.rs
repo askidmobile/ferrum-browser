@@ -208,6 +208,10 @@ fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str, replac
     if let Some(url) = resolved {
         let initiator_url = matches!(caller_doc_url.scheme.as_str(), "http" | "https")
             .then_some(caller_doc_url);
+        let creator_base_url = (url.scheme == "about"
+            && url.opaque.as_deref() == Some("blank")
+            && matches!(base.scheme.as_str(), "http" | "https"))
+        .then_some(base);
         rt.set_hidden(loc_id, "@@opened_href", JsVal::str(url.to_string()));
         if rt.pending_popup_ops.len() < 64 {
             rt.pending_popup_ops.push_back(crate::PopupOp::Navigate(
@@ -216,6 +220,7 @@ fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str, replac
                 replace,
                 initiator_url,
                 None,
+                creator_base_url,
             ));
         }
     }
@@ -606,6 +611,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                         to: crate::frames::Endpoint::Top,
                         url,
                         replace: false,
+                        referrer_policy,
                     });
                 }
             } else {
@@ -637,6 +643,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                     to: crate::frames::Endpoint::Parent,
                     url,
                     replace: false,
+                    referrer_policy,
                 });
             }
             return Ok(if noopener {
@@ -735,6 +742,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                     to: ep,
                     url,
                     replace: false,
+                    referrer_policy,
                 });
             }
             return Ok(if noopener {
@@ -771,6 +779,10 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                 })
             };
             if let Some(resolved) = resolved {
+                let creator_base_url = (resolved.scheme == "about"
+                    && resolved.opaque.as_deref() == Some("blank")
+                    && matches!(base_url.scheme.as_str(), "http" | "https"))
+                .then(|| base_url.clone());
                 if let Some(JsVal::Object(loc_id)) = rt.get_hidden(existing_win, "@@opened_loc") {
                     rt.set_hidden(loc_id, "@@opened_href", JsVal::str(resolved.to_string()));
                 }
@@ -781,6 +793,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                         false,
                         initiator_url,
                         referrer_policy,
+                        creator_base_url,
                     ));
                 }
             }

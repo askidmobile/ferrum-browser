@@ -2,7 +2,7 @@
 //! code, closures or pointers back to the UI process.
 use super::*;
 pub(in crate::tab) enum Command {
-    Navigate(Box<HttpRequest>, bool),
+    Navigate(Box<HttpRequest>, bool, Option<crate::tab::BlankCreator>),
     Back,
     Forward,
     Stop,
@@ -39,7 +39,9 @@ impl Command {
         fonts: &mut FontSystem,
     ) -> TabAction {
         match self {
-            Self::Navigate(req, push) => tab.send_request(*req, push, store),
+            Self::Navigate(req, push, blank_creator) => {
+                tab.send_request_with_blank_creator(*req, push, blank_creator, store)
+            }
             Self::Back => tab.go_back(store),
             Self::Forward => tab.go_forward(store),
             Self::Stop => tab.stop_loading(),
@@ -100,7 +102,7 @@ impl Command {
     }
 }
 ferrum_platform::wire_enum!(Command{
-    0=>Navigate(req,push),1=>Back,2=>Forward,3=>Stop,4=>CancelDrag,5=>ClearSelection,
+    0=>Navigate(req,push,blank_creator),1=>Back,2=>Forward,3=>Stop,4=>CancelDrag,5=>ClearSelection,
     6=>Copy,7=>Zoom(zoom),8=>ScrollBy(dx,dy),9=>Find(query),10=>Step(forward),
     11=>ResetFind,12=>Inspect(version,node),13=>Reflow(restore,x,y),
     14=>MouseDown(vp,b,x,y,m),15=>MouseUp(vp,b,x,y,m,menu),16=>Console(code),

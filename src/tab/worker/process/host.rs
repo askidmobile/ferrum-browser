@@ -978,7 +978,7 @@ fn initial_command(input: &mut VecDeque<Input>, version: u64) -> Option<Navigati
     if !matches!(input.front(), Some(Input::Task(Command::Navigate(..)))) {
         return None;
     }
-    let Some(Input::Task(Command::Navigate(req, push))) = input.pop_front() else {
+    let Some(Input::Task(Command::Navigate(req, push, blank_creator))) = input.pop_front() else {
         unreachable!()
     };
     Some(Navigation {
@@ -986,6 +986,7 @@ fn initial_command(input: &mut VecDeque<Input>, version: u64) -> Option<Navigati
         push,
         traversal: None,
         version,
+        blank_creator,
     })
 }
 
@@ -1016,6 +1017,12 @@ pub(super) fn launch(
         push: true,
         traversal: None,
         version: work.version,
+        blank_creator: (init.popup.creator_base_url.is_some()
+            || init.popup.creator_origin.is_some())
+        .then(|| crate::tab::BlankCreator {
+            base_url: init.popup.creator_base_url.clone(),
+            origin: init.popup.creator_origin.clone(),
+        }),
     });
     let mut session = Session {
         profile,
@@ -1034,9 +1041,18 @@ pub(super) fn launch(
         init.zoom = session.zoom;
         init.view = work.view;
         init.user_activated = session.user_activated;
-        if !(next.request.url.scheme == "about"
-            && next.request.url.opaque.as_deref() == Some("blank"))
+        if next.request.url.scheme == "about"
+            && next.request.url.opaque.as_deref() == Some("blank")
+            && session.popup.sandbox.is_none_or(|sb| sb.allow_same_origin)
         {
+            if let Some(creator) = next.blank_creator.take() {
+                session.popup.creator_base_url = creator.base_url;
+                session.popup.creator_origin = creator.origin;
+            } else {
+                session.popup.creator_base_url = None;
+                session.popup.creator_origin = None;
+            }
+        } else {
             session.popup.creator_base_url = None;
             session.popup.creator_origin = None;
         }
@@ -1045,9 +1061,16 @@ pub(super) fn launch(
         init.net_clock_base_ms = crate::tab::net_now_ms();
         // Do not expose the previous URL, a form's body or the addresses
         // behind the Back/Forward buttons to this fresh process.
+        let initial_blank = (init.popup.creator_base_url.is_some()
+            || init.popup.creator_origin.is_some())
+        .then(|| crate::tab::BlankCreator {
+            base_url: init.popup.creator_base_url.clone(),
+            origin: init.popup.creator_origin.clone(),
+        });
         work.input.push_front(Input::Task(Command::Navigate(
             Box::new(HttpRequest::get(init.url.clone())),
             false,
+            initial_blank,
         )));
         let Some(old) = run_document(&pipe, &http, session, &init, next.request, work)? else {
             return Ok(());
@@ -1209,7 +1232,7 @@ fn run_document(
                         _ => {}
                     }
                 }
-                if let Some(Input::Task(Command::Navigate(req, push))) = work.input.front()
+                if let Some(Input::Task(Command::Navigate(req, push, _))) = work.input.front()
                     && !lock(&gate).retain_document(req, *push)
                 {
                     let nav = initial_command(&mut work.input, work.version).unwrap();

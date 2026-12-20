@@ -508,6 +508,16 @@ pub enum TabAction {
     TitleOrUrlChanged,
 }
 
+/// Creator metadata inherited when an unsandboxed `about:blank` document is
+/// created or navigated to by an HTTP(S) initiator.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BlankCreator {
+    pub base_url: Option<Url>,
+    pub origin: Option<String>,
+}
+
+ferrum_platform::wire_fields!(BlankCreator { base_url, origin });
+
 /// Initialization metadata passed when creating a tab opened by page script or
 /// a `<a target="...">` link (opener binding, initial `window.name`, inherited
 /// iframe sandbox flags).
@@ -1077,8 +1087,13 @@ impl Tab {
             viewport_w,
             viewport_h,
         );
+        let initial_blank = (popup.creator_base_url.is_some() || popup.creator_origin.is_some())
+            .then(|| BlankCreator {
+                base_url: popup.creator_base_url.clone(),
+                origin: popup.creator_origin.clone(),
+            });
         tab.apply_popup_init(popup);
-        tab.send_request(initial_request, true, storage);
+        tab.send_request_with_blank_creator(initial_request, true, initial_blank, storage);
         tab
     }
 
@@ -1357,7 +1372,7 @@ impl Tab {
             )
         };
         for mut op in raw_ops {
-            if let ferrum_js::PopupOp::Navigate(_, _, _, _, ref mut rp) = op {
+            if let ferrum_js::PopupOp::Navigate(_, _, _, _, ref mut rp, _) = op {
                 rp.get_or_insert(doc_ref_pol);
             }
             if self.pending_popup_ops.len() < 64 {
@@ -2038,7 +2053,33 @@ impl Tab {
         push_history: bool,
         storage: &mut BrowserStorage,
     ) {
-        if self.worker.is_some() {return self.remote_request(req,push_history,storage);}
+        self.send_request_with_blank_creator(req, push_history, None, storage);
+    }
+
+    pub(crate) fn send_request_with_blank_creator(
+        &mut self,
+        req: HttpRequest,
+        push_history: bool,
+        blank_creator: Option<BlankCreator>,
+        storage: &mut BrowserStorage,
+    ) {
+        let is_blank = req.url.scheme == "about" && req.url.opaque.as_deref() == Some("blank");
+        let effective_blank =
+            if is_blank && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin) {
+                blank_creator
+            } else {
+                None
+            };
+        if let Some(ref creator) = effective_blank {
+            self.creator_base_url = creator.base_url.clone();
+            self.creator_origin = creator.origin.clone();
+        } else {
+            self.creator_base_url = None;
+            self.creator_origin = None;
+        }
+        if self.worker.is_some() {
+            return self.remote_request(req, push_history, effective_blank, storage);
+        }
         self.send_navigation(req, push_history, storage, false);
     }
 
@@ -4769,6 +4810,7 @@ impl Tab {
         // 2. Tick JS timers, 60 FPS `requestAnimationFrame`, GC & `localStorage` persistence
         self.flush_pending_passive_wheel(None);
         let mut js_nav: Option<String> = None;
+        let mut js_nav_ref_pol: Option<ferrum_net::ReferrerPolicy> = None;
         let mut form_request = None;
         let mut js_reload = false;
         let mut js_replace = false;
@@ -4939,6 +4981,7 @@ impl Tab {
             js.release_disconnected_pointer_captures();
             js_scroll = js.pending_scroll.take();
             js_nav = js.pending_navigation.take();
+            js_nav_ref_pol = js.pending_navigation_referrer_policy.take();
             form_request = js.pending_form.take();
             js_replace = std::mem::take(&mut js.replace_navigation);
             if js.pending_reload {
@@ -5019,6 +5062,7 @@ impl Tab {
             {
                 let mut req = HttpRequest::get(target);
                 req.initiator_url = Some(self.url.clone());
+                req.referrer_policy = js_nav_ref_pol;
                 self.send_request(req, !js_replace, storage);
                 action = TabAction::TitleOrUrlChanged;
             }

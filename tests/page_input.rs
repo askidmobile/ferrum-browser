@@ -6646,3 +6646,241 @@ fn blank_popup_inherits_base_href_and_shared_handle_replies_to_sending_realm() {
 
     drop(task);
 }
+
+#[test]
+fn noreferrer_self_nav_reused_blank_creator_and_obsolete_alias_pruning() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+    use std::sync::{Arc, Mutex};
+
+    let referers: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let referers_srv = Arc::clone(&referers);
+
+    let (base, task) = common::server(160, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let referer = req.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("referer").then(|| v.trim().to_owned())
+        });
+        let body = if path.starts_with("/dest-") {
+            referers_srv.lock().unwrap().push((path.to_owned(), referer));
+            format!("<!doctype html><html><body>dest:{path}</body></html>")
+        } else {
+            match path {
+                "/page" => concat!(
+                    "<!doctype html><html><head><base href='/assets/'></head>",
+                    "<body style='margin:0'>",
+                    "<button id='open-preview' style='display:block;width:120px;height:25px' ",
+                    "onclick=\"window.__p = window.open('/popup-http', 'preview');\">open</button>",
+                    "<button id='reuse-blank' style='display:block;width:120px;height:25px' ",
+                    "onclick=\"window.open('about:blank', 'preview');\">blank</button>",
+                    "<button id='open-sib-a' style='display:block;width:120px;height:25px' ",
+                    "onclick=\"window.open('/sib-a', 'winA');\">a</button>",
+                    "<button id='open-sib-b' style='display:block;width:120px;height:25px' ",
+                    "onclick=\"window.open('/sib-b', 'winB');\">b</button>",
+                    "<iframe id='sub' src='/sub'></iframe>",
+                    "</body></html>",
+                )
+                .to_owned(),
+                "/sub" => "<!doctype html><html><body>sub</body></html>".to_owned(),
+                "/popup-http" => "<!doctype html><html><body>http-popup</body></html>".to_owned(),
+                "/assets/reused-next" => {
+                    "<!doctype html><html><body>reused-next</body></html>".to_owned()
+                }
+                "/sib-a" => concat!(
+                    "<!doctype html><html><body>",
+                    "<script>",
+                    "window.__replies = [];",
+                    "window.addEventListener('message', (e) => { window.__replies.push(e.data); });",
+                    "</script></body></html>",
+                )
+                .to_owned(),
+                "/sib-b" => concat!(
+                    "<!doctype html><html><body>",
+                    "<script>",
+                    "window.addEventListener('message', (e) => {",
+                    "  if (e.source) e.source.postMessage('pong:' + e.data, '*');",
+                    "});",
+                    "</script></body></html>",
+                )
+                .to_owned(),
+                _ => format!("<!doctype html><html><body>{path}</body></html>"),
+            }
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/page"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..8 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Reusing an HTTP popup with `window.open('about:blank', 'preview')` must
+    // install creator origin & `<base href>` fallback on the reused blank document.
+    click_at(&mut p, 50.0, 12.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/popup-http");
+
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 37.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.to_string(), "about:blank");
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.origin"), base);
+    p.eval("window.__got = ''; window.addEventListener('message', (e) => { window.__got = e.data; });");
+    p.app.active_tab = 0;
+    p.eval(&format!("window.__p.postMessage('ok-blank', '{base}');"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.__got"), "ok-blank");
+    p.eval("location.href = 'reused-next';");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[1].url.path, "/assets/reused-next");
+
+    // 2. Sibling A reloading >32 times and re-obtaining B via `window.open('', 'winB')`
+    // must prune obsolete aliases so the 35th generation still communicates with B.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 62.0); // winA -> tabs[2]
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 87.0); // winB -> tabs[3]
+    assert_eq!(p.app.tabs.len(), 4);
+
+    for round in 0..35 {
+        p.app.active_tab = 2;
+        p.app.tabs[2].navigate(
+            ferrum_net::Url::parse(&format!("{base}/sib-a")).unwrap(),
+            false,
+            &mut p.app.storage,
+        );
+        for _ in 0..4 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        p.eval(&format!(
+            "window.__b = window.open('', 'winB'); window.__b.postMessage('r{round}', '*');"
+        ));
+        for _ in 0..4 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    p.app.active_tab = 2;
+    assert_eq!(p.eval("String(window.__b.closed)"), "false");
+    assert_eq!(p.eval("window.__replies.join(',')"), "pong:r34");
+
+    // Exhausting the 32-alias cap across 33 live sibling tabs must explicitly
+    // close the rejected 33rd handle instead of leaving it silently dead.
+    let opener0 = (p.app.tabs[0].id, p.app.tabs[0].nav_generation);
+    for i in 0..32 {
+        let mut req = ferrum_js::OpenTabRequest::bare(
+            ferrum_net::Url::parse("about:blank").unwrap(),
+        );
+        req.window_name = Some(format!("holder_{i}"));
+        p.app.open_new_tab_request(req, false, Some(opener0));
+        let idx = p.app.tabs.len() - 1;
+        p.app.active_tab = idx;
+        p.frame();
+        p.eval("window.__cap = window.open('', 'winB');");
+        for _ in 0..3 {
+            p.frame();
+        }
+    }
+    let last_idx = p.app.tabs.len() - 1;
+    p.app.active_tab = last_idx;
+    assert_eq!(
+        p.eval("String(window.__cap.closed)"),
+        "true",
+        "handle exceeding the live 32-alias cap (winA + 31 holders already bound) must be explicitly invalidated"
+    );
+
+    // 3. `window.open(..., '_self'/'_top'/'_parent', 'noreferrer')` must omit `Referer`.
+    p.app.active_tab = 0;
+    p.eval("window.open('/dest-self', '_self', 'noreferrer');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.path, "/dest-self");
+
+    // Re-open `/page` so its child iframe `/sub` can navigate `_top` and `_parent` with `noreferrer`.
+    p.app.tabs[0].navigate(
+        ferrum_net::Url::parse(&format!("{base}/page")).unwrap(),
+        false,
+        &mut p.app.storage,
+    );
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.eval("document.getElementById('sub').contentWindow.open('/dest-top', '_top', 'noreferrer');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.path, "/dest-top");
+
+    p.app.tabs[0].navigate(
+        ferrum_net::Url::parse(&format!("{base}/page")).unwrap(),
+        false,
+        &mut p.app.storage,
+    );
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.eval(
+        "document.getElementById('sub').contentWindow.open('/dest-parent', '_parent', 'noreferrer');",
+    );
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.path, "/dest-parent");
+
+    let recorded = referers.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            (String::from("/dest-self"), None),
+            (String::from("/dest-top"), None),
+            (String::from("/dest-parent"), None),
+        ],
+        "noreferrer top-level navigations must not send a Referer header"
+    );
+
+    drop(task);
+}

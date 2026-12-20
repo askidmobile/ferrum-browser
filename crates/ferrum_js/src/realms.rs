@@ -3783,6 +3783,7 @@ pub(crate) fn navigate_location_with_referrer(
             return Ok(());
         }
         rt.pending_navigation = Some(raw_url);
+        rt.pending_navigation_referrer_policy = referrer_policy;
         rt.replace_navigation = replace;
         return Ok(());
     }

@@ -116,6 +116,7 @@ pub struct RemoteNav {
     pub to: Endpoint,
     pub url: Url,
     pub replace: bool,
+    pub referrer_policy: Option<ferrum_net::ReferrerPolicy>,
 }
 
 /// Remote browsing-context focus/blur request queued by `WindowProxy.focus()` / `blur()`.
@@ -731,6 +732,7 @@ fn schedule_remote_navigation(
     match ep {
         Endpoint::Local => {
             rt.pending_navigation = Some(resolved.to_string());
+            rt.pending_navigation_referrer_policy = None;
             rt.replace_navigation = replace;
         }
         Endpoint::Child(frame) => {
@@ -746,6 +748,7 @@ fn schedule_remote_navigation(
                     to: ep,
                     url: resolved,
                     replace,
+                    referrer_policy: None,
                 });
             }
         }

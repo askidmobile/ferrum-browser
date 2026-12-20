@@ -547,6 +547,44 @@ impl BrowserApp {
         tab_id
     }
 
+    fn blank_creator_for_navigation(
+        target_url: &Url,
+        target_sandbox: Option<ferrum_js::PopupSandbox>,
+        initiator_url: Option<&Url>,
+        explicit_base_url: Option<&Url>,
+    ) -> Option<crate::tab::BlankCreator> {
+        if target_url.scheme != "about"
+            || target_url.opaque.as_deref() != Some("blank")
+            || target_sandbox.is_some_and(|sb| !sb.allow_same_origin)
+        {
+            return None;
+        }
+        let origin = initiator_url
+            .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+            .map(Url::web_origin);
+        let base_url = explicit_base_url
+            .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+            .cloned()
+            .or_else(|| {
+                initiator_url
+                    .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+                    .cloned()
+            });
+        (origin.is_some() || base_url.is_some())
+            .then_some(crate::tab::BlankCreator { base_url, origin })
+    }
+
+    fn prune_obsolete_popup_aliases(&mut self, tab_idx: usize) {
+        let live_gens: Vec<(u32, u64)> = self
+            .tabs
+            .iter()
+            .map(|t| (t.id, t.nav_generation))
+            .collect();
+        self.tabs[tab_idx]
+            .popup_aliases
+            .retain(|&(oid, ogen, _)| live_gens.contains(&(oid, ogen)));
+    }
+
     pub fn open_new_tab_request(
         &mut self,
         request: ferrum_js::OpenTabRequest,
@@ -566,15 +604,34 @@ impl BrowserApp {
             }) {
                 if let Some(pid) = request.popup_id {
                     let key = (opener_key.0, opener_key.1, pid);
-                    if !self.tabs[idx].matches_popup_key(key)
-                        && self.tabs[idx].popup_aliases.len() < 32
-                    {
-                        self.tabs[idx].popup_aliases.push(key);
+                    self.prune_obsolete_popup_aliases(idx);
+                    if !self.tabs[idx].matches_popup_key(key) {
+                        if self.tabs[idx].popup_aliases.len() < 32 {
+                            self.tabs[idx].popup_aliases.push(key);
+                        } else if let Some(caller) = self
+                            .tabs
+                            .iter_mut()
+                            .find(|t| t.id == opener_key.0 && t.nav_generation == opener_key.1)
+                        {
+                            caller.notify_popup_closed(opener_key.1, pid);
+                        }
                     }
                 }
                 if request.navigate_if_reused {
+                    let req_creator_base = request.creator_base_url.clone();
                     let http_req = request.into_http_request();
-                    self.tabs[idx].send_request(http_req, true, &mut self.storage);
+                    let blank_creator = Self::blank_creator_for_navigation(
+                        &http_req.url,
+                        self.tabs[idx].popup_sandbox,
+                        http_req.initiator_url.as_ref(),
+                        req_creator_base.as_ref(),
+                    );
+                    self.tabs[idx].send_request_with_blank_creator(
+                        http_req,
+                        true,
+                        blank_creator,
+                        &mut self.storage,
+                    );
                 }
                 if switch_to {
                     self.active_tab = idx;
@@ -779,16 +836,34 @@ impl BrowserApp {
         op: ferrum_js::PopupOp,
     ) {
         match op {
-            ferrum_js::PopupOp::Navigate(popup_id, url, replace, initiator_url, referrer_policy) => {
+            ferrum_js::PopupOp::Navigate(
+                popup_id,
+                url,
+                replace,
+                initiator_url,
+                referrer_policy,
+                creator_base_url,
+            ) => {
                 if let Some(tab) = self
                     .tabs
                     .iter_mut()
                     .find(|t| t.matches_popup_key((opener_tab_id, opener_nav_gen, popup_id)))
                 {
+                    let blank_creator = Self::blank_creator_for_navigation(
+                        &url,
+                        tab.popup_sandbox,
+                        initiator_url.as_ref(),
+                        creator_base_url.as_ref(),
+                    );
                     let mut req = ferrum_net::HttpRequest::get(url);
                     req.initiator_url = initiator_url;
                     req.referrer_policy = referrer_policy;
-                    tab.send_request(req, !replace, &mut self.storage);
+                    tab.send_request_with_blank_creator(
+                        req,
+                        !replace,
+                        blank_creator,
+                        &mut self.storage,
+                    );
                     self.top_chrome_dirty = true;
                     self.needs_redraw = true;
                 }
@@ -877,26 +952,35 @@ impl BrowserApp {
                                     })
                                 });
                             let rebound_id = match existing_rebound {
-                                Some(id) => id,
+                                Some(id) => Some(id),
                                 None => {
                                     let id = self.next_rebound_popup_id;
                                     self.next_rebound_popup_id =
                                         self.next_rebound_popup_id.wrapping_add(1).max(REBOUND_POPUP_ID_BASE);
-                                    if let Some(sender_tab) =
-                                        self.tabs.iter_mut().find(|t| t.id == opener_tab_id)
+                                    if let Some(sender_idx) =
+                                        self.tabs.iter().position(|t| t.id == opener_tab_id)
                                     {
+                                        self.prune_obsolete_popup_aliases(sender_idx);
+                                        let sender_tab = &mut self.tabs[sender_idx];
                                         sender_tab.popup_aliases.retain(|&(tid, _, pid)| {
                                             !(tid == target_tab_id && pid >= REBOUND_POPUP_ID_BASE)
                                         });
                                         let rebound = (target_tab_id, target_gen, id);
-                                        if !sender_tab.matches_popup_key(rebound)
-                                            && sender_tab.popup_aliases.len() < 32
-                                        {
+                                        if sender_tab.matches_popup_key(rebound) {
+                                            Some(id)
+                                        } else if sender_tab.popup_aliases.len() < 32 {
                                             sender_tab.popup_aliases.push(rebound);
+                                            Some(id)
+                                        } else {
+                                            None
                                         }
+                                    } else {
+                                        None
                                     }
-                                    id
                                 }
+                            };
+                            let Some(rebound_id) = rebound_id else {
+                                return;
                             };
                             ferrum_js::PopupSource::ReboundPopup(rebound_id)
                         };

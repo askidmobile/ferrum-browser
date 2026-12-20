@@ -207,6 +207,7 @@ impl Permissions {
             push: begin.push,
             traversal: None,
             version: self.version,
+            blank_creator: None,
         })
     }
     pub fn clipboard(&mut self, text: Option<String>) -> Option<String> {
@@ -343,9 +344,16 @@ impl Permissions {
             .then(|| self.creator_origin.as_deref())
             .flatten();
         update.popup_ops.retain_mut(|op| match op {
-            ferrum_js::PopupOp::Navigate(_, target, _, initiator, _) => {
+            ferrum_js::PopupOp::Navigate(_, target, _, initiator, _, creator_base_url) => {
                 if !content_target(&url, target) {
                     return false;
+                }
+                if opaque_tab
+                    || creator_base_url
+                        .as_ref()
+                        .is_some_and(|b| !matches!(b.scheme.as_str(), "http" | "https"))
+                {
+                    *creator_base_url = None;
                 }
                 sanitize_initiator(initiator);
                 true

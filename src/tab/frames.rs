@@ -1447,6 +1447,7 @@ impl Tab {
         target_id: NodeId,
         url: Url,
         replace: bool,
+        referrer_policy: Option<ferrum_net::ReferrerPolicy>,
         storage: &mut BrowserStorage,
     ) {
         if let Some(child) = self.frames.children.get_mut(&target_id)
@@ -1511,7 +1512,7 @@ impl Tab {
                     }
                 }
                 let mut req = HttpRequest::subresource_get(url, &self.url);
-                req.referrer_policy = child.spec.referrer;
+                req.referrer_policy = referrer_policy.or(child.spec.referrer);
                 req.initiator_url = Some(self.url.clone());
                 child.tab.send_request(req, !replace, storage);
                 return;
@@ -1530,13 +1531,14 @@ impl Tab {
         mut target_path: bridge::FramePath,
         url: Url,
         replace: bool,
+        referrer_policy: Option<ferrum_net::ReferrerPolicy>,
         storage: &mut BrowserStorage,
     ) {
         let Some(next_id) = target_path.pop_front() else {
             return;
         };
         if target_path.is_empty() {
-            self.navigate_child_frame(next_id, url, replace, storage);
+            self.navigate_child_frame(next_id, url, replace, referrer_policy, storage);
             return;
         }
         if let Some(child) = self.frames.children.get_mut(&next_id)
@@ -1544,7 +1546,7 @@ impl Tab {
         {
             child
                 .tab
-                .navigate_along_path(target_path, url, replace, storage);
+                .navigate_along_path(target_path, url, replace, referrer_policy, storage);
         }
     }
 
@@ -1754,20 +1756,26 @@ impl Tab {
         let mut inbox: Vec<(u16, Endpoint, Message)> = Vec::new();
         let mut sibling_msgs: Vec<(Endpoint, NodeId, Message)> = Vec::new();
         let mut path_msgs: Vec<(bridge::FramePath, bridge::FramePath, Message)> = Vec::new();
-        let mut child_navs: Vec<(NodeId, Url, bool)> = Vec::new();
-        let mut path_navs: Vec<(bridge::FramePath, Url, bool)> = Vec::new();
+        let mut child_navs: Vec<(NodeId, Url, bool, Option<ferrum_net::ReferrerPolicy>)> =
+            Vec::new();
+        let mut path_navs: Vec<(
+            bridge::FramePath,
+            Url,
+            bool,
+            Option<ferrum_net::ReferrerPolicy>,
+        )> = Vec::new();
         let mut focus_ops: Vec<(NodeId, bool)> = Vec::new();
         let mut path_focus_ops: Vec<(bridge::FramePath, bool)> = Vec::new();
         for nav in std::mem::take(&mut js.frames.nav_outbox) {
             match nav.to {
                 Endpoint::Child(id) => {
-                    child_navs.push((id, nav.url, nav.replace));
+                    child_navs.push((id, nav.url, nav.replace, nav.referrer_policy));
                 }
                 Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
-                    child_navs.push((target_id, nav.url, nav.replace));
+                    child_navs.push((target_id, nav.url, nav.replace, nav.referrer_policy));
                 }
                 Endpoint::RemotePath(path) if self.frames.context.is_none() => {
-                    path_navs.push((path, nav.url, nav.replace));
+                    path_navs.push((path, nav.url, nav.replace, nav.referrer_policy));
                 }
                 Endpoint::Parent
                 | Endpoint::Top
@@ -2047,10 +2055,16 @@ impl Tab {
                                     if let Some((parent_frame, _)) =
                                         bridge::frame_for_realm(js, parent_realm)
                                     {
-                                        child_navs.push((parent_frame, nav.url, nav.replace));
+                                        child_navs.push((
+                                            parent_frame,
+                                            nav.url,
+                                            nav.replace,
+                                            nav.referrer_policy,
+                                        ));
                                     }
                                 } else if self.frames.context.is_some() || allows_top_nav {
                                     js.pending_navigation = Some(nav.url.to_string());
+                                    js.pending_navigation_referrer_policy = nav.referrer_policy;
                                     js.replace_navigation = nav.replace;
                                 }
                             }
@@ -2058,6 +2072,7 @@ impl Tab {
                                 if allows_top_nav {
                                     if self.frames.context.is_none() {
                                         js.pending_navigation = Some(nav.url.to_string());
+                                        js.pending_navigation_referrer_policy = nav.referrer_policy;
                                         js.replace_navigation = nav.replace;
                                     } else {
                                         js.frames.nav_outbox.push_back(nav);
@@ -2065,14 +2080,24 @@ impl Tab {
                                 }
                             }
                             Endpoint::Sibling(target_id) => {
-                                child_navs.push((target_id, nav.url, nav.replace));
+                                child_navs.push((
+                                    target_id,
+                                    nav.url,
+                                    nav.replace,
+                                    nav.referrer_policy,
+                                ));
                             }
                             Endpoint::TopChild(target_id) if self.frames.context.is_none() => {
-                                child_navs.push((target_id, nav.url, nav.replace));
+                                child_navs.push((
+                                    target_id,
+                                    nav.url,
+                                    nav.replace,
+                                    nav.referrer_policy,
+                                ));
                             }
                             Endpoint::TopChild(_) => js.frames.nav_outbox.push_back(nav),
                             Endpoint::RemotePath(path) if self.frames.context.is_none() => {
-                                path_navs.push((path, nav.url, nav.replace));
+                                path_navs.push((path, nav.url, nav.replace, nav.referrer_policy));
                             }
                             Endpoint::RemotePath(_) => js.frames.nav_outbox.push_back(nav),
                             _ => rt.frames.nav_outbox.push_back(nav),
@@ -2247,11 +2272,11 @@ impl Tab {
         for (target_path, source_path, msg) in path_msgs {
             self.deliver_along_path(target_path, source_path, msg);
         }
-        for (target_id, url, replace) in child_navs {
-            self.navigate_child_frame(target_id, url, replace, storage);
+        for (target_id, url, replace, ref_pol) in child_navs {
+            self.navigate_child_frame(target_id, url, replace, ref_pol, storage);
         }
-        for (target_path, url, replace) in path_navs {
-            self.navigate_along_path(target_path, url, replace, storage);
+        for (target_path, url, replace, ref_pol) in path_navs {
+            self.navigate_along_path(target_path, url, replace, ref_pol, storage);
         }
         for (target_id, focus) in focus_ops {
             self.focus_remote_child(target_id, focus);
