@@ -118,6 +118,7 @@ pub struct RemoteNav {
     pub replace: bool,
     pub referrer_policy: Option<ferrum_net::ReferrerPolicy>,
     pub creator_base_url: Option<Url>,
+    pub user_activation: bool,
 }
 
 /// Remote browsing-context focus/blur request queued by `WindowProxy.focus()` / `blur()`.
@@ -759,6 +760,7 @@ fn schedule_remote_navigation(
                     replace,
                     referrer_policy: None,
                     creator_base_url,
+                    user_activation: rt.fullscreen.transient(),
                 });
             }
         }

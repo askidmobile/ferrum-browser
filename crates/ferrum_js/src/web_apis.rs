@@ -619,6 +619,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                         replace: false,
                         referrer_policy,
                         creator_base_url,
+                        user_activation,
                     });
                 }
             } else {
@@ -656,6 +657,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                     replace: false,
                     referrer_policy,
                     creator_base_url,
+                    user_activation,
                 });
             }
             return Ok(if noopener {
@@ -760,6 +762,7 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
                     replace: false,
                     referrer_policy,
                     creator_base_url,
+                    user_activation,
                 });
             }
             return Ok(if noopener {

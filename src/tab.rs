@@ -1939,19 +1939,37 @@ impl Tab {
         self.step_history(1, storage);
     }
 
+    fn current_blank_creator(&self) -> Option<BlankCreator> {
+        let is_blank =
+            self.url.scheme == "about" && self.url.opaque.as_deref() == Some("blank");
+        if is_blank
+            && self.popup_sandbox.is_none_or(|sb| sb.allow_same_origin)
+            && (self.creator_base_url.is_some() || self.creator_origin.is_some())
+        {
+            Some(BlankCreator {
+                base_url: self.creator_base_url.clone(),
+                origin: self.creator_origin.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
     pub fn reload(&mut self, storage: &mut BrowserStorage) {
         let mut req = HttpRequest::get(self.url.clone());
         // An ordinary reload must revalidate a stored response instead of
         // showing a fresh cache copy without asking the server.
         req.cache_mode = ferrum_net::CacheMode::NoCache;
-        self.send_request(req, false, storage);
+        let blank_creator = self.current_blank_creator();
+        self.send_request_with_blank_creator(req, false, blank_creator, storage);
     }
 
     pub fn reload_bypass_cache(&mut self, storage: &mut BrowserStorage) {
         let mut req = HttpRequest::get(self.url.clone());
         req.cache_mode = ferrum_net::CacheMode::Reload;
         req.bypass_cache = true;
-        self.send_request(req, false, storage);
+        let blank_creator = self.current_blank_creator();
+        self.send_request_with_blank_creator(req, false, blank_creator, storage);
     }
 
     pub fn stop_loading(&mut self) {

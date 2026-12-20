@@ -7191,3 +7191,140 @@ fn self_blank_nav_group_survival_after_intermediate_close_and_timer_close_before
 
     drop(task);
 }
+
+#[test]
+fn blank_popup_reload_preserves_creator_and_sandboxed_host_iframe_top_nav_by_activation() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+
+    // Separate origin so the sandboxed iframe is guaranteed to be host-managed.
+    let (frame_base, frame_task) = common::server(16, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let body = match path {
+            "/sb-frame" => concat!(
+                "<!doctype html><html><body style='margin:0'>",
+                "<script>",
+                "// Non-activated top navigation must be blocked by allow-top-navigation-by-user-activation.",
+                "window.open('/blocked-top', '_top');",
+                "</script>",
+                "<button id='go-top' style='display:block;width:180px;height:40px' ",
+                "onclick=\"window.open('/allowed-top', '_top');\">go-top</button>",
+                "</body></html>",
+            )
+            .to_owned(),
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let sb_frame_url = format!("{frame_base}/sb-frame");
+    let (base, task) = common::server(24, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let body = match path {
+            "/page" => format!(
+                "<!doctype html><html><head><base href='/assets/'></head><body style='margin:0'>\
+                 <button id='open-blank' style='display:block;width:160px;height:30px' \
+                 onclick=\"window.__b = window.open('about:blank', 'blankReload');\">open</button>\
+                 <iframe sandbox='allow-scripts allow-top-navigation-by-user-activation' \
+                 src='{sb_frame_url}' style='display:block;width:220px;height:60px;border:0'></iframe>\
+                 </body></html>"
+            ),
+            "/assets/after-reload" => {
+                "<!doctype html><html><body>after-reload</body></html>".to_owned()
+            }
+            _ => format!("<!doctype html><html><body>{path}</body></html>"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    });
+
+    let mut p = Page::open(&format!("{base}/page"));
+    for _ in 0..12 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Non-activated top navigation from sandboxed iframe must NOT have navigated `/page`.
+    assert_eq!(p.app.tabs[0].url.path, "/page");
+
+    // 2. Open an unsandboxed `about:blank` popup, then reload it via `reload()`,
+    // `reload_bypass_cache()`, and `location.reload()`: creator origin & base must persist!
+    click_at(&mut p, 50.0, 15.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.to_string(), "about:blank");
+
+    p.app.tabs[1].reload(&mut p.app.storage);
+    for _ in 0..6 {
+        p.frame();
+    }
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.origin"), base);
+
+    p.app.tabs[1].reload_bypass_cache(&mut p.app.storage);
+    for _ in 0..6 {
+        p.frame();
+    }
+    assert_eq!(p.eval("window.origin"), base);
+
+    p.eval("location.reload();");
+    for _ in 0..6 {
+        p.frame();
+    }
+    assert_eq!(p.eval("window.origin"), base);
+    p.eval("window.__msg = ''; window.addEventListener('message', (e) => { window.__msg = e.data; });");
+    p.app.active_tab = 0;
+    p.eval(&format!("window.__b.postMessage('still-same-origin', '{base}');"));
+    for _ in 0..6 {
+        p.frame();
+    }
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.__msg"), "still-same-origin");
+    p.eval("location.href = 'after-reload';");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[1].url.path, "/assets/after-reload");
+
+    // 3. Trusted click inside sandboxed host-managed iframe (`allow-top-navigation-by-user-activation`)
+    // calling `window.open('/allowed-top', '_top')` must navigate the top-level tab!
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 50.0);
+    assert_eq!(
+        p.app.tabs[0].url.path, "/allowed-top",
+        "trusted click in sandboxed host iframe with allow-top-navigation-by-user-activation must navigate _top"
+    );
+
+    drop(task);
+    drop(frame_task);
+}

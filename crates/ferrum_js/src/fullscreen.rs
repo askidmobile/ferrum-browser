@@ -646,6 +646,9 @@ impl JsRuntime {
             .copied()
             .filter(|&id| self.doc.composed_root(id) == self.doc.root())
     }
+    pub fn consume_user_activation(&mut self) {
+        self.fullscreen.consume_transient();
+    }
     pub fn leave_fullscreen(&mut self) {
         self.fullscreen.gesture = None;
         if let Some(node) = self.fullscreen.active_stack.last().copied() {

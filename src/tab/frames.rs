@@ -2051,8 +2051,13 @@ impl Tab {
                         }
                     }
                     let nav_batch = std::mem::take(&mut rt.frames.nav_outbox);
-                    let allows_top_nav = child.spec.allows("allow-top-navigation");
+                    let allows_top_uncond = child.spec.allows("allow-top-navigation");
+                    let allows_top_activated = child
+                        .spec
+                        .allows("allow-top-navigation-by-user-activation");
                     for nav in nav_batch {
+                        let allows_top_nav =
+                            allows_top_uncond || (allows_top_activated && nav.user_activation);
                         match nav.to {
                             Endpoint::Parent => {
                                 if parent_realm != 0 {
@@ -2067,6 +2072,9 @@ impl Tab {
                                         ));
                                     }
                                 } else if self.frames.context.is_some() || allows_top_nav {
+                                    if self.frames.context.is_none() && !allows_top_uncond {
+                                        rt.consume_user_activation();
+                                    }
                                     js.pending_navigation = Some(nav.url.to_string());
                                     js.pending_navigation_referrer_policy = nav.referrer_policy;
                                     js.pending_navigation_creator_base = nav.creator_base_url;
@@ -2076,6 +2084,9 @@ impl Tab {
                             Endpoint::Top => {
                                 if allows_top_nav {
                                     if self.frames.context.is_none() {
+                                        if !allows_top_uncond {
+                                            rt.consume_user_activation();
+                                        }
                                         js.pending_navigation = Some(nav.url.to_string());
                                         js.pending_navigation_referrer_policy = nav.referrer_policy;
                                         js.pending_navigation_creator_base = nav.creator_base_url;
