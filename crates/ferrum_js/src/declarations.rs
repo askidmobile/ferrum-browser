@@ -3,7 +3,12 @@
 use crate::JsRuntime;
 use crate::value::{JsVal, ObjectKind};
 use crate::web_apis::{camel_to_kebab, unwrap_dom_node};
-use ferrum_css::{BoxSizing, CssColor, Declaration, LengthVal, parse_declarations};
+use ferrum_css::shorthand::{
+    apply_declaration_to_list, canonical_property_alias, expand_declaration_list,
+    remove_property_from_list, serialize_cssom_declarations, serialize_shorthand,
+    shorthand_longhands,
+};
+use ferrum_css::{BoxSizing, CssColor, Declaration, GridTrack, LengthVal, parse_declarations};
 use ferrum_html::NodeId;
 
 const RESOLVED: &[&str] = &[
@@ -144,14 +149,12 @@ fn declarations(rt: &JsRuntime, n: NodeId) -> Vec<Declaration> {
         .and_then(|e| e.get_attr("style"))
         .unwrap_or_default();
     let mut list: Vec<Declaration> = Vec::new();
-    let mut positions = std::collections::HashMap::<String, usize>::new();
-    for d in parse_declarations(raw) {
-        if let Some(&pos) = positions.get(&d.property) {
-            if d.important || !list[pos].important {
-                list[pos] = d
+    for d in expand_declaration_list(parse_declarations(raw)) {
+        if let Some(slot) = list.iter_mut().find(|existing| existing.property == d.property) {
+            if d.important || !slot.important {
+                *slot = d;
             }
         } else {
-            positions.insert(d.property.clone(), list.len());
             list.push(d);
         }
     }
@@ -177,49 +180,45 @@ pub(crate) fn read_only(rt: &mut JsRuntime) -> JsVal {
 }
 
 fn serialize(decls: &[Declaration]) -> String {
-    let mut out = String::new();
-    for d in decls {
-        if !out.is_empty() {
-            out.push(' ')
-        }
-        out.push_str(&d.property);
-        out.push_str(": ");
-        out.push_str(&d.value);
-        if d.important {
-            out.push_str(" !important")
-        }
-        out.push(';');
-    }
-    out
+    serialize_cssom_declarations(decls)
 }
 
 pub(crate) fn update(rt: &mut JsRuntime, n: NodeId, k: &str, s: &str, priority: &str) {
     if k.is_empty() || k.contains([':', ';', '{', '}', '\0']) || k.contains(char::is_whitespace) {
         return;
     }
+    let canon = if k.starts_with("--") {
+        k
+    } else {
+        canonical_property_alias(k)
+    };
     let mut list = declarations(rt, n);
-    let pos = list.iter().position(|d| d.property == k);
     if s.is_empty() {
-        let Some(i) = pos else { return };
-        list.remove(i);
+        let before_len = list.len();
+        let old = remove_property_from_list(&mut list, canon);
+        if old.is_empty() && list.len() == before_len {
+            return;
+        }
     } else {
         let important = priority.eq_ignore_ascii_case("important");
         if !priority.is_empty() && !important {
             return;
         }
-        let mut values = parse_declarations(&format!("{k}: {s}"));
-        if values.len() != 1 || values[0].important || values[0].property != k {
+        let mut values = parse_declarations(&format!("{canon}: {s}"));
+        if values.len() != 1 || values[0].important || values[0].property != canon {
             return;
         }
         let mut value = values.remove(0);
         value.important = important;
-        if let Some(i) = pos {
-            if list[i].value == value.value && list[i].important == value.important {
-                return;
-            }
-            list[i] = value;
-        } else {
-            list.push(value);
+        let prev = list.clone();
+        apply_declaration_to_list(&mut list, &value);
+        if list.len() == prev.len()
+            && list
+                .iter()
+                .zip(prev.iter())
+                .all(|(a, b)| a.property == b.property && a.value == b.value && a.important == b.important)
+        {
+            return;
         }
     }
     rt.doc.set_attribute(n, "style", &serialize(&list));
@@ -232,8 +231,8 @@ pub(crate) fn set(rt: &mut JsRuntime, n: NodeId, key: &str, v: &JsVal) {
         rt.val_to_string(v)
     };
     if key == "cssText" {
-        rt.doc
-            .set_attribute(n, "style", &serialize(&parse_declarations(&text)));
+        let expanded = expand_declaration_list(parse_declarations(&text));
+        rt.doc.set_attribute(n, "style", &serialize(&expanded));
         rt.dom_mutated = true;
     } else if key != "length" && crate::vm::array::index(key).is_none() {
         update(rt, n, &property(key), &text, "")
@@ -260,7 +259,14 @@ fn color(c: CssColor) -> String {
     }
 }
 fn px(n: f32) -> String {
-    format!("{}px", (n * 1000.).round() / 1000.)
+    let r = (n * 1000.).round() / 1000.;
+    let r = if r == 0.0 { 0.0 } else { r };
+    format!("{r}px")
+}
+fn num_str(n: f32) -> String {
+    let r = (n * 1000.).round() / 1000.;
+    let r = if r == 0.0 { 0.0 } else { r };
+    format!("{r}")
 }
 fn length(v: &LengthVal) -> String {
     match v {
@@ -268,9 +274,45 @@ fn length(v: &LengthVal) -> String {
         LengthVal::Auto => "auto".into(),
         LengthVal::None => "none".into(),
         LengthVal::Px(n) => px(*n),
-        LengthVal::Percent(p) => format!("{p}%"),
-        LengthVal::Calc { px: n, percent: p } => format!("calc({p}% + {n}px)"),
+        LengthVal::Percent(p) => format!("{}%", num_str(*p)),
+        LengthVal::Calc { px: n, percent: p } => {
+            if *n >= 0.0 {
+                format!("calc({}% + {})", num_str(*p), px(*n))
+            } else {
+                format!("calc({}% - {})", num_str(*p), px(-*n))
+            }
+        }
     }
+}
+fn format_grid_tracks(tracks: &[GridTrack], names: &[Vec<String>], empty: &str) -> String {
+    if tracks.is_empty() {
+        return empty.to_owned();
+    }
+    let mut parts = Vec::with_capacity(tracks.len() * 2 + 1);
+    for (i, t) in tracks.iter().enumerate() {
+        if let Some(nlist) = names.get(i)
+            && !nlist.is_empty()
+        {
+            let serialized = nlist
+                .iter()
+                .map(|s| ferrum_css::values::serialize_css_ident(s))
+                .collect::<Vec<_>>()
+                .join(" ");
+            parts.push(format!("[{serialized}]"));
+        }
+        parts.push(t.css_text());
+    }
+    if let Some(nlist) = names.get(tracks.len())
+        && !nlist.is_empty()
+    {
+        let serialized = nlist
+            .iter()
+            .map(|s| ferrum_css::values::serialize_css_ident(s))
+            .collect::<Vec<_>>()
+            .join(" ");
+        parts.push(format!("[{serialized}]"));
+    }
+    parts.join(" ")
 }
 fn bg_pos(pos: ferrum_css::BgPos) -> String {
     match pos {
@@ -469,6 +511,7 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "reading-flow" => keyword(s.reading_flow),
         "reading-order" => s.reading_order.to_string(),
         "direction" => if s.direction_rtl { "rtl" } else { "ltr" }.into(),
+        "unicode-bidi" => s.unicode_bidi.css().to_owned(),
         "position" => keyword(s.position),
         "float" => keyword(s.float),
         "white-space" => keyword(s.white_space),
@@ -608,46 +651,76 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         }
         .into(),
         "box-sizing" => keyword(s.box_sizing),
-        "width" if metrics.is_some() && pseudo == 0 => {
+        "width" | "inline-size" if metrics.is_some() && pseudo == 0 => {
             px(if s.box_sizing == BoxSizing::BorderBox {
                 width
             } else {
                 metrics.unwrap().content_width
             })
         }
-        "height" if metrics.is_some() && pseudo == 0 => {
+        "height" | "block-size" if metrics.is_some() && pseudo == 0 => {
             px(if s.box_sizing == BoxSizing::BorderBox {
                 height
             } else {
                 metrics.unwrap().content_height
             })
         }
-        "width" => s
-            .width_intrinsic
-            .css()
-            .map(str::to_owned)
-            .unwrap_or_else(|| length(&s.width)),
-        "height" => s
-            .height_intrinsic
-            .css()
-            .map(str::to_owned)
-            .unwrap_or_else(|| length(&s.height)),
-        "min-width" => s
-            .min_width_intrinsic
-            .css()
-            .map(str::to_owned)
-            .unwrap_or_else(|| length(&s.min_width)),
-        "max-width" => s
-            .max_width_intrinsic
-            .css()
-            .map(str::to_owned)
-            .unwrap_or_else(|| length(&s.max_width)),
-        "min-height" => length(&s.min_height),
-        "max-height" => length(&s.max_height),
-        "top" => length(&s.top),
-        "bottom" => length(&s.bottom),
+        "width" | "inline-size" => s.format_sizing_prop("width", &s.width, s.width_intrinsic),
+        "height" | "block-size" => s.format_sizing_prop("height", &s.height, s.height_intrinsic),
+        "min-width" | "min-inline-size" => {
+            s.format_sizing_prop("min-width", &s.min_width, s.min_width_intrinsic)
+        }
+        "max-width" | "max-inline-size" => {
+            s.format_sizing_prop("max-width", &s.max_width, s.max_width_intrinsic)
+        }
+        "min-height" | "min-block-size" => {
+            s.format_sizing_prop("min-height", &s.min_height, s.min_height_intrinsic)
+        }
+        "max-height" | "max-block-size" => {
+            s.format_sizing_prop("max-height", &s.max_height, s.max_height_intrinsic)
+        }
+        "max-size" => {
+            let mw = s.format_sizing_prop("max-width", &s.max_width, s.max_width_intrinsic);
+            let mh = s.format_sizing_prop("max-height", &s.max_height, s.max_height_intrinsic);
+            if mw == mh { mw } else { format!("{mw} {mh}") }
+        }
+        "top" | "inset-block-start" => length(&s.top),
+        "bottom" | "inset-block-end" => length(&s.bottom),
         "left" => length(&s.left),
         "right" => length(&s.right),
+        "inset-inline-start" => {
+            if s.direction_rtl {
+                length(&s.right)
+            } else {
+                length(&s.left)
+            }
+        }
+        "inset-inline-end" => {
+            if s.direction_rtl {
+                length(&s.left)
+            } else {
+                length(&s.right)
+            }
+        }
+        "inset" => ferrum_css::shorthand::serialize_box_4(
+            &length(&s.top),
+            &length(&s.right),
+            &length(&s.bottom),
+            &length(&s.left),
+        ),
+        "inset-block" => {
+            let a = length(&s.top);
+            let b = length(&s.bottom);
+            if a == b { a } else { format!("{a} {b}") }
+        }
+        "inset-inline" => {
+            let (a, b) = if s.direction_rtl {
+                (length(&s.right), length(&s.left))
+            } else {
+                (length(&s.left), length(&s.right))
+            };
+            if a == b { a } else { format!("{a} {b}") }
+        }
         "padding-left" => spacing(&s.padding_left),
         "padding-right" => spacing(&s.padding_right),
         "padding-top" => spacing(&s.padding_top),
@@ -683,9 +756,17 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "order" => s.order.to_string(),
         "object-fit" => keyword(s.object_fit),
         "object-position" => format!("{} {}", length(&s.object_position[0]), length(&s.object_position[1])),
-        "flex-grow" => s.flex_grow.to_string(),
-        "flex-shrink" => s.flex_shrink.to_string(),
-        "flex-basis" => length(&s.flex_basis),
+        "flex-grow" | "-webkit-flex-grow" => num_str(s.flex_grow),
+        "flex-shrink" | "-webkit-flex-shrink" => num_str(s.flex_shrink),
+        "flex-basis" | "-webkit-flex-basis" => {
+            s.format_sizing_prop("flex-basis", &s.flex_basis, s.flex_basis_intrinsic)
+        }
+        "flex" | "-webkit-flex" => format!(
+            "{} {} {}",
+            num_str(s.flex_grow),
+            num_str(s.flex_shrink),
+            s.format_sizing_prop("flex-basis", &s.flex_basis, s.flex_basis_intrinsic)
+        ),
         "container-type" => s.container_type.css().to_owned(),
         "container" | "container-name" => {
             let name = if s.container_name.is_empty() { "none" } else { &s.container_name };
@@ -695,17 +776,66 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
                 name.to_owned()
             }
         }
-        "flex-direction" => keyword(s.flex_direction),
-        "flex-wrap" => keyword(s.flex_wrap),
-        "align-items" => keyword(s.align_items),
-        "align-self" => s.align_self.map(keyword).unwrap_or_else(|| "auto".into()),
-        "justify-content" => keyword(s.justify_content),
-        "align-content" => keyword(s.align_content),
+        "flex-direction" | "-webkit-flex-direction" => keyword(s.flex_direction),
+        "flex-wrap" | "-webkit-flex-wrap" => keyword(s.flex_wrap),
+        "align-items" | "-webkit-align-items" => keyword(s.align_items),
+        "justify-items" => keyword(s.justify_items),
+        "place-items" => {
+            let a = keyword(s.align_items);
+            let j = keyword(s.justify_items);
+            if a == j { a } else { format!("{a} {j}") }
+        }
+        "align-self" | "-webkit-align-self" => {
+            s.align_self.map(keyword).unwrap_or_else(|| "auto".into())
+        }
+        "justify-self" => s.justify_self.map(keyword).unwrap_or_else(|| "auto".into()),
+        "place-self" => {
+            let a = s.align_self.map(keyword).unwrap_or_else(|| "auto".into());
+            let j = s.justify_self.map(keyword).unwrap_or_else(|| "auto".into());
+            if a == j { a } else { format!("{a} {j}") }
+        }
+        "justify-content" | "-webkit-justify-content" => keyword(s.justify_content),
+        "align-content" | "-webkit-align-content" => keyword(s.align_content),
         "place-content" if s.align_content == s.justify_content => keyword(s.align_content),
         "place-content" => format!("{} {}", keyword(s.align_content), keyword(s.justify_content)),
-        "flex-flow" => format!("{} {}", keyword(s.flex_direction), keyword(s.flex_wrap)),
-        "column-gap" => px(s.column_gap),
-        "row-gap" => px(s.row_gap),
+        "flex-flow" | "-webkit-flex-flow" => {
+            format!("{} {}", keyword(s.flex_direction), keyword(s.flex_wrap))
+        }
+        "column-gap" | "grid-column-gap" => px(s.column_gap),
+        "row-gap" | "grid-row-gap" => px(s.row_gap),
+        "gap" | "grid-gap" => {
+            if (s.row_gap - s.column_gap).abs() < 1e-6 {
+                px(s.row_gap)
+            } else {
+                format!("{} {}", px(s.row_gap), px(s.column_gap))
+            }
+        }
+        "grid-auto-columns" => format_grid_tracks(&s.grid_auto_columns, &[], "auto"),
+        "grid-auto-rows" => format_grid_tracks(&s.grid_auto_rows, &[], "auto"),
+        "grid-template-columns" => {
+            format_grid_tracks(&s.grid_template_columns, &s.grid_col_line_names, "none")
+        }
+        "grid-template-rows" => {
+            format_grid_tracks(&s.grid_template_rows, &s.grid_row_line_names, "none")
+        }
+        "grid-auto-flow" => match (s.grid_auto_flow_column, s.grid_auto_flow_dense) {
+            (true, true) => "column dense".into(),
+            (true, false) => "column".into(),
+            (false, true) => "dense".into(),
+            (false, false) => "row".into(),
+        },
+        "grid-row-start" => s.grid_row.start.css_text(),
+        "grid-row-end" => s.grid_row.end.css_text(),
+        "grid-column-start" => s.grid_column.start.css_text(),
+        "grid-column-end" => s.grid_column.end.css_text(),
+        "grid-row" => s.grid_row.css_text(),
+        "grid-column" => s.grid_column.css_text(),
+        "grid-area" => ferrum_css::shorthand::serialize_grid_area(
+            &s.grid_row.start.css_text(),
+            &s.grid_column.start.css_text(),
+            &s.grid_row.end.css_text(),
+            &s.grid_column.end.css_text(),
+        ),
         "overflow" if s.overflow_x != s.overflow_y => format!("{} {}",keyword(s.overflow_x),keyword(s.overflow_y)),
         "overflow" | "overflow-x" => keyword(s.overflow_x),
         "overflow-y" => keyword(s.overflow_y),
@@ -723,14 +853,25 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
 }
 
 fn read(rt: &mut JsRuntime, n: NodeId, pseudo: Option<i8>, key: &str) -> String {
-    if let Some(p) = pseudo {
-        resolved(rt, n, p, key)
+    let canon = if key.starts_with("--") {
+        key
     } else {
-        declarations(rt, n)
-            .into_iter()
-            .find(|d| d.property == key)
-            .map(|d| d.value)
-            .unwrap_or_default()
+        canonical_property_alias(key)
+    };
+    if let Some(p) = pseudo {
+        resolved(rt, n, p, canon)
+    } else {
+        let list = declarations(rt, n);
+        if shorthand_longhands(canon).is_some() {
+            serialize_shorthand(canon, &list)
+                .map(|(v, _)| v)
+                .unwrap_or_default()
+        } else {
+            list.into_iter()
+                .find(|d| d.property == canon)
+                .map(|d| d.value)
+                .unwrap_or_default()
+        }
     }
 }
 pub(crate) fn get(rt: &mut JsRuntime, n: NodeId, pseudo: Option<i8>, key: &str) -> Option<JsVal> {
@@ -819,10 +960,21 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     rt.set_native_method(proto, "getPropertyPriority", |rt, t, a| {
         let (n, p) = receiver(rt, &t)?;
         let k = css_name(&rt.val_to_string(a.first().unwrap_or(&JsVal::Undefined)));
-        let imp = p.is_none()
-            && declarations(rt, n)
-                .iter()
-                .any(|d| d.property == k && d.important);
+        let canon = if k.starts_with("--") {
+            k.as_str()
+        } else {
+            canonical_property_alias(&k)
+        };
+        let imp = if p.is_some() {
+            false
+        } else {
+            let list = declarations(rt, n);
+            if shorthand_longhands(canon).is_some() {
+                serialize_shorthand(canon, &list).is_some_and(|(_, imp)| imp)
+            } else {
+                list.iter().any(|d| d.property == canon && d.important)
+            }
+        };
         Ok(JsVal::str(if imp { "important" } else { "" }))
     });
     rt.set_native_method(proto, "setProperty", |rt, t, args| {

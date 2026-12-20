@@ -12,11 +12,12 @@ pub(super) struct Extent {
 }
 impl Extent {
     fn new(explicit: i32, ranges: impl Iterator<Item = Range>) -> Self {
-        let (mut low, mut high) = (0, explicit);
+        let (mut low, mut high) = (0i64, explicit as i64);
         for Range { start, span } in ranges {
             if let Some(x) = start {
+                let x = x as i64;
                 low = low.min(x);
-                high = high.max(x + span as i32);
+                high = high.max(x + span as i64);
             }
         }
         Self {
@@ -26,14 +27,15 @@ impl Extent {
     }
     fn shift(&self, range: &mut Range) {
         if let Some(start) = range.start.as_mut() {
-            *start = (*start + self.first as i32).clamp(0, LIMIT as i32 - 1);
-            range.span = range.span.min(LIMIT - *start as usize);
+            let shifted = (*start as i64 + self.first as i64).clamp(0, LIMIT as i64 - 1) as i32;
+            *start = shifted;
+            range.span = range.span.min(LIMIT - shifted as usize);
         }
     }
 }
 
 pub(super) struct Cell {
-    pub id: NodeId,
+    pub item: usize,
     pub c0: usize,
     pub c1: usize,
     pub r0: usize,
@@ -46,7 +48,7 @@ pub(super) struct Grid {
 }
 
 struct Request {
-    id: NodeId,
+    item: usize,
     x: Range,
     y: Range,
 }
@@ -100,7 +102,7 @@ impl Occupancy {
 pub(super) fn place(
     style: &ComputedStyle,
     styles: &HashMap<NodeId, ComputedStyle>,
-    items: &[NodeId],
+    items: &[FlexChild],
     explicit_cols: usize,
 ) -> Grid {
     let transpose = style.grid_auto_flow_column;
@@ -118,14 +120,27 @@ pub(super) fn place(
         areas,
         true,
     );
+    let auto_placement = ferrum_css::GridPlacement::default();
     let mut items: Vec<_> = items
         .iter()
-        .map(|&id| {
-            let st = &styles[&id];
-            let c = cols.resolve(&st.grid_column);
-            let r = rows.resolve(&st.grid_row);
+        .enumerate()
+        .map(|(item, child)| {
+            let (gc, gr) = match child {
+                FlexChild::Node(id) => {
+                    let st = &styles[id];
+                    (&st.grid_column, &st.grid_row)
+                }
+                FlexChild::Pseudo { .. } => child
+                    .generated(styles, style)
+                    .map_or((&auto_placement, &auto_placement), |(st, _)| {
+                        (&st.grid_column, &st.grid_row)
+                    }),
+                FlexChild::TextRun(_) => (&auto_placement, &auto_placement),
+            };
+            let c = cols.resolve(gc);
+            let r = rows.resolve(gr);
             let (x, y) = if transpose { (r, c) } else { (c, r) };
-            Request { id, x, y }
+            Request { item, x, y }
         })
         .collect();
     let mut width = Extent::new(
@@ -203,7 +218,7 @@ pub(super) fn place(
         let c0 = c.start.unwrap() as usize;
         let r0 = rw.start.unwrap() as usize;
         cells.push(Cell {
-            id: r.id,
+            item: r.item,
             c0,
             r0,
             c1: c0 + c.span,

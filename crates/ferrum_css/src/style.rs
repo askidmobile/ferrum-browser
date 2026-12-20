@@ -292,9 +292,35 @@ pub enum GridTrack {
     Percent(f32),
     Calc { px: f32, percent: f32 },
     Fr(f32),
-    MaxCapFr(f32),
+    FitContent(LengthVal),
     MinContent,
+    MaxContent,
     Auto,
+}
+
+impl GridTrack {
+    pub fn css_text(&self) -> String {
+        let num = |n: f32| {
+            let v = if n == 0.0 { 0.0 } else { n };
+            format!("{v}")
+        };
+        match self {
+            Self::Auto => "auto".to_owned(),
+            Self::MinContent => "min-content".to_owned(),
+            Self::MaxContent => "max-content".to_owned(),
+            Self::Px(p) => format!("{}px", num(*p)),
+            Self::Percent(p) => format!("{}%", num(*p)),
+            Self::Fr(f) => format!("{}fr", num(*f)),
+            Self::Calc { px, percent } => LengthVal::Calc {
+                px: *px,
+                percent: *percent,
+            }
+            .css_text(),
+            Self::Math(m) => m.css_text(),
+            Self::FitContent(len) => format!("fit-content({})", len.css_text()),
+            Self::MinMax(pair) => format!("minmax({}, {})", pair.0.css_text(), pair.1.css_text()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,12 +333,44 @@ pub enum ObjectFit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnicodeBidi {
+    #[default]
+    Normal,
+    Embed,
+    Isolate,
+    BidiOverride,
+    IsolateOverride,
+    Plaintext,
+}
+
+impl UnicodeBidi {
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Embed => "embed",
+            Self::Isolate => "isolate",
+            Self::BidiOverride => "bidi-override",
+            Self::IsolateOverride => "isolate-override",
+            Self::Plaintext => "plaintext",
+        }
+    }
+
+    pub fn is_override(self) -> bool {
+        matches!(self, Self::BidiOverride | Self::IsolateOverride)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IntrinsicSize {
     #[default]
     None,
     MinContent,
     MaxContent,
     FitContent,
+    Content,
+    Stretch,
+    FitContentFn,
+    StretchFn,
 }
 
 impl IntrinsicSize {
@@ -322,12 +380,25 @@ impl IntrinsicSize {
 
     pub fn css(self) -> Option<&'static str> {
         match self {
-            Self::None => None,
+            Self::None | Self::FitContentFn | Self::StretchFn => None,
             Self::MinContent => Some("min-content"),
             Self::MaxContent => Some("max-content"),
             Self::FitContent => Some("fit-content"),
+            Self::Content => Some("content"),
+            Self::Stretch => Some("stretch"),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SizingFunctions {
+    pub width: Option<LengthVal>,
+    pub min_width: Option<LengthVal>,
+    pub max_width: Option<LengthVal>,
+    pub height: Option<LengthVal>,
+    pub min_height: Option<LengthVal>,
+    pub max_height: Option<LengthVal>,
+    pub flex_basis: Option<LengthVal>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -672,6 +743,7 @@ pub struct StyleData {
     pub letter_spacing: f32,
     pub text_align: TextAlign,
     pub direction_rtl: bool,
+    pub unicode_bidi: UnicodeBidi,
     pub underline: bool,
     pub line_through: bool,
     pub text_transform: TextTransform,
@@ -742,6 +814,10 @@ pub struct StyleData {
     pub min_width_intrinsic: IntrinsicSize,
     pub max_width_intrinsic: IntrinsicSize,
     pub height_intrinsic: IntrinsicSize,
+    pub min_height_intrinsic: IntrinsicSize,
+    pub max_height_intrinsic: IntrinsicSize,
+    pub flex_basis_intrinsic: IntrinsicSize,
+    pub sizing_fns: Option<Box<SizingFunctions>>,
     pub object_fit: ObjectFit,
     pub object_position: [LengthVal;2],
     pub custom_props: crate::variables::CustomProperties,
@@ -860,6 +936,7 @@ impl Default for StyleData {
             letter_spacing: 0.0,
             text_align: TextAlign::Start,
             direction_rtl: false,
+            unicode_bidi: UnicodeBidi::Normal,
             underline: false,
             line_through: false,
             text_transform: TextTransform::None,
@@ -930,6 +1007,10 @@ impl Default for StyleData {
             min_width_intrinsic: IntrinsicSize::None,
             max_width_intrinsic: IntrinsicSize::None,
             height_intrinsic: IntrinsicSize::None,
+            min_height_intrinsic: IntrinsicSize::None,
+            max_height_intrinsic: IntrinsicSize::None,
+            flex_basis_intrinsic: IntrinsicSize::None,
+            sizing_fns: None,
             object_fit: ObjectFit::Fill,
             object_position: [LengthVal::Percent(50.),LengthVal::Percent(50.)],
             custom_props: Default::default(),
@@ -956,6 +1037,73 @@ impl StyleData {
     pub fn set_border_radius_corner(&mut self, index: usize, value: LengthVal) {
         self.border_radius[index] = radius_px_fallback(&value);
         self.border_radius_len[index] = value;
+    }
+
+    pub fn get_sizing_fn(&self, prop: &str) -> Option<&LengthVal> {
+        let fns = self.sizing_fns.as_deref()?;
+        match prop {
+            "width" => fns.width.as_ref(),
+            "min-width" => fns.min_width.as_ref(),
+            "max-width" => fns.max_width.as_ref(),
+            "height" => fns.height.as_ref(),
+            "min-height" => fns.min_height.as_ref(),
+            "max-height" => fns.max_height.as_ref(),
+            "flex-basis" => fns.flex_basis.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn set_sizing_fn(&mut self, prop: &str, val: Option<LengthVal>) {
+        if val.is_none() && self.sizing_fns.is_none() {
+            return;
+        }
+        let fns = self.sizing_fns.get_or_insert_with(Default::default);
+        match prop {
+            "width" => fns.width = val,
+            "min-width" => fns.min_width = val,
+            "max-width" => fns.max_width = val,
+            "height" => fns.height = val,
+            "min-height" => fns.min_height = val,
+            "max-height" => fns.max_height = val,
+            "flex-basis" => fns.flex_basis = val,
+            _ => {}
+        }
+        if fns.width.is_none()
+            && fns.min_width.is_none()
+            && fns.max_width.is_none()
+            && fns.height.is_none()
+            && fns.min_height.is_none()
+            && fns.max_height.is_none()
+            && fns.flex_basis.is_none()
+        {
+            self.sizing_fns = None;
+        }
+    }
+
+    pub fn format_sizing_prop(&self, prop: &str, len: &LengthVal, intr: IntrinsicSize) -> String {
+        match intr {
+            IntrinsicSize::FitContentFn => {
+                if let Some(arg) = self.get_sizing_fn(prop) {
+                    format!("fit-content({})", arg.css_text())
+                } else {
+                    "fit-content".to_owned()
+                }
+            }
+            IntrinsicSize::StretchFn => {
+                if let Some(arg) = self.get_sizing_fn(prop) {
+                    format!("stretch({})", arg.css_text())
+                } else {
+                    "stretch".to_owned()
+                }
+            }
+            other => {
+                if let Some(kw) = other.css() {
+                    kw.to_owned()
+                } else {
+                    len.css_text()
+                }
+            }
+        }
     }
 
     pub fn set_border_radius(&mut self, values: [LengthVal; 4]) {
@@ -1821,6 +1969,9 @@ fn adjust_box(
         style.min_width_intrinsic = IntrinsicSize::None;
         style.max_width_intrinsic = IntrinsicSize::None;
         style.height_intrinsic = IntrinsicSize::None;
+        style.min_height_intrinsic = IntrinsicSize::None;
+        style.max_height_intrinsic = IntrinsicSize::None;
+        style.sizing_fns = None;
         style.min_width = LengthVal::zero();
         style.min_height = LengthVal::zero();
         style.max_width = LengthVal::None;
@@ -2182,6 +2333,7 @@ fn compute_node<'a, 'b>(
     let mut ua_snapshot: Option<ComputedStyle> = None;
     let mut sheet_snapshot: Option<ComputedStyle> = None;
     let mut prev_inline_c = false;
+    let mut cached_sibling_index: Option<i32> = None;
     for m in &matched {
         if m.pseudo_el == Some(PseudoElement::Placeholder) {
             if el.is_text_control() {
@@ -2374,11 +2526,32 @@ fn compute_node<'a, 'b>(
             }
             continue;
         }
+        let trimmed_val = val.trim();
+        if matches!(
+            m.decl.property.as_str(),
+            "grid-area"
+                | "grid-column"
+                | "grid-row"
+                | "grid-row-start"
+                | "grid-row-end"
+                | "grid-column-start"
+                | "grid-column-end"
+        ) && trimmed_val.to_ascii_lowercase().contains("sibling-index")
+        {
+            let sib_idx = *cached_sibling_index.get_or_insert_with(|| {
+                doc.nodes[node.0]
+                    .parent
+                    .and_then(|p| doc.element_children(p).into_iter().position(|cid| cid == node))
+                    .map_or(1, |idx| idx as i32 + 1)
+            });
+            grid::apply(&mut style, &m.decl.property, trimmed_val, unit_ctx, sib_idx);
+            continue;
+        }
         apply_declaration(
             &mut style,
             parent_style,
             &m.decl.property,
-            val.trim(),
+            trimmed_val,
             unit_ctx,
             parent_unit_ctx,
         );
@@ -2905,7 +3078,8 @@ pub(crate) fn box_lengths(val: &str, ctx: UnitContext, max: usize, padding: bool
             LengthVal::None => None,
             LengthVal::Auto if padding => None,
             LengthVal::Px(v) | LengthVal::Percent(v) if padding && v < 0. && !part.contains('(') => None,
-            _ => Some(length),
+            other if padding => Some(other.clamp_non_negative()),
+            other => Some(other),
         }
     }).collect()
 }
@@ -2981,6 +3155,17 @@ fn apply_declaration(
             if let Some(d) = Display::parse(val) {
                 st.display = d;
             }
+        }
+        "unicode-bidi" => {
+            st.unicode_bidi = match val.trim().to_ascii_lowercase().as_str() {
+                "normal" => UnicodeBidi::Normal,
+                "embed" => UnicodeBidi::Embed,
+                "isolate" => UnicodeBidi::Isolate,
+                "bidi-override" => UnicodeBidi::BidiOverride,
+                "isolate-override" => UnicodeBidi::IsolateOverride,
+                "plaintext" => UnicodeBidi::Plaintext,
+                _ => st.unicode_bidi,
+            };
         }
         "reading-flow" => {
             st.reading_flow = match val.to_ascii_lowercase().as_str() {
@@ -3331,69 +3516,64 @@ fn apply_declaration(
             };
         }
         "width" | "inline-size" => {
-            let low = val.trim().to_ascii_lowercase();
-            if low == "unset" || low == "initial" || low == "auto" {
-                st.width = LengthVal::Auto;
-                st.width_intrinsic = IntrinsicSize::None;
-            } else if let Some(kind) = parse_intrinsic_size(&low) {
-                st.width = LengthVal::Auto;
-                st.width_intrinsic = kind;
-            } else if let Some(l) = parse_length(val, ctx) {
-                st.width = l;
-                st.width_intrinsic = IntrinsicSize::None;
+            if let Some((len, intr, fn_arg)) = parse_sizing_prop(val, ctx, false, false) {
+                st.width = len;
+                st.width_intrinsic = intr;
+                st.set_sizing_fn("width", fn_arg);
             }
         }
         "min-width" | "min-inline-size" => {
-            let low = val.trim().to_ascii_lowercase();
-            if low == "unset" || low == "initial" || low == "auto" {
-                st.min_width = LengthVal::Auto;
-                st.min_width_intrinsic = IntrinsicSize::None;
-            } else if let Some(kind) = parse_intrinsic_size(&low) {
-                st.min_width = LengthVal::Auto;
-                st.min_width_intrinsic = kind;
-            } else if let Some(l) = parse_length(val, ctx) {
-                st.min_width = l;
-                st.min_width_intrinsic = IntrinsicSize::None;
+            if let Some((len, intr, fn_arg)) = parse_sizing_prop(val, ctx, false, false) {
+                st.min_width = len;
+                st.min_width_intrinsic = intr;
+                st.set_sizing_fn("min-width", fn_arg);
             }
         }
         "max-width" | "max-inline-size" => {
-            let low = val.trim().to_ascii_lowercase();
-            if low == "unset" || low == "initial" || low == "none" {
-                st.max_width = LengthVal::None;
-                st.max_width_intrinsic = IntrinsicSize::None;
-            } else if let Some(kind) = parse_intrinsic_size(&low) {
-                st.max_width = LengthVal::None;
-                st.max_width_intrinsic = kind;
-            } else if let Some(l) = parse_length(val, ctx) {
-                st.max_width = l;
-                st.max_width_intrinsic = IntrinsicSize::None;
+            if let Some((len, intr, fn_arg)) = parse_sizing_prop(val, ctx, true, false) {
+                st.max_width = len;
+                st.max_width_intrinsic = intr;
+                st.set_sizing_fn("max-width", fn_arg);
             }
         }
         "height" | "block-size" => {
-            let low = val.trim().to_ascii_lowercase();
-            if low == "unset" || low == "initial" || low == "auto" {
-                st.height = LengthVal::Auto;
-                st.height_intrinsic = IntrinsicSize::None;
-            } else if let Some(kind) = parse_intrinsic_size(&low) {
-                st.height = LengthVal::Auto;
-                st.height_intrinsic = kind;
-            } else if let Some(l) = parse_length(val, ctx) {
-                st.height = l;
-                st.height_intrinsic = IntrinsicSize::None;
+            if let Some((len, intr, fn_arg)) = parse_sizing_prop(val, ctx, false, false) {
+                st.height = len;
+                st.height_intrinsic = intr;
+                st.set_sizing_fn("height", fn_arg);
             }
         }
         "min-height" | "min-block-size" => {
-            if val.eq_ignore_ascii_case("unset") || val.eq_ignore_ascii_case("initial") {
-                st.min_height = LengthVal::Auto;
-            } else if let Some(l) = parse_length(val, ctx) {
-                st.min_height = l;
+            if let Some((len, intr, fn_arg)) = parse_sizing_prop(val, ctx, false, false) {
+                st.min_height = len;
+                st.min_height_intrinsic = intr;
+                st.set_sizing_fn("min-height", fn_arg);
             }
         }
         "max-height" | "max-block-size" => {
-            if val.eq_ignore_ascii_case("unset") || val.eq_ignore_ascii_case("initial") {
-                st.max_height = LengthVal::None;
-            } else if let Some(l) = parse_length(val, ctx) {
-                st.max_height = l;
+            if let Some((len, intr, fn_arg)) = parse_sizing_prop(val, ctx, true, false) {
+                st.max_height = len;
+                st.max_height_intrinsic = intr;
+                st.set_sizing_fn("max-height", fn_arg);
+            }
+        }
+        "max-size" => {
+            let toks = split_top_level_spaces(val);
+            if let [first, rest @ ..] = toks.as_slice()
+                && rest.len() <= 1
+                && let Some((w_len, w_intr, w_fn)) = parse_sizing_prop(first, ctx, true, false)
+                && let Some((h_len, h_intr, h_fn)) = rest
+                    .first()
+                    .map_or_else(|| Some((w_len.clone(), w_intr, w_fn.clone())), |s| {
+                        parse_sizing_prop(s, ctx, true, false)
+                    })
+            {
+                st.max_width = w_len;
+                st.max_width_intrinsic = w_intr;
+                st.set_sizing_fn("max-width", w_fn);
+                st.max_height = h_len;
+                st.max_height_intrinsic = h_intr;
+                st.set_sizing_fn("max-height", h_fn);
             }
         }
         "margin" => {
@@ -3450,22 +3630,22 @@ fn apply_declaration(
             }
         }
         "padding-top" | "padding-block-start" => {
-            if let Some(l) = parse_length(val, ctx) {
+            if let Some(l) = parse_nonneg_padding(val, ctx) {
                 st.padding_top = l;
             }
         }
         "padding-right" | "padding-inline-end" => {
-            if let Some(l) = parse_length(val, ctx) {
+            if let Some(l) = parse_nonneg_padding(val, ctx) {
                 st.padding_right = l;
             }
         }
         "padding-bottom" | "padding-block-end" => {
-            if let Some(l) = parse_length(val, ctx) {
+            if let Some(l) = parse_nonneg_padding(val, ctx) {
                 st.padding_bottom = l;
             }
         }
         "padding-left" | "padding-inline-start" => {
-            if let Some(l) = parse_length(val, ctx) {
+            if let Some(l) = parse_nonneg_padding(val, ctx) {
                 st.padding_left = l;
             }
         }
@@ -4428,48 +4608,38 @@ fn apply_declaration(
                 st.align_self = parse_align_items(val);
             }
         }
-        "flex-grow" => {
-            if let Some(g) = crate::values::parse_number(val,ctx) {
+        "flex-grow" | "-webkit-flex-grow" => {
+            if !val.trim().starts_with('-')
+                && let Some(g) = crate::values::parse_number(val, ctx)
+            {
                 st.flex_grow = g.max(0.0);
             }
         }
-        "flex-shrink" => {
-            if let Some(s) = crate::values::parse_number(val,ctx) {
+        "flex-shrink" | "-webkit-flex-shrink" => {
+            if !val.trim().starts_with('-')
+                && let Some(s) = crate::values::parse_number(val, ctx)
+            {
                 st.flex_shrink = s.max(0.0);
             }
         }
-        "flex-basis" => {
-            if let Some(l) = parse_length(val, ctx) {
-                st.flex_basis = l;
+        "flex-basis" | "-webkit-flex-basis" => {
+            if let Some((len, intr, fn_arg)) = parse_sizing_prop(val, ctx, false, true) {
+                st.flex_basis = len;
+                st.flex_basis_intrinsic = intr;
+                st.set_sizing_fn("flex-basis", fn_arg);
             }
         }
-        "flex" => {
-            // The shorthand resets every omitted longhand. A second
-            // length is a basis while a second number is a shrink factor.
-            if val.eq_ignore_ascii_case("none") || val.eq_ignore_ascii_case("auto")
-                || val.eq_ignore_ascii_case("initial") || val.eq_ignore_ascii_case("unset")
+        "flex" | "-webkit-flex" => {
+            if let Some((g_s, s_s, b_s)) = crate::validate::parse_flex_shorthand_parts(val)
+                && let Some(g) = crate::values::parse_number(&g_s, ctx)
+                && let Some(s) = crate::values::parse_number(&s_s, ctx)
+                && let Some((b_len, b_intr, b_fn)) = parse_sizing_prop(&b_s, ctx, false, true)
             {
-                st.flex_grow = if val.eq_ignore_ascii_case("auto") { 1. } else { 0. };
-                st.flex_shrink = if val.eq_ignore_ascii_case("none") { 0. } else { 1. };
-                st.flex_basis = LengthVal::Auto;
-            } else {
-                let mut factors = Vec::new();
-                let mut basis = None;
-                let parts = split_top_level_spaces(val);
-                if !(1..=3).contains(&parts.len()) {return;}
-                for token in parts {
-                    if factors.len() < 2 && let Ok(value) = token.parse::<f32>() {
-                        if !value.is_finite() || value < 0. {return;}
-                        factors.push(value);
-                    } else if basis.is_none() && let Some(length) = parse_length(token,ctx) {
-                        basis = Some(length);
-                    } else {
-                        return;
-                    }
-                }
-                st.flex_grow = factors.first().copied().unwrap_or(1.);
-                st.flex_shrink = factors.get(1).copied().unwrap_or(1.);
-                st.flex_basis = basis.unwrap_or(LengthVal::Percent(0.));
+                st.flex_grow = g.max(0.0);
+                st.flex_shrink = s.max(0.0);
+                st.flex_basis = b_len;
+                st.flex_basis_intrinsic = b_intr;
+                st.set_sizing_fn("flex-basis", b_fn);
             }
         }
         "columns" | "column-count" | "column-width" | "column-fill" => {
@@ -4625,7 +4795,7 @@ fn apply_declaration(
         }
         "grid-area" | "grid-column" | "grid-row" | "grid-row-start" | "grid-row-end"
         | "grid-column-start" | "grid-column-end" => {
-            grid::apply(st, prop, val);
+            grid::apply(st, prop, val, ctx, 1);
         }
         "list-style" | "list-style-type" => {
             let low = val.to_ascii_lowercase();
@@ -4761,13 +4931,59 @@ fn parse_border_width_token(s: &str, ctx: UnitContext) -> Option<f32> {
     }
 }
 
-fn parse_intrinsic_size(low: &str) -> Option<IntrinsicSize> {
-    match low {
-        "min-content" => Some(IntrinsicSize::MinContent),
-        "max-content" => Some(IntrinsicSize::MaxContent),
-        "fit-content" => Some(IntrinsicSize::FitContent),
-        _ => None,
+fn parse_nonneg_padding(val: &str, ctx: UnitContext) -> Option<LengthVal> {
+    let trimmed = val.trim();
+    let len = parse_length(trimmed, ctx)?;
+    match len {
+        LengthVal::Auto | LengthVal::None => None,
+        LengthVal::Px(v) | LengthVal::Percent(v) if v < 0.0 && !trimmed.contains('(') => None,
+        other => Some(other.clamp_non_negative()),
     }
+}
+
+fn parse_sizing_prop(
+    val: &str,
+    ctx: UnitContext,
+    is_max: bool,
+    allow_content: bool,
+) -> Option<(LengthVal, IntrinsicSize, Option<LengthVal>)> {
+    let trimmed = val.trim();
+    let low = trimmed.to_ascii_lowercase();
+    let base_len = if is_max {
+        LengthVal::None
+    } else {
+        LengthVal::Auto
+    };
+    if !is_max && (low == "auto" || low == "initial" || low == "unset") {
+        return Some((LengthVal::Auto, IntrinsicSize::None, None));
+    }
+    if is_max && (low == "none" || low == "initial" || low == "unset") {
+        return Some((LengthVal::None, IntrinsicSize::None, None));
+    }
+    if allow_content && low == "content" {
+        return Some((base_len, IntrinsicSize::Content, None));
+    }
+    match low.as_str() {
+        "min-content" => return Some((base_len, IntrinsicSize::MinContent, None)),
+        "max-content" => return Some((base_len, IntrinsicSize::MaxContent, None)),
+        "fit-content" => return Some((base_len, IntrinsicSize::FitContent, None)),
+        "stretch" | "-webkit-fill-available" => {
+            return Some((base_len, IntrinsicSize::Stretch, None));
+        }
+        _ => {}
+    }
+    if low.starts_with("fit-content(") && trimmed.ends_with(')') {
+        let arg = trimmed[12..trimmed.len() - 1].trim();
+        let len = parse_nonneg_padding(arg, ctx)?;
+        return Some((base_len, IntrinsicSize::FitContentFn, Some(len)));
+    }
+    if low.starts_with("stretch(") && trimmed.ends_with(')') {
+        let arg = trimmed[8..trimmed.len() - 1].trim();
+        let len = parse_nonneg_padding(arg, ctx)?;
+        return Some((base_len, IntrinsicSize::StretchFn, Some(len)));
+    }
+    let len = parse_nonneg_padding(trimmed, ctx)?;
+    Some((len, IntrinsicSize::None, None))
 }
 
 fn finalize_box_paint(st: &mut ComputedStyle) {
@@ -5884,7 +6100,10 @@ fn parse_grid_tracks(val: &str, ctx: UnitContext, depth: usize)
                 line_names.push(Vec::new());
             }
             for name in bracketed.split_whitespace() {
-                if line_names[idx].len() < 64 && name.len() <= 256 { line_names[idx].push(name.to_owned()); }
+                let unescaped = crate::values::unescape_css_ident(name);
+                if line_names[idx].len() < 64 && unescaped.len() <= 256 {
+                    line_names[idx].push(unescaped);
+                }
             }
             continue;
         }
@@ -5945,13 +6164,10 @@ fn parse_grid_tracks(val: &str, ctx: UnitContext, depth: usize)
                     }
                 }
             }
-        } else if let Some(fc) = low.strip_prefix("fit-content(").and_then(|x| x.strip_suffix(')')) {
-            if let Some(px) = parse_px(fc.trim(), ctx) {
-                if px <= 0.5 {
-                    tracks.push(GridTrack::Px(0.0));
-                } else {
-                    tracks.push(GridTrack::MaxCapFr(px));
-                }
+        } else if low.starts_with("fit-content(") && tok.ends_with(')') {
+            let arg = tok[12..tok.len() - 1].trim();
+            if let Some(len) = parse_nonneg_padding(arg, ctx) {
+                tracks.push(GridTrack::FitContent(len));
             } else {
                 tracks.push(GridTrack::Auto);
             }
@@ -5959,8 +6175,10 @@ fn parse_grid_tracks(val: &str, ctx: UnitContext, depth: usize)
             if let Ok(fr) = fr_str.trim().parse::<f32>() && fr.is_finite() {
                 tracks.push(GridTrack::Fr(fr.max(0.0)));
             }
-        } else if low == "min-content" || low == "max-content" {
+        } else if low == "min-content" {
             tracks.push(GridTrack::MinContent);
+        } else if low == "max-content" {
+            tracks.push(GridTrack::MaxContent);
         } else if low == "auto" {
             tracks.push(GridTrack::Auto);
         } else if let Some(mm) = low.strip_prefix("minmax(").and_then(|x| x.strip_suffix(')')) {

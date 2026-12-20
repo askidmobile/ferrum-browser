@@ -25,7 +25,10 @@ pub(super) fn bounds(t: &GridTrack) -> (&GridTrack, &GridTrack) {
 fn maximum(t: &GridTrack, basis: Option<f32>) -> Option<f32> {
     match t {
         GridTrack::MinMax(b) => fixed(&b.1, basis),
-        GridTrack::MaxCapFr(k) => Some(*k),
+        GridTrack::FitContent(len) => match len {
+            LengthVal::Px(n) => Some(n.max(0.)),
+            other => basis.and_then(|b| other.resolve(b)).map(|n| n.max(0.)),
+        },
         _ => None,
     }
 }
@@ -84,10 +87,12 @@ pub(super) fn flex(values: &mut [f32], fr: &[f32], available: Option<f32>, track
         let prev = active.len();
         active.retain(|&i| {
             let wanted = fr[i] * unit;
-            let cap = if let GridTrack::MaxCapFr(n) = tracks[i] {
-                n
-            } else {
-                f32::INFINITY
+            let cap = match &tracks[i] {
+                GridTrack::FitContent(LengthVal::Px(n)) => n.max(0.),
+                GridTrack::FitContent(len) => available
+                    .and_then(|a| len.resolve(a))
+                    .map_or(f32::INFINITY, |n| n.max(0.)),
+                _ => f32::INFINITY,
             };
             if wanted < values[i] || wanted > cap {
                 values[i] = wanted.max(values[i]).min(cap);
@@ -106,7 +111,7 @@ pub(super) fn flex(values: &mut [f32], fr: &[f32], available: Option<f32>, track
     }
 }
 
-fn stretch(st: &mut ComputedStyle, parent: &ComputedStyle, w: f32, h: f32) {
+pub(super) fn stretch_item(st: &mut ComputedStyle, parent: &ComputedStyle, w: f32, h: f32) {
     if st.height.is_auto()
         && !st.height_intrinsic.is_intrinsic()
         && st.align_self.unwrap_or(parent.align_items) == AlignItems::Stretch
@@ -251,7 +256,12 @@ fn measure(
         if let GridTrack::Fr(k) = hi {
             fr[i] = *k;
         }
-        caps[i] = maximum(t, height).unwrap_or(0.);
+        // `fit-content()` floors at the item's min-content block size rather than clamping below content.
+        caps[i] = if matches!(t, GridTrack::FitContent(_)) {
+            0.
+        } else {
+            maximum(t, height).unwrap_or(0.)
+        };
     }
     accommodate(
         &mut sizes, &locked, &intrinsic, &caps, &fr, gap, cells, boxes, height,
@@ -264,7 +274,10 @@ fn measure(
             && !intrinsic[i]
             && !locked[i]
             && (height.is_none()
-                || matches!(bounds(&defs[i]).1, GridTrack::Auto | GridTrack::MinContent))
+                || matches!(
+                    bounds(&defs[i]).1,
+                    GridTrack::Auto | GridTrack::MinContent | GridTrack::MaxContent
+                ))
         {
             let cap = maximum(&defs[i], height).unwrap_or(f32::INFINITY);
             sizes[i] = sizes[i].max(b.dims.margin_box().height.min(cap));
@@ -298,6 +311,7 @@ pub(super) fn rows(
     height: Option<f32>,
     columns: Axis,
     defs: &[GridTrack],
+    items: &[FlexChild],
     cells: &[Cell],
 ) -> f32 {
     let cy = ln.dims.content.y;
@@ -345,27 +359,16 @@ pub(super) fn rows(
         } else {
             None
         };
-        let is_media_replaced = ctx.doc.as_element(p.id).is_some_and(|el| {
-            matches!(el.tag_name.as_str(), "img" | "svg" | "video" | "canvas")
-                || (el.tag_name == "input"
-                    && el
-                        .get_attr("type")
-                        .is_some_and(|t| t.eq_ignore_ascii_case("image")))
-        });
-        let mut style = ctx.styles[&p.id].clone();
-        let original = style.height.clone();
-        if let Some(h) = h
-            && !is_media_replaced
-        {
-            stretch(&mut style, s, width, h)
-        }
-        let cb = Rect {
-            height: h.unwrap_or(0.),
-            ..pos_cb
-        };
-        let mut child = LayoutNode::new(Some(p.id), style);
-        layout_grid_item(ctx, s, &mut child, columns.lines[p.c0], cy, width, cb);
-        child.style.height = original;
+        let child = super::layout_grid_child(
+            ctx,
+            ln,
+            &items[p.item],
+            columns.lines[p.c0],
+            cy,
+            width,
+            h,
+            pos_cb,
+        );
         boxes.push(child);
         indefinite.push(h.is_none());
     }

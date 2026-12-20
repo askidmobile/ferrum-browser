@@ -36,7 +36,13 @@ impl Expression {
         let show = |v: &LengthVal| match v {
             LengthVal::Px(p) => format!("{p}px"),
             LengthVal::Percent(n) => format!("{n}%"),
-            LengthVal::Calc { px, percent } => format!("calc({px}px + {percent}%)"),
+            LengthVal::Calc { px, percent } => {
+                if *px >= 0.0 {
+                    format!("calc({percent}% + {px}px)")
+                } else {
+                    format!("calc({percent}% - {}px)", -*px)
+                }
+            }
             LengthVal::Math(m) => m.css_text(),
             _ => String::new(),
         };
@@ -196,6 +202,8 @@ impl Value {
 struct Math<'a> {
     rest: &'a str,
     ctx: UnitContext,
+    sibling_index: i32,
+    allow_huge_numbers: bool,
     budget: usize,
 }
 impl Math<'_> {
@@ -256,14 +264,32 @@ impl Math<'_> {
         self.budget -= 1;
         self.space();
         let s = self.rest;
-        let name = s.trim_start_matches(|c: char| c.is_ascii_alphabetic());
-        let func = &s[..s.len() - name.len()];
-        self.rest = name;
+        let func_end = s
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .take_while(|&(idx, &b)| {
+                b.is_ascii_alphabetic() || (idx > 0 && (b == b'-' || b.is_ascii_digit()))
+            })
+            .count();
+        let func = if func_end > 0 && s.as_bytes().get(func_end) == Some(&b'(') {
+            self.rest = &s[func_end..];
+            &s[..func_end]
+        } else if func_end > 0 && !s[..func_end].contains('-') {
+            self.rest = &s[func_end..];
+            &s[..func_end]
+        } else {
+            ""
+        };
         if self.take('(') {
             if func.is_empty() || func == "calc" {
                 let result = self.sum(depth + 1)?;
                 self.space();
                 return self.take(')').then_some(result);
+            }
+            self.space();
+            if func == "sibling-index" && self.take(')') {
+                return Value::scalar(self.sibling_index.max(1) as f32);
             }
             let mut values = vec![];
             loop {
@@ -366,16 +392,38 @@ impl Math<'_> {
         }
         self.rest = &s[i..];
         if end == i {
-            Value::scalar(s[..i].parse().ok()?)
+            if let Ok(n) = s[..i].parse::<f32>() {
+                if n.is_finite() {
+                    return Value::scalar(n);
+                }
+            }
+            if self.allow_huge_numbers {
+                if let Ok(big) = s[..i].parse::<f64>() {
+                    let clamped = big.clamp(-1.0e30, 1.0e30) as f32;
+                    return Value::scalar(clamped);
+                }
+            }
+            None
         } else {
             Some(Value::Dim(parse_single_dim(&s[..i], self.ctx)?))
         }
     }
 }
 fn parse(s: &str, ctx: UnitContext) -> Option<Value> {
+    parse_ext(s, ctx, 1, false)
+}
+
+fn parse_ext(
+    s: &str,
+    ctx: UnitContext,
+    sibling_index: i32,
+    allow_huge_numbers: bool,
+) -> Option<Value> {
     let mut parser = Math {
         rest: s,
         ctx,
+        sibling_index,
+        allow_huge_numbers,
         budget: 1024,
     };
     let result = parser.sum(0)?;
@@ -398,6 +446,33 @@ pub fn number(s: &str, ctx: UnitContext) -> Option<f32> {
     }
     match parse(&s.trim().to_ascii_lowercase(), ctx)? {
         Value::Number(n) => Some(n),
+        _ => None,
+    }
+}
+
+/// Evaluates an integer-typed CSS math expression (CSS Values 4 §10.8), rounding half towards
+/// `+∞` (`floor(v + 0.5)`) and clamping huge finite/overflowing scalars (e.g. `calc(1e100)`)
+/// into `[min_val, max_val]`. Rejects dimensions/percentages and trailing junk.
+pub fn integer_with_sibling(
+    s: &str,
+    ctx: UnitContext,
+    sibling_index: i32,
+    min_val: i32,
+    max_val: i32,
+) -> Option<i32> {
+    let trimmed = s.trim();
+    if let Ok(v) = trimmed.parse::<i32>() {
+        return Some(v.clamp(min_val, max_val));
+    }
+    if !trimmed.contains('(') {
+        return None;
+    }
+    match parse_ext(&trimmed.to_ascii_lowercase(), ctx, sibling_index, true)? {
+        Value::Number(n) => {
+            let rounded = (n as f64 + 0.5).floor();
+            let clamped = rounded.clamp(min_val as f64, max_val as f64) as i32;
+            Some(clamped)
+        }
         _ => None,
     }
 }

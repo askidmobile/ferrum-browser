@@ -140,6 +140,10 @@ pub fn decode_image_resource(bytes: &[u8]) -> Result<ImageResource, String> {
         if let Ok(res) = webp::decode_webp_resource(bytes) {
             return Ok(res);
         }
+    } else if looks_like_svg(bytes) {
+        let (has_w, has_h) = svg::svg_has_intrinsic_dimensions(bytes);
+        return svg::decode_svg(bytes)
+            .map(|img| ImageResource::from(img).with_intrinsic_size_flags(has_w, has_h));
     }
     decode_image(bytes).map(ImageResource::from)
 }

@@ -390,6 +390,20 @@ pub(super) fn arrange(
         } else {
             distribute(parent.style.justify_content, free, count, reverse, false)
         };
+        let baseline_group_width = boxes
+            .iter()
+            .filter(|b| {
+                b.style.align_self.unwrap_or(parent.style.align_items) == AlignItems::Baseline
+                    && !b.style.margin_left.is_auto()
+                    && !b.style.margin_right.is_auto()
+            })
+            .map(|b| b.dims.margin_box().width)
+            .fold(0.0f32, f32::max);
+        let baseline_group_dx = if cross_reverse && baseline_group_width > 0.0 {
+            (line_width - baseline_group_width).max(0.0)
+        } else {
+            0.0
+        };
         let mut cursor = space.start;
         for mut item in boxes {
             let mb = item.dims.margin_box();
@@ -398,13 +412,14 @@ pub(super) fn arrange(
             if if reverse { bottom } else { top } {
                 cursor += unit;
             }
+            let align = item.style.align_self.unwrap_or(parent.style.align_items);
             let dx = cross_offset(
-                item.style.align_self.unwrap_or(parent.style.align_items),
+                align,
                 line_width - mb.width,
                 item.style.margin_left.is_auto(),
                 item.style.margin_right.is_auto(),
                 cross_reverse,
-                0.,
+                baseline_group_dx,
             );
             let y = parent.dims.content.y + physical(reverse, main, cursor, mb.height);
             item.translate_subtree(x + dx - mb.x, y - mb.y);

@@ -85,10 +85,11 @@ pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, 
         } else {
             super::text_prop_bits::ALL_FIRST_LINE
         };
-        // Custom properties are excluded. Generated content belongs to
-        // the pseudo-elements and is cascaded separately.
+        // Custom properties, `direction`, and `unicode-bidi` are excluded per CSS Cascade 4 §3.1.
+        // Generated content belongs to the pseudo-elements and is cascaded separately.
         reset.custom_props = st.custom_props.clone();
         reset.direction_rtl = st.direction_rtl;
+        reset.unicode_bidi = st.unicode_bidi;
         reset.before_content = st.before_content.take();
         reset.after_content = st.after_content.take();
         reset.before_out_of_flow = st.before_out_of_flow;
@@ -115,6 +116,7 @@ pub(super) fn copy_all(st: &mut ComputedStyle, from: &ComputedStyle) {
     let mut reset = from.clone();
     reset.custom_props = st.custom_props.clone();
     reset.direction_rtl = st.direction_rtl;
+    reset.unicode_bidi = st.unicode_bidi;
     reset.before_content = st.before_content.take();
     reset.after_content = st.after_content.take();
     reset.before_out_of_flow = st.before_out_of_flow;
@@ -137,6 +139,8 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
     }
     match name {
         "display" => fields!(display),
+        "direction" => fields!(direction_rtl),
+        "unicode-bidi" => fields!(unicode_bidi),
         "reading-flow" => fields!(reading_flow),
         "reading-order" => fields!(reading_order),
         "box-sizing" => fields!(box_sizing),
@@ -178,12 +182,40 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
                     .reset_property(prop, from.motion.as_deref());
             }
         }
-        "width" | "inline-size" => fields!(width, width_intrinsic),
-        "min-width" | "min-inline-size" => fields!(min_width, min_width_intrinsic),
-        "max-width" | "max-inline-size" => fields!(max_width, max_width_intrinsic),
-        "height" | "block-size" => fields!(height, height_intrinsic),
-        "min-height" | "min-block-size" => fields!(min_height),
-        "max-height" | "max-block-size" => fields!(max_height),
+        "width" | "inline-size" => {
+            fields!(width, width_intrinsic);
+            st.set_sizing_fn("width", from.get_sizing_fn("width").cloned());
+        }
+        "min-width" | "min-inline-size" => {
+            fields!(min_width, min_width_intrinsic);
+            st.set_sizing_fn("min-width", from.get_sizing_fn("min-width").cloned());
+        }
+        "max-width" | "max-inline-size" => {
+            fields!(max_width, max_width_intrinsic);
+            st.set_sizing_fn("max-width", from.get_sizing_fn("max-width").cloned());
+        }
+        "height" | "block-size" => {
+            fields!(height, height_intrinsic);
+            st.set_sizing_fn("height", from.get_sizing_fn("height").cloned());
+        }
+        "min-height" | "min-block-size" => {
+            fields!(min_height, min_height_intrinsic);
+            st.set_sizing_fn("min-height", from.get_sizing_fn("min-height").cloned());
+        }
+        "max-height" | "max-block-size" => {
+            fields!(max_height, max_height_intrinsic);
+            st.set_sizing_fn("max-height", from.get_sizing_fn("max-height").cloned());
+        }
+        "max-size" => {
+            fields!(
+                max_width,
+                max_width_intrinsic,
+                max_height,
+                max_height_intrinsic
+            );
+            st.set_sizing_fn("max-width", from.get_sizing_fn("max-width").cloned());
+            st.set_sizing_fn("max-height", from.get_sizing_fn("max-height").cloned());
+        }
         "aspect-ratio" => fields!(aspect_ratio),
         "object-fit" => fields!(object_fit),
         "object-position" => fields!(object_position),
@@ -371,10 +403,16 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "text-transform" => fields!(text_transform),
         "white-space" => fields!(white_space),
         "vertical-align" => fields!(cell_align, vertical_align),
-        "flex" => fields!(flex_grow, flex_shrink, flex_basis),
+        "flex" => {
+            fields!(flex_grow, flex_shrink, flex_basis, flex_basis_intrinsic);
+            st.set_sizing_fn("flex-basis", from.get_sizing_fn("flex-basis").cloned());
+        }
         "flex-grow" => fields!(flex_grow),
         "flex-shrink" => fields!(flex_shrink),
-        "flex-basis" => fields!(flex_basis),
+        "flex-basis" => {
+            fields!(flex_basis, flex_basis_intrinsic);
+            st.set_sizing_fn("flex-basis", from.get_sizing_fn("flex-basis").cloned());
+        }
         "container" => fields!(container_name,container_type),
         "container-name" => fields!(container_name),
         "container-type" => fields!(container_type),

@@ -110,6 +110,320 @@ mod font_tests {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportRule {
+    pub url: String,
+    /// `None` = unlayered, `Some("")` = anonymous `layer`, `Some(name)` = `layer(name)`.
+    pub layer: Option<String>,
+    /// Raw condition inside `supports(...)`, if present.
+    pub supports: Option<String>,
+    /// Evaluated result of `supports(...)` (`true` when `supports` is `None`).
+    pub supports_ok: bool,
+    /// Optional `<media-query-list>` text.
+    pub media: Option<String>,
+}
+
+impl ImportRule {
+    pub fn is_active(&self, vp: MediaViewport) -> bool {
+        self.supports_ok
+            && self
+                .media
+                .as_deref()
+                .is_none_or(|m| matches_media_query(m, vp))
+    }
+
+    pub fn media_items(&self) -> Vec<String> {
+        self.media
+            .as_deref()
+            .map(|m| {
+                crate::values::split_top_level_commas(m)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn css_text(&self) -> String {
+        let escaped = self.url.replace('\\', "\\\\").replace('"', "\\\"");
+        let mut out = format!("@import url(\"{escaped}\")");
+        if let Some(ref l) = self.layer {
+            if l.is_empty() {
+                out.push_str(" layer");
+            } else {
+                out.push_str(&format!(" layer({l})"));
+            }
+        }
+        if let Some(ref sup) = self.supports {
+            out.push_str(&format!(" supports({sup})"));
+        }
+        if let Some(ref m) = self.media {
+            out.push(' ');
+            out.push_str(m);
+        }
+        out.push(';');
+        out
+    }
+
+    /// Parses an `@import ...` rule header (without trailing `;`, comments already stripped).
+    pub fn parse(header: &str) -> Option<Self> {
+        let header = header.trim();
+        if !header
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("@import"))
+        {
+            return None;
+        }
+        let after_kw = header.get(7..)?;
+        if !after_kw.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'')) {
+            return None;
+        }
+        let rest = after_kw.trim_start();
+        let (url, after_url) = if rest.starts_with('"') || rest.starts_with('\'') {
+            let (u, tail) = crate::values::css_string(rest)?;
+            (u, tail)
+        } else if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("url(")) {
+            let close_idx = find_matching_paren(rest, 3)?;
+            let u = crate::style::extract_css_url(&rest[..=close_idx])?;
+            (u, &rest[close_idx + 1..])
+        } else {
+            return None;
+        };
+
+        let mut rem = after_url.trim();
+        let mut layer: Option<String> = None;
+        let mut supports: Option<String> = None;
+        let mut supports_ok = true;
+
+        if rem
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("layer("))
+        {
+            let close_idx = find_matching_paren(rem, 5)?;
+            let inner = rem[6..close_idx].trim();
+            if is_valid_layer_name(inner) {
+                layer = Some(inner.to_owned());
+                rem = rem[close_idx + 1..].trim();
+            }
+            // Note: per CSS Cascade 5 & WPT `layer-import-parsing.html`, an invalid `layer(...)`
+            // token does not invalidate `@import`; it falls through into `<media-query-list>` as
+            // `<general-enclosed>` (which evaluates to `false` as a media query).
+        } else if rem
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("layer"))
+            && rem
+                .as_bytes()
+                .get(5)
+                .is_none_or(|b| b.is_ascii_whitespace())
+        {
+            layer = Some(String::new());
+            rem = rem[5..].trim();
+        }
+
+        if rem
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case("supports("))
+        {
+            let close_idx = find_matching_paren(rem, 8)?;
+            let inner = rem[9..close_idx].trim();
+            supports_ok = crate::validate::eval_import_supports_arg(inner)?;
+            supports = Some(inner.to_owned());
+            rem = rem[close_idx + 1..].trim();
+        }
+
+        let media = (!rem.is_empty()).then(|| rem.to_owned());
+        Some(Self {
+            url,
+            layer,
+            supports,
+            supports_ok,
+            media,
+        })
+    }
+}
+
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < bytes.len() => {
+                i += 2;
+                continue;
+            }
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Validates a CSS Cascade 5 `<layer-name>`: `<ident> [ '.' <ident> ]*` with no whitespace
+/// around `.` and no CSS-wide keywords.
+pub fn is_valid_layer_name(s: &str) -> bool {
+    if s.is_empty() || s.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    s.split('.')
+        .all(|seg| !seg.is_empty() && crate::validate::canonical_custom_ident(seg).is_some())
+}
+
+/// Validates and canonicalizes a single CSS rule string passed to `CSSStyleSheet.insertRule`.
+/// Returns `None` if `raw` is not a syntactically valid single CSS rule (triggering `SyntaxError`).
+pub fn validate_and_canonicalize_inserted_rule(raw: &str) -> Option<String> {
+    let clean = strip_css_comments(raw);
+    let s = clean.trim();
+    if s.is_empty() || !crate::validate::has_balanced_delimiters(s) {
+        return None;
+    }
+
+    // Locate the first top-level `;` or `{` to ensure there is exactly one rule with no trailing tokens.
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut paren_depth = 0i32;
+    let mut first_semi: Option<usize> = None;
+    let mut first_brace: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < bytes.len() => {
+                i += 2;
+                continue;
+            }
+            b'"' | b'\'' => quote = Some(b),
+            b'(' | b'[' => paren_depth += 1,
+            b')' | b']' => paren_depth = (paren_depth - 1).max(0),
+            b';' if paren_depth == 0 => {
+                first_semi = Some(i);
+                break;
+            }
+            b'{' if paren_depth == 0 => {
+                first_brace = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if s.starts_with('@') {
+        let low = s.to_ascii_lowercase();
+        if low.starts_with("@charset") {
+            return None;
+        }
+        if low.starts_with("@import") {
+            let semi = first_semi?;
+            if semi + 1 != s.len() {
+                return None;
+            }
+            let imp = ImportRule::parse(&s[..semi])?;
+            return Some(imp.css_text());
+        }
+        if low.starts_with("@layer")
+            && s.get(6..7)
+                .is_some_and(|c| c == ";" || c == "{" || c.chars().all(char::is_whitespace))
+        {
+            if let Some(semi) = first_semi {
+                if semi + 1 != s.len() {
+                    return None;
+                }
+                let names_raw = s[6..semi].trim();
+                if names_raw.is_empty() || names_raw.ends_with(',') {
+                    return None;
+                }
+                let mut names = Vec::new();
+                for part in names_raw.split(',') {
+                    let n = part.trim();
+                    if !is_valid_layer_name(n) {
+                        return None;
+                    }
+                    names.push(n);
+                }
+                return (!names.is_empty()).then(|| format!("@layer {};", names.join(", ")));
+            }
+            if let Some(open) = first_brace {
+                let (inner, after) = read_balanced_braces(s, open);
+                if after != s.len() {
+                    return None;
+                }
+                let name_raw = s[6..open].trim();
+                if !name_raw.is_empty() && !is_valid_layer_name(name_raw) {
+                    return None;
+                }
+                let prefix = if name_raw.is_empty() {
+                    "@layer".to_owned()
+                } else {
+                    format!("@layer {name_raw}")
+                };
+                if inner.trim().is_empty() {
+                    return Some(format!("{prefix} {{\n}}"));
+                } else {
+                    return Some(format!("{prefix} {{\n  {}\n}}", inner.trim()));
+                }
+            }
+            return None;
+        }
+        if let Some(semi) = first_semi {
+            return (semi + 1 == s.len() && low.starts_with("@namespace"))
+                .then(|| raw.trim().to_owned());
+        }
+        if let Some(open) = first_brace {
+            let (_, after) = read_balanced_braces(s, open);
+            return (after == s.len()).then(|| raw.trim().to_owned());
+        }
+        return None;
+    }
+
+    // Style rule: `<selector-list> { <declarations> }`
+    let open = first_brace?;
+    let (_, after) = read_balanced_braces(s, open);
+    if after != s.len() {
+        return None;
+    }
+    let selector = trim_css_selector(&s[..open]);
+    if selector.is_empty() || parse_selector_list(selector).is_err() {
+        return None;
+    }
+    Some(raw.trim().to_owned())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
     /// Tree in which the author sheet was inserted. None denotes the document.
@@ -119,6 +433,7 @@ pub struct Stylesheet {
     pub owner: Option<(ferrum_html::NodeId, String)>,
     pub rules: Vec<StyleRule>,
     pub imports: Vec<String>,
+    pub import_rules: Vec<ImportRule>,
     pub font_faces: Vec<FontFace>,
     pub keyframes: Vec<crate::motion::Keyframes>,
 }
@@ -350,11 +665,20 @@ fn parse_rules_into(
             let header = src[header_start..i].trim();
             if i < bytes.len() && bytes[i] == b';' {
                 i += 1;
-                if let Some(imp) = extract_import_url(header) {
-                    let cost = imp.len().saturating_add(48);
+                if let Some(mut imp) = ImportRule::parse(header) {
+                    if let Some(enclosing_media) = media {
+                        imp.media = Some(match imp.media {
+                            Some(m) => format!("({enclosing_media}) and ({m})"),
+                            None => enclosing_media.to_owned(),
+                        });
+                    }
+                    let cost = imp.url.len().saturating_add(96);
                     if let Some(rem) = budget.materialized_bytes.checked_sub(cost) {
                         budget.materialized_bytes = rem;
-                        sheet.imports.push(imp);
+                        if imp.supports_ok {
+                            sheet.imports.push(imp.url.clone());
+                        }
+                        sheet.import_rules.push(imp);
                     } else {
                         budget.materialized_bytes = 0;
                     }
@@ -401,7 +725,10 @@ fn parse_rules_into(
                         sheet.keyframes.push(frames);
                     }
                 } else if lower_hdr.starts_with("@layer") {
-                    parse_rules_into(block_inner, media, sheet, depth + 1, budget);
+                    let layer_name = header["@layer".len()..].trim();
+                    if layer_name.is_empty() || is_valid_layer_name(layer_name) {
+                        parse_rules_into(block_inner, media, sheet, depth + 1, budget);
+                    }
                 } else if lower_hdr.starts_with("@scope") {
                     let scope_parent = extract_scope_root(header);
                     if let Some(root_sel) = scope_parent {
@@ -1084,23 +1411,6 @@ fn read_balanced_braces(s: &str, open_idx: usize) -> (&str, usize) {
         i += 1;
     }
     (&s[open_idx + 1..], bytes.len())
-}
-
-fn extract_import_url(header: &str) -> Option<String> {
-    if !header.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("@import")) {
-        return None;
-    }
-    let rest = header.get(7..)?.trim();
-    if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("url(")) {
-        crate::style::extract_css_url(rest)
-    } else if rest.starts_with('"') || rest.starts_with('\'') {
-        let q = rest.chars().next()?;
-        let tail = rest.get(1..)?;
-        let end = tail.find(q)?;
-        Some(tail[..end].to_owned())
-    } else {
-        None
-    }
 }
 
 fn parse_single_declaration(item: &str) -> Option<Declaration> {

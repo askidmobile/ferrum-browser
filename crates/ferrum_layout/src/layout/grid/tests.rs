@@ -419,3 +419,135 @@ fn overlapping_1_to_neg1_img_and_3x3_button_cells_stretch_and_keep_intrinsic_wid
     .expect("center of cell #5 should hit");
     assert_eq!(hit.node, doc.get_element_by_id("c5").unwrap());
 }
+
+#[test]
+fn anonymous_grid_text_items_wrap_non_whitespace_and_ignore_inter_element_whitespace() {
+    let html = r#"
+    <body style="margin:0">
+      <div id="text_grid" style="display:grid;width:200px;font-size:20px;line-height:24px">
+        Hello Grid
+      </div>
+      <div id="ws_grid" style="display:grid;grid-template-columns:50px 50px;width:100px">
+        <div id="a" style="height:30px"></div>
+        <div id="b" style="height:30px"></div>
+      </div>
+    </body>
+    "#;
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut FontSystem::new(),
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    let tg = tree.node_bounds[&doc.get_element_by_id("text_grid").unwrap()];
+    assert!(
+        tg.height >= 20.0,
+        "raw text inside display:grid must wrap into an anonymous grid item with non-zero height, got {}",
+        tg.height
+    );
+    let a = tree.node_bounds[&doc.get_element_by_id("a").unwrap()];
+    let b = tree.node_bounds[&doc.get_element_by_id("b").unwrap()];
+    assert!((a.x - 0.0).abs() < 0.1 && (a.width - 50.0).abs() < 0.1);
+    assert!((b.x - 50.0).abs() < 0.1 && (b.width - 50.0).abs() < 0.1);
+}
+
+#[test]
+fn fit_content_track_enforces_min_content_floor() {
+    let html = r#"
+    <body style="margin:0">
+      <div id="g" style="display:inline-grid;grid-template-columns:fit-content(40px)">
+        <div id="item" style="box-sizing:border-box;padding-left:30px;padding-right:30px">
+          <div style="width:60px;height:20px"></div>
+        </div>
+      </div>
+    </body>
+    "#;
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut FontSystem::new(),
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    let g = tree.node_bounds[&doc.get_element_by_id("g").unwrap()];
+    let item = tree.node_bounds[&doc.get_element_by_id("item").unwrap()];
+    assert!((g.width - 120.0).abs() < 0.5, "expected 120px min-content floor, got {}", g.width);
+    assert!((item.width - 120.0).abs() < 0.5);
+}
+
+#[test]
+fn column_flex_wrap_reverse_baseline_and_viewbox_only_svg_clamping() {
+    let html = r#"
+    <body style="margin:0">
+      <div id="flex" style="display:flex;flex-flow:column wrap-reverse;width:200px;height:200px;align-items:baseline">
+        <div id="b1" style="width:80px;height:60px;font-size:16px">A</div>
+        <div id="b2" style="width:40px;height:60px;font-size:16px">B</div>
+      </div>
+      <div id="svg_flex" style="display:flex;flex-direction:column;align-items:flex-start;width:100px">
+        <img id="vimg" src="vb.svg" style="max-width:100%">
+      </div>
+    </body>
+    "#;
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let mut images = HashMap::new();
+    let svg_res = ferrum_image::decode_image_resource(
+        b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'><rect width='1' height='1' fill='green'/></svg>",
+    )
+    .expect("viewBox-only SVG should decode");
+    assert_eq!(svg_res.has_intrinsic_size(), (false, false));
+    images.insert("vb.svg".to_owned(), svg_res);
+
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut FontSystem::new(),
+        images: &images,
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    let b1 = tree.node_bounds[&doc.get_element_by_id("b1").unwrap()];
+    let b2 = tree.node_bounds[&doc.get_element_by_id("b2").unwrap()];
+    // Under `column wrap-reverse` in a 200px single-line container, the baseline group (max width 80px)
+    // is flush with the cross-start (right) edge: x = 200 - 80 = 120px for left-aligned vertical baselines.
+    assert!((b1.x - 120.0).abs() < 0.5, "b1.x={}", b1.x);
+    assert!((b2.x - 120.0).abs() < 0.5, "b2.x={}", b2.x);
+
+    let vimg = tree.node_bounds[&doc.get_element_by_id("vimg").unwrap()];
+    assert!((vimg.width - 100.0).abs() < 0.5, "vimg.width={}", vimg.width);
+    assert!((vimg.height - 100.0).abs() < 0.5, "vimg.height={}", vimg.height);
+}
