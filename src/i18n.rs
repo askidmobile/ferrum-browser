@@ -709,6 +709,12 @@ define_strings! {
     cache_http_disk,
     /// Template `{max}`, `{count}`: cache meter limit (MiB) and entry count.
     cache_meter_sub,
+    /// Short badge appended when cache limits scale dynamically to host hardware.
+    cache_limit_auto,
+    /// Template `{size}`, `{pct}`: logical uncompressed RAM size and LZ4 savings percent.
+    cache_meter_uncompressed,
+    /// Template `{count}`, `{size}`: background disk-to-RAM preloaded entries and bytes.
+    cache_meter_prefetched,
     cache_section_requests,
     cache_hits,
     cache_revalidations,
@@ -863,6 +869,18 @@ impl Strings {
         let max = max_mib.to_string();
         let count = count.to_string();
         fmt2(self.cache_meter_sub, "{max}", &max, "{count}", &count)
+    }
+
+    /// Formats the uncompressed logical RAM size and compression savings line.
+    pub fn cache_meter_uncompressed_label(&self, size: &str, pct: usize) -> String {
+        let pct = pct.to_string();
+        fmt2(self.cache_meter_uncompressed, "{size}", size, "{pct}", &pct)
+    }
+
+    /// Formats the background disk-to-RAM preload summary line.
+    pub fn cache_meter_prefetched_label(&self, count: u64, size: &str) -> String {
+        let count = count.to_string();
+        fmt2(self.cache_meter_prefetched, "{count}", &count, "{size}", size)
     }
 
     /// Formats the truncated list counter (`"Showing {shown} of {total}"`).
@@ -1097,6 +1115,8 @@ mod tests {
         ("perf_stalled_banner", &["{time}"]),
         ("start_search_in", &["{engine}"]),
         ("cache_meter_sub", &["{max}", "{count}"]),
+        ("cache_meter_uncompressed", &["{size}", "{pct}"]),
+        ("cache_meter_prefetched", &["{count}", "{size}"]),
         ("list_showing_of", &["{shown}", "{total}"]),
         ("tab_loading_host", &["{host}"]),
         ("tab_loading_view_source", &["{url}"]),
