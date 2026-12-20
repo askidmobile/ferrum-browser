@@ -13,6 +13,49 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[test]
+fn inline_imports_at_eof_start_while_an_earlier_stylesheet_is_pending() {
+    let (started, pending) = std::sync::mpsc::channel();
+    let pending = Mutex::new(pending);
+    let server = TestServer::start(move |path, _| {
+        match path {
+            "/" => return http_response("200 OK", "Content-Type: text/html\r\n", r#"
+                <!doctype html>
+                <link rel="stylesheet" href="slow.css">
+                <script>window.parserRan = true;</script>
+                <style>
+                    @import url("spaced.css")
+                </style>
+                <style>@import url("compact.css")</style>
+                <script>
+                    window.addEventListener("load", () => {
+                        const entries = performance.getEntriesByType("resource");
+                        const css = name => entries.find(e => e.name.endsWith("/" + name));
+                        window.overlap = ["spaced.css", "compact.css"].every(name =>
+                            css(name).startTime < css("slow.css").responseEnd);
+                    });
+                </script>
+            "#),
+            "/slow.css" => {
+                let receiver = pending.lock().unwrap();
+                for _ in 0..2 {
+                    if receiver.recv_timeout(Duration::from_secs(2)).is_err() {
+                        break;
+                    }
+                }
+            }
+            "/spaced.css" | "/compact.css" => started.send(()).unwrap(),
+            _ => return http_response("404 Not Found", "", ""),
+        }
+        http_response("200 OK", "Content-Type: text/css\r\n", "body { color: green }")
+    });
+    let mut page = TestPage::open(&format!("{}/", server.base));
+    page.wait_until("window.parserRan && window.overlap", "true", Duration::from_secs(6));
+    for path in ["/slow.css", "/spaced.css", "/compact.css"] {
+        assert_eq!(server.hits(path), 1, "{path}");
+    }
+}
+
 struct TestServer {
     base: String,
     stop: Arc<AtomicBool>,
