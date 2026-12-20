@@ -373,10 +373,14 @@ pub(crate) fn opener_reply_proxy(
     proxy
 }
 
-pub(crate) fn rebind_popup_window_handle(rt: &mut JsRuntime, popup_id: u64) -> ObjId {
+pub(crate) fn rebind_popup_window_handle(
+    rt: &mut JsRuntime,
+    popup_id: u64,
+    realm: u16,
+) -> ObjId {
     let initial_url = ferrum_net::Url::parse("about:blank").expect("about:blank is valid");
     let global = rt.global_obj;
-    make_opened_window_handle(rt, popup_id, initial_url, global, 0)
+    make_opened_window_handle(rt, popup_id, initial_url, global, realm)
 }
 
 fn make_opened_window_handle(
@@ -3285,6 +3289,11 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                                 .then(|| rt.base_url.clone());
                             let window_name = (is_named_iframe && !has_noopener)
                                 .then(|| target.to_owned());
+                            let popup_id = window_name.as_ref().map(|_| {
+                                let id = crate::popup::alloc_popup_id();
+                                rt.popup_realms.insert(id, target_realm);
+                                id
+                            });
                             let sandbox =
                                 crate::realms::inherited_sandbox_for_popup(rt, target_realm);
                             if !host_known_target {
@@ -3294,7 +3303,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                                 url: resolved,
                                 initiator_url,
                                 referrer_policy: ref_pol,
-                                popup_id: None,
+                                popup_id,
                                 window_name,
                                 sandbox,
                                 allow_create: can_create,

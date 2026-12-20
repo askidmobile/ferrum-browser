@@ -1693,6 +1693,13 @@ impl JsRuntime {
         self.popup_realms.contains_key(&popup_id) || self.popup_handles.contains_key(&popup_id)
     }
 
+    /// Registers a named-anchor popup ID against its opening `realm` so replies
+    /// via `window.opener.postMessage` route back to that realm even when no
+    /// script handle was returned up front.
+    pub fn register_anchor_popup(&mut self, popup_id: u64, realm: u16) {
+        self.popup_realms.insert(popup_id, realm);
+    }
+
     /// Returns the effective sandbox flags active on `realm`.
     pub fn realm_effective_popup_sandbox(&self, realm: u16) -> Option<crate::PopupSandbox> {
         crate::realms::effective_popup_sandbox(self, realm)
@@ -1759,19 +1766,26 @@ impl JsRuntime {
                         rt, tab_id, nav_gen, popup_id,
                     ))
                 }
-                crate::PopupSource::Popup(popup_id) => rt
-                    .popup_handles
-                    .get(&popup_id)
-                    .copied()
-                    .filter(|&id| rt.heap.get(id.0).is_some_and(|o| o.alive))
-                    .map_or(JsVal::Null, JsVal::Object),
+                crate::PopupSource::Popup(popup_id) => {
+                    let handle = rt
+                        .popup_handles
+                        .get(&popup_id)
+                        .copied()
+                        .filter(|&id| rt.heap.get(id.0).is_some_and(|o| o.alive))
+                        .unwrap_or_else(|| {
+                            crate::web_apis::rebind_popup_window_handle(rt, popup_id, target_realm)
+                        });
+                    JsVal::Object(handle)
+                }
                 crate::PopupSource::ReboundPopup(popup_id) => {
                     let handle = rt
                         .popup_handles
                         .get(&popup_id)
                         .copied()
                         .filter(|&id| rt.heap.get(id.0).is_some_and(|o| o.alive))
-                        .unwrap_or_else(|| crate::web_apis::rebind_popup_window_handle(rt, popup_id));
+                        .unwrap_or_else(|| {
+                            crate::web_apis::rebind_popup_window_handle(rt, popup_id, 0)
+                        });
                     JsVal::Object(handle)
                 }
             };

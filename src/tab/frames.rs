@@ -4255,13 +4255,19 @@ impl Tab {
                                         let initiator_url =
                                             matches!(js.base_url.scheme.as_str(), "http" | "https")
                                                 .then(|| js.base_url.clone());
+                                        let window_name = (is_named_target && !has_noopener)
+                                            .then(|| target_str.to_owned());
+                                        let popup_id = window_name.as_ref().map(|_| {
+                                            let id = ferrum_js::alloc_popup_id();
+                                            js.register_anchor_popup(id, realm);
+                                            id
+                                        });
                                         tab_action = TabAction::OpenNewTab(ferrum_js::OpenTabRequest {
                                             url: u,
                                             initiator_url,
                                             referrer_policy: eff_rp,
-                                            popup_id: None,
-                                            window_name: (is_named_target && !has_noopener)
-                                                .then(|| target_str.to_owned()),
+                                            popup_id,
+                                            window_name,
                                             sandbox: js.realm_inherited_popup_sandbox(realm),
                                             allow_create: true,
                                             navigate_if_reused: true,

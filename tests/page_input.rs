@@ -6269,3 +6269,108 @@ fn popup_consumes_activation_resolves_live_base_and_avoids_opener_cycle() {
 
     drop(task);
 }
+
+#[test]
+fn blank_popup_initializes_runtime_and_named_link_preserves_opener() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(24, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/host" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="open-blank" style="display:block;width:200px;height:30px"
+                          onclick="window.__b = window.open('about:blank', 'blankWin')">Blank</button>
+                  <a id="cb-link" href="/callback" target="cbWin"
+                     style="display:block;width:200px;height:30px">Callback</a>
+                  <a id="cb-noop" href="/callback" target="cbNoop" rel="noopener"
+                     style="display:block;width:200px;height:30px">Noop</a>
+                  <script>
+                    window.__inbox = [];
+                    window.addEventListener('message', (e) => {
+                      window.__inbox.push(e.data);
+                      if (e.source && e.data === 'oauth-ok') e.source.postMessage('ack-cb', '*');
+                    });
+                  </script>
+                </body>"#,
+            ),
+            "/callback" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><script>
+                  window.__hasOpener = window.opener !== null;
+                  window.__cbInbox = [];
+                  window.addEventListener('message', (e) => { window.__cbInbox.push(e.data); });
+                  if (window.opener) window.opener.postMessage('oauth-ok', '*');
+                </script>Callback</body>"#,
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/host"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. `window.open('about:blank', 'blankWin')` from HTTP page initializes a live blank document & JS runtime.
+    click_at(&mut p, 50.0, 15.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.to_string(), "about:blank");
+    assert_eq!(p.eval("window.name"), "blankWin");
+    assert_eq!(p.eval("String(window.opener !== null && !window.opener.closed)"), "true");
+    p.eval("window.opener.postMessage('from-blank', '*');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("window.__inbox.join(',')"), "from-blank");
+
+    // 2. `<a href="/callback" target="cbWin">` (without noopener) preserves real `window.opener`
+    // and supports bidirectional postMessage via `window.opener` + `event.source`.
+    click_at(&mut p, 50.0, 45.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.path, "/callback");
+    assert_eq!(p.eval("String(window.__hasOpener)"), "true");
+    assert_eq!(p.eval("window.__cbInbox.join(',')"), "ack-cb");
+    p.app.active_tab = 0;
+    assert_eq!(p.eval("window.__inbox.join(',')"), "from-blank,oauth-ok");
+
+    // 3. `<a href="/callback" target="cbNoop" rel="noopener">` still keeps `window.opener === null`.
+    click_at(&mut p, 50.0, 75.0);
+    assert_eq!(p.app.tabs.len(), 4);
+    assert_eq!(p.eval("String(window.__hasOpener)"), "false");
+
+    drop(task);
+}

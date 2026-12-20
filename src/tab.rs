@@ -1273,7 +1273,7 @@ impl Tab {
     }
 
     fn build_anchor_open_request(
-        &self,
+        &mut self,
         link_node: Option<NodeId>,
         target_url: Url,
         window_name: Option<String>,
@@ -1303,12 +1303,20 @@ impl Tab {
                 }
             })
             .or(Some(self.http.referrer_policy));
+        let eff_window_name = (!has_noopener).then_some(window_name).flatten();
+        let popup_id = eff_window_name.as_ref().map(|_| {
+            let id = ferrum_js::alloc_popup_id();
+            if let Some(js) = &mut self.js {
+                js.register_anchor_popup(id, 0);
+            }
+            id
+        });
         ferrum_js::OpenTabRequest {
             url: target_url,
             initiator_url,
             referrer_policy,
-            popup_id: None,
-            window_name: (!has_noopener).then_some(window_name).flatten(),
+            popup_id,
+            window_name: eff_window_name,
             sandbox: self
                 .popup_sandbox
                 .and_then(ferrum_js::PopupSandbox::inherited_for_popup),
@@ -2035,7 +2043,14 @@ impl Tab {
         let url = req.url.clone();
 
         // `javascript:...` URL execution (blocked if CSP forbids inline scripts)
-        if req.initiator_url.as_ref().is_some_and(|from| !from.allows_navigation_to(&url)) {
+        let is_about_blank =
+            url.scheme == "about" && url.opaque.as_deref() == Some("blank");
+        if !is_about_blank
+            && req
+                .initiator_url
+                .as_ref()
+                .is_some_and(|from| !from.allows_navigation_to(&url))
+        {
             return;
         }
         if url.scheme == "javascript" {

@@ -15,7 +15,7 @@ static NEXT_POPUP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Allocates a non-zero monotonic popup identifier unique within this process
 /// across document reloads and navigations.
-pub(crate) fn alloc_popup_id() -> u64 {
+pub fn alloc_popup_id() -> u64 {
     loop {
         let id = NEXT_POPUP_ID.fetch_add(1, Ordering::Relaxed);
         if id != 0 {
