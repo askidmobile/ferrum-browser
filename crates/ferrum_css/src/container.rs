@@ -426,11 +426,13 @@ impl Condition {
         }
     }
 }
+#[derive(Clone)]
 struct Ancestor {
     style: ComputedStyle,
     size: Option<(f32, f32)>,
     units: (f32, f32),
 }
+#[derive(Clone)]
 pub(crate) struct Context<'a> {
     path: Vec<Ancestor>,
     sizes: &'a Sizes,
@@ -446,6 +448,9 @@ impl<'a> Context<'a> {
     }
     pub fn truncate(&mut self, depth: usize) {
         self.path.truncate(depth)
+    }
+    pub fn parent_style(&self) -> Option<&ComputedStyle> {
+        self.path.last().map(|a| &a.style)
     }
     pub fn units(&self) -> (f32, f32) {
         self.path

@@ -45,20 +45,25 @@ pub(crate) fn tokenize_with_script_offsets(
         // Handle `<script>`, `<style>`, `<textarea>`, `<title>` raw text mode
         if let Some(raw_tag) = &raw_text_end_tag {
             let start = i;
-            let mut close_pos = None;
-            while i < bytes.len() {
-                if bytes[i] == b'<' && i + 2 + raw_tag.len() <= bytes.len() && bytes[i + 1] == b'/' {
-                    let cand = &bytes[i + 2..i + 2 + raw_tag.len()];
-                    if cand.eq_ignore_ascii_case(raw_tag.as_bytes()) {
-                        let after = bytes.get(i + 2 + raw_tag.len()).copied().unwrap_or(b'>');
-                        if after == b'>' || after == b'/' || after.is_ascii_whitespace() {
-                            close_pos = Some(i);
-                            break;
-                        }
+            // Skip whole runs of script/style text with the standard
+            // library's byte search. Only '<' can start a matching end tag.
+            let close_pos = loop {
+                let Some(offset) = input[i..].find('<') else {
+                    i = bytes.len();
+                    break None;
+                };
+                i += offset;
+                let end = i + 2 + raw_tag.len();
+                if end <= bytes.len() && bytes[i + 1] == b'/'
+                    && bytes[i + 2..end].eq_ignore_ascii_case(raw_tag.as_bytes())
+                {
+                    let after = bytes.get(end).copied().unwrap_or(b'>');
+                    if after == b'>' || after == b'/' || after.is_ascii_whitespace() {
+                        break Some(i);
                     }
                 }
                 i += 1;
-            }
+            };
             let text_end = close_pos.unwrap_or(bytes.len());
             if text_end > start {
                 let raw_slice = &input[start..text_end];
@@ -302,6 +307,18 @@ pub(crate) fn tokenize_with_script_offsets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_text_search_preserves_utf8_script_offsets_and_false_end_tags() {
+        let input = "ю<script>π<η</scripture><</sCrIpT ><textarea>&amp;≤</textarea><script>終<";
+        let mut offsets = Vec::new();
+        let tokens = tokenize_with_script_offsets(input, |token, byte| offsets.push((token, byte)));
+        assert_eq!(offsets, [(1, input.find('π').unwrap()), (7, input.find('終').unwrap())]);
+        assert_eq!(tokens[2], HtmlToken::Text("π<η</scripture><".into()));
+        assert_eq!(tokens[3], HtmlToken::EndTag("script".into()));
+        assert_eq!(tokens[5], HtmlToken::Text("&≤".into()));
+        assert_eq!(tokens[8], HtmlToken::Text("終<".into()));
+    }
 
     #[test]
     fn bogus_comments_emit_comment_tokens_per_html5() {

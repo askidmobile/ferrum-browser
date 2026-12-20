@@ -981,6 +981,7 @@ pub(super) struct Elements {
     entries: HashMap<NodeId, Entry>,
     dom_generation: u64,
     dom_unchanged: bool,
+    pub(super) invalid_count: usize,
 }
 
 fn is_empty_element(doc: &Document, node: NodeId) -> bool {
@@ -1295,7 +1296,8 @@ impl Elements {
         // Top-down propagation handles inheritance, ancestor selectors and
         // subsequent siblings. Evaluate :has() again only at possible anchors
         // affected by a descendant or (for + / ~) a following sibling.
-        let update = |item: &mut Entry, id: NodeId, inherited: bool| {
+        let mut invalid_count = 0;
+        let mut update = |item: &mut Entry, id: NodeId, inherited: bool| {
             let mut propagated = inherited || item.own_changed;
             if !relational.is_empty() && (propagated || item.subtree_changed || item.later_changed) {
                 let next = Relation::evaluate(relational, doc, id, interaction);
@@ -1305,6 +1307,7 @@ impl Elements {
             // Shadow hosts and slotted children always recompute fresh without
             // unnecessarily invalidating following light-DOM siblings.
             item.invalid = propagated || item.never_reuse;
+            invalid_count += usize::from(item.invalid);
             propagated
         };
         update(self.entries.get_mut(&root).unwrap(), root, false);
@@ -1337,9 +1340,11 @@ impl Elements {
         // invalidating `cid`'s following siblings.
         for &cid in dirty_containers {
             if let Some(entry) = self.entries.get_mut(&cid) {
+                invalid_count += usize::from(!entry.invalid);
                 entry.invalid = true;
             }
         }
+        self.invalid_count = invalid_count;
         true
     }
 }
