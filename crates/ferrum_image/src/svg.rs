@@ -169,10 +169,18 @@ pub fn decode_svg(bytes: &[u8]) -> Result<RgbaImage, String> {
     decode_svg_sized(bytes, None, None, [20, 22, 28, 255])
 }
 
-/// Inspects the root `<svg>` element to determine whether it declares definite
-/// non-percentage `width` and `height` attributes (as opposed to a `viewBox`-only
-/// SVG that defines only an intrinsic aspect ratio per SVG 2 §7.12 / CSS Images 3 §5.2).
+pub fn decode_svg_with_intrinsic(bytes: &[u8]) -> Result<(RgbaImage, (bool, bool)), String> {
+    scene::decode_with_intrinsic(bytes)
+}
+
+/// Inspects the root `<svg>` element (including cascaded `<style>` rules and inline `style=""`
+/// declarations) to determine whether it declares definite non-percentage `width` and `height`
+/// dimensions (as opposed to a `viewBox`-only SVG that defines only an intrinsic aspect ratio
+/// per SVG 2 §7.12 / CSS Images 3 §5.2).
 pub fn svg_has_intrinsic_dimensions(bytes: &[u8]) -> (bool, bool) {
+    if let Some(flags) = scene::root_intrinsic_dimensions(bytes) {
+        return flags;
+    }
     let prefix_len = bytes.len().min(8192);
     let text = match std::str::from_utf8(&bytes[..prefix_len]) {
         Ok(s) => s,

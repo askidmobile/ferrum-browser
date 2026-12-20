@@ -152,7 +152,15 @@ pub(super) fn arrange(
                 let avail_c = (cw - pb_m).max(0.);
                 let specified = cst.width.resolve(cw).map(outer).or_else(|| {
                     (cst.width.is_auto() && cst.width_intrinsic.is_intrinsic()).then(|| {
-                        resolve_intrinsic_content_width(ctx, id, &cst, cst.width_intrinsic, avail_c, false)
+                        resolve_intrinsic_content_width(
+                            ctx,
+                            id,
+                            &cst,
+                            "width",
+                            cst.width_intrinsic,
+                            avail_c,
+                            false,
+                        )
                             + pb_m
                     })
                 });
@@ -193,6 +201,7 @@ pub(super) fn arrange(
                                 ctx,
                                 id,
                                 &cst,
+                                "max-width",
                                 cst.max_width_intrinsic,
                                 avail_c,
                                 true,
@@ -207,6 +216,7 @@ pub(super) fn arrange(
                         ctx,
                         id,
                         &cst,
+                        "min-width",
                         cst.min_width_intrinsic,
                         avail_c,
                         true,

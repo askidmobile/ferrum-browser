@@ -332,7 +332,13 @@ impl FontSystem {
         if run.size <= 0.1 || !run.size.is_finite() || text.is_empty() {
             return 0.;
         }
-        if !run.visual && arabic::needs_bidi_or_shaping(text, run.rtl) {
+        if run.visual {
+            if arabic::needs_arabic_shaping(text) {
+                self.walk_bidi(text, run, key, output)
+            } else {
+                self.walk_ltr(text, run, key, output)
+            }
+        } else if arabic::needs_bidi_or_shaping(text, run.rtl) {
             self.walk_bidi(text, run, key, output)
         } else {
             self.walk_ltr(text, run, key, output)
@@ -479,7 +485,11 @@ impl FontSystem {
         key: StyleKey,
         mut output: impl FnMut(&mut GlyphStore, Placement),
     ) -> f32 {
-        let visual = arabic::shape_and_reorder(text, run.rtl);
+        let visual = if run.visual {
+            arabic::shape_visual_without_reorder(text)
+        } else {
+            arabic::shape_and_reorder(text, run.rtl)
+        };
         let mut pen = 0.;
         let mut emit = |store: &mut GlyphStore, c: Cluster| {
             let advance = c.advance + c.offset.advance * c.scale;

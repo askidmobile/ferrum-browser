@@ -557,6 +557,30 @@ fn column_flex_wrap_reverse_baseline_and_viewbox_only_svg_clamping() {
     )
     .expect("zero viewBox SVG decodes to default size");
     assert_eq!(zero_vb.has_intrinsic_size(), (true, true));
+
+    // External SVG with root CSS width/height (inline `style` or `<style>`) supplies definite intrinsic dimensions.
+    let css_styled_svg = ferrum_image::decode_image_resource(
+        b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' style='width:24px;height:24px'><rect width='24' height='24'/></svg>",
+    )
+    .expect("CSS-sized SVG decodes");
+    assert_eq!(css_styled_svg.has_intrinsic_size(), (true, true));
+
+    // `is_paint_only_change` must detect changes in `sizing_fns` arguments (`fit-content(50px)` -> `fit-content(200px)`).
+    let d_hover = parse_html("<div id='h'>text</div>");
+    let s1 = compute_styles(
+        &d_hover,
+        &[parse_stylesheet("#h { width: fit-content(50px); }")],
+        MediaViewport { width: 800., height: 600., ..Default::default() },
+        &InteractionState::default(),
+    );
+    let s2 = compute_styles(
+        &d_hover,
+        &[parse_stylesheet("#h { width: fit-content(200px); }")],
+        MediaViewport { width: 800., height: 600., ..Default::default() },
+        &InteractionState::default(),
+    );
+    let hid = d_hover.get_element_by_id("h").unwrap();
+    assert!(!crate::is_paint_only_change(&s1[&hid], &s2[&hid]));
 }
 
 #[test]
@@ -565,6 +589,8 @@ fn bidi_override_renders_visual_order_without_double_reordering_punctuation_or_r
     <body style="margin:0">
       <bdo id="r" dir="rtl">(abc!)</bdo>
       <bdo id="l" dir="ltr">אבג</bdo>
+      <bdo id="ar_rtl" dir="rtl">سلام</bdo>
+      <bdo id="ar_ltr" dir="ltr">سلام</bdo>
     </body>
     "#;
     let doc = parse_html(html);
@@ -599,8 +625,14 @@ fn bidi_override_renders_visual_order_without_double_reordering_punctuation_or_r
     collect_runs(&tree.root, &mut runs);
     assert!(runs.iter().any(|(t, s)| *t == "(!cba)" && s.unicode_bidi.is_override()));
     assert!(runs.iter().any(|(t, s)| *t == "אבג" && s.unicode_bidi.is_override()));
+    // RTL override on Arabic `"سلام"` must preserve contextual joining + Lam-Alef (`\u{FEFC}`) in visual order.
+    assert!(
+        runs.iter().any(|(t, s)| t.contains('\u{FEFC}') && s.direction_rtl && s.unicode_bidi.is_override()),
+        "expected joined Lam-Alef in RTL bidi-override Arabic run: {:?}",
+        runs.iter().map(|(t, _)| *t).collect::<Vec<_>>()
+    );
     // Verify `styled_positions` walks left-to-right monotonically on `unicode-bidi: bidi-override`
-    // without triggering UAX #9 reversal a second time on RTL codepoints or punctuation.
+    // (including LTR override on logical Arabic `"سلام"`).
     for (t, s) in runs {
         let pos = fonts.styled_positions(t, s, 1.0);
         for pair in pos.windows(2) {

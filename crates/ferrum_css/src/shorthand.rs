@@ -911,6 +911,37 @@ pub fn serialize_shorthand(prop: &str, decls: &[Declaration]) -> Option<(String,
     Some((serialized, imp))
 }
 
+fn mapping_group(prop: &str) -> Option<u8> {
+    match prop {
+        "margin-top"
+        | "margin-right"
+        | "margin-bottom"
+        | "margin-left"
+        | "margin-block-start"
+        | "margin-block-end"
+        | "margin-inline-start"
+        | "margin-inline-end" => Some(1),
+        "padding-top"
+        | "padding-right"
+        | "padding-bottom"
+        | "padding-left"
+        | "padding-block-start"
+        | "padding-block-end"
+        | "padding-inline-start"
+        | "padding-inline-end" => Some(2),
+        "top"
+        | "right"
+        | "bottom"
+        | "left"
+        | "inset-block-start"
+        | "inset-block-end"
+        | "inset-inline-start"
+        | "inset-inline-end" => Some(3),
+        "max-width" | "max-height" | "max-inline-size" | "max-block-size" => Some(4),
+        _ => None,
+    }
+}
+
 fn serialize_list(decls: &[Declaration], keep_partial_pending: bool) -> String {
     let mut consumed = vec![false; decls.len()];
     let mut out = Vec::with_capacity(decls.len());
@@ -953,11 +984,15 @@ fn serialize_list(decls: &[Declaration], keep_partial_pending: bool) -> String {
             }
             let lo = *indices.iter().min().unwrap_or(&i);
             let hi = *indices.iter().max().unwrap_or(&i);
-            // Collapsing must not move a longhand across an `all` reset or a pending shorthand.
-            if decls[lo..=hi]
-                .iter()
-                .any(|x| x.property == "all" || pending_longhands(x).is_some())
-            {
+            let sh_group = mapping_group(longhands[0]);
+            // Collapsing must not move a longhand across an `all` reset, a pending shorthand,
+            // or an intervening logical/physical property from the same resolution group.
+            if decls[lo..=hi].iter().enumerate().any(|(off, x)| {
+                !indices.contains(&(lo + off))
+                    && (x.property == "all"
+                        || pending_longhands(x).is_some()
+                        || (sh_group.is_some() && mapping_group(&x.property) == sh_group))
+            }) {
                 continue;
             }
             let group: Vec<Declaration> = indices.iter().map(|&k| decls[k].clone()).collect();

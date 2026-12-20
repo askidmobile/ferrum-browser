@@ -518,6 +518,7 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         && old.letter_spacing == new.letter_spacing
         && old.text_align == new.text_align
         && old.direction_rtl == new.direction_rtl
+        && old.unicode_bidi == new.unicode_bidi
         && old.text_transform == new.text_transform
         && old.white_space == new.white_space
         && old.container_type == new.container_type
@@ -568,6 +569,10 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         && old.min_width_intrinsic == new.min_width_intrinsic
         && old.max_width_intrinsic == new.max_width_intrinsic
         && old.height_intrinsic == new.height_intrinsic
+        && old.min_height_intrinsic == new.min_height_intrinsic
+        && old.max_height_intrinsic == new.max_height_intrinsic
+        && old.flex_basis_intrinsic == new.flex_basis_intrinsic
+        && old.sizing_fns == new.sizing_fns
         && old.clip_rect == new.clip_rect
         && old.clip_inset == new.clip_inset
         && old.clip_path == new.clip_path
@@ -3526,6 +3531,7 @@ fn resolve_intrinsic_content_width(
     ctx: &mut LayoutSession<'_, '_>,
     id: NodeId,
     style: &ComputedStyle,
+    prop_name: &str,
     kind: IntrinsicSize,
     avail_content: f32,
     ignore_self_width: bool,
@@ -3533,7 +3539,7 @@ fn resolve_intrinsic_content_width(
     match kind {
         IntrinsicSize::None | IntrinsicSize::Stretch => avail_content.max(0.0),
         IntrinsicSize::StretchFn => style
-            .get_sizing_fn("width")
+            .get_sizing_fn(prop_name)
             .and_then(|l| l.resolve(avail_content.max(0.0)))
             .unwrap_or(avail_content)
             .max(0.0),
@@ -3550,7 +3556,7 @@ fn resolve_intrinsic_content_width(
         }
         IntrinsicSize::FitContentFn => {
             let arg = style
-                .get_sizing_fn("width")
+                .get_sizing_fn(prop_name)
                 .and_then(|l| l.resolve(avail_content.max(0.0)))
                 .unwrap_or(avail_content)
                 .max(0.0);
@@ -3702,6 +3708,7 @@ fn layout_normal_flow(
                     ctx,
                     id,
                     &ln.style,
+                    "width",
                     ln.style.width_intrinsic,
                     avail_content,
                     false,
@@ -3716,6 +3723,7 @@ fn layout_normal_flow(
                     ctx,
                     id,
                     &ln.style,
+                    "min-width",
                     ln.style.min_width_intrinsic,
                     avail_content,
                     true,
@@ -3732,6 +3740,7 @@ fn layout_normal_flow(
                     ctx,
                     id,
                     &ln.style,
+                    "max-width",
                     ln.style.max_width_intrinsic,
                     avail_content,
                     true,
@@ -6189,6 +6198,8 @@ pub(super) fn min_content_text_width(
 }
 
 fn reverse_rtl_override_clusters(s: &str) -> String {
+    let shaped = ferrum_render::text::shape_arabic_logical_str(s);
+    let s = shaped.as_str();
     let mirror = |ch: char| -> char {
         match ch {
             '(' => ')',
