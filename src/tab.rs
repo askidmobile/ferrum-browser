@@ -1015,6 +1015,10 @@ pub struct Tab {
     pub(crate) window_name: Option<String>,
     /// Last `window.name` synchronized back to opener/alias `named_popups` tables.
     pub(crate) last_reported_window_name: Option<String>,
+    /// Live host-managed named windows reachable in this tab's browsing-context group.
+    pub(crate) host_named_windows: Vec<String>,
+    /// Last `host_named_windows` snapshot sent to this tab / worker.
+    pub(crate) last_synced_host_names: Vec<String>,
     /// Inherited sandbox restrictions active on this tab or host-managed iframe.
     pub(crate) popup_sandbox: Option<ferrum_js::PopupSandbox>,
     pending_open_tabs: VecDeque<(ferrum_js::OpenTabRequest, bool)>,
@@ -1244,6 +1248,8 @@ impl Tab {
             named_opener: None,
             window_name: None,
             last_reported_window_name: None,
+            host_named_windows: Vec::new(),
+            last_synced_host_names: Vec::new(),
             popup_sandbox: None,
             pending_open_tabs: VecDeque::new(),
             pending_popup_ops: VecDeque::new(),
@@ -1301,6 +1307,8 @@ impl Tab {
             sandbox: self
                 .popup_sandbox
                 .and_then(ferrum_js::PopupSandbox::inherited_for_popup),
+            allow_create: true,
+            navigate_if_reused: true,
         }
     }
 
@@ -1327,18 +1335,22 @@ impl Tab {
                 self.pending_popup_ops.push_back(op);
             }
         }
-        if allows_popup {
-            for mut req in raw_opens {
-                if !self.is_allowed_open_target(&req.url) {
+        for mut req in raw_opens {
+            if !allows_popup {
+                if req.window_name.is_none() {
                     continue;
                 }
-                req.referrer_policy.get_or_insert(doc_ref_pol);
-                if let Some(sb) = inherited_sb {
-                    req.sandbox = Some(req.sandbox.map_or(sb, |inner| sb.intersect(inner)));
-                }
-                if self.pending_open_tabs.len() < 8 {
-                    self.pending_open_tabs.push_back((req, focus_new_tabs));
-                }
+                req.allow_create = false;
+            }
+            if !self.is_allowed_open_target(&req.url) {
+                continue;
+            }
+            req.referrer_policy.get_or_insert(doc_ref_pol);
+            if let Some(sb) = inherited_sb {
+                req.sandbox = Some(req.sandbox.map_or(sb, |inner| sb.intersect(inner)));
+            }
+            if self.pending_open_tabs.len() < 8 {
+                self.pending_open_tabs.push_back((req, focus_new_tabs));
             }
         }
     }
@@ -1432,6 +1444,27 @@ impl Tab {
         if self.nav_generation == expected_nav_gen {
             self.mark_popup_renamed_recursive(popup_id, new_name);
         }
+    }
+
+    fn set_host_named_windows_recursive(&mut self, names: &[String]) {
+        self.host_named_windows.clear();
+        self.host_named_windows.extend(names.iter().cloned());
+        if let Some(js) = &mut self.js {
+            js.set_host_named_windows(names);
+        }
+        for child in self.frames.child_tabs_mut() {
+            if !child.frames.is_visual_mirror {
+                child.set_host_named_windows_recursive(names);
+            }
+        }
+    }
+
+    pub(crate) fn notify_host_named_windows(&mut self, names: Vec<String>) {
+        if let Some(worker) = &self.worker {
+            worker.post(worker::Command::SyncNamedWindows(names));
+            return;
+        }
+        self.set_host_named_windows_recursive(&names);
     }
 
     pub(crate) fn notify_opener_closed(
@@ -3386,6 +3419,9 @@ impl Tab {
         let mut rt = JsRuntime::new_document(doc, final_url.clone(), self.http.clone(),
             self.cross_origin_isolated && self.frames.context.is_none());
         rt.popup_sandbox = self.popup_sandbox;
+        if !self.host_named_windows.is_empty() {
+            rt.set_host_named_windows(&self.host_named_windows);
+        }
         if self.frames.context.is_none() {
             if let Some(sb) = self.popup_sandbox {
                 if !sb.allow_forms {

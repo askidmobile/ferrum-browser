@@ -382,6 +382,13 @@ pub(crate) fn opener_reply_proxy(
     proxy
 }
 
+pub(crate) fn rebind_popup_window_handle(rt: &mut JsRuntime, popup_id: u64) -> ObjId {
+    let base_url = rt.base_url.clone();
+    let initial_url = ferrum_net::Url::parse("about:blank").expect("about:blank is valid");
+    let global = rt.global_obj;
+    make_opened_window_handle(rt, popup_id, base_url, initial_url, global, 0)
+}
+
 fn make_opened_window_handle(
     rt: &mut JsRuntime,
     popup_id: u64,
@@ -767,14 +774,19 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
         });
     }
 
-    // `_blank` or unmatched named auxiliary browsing context: opens a new tab
-    // subject to sandbox `allow-popups` and transient user activation.
-    if !crate::realms::sandbox_allows_popup(rt, caller_realm) {
+    // Host-known sibling/group named targets can be reused without requiring
+    // fresh transient user activation; creating a brand-new context still
+    // requires sandbox `allow-popups` and transient user activation.
+    let host_known_target = !target.eq_ignore_ascii_case("_blank")
+        && !noopener
+        && rt.host_named_windows.contains(target);
+    if !host_known_target && !crate::realms::sandbox_allows_popup(rt, caller_realm) {
         return Ok(JsVal::Null);
     }
-    if !user_activation {
+    if !user_activation && !host_known_target {
         return Ok(JsVal::Null);
     }
+    let navigate_if_reused = !trimmed.is_empty();
     let resolved = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
         ferrum_net::Url::parse("about:blank").expect("about:blank is valid")
     } else if trimmed
@@ -812,6 +824,8 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
         popup_id,
         window_name,
         sandbox,
+        allow_create: user_activation && crate::realms::sandbox_allows_popup(rt, caller_realm),
+        navigate_if_reused,
     });
     match popup_id {
         None => Ok(JsVal::Null),
@@ -3265,8 +3279,13 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 } else {
                     let opens_new_tab = target.eq_ignore_ascii_case("_blank") || is_named_iframe;
                     if opens_new_tab {
-                        if crate::realms::sandbox_allows_popup(rt, target_realm)
-                            && rt.fullscreen.transient()
+                        let host_known_target = is_named_iframe
+                            && !has_noopener
+                            && (rt.named_popups.contains_key(target)
+                                || rt.host_named_windows.contains(target));
+                        let can_create = rt.fullscreen.transient()
+                            && crate::realms::sandbox_allows_popup(rt, target_realm);
+                        if (can_create || host_known_target)
                             && let Ok(resolved) = node_base.join(url.trim())
                             && matches!(resolved.scheme.as_str(), "http" | "https")
                             && rt.base_url.allows_navigation_to(&resolved)
@@ -3285,6 +3304,8 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                                 popup_id: None,
                                 window_name,
                                 sandbox,
+                                allow_create: can_create,
+                                navigate_if_reused: true,
                             });
                         }
                     } else if target_realm == 0 {

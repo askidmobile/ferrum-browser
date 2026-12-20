@@ -286,7 +286,10 @@ impl Permissions {
             }
             if let Some(sb) = broker_sandbox {
                 if !sb.allow_popups {
-                    return false;
+                    if req.window_name.is_none() {
+                        return false;
+                    }
+                    req.allow_create = false;
                 }
                 if let Some(inherited) = sb.inherited_for_popup() {
                     req.sandbox = Some(

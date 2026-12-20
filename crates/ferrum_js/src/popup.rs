@@ -102,6 +102,12 @@ pub struct OpenTabRequest {
     /// Inherited sandbox restrictions when opened from a sandboxed context without
     /// `allow-popups-to-escape-sandbox`.
     pub sandbox: Option<PopupSandbox>,
+    /// Whether the host may create a new tab when no live named target matches.
+    /// `false` for non-activated lookups that may only reuse an existing named window.
+    pub allow_create: bool,
+    /// Whether reusing an existing named tab should navigate it to `url`.
+    /// `false` for `window.open('', 'name')` which preserves the target's document.
+    pub navigate_if_reused: bool,
 }
 
 impl OpenTabRequest {
@@ -114,6 +120,8 @@ impl OpenTabRequest {
             popup_id: None,
             window_name: None,
             sandbox: None,
+            allow_create: true,
+            navigate_if_reused: true,
         }
     }
 
@@ -132,7 +140,9 @@ wire_fields!(OpenTabRequest {
     referrer_policy,
     popup_id,
     window_name,
-    sandbox
+    sandbox,
+    allow_create,
+    navigate_if_reused
 });
 
 /// Sender browsing-context identity carried with a host-routed popup `MessageEvent`.
@@ -142,11 +152,15 @@ pub enum PopupSource {
     Opener(u32, u64, u64),
     /// Reply originated from the popup tab associated with `popup_id` in this document.
     Popup(u64),
+    /// Reply from an opened popup delivered to a replacement document after the
+    /// opener tab navigated; rebinds a handle for `popup_id` in the top-level realm.
+    ReboundPopup(u64),
 }
 
 wire_enum!(PopupSource {
     0 => Opener(tab_id, nav_gen, popup_id),
     1 => Popup(popup_id),
+    2 => ReboundPopup(popup_id),
 });
 
 /// Host-routed control operation issued against an opened popup window handle.

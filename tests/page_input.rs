@@ -5984,3 +5984,173 @@ fn sibling_popup_alias_handle_and_script_open_after_window_name_change() {
 
     drop(task);
 }
+
+#[test]
+fn non_activated_sibling_lookup_preserves_empty_url_doc_and_opener_messaging_survives_reload() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(24, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/host" | "/host-reloaded" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="open-a" style="display:block;width:200px;height:30px"
+                          onclick="window.__wa = window.open('/sib-a', 'sibA')">A</button>
+                  <button id="open-b" style="display:block;width:200px;height:30px"
+                          onclick="window.__wb = window.open('/sib-b', 'sibB')">B</button>
+                  <script>
+                    window.__hostInbox = [];
+                    window.__lastSource = null;
+                    window.addEventListener('message', (e) => {
+                      window.__hostInbox.push(e.origin + '|' + e.data);
+                      window.__lastSource = e.source;
+                    });
+                  </script>
+                </body>"#,
+            ),
+            "/sib-a" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><script>
+                  window.__aInbox = [];
+                  window.addEventListener('message', (e) => { window.__aInbox.push(e.data); });
+                </script>SibA</body>"#,
+            ),
+            "/sib-b" | "/sib-b-next" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!(
+                    r#"<!doctype html><body><script>
+                      window.__marker = 'alive:{path}';
+                      window.__bInbox = [];
+                      window.addEventListener('message', (e) => {{ window.__bInbox.push(e.data); }});
+                    </script>{path}</body>"#
+                ),
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/host"));
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..10 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // Host opens sibling popups `sibA` (tab 1) and `sibB` (tab 2).
+    click_at(&mut p, 50.0, 15.0);
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 45.0);
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.path, "/sib-b");
+
+    // 1. Without transient user activation, `sibA` calls `window.open('', 'sibB')`:
+    // must return a live handle and PRESERVE `sibB`'s existing document (not navigate to about:blank!).
+    p.app.active_tab = 1;
+    assert_eq!(
+        p.eval("window.__hB = window.open('', 'sibB'); String(window.__hB !== null && !window.__hB.closed)"),
+        "true"
+    );
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.path, "/sib-b", "empty URL lookup must preserve sibB's document");
+    p.app.active_tab = 2;
+    assert_eq!(p.eval("window.__marker"), "alive:/sib-b");
+
+    // Non-activated handle controls `sibB` (postMessage + navigate without creating a new tab).
+    p.app.active_tab = 1;
+    p.eval("window.__hB.postMessage('ping-sib', '*');");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 2;
+    assert_eq!(p.eval("window.__bInbox.join(',')"), "ping-sib");
+
+    // Non-activated `window.open('/sib-b-next', 'sibB')` navigates existing `sibB`.
+    p.app.active_tab = 1;
+    p.eval("window.open('/sib-b-next', 'sibB');");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 3);
+    assert_eq!(p.app.tabs[2].url.path, "/sib-b-next");
+
+    // Non-activated `window.open('/sib-b-next', 'nonexistent')` must still be blocked by popup blocker.
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("String(window.open('/sib-b-next', 'nonexistent'))"), "null");
+    for _ in 0..4 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 3);
+
+    // 2. Opener navigates to a replacement same-origin document (`/host-reloaded`);
+    // `sibA`'s `window.opener.postMessage` must still reach the replacement document
+    // (honoring targetOrigin), and `event.source` on the reloaded opener can reply back!
+    p.app.active_tab = 0;
+    p.eval("location.href = '/host-reloaded';");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs[0].url.path, "/host-reloaded");
+
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("String(window.opener.closed)"), "false");
+    p.eval(&format!(
+        "window.opener.postMessage('wrong-origin', 'https://other.invalid'); window.opener.postMessage('after-reload', '{base}');"
+    ));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 0;
+    assert_eq!(
+        p.eval("window.__hostInbox.join(',')"),
+        format!("{base}|after-reload"),
+        "reloaded opener must receive postMessage with targetOrigin validation"
+    );
+    p.eval("window.__lastSource.postMessage('back-from-reloaded', '*');");
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.__aInbox.join(',')"), "back-from-reloaded");
+
+    drop(task);
+}

@@ -523,6 +523,23 @@ impl BrowserApp {
         self.open_new_tab_request(ferrum_js::OpenTabRequest::bare(url), switch_to, None);
     }
 
+    fn browsing_group_root(&self, mut tab_id: u32) -> u32 {
+        for _ in 0..16 {
+            let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+                break;
+            };
+            let parent = tab
+                .opener
+                .map(|(oid, _, _)| oid)
+                .or_else(|| tab.named_opener.map(|(oid, _)| oid));
+            match parent {
+                Some(pid) if pid != tab_id => tab_id = pid,
+                _ => break,
+            }
+        }
+        tab_id
+    }
+
     pub fn open_new_tab_request(
         &mut self,
         request: ferrum_js::OpenTabRequest,
@@ -533,22 +550,12 @@ impl BrowserApp {
             && !target_name.is_empty()
             && let Some(opener_key) = opener
         {
-            let opener_parent = self
-                .tabs
-                .iter()
-                .find(|t| t.id == opener_key.0)
-                .and_then(|t| t.opener.map(|(oid, ogen, _)| (oid, ogen)).or(t.named_opener));
+            let opener_root = self.browsing_group_root(opener_key.0);
             if let Some(idx) = self.tabs.iter().position(|t| {
                 t.id != opener_key.0
                     && t.current_window_name().as_deref() == Some(target_name.as_str())
                     && t.popup_sandbox == request.sandbox
-                    && (t.named_opener == Some(opener_key)
-                        || t.opener.is_some_and(|(oid, ogen, _)| (oid, ogen) == opener_key)
-                        || opener_parent.is_some_and(|p| t.id == p.0)
-                        || (opener_parent.is_some()
-                            && (t.named_opener == opener_parent
-                                || t.opener
-                                    .is_some_and(|(oid, ogen, _)| Some((oid, ogen)) == opener_parent))))
+                    && self.browsing_group_root(t.id) == opener_root
             }) {
                 if let Some(pid) = request.popup_id {
                     let key = (opener_key.0, opener_key.1, pid);
@@ -560,8 +567,10 @@ impl BrowserApp {
                         self.tabs[idx].popup_aliases.push(key);
                     }
                 }
-                let http_req = request.into_http_request();
-                self.tabs[idx].send_request(http_req, true, &mut self.storage);
+                if request.navigate_if_reused {
+                    let http_req = request.into_http_request();
+                    self.tabs[idx].send_request(http_req, true, &mut self.storage);
+                }
                 if switch_to {
                     self.active_tab = idx;
                     self.refresh_after_tab_switch();
@@ -570,6 +579,17 @@ impl BrowserApp {
                 self.needs_redraw = true;
                 return;
             }
+        }
+        if !request.allow_create {
+            if let (Some((oid, ogen)), Some(pid)) = (opener, request.popup_id)
+                && let Some(caller) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == oid && t.nav_generation == ogen)
+            {
+                caller.notify_popup_closed(ogen, pid);
+            }
+            return;
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -622,6 +642,7 @@ impl BrowserApp {
         }
         tab.configure_gpu_video(self.gpu_video_overlay);
         self.tabs.push(tab);
+        self.sync_popup_window_names();
         if switch_to {
             self.active_tab = self.tabs.len() - 1;
             self.refresh_after_tab_switch();
@@ -651,6 +672,36 @@ impl BrowserApp {
                 .find(|t| t.id == oid && t.nav_generation == ogen)
             {
                 opener.notify_popup_renamed(ogen, pid, &new_name);
+            }
+        }
+        let snapshot: Vec<(u32, u32, Option<ferrum_js::PopupSandbox>, Option<String>)> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                (
+                    t.id,
+                    self.browsing_group_root(t.id),
+                    t.popup_sandbox,
+                    t.current_window_name(),
+                )
+            })
+            .collect();
+        for (idx, (tab_id, group_root, sandbox, _)) in snapshot.iter().enumerate() {
+            let mut reachable: Vec<String> = snapshot
+                .iter()
+                .filter_map(|(other_id, other_root, other_sb, other_name)| {
+                    (*other_id != *tab_id && *other_root == *group_root && *other_sb == *sandbox)
+                        .then_some(other_name.as_ref())
+                        .flatten()
+                        .filter(|n| !n.is_empty())
+                        .cloned()
+                })
+                .collect();
+            reachable.sort();
+            reachable.dedup();
+            if reachable != self.tabs[idx].last_synced_host_names {
+                self.tabs[idx].last_synced_host_names = reachable.clone();
+                self.tabs[idx].notify_host_named_windows(reachable);
             }
         }
     }
@@ -719,11 +770,45 @@ impl BrowserApp {
                 source_origin,
                 target_origin,
             ) => {
-                let authorized = self.tabs.iter().any(|t| {
-                    t.id == opener_tab_id
-                        && t.matches_popup_key((target_tab_id, target_nav_gen, popup_id))
-                });
-                if authorized
+                let key = (target_tab_id, target_nav_gen, popup_id);
+                let is_primary_opener = self
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == opener_tab_id && t.opener == Some(key));
+                let is_alias = !is_primary_opener
+                    && self
+                        .tabs
+                        .iter()
+                        .any(|t| t.id == opener_tab_id && t.popup_aliases.contains(&key));
+                if is_primary_opener {
+                    if let Some(target_idx) = self.tabs.iter().position(|t| t.id == target_tab_id) {
+                        let target_gen = self.tabs[target_idx].nav_generation;
+                        let source = if target_gen == target_nav_gen {
+                            ferrum_js::PopupSource::Popup(popup_id)
+                        } else {
+                            if let Some(sender_tab) =
+                                self.tabs.iter_mut().find(|t| t.id == opener_tab_id)
+                            {
+                                sender_tab.popup_aliases.retain(|&(tid, _, pid)| {
+                                    !(tid == target_tab_id && pid == popup_id)
+                                });
+                                let rebound = (target_tab_id, target_gen, popup_id);
+                                if !sender_tab.matches_popup_key(rebound)
+                                    && sender_tab.popup_aliases.len() < 32
+                                {
+                                    sender_tab.popup_aliases.push(rebound);
+                                }
+                            }
+                            ferrum_js::PopupSource::ReboundPopup(popup_id)
+                        };
+                        self.tabs[target_idx].deliver_popup_message(
+                            source,
+                            payload,
+                            source_origin,
+                            target_origin,
+                        );
+                    }
+                } else if is_alias
                     && let Some(target_tab) = self
                         .tabs
                         .iter_mut()
@@ -837,6 +922,7 @@ impl BrowserApp {
         } else if index < self.active_tab {
             self.active_tab -= 1;
         }
+        self.sync_popup_window_names();
         if closing_active { self.refresh_after_tab_switch(); }
         self.needs_redraw = true;
     }

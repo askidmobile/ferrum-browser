@@ -326,6 +326,7 @@ pub struct JsRuntime {
     pub(crate) popup_handles: HashMap<u64, ObjId>,
     pub(crate) popup_realms: HashMap<u64, u16>,
     pub(crate) named_popups: HashMap<String, u64>,
+    pub(crate) host_named_windows: std::collections::HashSet<String>,
     pub(crate) opener_reply_handles: HashMap<(u32, u64, u64), ObjId>,
     pub(crate) submitting: Vec<NodeId>,
     pub(crate) form_data_stack: Vec<NodeId>,
@@ -679,6 +680,7 @@ impl JsRuntime {
             popup_handles: HashMap::new(),
             popup_realms: HashMap::new(),
             named_popups: HashMap::new(),
+            host_named_windows: std::collections::HashSet::new(),
             opener_reply_handles: HashMap::new(),
             submitting: Vec::new(),
             form_data_stack: Vec::new(),
@@ -1642,6 +1644,18 @@ impl JsRuntime {
         }
     }
 
+    /// Updates the set of live host-managed named windows reachable in this
+    /// tab's browsing-context group (so existing named targets can be resolved
+    /// without requiring fresh transient user activation).
+    pub fn set_host_named_windows(&mut self, names: &[String]) {
+        self.host_named_windows.clear();
+        for name in names.iter().take(64) {
+            if !name.is_empty() && name.len() <= 4096 {
+                self.host_named_windows.insert(name.clone());
+            }
+        }
+    }
+
     /// Marks the opener reply proxy for `(opener_tab_id, opener_nav_gen, popup_id)`
     /// as closed when the opener tab closes.
     pub fn mark_opener_closed(&mut self, opener_tab_id: u32, opener_nav_gen: u64, popup_id: u64) {
@@ -1710,7 +1724,7 @@ impl JsRuntime {
             return false;
         };
         let target_realm = match source {
-            crate::PopupSource::Opener(..) => 0,
+            crate::PopupSource::Opener(..) | crate::PopupSource::ReboundPopup(_) => 0,
             crate::PopupSource::Popup(popup_id) => {
                 let realm = self.popup_realms.get(&popup_id).copied().unwrap_or(0);
                 if realm != 0 && !self.realms.is_active(realm) {
@@ -1720,7 +1734,13 @@ impl JsRuntime {
             }
         };
         self.with_realm(target_realm, |rt| {
-            let receiver_origin = crate::frames::origin_string(rt);
+            let receiver_origin = if crate::realms::effective_popup_sandbox(rt, target_realm)
+                .is_some_and(|sb| !sb.allow_same_origin)
+            {
+                String::from("null")
+            } else {
+                crate::frames::origin_string(rt)
+            };
             let matches_origin = target_origin == "*"
                 || (!target_origin.is_empty()
                     && target_origin != "null"
@@ -1745,6 +1765,15 @@ impl JsRuntime {
                     .copied()
                     .filter(|&id| rt.heap.get(id.0).is_some_and(|o| o.alive))
                     .map_or(JsVal::Null, JsVal::Object),
+                crate::PopupSource::ReboundPopup(popup_id) => {
+                    let handle = rt
+                        .popup_handles
+                        .get(&popup_id)
+                        .copied()
+                        .filter(|&id| rt.heap.get(id.0).is_some_and(|o| o.alive))
+                        .unwrap_or_else(|| crate::web_apis::rebind_popup_window_handle(rt, popup_id));
+                    JsVal::Object(handle)
+                }
             };
             let ev = crate::events::create(rt, kind, true);
             rt.set_prop_raw(ev, "source", source_val);

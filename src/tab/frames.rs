@@ -695,6 +695,7 @@ impl Tab {
         tab.frames.is_visual_mirror = is_visual_mirror;
         tab.frames.tree = self.frames.tree.clone();
         tab.popup_sandbox = child_popup_sandbox;
+        tab.host_named_windows = self.host_named_windows.clone();
         // Opaque sandboxed frames have isolated cookies, cache, sessionStorage,
         // and no synchronous parent VM bridge, so `sandbox="allow-scripts"` can
         // safely execute scripts inside the frame.
@@ -4130,6 +4131,8 @@ impl Tab {
                             popup_id: None,
                             window_name: None,
                             sandbox: js.realm_inherited_popup_sandbox(realm),
+                            allow_create: true,
+                            navigate_if_reused: true,
                         });
                     }
                     if button == MouseButton::Left
@@ -4233,6 +4236,8 @@ impl Tab {
                                         popup_id: None,
                                         window_name: None,
                                         sandbox: js.realm_inherited_popup_sandbox(realm),
+                                        allow_create: true,
+                                        navigate_if_reused: true,
                                     });
                                 }
                             } else if target_str.eq_ignore_ascii_case("_blank") || is_named_target {
@@ -4258,6 +4263,8 @@ impl Tab {
                                             window_name: (is_named_target && !has_noopener)
                                                 .then(|| target_str.to_owned()),
                                             sandbox: js.realm_inherited_popup_sandbox(realm),
+                                            allow_create: true,
+                                            navigate_if_reused: true,
                                         });
                                     }
                                 }
