@@ -1019,6 +1019,70 @@ fn codex_round1_live_attr_clone_adopt_mirror_script_reconcile_and_xpath_pi() {
                     return "fast-fields-case-collision";
                 }
 
+                // 13. Codex Round 6a: Range.insertNode splitting a Text node in a mirrored same-origin child Tab
+                const splitHost = childDoc.createElement("p");
+                splitHost.id = "split-host";
+                splitHost.textContent = "ab";
+                childDoc.body.appendChild(splitHost);
+                const splitRange = childDoc.createRange();
+                splitRange.setStart(splitHost.firstChild, 1);
+                splitRange.setEnd(splitHost.firstChild, 2);
+                const insBold = childDoc.createElement("b");
+                insBold.textContent = "X";
+                splitRange.insertNode(insBold);
+                const childSplitHtml = childWin.eval("document.getElementById('split-host').innerHTML");
+                if (
+                    splitHost.innerHTML !== "a<b>X</b>b" ||
+                    childSplitHtml !== "a<b>X</b>b" ||
+                    !splitRange.endContainer.isConnected ||
+                    splitRange.endContainer.data !== "b" ||
+                    splitRange.endOffset !== 1
+                ) {
+                    return `mirror-range-split:${splitHost.innerHTML}|${childSplitHtml}|${splitRange.endContainer.isConnected}|${splitRange.endContainer.data}`;
+                }
+
+                // 14. Codex Round 6b: document.location setter on active, mirrored, and inactive documents
+                (() => {
+                    "use strict";
+                    document.location = "#main-loc-ok";
+                    childDoc.location = "#child-loc-ok";
+                })();
+                if (location.hash !== "#main-loc-ok" || childWin.location.hash !== "#child-loc-ok") {
+                    return `doc-location-hash:${location.hash}|${childWin.location.hash}`;
+                }
+                let inertLocThrew = false;
+                try {
+                    "use strict";
+                    new Document().location = "#nope";
+                } catch (err) {
+                    inertLocThrew = err instanceof TypeError;
+                }
+                if (!inertLocThrew) {
+                    return "inert-doc-location-did-not-throw";
+                }
+
+                // 15. Codex Round 6c: HTML-parsed SVG camelCase tag & attribute canonicalization
+                const svgHost = document.createElement("div");
+                svgHost.innerHTML = '<svg viewbox="0 0 10 10"><defs><linearGradient id="lg1" gradientunits="userSpaceOnUse"></linearGradient></defs><foreignObject id="fo1"></foreignObject></svg>';
+                const lgList = svgHost.getElementsByTagName("linearGradient");
+                const foList = svgHost.getElementsByTagName("foreignObject");
+                const lgLowerList = svgHost.getElementsByTagName("lineargradient");
+                const lgNsList = svgHost.getElementsByTagNameNS("http://www.w3.org/2000/svg", "linearGradient");
+                const parsedSvg = svgHost.firstChild;
+                if (
+                    lgList.length !== 1 ||
+                    foList.length !== 1 ||
+                    lgLowerList.length !== 0 ||
+                    lgNsList.length !== 1 ||
+                    lgList[0].localName !== "linearGradient" ||
+                    lgList[0].tagName !== "linearGradient" ||
+                    foList[0].localName !== "foreignObject" ||
+                    parsedSvg.getAttributeNode("viewBox") === null ||
+                    lgList[0].getAttributeNode("gradientUnits") === null
+                ) {
+                    return "svg-canonicalization-broken";
+                }
+
                 return "ok";
             })();
         }, 0);

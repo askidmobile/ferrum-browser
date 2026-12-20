@@ -1403,6 +1403,51 @@ pub(crate) fn adopt_out_of_mirror(rt: &mut JsRuntime, node: NodeId, _new_owner: 
     }
 }
 
+/// Propagates a `Text` node split (`Range.prototype.insertNode` inside a mirrored `Text` node)
+/// into `dest_child.doc` and binds `(remote_right, right_local)` before inserting at the split.
+pub(crate) fn split_text_in_mirror(
+    rt: &mut JsRuntime,
+    text_local: NodeId,
+    left_part: &str,
+    right_local: NodeId,
+    right_part: &str,
+) {
+    if rt.frames.mirrors.is_empty() {
+        return;
+    }
+    let sub = rt.doc.nodes[text_local.0].owner_doc;
+    if !rt
+        .frames
+        .mirrors
+        .get(&sub)
+        .is_some_and(|m| m.remote.contains_key(&text_local))
+    {
+        return;
+    }
+    let remote_right = invoke(rt, text_local, |dest_child, remote_text| {
+        if let NodeKind::Text(t) = &mut dest_child.doc.nodes[remote_text.0].kind {
+            *t = left_part.to_owned();
+        }
+        let owner = dest_child.doc.nodes[remote_text.0].owner_doc;
+        let rr = dest_child.doc.create_text(right_part);
+        dest_child.doc.nodes[rr.0].owner_doc = owner;
+        if let Some(remote_parent) = dest_child.doc.nodes[remote_text.0].parent {
+            let remote_after = dest_child.doc.nodes[remote_text.0].next_sibling;
+            dest_child
+                .doc
+                .insert_before(remote_parent, rr, remote_after);
+        }
+        dest_child.doc.mark_dirty();
+        dest_child.dom_mutated = true;
+        rr
+    });
+    if let Some(rr) = remote_right
+        && let Some(mirror) = rt.frames.mirrors.get_mut(&sub)
+    {
+        mirror.remember(rr, right_local);
+    }
+}
+
 /// Propagates DOM node insertion into a mirrored child-`Tab` document `sub` back into
 /// `dest_child.doc`, preserving `Mirror.{local, remote}` identity mappings and preparing
 /// any unstarted dynamically created `<script>` elements in `dest_child`.

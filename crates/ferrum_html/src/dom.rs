@@ -128,6 +128,47 @@ fn adjust_foreign_attr_ns(name: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+const SVG_MIXED_TAGS: &[&str] = &[
+    "altGlyph", "altGlyphDef", "altGlyphItem", "animateColor", "animateMotion",
+    "animateTransform", "clipPath", "feBlend", "feColorMatrix", "feComponentTransfer",
+    "feComposite", "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap",
+    "feDistantLight", "feDropShadow", "feFlood", "feFuncA", "feFuncB", "feFuncG",
+    "feFuncR", "feGaussianBlur", "feImage", "feMerge", "feMergeNode", "feMorphology",
+    "feOffset", "fePointLight", "feSpecularLighting", "feSpotLight", "feTile",
+    "feTurbulence", "foreignObject", "glyphRef", "linearGradient", "radialGradient",
+    "textPath",
+];
+
+const SVG_MIXED_ATTRS: &[&str] = &[
+    "attributeName", "attributeType", "baseFrequency", "baseProfile", "calcMode",
+    "clipPathUnits", "diffuseConstant", "edgeMode", "filterUnits", "glyphRef",
+    "gradientTransform", "gradientUnits", "kernelMatrix", "kernelUnitLength",
+    "keyPoints", "keySplines", "keyTimes", "lengthAdjust", "limitingConeAngle",
+    "markerHeight", "markerUnits", "markerWidth", "maskContentUnits", "maskUnits",
+    "numOctaves", "pathLength", "patternContentUnits", "patternTransform",
+    "patternUnits", "pointsAtX", "pointsAtY", "pointsAtZ", "preserveAlpha",
+    "preserveAspectRatio", "primitiveUnits", "refX", "refY", "repeatCount",
+    "repeatDur", "requiredExtensions", "requiredFeatures", "specularConstant",
+    "specularExponent", "spreadMethod", "startOffset", "stdDeviation", "stitchTiles",
+    "surfaceScale", "systemLanguage", "tableValues", "targetX", "targetY",
+    "textLength", "viewBox", "viewTarget", "xChannelSelector", "yChannelSelector",
+    "zoomAndPan",
+];
+
+fn canonical_svg_tag(tag: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(&mixed) = SVG_MIXED_TAGS.iter().find(|s| s.eq_ignore_ascii_case(tag)) {
+        std::borrow::Cow::Borrowed(mixed)
+    } else if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(tag.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(tag)
+    }
+}
+
+fn canonical_svg_attr(attr: &str) -> Option<&'static str> {
+    SVG_MIXED_ATTRS.iter().copied().find(|s| s.eq_ignore_ascii_case(attr))
+}
+
 impl ElementData {
     pub fn new(
         tag_name: &str,
@@ -138,6 +179,11 @@ impl ElementData {
             Namespace::Html => Some(String::from("http://www.w3.org/1999/xhtml")),
             Namespace::Svg => Some(String::from("http://www.w3.org/2000/svg")),
         };
+        let canon_tag = if namespace == Namespace::Svg {
+            canonical_svg_tag(tag_name)
+        } else {
+            std::borrow::Cow::Borrowed(tag_name)
+        };
         let mut attr_ns = Vec::new();
         if namespace == Namespace::Html {
             for (k, _) in &mut attributes {
@@ -147,9 +193,6 @@ impl ElementData {
             let mut any_ns = false;
             let mut computed = Vec::with_capacity(attributes.len());
             for (k, _) in &mut attributes {
-                if k.eq_ignore_ascii_case("id") || k.eq_ignore_ascii_case("class") {
-                    k.make_ascii_lowercase();
-                }
                 if let Some((canon_qname, uri)) = adjust_foreign_attr_ns(k) {
                     if k != canon_qname {
                         *k = String::from(canon_qname);
@@ -157,6 +200,13 @@ impl ElementData {
                     any_ns = true;
                     computed.push(Some(String::from(uri)));
                 } else {
+                    if let Some(mixed) = canonical_svg_attr(k) {
+                        if k != mixed {
+                            *k = String::from(mixed);
+                        }
+                    } else {
+                        k.make_ascii_lowercase();
+                    }
                     computed.push(None);
                 }
             }
@@ -164,7 +214,7 @@ impl ElementData {
                 attr_ns = computed;
             }
         }
-        let mut el = Self::new_local(tag_name, namespace, ns_uri, attributes);
+        let mut el = Self::new_local(&canon_tag, namespace, ns_uri, attributes);
         if !attr_ns.is_empty() {
             Arc::make_mut(&mut el.0).attr_ns = attr_ns;
         }
@@ -422,14 +472,21 @@ impl ParsedElements {
         if self.slots.is_empty() {
             self.slots.resize_with(Self::SLOTS, || None);
         }
-        let index = self.hash.hash_one((tag, attrs.as_slice())) as usize % Self::SLOTS;
+        let canon = if ns == Namespace::Svg {
+            canonical_svg_tag(tag)
+        } else {
+            std::borrow::Cow::Borrowed(tag)
+        };
+        let index = self.hash.hash_one((canon.as_ref(), attrs.as_slice())) as usize % Self::SLOTS;
         let slot = &mut self.slots[index];
         if let Some(el) = slot
-            && el.namespace == ns && el.qualified_name == tag && el.attributes == attrs
+            && el.namespace == ns
+            && el.qualified_name == canon.as_ref()
+            && el.attributes == attrs
         {
             return el.clone();
         }
-        let el = ElementData::new(tag, ns, attrs);
+        let el = ElementData::new(&canon, ns, attrs);
         *slot = Some(el.clone());
         el
     }

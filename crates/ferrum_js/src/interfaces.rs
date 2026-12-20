@@ -588,14 +588,13 @@ fn descriptors(rt: &mut JsRuntime) {
         "documentURI",
         "defaultView",
         "implementation",
-        "location",
         "forms",
         "scripts",
         "images",
         "links",
         "styleSheets"
     );
-    mutable!(doc, "title", "cookie", "body");
+    mutable!(doc, "title", "cookie", "body", "location");
     read!(html, "dataset");
     read!(char_data, "length");
     mutable!(char_data, "data");

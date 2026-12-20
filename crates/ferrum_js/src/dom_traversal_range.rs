@@ -1051,15 +1051,31 @@ fn range_insert_node(rt: &mut JsRuntime, idx: usize, node: NodeId) -> Result<(),
     } else {
         rt.doc.nodes[target_parent.0].owner_doc
     };
-    let prev_doc = rt.doc.nodes[node.0].owner_doc;
-    if prev_doc != target_doc {
-        crate::frames::live::adopt_out_of_mirror(rt, node, target_doc);
+    let is_frag = matches!(rt.doc.nodes[node.0].kind, NodeKind::DocumentFragment);
+    let inserted_nodes = if is_frag {
+        rt.doc.children(node)
     } else {
-        crate::frames::live::detach_in_mirror(rt, node);
+        vec![node]
+    };
+    let prev_doc = rt.doc.nodes[node.0].owner_doc;
+    if is_frag {
+        for &child in &inserted_nodes {
+            if rt.doc.nodes[child.0].owner_doc != target_doc {
+                crate::frames::live::adopt_out_of_mirror(rt, child, target_doc);
+            }
+        }
+    } else {
+        if prev_doc != target_doc {
+            crate::frames::live::adopt_out_of_mirror(rt, node, target_doc);
+        } else {
+            crate::frames::live::detach_in_mirror(rt, node);
+        }
+        // Detach `node` from old position (updating live iterators/ranges first)
+        if rt.doc.nodes[node.0].parent.is_some() {
+            notify_dom_pre_remove(rt, node);
+            rt.doc.detach(node);
+        }
     }
-
-    // Detach `node` from old position (updating live iterators/ranges first)
-    notify_dom_pre_remove(rt, node);
 
     // Re-read range after pre-remove in case `node` was in the same parent!
     let r = rt.ranges[idx].clone();
@@ -1069,7 +1085,7 @@ fn range_insert_node(rt: &mut JsRuntime, idx: usize, node: NodeId) -> Result<(),
         let right_part = utf16_slice(&orig_text, r.start_offset, usize::MAX);
         let owner = rt.doc.nodes[r.start_container.0].owner_doc;
         if let NodeKind::Text(t) = &mut rt.doc.nodes[r.start_container.0].kind {
-            *t = left_part;
+            *t = left_part.clone();
         }
         let right_node = rt.doc.create_text(&right_part);
         rt.doc.nodes[right_node.0].owner_doc = owner;
@@ -1080,20 +1096,23 @@ fn range_insert_node(rt: &mut JsRuntime, idx: usize, node: NodeId) -> Result<(),
         // immediately before `right_node`. This handles the case where `node` WAS
         // `start_container.next_sibling` (Acid3 test 12).
         rt.doc.insert_before(parent, right_node, after_ref);
+        crate::frames::live::split_text_in_mirror(
+            rt,
+            r.start_container,
+            &left_part,
+            right_node,
+            &right_part,
+        );
         rt.doc.set_subtree_owner_doc(node, owner);
         rt.doc.insert_before(parent, node, Some(right_node));
         if prev_doc != owner {
-            crate::attributes::adopt_subtree_attrs(rt, node, owner);
+            for &ins in &inserted_nodes {
+                crate::attributes::adopt_subtree_attrs(rt, ins, owner);
+            }
         }
-        crate::frames::live::insert_into_mirror(
-            rt,
-            parent,
-            node,
-            rt.doc.nodes[node.0].next_sibling,
-        );
-        crate::web_apis::process_connected_nodes(rt, node);
 
-        let (_, node_ci) = child_index_in_parent(&rt.doc, node).unwrap();
+        let anchor = inserted_nodes.first().copied().unwrap_or(right_node);
+        let (_, node_ci) = child_index_in_parent(&rt.doc, anchor).unwrap();
         // Update range so inserted node is at the start of the range (per Acid3 test 12 & WHATWG)
         let same_end = r.end_container == r.start_container;
         rt.ranges[idx].start_container = parent;
@@ -1101,6 +1120,18 @@ fn range_insert_node(rt: &mut JsRuntime, idx: usize, node: NodeId) -> Result<(),
         if same_end {
             rt.ranges[idx].end_container = right_node;
             rt.ranges[idx].end_offset = r.end_offset.saturating_sub(r.start_offset);
+        }
+
+        if !inserted_nodes.is_empty() {
+            crate::frames::live::insert_batch_into_mirror(
+                rt,
+                parent,
+                &inserted_nodes,
+                Some(right_node),
+            );
+            for &ins in &inserted_nodes {
+                crate::web_apis::process_connected_nodes(rt, ins);
+            }
         }
         rt.dom_mutated = true;
         return Ok(());
@@ -1116,15 +1147,21 @@ fn range_insert_node(rt: &mut JsRuntime, idx: usize, node: NodeId) -> Result<(),
     rt.doc.set_subtree_owner_doc(node, owner);
     rt.doc.insert_before(r.start_container, node, ref_child);
     if prev_doc != owner {
-        crate::attributes::adopt_subtree_attrs(rt, node, owner);
+        for &ins in &inserted_nodes {
+            crate::attributes::adopt_subtree_attrs(rt, ins, owner);
+        }
     }
-    crate::frames::live::insert_into_mirror(
-        rt,
-        r.start_container,
-        node,
-        rt.doc.nodes[node.0].next_sibling,
-    );
-    crate::web_apis::process_connected_nodes(rt, node);
+    if !inserted_nodes.is_empty() {
+        crate::frames::live::insert_batch_into_mirror(
+            rt,
+            r.start_container,
+            &inserted_nodes,
+            ref_child,
+        );
+        for &ins in &inserted_nodes {
+            crate::web_apis::process_connected_nodes(rt, ins);
+        }
+    }
     rt.dom_mutated = true;
     Ok(())
 }

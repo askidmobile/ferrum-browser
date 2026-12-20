@@ -6310,6 +6310,10 @@ pub fn set_dom_node_prop(
                 if let Some(res) = crate::frames::navigate_mirrored_doc(rt, nid, raw) {
                     res?;
                 }
+            } else {
+                return Err(rt.throw_str(
+                    "TypeError: Cannot set properties of null (setting 'href')",
+                ));
             }
             return Ok(true);
         }
