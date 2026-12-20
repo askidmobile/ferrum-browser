@@ -4878,3 +4878,301 @@ fn window_open_and_programmatic_blank_anchor_respect_user_activation_and_noopene
     assert_eq!(p.app.tabs.len(), 5);
     assert_eq!(p.app.cur_tab().url.to_string(), "https://shop.example/card/99");
 }
+
+#[test]
+fn popup_handle_controls_real_tab_navigate_postmessage_focus_and_close() {
+    use ferrum_platform::MouseButton;
+
+    let (base, task) = common::server(6, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/opener" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body style="margin:0">
+                  <button id="open1" style="display:block;width:200px;height:40px">Open1</button>
+                  <button id="open2" style="display:block;width:200px;height:40px">Open2</button>
+                  <script>
+                    document.getElementById('open1').addEventListener('click', () => {
+                      window.__w = window.open('/popup1', 'cardWin');
+                    });
+                    document.getElementById('open2').addEventListener('click', () => {
+                      window.__w2 = window.open('/popup1', '_blank');
+                    });
+                  </script>
+                </body>"#,
+            ),
+            "/popup1" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><script>
+                  window.__msgs = [];
+                  window.addEventListener('message', (e) => {
+                    window.__msgs.push(e.origin + '|' + e.data.text);
+                  });
+                </script>Popup 1</body>"#,
+            ),
+            "/popup2" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>Popup 2</body>"#,
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/opener"));
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..8 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Open named popup tab.
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.active_tab, 1);
+    assert_eq!(p.app.tabs[1].url.path, "/popup1");
+
+    // 2. postMessage() delivers real MessageEvent to the opened tab's window.
+    p.app.active_tab = 0;
+    p.eval(&format!("window.__w.postMessage({{text: 'hello'}}, '{base}')"));
+    p.eval("window.__w.postMessage({text: 'blocked'}, 'https://wrong.example')");
+    for _ in 0..4 {
+        p.frame();
+    }
+    p.app.active_tab = 1;
+    assert_eq!(p.eval("window.__msgs.join(',')"), format!("{base}|hello"));
+
+    // 3. focus() switches active tab back to the popup tab.
+    p.app.active_tab = 0;
+    p.eval("window.__w.focus()");
+    p.frame();
+    assert_eq!(p.app.active_tab, 1);
+
+    // 4. Subsequent location.href assignment navigates the existing popup tab (no duplicate tab).
+    p.app.active_tab = 0;
+    p.eval("window.__w.location.href = '/popup2'");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/popup2");
+
+    // 5. Re-targeting the same open named popup reuses the handle and existing tab.
+    assert_eq!(p.eval("String(window.open('/popup1', 'cardWin') === window.__w)"), "true");
+    for _ in 0..8 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.tabs.len(), 2);
+    assert_eq!(p.app.tabs[1].url.path, "/popup1");
+
+    // 6. close() closes the real opened tab and updates `closed`.
+    p.eval("window.__w.close()");
+    p.frame();
+    assert_eq!(p.app.tabs.len(), 1);
+    assert_eq!(p.eval("String(window.__w.closed)"), "true");
+
+    // 7. Closing the popup tab from the browser updates `w2.closed === true` in the opener.
+    click_at(&mut p, 50.0, 60.0);
+    assert_eq!(p.app.tabs.len(), 2);
+    p.app.close_tab(1);
+    p.frame();
+    assert_eq!(p.app.tabs.len(), 1);
+    assert_eq!(p.eval("String(window.__w2.closed)"), "true");
+
+    drop(task);
+}
+
+#[test]
+fn window_open_resolves_named_iframes_and_caller_relative_urls() {
+    let (base, task) = common::server(6, |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        match path {
+            "/host/page" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>
+                  <iframe id="pv" name="preview" src="/preview/init"></iframe>
+                  <iframe id="sub" src="/embedded/page"></iframe>
+                </body>"#,
+            ),
+            "/preview/init" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>Preview Init</body>"#,
+            ),
+            "/preview/updated" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>Preview Updated</body>"#,
+            ),
+            "/embedded/page" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body><script>
+                  window.addEventListener('message', (e) => {
+                    if (e.data === 'go') window.open('next', '_top');
+                  });
+                </script>Embedded</body>"#,
+            ),
+            "/embedded/next" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><body>Embedded Next</body>"#,
+            ),
+            _ => common::response("404 Not Found", "", ""),
+        }
+    });
+
+    let mut p = Page::open(&format!("{base}/host/page"));
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // 1. window.open('/preview/updated', 'preview') navigates the existing named iframe
+    // without requiring user activation and without creating a new tab.
+    let same_win = p.eval("String(window.open('/preview/updated', 'preview') === document.getElementById('pv').contentWindow)");
+    assert_eq!(same_win, "true");
+    assert_eq!(p.app.tabs.len(), 1);
+    for _ in 0..10 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        p.eval("document.getElementById('pv').contentWindow.location.pathname"),
+        "/preview/updated"
+    );
+
+    // 2. Relative URL passed from an iframe at `/embedded/page` targeting `_top` resolves
+    // against `/embedded/page` (`/embedded/next`), not `/host/page` (`/host/next`).
+    p.eval("document.getElementById('sub').contentWindow.postMessage('go', '*')");
+    for _ in 0..16 {
+        p.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(p.app.cur_tab().url.path, "/embedded/next");
+    drop(task);
+}
+
+#[test]
+fn target_blank_preserves_navigation_initiator_and_referrer_policy() {
+    use ferrum_platform::MouseButton;
+    use std::sync::{Arc, Mutex};
+
+    let seen_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let seen_b = Arc::clone(&seen_headers);
+    let (target_base_ip, task_b) = common::server(4, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/").to_owned();
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        seen_b.lock().unwrap().push((path, req.to_owned()));
+        common::response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "<!doctype html><body>Target</body>",
+        )
+    });
+    // Use `localhost` for target while opener is `127.0.0.1` so the navigation is cross-site.
+    let target_base = target_base_ip.replacen("127.0.0.1", "localhost", 1);
+    let html = format!(
+        r#"<!doctype html><body style="margin:0">
+          <a id="a1" href="{target_base}/item1" target="_blank" style="display:block;width:200px;height:40px">Item 1</a>
+          <a id="a2" href="{target_base}/item2" target="_blank" rel="noreferrer" style="display:block;width:200px;height:40px">Item 2</a>
+        </body>"#
+    );
+    let (opener_base, task_a) = common::server(2, move |req| {
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        if path == "/favicon.ico" {
+            return common::response("204 No Content", "", "");
+        }
+        common::response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            &html,
+        )
+    });
+
+    let mut p = Page::open(&format!("{opener_base}/catalog"));
+    let target_url = ferrum_net::Url::parse(&format!("{target_base}/item1")).unwrap();
+    assert!(p.app.http.cookies.store_from_header(&target_url, "strict_tok=SECRET; SameSite=Strict; Path=/"));
+    assert!(p.app.http.cookies.store_from_header(&target_url, "lax_tok=OK; SameSite=Lax; Path=/"));
+
+    let click_at = |p: &mut Page, cx: f32, cy: f32| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + cx, vp.y + cy);
+        for ev in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        ] {
+            p.app.handle_event(ev, &mut p.window);
+        }
+        for _ in 0..8 {
+            p.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // 1. Cross-site target=_blank preserves cross-site Sec-Fetch-Site, Referer, and SameSite=Strict exclusion.
+    click_at(&mut p, 50.0, 20.0);
+    assert_eq!(p.app.tabs.len(), 2);
+
+    // 2. Cross-site target=_blank rel="noreferrer" omits Referer while still enforcing cross-site Sec-Fetch-Site / SameSite=Strict.
+    p.app.active_tab = 0;
+    click_at(&mut p, 50.0, 60.0);
+    assert_eq!(p.app.tabs.len(), 3);
+
+    let captured = seen_headers.lock().unwrap();
+    let req1 = captured.iter().find(|(path, _)| path == "/item1").expect("request for /item1").1.to_ascii_lowercase();
+    assert!(req1.contains("sec-fetch-site: cross-site"), "req1 headers:\n{req1}");
+    assert!(req1.contains(&format!("referer: {opener_base}/")), "req1 headers:\n{req1}");
+    assert!(req1.contains("lax_tok=ok"), "req1 headers:\n{req1}");
+    assert!(!req1.contains("strict_tok=secret"), "SameSite=Strict cookie leaked on _blank:\n{req1}");
+
+    let req2 = captured.iter().find(|(path, _)| path == "/item2").expect("request for /item2").1.to_ascii_lowercase();
+    assert!(req2.contains("sec-fetch-site: cross-site"), "req2 headers:\n{req2}");
+    assert!(!req2.contains("referer:"), "rel=noreferrer leaked Referer:\n{req2}");
+    assert!(!req2.contains("strict_tok=secret"), "SameSite=Strict cookie leaked on noreferrer _blank:\n{req2}");
+
+    drop(task_a);
+    drop(task_b);
+}

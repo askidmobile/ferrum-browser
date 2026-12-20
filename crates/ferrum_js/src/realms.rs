@@ -1641,6 +1641,120 @@ pub(crate) fn window_has_named_frame(rt: &JsRuntime, win_obj: ObjId, name: &str)
     named_iframe_for_realm(rt, realm, name).is_some()
 }
 
+/// Resolves an existing connected `<iframe>` matching `name` reachable from
+/// `start_realm` (direct child first, then ancestor/sibling realms and active
+/// descendant realms in document order).
+pub(crate) fn find_named_iframe_from_realm(
+    rt: &JsRuntime,
+    start_realm: RealmId,
+    name: &str,
+) -> Option<NodeId> {
+    if name.is_empty() {
+        return None;
+    }
+    if let Some(nid) = named_iframe_for_realm(rt, start_realm, name) {
+        return Some(nid);
+    }
+    // Sandboxed / opaque child frames without `allow-same-origin` cannot look up
+    // sibling or ancestor named frames outside their own subtree.
+    let can_search_outer = start_realm == 0
+        || (!rt.frames.opaque && sandbox_allows_chain(rt, start_realm, "allow-same-origin"));
+    let mut visited = Vec::with_capacity(8);
+    visited.push(start_realm);
+    if can_search_outer {
+        let mut cur = start_realm;
+        while cur != 0 {
+            let Some(parent) = rt.realms.meta(cur).and_then(|m| m.parent_realm) else {
+                break;
+            };
+            if !visited.contains(&parent) {
+                visited.push(parent);
+                if let Some(nid) = named_iframe_for_realm(rt, parent, name) {
+                    return Some(nid);
+                }
+            }
+            cur = parent;
+        }
+        if !visited.contains(&0) {
+            visited.push(0);
+            if let Some(nid) = named_iframe_for_realm(rt, 0, name) {
+                return Some(nid);
+            }
+        }
+    }
+    let root_start = if can_search_outer { 0 } else { start_realm };
+    let mut stack = vec![root_start];
+    let mut seen_tree = vec![root_start];
+    while let Some(r) = stack.pop() {
+        if !visited.contains(&r) {
+            visited.push(r);
+            if let Some(nid) = named_iframe_for_realm(rt, r, name) {
+                return Some(nid);
+            }
+        }
+        if let Some(meta) = rt.realms.meta(r)
+            && meta.active
+        {
+            for nid in connected_iframes_in(&rt.doc, meta.document_root)
+                .into_iter()
+                .rev()
+            {
+                if let Some(child_r) = rt.realms.realm_for_frame(nid)
+                    && rt.realms.is_active(child_r)
+                    && !seen_tree.contains(&child_r)
+                {
+                    seen_tree.push(child_r);
+                    stack.push(child_r);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Navigates an existing `<iframe>` node (whether backed by an in-heap child
+/// realm or a host-managed remote frame) to an already-resolved URL string.
+pub(crate) fn navigate_iframe_node(
+    rt: &mut JsRuntime,
+    frame_nid: NodeId,
+    resolved_url: String,
+    base_url: &Url,
+    replace: bool,
+    user_activation: bool,
+    referrer_policy: Option<ferrum_net::ReferrerPolicy>,
+) -> Result<(), JsVal> {
+    if let Some(child_realm) = rt.realms.realm_for_frame(frame_nid)
+        && rt.realms.is_active(child_realm)
+    {
+        return navigate_location_with_referrer(
+            rt,
+            child_realm,
+            resolved_url,
+            replace,
+            user_activation,
+            referrer_policy,
+        );
+    }
+    let trimmed = resolved_url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .as_bytes()
+            .get(..11)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"javascript:"))
+    {
+        return Ok(());
+    }
+    if let Ok(url) = base_url.join(trimmed)
+        && ((url.scheme == "about" && url.opaque.as_deref() == Some("blank"))
+            || (matches!(url.scheme.as_str(), "http" | "https")
+                && base_url.allows_navigation_to(&url)
+                && rt.base_url.allows_navigation_to(&url)))
+    {
+        crate::frames::schedule_child_nav_with_referrer(rt, frame_nid, url, referrer_policy);
+    }
+    Ok(())
+}
+
 /// Result of attempting to ensure an in-heap realm for a connected `<iframe>`.
 pub(crate) enum BlankOutcome {
     /// Active in-heap realm exists (or was just created).

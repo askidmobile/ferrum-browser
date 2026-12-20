@@ -825,7 +825,8 @@ impl Host {
                     || other.pointer.is_some()
                     || other.context.is_some()
                     || other.inspector.is_some()
-                    || !other.opened.is_empty();
+                    || !other.opened.is_empty()
+                    || !other.popup_ops.is_empty();
                 let (old_frames, old_video) = state.output.merge(other);
                 dropped_frames = old_frames;
                 dropped_video = old_video;

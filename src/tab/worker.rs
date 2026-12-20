@@ -722,7 +722,8 @@ struct Output {
     pointer: Option<Cursor>,
     context: Option<ContextReply>,
     inspector: Option<Inspector>,
-    opened: VecDeque<(Url, bool)>,
+    opened: VecDeque<(ferrum_js::OpenTabRequest, bool)>,
+    popup_ops: VecDeque<ferrum_js::PopupOp>,
     ack: u64,
 }
 struct State {
@@ -971,7 +972,8 @@ pub(super) struct Client {
     cached_ram_bytes: (u64, u64),
     ack: u64,
     last_tick: std::cell::Cell<Instant>,
-    opened: VecDeque<(Url, bool)>,
+    opened: VecDeque<(ferrum_js::OpenTabRequest, bool)>,
+    popup_ops: VecDeque<ferrum_js::PopupOp>,
 }
 impl Drop for Client {
     fn drop(&mut self) {
@@ -1941,6 +1943,7 @@ impl Client {
             self.work_dispatched_at.set(Some(Instant::now()));
         }
         self.opened.append(&mut out.opened);
+        self.popup_ops.append(&mut out.popup_ops);
         let mut change = false;
         if let Some(status) = out.status {
             let navigated = tab.nav_generation != status.generation
@@ -2204,7 +2207,8 @@ impl Client {
                 || !state.output.deltas.is_empty()
                 || state.output.video.is_some()
                 || state.output.context.is_some()
-                || !state.output.opened.is_empty())
+                || !state.output.opened.is_empty()
+                || !state.output.popup_ops.is_empty())
     }
 }
 
@@ -2481,6 +2485,7 @@ impl Renderer {
         let mut report = changed || !input.is_empty();
         let mut pointer = None;
         let mut opened = VecDeque::new();
+        let mut popup_ops = VecDeque::new();
         let tab = &mut self.tab;
         // Delivery can race a hide or a fallback. These are gaps already
         // confirmed while visible, so retain them for the same document.
@@ -2544,10 +2549,12 @@ impl Renderer {
                         Command::ClearConsole | Command::ClearNetLog | Command::ClearPerfLog
                     );
                     match task.run(tab, &mut self.store, &mut self.fonts) {
-                        TabAction::OpenNewTab(url) => opened.push_back((url, true)),
+                        TabAction::OpenNewTab(req) => opened.push_back((req, true)),
                         TabAction::TitleOrUrlChanged => report = true,
                         _ => {}
                     }
+                    opened.extend(tab.opened_by_page());
+                    popup_ops.extend(tab.take_popup_ops());
                     if dev_cmd {
                         report = true;
                     }
@@ -2599,10 +2606,12 @@ impl Renderer {
             tab.tick(&mut self.store)
         };
         match tick_action {
-            TabAction::OpenNewTab(url) => opened.push_back((url, false)),
+            TabAction::OpenNewTab(req) => opened.push_back((req, false)),
             TabAction::TitleOrUrlChanged => report = true,
             _ => {}
         }
+        opened.extend(tab.opened_by_page());
+        popup_ops.extend(tab.take_popup_ops());
         if version != self.pipe.interrupt.version() {
             return;
         }
@@ -2916,6 +2925,7 @@ impl Renderer {
                 || context.is_some()
                 || inspector.is_some()
                 || !opened.is_empty()
+                || !popup_ops.is_empty()
                 || frame.is_some()
                 || video_update.is_some();
             if status.is_some() {
@@ -2942,6 +2952,8 @@ impl Renderer {
             }
             let free = MAX_INPUT.saturating_sub(out.opened.len());
             out.opened.extend(opened.into_iter().take(free));
+            let free_ops = MAX_INPUT.saturating_sub(out.popup_ops.len());
+            out.popup_ops.extend(popup_ops.into_iter().take(free_ops));
             if let Some(video) = video_update {
                 out.video = Some(video);
             }
@@ -2980,6 +2992,30 @@ impl Tab {
         visible: bool,
         ui_wake: Arc<OnceLock<ferrum_platform::WindowWaker>>,
     ) -> Self {
+        Self::desktop_with_request(
+            id,
+            HttpRequest::get(url),
+            http,
+            store,
+            width,
+            height,
+            visible,
+            ui_wake,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn desktop_with_request(
+        id: u32,
+        initial_request: HttpRequest,
+        http: HttpClient,
+        store: &mut BrowserStorage,
+        width: f32,
+        height: f32,
+        visible: bool,
+        ui_wake: Arc<OnceLock<ferrum_platform::WindowWaker>>,
+    ) -> Self {
+        let url = initial_request.url.clone();
         let mut shell = Self::empty(id, url.clone(), http.clone(), store, width, height);
         let view = View {
             w: width.round().max(1.) as u32,
@@ -3059,9 +3095,10 @@ impl Tab {
             last_ram_poll: None,
             cached_ram_bytes: (0, 0),
             opened: VecDeque::new(),
+            popup_ops: VecDeque::new(),
         }));
         if started {
-            shell.navigate(url, true, store);
+            shell.send_request(initial_request, true, store);
         }
         shell
     }
@@ -3311,11 +3348,27 @@ impl Tab {
         }
         Some(wait)
     }
-    pub(crate) fn opened_by_page(&mut self) -> VecDeque<(Url, bool)> {
-        self.worker
-            .as_mut()
-            .map(|c| std::mem::take(&mut c.opened))
-            .unwrap_or_default()
+    pub(crate) fn opened_by_page(&mut self) -> VecDeque<(ferrum_js::OpenTabRequest, bool)> {
+        if let Some(c) = &mut self.worker {
+            return std::mem::take(&mut c.opened);
+        }
+        if let Some(req) = self.drain_js_popup_queues(false) {
+            self.pending_open_tabs.push_front((req, false));
+        }
+        std::mem::take(&mut self.pending_open_tabs)
+    }
+    pub(crate) fn take_popup_ops(&mut self) -> VecDeque<ferrum_js::PopupOp> {
+        if let Some(c) = &mut self.worker {
+            return std::mem::take(&mut c.popup_ops);
+        }
+        if let Some(js) = &mut self.js {
+            for op in std::mem::take(&mut js.pending_popup_ops) {
+                if self.pending_popup_ops.len() < 64 {
+                    self.pending_popup_ops.push_back(op);
+                }
+            }
+        }
+        std::mem::take(&mut self.pending_popup_ops)
     }
     pub(crate) fn page_cursor(&self, x: f32, y: f32) -> Option<CursorIcon> {
         self.worker.as_ref()?.pointer(x, y)
@@ -3453,9 +3506,9 @@ impl Tab {
                 .as_ref()
                 .map(|c| Arc::clone(&c.pipe.ui_wake))
                 .unwrap_or_default();
-            let restart = Self::desktop(
+            let restart = Self::desktop_with_request(
                 self.id,
-                req.url,
+                req,
                 self.http.clone(),
                 storage,
                 self.viewport_w,

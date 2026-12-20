@@ -4073,7 +4073,25 @@ impl Tab {
                         && js.base_url.allows_navigation_to(&u)
                         && matches!(u.scheme.as_str(), "http" | "https")
                     {
-                        tab_action = TabAction::OpenNewTab(u);
+                        let ref_pol = js.doc.as_element(aid).and_then(|el| {
+                            if el.get_attr("rel").is_some_and(|v| {
+                                v.split_ascii_whitespace()
+                                    .any(|tok| tok.eq_ignore_ascii_case("noreferrer"))
+                            }) {
+                                Some(ReferrerPolicy::NoReferrer)
+                            } else {
+                                el.get_attr("referrerpolicy")
+                                    .and_then(ReferrerPolicy::parse)
+                            }
+                        });
+                        let initiator_url = matches!(js.base_url.scheme.as_str(), "http" | "https")
+                            .then(|| js.base_url.clone());
+                        tab_action = TabAction::OpenNewTab(ferrum_js::OpenTabRequest {
+                            url: u,
+                            initiator_url,
+                            referrer_policy: ref_pol,
+                            popup_id: None,
+                        });
                     }
                     if button == MouseButton::Left
                         && !mirror_has_selection
@@ -4148,7 +4166,15 @@ impl Tab {
                                     && js.base_url.allows_navigation_to(&u)
                                     && matches!(u.scheme.as_str(), "http" | "https")
                                 {
-                                    tab_action = TabAction::OpenNewTab(u);
+                                    let initiator_url =
+                                        matches!(js.base_url.scheme.as_str(), "http" | "https")
+                                            .then(|| js.base_url.clone());
+                                    tab_action = TabAction::OpenNewTab(ferrum_js::OpenTabRequest {
+                                        url: u,
+                                        initiator_url,
+                                        referrer_policy: ref_pol,
+                                        popup_id: None,
+                                    });
                                 }
                             } else if target_str.eq_ignore_ascii_case("_blank") {
                                 if js.realm_sandbox_allows(realm, "allow-popups")
@@ -4156,7 +4182,15 @@ impl Tab {
                                     && js.base_url.allows_navigation_to(&u)
                                     && matches!(u.scheme.as_str(), "http" | "https")
                                 {
-                                    tab_action = TabAction::OpenNewTab(u);
+                                    let initiator_url =
+                                        matches!(js.base_url.scheme.as_str(), "http" | "https")
+                                            .then(|| js.base_url.clone());
+                                    tab_action = TabAction::OpenNewTab(ferrum_js::OpenTabRequest {
+                                        url: u,
+                                        initiator_url,
+                                        referrer_policy: ref_pol,
+                                        popup_id: None,
+                                    });
                                 }
                             } else if target_str.eq_ignore_ascii_case("_top") {
                                 if js.realm_sandbox_allows_top_nav(realm, true) {
@@ -4198,10 +4232,12 @@ impl Tab {
                             }
                         }
                         if matches!(tab_action, TabAction::None)
-                            && let Some(open_url) = js.pending_open_url.take()
-                            && matches!(open_url.scheme.as_str(), "http" | "https")
+                            && let Some(open_req) = js.pending_open_tabs.pop_front()
+                            && (matches!(open_req.url.scheme.as_str(), "http" | "https")
+                                || (open_req.url.scheme == "about"
+                                    && open_req.url.opaque.as_deref() == Some("blank")))
                         {
-                            tab_action = TabAction::OpenNewTab(open_url);
+                            tab_action = TabAction::OpenNewTab(open_req);
                         }
                     }
                     js.doc.mark_dirty();

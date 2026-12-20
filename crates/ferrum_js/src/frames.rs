@@ -672,6 +672,15 @@ fn decode_endpoint(rt: &JsRuntime, handler: ObjId) -> Option<Endpoint> {
 }
 
 pub fn schedule_child_nav(rt: &mut JsRuntime, frame: NodeId, url: Url) {
+    schedule_child_nav_with_referrer(rt, frame, url, None);
+}
+
+pub fn schedule_child_nav_with_referrer(
+    rt: &mut JsRuntime,
+    frame: NodeId,
+    url: Url,
+    referrer_policy: Option<ferrum_net::ReferrerPolicy>,
+) {
     crate::realms::detach_frame_realm(rt, frame);
     rt.frames.nav_seq = rt.frames.nav_seq.wrapping_add(1).max(1);
     let seq = rt.frames.nav_seq;
@@ -682,7 +691,7 @@ pub fn schedule_child_nav(rt: &mut JsRuntime, frame: NodeId, url: Url) {
     rt.frames.pending_child_ops.retain(|(id, _)| *id != frame);
     rt.frames
         .nav_overrides
-        .insert(frame, (seq, FrameNav::Url(url, None)));
+        .insert(frame, (seq, FrameNav::Url(url, referrer_policy)));
     // Never lift `restricted` early before the new document commits.
     if restricted {
         rt.frames.restricted.insert(frame);

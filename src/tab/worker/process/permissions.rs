@@ -247,8 +247,48 @@ impl Permissions {
                 reply.link = None;
             }
         }
-        update.opened.retain(|(u, _)| content_target(&url, u));
+        let sanitize_initiator = |initiator: &mut Option<Url>| {
+            if matches!(url.scheme.as_str(), "http" | "https") {
+                if !initiator.as_ref().is_some_and(|from| same_page(from, &url)) {
+                    *initiator = Some(url.clone());
+                }
+            } else {
+                *initiator = None;
+            }
+        };
+        update.opened.retain_mut(|(req, _)| {
+            if !content_target(&url, &req.url) {
+                return false;
+            }
+            sanitize_initiator(&mut req.initiator_url);
+            true
+        });
         update.opened.truncate(8);
+        let broker_origin = if matches!(url.scheme.as_str(), "http" | "https") {
+            url.web_origin()
+        } else {
+            String::from("null")
+        };
+        update.popup_ops.retain_mut(|op| match op {
+            ferrum_js::PopupOp::Navigate(_, target, _, initiator, _) => {
+                if !content_target(&url, target) {
+                    return false;
+                }
+                sanitize_initiator(initiator);
+                true
+            }
+            ferrum_js::PopupOp::Close(_) | ferrum_js::PopupOp::Focus(_) => true,
+            ferrum_js::PopupOp::PostMessage(_, payload, source_origin, target_origin) => {
+                if payload.len() > ferrum_js::MAX_POPUP_MESSAGE_BYTES.saturating_mul(2)
+                    || target_origin.len() > 2048
+                {
+                    return false;
+                }
+                *source_origin = broker_origin.clone();
+                true
+            }
+        });
+        update.popup_ops.truncate(32);
         true
     }
 }

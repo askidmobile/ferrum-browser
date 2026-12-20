@@ -320,7 +320,11 @@ pub struct JsRuntime {
     pub(crate) history: crate::history::Session,
     pub pending_navigation: Option<String>,
     pub pending_form: Option<ferrum_net::HttpRequest>,
-    pub pending_open_url: Option<ferrum_net::Url>,
+    pub pending_open_tabs: VecDeque<crate::OpenTabRequest>,
+    pub pending_popup_ops: VecDeque<crate::PopupOp>,
+    pub(crate) next_popup_id: u64,
+    pub(crate) popup_handles: HashMap<u64, ObjId>,
+    pub(crate) named_popups: HashMap<String, u64>,
     pub(crate) submitting: Vec<NodeId>,
     pub(crate) form_data_stack: Vec<NodeId>,
     pub replace_navigation: bool,
@@ -667,7 +671,11 @@ impl JsRuntime {
             history: Default::default(),
             pending_navigation: None,
             pending_form: None,
-            pending_open_url: None,
+            pending_open_tabs: VecDeque::new(),
+            pending_popup_ops: VecDeque::new(),
+            next_popup_id: 1,
+            popup_handles: HashMap::new(),
+            named_popups: HashMap::new(),
             submitting: Vec::new(),
             form_data_stack: Vec::new(),
             replace_navigation: false,
@@ -1603,6 +1611,85 @@ impl JsRuntime {
         )
     }
 
+    /// Marks the popup handle associated with `popup_id` as closed and releases
+    /// its named-popup registration so future calls with the same name open a fresh tab.
+    pub fn mark_popup_closed(&mut self, popup_id: u64) {
+        if let Some(win) = self.popup_handles.remove(&popup_id)
+            && self.heap.get(win.0).is_some_and(|o| o.alive)
+        {
+            self.set_hidden(win, "@@opened_closed", JsVal::Bool(true));
+        }
+        self.named_popups.retain(|_, id| *id != popup_id);
+    }
+
+    /// Delivers a host-routed cross-tab `postMessage` payload to this document's
+    /// top-level `window`, verifying `target_origin` before dispatching `MessageEvent`.
+    pub fn deliver_popup_message(
+        &mut self,
+        payload: &[u8],
+        source_origin: String,
+        target_origin: &str,
+    ) -> bool {
+        let Ok(snapshot) =
+            crate::structured::Snapshot::from_packet(payload, crate::MAX_POPUP_MESSAGE_BYTES)
+        else {
+            return false;
+        };
+        self.with_realm(0, |rt| {
+            let receiver_origin = crate::frames::origin_string(rt);
+            let matches_origin = target_origin == "*"
+                || (!target_origin.is_empty()
+                    && target_origin != "null"
+                    && receiver_origin == target_origin);
+            if !matches_origin {
+                return false;
+            }
+            let (kind, data) = if snapshot.allowed(rt) {
+                ("message", snapshot.restore_with_ports(rt, &[]))
+            } else {
+                ("messageerror", JsVal::Null)
+            };
+            let ev = crate::events::create(rt, kind, true);
+            rt.set_prop_raw(ev, "source", JsVal::Null);
+            rt.set_prop_raw(ev, "origin", JsVal::str(source_origin));
+            rt.set_prop_raw(ev, "data", data);
+            let ports_arr = rt.alloc_frozen_array(Vec::new());
+            rt.set_prop_raw(ev, "ports", JsVal::Object(ports_arr));
+            rt.set_prop_raw(ev, "isTrusted", JsVal::Bool(true));
+            rt.step_budget = rt.task_budget();
+            crate::events::dispatch_dom(rt, None, ev);
+            true
+        })
+    }
+
+    /// Resolves and navigates an existing connected `<iframe>` matching `name`
+    /// reachable from `realm`. Returns `true` if a named iframe was found.
+    pub fn navigate_named_iframe(
+        &mut self,
+        realm: u16,
+        name: &str,
+        url: ferrum_net::Url,
+        referrer_policy: Option<ferrum_net::ReferrerPolicy>,
+    ) -> bool {
+        let Some(frame_nid) = crate::realms::find_named_iframe_from_realm(self, realm, name) else {
+            return false;
+        };
+        let base_url = self
+            .realms
+            .document_base_url_for(realm, &self.document_base_url)
+            .clone();
+        let _ = crate::realms::navigate_iframe_node(
+            self,
+            frame_nid,
+            url.to_string(),
+            &base_url,
+            false,
+            self.fullscreen.transient(),
+            referrer_policy,
+        );
+        true
+    }
+
     #[inline]
     pub(crate) fn transition_shape(&mut self, from: u32, key: &str) -> u32 {
         if from == 0 || self.shape_transitions.len() >= 65_536 {
@@ -2027,6 +2114,10 @@ impl JsRuntime {
                     }
                 }
             }
+        }
+
+        for &handle in self.popup_handles.values() {
+            mark_obj(handle, &mut obj_marked, &mut obj_work);
         }
 
         // 2. Transitive closure over object graph & lexical environments

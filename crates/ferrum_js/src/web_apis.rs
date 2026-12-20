@@ -98,7 +98,9 @@ fn report_error(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, J
     Ok(JsVal::Undefined)
 }
 
-fn window_open_features_noopener(features: &str) -> bool {
+fn window_open_features_flags(features: &str) -> (bool, bool) {
+    let mut noopener = false;
+    let mut noreferrer = false;
     for raw in features.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
         let token = raw.trim();
         if token.is_empty() {
@@ -108,24 +110,76 @@ fn window_open_features_noopener(features: &str) -> bool {
             Some((k, v)) => (k.trim(), Some(v.trim())),
             None => (token, None),
         };
-        if name.eq_ignore_ascii_case("noopener") || name.eq_ignore_ascii_case("noreferrer") {
-            let disabled = val.is_some_and(|v| {
-                v == "0" || v.eq_ignore_ascii_case("no") || v.eq_ignore_ascii_case("false")
-            });
-            if !disabled {
-                return true;
+        let enabled = !val.is_some_and(|v| {
+            v == "0" || v.eq_ignore_ascii_case("no") || v.eq_ignore_ascii_case("false")
+        });
+        if enabled {
+            if name.eq_ignore_ascii_case("noreferrer") {
+                noreferrer = true;
+                noopener = true;
+            } else if name.eq_ignore_ascii_case("noopener") {
+                noopener = true;
             }
         }
     }
-    false
+    (noopener, noreferrer)
 }
 
-fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str) {
-    if let Some(JsVal::Object(win_id)) = rt.get_hidden(loc_id, "@@opened_win")
-        && let Ok(JsVal::Bool(true)) = rt.get_prop(&JsVal::Object(win_id), "closed")
+fn anchor_referrer_policy(
+    doc: &ferrum_html::Document,
+    aid: NodeId,
+) -> Option<ferrum_net::ReferrerPolicy> {
+    let el = doc.as_element(aid)?;
+    if el.get_attr("rel").is_some_and(|v| {
+        v.split_ascii_whitespace()
+            .any(|tok| tok.eq_ignore_ascii_case("noreferrer"))
+    }) {
+        Some(ferrum_net::ReferrerPolicy::NoReferrer)
+    } else {
+        el.get_attr("referrerpolicy")
+            .and_then(ferrum_net::ReferrerPolicy::parse)
+    }
+}
+
+fn resolve_open_target_url(base_url: &ferrum_net::Url, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .as_bytes()
+            .get(..11)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"javascript:"))
+        || trimmed.eq_ignore_ascii_case("about:blank")
+        || trimmed.eq_ignore_ascii_case("about:srcdoc")
     {
+        return trimmed.to_owned();
+    }
+    base_url
+        .join(trimmed)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| trimmed.to_owned())
+}
+
+fn popup_handle_is_closed(rt: &JsRuntime, win_id: ObjId) -> bool {
+    matches!(rt.get_hidden(win_id, "@@opened_closed"), Some(JsVal::Bool(true)))
+}
+
+fn popup_handle_id(rt: &JsRuntime, win_id: ObjId) -> Option<u64> {
+    match rt.get_hidden(win_id, "@@opened_popup_id") {
+        Some(JsVal::Number(n)) if n.is_finite() && n >= 1.0 => Some(n as u64),
+        _ => None,
+    }
+}
+
+fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str, replace: bool) {
+    let Some(JsVal::Object(win_id)) = rt.get_hidden(loc_id, "@@opened_win") else {
+        return;
+    };
+    if popup_handle_is_closed(rt, win_id) {
         return;
     }
+    let Some(popup_id) = popup_handle_id(rt, win_id) else {
+        return;
+    };
     let realm = match rt.get_hidden(loc_id, "@@opened_realm") {
         Some(JsVal::Number(n)) => n as u16,
         _ => 0,
@@ -154,25 +208,111 @@ fn navigate_opened_location(rt: &mut JsRuntime, loc_id: ObjId, raw: &str) {
         && base.allows_navigation_to(&url)
         && rt.base_url.allows_navigation_to(&url)
     {
+        let initiator_url = matches!(rt.base_url.scheme.as_str(), "http" | "https")
+            .then(|| rt.base_url.clone());
         rt.set_hidden(loc_id, "@@opened_href", JsVal::str(url.to_string()));
-        rt.pending_open_url = Some(url);
+        if rt.pending_popup_ops.len() < 64 {
+            rt.pending_popup_ops.push_back(crate::PopupOp::Navigate(
+                popup_id,
+                url,
+                replace,
+                initiator_url,
+                None,
+            ));
+        }
     }
+}
+
+fn popup_post_message(rt: &mut JsRuntime, win_id: ObjId, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    if args.is_empty() {
+        return Err(rt.throw_str("TypeError: 1 argument required, but only 0 present."));
+    }
+    let sender = crate::frames::origin_string(rt);
+    let has_third = args.get(2).is_some_and(|v| !matches!(v, JsVal::Undefined));
+    let (target, transfer_arg, transfer_is_seq) = if !has_third
+        && matches!(
+            args.get(1),
+            None | Some(JsVal::Undefined | JsVal::Null | JsVal::Object(_))
+        ) {
+        if let Some(opts @ JsVal::Object(_)) = args.get(1) {
+            let target = match rt.get_prop(opts, "targetOrigin")? {
+                JsVal::Undefined => "/".into(),
+                v => rt.val_to_string(&v),
+            };
+            (target, Some(opts), false)
+        } else {
+            ("/".into(), None, false)
+        }
+    } else {
+        let target = rt.val_to_string(&args[1]);
+        let t_arg = match args.get(2) {
+            None | Some(JsVal::Undefined) => None,
+            Some(v @ JsVal::Object(_)) => {
+                if matches!(
+                    rt.get_prop(v, "@@iterator")?,
+                    JsVal::Null | JsVal::Undefined
+                ) {
+                    return Err(rt.throw_str("TypeError: expected transfer sequence"));
+                }
+                Some(v)
+            }
+            Some(_) => return Err(rt.throw_str("TypeError: expected transfer sequence")),
+        };
+        (target, t_arg, true)
+    };
+    let target_origin = match target.as_str() {
+        "*" => String::from("*"),
+        "/" => {
+            if sender == "null" {
+                String::new()
+            } else {
+                sender.clone()
+            }
+        }
+        _ => {
+            let parsed = ferrum_net::Url::parse(&target)
+                .map_err(|_| throw_dom_exception(rt, 12, "SyntaxError"))?;
+            let wo = parsed.web_origin();
+            if wo == "null" { String::new() } else { wo }
+        }
+    };
+    let (data, transfers) = crate::structured::prepare(
+        rt,
+        &args[0],
+        transfer_arg,
+        transfer_is_seq,
+        crate::MAX_POPUP_MESSAGE_BYTES,
+    )?;
+    let payload = data
+        .to_packet()
+        .map_err(|_| throw_dom_exception(rt, 25, "DataCloneError"))?;
+    let _ = crate::structured::commit_transfer(rt, transfers);
+    if !popup_handle_is_closed(rt, win_id)
+        && let Some(popup_id) = popup_handle_id(rt, win_id)
+        && rt.pending_popup_ops.len() < 64
+    {
+        rt.pending_popup_ops.push_back(crate::PopupOp::PostMessage(
+            popup_id,
+            payload,
+            sender,
+            target_origin,
+        ));
+    }
+    Ok(JsVal::Undefined)
 }
 
 fn make_opened_window_handle(
     rt: &mut JsRuntime,
+    popup_id: u64,
     base_url: ferrum_net::Url,
-    initial_url: Option<ferrum_net::Url>,
+    initial_url: ferrum_net::Url,
     opener: ObjId,
     realm: u16,
-) -> JsVal {
+) -> ObjId {
     let win = rt.alloc_plain_obj();
     let loc = rt.alloc_plain_obj();
-    let href = initial_url
-        .map(|u| u.to_string())
-        .unwrap_or_else(|| String::from("about:blank"));
     rt.set_hidden(loc, "@@opened_base", JsVal::str(base_url.to_string()));
-    rt.set_hidden(loc, "@@opened_href", JsVal::str(href));
+    rt.set_hidden(loc, "@@opened_href", JsVal::str(initial_url.to_string()));
     rt.set_hidden(loc, "@@opened_realm", JsVal::Number(realm as f64));
     rt.set_hidden(loc, "@@opened_win", JsVal::Object(win));
 
@@ -189,23 +329,30 @@ fn make_opened_window_handle(
             && let Some(arg) = args.first()
         {
             let raw = rt.val_to_string(arg);
-            navigate_opened_location(rt, id, &raw);
+            navigate_opened_location(rt, id, &raw, false);
         }
         Ok(JsVal::Undefined)
     });
     rt.heap[loc.0].accessor("href", href_get, true, true);
     rt.heap[loc.0].accessor("href", href_set, false, true);
-    for method in ["assign", "replace"] {
-        rt.set_native_method(loc, method, |rt, this, args| {
-            if let JsVal::Object(id) = this
-                && let Some(arg) = args.first()
-            {
-                let raw = rt.val_to_string(arg);
-                navigate_opened_location(rt, id, &raw);
-            }
-            Ok(JsVal::Undefined)
-        });
-    }
+    rt.set_native_method(loc, "assign", |rt, this, args| {
+        if let JsVal::Object(id) = this
+            && let Some(arg) = args.first()
+        {
+            let raw = rt.val_to_string(arg);
+            navigate_opened_location(rt, id, &raw, false);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(loc, "replace", |rt, this, args| {
+        if let JsVal::Object(id) = this
+            && let Some(arg) = args.first()
+        {
+            let raw = rt.val_to_string(arg);
+            navigate_opened_location(rt, id, &raw, true);
+        }
+        Ok(JsVal::Undefined)
+    });
     rt.set_native_method(loc, "toString", |rt, this, _| {
         if let JsVal::Object(id) = this
             && let Some(v) = rt.get_hidden(id, "@@opened_href")
@@ -216,7 +363,15 @@ fn make_opened_window_handle(
     });
 
     rt.set_hidden(win, "@@opened_loc", JsVal::Object(loc));
-    rt.set_prop_raw(win, "closed", JsVal::Bool(false));
+    rt.set_hidden(win, "@@opened_popup_id", JsVal::Number(popup_id as f64));
+    rt.set_hidden(win, "@@opened_closed", JsVal::Bool(false));
+    let closed_get = rt.alloc_native_fn("get closed", |rt, this, _| {
+        if let JsVal::Object(id) = this {
+            return Ok(JsVal::Bool(popup_handle_is_closed(rt, id)));
+        }
+        Ok(JsVal::Bool(true))
+    });
+    rt.heap[win.0].accessor("closed", closed_get, true, true);
     rt.set_prop_raw(win, "opener", JsVal::Object(opener));
     rt.set_prop_raw(win, "window", JsVal::Object(win));
     rt.set_prop_raw(win, "self", JsVal::Object(win));
@@ -234,22 +389,43 @@ fn make_opened_window_handle(
             && let Some(arg) = args.first()
         {
             let raw = rt.val_to_string(arg);
-            navigate_opened_location(rt, loc_id, &raw);
+            navigate_opened_location(rt, loc_id, &raw, false);
         }
         Ok(JsVal::Undefined)
     });
     rt.heap[win.0].accessor("location", loc_get, true, true);
     rt.heap[win.0].accessor("location", loc_set, false, true);
-    rt.set_native_method(win, "focus", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(win, "blur", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(win, "postMessage", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(win, "close", |rt, this, _| {
-        if let JsVal::Object(id) = this {
-            rt.set_prop_raw(id, "closed", JsVal::Bool(true));
+    rt.set_native_method(win, "focus", |rt, this, _| {
+        if let JsVal::Object(id) = this
+            && !popup_handle_is_closed(rt, id)
+            && let Some(popup_id) = popup_handle_id(rt, id)
+            && rt.pending_popup_ops.len() < 64
+        {
+            rt.pending_popup_ops.push_back(crate::PopupOp::Focus(popup_id));
         }
         Ok(JsVal::Undefined)
     });
-    JsVal::Object(win)
+    rt.set_native_method(win, "blur", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(win, "postMessage", |rt, this, args| {
+        let JsVal::Object(id) = this else {
+            return Err(rt.throw_str("TypeError: invalid window receiver"));
+        };
+        popup_post_message(rt, id, args)
+    });
+    rt.set_native_method(win, "close", |rt, this, _| {
+        if let JsVal::Object(id) = this
+            && !popup_handle_is_closed(rt, id)
+            && let Some(popup_id) = popup_handle_id(rt, id)
+        {
+            rt.mark_popup_closed(popup_id);
+            if rt.pending_popup_ops.len() < 64 {
+                rt.pending_popup_ops.push_back(crate::PopupOp::Close(popup_id));
+            }
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.popup_handles.insert(popup_id, win);
+    win
 }
 
 /// `window.open(url, target, features)` (WHATWG HTML §7.2.2).
@@ -268,7 +444,8 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
     };
     let target = raw_target.trim();
     let target = if target.is_empty() { "_blank" } else { target };
-    let noopener = window_open_features_noopener(&features);
+    let (noopener, noreferrer) = window_open_features_flags(&features);
+    let referrer_policy = noreferrer.then_some(ferrum_net::ReferrerPolicy::NoReferrer);
     let caller_realm = rt.realms.current;
     let caller_global = rt.global_obj;
     let user_activation = rt.fullscreen.transient();
@@ -276,15 +453,22 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
         .realms
         .document_base_url_for(caller_realm, &rt.document_base_url)
         .clone();
+    let caller_doc_url = rt.base_url.clone();
+    let resolved_for_frame = resolve_open_target_url(&base_url, &raw_url);
 
-    if target.eq_ignore_ascii_case("_self") {
+    let is_self_name = !target.eq_ignore_ascii_case("_blank")
+        && !target.eq_ignore_ascii_case("_top")
+        && !target.eq_ignore_ascii_case("_parent")
+        && crate::frames::window_name_for_realm(rt, caller_realm).as_deref() == Some(target);
+    if target.eq_ignore_ascii_case("_self") || is_self_name {
         if !raw_url.trim().is_empty() {
-            let _ = crate::realms::navigate_location_inner(
+            let _ = crate::realms::navigate_location_with_referrer(
                 rt,
                 caller_realm,
-                raw_url,
+                resolved_for_frame,
                 false,
                 user_activation,
+                referrer_policy,
             );
         }
         return Ok(if noopener {
@@ -293,12 +477,35 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
             JsVal::Object(caller_global)
         });
     }
-    if target.eq_ignore_ascii_case("_top") {
+    let is_top_name = !target.eq_ignore_ascii_case("_blank")
+        && !target.eq_ignore_ascii_case("_parent")
+        && crate::frames::window_name_for_realm(rt, 0).as_deref() == Some(target);
+    if target.eq_ignore_ascii_case("_top") || is_top_name {
         if caller_realm != 0 && !crate::realms::sandbox_allows_top_nav(rt, caller_realm, user_activation) {
             return Ok(JsVal::Null);
         }
         if !raw_url.trim().is_empty() {
-            let _ = crate::realms::navigate_location_inner(rt, 0, raw_url, false, user_activation);
+            if rt.frames.depth > 0 {
+                if let Ok(url) = ferrum_net::Url::parse_web(&resolved_for_frame, Some(&base_url))
+                    && !url.scheme.eq_ignore_ascii_case("javascript")
+                    && rt.frames.nav_outbox.len() < 64
+                {
+                    rt.frames.nav_outbox.push_back(crate::frames::RemoteNav {
+                        to: crate::frames::Endpoint::Top,
+                        url,
+                        replace: false,
+                    });
+                }
+            } else {
+                let _ = crate::realms::navigate_location_with_referrer(
+                    rt,
+                    0,
+                    resolved_for_frame,
+                    false,
+                    user_activation,
+                    referrer_policy,
+                );
+            }
         }
         return Ok(if noopener {
             JsVal::Null
@@ -308,6 +515,25 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
         });
     }
     if target.eq_ignore_ascii_case("_parent") {
+        if caller_realm == 0 && rt.frames.depth > 0 {
+            if !raw_url.trim().is_empty()
+                && let Ok(url) = ferrum_net::Url::parse_web(&resolved_for_frame, Some(&base_url))
+                && !url.scheme.eq_ignore_ascii_case("javascript")
+                && rt.frames.nav_outbox.len() < 64
+            {
+                rt.frames.nav_outbox.push_back(crate::frames::RemoteNav {
+                    to: crate::frames::Endpoint::Parent,
+                    url,
+                    replace: false,
+                });
+            }
+            return Ok(if noopener {
+                JsVal::Null
+            } else {
+                rt.get_prop(&JsVal::Object(caller_global), "parent")
+                    .unwrap_or(JsVal::Null)
+            });
+        }
         let parent_realm = if caller_realm == 0 {
             0
         } else {
@@ -323,12 +549,13 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
             return Ok(JsVal::Null);
         }
         if !raw_url.trim().is_empty() {
-            let _ = crate::realms::navigate_location_inner(
+            let _ = crate::realms::navigate_location_with_referrer(
                 rt,
                 parent_realm,
-                raw_url,
+                resolved_for_frame,
                 false,
                 user_activation,
+                referrer_policy,
             );
         }
         return Ok(if noopener {
@@ -339,53 +566,173 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
         });
     }
 
-    // `_blank` or named auxiliary browsing context: opens a new tab subject to
-    // sandbox `allow-popups` and transient user activation (popup blocker).
+    // Resolve existing named embedded `<iframe>` browsing contexts before popup
+    // restrictions or creating a new auxiliary tab.
+    if !target.eq_ignore_ascii_case("_blank")
+        && let Some(frame_nid) = crate::realms::find_named_iframe_from_realm(rt, caller_realm, target)
+    {
+        if !raw_url.trim().is_empty() {
+            let _ = crate::realms::navigate_iframe_node(
+                rt,
+                frame_nid,
+                resolved_for_frame,
+                &base_url,
+                false,
+                user_activation,
+                referrer_policy,
+            );
+        }
+        return Ok(if noopener {
+            JsVal::Null
+        } else {
+            iframe_content_window(rt, frame_nid)
+        });
+    }
+    if !target.eq_ignore_ascii_case("_blank") && rt.frames.depth > 0 {
+        fn find_remote_named(
+            entries: &[crate::frames::FrameEntry],
+            name: &str,
+        ) -> Option<crate::frames::Endpoint> {
+            for e in entries {
+                if e.name == name {
+                    return Some(match e.target {
+                        crate::frames::ChildTarget::SelfWindow => crate::frames::Endpoint::Local,
+                        crate::frames::ChildTarget::ParentWindow => crate::frames::Endpoint::Parent,
+                        crate::frames::ChildTarget::Sibling(id) => crate::frames::Endpoint::Sibling(id),
+                        crate::frames::ChildTarget::TopChild(id) => crate::frames::Endpoint::TopChild(id),
+                        crate::frames::ChildTarget::RemotePath(p) => {
+                            crate::frames::Endpoint::RemotePath(p)
+                        }
+                    });
+                }
+                if let Some(ep) = find_remote_named(&e.children, name) {
+                    return Some(ep);
+                }
+            }
+            None
+        }
+        if let Some(ep) = find_remote_named(&rt.frames.parent_frames, target)
+            .or_else(|| find_remote_named(&rt.frames.top_frames, target))
+        {
+            if !raw_url.trim().is_empty()
+                && let Ok(url) = ferrum_net::Url::parse_web(&resolved_for_frame, Some(&base_url))
+                && !url.scheme.eq_ignore_ascii_case("javascript")
+                && rt.frames.nav_outbox.len() < 64
+            {
+                rt.frames.nav_outbox.push_back(crate::frames::RemoteNav {
+                    to: ep,
+                    url,
+                    replace: false,
+                });
+            }
+            return Ok(if noopener {
+                JsVal::Null
+            } else {
+                crate::frames::proxy(rt, ep)
+            });
+        }
+    }
+
+    let trimmed = raw_url.trim();
+    let initiator_url = matches!(caller_doc_url.scheme.as_str(), "http" | "https")
+        .then_some(caller_doc_url);
+
+    // Reuse an existing still-open named popup tab opened by this browsing context.
+    if !target.eq_ignore_ascii_case("_blank")
+        && let Some(&existing_id) = rt.named_popups.get(target)
+        && let Some(&existing_win) = rt.popup_handles.get(&existing_id)
+        && !popup_handle_is_closed(rt, existing_win)
+    {
+        if !trimmed.is_empty()
+            && !trimmed
+                .as_bytes()
+                .get(..11)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"javascript:"))
+            && let Ok(resolved) = base_url.join(trimmed)
+            && matches!(resolved.scheme.as_str(), "http" | "https")
+            && base_url.allows_navigation_to(&resolved)
+            && rt.base_url.allows_navigation_to(&resolved)
+        {
+            if let Some(JsVal::Object(loc_id)) = rt.get_hidden(existing_win, "@@opened_loc") {
+                rt.set_hidden(loc_id, "@@opened_href", JsVal::str(resolved.to_string()));
+            }
+            if rt.pending_popup_ops.len() < 64 {
+                rt.pending_popup_ops.push_back(crate::PopupOp::Navigate(
+                    existing_id,
+                    resolved,
+                    false,
+                    initiator_url,
+                    referrer_policy,
+                ));
+            }
+        }
+        return Ok(if noopener {
+            JsVal::Null
+        } else {
+            JsVal::Object(existing_win)
+        });
+    }
+
+    // `_blank` or unmatched named auxiliary browsing context: opens a new tab
+    // subject to sandbox `allow-popups` and transient user activation.
     if caller_realm != 0 && !crate::realms::sandbox_allows_chain(rt, caller_realm, "allow-popups") {
         return Ok(JsVal::Null);
     }
     if !user_activation {
         return Ok(JsVal::Null);
     }
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
-        if noopener {
-            return Ok(JsVal::Null);
-        }
-        return Ok(make_opened_window_handle(
-            rt,
-            base_url,
-            None,
-            caller_global,
-            caller_realm,
-        ));
-    }
-    if trimmed
+    let resolved = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        ferrum_net::Url::parse("about:blank").expect("about:blank is valid")
+    } else if trimmed
         .as_bytes()
         .get(..11)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"javascript:"))
     {
         return Ok(JsVal::Null);
-    }
-    let Ok(resolved) = base_url.join(trimmed) else {
-        return Ok(JsVal::Null);
-    };
-    if !matches!(resolved.scheme.as_str(), "http" | "https")
-        || !rt.base_url.allows_navigation_to(&resolved)
-    {
-        return Ok(JsVal::Null);
-    }
-    rt.pending_open_url = Some(resolved.clone());
-    if noopener {
-        Ok(JsVal::Null)
     } else {
-        Ok(make_opened_window_handle(
-            rt,
-            base_url,
-            Some(resolved),
-            caller_global,
-            caller_realm,
-        ))
+        let Ok(url) = base_url.join(trimmed) else {
+            return Ok(JsVal::Null);
+        };
+        if !matches!(url.scheme.as_str(), "http" | "https")
+            || !base_url.allows_navigation_to(&url)
+            || !rt.base_url.allows_navigation_to(&url)
+        {
+            return Ok(JsVal::Null);
+        }
+        url
+    };
+    if rt.pending_open_tabs.len() >= 8 {
+        return Ok(JsVal::Null);
+    }
+    let popup_id = if noopener {
+        None
+    } else {
+        let id = rt.next_popup_id;
+        rt.next_popup_id = rt.next_popup_id.wrapping_add(1).max(1);
+        Some(id)
+    };
+    rt.pending_open_tabs.push_back(crate::OpenTabRequest {
+        url: resolved.clone(),
+        initiator_url,
+        referrer_policy,
+        popup_id,
+    });
+    match popup_id {
+        None => Ok(JsVal::Null),
+        Some(id) => {
+            let win = make_opened_window_handle(
+                rt,
+                id,
+                base_url,
+                resolved,
+                caller_global,
+                caller_realm,
+            );
+            if !target.eq_ignore_ascii_case("_blank") {
+                rt.named_popups.insert(target.to_owned(), id);
+            }
+            Ok(JsVal::Object(win))
+        }
     }
 }
 
@@ -2775,45 +3122,83 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             {
                 let target = rt.doc.get_attribute(aid, "target").unwrap_or_default();
                 let target = target.trim();
-                let opens_new_tab = target.eq_ignore_ascii_case("_blank")
-                    || (target_realm == 0
-                        && !target.is_empty()
-                        && !target.eq_ignore_ascii_case("_self")
-                        && !target.eq_ignore_ascii_case("_top")
-                        && !target.eq_ignore_ascii_case("_parent"));
-                if opens_new_tab {
-                    let allowed_sandbox = target_realm == 0
-                        || crate::realms::sandbox_allows_chain(rt, target_realm, "allow-popups");
-                    if allowed_sandbox
-                        && rt.fullscreen.transient()
-                        && let Ok(resolved) = rt.node_base_url(aid).join(url.trim())
-                        && matches!(resolved.scheme.as_str(), "http" | "https")
-                        && rt.base_url.allows_navigation_to(&resolved)
-                    {
-                        rt.pending_open_url = Some(resolved);
-                    }
-                } else if target_realm == 0 {
-                    let _ = crate::realms::navigate_location(rt, 0, url, false);
+                let ref_pol = anchor_referrer_policy(&rt.doc, aid);
+                let node_base = rt.node_base_url(aid).clone();
+                let resolved_str = resolve_open_target_url(&node_base, &url);
+                let is_named_iframe = !target.is_empty()
+                    && !target.eq_ignore_ascii_case("_blank")
+                    && !target.eq_ignore_ascii_case("_self")
+                    && !target.eq_ignore_ascii_case("_top")
+                    && !target.eq_ignore_ascii_case("_parent");
+                if is_named_iframe
+                    && let Some(frame_nid) =
+                        crate::realms::find_named_iframe_from_realm(rt, target_realm, target)
+                {
+                    let _ = crate::realms::navigate_iframe_node(
+                        rt,
+                        frame_nid,
+                        resolved_str,
+                        &node_base,
+                        false,
+                        rt.fullscreen.transient(),
+                        ref_pol,
+                    );
                 } else {
-                    let nav_realm = if target.eq_ignore_ascii_case("_top") {
-                        Some(0)
-                    } else if target.eq_ignore_ascii_case("_parent") {
-                        rt.realms.meta(target_realm).and_then(|m| m.parent_realm)
-                    } else if target.is_empty() || target.eq_ignore_ascii_case("_self") {
-                        Some(target_realm)
+                    let opens_new_tab = target.eq_ignore_ascii_case("_blank")
+                        || (target_realm == 0 && is_named_iframe);
+                    if opens_new_tab {
+                        let allowed_sandbox = target_realm == 0
+                            || crate::realms::sandbox_allows_chain(rt, target_realm, "allow-popups");
+                        if allowed_sandbox
+                            && rt.fullscreen.transient()
+                            && let Ok(resolved) = node_base.join(url.trim())
+                            && matches!(resolved.scheme.as_str(), "http" | "https")
+                            && rt.base_url.allows_navigation_to(&resolved)
+                            && rt.pending_open_tabs.len() < 8
+                        {
+                            let initiator_url = matches!(rt.base_url.scheme.as_str(), "http" | "https")
+                                .then(|| rt.base_url.clone());
+                            rt.pending_open_tabs.push_back(crate::OpenTabRequest {
+                                url: resolved,
+                                initiator_url,
+                                referrer_policy: ref_pol,
+                                popup_id: None,
+                            });
+                        }
+                    } else if target_realm == 0 {
+                        let _ = crate::realms::navigate_location_with_referrer(
+                            rt,
+                            0,
+                            resolved_str,
+                            false,
+                            rt.fullscreen.transient(),
+                            ref_pol,
+                        );
                     } else {
-                        None
-                    };
-                    if let Some(nr) = nav_realm {
-                        let next = if nr == target_realm && url.trim().starts_with('#') {
-                            url
+                        let nav_realm = if target.eq_ignore_ascii_case("_top") {
+                            Some(0)
+                        } else if target.eq_ignore_ascii_case("_parent") {
+                            rt.realms.meta(target_realm).and_then(|m| m.parent_realm)
+                        } else if target.is_empty() || target.eq_ignore_ascii_case("_self") {
+                            Some(target_realm)
                         } else {
-                            rt.node_base_url(aid)
-                                .join(url.trim())
-                                .map(|u| u.to_string())
-                                .unwrap_or(url)
+                            None
                         };
-                        let _ = crate::realms::navigate_location(rt, nr, next, false);
+                        if let Some(nr) = nav_realm {
+                            let next = if nr == target_realm && url.trim().starts_with('#') {
+                                url
+                            } else {
+                                resolved_str
+                            };
+                            let _ = crate::realms::navigate_location_with_referrer(
+                                rt,
+                                nr,
+                                next,
+                                false,
+                                rt.fullscreen.transient(),
+                                ref_pol,
+                            );
+                        }
                     }
                 }
             }

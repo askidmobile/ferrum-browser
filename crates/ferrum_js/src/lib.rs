@@ -31,6 +31,8 @@ mod mutations;
 mod observers;
 mod performance;
 pub mod frames;
+pub mod popup;
+pub use popup::{MAX_POPUP_MESSAGE_BYTES, OpenTabRequest, PopupOp};
 pub(crate) mod realms;
 pub mod fullscreen;
 mod geometry;

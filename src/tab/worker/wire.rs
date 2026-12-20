@@ -371,7 +371,8 @@ pub(super) struct Update {
     pointer: Option<Cursor>,
     pub context: Option<ContextReply>,
     inspector: Option<Inspector>,
-    pub opened: VecDeque<(Url, bool)>,
+    pub opened: VecDeque<(ferrum_js::OpenTabRequest, bool)>,
+    pub popup_ops: VecDeque<ferrum_js::PopupOp>,
     pub ack: u64,
 }
 wire_fields!(Update {
@@ -386,6 +387,7 @@ wire_fields!(Update {
     context,
     inspector,
     opened,
+    popup_ops,
     ack
 });
 impl Update {
@@ -422,6 +424,7 @@ impl Update {
                 context: out.context,
                 inspector: out.inspector,
                 opened: out.opened,
+                popup_ops: out.popup_ops,
                 ack: out.ack,
             },
             out.frame,
@@ -467,6 +470,7 @@ impl Update {
         }
         let has_frame = self.delta.is_some() || self.frame_shm.is_some();
         if self.opened.len() > MAX_INPUT
+            || self.popup_ops.len() > MAX_INPUT
             || (self.delta.is_some() && self.frame_shm.is_some())
             || (has_frame && self.status.is_none())
         {
@@ -489,6 +493,7 @@ impl Update {
             context: self.context,
             inspector: self.inspector,
             opened: self.opened,
+            popup_ops: self.popup_ops,
             ack: self.ack,
         })
     }
@@ -572,6 +577,12 @@ impl Output {
                 .opened
                 .into_iter()
                 .take(MAX_INPUT.saturating_sub(self.opened.len())),
+        );
+        self.popup_ops.extend(
+            other
+                .popup_ops
+                .into_iter()
+                .take(MAX_INPUT.saturating_sub(self.popup_ops.len())),
         );
         self.ack = other.ack;
         (spare_frames, spare_video)

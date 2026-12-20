@@ -856,6 +856,7 @@ fn paint(
             && out.video.is_none()
             && out.inspector.is_none()
             && out.opened.is_empty()
+            && out.popup_ops.is_empty()
             && out.icon.is_none()
             && out.pointer.is_none()
             && out.context.is_none()

@@ -520,15 +520,26 @@ impl BrowserApp {
     }
 
     pub fn open_new_tab(&mut self, url: Url, switch_to: bool) {
+        self.open_new_tab_request(ferrum_js::OpenTabRequest::bare(url), switch_to, None);
+    }
+
+    pub fn open_new_tab_request(
+        &mut self,
+        request: ferrum_js::OpenTabRequest,
+        switch_to: bool,
+        opener_tab_id: Option<u32>,
+    ) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
+        let popup_id = request.popup_id;
+        let http_req = request.into_http_request();
         let vp = self.chrome_layout.webpage_viewport;
         let width = vp.width + crate::ui::scrollbar_gutter(&self.cur_tab().url)
-            - crate::ui::scrollbar_gutter(&url);
+            - crate::ui::scrollbar_gutter(&http_req.url);
         let mut tab = if self.threaded {
-            Tab::desktop(
+            Tab::desktop_with_request(
                 id,
-                url,
+                http_req,
                 self.http.clone(),
                 &mut self.storage,
                 width,
@@ -537,8 +548,16 @@ impl BrowserApp {
                 Arc::clone(&self.ui_wake),
             )
         } else {
-            Tab::new(id,url,self.http.clone(),&mut self.storage,width,vp.height)
+            Tab::new_with_request(
+                id,
+                http_req,
+                self.http.clone(),
+                &mut self.storage,
+                width,
+                vp.height,
+            )
         };
+        tab.opener = opener_tab_id.zip(popup_id);
         tab.configure_gpu_video(self.gpu_video_overlay);
         self.tabs.push(tab);
         if switch_to {
@@ -547,6 +566,55 @@ impl BrowserApp {
         }
         self.top_chrome_dirty = true;
         self.needs_redraw = true;
+    }
+
+    pub(crate) fn apply_popup_op(&mut self, opener_tab_id: u32, op: ferrum_js::PopupOp) {
+        match op {
+            ferrum_js::PopupOp::Navigate(popup_id, url, replace, initiator_url, referrer_policy) => {
+                if let Some(tab) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.opener == Some((opener_tab_id, popup_id)))
+                {
+                    let mut req = ferrum_net::HttpRequest::get(url);
+                    req.initiator_url = initiator_url;
+                    req.referrer_policy = referrer_policy;
+                    tab.send_request(req, !replace, &mut self.storage);
+                    self.top_chrome_dirty = true;
+                    self.needs_redraw = true;
+                }
+            }
+            ferrum_js::PopupOp::Close(popup_id) => {
+                if let Some(idx) = self
+                    .tabs
+                    .iter()
+                    .position(|t| t.opener == Some((opener_tab_id, popup_id)))
+                {
+                    self.close_tab(idx);
+                }
+            }
+            ferrum_js::PopupOp::Focus(popup_id) => {
+                if let Some(idx) = self
+                    .tabs
+                    .iter()
+                    .position(|t| t.opener == Some((opener_tab_id, popup_id)))
+                {
+                    self.active_tab = idx;
+                    self.refresh_after_tab_switch();
+                    self.top_chrome_dirty = true;
+                    self.needs_redraw = true;
+                }
+            }
+            ferrum_js::PopupOp::PostMessage(popup_id, payload, source_origin, target_origin) => {
+                if let Some(tab) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.opener == Some((opener_tab_id, popup_id)))
+                {
+                    tab.deliver_popup_message(payload, source_origin, target_origin);
+                }
+            }
+        }
     }
 
     // A tab disappears from the UI immediately. Keep ownership until its
@@ -604,6 +672,7 @@ impl BrowserApp {
             }
         }
         if self.tabs.len() <= 1 {
+            self.tabs[0].opener = None;
             let home = self.storage.settings.home();
             self.tabs[0].navigate(home, true, &mut self.storage);
             self.refresh_after_tab_switch();
@@ -611,6 +680,11 @@ impl BrowserApp {
             return;
         }
         let mut removed = self.tabs.remove(index);
+        if let Some((opener_tab_id, popup_id)) = removed.opener
+            && let Some(opener) = self.tabs.iter_mut().find(|t| t.id == opener_tab_id)
+        {
+            opener.notify_popup_closed(popup_id);
+        }
         self.http.cache.on_tab_closed(removed.id);
         self.devtools_console.remove(removed.id);
         self.devtools_network.remove(removed.id);
@@ -959,6 +1033,7 @@ impl BrowserApp {
         }
         let allow_gpu_video = self.gpu_video_overlay;
         let mut new_tabs = Vec::new();
+        let mut popup_ops = Vec::new();
         let mut title_changed = false;
         let mut preferences = false;
 
@@ -968,10 +1043,11 @@ impl BrowserApp {
             let focused = visible && self.window_focused && self.focus==ActiveFocus::Page;
             let loading = tab.is_loading();
             let had_link = tab.hovered_link.is_some();
+            let tab_id = tab.id;
             tab.configure_gpu_video(allow_gpu_video);
             tab.prepare_panel(visible,focused,(visible && self.show_devtools).then_some(self.devtools_tab));
             match tab.tick(&mut self.storage) {
-                TabAction::OpenNewTab(u) => new_tabs.push((u,false)),
+                TabAction::OpenNewTab(req) => new_tabs.push((tab_id, req, false)),
                 TabAction::TitleOrUrlChanged => {
                     title_changed |= active;
                     self.top_chrome_dirty = true;
@@ -979,7 +1055,12 @@ impl BrowserApp {
                 }
                 _ => {}
             }
-            new_tabs.extend(tab.opened_by_page().into_iter().map(|(url,focus)|(url,focus && active)));
+            new_tabs.extend(
+                tab.opened_by_page()
+                    .into_iter()
+                    .map(|(req, focus)| (tab_id, req, focus && active)),
+            );
+            popup_ops.extend(tab.take_popup_ops().into_iter().map(|op| (tab_id, op)));
             if std::mem::take(&mut tab.preferences_pending) && focused
                 && tab.url.scheme == "about" && tab.url.opaque.as_deref() == Some("settings")
             {
@@ -1003,8 +1084,11 @@ impl BrowserApp {
         if preferences && !self.is_fullscreen() && self.context_menu.is_none() {
             self.open_menu(crate::ui::MenuPage::Preferences, Some(1));
         }
-        for (u,active) in new_tabs {
-            self.open_new_tab(u, active);
+        for (opener_id, req, active) in new_tabs {
+            self.open_new_tab_request(req, active, Some(opener_id));
+        }
+        for (opener_id, op) in popup_ops {
+            self.apply_popup_op(opener_id, op);
         }
         let (x, y) = self.mouse_pos;
         if self.has_console_edge_autoscroll() {
@@ -1312,6 +1396,7 @@ impl BrowserApp {
                         self.pending_page_menu = None;
                         None
                     };
+                    let opener_id = self.tabs[self.active_tab].id;
                     let action = self.tabs[self.active_tab].release_mouse(
                         vp,
                         button,
@@ -1321,13 +1406,23 @@ impl BrowserApp {
                         &mut self.storage,
                         menu,
                     );
+                    let extra_opened = self.tabs[self.active_tab].opened_by_page();
+                    let extra_ops = self.tabs[self.active_tab].take_popup_ops();
                     match action {
-                        TabAction::OpenNewTab(u) => self.open_new_tab(u, true),
+                        TabAction::OpenNewTab(req) => {
+                            self.open_new_tab_request(req, true, Some(opener_id));
+                        }
                         TabAction::TitleOrUrlChanged => {
                             self.sync_omnibox_from_active_tab();
                             window.set_title(&self.window_title());
                         }
                         TabAction::None => {}
+                    }
+                    for (req, focus) in extra_opened {
+                        self.open_new_tab_request(req, focus, Some(opener_id));
+                    }
+                    for op in extra_ops {
+                        self.apply_popup_op(opener_id, op);
                     }
                     self.finish_page_menu();
                     self.needs_redraw = true;

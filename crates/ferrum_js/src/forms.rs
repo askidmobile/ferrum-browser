@@ -437,8 +437,14 @@ pub fn submit(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>, fire:
     if nav_target.eq_ignore_ascii_case("_blank") {
         if crate::realms::sandbox_allows_chain(rt, form_realm, "allow-popups")
             && matches!(req.url.scheme.as_str(), "http" | "https")
+            && rt.pending_open_tabs.len() < 8
         {
-            rt.pending_open_url = Some(req.url);
+            rt.pending_open_tabs.push_back(crate::OpenTabRequest {
+                url: req.url,
+                initiator_url: req.initiator_url,
+                referrer_policy: req.referrer_policy,
+                popup_id: None,
+            });
         }
         return;
     }

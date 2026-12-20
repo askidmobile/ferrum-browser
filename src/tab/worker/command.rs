@@ -25,6 +25,8 @@ pub(in crate::tab) enum Command {
     KeyUp(Key, String, u32, Modifiers),
     KeyDown(Key, String, u32, Modifiers, bool),
     Char(char),
+    PopupClosed(u64),
+    DeliverPopupMessage(Vec<u8>, String, String),
 }
 impl Command {
     pub(super) fn run(
@@ -75,6 +77,12 @@ impl Command {
             Self::Char(c) => {
                 tab.handle_char_input(c);
             }
+            Self::PopupClosed(popup_id) => {
+                tab.notify_popup_closed(popup_id);
+            }
+            Self::DeliverPopupMessage(payload, source_origin, target_origin) => {
+                tab.deliver_popup_message(payload, source_origin, target_origin);
+            }
         }
         TabAction::None
     }
@@ -85,5 +93,6 @@ ferrum_platform::wire_enum!(Command{
     11=>ResetFind,12=>Inspect(version,node),13=>Reflow(restore,x,y),
     14=>MouseDown(vp,b,x,y,m),15=>MouseUp(vp,b,x,y,m,menu),16=>Console(code),
     17=>KeyUp(k,code,n,m),18=>KeyDown(k,code,n,m,repeat),19=>Char(c),20=>ClearConsole,
-    21=>ClearNetLog,22=>ClearPerfLog
+    21=>ClearNetLog,22=>ClearPerfLog,23=>PopupClosed(id),
+    24=>DeliverPopupMessage(payload,source,target)
 });
