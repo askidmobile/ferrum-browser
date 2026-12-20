@@ -41,6 +41,7 @@ pub struct Remote {
     final_url: String,
     etag: Option<String>,
     full: Option<Vec<u8>>,
+    covered: Vec<(u64, u64)>,
     window: VecDeque<(u64, Vec<u8>)>,
     pub origin_tainted: bool,
     taint_flag: Arc<AtomicBool>,
@@ -110,6 +111,7 @@ impl Remote {
             final_url: String::new(),
             etag: None,
             full: None,
+            covered: Vec::new(),
             window: VecDeque::new(),
             origin_tainted: cross_no_cors,
             taint_flag,
@@ -135,10 +137,12 @@ impl Remote {
             r.etag = strong(&first);
             r.final_url = first.final_url.to_string();
             if range.last + 1 == range.total {
+                r.mark_covered(0, range.total);
                 r.full = Some(first.body);
                 return Ok(r);
             }
             if r.etag.is_some() {
+                r.mark_covered(0, first.body.len() as u64);
                 r.window.push_back((0, first.body));
                 return Ok(r);
             }
@@ -157,8 +161,27 @@ impl Remote {
         }
         r.size = first.body.len() as u64;
         r.final_url = first.final_url.to_string();
+        r.mark_covered(0, r.size);
         r.full = Some(first.body);
         Ok(r)
+    }
+    fn mark_covered(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        self.covered.push((start, end));
+        self.covered.sort_unstable_by_key(|r| r.0);
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.covered.len());
+        for (s, e) in self.covered.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+        self.covered = merged;
     }
     pub fn final_url(&self) -> &str {
         &self.final_url
@@ -167,7 +190,7 @@ impl Remote {
         self.size
     }
     pub fn is_fully_downloaded(&self) -> bool {
-        self.full.is_some() || (self.size > 0 && self.fetched.saturating_add(self.cached) >= self.size)
+        self.full.is_some() || (self.size > 0 && self.covered.as_slice() == [(0, self.size)])
     }
     fn fetch(&mut self, at: Option<u64>) -> Res<HttpResponse> {
         self.cancel.check()?;
@@ -219,6 +242,7 @@ impl Remote {
             if self.window.len() >= WINDOW {
                 self.window.pop_front();
             }
+            self.mark_covered(start, start + response.body.len() as u64);
             self.window.push_back((start, response.body));
         }
         Ok(&self.window.back().unwrap().1)
@@ -264,5 +288,48 @@ impl Bytes for Remote {
         }
         (from / BLOCK..=(to - 1) / BLOCK)
             .all(|i| self.window.iter().any(|(off, _)| *off == i * BLOCK))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_net::Url;
+
+    #[test]
+    fn repeated_range_evictions_do_not_declare_media_complete_until_unique_coverage_is_full() {
+        let mut r = Remote {
+            client: HttpClient::new(),
+            request: HttpRequest::get(Url::parse("https://media.example.test/video.mp4").unwrap()),
+            cancel: Cancel::default(),
+            size: BLOCK * 4,
+            final_url: String::from("https://media.example.test/video.mp4"),
+            etag: Some(String::from("\"v1\"")),
+            full: None,
+            covered: Vec::new(),
+            window: VecDeque::new(),
+            origin_tainted: false,
+            taint_flag: Arc::new(AtomicBool::new(false)),
+            fetched: BLOCK * 8,
+            cached: BLOCK * 2,
+            initial_status: 206,
+            content_type: String::from("video/mp4"),
+            from_cache: false,
+        };
+
+        // Even though `fetched + cached == 10 * BLOCK > 4 * BLOCK`, only blocks 0 and 2 were covered.
+        r.mark_covered(0, BLOCK);
+        r.mark_covered(0, BLOCK);
+        r.mark_covered(BLOCK * 2, BLOCK * 3);
+        assert!(!r.is_fully_downloaded());
+
+        // Covering block 1 still leaves block 3 missing.
+        r.mark_covered(BLOCK, BLOCK * 2);
+        assert!(!r.is_fully_downloaded());
+
+        // Covering final block [3*BLOCK, 4*BLOCK) merges to [(0, 4*BLOCK)] -> complete!
+        r.mark_covered(BLOCK * 3, BLOCK * 4);
+        assert_eq!(r.covered, vec![(0, BLOCK * 4)]);
+        assert!(r.is_fully_downloaded());
     }
 }

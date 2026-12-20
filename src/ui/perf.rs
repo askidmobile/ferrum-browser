@@ -68,6 +68,7 @@ pub struct AppPerfState {
     pub present_mode: PresentMode,
     last_tab_id: u32,
     last_tab_seq: u32,
+    last_cum: (u64, u64, u64, u64),
     pub long_task_scroll: usize,
 }
 
@@ -81,6 +82,7 @@ impl Default for AppPerfState {
             present_mode: PresentMode::Full,
             last_tab_id: 0,
             last_tab_seq: 0,
+            last_cum: (0, 0, 0, 0),
             long_task_scroll: 0,
         }
     }
@@ -117,11 +119,16 @@ impl AppPerfState {
         &mut self,
         now: Instant,
         tab_id: u32,
-        stage_timings: (u32, u32, u32, u32, bool, u8, u32),
+        stage_timings: (u64, u64, u64, u64, bool, u8, u32),
         ui_chrome_us: u32,
         present_us: u32,
         present_mode: PresentMode,
     ) {
+        #[inline]
+        fn stage_delta_u32(cur: u64, prev: u64) -> u32 {
+            (if cur >= prev { cur - prev } else { cur }).min(u32::MAX as u64) as u32
+        }
+
         self.ui_chrome_us = ui_chrome_us;
         self.present_us = present_us;
         self.present_mode = present_mode;
@@ -135,18 +142,35 @@ impl AppPerfState {
         }
         self.present_times.push_back(now);
 
-        let (js_us, style_us, layout_us, paint_us, scroll_blit_hit, dirty_pixels_pct, seq) =
+        let (cum_js, cum_style, cum_layout, cum_paint, scroll_blit_hit, dirty_pixels_pct, seq) =
             stage_timings;
+        let switched_existing_tab = self.last_tab_id != 0 && tab_id != self.last_tab_id;
         let new_tab_turn = tab_id != self.last_tab_id || seq != self.last_tab_seq;
         self.last_tab_id = tab_id;
         self.last_tab_seq = seq;
 
-        let sample = if new_tab_turn {
+        let sample = if switched_existing_tab {
+            // Re-baseline cumulative counters when switching to another already-running
+            // tab so its prior lifetime work does not spike as a single frame.
+            self.last_cum = (cum_js, cum_style, cum_layout, cum_paint);
             FrameSample {
-                js_us,
-                style_us,
-                layout_us,
-                paint_us,
+                js_us: 0,
+                style_us: 0,
+                layout_us: 0,
+                paint_us: 0,
+                ui_chrome_us,
+                present_us,
+                scroll_blit_hit,
+                dirty_pixels_pct: 0,
+            }
+        } else if new_tab_turn {
+            let (prev_js, prev_style, prev_layout, prev_paint) = self.last_cum;
+            self.last_cum = (cum_js, cum_style, cum_layout, cum_paint);
+            FrameSample {
+                js_us: stage_delta_u32(cum_js, prev_js),
+                style_us: stage_delta_u32(cum_style, prev_style),
+                layout_us: stage_delta_u32(cum_layout, prev_layout),
+                paint_us: stage_delta_u32(cum_paint, prev_paint),
                 ui_chrome_us,
                 present_us,
                 scroll_blit_hit,
@@ -455,7 +479,9 @@ pub fn paint_strip(
         );
     } else {
         let fps = perf.fps(now);
-        let (js_us, style_us, layout_us, paint_us, _, _, _) = tab.latest_stage_timings();
+        let last = perf.last_sample();
+        let (js_us, style_us, layout_us, paint_us) =
+            (last.js_us, last.style_us, last.layout_us, last.paint_us);
         let gpu_us = perf.ui_chrome_us.saturating_add(perf.present_us);
         let total_us = js_us
             .saturating_add(style_us)

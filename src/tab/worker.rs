@@ -464,10 +464,10 @@ struct Status {
     active_match: Option<usize>,
     pending_doc_net: u16,
     pending_bg_net: u16,
-    js_us: u32,
-    style_us: u32,
-    layout_us: u32,
-    paint_us: u32,
+    cum_js_us: u64,
+    cum_style_us: u64,
+    cum_layout_us: u64,
+    cum_paint_us: u64,
     scroll_blit_hit: bool,
     dirty_pixels_pct: u8,
     telemetry_seq: u32,
@@ -504,10 +504,10 @@ impl Status {
             active_match: tab.active_match,
             pending_doc_net,
             pending_bg_net,
-            js_us: tab.telemetry.js_total_us(),
-            style_us: tab.telemetry.style_us,
-            layout_us: tab.telemetry.layout_us,
-            paint_us: tab.telemetry.paint_us,
+            cum_js_us: tab.telemetry.cum_js_us,
+            cum_style_us: tab.telemetry.cum_style_us,
+            cum_layout_us: tab.telemetry.cum_layout_us,
+            cum_paint_us: tab.telemetry.cum_paint_us,
             scroll_blit_hit: tab.telemetry.scroll_blit_hit,
             dirty_pixels_pct: tab.telemetry.dirty_pixels_pct,
             telemetry_seq: tab.telemetry_seq,
@@ -771,7 +771,7 @@ pub(super) struct Client {
     inspector_received_at: Option<Instant>,
     pending_doc_net: u16,
     pending_bg_net: u16,
-    last_stage_timings: (u32, u32, u32, u32, bool, u8, u32),
+    last_stage_timings: (u64, u64, u64, u64, bool, u8, u32),
     work_dispatched_at: std::cell::Cell<Option<Instant>>,
     last_ram_poll: Option<Instant>,
     cached_ram_bytes: (u64, u64),
@@ -1116,7 +1116,7 @@ impl Client {
             .min(u32::MAX as u128) as u32
     }
 
-    pub(super) fn latest_stage_timings(&self) -> (u32, u32, u32, u32, bool, u8, u32) {
+    pub(super) fn latest_stage_timings(&self) -> (u64, u64, u64, u64, bool, u8, u32) {
         self.last_stage_timings
     }
     pub(super) fn viewport(&self, w: f32, h: f32, dark: bool) {
@@ -1403,7 +1403,6 @@ impl Client {
                 || self.matches != status.matches
                 || tab.active_match != status.active_match;
             if navigated {
-                let cross_origin_swap = tab.url.origin() != status.url.origin();
                 self.pointer = None;
                 self.frame = None;
                 self.video = None;
@@ -1425,11 +1424,11 @@ impl Client {
                         .cloned()
                         .collect();
                     if !keep_from_current.is_empty() {
-                        self.fold_into_preserved_network(
-                            keep_from_current,
-                            cross_origin_swap,
-                            elapsed_ms,
-                        );
+                        // A full document replacement (`navigated == true`) tears down the
+                        // outgoing document (and swaps child processes on Windows even for
+                        // same-origin navigations), so finalize any active outgoing rows as
+                        // `Canceled` instead of leaving them `Pending`/`Streaming` forever.
+                        self.fold_into_preserved_network(keep_from_current, true, elapsed_ms);
                     }
                 } else if out.inspector.as_ref().is_some_and(|i| i.network_collected) {
                     self.inspector.network.clear();
@@ -1441,10 +1440,10 @@ impl Client {
             self.pending_doc_net = status.pending_doc_net;
             self.pending_bg_net = status.pending_bg_net;
             self.last_stage_timings = (
-                status.js_us,
-                status.style_us,
-                status.layout_us,
-                status.paint_us,
+                status.cum_js_us,
+                status.cum_style_us,
+                status.cum_layout_us,
+                status.cum_paint_us,
                 status.scroll_blit_hit,
                 status.dirty_pixels_pct,
                 status.telemetry_seq,

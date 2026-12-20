@@ -949,10 +949,11 @@ fn sparkline_stacked_segments_never_panic_under_dominant_or_extreme_headroom() {
     app.devtools_tab = DevToolsTab::Performance;
     let now = Instant::now();
     for i in 0..60u32 {
+        let step = u64::from(i + 1);
         app.perf_state.record_frame(
             now,
             1,
-            (33_000, 80, 90, 70, i % 2 == 0, 15, i + 1),
+            (step * 33_000, step * 80, step * 90, step * 70, i % 2 == 0, 15, i + 1),
             110,
             95,
             PresentMode::Full,
@@ -1436,4 +1437,290 @@ fn worker_terminate_dedups_ids_and_view_source_about_logs_internal_row() {
             );
         }
     }
+}
+
+#[test]
+fn stop_loading_settles_pending_fetch_streaming_body_and_xhr_with_abort() {
+    let fetch_gate = Arc::new(Gate::default());
+    let stream_gate = Arc::new(Gate::default());
+    let xhr_gate = Arc::new(Gate::default());
+    let fg = Arc::clone(&fetch_gate);
+    let sg = Arc::clone(&stream_gate);
+    let xg = Arc::clone(&xhr_gate);
+
+    let srv = FlexServer::start(move |path, stream| match path {
+        "/" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body>Stop settle</body></html>"#,
+        ),
+        "/stop-fetch" => {
+            fg.arrive_and_wait(Duration::from_secs(15));
+            write_http(stream, "200 OK", "text/plain", b"late");
+        }
+        "/stop-stream" => {
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&vec![b'x'; 512]);
+            let _ = stream.flush();
+            sg.arrive_and_wait(Duration::from_secs(15));
+            let _ = stream.write_all(&vec![b'y'; 2048 - 512]);
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+        "/stop-xhr" => {
+            xg.arrive_and_wait(Duration::from_secs(15));
+            write_http(stream, "200 OK", "text/plain", b"late");
+        }
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+
+    let mut storage = BrowserStorage::in_memory();
+    let mut tab = Tab::new(
+        1,
+        Url::parse(&format!("{}/", srv.base)).unwrap(),
+        HttpClient::new(),
+        &mut storage,
+        900.0,
+        640.0,
+    );
+    let wait_init = Instant::now() + Duration::from_secs(10);
+    while tab.is_loading() && Instant::now() < wait_init {
+        let _ = tab.tick(&mut storage);
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    tab.eval_console_repl(
+        r#"
+        window.__fetchErr = '';
+        window.__streamErr = '';
+        window.__xhrAborted = false;
+        window.__xhrLoadEnd = false;
+        window.__xhrReady = -1;
+
+        fetch('/stop-fetch').catch(e => { window.__fetchErr = e && e.name ? e.name : String(e); });
+        fetch('/stop-stream')
+            .then(r => r.text())
+            .catch(e => { window.__streamErr = e && e.name ? e.name : String(e); });
+
+        const x = new XMLHttpRequest();
+        window.__xhr = x;
+        x.onabort = () => { window.__xhrAborted = true; };
+        x.onloadend = () => { window.__xhrLoadEnd = true; };
+        x.open('GET', '/stop-xhr');
+        x.send();
+        "#,
+    );
+
+    assert!(fetch_gate.wait_entered(1, Duration::from_secs(10)));
+    assert!(stream_gate.wait_entered(1, Duration::from_secs(10)));
+    assert!(xhr_gate.wait_entered(1, Duration::from_secs(10)));
+
+    // Wait until `/stop-stream` reaches `Streaming` so its `Response` promise has resolved
+    // and `response.text()` is actively reading the incoming `ReadableStream`.
+    let wait_streaming = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < wait_streaming {
+        let _ = tab.tick(&mut storage);
+        if tab
+            .inspector(DevToolsTab::Network)
+            .network
+            .iter()
+            .any(|e| e.url.ends_with("/stop-stream") && e.state == NetReqState::Streaming)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    tab.stop_loading();
+    tab.eval_console_repl(
+        "document.title = [window.__fetchErr, window.__streamErr, window.__xhrAborted, window.__xhrLoadEnd, window.__xhr.readyState].join('|');",
+    );
+    let _ = tab.tick(&mut storage);
+    fetch_gate.release();
+    stream_gate.release();
+    xhr_gate.release();
+
+    assert_eq!(
+        tab.title,
+        "AbortError|AbortError|true|true|0",
+        "stop_loading must settle pending fetch, streaming body reader, and XHR abort state"
+    );
+    let net = tab.inspector(DevToolsTab::Network).network.clone();
+    for suffix in ["/stop-fetch", "/stop-stream", "/stop-xhr"] {
+        assert!(
+            net.iter()
+                .any(|e| e.url.ends_with(suffix) && e.state == NetReqState::Canceled),
+            "expected {suffix} recorded as Canceled: {net:?}"
+        );
+    }
+}
+
+#[test]
+fn preserve_log_cancels_outgoing_transfers_on_same_origin_document_replacement() {
+    let hang_gate = Arc::new(Gate::default());
+    let hg = Arc::clone(&hang_gate);
+
+    let srv = FlexServer::start(move |path, stream| match path {
+        "/p1" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body>Page 1</body></html>"#,
+        ),
+        "/p2" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body>Page 2</body></html>"#,
+        ),
+        "/p1-inflight" => {
+            hg.arrive_and_wait(Duration::from_secs(15));
+            write_http(stream, "200 OK", "text/plain", b"late");
+        }
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+
+    let mut window = PlatformWindow::new_headless(WindowConfig {
+        width: 1280,
+        height: 800,
+        ..Default::default()
+    });
+    let mut app =
+        BrowserApp::new_isolated_desktop(1280, 800, Some(&format!("{}/p1", srv.base)));
+    app.show_devtools = true;
+    app.devtools_tab = DevToolsTab::Network;
+
+    let wait_p1 = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < wait_p1 {
+        app.tick(&mut window);
+        if !app.cur_tab().is_loading() && app.cur_tab().url.to_string().ends_with("/p1") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    app.cur_tab_mut().set_preserve_net_log(true);
+    app.cur_tab_mut().eval_console_repl("fetch('/p1-inflight');");
+    assert!(hang_gate.wait_entered(1, Duration::from_secs(10)));
+
+    let wait_pending = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < wait_pending {
+        app.tick(&mut window);
+        if app
+            .cur_tab()
+            .inspector(DevToolsTab::Network)
+            .network
+            .iter()
+            .any(|e| e.url.ends_with("/p1-inflight") && e.state.is_active())
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Trigger a page-initiated SAME-ORIGIN navigation (`location.href = '/p2'`) while
+    // `/p1-inflight` is still in flight: `/p1-inflight` MUST be preserved as `Canceled`,
+    // never left stuck as `Pending`!
+    app.cur_tab_mut()
+        .eval_console_repl("location.href = '/p2';");
+    let wait_p2 = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < wait_p2 {
+        app.tick(&mut window);
+        if !app.cur_tab().is_loading()
+            && app
+                .cur_tab()
+                .inspector(DevToolsTab::Network)
+                .network
+                .iter()
+                .any(|e| e.url.ends_with("/p2") && e.state == NetReqState::Done)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    hang_gate.release();
+
+    let net = app.cur_tab().inspector(DevToolsTab::Network).network.clone();
+    assert!(
+        net.iter()
+            .any(|e| e.url.ends_with("/p1-inflight") && e.state == NetReqState::Canceled),
+        "outgoing same-origin in-flight fetch must be preserved as Canceled: {net:?}"
+    );
+    assert!(
+        !net.iter()
+            .any(|e| e.url.ends_with("/p1-inflight") && e.state.is_active()),
+        "outgoing same-origin fetch must not stay active after document replacement: {net:?}"
+    );
+    app.shutdown();
+}
+
+#[test]
+fn paint_only_scroll_frames_do_not_reuse_stale_js_or_layout_timings() {
+    let srv = FlexServer::start(|path, stream| match path {
+        "/heavy-once" => write_http(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html><html><body style="margin:0">
+                <div style="height:4000px;background:linear-gradient(#123,#456)">Scroll</div>
+                <script>
+                    const t0 = performance.now();
+                    while (performance.now() - t0 < 55) {}
+                </script>
+            </body></html>"#,
+        ),
+        _ => write_http(stream, "404 Not Found", "text/plain", b"404"),
+    });
+
+    let mut window = PlatformWindow::new_headless(WindowConfig {
+        width: 1024,
+        height: 700,
+        ..Default::default()
+    });
+    let mut app = BrowserApp::new_isolated(1024, 700, Some(&format!("{}/heavy-once", srv.base)));
+    let wait_load = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < wait_load {
+        app.tick(&mut window);
+        if !app.tabs[0].is_loading() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+
+    // First presented frame consumes the initial >= 55 ms JS + layout cost.
+    app.render_and_present(&mut window);
+    let first = app.perf_state.last_sample();
+    assert!(first.js_us >= 50_000, "initial frame should record >= 50 ms JS: {first:?}");
+    assert!(first.layout_us > 0, "initial frame should record layout: {first:?}");
+
+    // Subsequent paint-only scroll frames increment `telemetry_seq` via `paint_ex`
+    // without running JS or layout — `js_us`, `style_us`, and `layout_us` MUST be 0!
+    app.handle_event(
+        WindowEvent::MouseWheel {
+            delta_x: 0.0,
+            delta_y: -3.0,
+            x: 300.0,
+            y: 300.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut window,
+    );
+    assert!(app.tabs[0].scroll_y > 0.0);
+    app.render_and_present(&mut window);
+    let scroll_sample = app.perf_state.last_sample();
+    assert_eq!(
+        scroll_sample.js_us, 0,
+        "paint-only scroll frame must not re-add stale JS cost: {scroll_sample:?}"
+    );
+    assert_eq!(
+        scroll_sample.style_us, 0,
+        "paint-only scroll frame must not re-add stale Style cost: {scroll_sample:?}"
+    );
+    assert_eq!(
+        scroll_sample.layout_us, 0,
+        "paint-only scroll frame must not re-add stale Layout cost: {scroll_sample:?}"
+    );
+    assert!(scroll_sample.paint_us > 0);
 }

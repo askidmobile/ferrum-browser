@@ -190,6 +190,10 @@ pub struct RenderTelemetry {
     pub paint_passes: u32,
     pub scroll_blit_attempts: u32,
     pub scroll_blit_hits_window: u32,
+    pub cum_js_us: u64,
+    pub cum_style_us: u64,
+    pub cum_layout_us: u64,
+    pub cum_paint_us: u64,
 }
 
 impl RenderTelemetry {
@@ -1664,6 +1668,9 @@ impl Tab {
             && let Some(ctx) = self.frames.context.as_mut()
         {
             ctx.frame_name = ferrum_js::frames::window_name(rt);
+        }
+        if self.preserve_net_log {
+            self.preserve_outgoing_runtime_net_logs(0);
         }
         self.js = None;
         self.frames.reset();
@@ -4726,6 +4733,55 @@ impl Tab {
         }
     }
 
+    fn preserve_outgoing_runtime_net_logs(&mut self, depth: usize) {
+        if depth > 4 {
+            return;
+        }
+        self.drain_js_transfers();
+        let is_subframe = self.frames.context.is_some();
+        let active_js: Vec<NetLogEntry> = self
+            .js
+            .as_ref()
+            .map(|js| {
+                js.collect_active_transfers()
+                    .into_iter()
+                    .map(|t| {
+                        let mut entry = NetLogEntry::from_js_transfer(t, is_subframe);
+                        entry.state = NetReqState::Canceled;
+                        entry
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for entry in active_js {
+            if entry.id != 0
+                && let Some(existing) = self.net_logs.iter_mut().find(|e| e.id == entry.id)
+            {
+                *existing = entry;
+            } else {
+                self.net_logs.push(entry);
+            }
+        }
+        let mut child_preserved = Vec::new();
+        for child in self.frames.child_tabs_mut() {
+            child.preserve_outgoing_runtime_net_logs(depth + 1);
+            child.cancel_active_net_logs();
+            for mut entry in child.net_logs.drain(..) {
+                entry.is_subframe = true;
+                child_preserved.push(entry);
+            }
+        }
+        for entry in child_preserved {
+            if entry.id != 0
+                && let Some(existing) = self.net_logs.iter_mut().find(|e| e.id == entry.id)
+            {
+                *existing = entry;
+            } else {
+                self.net_logs.push(entry);
+            }
+        }
+    }
+
     fn reset_or_preserve_net_logs_on_nav(&mut self) {
         if self.preserve_net_log {
             self.cancel_active_net_logs();
@@ -4779,7 +4835,8 @@ impl Tab {
             return;
         };
         let tick = js.take_js_tick_telemetry();
-        if tick.total_us() == 0 {
+        let tick_total = tick.total_us();
+        if tick_total == 0 {
             return;
         }
         self.telemetry.js_eval_us = tick.eval_us;
@@ -4788,6 +4845,7 @@ impl Tab {
         self.telemetry.js_events_us = tick.events_us;
         self.telemetry.js_microtasks_obs_us = tick.microtasks_obs_us;
         self.telemetry.js_gc_us = tick.gc_us;
+        self.telemetry.cum_js_us = self.telemetry.cum_js_us.wrapping_add(u64::from(tick_total));
         self.telemetry_seq = self.telemetry_seq.wrapping_add(1);
     }
 
@@ -4948,17 +5006,17 @@ impl Tab {
             .map_or(0, |w| w.net_snapshot_elapsed_ms(now))
     }
 
-    /// Returns `(js_us, style_us, layout_us, paint_us, scroll_blit_hit, dirty_pixels_pct, telemetry_seq)`
-    /// for the latest completed renderer work turn.
-    pub fn latest_stage_timings(&self) -> (u32, u32, u32, u32, bool, u8, u32) {
+    /// Returns `(cum_js_us, cum_style_us, cum_layout_us, cum_paint_us, scroll_blit_hit, dirty_pixels_pct, telemetry_seq)`
+    /// for monotonic per-frame stage delta computation in `AppPerfState`.
+    pub fn latest_stage_timings(&self) -> (u64, u64, u64, u64, bool, u8, u32) {
         if let Some(worker) = &self.worker {
             return worker.latest_stage_timings();
         }
         (
-            self.telemetry.js_total_us(),
-            self.telemetry.style_us,
-            self.telemetry.layout_us,
-            self.telemetry.paint_us,
+            self.telemetry.cum_js_us,
+            self.telemetry.cum_style_us,
+            self.telemetry.cum_layout_us,
+            self.telemetry.cum_paint_us,
             self.telemetry.scroll_blit_hit,
             self.telemetry.dirty_pixels_pct,
             self.telemetry_seq,
@@ -6163,6 +6221,14 @@ impl Tab {
         }
         self.telemetry.style_us = style_elapsed_us;
         self.telemetry.layout_us = layout_elapsed_us;
+        self.telemetry.cum_style_us = self
+            .telemetry
+            .cum_style_us
+            .wrapping_add(u64::from(style_elapsed_us));
+        self.telemetry.cum_layout_us = self
+            .telemetry
+            .cum_layout_us
+            .wrapping_add(u64::from(layout_elapsed_us));
         self.telemetry.style_recalcs = self.telemetry.style_recalcs.saturating_add(1);
         self.telemetry.layout_passes = self.telemetry.layout_passes.saturating_add(1);
         self.telemetry_seq = self.telemetry_seq.wrapping_add(1);
@@ -7374,6 +7440,10 @@ impl Tab {
         );
         let paint_us = paint_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
         self.telemetry.paint_us = paint_us;
+        self.telemetry.cum_paint_us = self
+            .telemetry
+            .cum_paint_us
+            .wrapping_add(u64::from(paint_us));
         self.telemetry.scroll_blit_hit = blit_hit;
         self.telemetry.dirty_pixels_pct = dirty_pct;
         self.telemetry.paint_passes = self.telemetry.paint_passes.saturating_add(1);

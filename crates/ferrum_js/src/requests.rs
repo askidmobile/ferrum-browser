@@ -269,9 +269,43 @@ impl JsRuntime {
             .wrapping_add(self.workers.activity_gen())
     }
 
-    /// Aborts all queued/in-flight JS transfers on user Stop, recording each as `Canceled`.
+    /// Aborts all queued/in-flight JS transfers on user Stop, settling live
+    /// `fetch()` promises / response body streams with `AbortError`, running
+    /// `XMLHttpRequest` abort transitions, and recording each as `Canceled`.
     pub fn cancel_all_requests_for_stop(&mut self) {
-        self.requests.cancel_all(&mut self.transfers);
+        let mut ids: Vec<u64> = self.requests.pending.keys().copied().collect();
+        ids.sort_unstable();
+        self.requests.queue.clear();
+        for id in ids {
+            let Some((is_xhr, is_beacon, owner, realm)) =
+                self.requests.pending.get(&id).map(|p| {
+                    (
+                        p.xhr,
+                        p.info.kind == TransferKind::Beacon,
+                        p.owner,
+                        p.realm,
+                    )
+                })
+            else {
+                continue;
+            };
+            if is_xhr {
+                crate::xhr::abort_for_stop(self, owner, id, realm);
+            } else if is_beacon {
+                self.requests.cancel(id, &mut self.transfers);
+            } else {
+                let abort_err = self.with_realm(realm, |rt| {
+                    crate::web_apis::throw_dom_exception(rt, 20, "AbortError")
+                });
+                complete(
+                    self,
+                    id,
+                    Err("Request cancelled".into()),
+                    false,
+                    Some(abort_err),
+                );
+            }
+        }
         self.cancel_in_flight_frame_transfers();
         self.cancel_pending_media_transfers();
     }
@@ -304,19 +338,6 @@ impl Requests {
             self.bump_activity();
         }
         self.queue.retain(|job| job.id != id);
-    }
-    pub fn cancel_all(&mut self, transfers: &mut Vec<Transfer>) {
-        let mut ids: Vec<u64> = self.pending.keys().copied().collect();
-        ids.sort_unstable();
-        for id in ids {
-            if let Some(p) = self.pending.remove(&id) {
-                transfers.push(p.info.cancel(p.start));
-            }
-        }
-        self.queue.clear();
-        if !transfers.is_empty() {
-            self.bump_activity();
-        }
     }
     pub(crate) fn collect_active(&self, out: &mut Vec<Transfer>) {
         if self.pending.is_empty() {
