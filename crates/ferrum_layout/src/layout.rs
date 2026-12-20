@@ -3539,22 +3539,32 @@ fn intrinsic_min_content_box_width(
     (outer - pad.horizontal() - bdr.horizontal() - mar.horizontal()).max(0.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_intrinsic_content_width(
     ctx: &mut LayoutSession<'_, '_>,
     id: NodeId,
     style: &ComputedStyle,
     prop_name: &str,
     kind: IntrinsicSize,
+    containing_w: f32,
+    horizontal_pb: f32,
     avail_content: f32,
     ignore_self_width: bool,
 ) -> f32 {
+    let to_content = |px: f32| {
+        if style.box_sizing == BoxSizing::BorderBox {
+            (px - horizontal_pb).max(0.0)
+        } else {
+            px.max(0.0)
+        }
+    };
     match kind {
         IntrinsicSize::None | IntrinsicSize::Stretch => avail_content.max(0.0),
         IntrinsicSize::StretchFn => style
             .get_sizing_fn(prop_name)
-            .and_then(|l| l.resolve(avail_content.max(0.0)))
-            .unwrap_or(avail_content)
-            .max(0.0),
+            .and_then(|l| l.resolve(containing_w.max(0.0)))
+            .map(to_content)
+            .unwrap_or(avail_content.max(0.0)),
         IntrinsicSize::MaxContent | IntrinsicSize::Content => {
             intrinsic_max_content_box_width(ctx, id, style, ignore_self_width)
         }
@@ -3569,9 +3579,9 @@ fn resolve_intrinsic_content_width(
         IntrinsicSize::FitContentFn => {
             let arg = style
                 .get_sizing_fn(prop_name)
-                .and_then(|l| l.resolve(avail_content.max(0.0)))
-                .unwrap_or(avail_content)
-                .max(0.0);
+                .and_then(|l| l.resolve(containing_w.max(0.0)))
+                .map(to_content)
+                .unwrap_or(avail_content.max(0.0));
             let max_c = intrinsic_max_content_box_width(ctx, id, style, ignore_self_width);
             let min_c = intrinsic_min_content_box_width(ctx, id, style, ignore_self_width);
             max_c.min(arg.max(min_c))
@@ -3713,7 +3723,8 @@ fn layout_normal_flow(
     }
 
     let allow_auto_margins = shrink_to_fit.is_none();
-    let avail_content = (available_w - pad.horizontal() - bdr.horizontal() - mar.horizontal()).max(0.0);
+    let h_pb = pad.horizontal() + bdr.horizontal();
+    let avail_content = (available_w - h_pb - mar.horizontal()).max(0.0);
     let intrinsic = IntrinsicWidths {
         width: if shrink_to_fit.is_none()
             && ln.style.width.is_auto()
@@ -3726,6 +3737,8 @@ fn layout_normal_flow(
                     &ln.style,
                     "width",
                     ln.style.width_intrinsic,
+                    containing_w,
+                    h_pb,
                     avail_content,
                     false,
                 )
@@ -3741,6 +3754,8 @@ fn layout_normal_flow(
                     &ln.style,
                     "min-width",
                     ln.style.min_width_intrinsic,
+                    containing_w,
+                    h_pb,
                     avail_content,
                     true,
                 )
@@ -3758,6 +3773,8 @@ fn layout_normal_flow(
                     &ln.style,
                     "max-width",
                     ln.style.max_width_intrinsic,
+                    containing_w,
+                    h_pb,
                     avail_content,
                     true,
                 )
@@ -5885,11 +5902,6 @@ fn collect_inline_atoms(
                     }
                     continue;
                 };
-                if inherited_style.unicode_bidi.is_override()
-                    && cst.unicode_bidi == ferrum_css::UnicodeBidi::Normal
-                {
-                    cst.unicode_bidi = inherited_style.unicode_bidi;
-                }
                 if cst.display == Display::None
                     || (cst.display == Display::Contents && contents_acts_as_none(ctx.doc, nid))
                 {
@@ -5900,6 +5912,11 @@ fn collect_inline_atoms(
                     continue;
                 }
                 if cst.display == Display::Contents {
+                    if inherited_style.unicode_bidi.is_override()
+                        && cst.unicode_bidi == ferrum_css::UnicodeBidi::Normal
+                    {
+                        cst.unicode_bidi = inherited_style.unicode_bidi;
+                    }
                     let next_blocked = blocked_text_props | cst.own_text_props;
                     generated::append(
                         ctx,
@@ -5979,6 +5996,15 @@ fn collect_inline_atoms(
                     layout_box_internal(ctx, &mut abox, 0.0, 0.0, containing_w, pos_cb, fit);
                     out.push(InlineAtom::AtomicBox { node: abox, outer_ws });
                     continue;
+                }
+
+                // CSS Writing Modes 3 §2.2: `bidi-override` orders participating inline
+                // descendants sequentially, while atomic inlines above establish independent
+                // formatting contexts whose internal text is not overridden.
+                if inherited_style.unicode_bidi.is_override()
+                    && cst.unicode_bidi == ferrum_css::UnicodeBidi::Normal
+                {
+                    cst.unicode_bidi = inherited_style.unicode_bidi;
                 }
 
                 ctx.inline_insets |= cst.position==Position::Relative;
@@ -7506,11 +7532,15 @@ fn layout_inline_atoms_ex(
                         }
                     }
                     _ => {
-                        let rep = match classify_atom(&placed.atom) {
-                            LineDir::L => 'A',
-                            LineDir::R => '\u{05D0}',
-                            LineDir::Num => '0',
-                            LineDir::Neutral => '\u{FFFC}',
+                        let rep = if parent.style.unicode_bidi.is_override() {
+                            if parent.style.direction_rtl { '\u{05D0}' } else { 'A' }
+                        } else {
+                            match classify_atom(&placed.atom) {
+                                LineDir::L => 'A',
+                                LineDir::R => '\u{05D0}',
+                                LineDir::Num => '0',
+                                LineDir::Neutral => '\u{FFFC}',
+                            }
                         };
                         para_text.push(rep);
                         char_pos += 1;

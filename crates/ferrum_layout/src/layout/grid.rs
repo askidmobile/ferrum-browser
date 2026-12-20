@@ -288,12 +288,27 @@ pub(super) fn layout_grid_child(
                 generated::flex_box_in_area(ctx, parent_ln, child, width, outer, height.unwrap_or(0.));
             let mb = pbox.dims.margin_box();
             let gap = (width - mb.width).max(0.0);
-            let dx = match justify {
-                AlignItems::Center => gap * 0.5,
-                AlignItems::FlexEnd => gap,
-                _ => 0.0,
+            let ml_auto = pst.margin_left.is_auto();
+            let mr_auto = pst.margin_right.is_auto();
+            let dx = match (ml_auto, mr_auto) {
+                (true, true) => gap * 0.5,
+                (true, false) => gap,
+                (false, true) => 0.0,
+                (false, false) => match justify {
+                    AlignItems::Center => gap * 0.5,
+                    AlignItems::FlexEnd => gap,
+                    _ => 0.0,
+                },
             };
             pbox.translate_subtree(x + dx - mb.x, y - mb.y);
+            if ml_auto && mr_auto {
+                pbox.dims.margin.left += gap * 0.5;
+                pbox.dims.margin.right += gap * 0.5;
+            } else if ml_auto {
+                pbox.dims.margin.left += gap;
+            } else if mr_auto {
+                pbox.dims.margin.right += gap;
+            }
             pbox
         }
     }

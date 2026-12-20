@@ -476,6 +476,18 @@ fn review_regressions_important_all_var_shorthand_computed_spacing_oof_grid_and_
         csheet.insertRule('@import "b.css";', 1);
         out.push(csheet.cssRules[1].href);
 
+        // Round-5 Codex P2: `!important` ownership preserved across overlapping pending `var()` shorthands.
+        const ov1 = document.createElement('div');
+        ov1.style.cssText = '--a: 1 / 2 / 3 / 4; --r: 5 / 6; grid-area: var(--a) !important; grid-row: var(--r)';
+        document.body.appendChild(ov1);
+        const ov1s = getComputedStyle(ov1);
+        out.push(ov1s.gridRowStart, ov1s.gridRowEnd, ov1s.gridColumnStart, ov1s.gridColumnEnd);
+        const ov2 = document.createElement('div');
+        ov2.style.cssText = '--a: 1 / 2 / 3 / 4; --r: 5 / 6; grid-row: var(--r) !important; grid-area: var(--a)';
+        document.body.appendChild(ov2);
+        const ov2s = getComputedStyle(ov2);
+        out.push(ov2s.gridRowStart, ov2s.gridRowEnd, ov2s.gridColumnStart, ov2s.gridColumnEnd);
+
         out.join('|')
         "#,
     );
@@ -556,6 +568,14 @@ fn review_regressions_important_all_var_shorthand_computed_spacing_oof_grid_and_
             "6px",
             "24px",
             "b.css",
+            "1",
+            "3",
+            "2",
+            "4",
+            "5",
+            "6",
+            "2",
+            "4",
         ]
         .join("|")
     );

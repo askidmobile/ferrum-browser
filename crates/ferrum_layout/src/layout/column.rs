@@ -114,6 +114,8 @@ fn clamp_stretched_content_width(
             style,
             "max-width",
             style.max_width_intrinsic,
+            cw,
+            pb,
             avail_c,
             true,
         );
@@ -136,6 +138,8 @@ fn clamp_stretched_content_width(
             style,
             "min-width",
             style.min_width_intrinsic,
+            cw,
+            pb,
             avail_c,
             true,
         );

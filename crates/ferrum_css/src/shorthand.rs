@@ -681,12 +681,22 @@ fn apply_item(list: &mut Vec<Declaration>, item: Declaration, block: bool) {
     if let Some(longhands) = shorthand_longhands(&item.property) {
         // A pending-substitution shorthand replaces its own longhands and any pending shorthand
         // that it fully covers; partially overlapping shorthands keep their other longhands.
-        if list.iter().any(|d| d.property == item.property && blocked_by(d)) {
+        // In declaration-block parsing (`block == true`), an earlier `!important` declaration
+        // retains ownership of every longhand it covers against a later normal declaration.
+        let lh_blocked = |lh: &str| {
+            list.iter().any(|d| {
+                blocked_by(d)
+                    && (d.property == lh
+                        || (!excluded_from_all(lh) && d.property == "all")
+                        || pending_longhands(d).is_some_and(|other| other.contains(&lh)))
+            })
+        };
+        if block && !item.important && longhands.iter().all(|lh| lh_blocked(lh)) {
             return;
         }
         list.retain(|d| {
             if d.property == item.property {
-                return false;
+                return blocked_by(d);
             }
             if longhands.contains(&d.property.as_str()) {
                 return blocked_by(d);
@@ -698,7 +708,16 @@ fn apply_item(list: &mut Vec<Declaration>, item: Declaration, block: bool) {
             }
             true
         });
-        list.push(item);
+        if block && !item.important {
+            let pos = list
+                .iter()
+                .position(|d| d.important && pending_longhands(d).is_some())
+                .unwrap_or(list.len());
+            list.insert(pos, item);
+        } else {
+            list.push(item);
+        }
+        prune_dead_pending(list);
         return;
     }
 

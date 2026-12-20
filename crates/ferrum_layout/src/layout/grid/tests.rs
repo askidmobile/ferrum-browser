@@ -842,3 +842,79 @@ fn intrinsic_flex_basis_grid_pseudo_constraints_pct_height_and_inline_replaced_p
         "expected inline 100x100 canvas with max-width:50% in 400px block to stay 100x100, got {cv:?}"
     );
 }
+
+#[test]
+fn fit_content_pct_basis_grid_pseudo_auto_margins_and_bdo_atomic_inline_isolation() {
+    let html = r#"
+    <body style="margin:0">
+      <div style="width:400px">
+        <div id="fc_pct" style="width:fit-content(50%);padding:20px"><span style="display:inline-block;width:120px;height:10px"></span> <span style="display:inline-block;width:120px;height:10px"></span></div>
+      </div>
+      <div id="g_auto_ml"></div>
+      <div id="g_auto_mx"></div>
+      <div><bdo dir="rtl">xy<span id="ib" style="display:inline-block">abc</span></bdo></div>
+    </body>
+    "#;
+    let css = parse_stylesheet(
+        r#"
+        #g_auto_ml { display: grid; width: 100px; grid-template-columns: 100px; }
+        #g_auto_ml::before { content: ""; width: 20px; height: 10px; margin-left: auto; }
+        #g_auto_mx { display: grid; width: 100px; grid-template-columns: 100px; }
+        #g_auto_mx::before { content: ""; width: 20px; height: 10px; margin: 0 auto; }
+        "#,
+    );
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[css],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut FontSystem::new(),
+        images: &HashMap::new(),
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    let fc_rect = tree.node_bounds[&doc.get_element_by_id("fc_pct").unwrap()];
+    assert!(
+        (fc_rect.width - 240.0).abs() < 0.1,
+        "expected fit-content(50%) of 400px + 2*20px padding == 240px border-box, got {fc_rect:?}"
+    );
+    fn find_node(n: &LayoutNode, target: NodeId) -> Option<&LayoutNode> {
+        if n.dom_node == Some(target) {
+            return Some(n);
+        }
+        n.children.iter().find_map(|c| find_node(c, target))
+    }
+    let ml_before = &find_node(&tree.root, doc.get_element_by_id("g_auto_ml").unwrap()).unwrap().children[0];
+    let mx_before = &find_node(&tree.root, doc.get_element_by_id("g_auto_mx").unwrap()).unwrap().children[0];
+    assert!(
+        (ml_before.dims.border_box().x - 80.0).abs() < 0.1
+            && (ml_before.dims.border_box().width - 20.0).abs() < 0.1,
+        "expected ::before margin-left:auto at x=80, got {:?}",
+        ml_before.dims
+    );
+    assert!(
+        (mx_before.dims.border_box().x - 40.0).abs() < 0.1
+            && (mx_before.dims.border_box().width - 20.0).abs() < 0.1,
+        "expected ::before margin:0 auto at x=40, got {:?}",
+        mx_before.dims
+    );
+    let ib_node = find_node(&tree.root, doc.get_element_by_id("ib").unwrap()).unwrap();
+    assert_eq!(
+        ib_node.text_runs.len(),
+        1,
+        "expected 1 text run inside atomic inline-block"
+    );
+    assert_eq!(
+        ib_node.text_runs[0].text, "abc",
+        "outer <bdo dir='rtl'> must not reverse text inside atomic inline-block"
+    );
+}

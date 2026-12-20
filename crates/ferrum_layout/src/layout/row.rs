@@ -166,7 +166,8 @@ pub(super) fn arrange(
                 let id = *id;
                 let cst = ctx.styles[&id].clone();
                 let (pad, bdr, mar) = resolve_edges(&cst, cw);
-                let pb_m = pad.horizontal() + bdr.horizontal() + mar.horizontal();
+                let h_pb = pad.horizontal() + bdr.horizontal();
+                let pb_m = h_pb + mar.horizontal();
                 let outer = |width: f32| {
                     if cst.box_sizing == BoxSizing::BorderBox {
                         (width + mar.horizontal()).max(pb_m)
@@ -183,6 +184,8 @@ pub(super) fn arrange(
                             &cst,
                             "width",
                             cst.width_intrinsic,
+                            cw,
+                            h_pb,
                             avail_c,
                             false,
                         )
@@ -225,6 +228,8 @@ pub(super) fn arrange(
                                 &cst,
                                 "flex-basis",
                                 cst.flex_basis_intrinsic,
+                                cw,
+                                h_pb,
                                 avail_c,
                                 true,
                             ) + pb_m
@@ -250,6 +255,8 @@ pub(super) fn arrange(
                                 &cst,
                                 "max-width",
                                 cst.max_width_intrinsic,
+                                cw,
+                                h_pb,
                                 avail_c,
                                 true,
                             ) + pb_m
@@ -265,6 +272,8 @@ pub(super) fn arrange(
                         &cst,
                         "min-width",
                         cst.min_width_intrinsic,
+                        cw,
+                        h_pb,
                         avail_c,
                         true,
                     ) + pb_m
