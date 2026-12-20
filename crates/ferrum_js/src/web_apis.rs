@@ -8,6 +8,7 @@
 
 pub(crate) mod audio;
 pub(crate) mod bitmap;
+pub(crate) mod clipboard;
 pub(crate) mod idl;
 pub(crate) mod media_session;
 pub(crate) mod selectors;
@@ -1538,25 +1539,6 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
     });
     rt.set_global("Option", JsVal::Object(opt_ctor));
 
-    // `MediaRecorder` Web API stub with `isTypeSupported`
-    let mr_proto = rt.alloc_plain_obj();
-    rt.set_native_method(mr_proto, "start", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(mr_proto, "stop", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(mr_proto, "addEventListener", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(mr_proto, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
-    let mr_ctor = rt.alloc_native_fn("MediaRecorder", |rt, this, _| {
-        let obj = if let JsVal::Object(oid) = this {
-            oid
-        } else {
-            rt.alloc_plain_obj()
-        };
-        rt.set_prop_raw(obj, "state", JsVal::str("inactive"));
-        Ok(JsVal::Object(obj))
-    });
-    rt.set_prop_raw(mr_ctor, "prototype", JsVal::Object(mr_proto));
-    rt.set_native_method(mr_ctor, "isTypeSupported", |_, _, _| Ok(JsVal::Bool(false)));
-    rt.set_global("MediaRecorder", JsVal::Object(mr_ctor));
-
     rt.install_timers();
 }
 
@@ -2486,12 +2468,7 @@ fn install_navigator_window_members(rt: &mut JsRuntime, proto: ObjId, secure: bo
     rt.set_native_method(creds, "preventSilentAccess", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
     rt.dom_interfaces.insert("@nav.credentials", creds);
     navigator_slot_getter!(rt, proto, "credentials", "get credentials", "@nav.credentials");
-    let clipboard = rt.alloc_plain_obj();
-    rt.set_native_method(clipboard, "readText", |rt, _, _| Ok(resolved(rt, JsVal::str(""))));
-    rt.set_native_method(clipboard, "writeText", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
-    rt.set_native_method(clipboard, "read", |rt, _, _| { let arr = rt.alloc_array(vec![]); Ok(resolved(rt, JsVal::Object(arr))) });
-    rt.set_native_method(clipboard, "write", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
-    rt.dom_interfaces.insert("@nav.clipboard", clipboard);
+    clipboard::install(rt);
     navigator_slot_getter!(rt, proto, "clipboard", "get clipboard", "@nav.clipboard");
     let wake = rt.alloc_plain_obj();
     rt.set_native_method(wake, "request", |rt, _, _| {
@@ -4228,7 +4205,6 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     rt.set_prop_raw(doc_obj, "referrer", JsVal::str(""));
     let doc_host = rt.base_url.host.clone();
     rt.set_prop_raw(doc_obj, "domain", JsVal::str(&doc_host));
-    rt.set_prop_raw(doc_obj, "pictureInPictureEnabled", JsVal::Bool(true));
     let fonts = rt.alloc_plain_obj();
     rt.set_prop_raw(fonts, "status", JsVal::str("loaded"));
     rt.set_prop_raw(fonts, "size", JsVal::Number(0.0));
@@ -8163,6 +8139,9 @@ pub struct DomEventInit {
     pub related_target: Option<NodeId>,
     pub movement: (f32, f32),
     pub synthetic: bool,
+    /// The embedding document's policy allows this keyboard shortcut.
+    /// The browser still independently authorizes the IPC request.
+    pub allow_clipboard: bool,
     pub pointer_id: Option<i32>,
 }
 
@@ -8268,6 +8247,9 @@ pub fn dispatch_dom_event(
     rt.set_prop_raw(ev_obj, "shiftKey", JsVal::Bool(init.shift_key));
     rt.set_prop_raw(ev_obj, "altKey", JsVal::Bool(init.alt_key));
     rt.set_prop_raw(ev_obj, "metaKey", JsVal::Bool(false));
+    if init.allow_clipboard && !init.synthetic && kind == "keydown" && init.ctrl_key && !init.alt_key {
+        clipboard::begin(rt, ev_obj, &init.key);
+    }
     rt.with_canvas_batch(|rt| crate::events::dispatch_dom(rt, target, ev_obj))
 }
 
