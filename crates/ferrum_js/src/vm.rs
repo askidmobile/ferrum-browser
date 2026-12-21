@@ -4467,11 +4467,17 @@ impl JsRuntime {
                 None => {
                     // A slotchange listener can enqueue promises or cause
                     // more distribution changes. Never recurse into a second
-                    // checkpoint while dispatching the current one.
+                    // checkpoint while dispatching the current one. The
+                    // listeners dispatch synchronously, so their catch
+                    // grace is re-armed before the call, like every other
+                    // dispatched job; without shadow trees nothing runs
+                    // here and an outstanding grant stays.
+                    if self.doc.has_shadow_trees() {
+                        self.granted_catch_grace = false;
+                    }
                     if self.doc.has_shadow_trees() && crate::components::shadow::notify(self) {
                         *jobs_left -= 1;
                         *ran_any = true;
-                        self.granted_catch_grace = false;
                     } else if crate::frames::live::drain_child_microtasks(
                         self,
                         limit,

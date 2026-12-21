@@ -8148,6 +8148,15 @@ impl Tab {
                 let _ = js.eval_external_script(parsed, muted);
                 js.pop_current_script(saved_cs);
                 js.clear_write_cursor(nid);
+                // The eval's checkpoint can yield with Promise jobs still
+                // pending under a bounded loading budget; deliver this
+                // script's event only after they finish, as the previous
+                // unbounded checkpoints did.
+                while js.has_pending_microtask_checkpoint()
+                    && !ferrum_js::Interrupt::requested()
+                {
+                    js.drain_microtasks();
+                }
                 if !ferrum_js::Interrupt::requested() {
                     let _ = dispatch_dom_event(
                         js,
@@ -8166,6 +8175,11 @@ impl Tab {
                 let _ = js.eval_external_script(parsed, muted);
                 js.pop_current_script(saved_cs);
                 js.clear_write_cursor(nid);
+                while js.has_pending_microtask_checkpoint()
+                    && !ferrum_js::Interrupt::requested()
+                {
+                    js.drain_microtasks();
+                }
                 if !ferrum_js::Interrupt::requested() {
                     let _ = dispatch_dom_event(
                         js,
@@ -8228,6 +8242,14 @@ impl Tab {
                     PendingScript::External { seq, .. } => self.scripts_ready.contains_key(seq),
                 };
                 if !ready {
+                    break;
+                }
+                // A bounded loading checkpoint can yield with Promise jobs
+                // still pending; the next script must not overtake them and
+                // observe partially updated state. Defer it to the next
+                // pass instead.
+                if js.has_pending_microtask_checkpoint() {
+                    self.deferred_tick_work = true;
                     break;
                 }
                 if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
@@ -8328,6 +8350,13 @@ impl Tab {
                     return;
                 }
                 if self.blocking_styles.iter().any(|&(_, id)| Self::blocks_scripts(js, id)) {
+                    break;
+                }
+                // Same bounded-checkpoint gate as the ordered queue: a
+                // deferred script must not start while Promise jobs of the
+                // previous one are still pending.
+                if js.has_pending_microtask_checkpoint() {
+                    self.deferred_tick_work = true;
                     break;
                 }
                 if js.module_is_deferred(nid) {
