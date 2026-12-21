@@ -815,11 +815,19 @@ struct Pipe {
     state: Mutex<State>,
     wake: Condvar,
     interrupt: Interrupt,
+    // The compositor may preview retained wheel input even though its
+    // previous yield request has been consumed by a service turn.
+    retained_wheel: std::sync::atomic::AtomicBool,
     ui_wake: Arc<OnceLock<ferrum_platform::WindowWaker>>,
 }
 impl Pipe {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    #[cfg(any(windows, test))]
+    fn motion_input_pending(&self) -> bool {
+        self.interrupt.is_yield_requested()
+            || self.retained_wheel.load(std::sync::atomic::Ordering::Acquire)
     }
     fn new(view: View) -> Arc<Self> {
         Self::with_waker(view, Arc::default())
@@ -827,6 +835,7 @@ impl Pipe {
     fn with_waker(view: View, ui_wake: Arc<OnceLock<ferrum_platform::WindowWaker>>) -> Arc<Self> {
         Arc::new(Self {
             interrupt: Interrupt::default(),
+            retained_wheel: std::sync::atomic::AtomicBool::new(false),
             wake: Condvar::new(),
             ui_wake,
             state: Mutex::new(State {
@@ -876,14 +885,21 @@ impl Pipe {
             return None;
         }
         // An overlapping stream of wheel packets must not push the service
-        // turn behind yet another input-only frame. Leave those packets,
-        // their yield request and the newer serial available to the pump.
+        // turn behind yet another input-only frame. Leave those packets
+        // and the newer serial available to the pump.
         // Discrete input, a different document or a new viewport win.
         if let Some((view, version, serial)) = state.after_wheel.take()
             && view == state.view && version == self.interrupt.version()
             && !state.force_full_paint && !state.input.is_empty()
             && state.input.iter().all(|e| matches!(e, Input::Wheel(..) | Input::Move(..)))
         {
+            // The queue lock serializes this clear with incoming events.
+            // A new request still interrupts JS at the next safe point.
+            self.retained_wheel.store(
+                state.input.iter().any(|e| matches!(e, Input::Wheel(..))),
+                std::sync::atomic::Ordering::Release,
+            );
+            self.interrupt.clear_yield();
             return Some(Work {
                 view, version, serial,
                 input: VecDeque::new(),
@@ -894,6 +910,7 @@ impl Pipe {
         state.tick = false;
         let force_full_paint = std::mem::take(&mut state.force_full_paint);
         let input = std::mem::take(&mut state.input);
+        self.retained_wheel.store(false, std::sync::atomic::Ordering::Release);
         self.interrupt.clear_yield();
         Some(Work {
             view: state.view,
@@ -3807,12 +3824,19 @@ mod frame_present_tests {
             assert!(state.output.frame.is_some());
             assert!(state.tick);
             assert_eq!(state.output.ack, 3);
-            state.serial = 3;
+            state.serial = 4;
+            state.enqueue(Input::Wheel(vp, 100., 100., 0., 60., Modifiers::default()));
+            pipe.interrupt.request_yield();
         }
         let service = pipe.work().unwrap();
         assert!(service.input.is_empty());
-        renderer.render(service);
+        assert_eq!(service.serial, 3);
+        assert!(pipe.motion_input_pending());
+        pipe.interrupt.run(version, || renderer.render(service));
         assert_eq!(ran(&mut renderer), 1.);
+        assert_eq!(pipe.lock().output.ack, 3);
+        assert_eq!(pipe.work().unwrap().serial, 4);
+        assert!(!pipe.motion_input_pending());
     }
 
     #[test]
@@ -3838,12 +3862,19 @@ mod frame_present_tests {
                 assert_eq!(work.serial, 5);
                 assert!(work.input.is_empty());
                 assert_eq!(pipe.lock().input.len(), 1);
-                assert!(pipe.interrupt.is_yield_requested());
+                assert!(pipe.motion_input_pending());
+                assert!(!pipe.interrupt.is_yield_requested());
+                pipe.interrupt.run(work.version, || {
+                    assert!(!Interrupt::yield_requested());
+                    pipe.interrupt.request_yield();
+                    assert!(Interrupt::yield_requested());
+                });
                 let next = pipe.work().unwrap();
                 assert_eq!(next.serial, 6);
                 assert_eq!(next.input.len(), 1);
             }
             assert!(!pipe.interrupt.is_yield_requested());
+            assert!(!pipe.motion_input_pending());
         }
     }
 

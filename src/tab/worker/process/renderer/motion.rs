@@ -674,7 +674,7 @@ impl Job {
         let writer = lock(&link.writer);
         if self.epoch != epoch.load(Ordering::Acquire)
             || self.version != pipe.interrupt.version()
-            || (preview && !pipe.interrupt.is_yield_requested())
+            || (preview && !pipe.motion_input_pending())
         {
             drop(writer);
             shm.release(release);
