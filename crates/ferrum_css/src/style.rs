@@ -1505,6 +1505,8 @@ impl Buckets {
 struct MatchedDecl<'a> {
     /// `(origin_rank, important_flag, inline_flag, layer, specificity, source_order, decl_idx)`
     key: (u8, u8, u8, u32, Specificity, u32, u16),
+    /// Position before reversing encapsulation and layer order for !important.
+    normal_layer: (u8, u32),
     decl: &'a Declaration,
     pseudo_el: Option<PseudoElement>,
 }
@@ -2096,6 +2098,7 @@ fn compute_node<'a, 'b>(
                 matched.push(MatchedDecl {
                     key: (origin, u8::from(d.important), 0, layer, selector.specificity,
                           ir.source_order, di as u16),
+                    normal_layer: (if ir.sheet == 0 { 0 } else { normal }, ir.layer),
                     decl: d,
                     pseudo_el: selector.pseudo_element,
                 });
@@ -2144,6 +2147,7 @@ fn compute_node<'a, 'b>(
     for (di, d) in pres_decls.iter().enumerate() {
         matched.push(MatchedDecl {
             key: (1, 0, 0, 0, Specificity(0, 0, 0), 0, di as u16),
+            normal_layer: (1, 0),
             decl: d,
             pseudo_el: None,
         });
@@ -2172,6 +2176,7 @@ fn compute_node<'a, 'b>(
                 0,
                 di as u16,
             ),
+            normal_layer: (4, 0),
             decl: d,
             pseudo_el: None,
         });
@@ -2200,9 +2205,36 @@ fn compute_node<'a, 'b>(
                 || m.decl.value.eq_ignore_ascii_case("revert-layer")
                 || contains_ascii_ci_var(&m.decl.value))
     });
+    let mut rollback_levels = Vec::new();
+    if has_revert {
+        let mut inline_rollbacks = HashSet::new();
+        for m in &matched {
+            if m.decl.important && m.pseudo_el.is_none()
+                && !m.decl.property.starts_with("--")
+                && style.custom_props.substitute(&m.decl.value).trim().eq_ignore_ascii_case("revert-layer")
+            {
+                if m.key.2 == 1 {
+                    inline_rollbacks.insert(m.decl.property.as_str());
+                } else {
+                    rollback_levels.push(m.normal_layer);
+                }
+            }
+        }
+        // A raw style attribute can contain duplicates. Remove its own
+        // overridden normal values without dropping important sheet rules.
+        if !inline_rollbacks.is_empty() {
+            let all = inline_rollbacks.contains("all");
+            matched.retain(|m| {
+                m.key.2 == 0 || m.decl.important
+                    || (!inline_rollbacks.contains(m.decl.property.as_str())
+                        && (!all || crate::shorthand::excluded_from_all(&m.decl.property)))
+            });
+        }
+        rollback_levels.sort_unstable();
+        rollback_levels.dedup();
+    }
     let mut ua_b: Option<(f32, bool, bool)> = None;
-    let mut sheet_b: Option<(f32, bool, bool)> = None;
-    let mut prev_layer_b = None;
+    let mut sheet_b = layers::Rollback::new(&rollback_levels);
     for m in &matched {
         if m.pseudo_el.is_some() {
             continue;
@@ -2211,17 +2243,13 @@ fn compute_node<'a, 'b>(
             if ua_b.is_none() && m.key.0 >= 1 {
                 ua_b = Some((style.font_size, style.dark_color_scheme, style.direction_rtl));
             }
-            let layer = (m.key.0, m.key.3);
-            if prev_layer_b != Some(layer) {
-                sheet_b = Some((style.font_size, style.dark_color_scheme, style.direction_rtl));
-                prev_layer_b = Some(layer);
-            }
+            sheet_b.enter(m, || (style.font_size, style.dark_color_scheme, style.direction_rtl));
         }
         let revert_target = |v: &str| -> Option<(f32, bool, bool)> {
             if v.eq_ignore_ascii_case("revert") {
                 Some(ua_b.unwrap_or((parent_style.font_size, parent_style.dark_color_scheme, parent_style.direction_rtl)))
             } else if v.eq_ignore_ascii_case("revert-layer") {
-                let snap = sheet_b.or(ua_b);
+                let snap = sheet_b.before(m).copied().or(ua_b);
                 Some(snap.unwrap_or((parent_style.font_size, parent_style.dark_color_scheme, parent_style.direction_rtl)))
             } else {
                 None
@@ -2318,8 +2346,7 @@ fn compute_node<'a, 'b>(
     let mut before_content_url: Option<String> = None;
     let mut after_content_url: Option<String> = None;
     let mut ua_snapshot: Option<ComputedStyle> = None;
-    let mut sheet_snapshot: Option<ComputedStyle> = None;
-    let mut prev_layer_c = None;
+    let mut sheet_snapshot = layers::Rollback::new(&rollback_levels);
     let mut cached_sibling_index: Option<i32> = None;
     for m in &matched {
         if m.pseudo_el == Some(PseudoElement::Placeholder) {
@@ -2356,11 +2383,7 @@ fn compute_node<'a, 'b>(
             if ua_snapshot.is_none() && m.key.0 >= 1 {
                 ua_snapshot = Some(style.clone());
             }
-            let layer = (m.key.0, m.key.3);
-            if prev_layer_c != Some(layer) {
-                sheet_snapshot = Some(style.clone());
-                prev_layer_c = Some(layer);
-            }
+            sheet_snapshot.enter(m, || style.clone());
         }
         let val = style.custom_props.substitute(&m.decl.value);
         let inline_owned = (m.key.2 == 1)
@@ -2371,7 +2394,7 @@ fn compute_node<'a, 'b>(
             if trimmed.eq_ignore_ascii_case("revert") || trimmed.eq_ignore_ascii_case("revert-layer") {
                 let fallback;
                 let snap = if trimmed.eq_ignore_ascii_case("revert-layer") {
-                    sheet_snapshot.as_ref().or(ua_snapshot.as_ref())
+                    sheet_snapshot.before(m).or(ua_snapshot.as_ref())
                 } else {
                     ua_snapshot.as_ref()
                 };

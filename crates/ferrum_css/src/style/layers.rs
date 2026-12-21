@@ -1,5 +1,57 @@
 //! CSS Cascade 5 §6.4. Layer order belongs to a tree, not a single sheet.
-use super::{HashMap, MediaViewport, Stylesheet, matches_media_query};
+use super::{HashMap, MatchedDecl, MediaViewport, Stylesheet, matches_media_query};
+
+type Level = (u8, u32);
+
+/// CSS Cascade 5 §7.3.5. An important revert-layer also discards the
+/// layer's normal declarations and everything between the two levels.
+/// Capture just the requested normal boundaries while traversing the
+/// cascade. A layer with no normal declaration still has a boundary.
+pub(super) struct Rollback<'a, T> {
+    requested: &'a [Level],
+    saved: Vec<T>,
+    current: Option<(Level, T)>,
+}
+
+impl<'a, T: Clone> Rollback<'a, T> {
+    pub(super) fn new(requested: &'a [Level]) -> Self {
+        Self {
+            requested,
+            saved: Vec::new(),
+            current: None,
+        }
+    }
+
+    pub(super) fn enter(&mut self, decl: &MatchedDecl<'_>, snapshot: impl FnOnce() -> T) {
+        let level = (decl.key.0, decl.key.3);
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|(previous, _)| *previous == level)
+        {
+            return;
+        }
+        let before = snapshot();
+        while self
+            .requested
+            .get(self.saved.len())
+            .is_some_and(|&target| target <= level)
+        {
+            self.saved.push(before.clone());
+        }
+        self.current = Some((level, before));
+    }
+
+    pub(super) fn before(&self, decl: &MatchedDecl<'_>) -> Option<&T> {
+        if decl.decl.important && decl.key.2 == 0 {
+            let index = self.requested.binary_search(&decl.normal_layer).ok()?;
+            return self.saved.get(index);
+        }
+        // Important element-attached styles keep intervening important
+        // author rules, unlike an important declaration in a sheet.
+        self.current.as_ref().map(|(_, style)| style)
+    }
+}
 
 /// Convert the sheet-local declaration IDs to cascade ranks. The empty name
 /// represents an anonymous block and never enters the name table.
@@ -99,6 +151,61 @@ mod tests {
                 "@layer app{#item{width:120px!important}}#item{width:90px!important}",
             ]),
             50.
+        );
+    }
+
+    #[test]
+    fn important_rollback_excludes_normal_and_intervening_layers_in_both_passes() {
+        assert_eq!(
+            width(&["div { width:20px; width:revert-layer!important }"]),
+            -1.
+        );
+        assert_eq!(
+            width(&[
+                "@layer low, middle, high; @layer low{div{width:17px}}",
+                "@layer middle{div{width:revert-layer!important}}",
+                "@layer high{div{width:35px!important}}",
+            ]),
+            17.
+        );
+        let doc = parse_html(
+            "<body><div id=item></div><div id=inline style='width:20px;width:revert-layer!important;
+             height:36px;height:revert-layer!important'></div>",
+        );
+        let sheet = parse_stylesheet(
+            "
+            @layer low, middle, high;
+            @layer low { div { width:17px; font-size:12px } }
+            @layer middle {
+                #item { width:20px; font-size:22px; width:revert-layer!important;
+                        font-size:revert-layer!important }
+            }
+            @layer high { div { width:75px!important; font-size:30px!important } }
+            #item { height:2em }
+            #inline { height:15px }
+        ",
+        );
+        let styles = compute_styles(
+            &doc,
+            &[sheet],
+            MediaViewport::default(),
+            &InteractionState::default(),
+        );
+        let item = &styles[&doc.get_element_by_id("item").unwrap()];
+        assert_eq!(item.width.resolve_or(300., -1.), 17.);
+        assert_eq!(item.font_size, 12.);
+        assert_eq!(item.height.resolve_or(300., -1.), 24.);
+        assert_eq!(
+            styles[&doc.get_element_by_id("inline").unwrap()]
+                .height
+                .resolve_or(300., -1.),
+            15.
+        );
+        assert_eq!(
+            styles[&doc.get_element_by_id("inline").unwrap()]
+                .width
+                .resolve_or(300., -1.),
+            75.
         );
     }
 
