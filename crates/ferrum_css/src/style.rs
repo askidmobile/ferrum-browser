@@ -2081,12 +2081,15 @@ fn compute_node<'a, 'b>(
             if !filter.permits(ir.filter) {continue;}
             let rule = &sheets[ir.sheet as usize].rules[ir.rule as usize];
             let selector = &rule.selectors[ir.selector as usize];
-            if !matches_scoped(doc, selector_node, selector, interaction, host, projected){
-                continue;
-            }
-            if rule.scope_limit.is_some() && !crate::selector::within_scope_limits(
-                doc, selector_node, interaction, host, sheets[ir.sheet as usize], rule.scope_limit,
-            ) {
+            let matches = if let Some(limit) = rule.scope_limit {
+                crate::selector::matches_limited_scope(
+                    doc, selector_node, selector, interaction, host, projected,
+                    sheets[ir.sheet as usize], limit,
+                )
+            } else {
+                matches_scoped(doc, selector_node, selector, interaction, host, projected)
+            };
+            if !matches {
                 continue;
             }
             if !rule.containers.iter().all(|q| containers.matches(q, *root_font_size)) {

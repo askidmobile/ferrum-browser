@@ -766,14 +766,30 @@ pub(crate) fn matches_scoped(
 
 /// A limit excludes its subtree only from the scope instance rooted at
 /// the element against which that limit matched (CSS Cascade 6).
-pub(crate) fn within_scope_limits(
-    doc: &Document, node: NodeId, state: &InteractionState, host: Option<NodeId>,
-    sheet: &crate::Stylesheet, mut boundary: Option<usize>,
+pub(crate) fn matches_limited_scope(
+    doc: &Document, node: NodeId, selector: &ComplexSelector, state: &InteractionState,
+    host: Option<NodeId>, subject: Option<NodeId>, sheet: &crate::Stylesheet, mut id: usize,
 ) -> bool {
-    while let Some(id) = boundary {
+    // At the innermost level the selector targets the original element.
+    // At each enclosing level it targets an eligible inner scope root.
+    // Only nested limits require storing candidates.
+    let mut selectors = std::slice::from_ref(selector);
+    let mut inner = Vec::new();
+    loop {
         let rule = &sheet.scope_limits[id];
         let includes = |root| {
             let scope = Scope { host, subject: None, query: Some(root) };
+            let matches = |target, projected| selectors.iter().any(|s| {
+                matches_step(doc, target, s, s.parts.len() - 1, state, Scope { subject: projected, ..scope })
+            });
+            let selected = if inner.is_empty() {
+                matches(node, subject)
+            } else {
+                inner.iter().any(|&target| matches(target, None))
+            };
+            if !selected {
+                return false;
+            }
             let mut current = node;
             while current != root {
                 if rule.stops.iter().any(|s| matches_step(doc, current, s, s.parts.len() - 1, state, scope)) {
@@ -784,22 +800,24 @@ pub(crate) fn within_scope_limits(
             }
             true
         };
-        let in_scope = if rule.roots.is_empty() {
-            includes(doc.document_element().unwrap_or(node))
-        } else {
-            // A direct-child limit of an inner root need not be a limit
-            // of an outer root. Recheck the entire path for each candidate.
-            std::iter::successors(Some(node), |n| doc.nodes[n.0].parent).any(|root| {
+        if rule.roots.is_empty() {
+            return includes(doc.document_element().unwrap_or(node));
+        }
+        let mut ancestors = std::iter::successors(Some(node), |n| doc.nodes[n.0].parent);
+        let Some(outer) = rule.outer else {
+            return ancestors.any(|root| {
                 rule.roots.iter().any(|s| matches_scoped(doc, root, s, state, host, None))
                     && includes(root)
-            })
+            });
         };
-        if !in_scope {
+        let candidates: Vec<_> = ancestors.filter(|&root| includes(root)).collect();
+        if candidates.is_empty() {
             return false;
         }
-        boundary = rule.outer;
+        inner = candidates;
+        selectors = &rule.roots;
+        id = outer;
     }
-    true
 }
 impl CompoundSelector {
     pub(crate) fn selects_host(&self) -> bool {

@@ -1021,7 +1021,11 @@ fn parse_scoped_block(
     }
     if let Some(root) = root {
         let scoped = block.contains(":scope").then(|| block.replace(":scope", "&"));
-        parse_style_block(scoped.as_deref().unwrap_or(block), root, media, sheet, depth, budget);
+        // A limited scope already retains its root selector list. Keep a
+        // single binding in the rule body instead of substituting every
+        // possible root and losing which instance matched the selector.
+        let anchor = if budget.active_limit != outer { ":scope" } else { root };
+        parse_style_block(scoped.as_deref().unwrap_or(block), anchor, media, sheet, depth, budget);
     } else {
         parse_rules_into(block, media, sheet, depth, budget);
     }

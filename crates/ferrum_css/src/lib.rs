@@ -102,6 +102,46 @@ mod tests {
     }
 
     #[test]
+    fn scope_selector_and_limit_must_match_the_same_root() {
+        let doc = parse_html(r#"<body><div class="area">
+            <section class="area"><div class="limit"><div id="item"></div></div></section>
+        </div></body>"#);
+        for (selector, expected) in [
+            ("#item", 51.),
+            (":scope > .limit > #item", 11.),
+            ("& > .limit > #item", 11.),
+            ("> .limit > #item", 11.),
+            (":scope > section > .limit > #item", 51.),
+            ("& > section > .limit > #item", 51.),
+        ] {
+            let sheet = parse_stylesheet(&format!(
+                "#item{{width:11px}} @scope (.area, .other) to (:scope > .limit) {{ {selector} {{width:51px}} }}"
+            ));
+            let styles = compute_styles(&doc, &[sheet], MediaViewport::default(), &InteractionState::default());
+            assert_eq!(styles[&doc.get_element_by_id("item").unwrap()].width,
+                       LengthVal::Px(expected), "{selector}");
+        }
+    }
+
+    #[test]
+    fn nested_scope_limits_preserve_the_chain_of_matching_roots() {
+        let doc = parse_html(r#"<body><main>
+            <section><div id="ok"></div><div class="inner-stop"><div id="inner"></div></div></section>
+            <div class="outer-stop"><section><div id="outer"></div></section></div>
+        </main><section><div id="outside"></div></section></body>"#);
+        let sheet = parse_stylesheet(r#"
+            div { width:11px }
+            @scope (main) to (.outer-stop) {
+                @scope (section) to (.inner-stop) { div { width:51px } }
+            }
+        "#);
+        let styles = compute_styles(&doc, &[sheet], MediaViewport::default(), &InteractionState::default());
+        for (id, expected) in [("ok", 51.), ("inner", 11.), ("outer", 11.), ("outside", 11.)] {
+            assert_eq!(styles[&doc.get_element_by_id(id).unwrap()].width, LengthVal::Px(expected), "{id}");
+        }
+    }
+
+    #[test]
     fn mixed_currentcolor_uses_final_foreground_for_borders_and_backgrounds() {
         let doc = parse_html(r#"<body style="color:red">
             <div id="early"></div><div id="late"></div><div id="layered"></div>
