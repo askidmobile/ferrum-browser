@@ -66,6 +66,41 @@ fn subgrid_uses_only_its_span_and_preserves_gutters_and_insets() {
 }
 
 #[test]
+fn subgrid_clamps_outside_spans_to_the_shared_column_and_row() {
+    check(r#"<main style="grid-template-columns:80px 220px;grid-template-rows:24px 56px">
+        <div style="display:grid;grid-column:2;grid-row:2;grid-template-columns:subgrid;
+                    grid-template-rows:subgrid;grid-auto-columns:40px;grid-auto-rows:12px">
+          <div id=a style="grid-column:2 / span 3;grid-row:2 / span 3"></div>
+          <div id=b style="grid-column:-5 / -3;grid-row:-5 / -3"></div>
+          <div id=c></div>
+        </div></main>"#,
+        &[("a", 80, 24, 220, 56), ("b", 80, 24, 220, 56), ("c", 80, 24, 220, 56)]);
+}
+
+#[test]
+fn subgrid_clamps_auto_placement_without_limiting_the_other_axis() {
+    check(r#"<main style="grid-template-columns:80px 220px">
+        <div style="display:grid;grid-column:1 / 3;grid-template-columns:subgrid;
+                    grid-auto-columns:40px;grid-auto-rows:12px">
+          <div id=a style="grid-row:1"></div><div id=b style="grid-row:1"></div>
+          <div id=c style="grid-row:1"></div>
+          <div id=d style="grid-row:2;grid-column:2 / span 3"></div>
+          <div id=e style="grid-row:3;grid-column:-5 / 2"></div>
+        </div></main>"#,
+        &[("a", 0, 0, 80, 12), ("b", 80, 0, 220, 12), ("c", 80, 0, 220, 12),
+          ("d", 80, 12, 220, 12), ("e", 0, 24, 80, 12)]);
+    check(r#"<main style="grid-template-columns:120px;grid-template-rows:24px 56px">
+        <div style="display:grid;grid-row:1 / 3;grid-template-rows:subgrid;
+                    grid-auto-flow:column;grid-auto-columns:40px;grid-auto-rows:12px">
+          <div id=a style="grid-column:1"></div><div id=b style="grid-column:1"></div>
+          <div id=c style="grid-column:1"></div>
+          <div id=d style="grid-column:2;grid-row:2 / span 3"></div>
+        </div></main>"#,
+        &[("a", 0, 0, 40, 24), ("b", 0, 24, 40, 56), ("c", 0, 24, 40, 56),
+          ("d", 40, 24, 40, 56)]);
+}
+
+#[test]
 fn subgrid_fixed_name_repeats_work_and_unsupported_patterns_keep_the_fallback() {
     check(r#"<main style="width:300px;grid-template-columns:80px 220px">
         <div style="display:grid;grid-column:1 / 3;grid-template-columns:subgrid repeat(2,[line]) [tail]">

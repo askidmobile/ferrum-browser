@@ -661,7 +661,15 @@ pub(super) fn layout_grid_children(
         ln.grid_extent = [axis.end_offset(cx), height];
         return height;
     }
-    let grid = placement::place(&ln.style, ctx.styles, &items, explicit.len());
+    // resolve_subgrid replaced the marker with the parent's actual tracks
+    // in this layout node. Keep the original shared axes for placement.
+    let shared = ctx.styles.get(&dom_id).map_or([false; 2], |specified| [
+        !explicit.is_empty()
+            && matches!(specified.grid_template_columns.as_slice(), [GridTrack::Subgrid]),
+        !ln.style.grid_template_rows.is_empty()
+            && matches!(specified.grid_template_rows.as_slice(), [GridTrack::Subgrid]),
+    ]);
+    let grid = placement::place(&ln.style, ctx.styles, &items, explicit.len(), shared);
     let defs = tracks(grid.columns, &explicit, &ln.style.grid_auto_columns);
     let widths = columns(
         ctx,

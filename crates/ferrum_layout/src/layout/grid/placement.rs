@@ -47,6 +47,22 @@ pub(super) struct Grid {
     pub cells: Vec<Cell>,
 }
 
+impl Range {
+    /// Resolve signed and named lines first, then intersect with the shared
+    /// tracks before any implicit tracks can shift the origin. A wholly
+    /// out-of-bounds item occupies just the nearest edge track.
+    fn bound_to(&mut self, count: i32) {
+        if let Some(start) = self.start {
+            let first = start.clamp(0, count - 1);
+            let end = (start + self.span as i32).clamp(first + 1, count);
+            self.start = Some(first);
+            self.span = (end - first) as usize;
+        } else {
+            self.span = self.span.min(count as usize);
+        }
+    }
+}
+
 struct Request {
     item: usize,
     x: Range,
@@ -104,18 +120,19 @@ pub(super) fn place(
     styles: &HashMap<NodeId, ComputedStyle>,
     items: &[FlexChild],
     explicit_cols: usize,
+    shared: [bool; 2],
 ) -> Grid {
     let transpose = style.grid_auto_flow_column;
     let dense = style.grid_auto_flow_dense;
     let areas = &style.grid_template_areas;
     let cols = Lines::new(
-        explicit_cols.max(areas.iter().map(Vec::len).max().unwrap_or(0)),
+        if shared[0] { explicit_cols } else { explicit_cols.max(areas.iter().map(Vec::len).max().unwrap_or(0)) },
         &style.grid_col_line_names,
         areas,
         false,
     );
     let rows = Lines::new(
-        style.grid_template_rows.len().max(areas.len()),
+        if shared[1] { style.grid_template_rows.len() } else { style.grid_template_rows.len().max(areas.len()) },
         &style.grid_row_line_names,
         areas,
         true,
@@ -137,8 +154,10 @@ pub(super) fn place(
                     }),
                 FlexChild::TextRun(_) => (&auto_placement, &auto_placement),
             };
-            let c = cols.resolve(gc);
-            let r = rows.resolve(gr);
+            let mut c = cols.resolve(gc);
+            let mut r = rows.resolve(gr);
+            if shared[0] { c.bound_to(cols.size); }
+            if shared[1] { r.bound_to(rows.size); }
             let (x, y) = if transpose { (r, c) } else { (c, r) };
             Request { item, x, y }
         })
@@ -151,6 +170,10 @@ pub(super) fn place(
         if transpose { cols.size } else { rows.size },
         items.iter().map(|r| r.y),
     );
+    // A shared axis can be filled, but auto-placement cannot grow it.
+    let [share_x, share_y] = if transpose { [shared[1], shared[0]] } else { shared };
+    let x_limit = if share_x { width.count } else { LIMIT };
+    let y_limit = if share_y { height.count } else { LIMIT };
     let mut taken = Occupancy {
         rows: Vec::new(),
         work: 2_097_152,
@@ -172,11 +195,15 @@ pub(super) fn place(
                 next.resize(y + 1, 0)
             }
             let mut x = if dense { 0 } else { next[y] };
-            while x + r.x.span <= LIMIT && !taken.vacant(r, x, y) {
+            while x + r.x.span <= x_limit && !taken.vacant(r, x, y) {
                 x += 1;
             }
+            if share_x {
+                x = x.min(x_limit - 1);
+                r.x.span = r.x.span.min(x_limit - x);
+            }
             taken.set(r, x, y);
-            next[y] = (x + r.x.span).min(LIMIT);
+            next[y] = (x + r.x.span).min(x_limit);
             width.count = width.count.max(next[y]);
         } else {
             width.count = width.count.max(r.x.span);
@@ -195,7 +222,7 @@ pub(super) fn place(
                     y += 1
                 }
                 x = c;
-                while y + r.y.span <= LIMIT && !taken.vacant(&r, x, y) {
+                while y + r.y.span <= y_limit && !taken.vacant(&r, x, y) {
                     y += 1
                 }
             } else {
@@ -204,13 +231,16 @@ pub(super) fn place(
                         x = 0;
                         y += 1
                     }
-                    if y + r.y.span > LIMIT || taken.vacant(&r, x, y) {
+                    if y + r.y.span > y_limit || taken.vacant(&r, x, y) {
                         break;
                     }
                     x += 1;
                 }
             }
-            y = y.min(LIMIT - 1);
+            y = y.min(y_limit - 1);
+            if share_y {
+                r.y.span = r.y.span.min(y_limit - y);
+            }
             taken.set(&mut r, x, y);
         }
         height.count = height.count.max(r.y.start.unwrap() as usize + r.y.span);
