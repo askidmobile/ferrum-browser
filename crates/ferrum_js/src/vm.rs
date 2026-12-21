@@ -319,6 +319,7 @@ pub struct JsRuntime {
     pub(crate) streams:crate::streams::State,
     pub(crate) web_audio: crate::web_apis::audio::State,
     pub(crate) video_codecs: crate::web_apis::codecs::State,
+    pub(crate) gamepads: crate::web_apis::gamepad::State,
     pub(crate) media_session: crate::web_apis::media_session::State,
     pub(crate) history: crate::history::Session,
     pub pending_navigation: Option<String>,
@@ -760,6 +761,7 @@ impl JsRuntime {
             streams:Default::default(),
             web_audio: Default::default(),
             video_codecs: Default::default(),
+            gamepads: Default::default(),
             media_session: Default::default(),
             history: Default::default(),
             pending_navigation: None,
@@ -2320,6 +2322,9 @@ impl JsRuntime {
         self.crypto_jobs.trace(|id| mark_obj(id, &mut obj_marked, &mut obj_work));
         self.web_audio.trace(|id| mark_obj(id, &mut obj_marked, &mut obj_work));
         self.video_codecs.trace(|id| mark_obj(id, &mut obj_marked, &mut obj_work));
+        for id in self.gamepads.roots() {
+            mark_obj(id, &mut obj_marked, &mut obj_work);
+        }
         self.media_session.trace(|id| mark_obj(id, &mut obj_marked, &mut obj_work));
         for id in self.events.roots().chain(self.trusted.roots()) {
             mark_obj(id, &mut obj_marked, &mut obj_work);
@@ -2398,7 +2403,7 @@ impl JsRuntime {
         for id in self.video_codecs.owners() {
             edges[id.0] |= EXTERNAL;
         }
-        for id in self.events.owners().chain(self.trusted.owners()).chain(self.classes.owners()).chain(self.media.owners()).chain(self.web_audio.owners()).chain(self.media_session.owners()).chain(self.continuations.keys().copied()).chain(self.async_arrays.keys().copied()).chain(self.requests.targets.keys().copied()) {
+        for id in self.events.owners().chain(self.trusted.owners()).chain(self.classes.owners()).chain(self.media.owners()).chain(self.web_audio.owners()).chain(self.gamepads.owners()).chain(self.media_session.owners()).chain(self.continuations.keys().copied()).chain(self.async_arrays.keys().copied()).chain(self.requests.targets.keys().copied()) {
             edges[id.0] |= EXTERNAL;
         }
         // Cached DOM views are observable through their owner even without
@@ -2543,7 +2548,7 @@ impl JsRuntime {
                     if let Some(x)=self.requests.xhr.get(&oid){
                         for child in x.edges(){mark_obj(child,&mut obj_marked,&mut obj_work)}
                     }
-                    for child in self.events.edges(oid).chain(self.trusted.edges(oid)).chain(self.media.edges(oid)).chain(self.media_session.edges(oid)).chain(self.web_audio.edges(oid)) {
+                    for child in self.events.edges(oid).chain(self.trusted.edges(oid)).chain(self.media.edges(oid)).chain(self.media_session.edges(oid)).chain(self.web_audio.edges(oid)).chain(self.gamepads.edges(oid)) {
                         mark_obj(child, &mut obj_marked, &mut obj_work);
                     }
                     for child in self.video_codecs.edges(oid) {
@@ -2792,6 +2797,7 @@ impl JsRuntime {
         self.media.sweep(&obj_marked);
         self.web_audio.sweep(&obj_marked);
         self.video_codecs.sweep(&obj_marked);
+        self.gamepads.sweep(&obj_marked);
         self.media_session.sweep(&obj_marked);
         self.queries.sweep(&obj_marked);
         self.free_objs.clear();
@@ -3935,6 +3941,7 @@ impl JsRuntime {
             }};
         }
         dispatch!(crate::realms::tick(self));
+        dispatch!(crate::web_apis::gamepad::tick(self));
         dispatch!(crate::web_apis::drain_completed_frame_loads(self));
         if self.doc.pending_reactions() {
             if crate::interrupt::requested() {
@@ -4041,13 +4048,14 @@ impl JsRuntime {
             || self.waiters_ready()
     }
 
-    /// Returns the remaining duration until the earliest pending JS timer fires,
-    /// or `None` if no timers are scheduled.
+    /// Earliest pending JS timer or explicitly requested device event poll.
     pub fn next_timer_delay(&self) -> Option<std::time::Duration> {
+        let poll = crate::web_apis::gamepad::next_poll(self);
         let min_fire_at = self
             .timers
             .values()
             .map(|t| t.fire_at_ms)
+            .chain(poll)
             .min_by(f64::total_cmp)?;
         let rem_ms = min_fire_at - self.now_ms();
         if !rem_ms.is_finite() || rem_ms <= 0.0 {

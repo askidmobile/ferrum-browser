@@ -7,6 +7,9 @@ impl JsRuntime {
     pub fn initialize_visibility(&mut self, visible: bool, focused: bool) {
         self.page_visible = visible;
         self.page_focused = visible && focused;
+        if !self.page_focused {
+            crate::web_apis::gamepad::suspend(self);
+        }
     }
 
     pub fn update_visibility(&mut self, visible: bool, focused: bool) {

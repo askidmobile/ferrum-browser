@@ -1166,6 +1166,13 @@ fn dispatch_inner(
     dispatch_body(rt, id, ev, relay, boundary)
 }
 
+pub(crate) fn observes_gamepads(rt: &JsRuntime) -> bool {
+    ["gamepadconnected", "gamepaddisconnected"].iter().any(|&name| {
+        get_list(rt, rt.global_obj, name).is_some_and(|v| !v.is_empty())
+            || rt.events.handlers.get(&rt.global_obj).is_some_and(|m| m.contains_key(name))
+    })
+}
+
 fn object_has_listener(rt: &JsRuntime, id: ObjId, name: &str, handler_key: &str) -> bool {
     if get_list(rt, id, name).is_some_and(|l| !l.is_empty()) {
         return true;
@@ -1737,6 +1744,40 @@ fn init_custom_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueRe
 pub(crate) fn prototype(rt: &JsRuntime, interface: &str) -> Option<ObjId> {
     let ctor = object(own(rt, rt.global_obj, interface))?;
     object(own(rt, ctor, "prototype"))
+}
+
+pub(crate) fn gamepad_event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
+    let Some(ev) = object(this).filter(|&o| o != rt.global_obj
+        && rt.active_calls.last().is_some_and(|call| call.is_constructor)) else {
+        return Err(rt.throw_str("TypeError: GamepadEvent requires new"));
+    };
+    let name = event_string_arg(rt, args, 0)?;
+    let Some(opts @ JsVal::Object(_)) = args.get(1) else {
+        return Err(rt.throw_str("TypeError: GamepadEventInit required"));
+    };
+    let bubbles = rt.get_prop(opts, "bubbles")?.to_bool();
+    let cancelable = rt.get_prop(opts, "cancelable")?.to_bool();
+    let composed = rt.get_prop(opts, "composed")?.to_bool();
+    let pad = rt.get_prop(opts, "gamepad")?;
+    if !matches!(pad, JsVal::Object(id) if rt.gamepads.is_pad(id)) {
+        return Err(rt.throw_str("TypeError: Gamepad required"));
+    }
+    init(rt, ev, &name, bubbles, cancelable);
+    set_event_brand(rt, ev, "GamepadEvent");
+    set_event_field(rt, ev, "composed", JsVal::Bool(composed));
+    set_event_field(rt, ev, "gamepad", pad);
+    Ok(JsVal::Object(ev))
+}
+
+pub(crate) fn event_gamepad(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> ValueResult {
+    let event = require_event_brand(rt, this, "GamepadEvent")?;
+    Ok(own(rt, event, "gamepad"))
+}
+
+pub(crate) fn fire_gamepad(rt: &mut JsRuntime, ty: &str, pad: ObjId) {
+    let event = create_as(rt, "GamepadEvent", ty, true);
+    set_event_field(rt, event, "gamepad", JsVal::Object(pad));
+    dispatch(rt, rt.global_obj, event);
 }
 pub(crate) fn create_as(rt: &mut JsRuntime, interface: &'static str, ty: &str, trusted: bool) -> ObjId {
     let proto = prototype(rt, interface)

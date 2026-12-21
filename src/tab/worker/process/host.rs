@@ -496,6 +496,16 @@ impl Host {
                         }
                         ok.encode()?
                     }
+                    Service::Gamepad => {
+                        let request = ferrum_platform::gamepad::Request::decode(data)?;
+                        // The UI can lose focus before the next Work is dispatched.
+                        let active = {
+                            let state = self.pipe.lock();
+                            !state.closed && state.next_document.is_none()
+                                && state.view.visible && state.view.focused
+                        };
+                        lock(&self.gate).gamepad(net, request, active).encode()?
+                    }
                     Service::Clipboard => {
                         let (id, value) = <(u64, Option<String>)>::decode(data)?;
                         let text = if id == net.document {

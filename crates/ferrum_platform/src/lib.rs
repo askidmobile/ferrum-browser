@@ -8,6 +8,7 @@ pub mod d3d11;
 #[cfg(windows)]
 mod deadline;
 pub mod files;
+pub mod gamepad;
 pub mod headless;
 pub mod ipc;
 pub mod js_kernels;

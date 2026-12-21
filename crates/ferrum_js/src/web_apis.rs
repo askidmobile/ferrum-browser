@@ -9,6 +9,7 @@
 pub(crate) mod audio;
 pub(crate) mod bitmap;
 pub(crate) mod clipboard;
+pub(crate) mod gamepad;
 pub(crate) mod idl;
 pub(crate) mod media_session;
 pub(crate) mod selectors;
@@ -1839,6 +1840,9 @@ const NAVIGATOR_PLATFORM_KEYS: &[&str] = &[
 ];
 
 pub(crate) fn is_navigator_platform_object(rt: &JsRuntime, id: ObjId) -> bool {
+    if rt.gamepads.owns(id) {
+        return true;
+    }
     let Some(obj) = rt.heap.get(id.0) else {
         return false;
     };

@@ -431,11 +431,12 @@ pub enum Service {
     Internal,
     Visit,
     Clipboard,
+    Gamepad,
     Attachment,
     Begin,
     History,
 }
-wire_enum!(Service {1=>Http,2=>Cookie,3=>Socket,4=>Storage,5=>Channel,6=>Internal,7=>Visit,8=>Clipboard,9=>Attachment,10=>Begin,11=>History,12=>Indexed});
+wire_enum!(Service {1=>Http,2=>Cookie,3=>Socket,4=>Storage,5=>Channel,6=>Internal,7=>Visit,8=>Clipboard,9=>Attachment,10=>Begin,11=>History,12=>Indexed,13=>Gamepad});
 /// Optional ordered intermediate packets for an in-flight RPC. Implementations
 /// run on the pipe reader: they must neither block on RPC nor run script.
 pub type Progress = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;

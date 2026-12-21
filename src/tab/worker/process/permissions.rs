@@ -2,10 +2,12 @@
 //! local navigation, clipboard read or a different origin for the lock icon.
 use super::*;
 use ferrum_net::broker::Network;
+mod gamepad;
 
 #[derive(Default)]
 pub(super) struct Permissions {
     active: bool,
+    gamepad: gamepad::Gate,
     pub version: u64,
     address: Option<Url>,
     read: Option<Instant>,
@@ -71,6 +73,7 @@ impl Permissions {
     }
 
     fn clear_gestures(&mut self) {
+        self.gamepad.suspend();
         self.read = None;
         self.write = None;
         self.activation = None;
@@ -86,6 +89,7 @@ impl Permissions {
         self.version = work.version;
         self.active = work.view.visible && work.view.focused;
         if !self.active {
+            self.gamepad.suspend();
             self.read = None;
             self.write = None;
             self.activation = None;
