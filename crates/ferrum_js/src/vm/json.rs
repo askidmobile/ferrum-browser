@@ -147,9 +147,121 @@ struct Record {
     end: u32,
 }
 type Records = std::collections::HashMap<ObjId, std::collections::HashMap<String, Record>>;
+pub(crate) mod background;
+
+// Both the synchronous API and the background body reader use the same
+// grammar, key escaping and resource limits. A builder may own a VM or emit
+// transferable instructions. No callback is executed during parsing.
+enum Scalar {
+    String(JsString),
+    Number(f64),
+    Bool(bool),
+    Null,
+}
+
+impl Scalar {
+    fn into_js(self) -> JsVal {
+        match self {
+            Self::String(s) => JsVal::Str(s),
+            Self::Number(n) => JsVal::Number(n),
+            Self::Bool(b) => JsVal::Bool(b),
+            Self::Null => JsVal::Null,
+        }
+    }
+}
+
+type Parsed<T> = Result<T, &'static str>;
+
+trait Builder {
+    type Value;
+    type Array;
+    fn scalar(&mut self, v: Scalar) -> Parsed<Self::Value>;
+    fn array(&mut self) -> Parsed<Self::Array>;
+    fn append(&mut self, array: &mut Self::Array, v: Self::Value, span: (u32, u32)) -> Parsed<()>;
+    fn finish_array(&mut self, array: Self::Array) -> Parsed<Self::Value>;
+    fn object(&mut self) -> Parsed<Self::Value>;
+    fn property(
+        &mut self,
+        obj: &Self::Value,
+        key: JsString,
+        v: Self::Value,
+        span: (u32, u32),
+    ) -> Parsed<()>;
+}
+
+struct Heap<'a> {
+    rt: &'a mut JsRuntime,
+    trace: Option<&'a mut Records>,
+}
+
+impl Builder for Heap<'_> {
+    type Value = JsVal;
+    type Array = (Vec<JsVal>, std::collections::HashMap<String, Record>);
+
+    fn scalar(&mut self, v: Scalar) -> Parsed<JsVal> {
+        Ok(v.into_js())
+    }
+    fn array(&mut self) -> Parsed<Self::Array> {
+        Ok((Vec::new(), std::collections::HashMap::new()))
+    }
+    fn append(
+        &mut self,
+        array: &mut Self::Array,
+        v: JsVal,
+        (start, end): (u32, u32),
+    ) -> Parsed<()> {
+        if self.trace.is_some() {
+            array.1.insert(
+                array.0.len().to_string(),
+                Record {
+                    original: v.clone(),
+                    start,
+                    end,
+                },
+            );
+        }
+        array.0.push(v);
+        Ok(())
+    }
+    fn finish_array(&mut self, (items, entries): Self::Array) -> Parsed<JsVal> {
+        let id = self.rt.alloc_array(items);
+        if let Some(map) = self.trace.as_mut()
+            && !entries.is_empty()
+        {
+            map.insert(id, entries);
+        }
+        Ok(JsVal::Object(id))
+    }
+    fn object(&mut self) -> Parsed<JsVal> {
+        Ok(JsVal::Object(self.rt.alloc_plain_obj()))
+    }
+    fn property(
+        &mut self,
+        obj: &JsVal,
+        key: JsString,
+        v: JsVal,
+        (start, end): (u32, u32),
+    ) -> Parsed<()> {
+        let JsVal::Object(id) = *obj else {
+            unreachable!()
+        };
+        if let Some(map) = self.trace.as_mut() {
+            map.entry(id).or_default().insert(
+                key.to_string(),
+                Record {
+                    original: v.clone(),
+                    start,
+                    end,
+                },
+            );
+        }
+        self.rt.set_prop_raw(id, &key, v);
+        Ok(())
+    }
+}
+
 struct Reader<'a> {
     wide: &'a Wide,
-    trace: Option<&'a mut Records>,
     src: &'a str,
     pos: usize,
     budget: usize,
@@ -217,19 +329,20 @@ impl Reader<'_> {
         // Only commit the fast path when the token ends exactly here; a
         // fractional/exponent suffix or any other character falls back to the
         // general scanner so error messages and rounding stay identical.
-        if bytes.get(i).is_some_and(|b| {
-            !matches!(b, b',' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
-        }) {
+        if bytes
+            .get(i)
+            .is_some_and(|b| !matches!(b, b',' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n'))
+        {
             return None;
         }
         self.pos = i;
         let value = acc as f64;
         Some(if negative { -value } else { value })
     }
-    fn number(&mut self) -> Result<JsVal, &'static str> {
+    fn number(&mut self) -> Parsed<f64> {
         let start = self.pos;
         if let Some(value) = self.fast_integer(start) {
-            return Ok(JsVal::Number(value));
+            return Ok(value);
         }
         self.pos = start;
         self.take(b'-');
@@ -248,7 +361,7 @@ impl Reader<'_> {
         let num = self.src[start..self.pos]
             .parse()
             .map_err(|_| "Invalid number")?;
-        Ok(JsVal::Number(num))
+        Ok(num)
     }
     fn hex(&mut self) -> Result<u32, &'static str> {
         let mut value = 0;
@@ -322,7 +435,8 @@ impl Reader<'_> {
             let next = scan_json_string(self.src.as_bytes(), begin);
             self.pos = next;
             if next > begin {
-                self.wide.append(self.src, begin, next, &mut units, &mut text);
+                self.wide
+                    .append(self.src, begin, next, &mut units, &mut text);
             }
             if self.take(b'"') {
                 return Ok(JsString::finish_literal(units, text));
@@ -332,7 +446,7 @@ impl Reader<'_> {
             }
         }
     }
-    fn value(&mut self, rt: &mut JsRuntime, depth: usize) -> Result<JsVal, &'static str> {
+    fn value<B: Builder>(&mut self, out: &mut B, depth: usize) -> Parsed<B::Value> {
         if depth > MAX_DEPTH || ferrum_platform::stack_is_low() {
             return Err("JSON nesting limit exceeded");
         }
@@ -342,29 +456,18 @@ impl Reader<'_> {
             .ok_or("JSON value limit exceeded")?;
         self.ws();
         match self.peek() {
-            Some(b'"') => Ok(JsVal::Str(self.string()?)),
-            Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(b'"') => out.scalar(Scalar::String(self.string()?)),
+            Some(b'-' | b'0'..=b'9') => out.scalar(Scalar::Number(self.number()?)),
             Some(b'[') => {
                 self.pos += 1;
-                let mut items = Vec::new();
-                let mut entries = std::collections::HashMap::new();
+                let mut array = out.array()?;
                 self.ws();
                 if !self.take(b']') {
                     loop {
                         self.ws();
                         let start = self.pos as u32;
-                        let v = self.value(rt, depth + 1)?;
-                        if self.trace.is_some() {
-                            entries.insert(
-                                items.len().to_string(),
-                                Record {
-                                    original: v.clone(),
-                                    start,
-                                    end: self.pos as u32,
-                                },
-                            );
-                        }
-                        items.push(v);
+                        let v = self.value(out, depth + 1)?;
+                        out.append(&mut array, v, (start, self.pos as u32))?;
                         self.ws();
                         if self.take(b']') {
                             break;
@@ -374,17 +477,11 @@ impl Reader<'_> {
                         }
                     }
                 }
-                let id = rt.alloc_array(items);
-                if let Some(map) = self.trace.as_mut()
-                    && !entries.is_empty()
-                {
-                    map.insert(id, entries);
-                }
-                Ok(JsVal::Object(id))
+                out.finish_array(array)
             }
             Some(b'{') => {
                 self.pos += 1;
-                let obj = rt.alloc_plain_obj();
+                let obj = out.object()?;
                 self.ws();
                 if !self.take(b'}') {
                     loop {
@@ -396,18 +493,8 @@ impl Reader<'_> {
                         }
                         self.ws();
                         let start = self.pos as u32;
-                        let v = self.value(rt, depth + 1)?;
-                        if let Some(map) = self.trace.as_mut() {
-                            map.entry(obj).or_default().insert(
-                                key.to_string(),
-                                Record {
-                                    original: v.clone(),
-                                    start,
-                                    end: self.pos as u32,
-                                },
-                            );
-                        }
-                        rt.set_prop_raw(obj, &key, v);
+                        let v = self.value(out, depth + 1)?;
+                        out.property(&obj, key, v, (start, self.pos as u32))?;
                         self.ws();
                         if self.take(b'}') {
                             break;
@@ -417,22 +504,33 @@ impl Reader<'_> {
                         }
                     }
                 }
-                Ok(JsVal::Object(obj))
+                Ok(obj)
             }
             _ => {
                 for (keyword, v) in [
-                    ("null", JsVal::Null),
-                    ("true", JsVal::Bool(true)),
-                    ("false", JsVal::Bool(false)),
+                    ("null", Scalar::Null),
+                    ("true", Scalar::Bool(true)),
+                    ("false", Scalar::Bool(false)),
                 ] {
                     if self.src.as_bytes()[self.pos..].starts_with(keyword.as_bytes()) {
                         self.pos += keyword.len();
-                        return Ok(v);
+                        return out.scalar(v);
                     }
                 }
                 Err("Expected a JSON value")
             }
         }
+    }
+
+    fn parse<B: Builder>(&mut self, out: &mut B) -> Result<B::Value, String> {
+        let value = self
+            .value(out, 0)
+            .map_err(|e| format!("SyntaxError: {e} at byte {}", self.pos))?;
+        self.ws();
+        if self.pos != self.src.len() {
+            return Err(format!("SyntaxError: Unexpected data at byte {}", self.pos));
+        }
+        Ok(value)
     }
 }
 
@@ -459,20 +557,11 @@ fn read_with_limits(
         src,
         pos: 0,
         budget: max_values,
-        trace,
         wide,
     };
-    let value = input
-        .value(rt, 0)
-        .map_err(|e| rt.throw_str(format!("SyntaxError: {e} at byte {}", input.pos)))?;
-    input.ws();
-    if input.pos != src.len() {
-        return Err(rt.throw_str(format!(
-            "SyntaxError: Unexpected data at byte {}",
-            input.pos
-        )));
-    }
-    Ok(value)
+    input
+        .parse(&mut Heap { rt, trace })
+        .map_err(|e| rt.throw_str(e))
 }
 
 fn callback(rt: &JsRuntime, v: Option<&JsVal>) -> Option<ObjId> {
@@ -1539,14 +1628,12 @@ mod tests {
         for src in &test_inputs {
             let mut r_old = Reader {
                 wide: &wide_empty,
-                trace: None,
                 src,
                 pos: 0,
                 budget: 10_000,
             };
             let mut r_new = Reader {
                 wide: &wide_empty,
-                trace: None,
                 src,
                 pos: 0,
                 budget: 10_000,
@@ -1911,8 +1998,8 @@ mod tests {
             ("esc_many_4096B", format!("\"{}\"", format!("{}\\n", "x".repeat(60)).repeat(64))),
         ];
         for (label, src) in &str_cases {
-            let mut r0 = Reader { wide: &wide, trace: None, src, pos: 0, budget: 100 };
-            let mut r1 = Reader { wide: &wide, trace: None, src, pos: 0, budget: 100 };
+            let mut r0 = Reader { wide: &wide, src, pos: 0, budget: 100 };
+            let mut r1 = Reader { wide: &wide, src, pos: 0, budget: 100 };
             assert_eq!(reader_string_old_ref(&mut r0), r1.string());
             let iters = (120_000usize / (src.len().max(16) / 16)).clamp(100, 50_000);
             let mut t_old = Vec::with_capacity(PAIRS);
@@ -1922,7 +2009,7 @@ mod tests {
                     let t0 = Instant::now();
                     let mut acc = 0usize;
                     for _ in 0..iters {
-                        let mut r = Reader { wide: &wide, trace: None, src: black_box(src), pos: 0, budget: 100 };
+                        let mut r = Reader { wide: &wide, src: black_box(src), pos: 0, budget: 100 };
                         acc ^= reader_string_old_ref(&mut r).unwrap().len();
                     }
                     black_box(acc);
@@ -1932,7 +2019,7 @@ mod tests {
                     let t0 = Instant::now();
                     let mut acc = 0usize;
                     for _ in 0..iters {
-                        let mut r = Reader { wide: &wide, trace: None, src: black_box(src), pos: 0, budget: 100 };
+                        let mut r = Reader { wide: &wide, src: black_box(src), pos: 0, budget: 100 };
                         acc ^= r.string().unwrap().len();
                     }
                     black_box(acc);

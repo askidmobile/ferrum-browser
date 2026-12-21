@@ -60,7 +60,13 @@ impl Job {
         let value = match self.target {
             Target::Wasm(imports) => crate::vm::wasm::finish_bytes(rt, &self.data, imports),
             Target::Body(mode, mime, realm) => {
-                rt.with_realm(realm, |rt| body::convert(rt, mode, &mime, self.data))
+                let data = if mode == "json" {
+                    match crate::vm::async_json::submit(rt, realm, Some(self.promise), self.data) {
+                        Ok(_) => return,
+                        Err(bytes) => bytes,
+                    }
+                } else { self.data };
+                rt.with_realm(realm, |rt| body::convert(rt, mode, &mime, data))
             }
             Target::Upload(mut req, credentials, signal, origin, csp) => {
                 req.body = Some(self.data);

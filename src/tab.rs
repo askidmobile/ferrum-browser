@@ -2135,6 +2135,7 @@ impl Tab {
             || !self.dynamic_ordered_scripts.is_empty()
             || self.js.as_ref().is_some_and(|rt| {
                 rt.frames.waiting > 0
+                    || rt.has_pending_image_events()
                     || rt.has_pending_iframe_nav()
                     || rt.modules_pending()
                     || (self.js_enabled && !rt.pending_scripts.is_empty())
@@ -3936,6 +3937,9 @@ impl Tab {
             self.cross_origin_isolated && self.frames.context.is_none());
         rt.view.cascade.set_cpu_pressure_probe(ferrum_platform::system::cpu_saturated);
         rt.defer_media_start(self.queue.holding());
+        if self.queue.has_frame_loop {
+            rt.use_post_frame_intersections();
+        }
         rt.popup_sandbox = self.popup_sandbox;
         if !self.host_named_windows.is_empty() {
             rt.set_host_named_windows(&self.host_named_windows);
@@ -5255,7 +5259,7 @@ impl Tab {
         self.nearby_images();
         self.drain_pending_link_events();
         self.scan_dynamic_links();
-        if let Some(js) = &mut self.js { js.flush_image_events(); }
+        // tick_frames drains one bounded batch including visual mirrors.
         self.tick_frames(storage);
         if ferrum_js::Interrupt::requested() {
             return action;
@@ -5661,7 +5665,7 @@ impl Tab {
             self.needs_repaint = true;
         }
         self.nearby_images();
-        if let Some(js) = &mut self.js {
+        if !presentation_only && let Some(js) = &mut self.js {
             js.flush_image_events();
         }
         self.flush_pending_passive_wheel(Some(2.0));
@@ -8384,6 +8388,7 @@ impl Tab {
 
         if self.dom_load_events_fired && !self.window_load_fired
             && self.pending_requests == 0
+            && !js.has_pending_image_events()
             && self.image_queue.before_paint.is_empty()
             && !self.pending_link_events.iter().any(|(_, _, k)| k.is_none())
             && js.pending_scripts.is_empty()

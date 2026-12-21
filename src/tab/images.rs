@@ -1382,6 +1382,13 @@ mod stop_loading_tests {
         assert_eq!(expected_bytes, 16 * 16 * 4 * 3);
 
         tab.decoded_image("https://example.test/anim.gif".into(), Some(anim));
+        // A manually injected completion now keeps the host awake until
+        // delivery. Check animation pacing only after that independent task.
+        assert!(tab.has_fast_active_work());
+        let js = tab.js.as_mut().unwrap();
+        assert!(js.has_pending_image_events());
+        js.flush_image_events();
+        assert!(!js.has_pending_image_events());
         assert_eq!(tab.image_queue.bytes, expected_bytes);
         assert!(tab.has_active_image_animations());
         assert!(tab.has_active_work());
@@ -1486,6 +1493,13 @@ mod stop_loading_tests {
         ];
         let anim = ImageResource::from_frames(frames, 0).unwrap(); // infinite loop
         tab.decoded_image("https://example.test/loop.gif".into(), Some(anim));
+        // A detached Image still receives load/error exactly once. It must
+        // not keep a running animation deadline after that event.
+        assert!(tab.has_active_work());
+        let js = tab.js.as_mut().unwrap();
+        assert!(js.has_pending_image_events());
+        js.flush_image_events();
+        assert!(!js.has_pending_image_events());
         tab.needs_repaint = false;
 
         // Detached `new Image()` has no rendered consumer: must NOT schedule deadlines or repaint!

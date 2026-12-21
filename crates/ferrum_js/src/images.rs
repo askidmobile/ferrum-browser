@@ -225,8 +225,37 @@ impl JsRuntime {
         }
     }
 
+    pub fn has_pending_image_events(&self) -> bool {
+        !self.image_tasks.ready.is_empty()
+    }
+
+    pub(crate) fn pending_image_realms(&self) -> HashSet<u16> {
+        self.image_tasks
+            .ready
+            .iter()
+            .filter_map(|id| {
+                self.realms
+                    .realm_for_doc(self.doc.nodes.get(id.0)?.owner_doc)
+            })
+            .collect()
+    }
+
     pub fn flush_image_events(&mut self) {
-        for id in std::mem::take(&mut self.image_tasks.ready) {
+        let start = self.now_ms();
+        // Leave the tail in the live set so changing src, including in an
+        // earlier handler, cancels its obsolete event and decode promises.
+        let count = self.image_tasks.ready.len().min(32);
+        for index in 0..count {
+            if self.agent_checkpoint_pending()
+                || crate::interrupt::requested()
+                || crate::interrupt::yield_requested()
+                || (index != 0 && self.now_ms() - start >= 2.)
+            {
+                break;
+            }
+            let Some(id) = self.image_tasks.ready.pop_first() else {
+                break;
+            };
             let Some(&ok) = self.image_tasks.done.get(&id) else {
                 continue;
             };

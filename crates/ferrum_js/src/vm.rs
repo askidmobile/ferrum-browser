@@ -45,6 +45,7 @@ pub(crate) mod keyed;
 pub(crate) mod weak;
 pub use timers::TimerTask;
 pub use json::json_parse_str;
+pub(crate) use json::background as async_json;
 pub(crate) use json::stringify as json_stringify;
 mod modules;
 pub use modules::javascript_mime;
@@ -2259,6 +2260,7 @@ impl JsRuntime {
         let mut mark_realm_ids: Vec<u16> = self.realms.active_realms().collect();
         mark_realm_ids.extend(self.realms.pending_message_realms());
         mark_realm_ids.extend(self.streams.consumer_realms());
+        mark_realm_ids.extend(self.requests.json.realms());
         for realm in mark_realm_ids {
             let idx = realm as usize;
             if idx < realm_marked.len() && !realm_marked[idx] {
@@ -3749,6 +3751,7 @@ impl JsRuntime {
         }
         self.begin_task();
         self.view.begin_tick();
+        self.requests.begin_delivery_window();
         let now = self.now_ms();
         let prev_deadline = self.scroll_deadline;
         let frame_cap = now + 4.0;
@@ -3772,6 +3775,11 @@ impl JsRuntime {
                         return true;
                     }
                 }};
+            }
+            // Sampled intersections belong to the previous frame. The
+            // presentation-only path must never run a lazy loader here.
+            if !presentation_only {
+                dispatch!(crate::observers::deliver_after_frame(self));
             }
             // 1. Coalesced `scroll` events and active video/audio presentation first.
             dispatch!(self.flush_scroll_events());
@@ -3823,6 +3831,9 @@ impl JsRuntime {
             //    Atomics.waitAsync, channels, timers) so scroll-driven content
             //    never starves during sustained scrolling while keeping frame
             //    work tightly capped.
+            if !presentation_only && self.requests.json.busy() {
+                dispatch!(async_json::tick(self));
+            }
             if self.workers.busy() && !crate::interrupt::yield_requested() {
                 let worker_deadline = (self.now_ms() + 1.5).min(frame_cap.max(self.now_ms() + 0.5));
                 dispatch!(crate::workers::tick_budgeted(self, worker_deadline, 8));
@@ -3904,6 +3915,7 @@ impl JsRuntime {
         }
         self.begin_task();
         self.view.begin_tick();
+        self.requests.begin_delivery_window();
         let now = self.now_ms();
         let frame_deadline = self.frame_deadline(now);
         // A bounded checkpoint can yield to the host for input or painting,
@@ -3947,6 +3959,7 @@ impl JsRuntime {
                 }
             }};
         }
+        dispatch!(crate::observers::deliver_after_frame(self));
         dispatch!(crate::realms::tick(self));
         dispatch!(crate::web_apis::gamepad::tick(self));
         dispatch!(crate::web_apis::drain_completed_frame_loads(self));
@@ -3966,6 +3979,7 @@ impl JsRuntime {
         dispatch!(crate::fullscreen::tick(self));
         dispatch!(crate::media_query::tick(self));
         dispatch!(crate::events::tick(self, now));
+        dispatch!(async_json::tick(self));
         if self.page_visible && self.has_playing_media() && self.requests.busy() {
             // Bound a burst of completed requests just like a scrolling
             // frame. Finish the current callback and its checkpoint before
@@ -4042,7 +4056,7 @@ impl JsRuntime {
     }
 
     pub fn has_pending_requests(&self) -> bool {
-        self.requests.busy() || self.modules.busy() || self.streams.consuming()
+        self.requests.busy() || self.requests.json.busy() || self.modules.busy() || self.streams.consuming()
     }
 
     pub fn has_busy_workers(&self) -> bool {
@@ -4055,6 +4069,7 @@ impl JsRuntime {
 
     pub fn has_pending_async_work(&self) -> bool {
         self.has_pending_requests()
+            || self.has_pending_image_events()
             || self.workers.busy()
             || self.realtime.busy()
             || self.indexed.busy()
@@ -4107,6 +4122,7 @@ impl JsRuntime {
             || self.timeline.busy()
             || self.realms.any_timeline_busy()
             || self.view.observers.pending()
+            || self.has_pending_image_events()
             || self.queries.pending(self)
             || self.events.busy()
             || self.realms.busy()

@@ -3292,6 +3292,11 @@ pub(crate) fn reconcile_mirror_resources(
         }
     }
 
+    let pending_images = if rt.realms.slots.len() > 1 {
+        rt.pending_image_realms()
+    } else {
+        HashSet::new()
+    };
     let mut ready_realms = Vec::new();
     for realm_idx in 1..rt.realms.slots.len() {
         let realm = realm_idx as RealmId;
@@ -3300,6 +3305,7 @@ pub(crate) fn reconcile_mirror_resources(
             && slot.meta.awaiting_mirror_resources
             && installed_mirror_gens.contains_key(&realm)
             && !loading_mirror_realms.contains(&realm)
+            && !pending_images.contains(&realm)
         {
             slot.meta.awaiting_mirror_resources = false;
             ready_realms.push(realm);
