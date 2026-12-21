@@ -44,6 +44,9 @@ pub(crate) struct Unit {
     pub movie: Movie,
     pub bytes: Arc<[u8]>,
     pub new_init: bool,
+    // An open WebM cluster releases one block per unit. They still share
+    // the presentation time mapping of the same media segment.
+    pub continues_cluster: bool,
 }
 
 /// There is one active track buffer per kind. A new initialization
@@ -177,6 +180,14 @@ struct Storage {
     vorbis_primer: Option<Frame>,
 }
 impl Storage {
+    fn save_primer(&mut self, mut packet: Frame, offset: i64) -> Res<()> {
+        // Keep the source time while the packet is private. A subsequent
+        // timestampOffset or mode change can move the whole overlap pair.
+        packet.pts = packet.pts.checked_sub(offset).ok_or(INVALID)?;
+        self.vorbis_primer = Some(packet);
+        Ok(())
+    }
+
     fn discard_primer(&mut self) {
         if self.vorbis_primer.take().is_some() {
             self.trim();
@@ -236,6 +247,39 @@ impl Storage {
         self.bytes.retain(|start, _| keep.contains(start));
     }
 }
+// An open WebM cluster can be delivered one packet at a time. Keep its
+// tentative mapping private until the first visible interval is committed.
+#[derive(Clone, Copy, Default)]
+struct VorbisSequence {
+    offset: Option<i64>,
+    end: i64,
+    rate: u32,
+    remainder: u64,
+}
+
+impl VorbisSequence {
+    fn align(&mut self, frames: &mut [Frame], rate: u32) {
+        // Recover the integral PCM count from each packet duration. Carry
+        // fractions of a microsecond across adjacent groups (e.g. 44.1 kHz)
+        // instead of truncating a fraction on every append. Native PTS and
+        // the cumulative clock can differ by one tick due to rounding.
+        let hz = u64::from(rate);
+        for f in frames {
+            if self.rate == rate && f.pts.abs_diff(self.end) <= 1 {
+                f.pts = self.end;
+            } else {
+                self.remainder = 0;
+                self.rate = rate;
+            }
+            let samples = (u64::from(f.duration) * hz + 500_000) / 1_000_000;
+            let elapsed = samples * 1_000_000 + self.remainder;
+            f.duration = (elapsed / hz) as u32;
+            self.remainder = elapsed % hz;
+            self.end = f.end();
+        }
+    }
+}
+
 pub struct Buffer {
     parser: Parser,
     schema: Schema,
@@ -249,6 +293,7 @@ pub struct Buffer {
     pub window: (i64, i64),
     pub sequence: bool,
     sequence_start: Option<i64>,
+    vorbis_sequence: VorbisSequence,
     pub updating: bool,
 }
 // Unique across buffers: removeSourceBuffer + a new buffer can reuse a list
@@ -362,12 +407,14 @@ impl Buffer {
             window: (0, i64::MAX),
             sequence: false,
             sequence_start: None,
+            vorbis_sequence: VorbisSequence::default(),
             updating: false,
         })
     }
     pub fn change_type(&mut self, kind: &MediaType) -> Res<()> {
         self.parser = Parser::for_type(kind)?;
         self.storage.discard_primer();
+        self.vorbis_sequence = VorbisSequence::default();
         self.need_key = true;
         self.kind = kind.clone();
         Ok(())
@@ -434,6 +481,7 @@ impl Buffer {
     }
     pub fn abort(&mut self) {
         self.storage.discard_primer();
+        self.vorbis_sequence = VorbisSequence::default();
         match &mut self.parser {
             Parser::Mp4(p) => p.abort(),
             Parser::Webm(p) => p.abort(),
@@ -445,9 +493,11 @@ impl Buffer {
     pub fn set_sequence_start(&mut self, us: i64) {
         self.timestamp_offset = us;
         self.sequence_start = Some(us);
+        self.vorbis_sequence = VorbisSequence::default();
     }
     pub fn set_sequence_mode(&mut self, enabled: bool) {
         self.sequence = enabled;
+        self.vorbis_sequence = VorbisSequence::default();
         // Setting mode establishes a group start. The public offset
         // changes only when the first coded frames give it a timestamp.
         self.sequence_start = enabled.then_some(self.duration());
@@ -618,6 +668,7 @@ impl Buffer {
             .map(|t| t.frames.len())
             .sum::<usize>();
         let mut sequence_start = self.sequence_start;
+        let mut vorbis_sequence = self.vorbis_sequence;
         for unit in units {
             need_key |= unit.new_init;
             if unit.new_init && result.vorbis_primer.take().is_some() {
@@ -625,6 +676,10 @@ impl Buffer {
             }
             let base = next;
             let mut retained = false;
+            let mut committed = false;
+            let previous_offset = offset;
+            let vorbis_group = self.sequence
+                && unit.movie.tracks.iter().any(|t| t.initial.vorbis.is_some());
             next = base
                 .checked_add(unit.bytes.len() as u64)
                 .filter(|&p| p < ADDRESS_SPACE)
@@ -638,11 +693,24 @@ impl Buffer {
                     .map(|f| f.pts)
                     .min()
                     .unwrap_or(0);
-                offset = sequence_start
-                    .take()
-                    .unwrap_or(result.movie.duration)
-                    .checked_sub(first)
-                    .ok_or(INVALID)?;
+                // Do not re-anchor every packet to movie.duration. A primer
+                // and any pre-window blocks advance the input timeline but
+                // do not create a buffered interval.
+                if !vorbis_group || unit.new_init || !(unit.continues_cluster
+                    || result.vorbis_primer.as_ref().is_some_and(|p| p.end() == first))
+                {
+                    vorbis_sequence.offset = None;
+                }
+                offset = match vorbis_sequence.offset {
+                    Some(shift) => shift,
+                    None => sequence_start.unwrap_or(result.movie.duration)
+                        .checked_sub(first).ok_or(INVALID)?,
+                };
+                if vorbis_group {
+                    vorbis_sequence.offset = Some(offset);
+                } else {
+                    sequence_start = None;
+                }
             }
             for mut part in unit.movie.tracks {
                 if part.frames.is_empty() {
@@ -659,6 +727,10 @@ impl Buffer {
                         .ok_or(INVALID)?;
                 }
                 let vorbis = part.initial.vorbis.is_some();
+                if self.sequence && let Encoding::Vorbis { rate, .. } = *part.format() {
+                    // Excluded blocks still advance the native sample clock.
+                    vorbis_sequence.align(&mut frames, rate);
+                }
                 // At zero a block crossing the boundary is itself audible.
                 // At a positive append-window start it is discarded by MSE
                 // but still needed to overlap with the next Vorbis block.
@@ -669,7 +741,7 @@ impl Buffer {
                 if vorbis
                     && let Some(prev) = frames.iter().take_while(|f| before_window(f)).last()
                 {
-                    result.vorbis_primer = Some(prev.clone());
+                    result.save_primer(prev.clone(), offset)?;
                     retained = true;
                 }
                 frames.retain(|f| {
@@ -691,7 +763,9 @@ impl Buffer {
                 }
                 if vorbis
                     && let Some(mut primer) = result.vorbis_primer.take()
-                    && primer.end() == frames[0].pts && frames[0].duration != 0
+                    && primer.end().checked_add(offset)
+                        .is_some_and(|p| p.abs_diff(frames[0].pts) <= 1)
+                    && frames[0].duration != 0
                 {
                     // Co-locate the decode-only primer with its dependent
                     // packet. Removing or replacing an earlier interval must
@@ -733,7 +807,7 @@ impl Buffer {
                         // remove() may have emptied the entire track between
                         // appends. Without a predecessor this packet cannot
                         // produce samples, but it can prime the next one.
-                        result.vorbis_primer = frames.pop();
+                        result.save_primer(frames.remove(0), offset)?;
                         retained = true;
                         continue;
                     } else {
@@ -761,6 +835,7 @@ impl Buffer {
                 let hi = frames.iter().map(Frame::end).max().unwrap();
                 if lo < overlap_limit {
                     if identical_samples(&t.frames[i..], &frames, &result.bytes, base, &unit.bytes) {
+                        committed = true;
                         continue;
                     }
                     let before = t.frames.len();
@@ -787,8 +862,18 @@ impl Buffer {
                 }
                 t.frames.splice(i..i, frames);
                 retained = true;
+                committed = true;
                 t.duration = t.duration.max(hi);
                 result.movie.duration = result.movie.duration.max(hi);
+            }
+            if vorbis_group {
+                if committed {
+                    sequence_start = None;
+                } else {
+                    // Preserve the requested group start and the public
+                    // timestampOffset until a coded interval is published.
+                    offset = previous_offset;
+                }
             }
             if !retained {
                 next = base;
@@ -814,6 +899,7 @@ impl Buffer {
         self.next = next;
         self.timestamp_offset = offset;
         self.sequence_start = sequence_start;
+        self.vorbis_sequence = vorbis_sequence;
         Ok(())
     }
 }

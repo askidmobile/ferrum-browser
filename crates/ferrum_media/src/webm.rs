@@ -444,6 +444,7 @@ pub(crate) struct Incremental {
     duration: i64,
     inside: bool,
     cluster: bool,
+    released_block: bool,
     stamp: Option<i128>,
 }
 impl Default for Incremental {
@@ -455,6 +456,7 @@ impl Default for Incremental {
             duration: 0,
             inside: false,
             cluster: false,
+            released_block: false,
             stamp: None,
         }
     }
@@ -511,6 +513,7 @@ impl Incremental {
             }
             if id == CLUSTER && unknown {
                 self.cluster = true;
+                self.released_block = false;
                 self.stamp = None;
                 pos += header;
                 continue;
@@ -608,8 +611,11 @@ impl Incremental {
                     if samples > MAX_ENTRIES || units.len() >= 8192 {
                         return Err(LIMIT.into());
                     }
+                    let continues_cluster = self.cluster && self.released_block;
+                    self.released_block |= movie.tracks.iter().any(|t| !t.frames.is_empty());
                     units.push(crate::segments::Unit {
                         new_init: schema.take_init(),
+                        continues_cluster,
                         movie,
                         bytes: Arc::from(payload),
                     });

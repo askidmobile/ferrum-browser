@@ -216,6 +216,175 @@ fn wpt_vorbis_window_changes_use_the_adjacent_packet_and_release_old_primers() {
     }
 }
 
+fn check_shifted_audio(
+    b: &crate::segments::Buffer,
+    pcm: &[f32],
+    start: i64,
+    first: i64,
+    repeats: usize,
+) {
+    let feed = crate::segments::Feed::default();
+    // The entire sequence has a single sample clock, even if appends
+    // each had a non-integral duration in microseconds.
+    let end = start + (repeats as i64 * pcm.len() as i64 * 1_000_000) / 44_100;
+    assert_eq!(b.ranges(), [(first, end)]);
+    feed.publish(&[b], None, true).unwrap();
+    assert_eq!(feed.buffered(), [(first, end)]);
+    let mut view = feed.observe(&mut 0).unwrap();
+    let t = view.movie().tracks[0].clone();
+    assert_eq!(t.frames[0].duration, 0);
+    assert_eq!(t.frames[0].pts, first);
+    let targets: Vec<_> = t
+        .frames
+        .iter()
+        .filter(|f| f.duration != 0)
+        .map(|f| f.pts)
+        .collect();
+    assert_eq!(targets[0], first);
+    let mut shifted = vec![0.; ((start * 44100 + 500_000) / 1_000_000) as usize];
+    for _ in 0..repeats {
+        shifted.extend_from_slice(pcm);
+    }
+    crate::playback::check_vorbis_points(Arc::new(t), &mut view, &[shifted], &targets);
+}
+
+#[test]
+#[ignore = "WPT media-source/webm/test-a-128k-44100Hz-1ch.webm"]
+fn wpt_vorbis_sequence_preserves_offset_across_primer_and_window() {
+    use crate::{MediaType, Movie, segments};
+    let kind = MediaType::parse("audio/webm; codecs=vorbis").unwrap();
+    let (mut bytes, ends) = delayed_webm(0, 120);
+    let pcm = Movie::decode_audio_data(&mut bytes, 44100., 44100, || false).unwrap();
+    let audio = &pcm[0][5292..]; // 120 ms before the first packet
+    let mut closed = bytes[..ends[0]].to_vec();
+    let payload = &bytes[ends[0] + 5..];
+    closed.extend_from_slice(&[0x1f, 0x43, 0xb6, 0x75]);
+    closed.extend_from_slice(&(0x4000 | payload.len() as u16).to_be_bytes());
+    closed.extend_from_slice(payload);
+    for sequence in [false, true] {
+        let start = if sequence { 1_000_000 } else { 1_120_000 };
+        let shift = if sequence { 880_000 } else { 1_000_000 };
+        for (window, skip) in [(0, 0), (10_000, 15_963)] {
+            for split in 0..3 {
+                let mut b = segments::Buffer::new(&kind).unwrap();
+                b.set_sequence_mode(sequence);
+                b.set_sequence_start(1_000_000);
+                b.window.0 = start + window;
+                match split {
+                    0 => b.append(&closed).unwrap(),
+                    1 => b.append(&bytes).unwrap(),
+                    _ => {
+                        let mut pos = 0;
+                        for (i, &last) in ends.iter().enumerate() {
+                            b.append(&bytes[pos..last]).unwrap();
+                            pos = last;
+                            if i <= 1 {
+                                assert!(b.ranges().is_empty());
+                                assert_eq!(b.duration(), 0);
+                                assert_eq!(b.timestamp_offset, 1_000_000);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(b.timestamp_offset, shift);
+                check_shifted_audio(&b, audio, start, start + skip, 1);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "WPT media-source/webm/test-a-128k-44100Hz-1ch.webm"]
+fn wpt_vorbis_sequence_handles_primer_only_cluster_and_removed_prefix() {
+    use crate::{MediaType, Movie, segments};
+    let kind = MediaType::parse("audio/webm; codecs=vorbis").unwrap();
+    let (mut bytes, ends) = delayed_webm(0, 0);
+    let pcm = Movie::decode_audio_data(&mut bytes, 44100., 44100, || false).unwrap();
+    let mut b = segments::Buffer::new(&kind).unwrap();
+    b.set_sequence_mode(true);
+    b.set_sequence_start(1_000_000);
+    b.append(&bytes[..ends[0]]).unwrap();
+    for (i, blocks) in [&bytes[ends[0] + 5..ends[1]], &bytes[ends[1]..]]
+        .into_iter()
+        .enumerate()
+    {
+        let mut cluster = vec![0x1f, 0x43, 0xb6, 0x75];
+        let mut payload = Vec::new();
+        if i > 0 {
+            payload.extend_from_slice(&[0xe7, 0x81, 0]);
+        }
+        payload.extend_from_slice(blocks);
+        cluster.extend_from_slice(&(0x4000 | payload.len() as u16).to_be_bytes());
+        cluster.extend_from_slice(&payload);
+        b.append(&cluster).unwrap();
+        if i == 0 {
+            assert_eq!(b.timestamp_offset, 1_000_000);
+            assert_eq!(b.duration(), 0);
+            assert!(b.ranges().is_empty());
+        }
+    }
+    check_shifted_audio(&b, &pcm[0], 1_000_000, 1_000_000, 1);
+    b.remove(0, b.duration());
+    b.set_sequence_start(2_000_000);
+    b.append(&bytes[..ends[3]]).unwrap();
+    b.remove(0, b.duration());
+    b.append(&bytes[ends[3]..ends[4]]).unwrap();
+    assert_eq!(b.duration(), 0);
+    assert!(b.ranges().is_empty());
+    b.append(&bytes[ends[4]..]).unwrap();
+    check_shifted_audio(&b, &pcm[0], 2_000_000, 2_039_183, 1);
+}
+
+#[test]
+#[ignore = "WPT media-source/webm/test-a-128k-44100Hz-1ch.webm"]
+fn wpt_vorbis_sequence_reanchors_pending_packets_and_repeated_appends() {
+    use crate::{MediaType, Movie, segments};
+    let (mut bytes, ends) = delayed_webm(0, 0);
+    let pcm = Movie::decode_audio_data(&mut bytes, 44100., 44100, || false).unwrap();
+    let audio = &pcm[0];
+    let kind = MediaType::parse("audio/webm; codecs=vorbis").unwrap();
+    let mut b = segments::Buffer::new(&kind).unwrap();
+    b.set_sequence_mode(true);
+    b.set_sequence_start(1_000_000);
+    b.append(&bytes[..ends[1]]).unwrap();
+    b.set_sequence_start(2_000_000);
+    b.append(&bytes[ends[1]..]).unwrap();
+    check_shifted_audio(&b, audio, 2_000_000, 2_000_000, 1);
+    b.append(&bytes).unwrap();
+    check_shifted_audio(&b, audio, 2_000_000, 2_000_000, 2);
+    for _ in 2..32 {
+        b.append(&bytes).unwrap();
+    }
+    check_shifted_audio(&b, audio, 2_000_000, 2_000_000, 32);
+    // Moving the next group earlier must not jump to the old high-water
+    // mark after the first audible packet of the new group.
+    b.set_sequence_start(2_000_000);
+    b.append(&bytes).unwrap();
+    check_shifted_audio(&b, audio, 2_000_000, 2_000_000, 32);
+    b.remove(0, b.duration());
+    assert_eq!(b.bytes(), 0);
+    b.set_sequence_start(3_000_000);
+    b.append(&bytes[..ends[1]]).unwrap();
+    b.abort();
+    assert_eq!(b.bytes(), 0);
+    b.append(&bytes).unwrap();
+    check_shifted_audio(&b, audio, 3_000_000, 3_000_000, 1);
+    b.remove(0, b.duration());
+    b.set_sequence_start(3_000_000);
+    b.append(&bytes[..ends[1]]).unwrap();
+    b.abort();
+    b.set_sequence_start(4_000_000);
+    b.append(&bytes).unwrap();
+    check_shifted_audio(&b, audio, 4_000_000, 4_000_000, 1);
+    b.remove(0, b.duration());
+    b.set_sequence_start(1_000_000);
+    b.append(&bytes[..ends[1]]).unwrap();
+    b.set_sequence_mode(false);
+    b.set_sequence_start(5_000_000);
+    b.append(&bytes[ends[1]..]).unwrap();
+    check_shifted_audio(&b, audio, 5_000_000, 5_000_000, 1);
+}
+
 #[test]
 #[ignore = "WPT media-source/webm/test-a-128k-44100Hz-1ch.webm"]
 fn wpt_vorbis_codec_delay_preserves_overlap_and_sample_timing() {
