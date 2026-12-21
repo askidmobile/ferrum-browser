@@ -140,21 +140,22 @@ impl FontSet {
             js.fonts.set_web_faces(desired);
             return Vec::new();
         }
-        let mut needed = HashMap::<String, BTreeSet<(u16, bool)>>::new();
+        let mut needed = HashMap::<String, BTreeSet<(u16, bool, u16)>>::new();
         let mut seen = HashSet::new();
         for style in styles.values() {
             if style.display == ferrum_css::Display::None {
                 continue;
             }
             let family = style.font_family.as_str();
-            if seen.insert((family, style.font_weight, style.italic)) {
+            let width = style.font_features.width_key();
+            if seen.insert((family, style.font_weight, style.italic, width)) {
                 for name in family.split(',').take(16) {
                     let key = name.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
                     if faces.contains_key(&key) {
                         needed
                             .entry(key)
                             .or_default()
-                            .insert((style.font_weight, style.italic));
+                            .insert((style.font_weight, style.italic, width));
                     }
                 }
             }
@@ -170,13 +171,22 @@ impl FontSet {
                 continue;
             };
             let mut active = vec![false; group.len()];
-            for &(weight, italic) in wants.iter().take(64) {
+            for &(weight, italic, width) in wants.iter().take(64) {
                 let best = group
                     .iter()
-                    .map(|f| WebFace::score(weight, italic, f.weight, f.italic))
+                    .map(|f| {
+                        (
+                            WebFace::width_score(width, f.widths),
+                            WebFace::score(weight, italic, f.weight, f.italic),
+                        )
+                    })
                     .min();
                 for (face, used) in group.iter().zip(&mut active) {
-                    *used |= best == Some(WebFace::score(weight, italic, face.weight, face.italic));
+                    *used |= best
+                        == Some((
+                            WebFace::width_score(width, face.widths),
+                            WebFace::score(weight, italic, face.weight, face.italic),
+                        ));
                 }
             }
             let mut active_faces = Vec::new();
@@ -291,6 +301,7 @@ impl FontSet {
                             if js.fonts.has_font_slot(*slot) {
                                 desired.entry(name.clone()).or_default().push(WebFace {
                                     slot: *slot,
+                                    widths: face.widths,
                                     weights: face.weight,
                                     italic: face.italic,
                                     ranges: face.ranges.clone(),

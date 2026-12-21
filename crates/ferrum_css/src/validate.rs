@@ -1404,6 +1404,8 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
     }
 
     match property {
+        "font-variation-settings" => crate::FontVariations::parse(val).map(|_| val.to_owned()),
+        "font-stretch" | "font-width" => crate::FontFeatures::parse_width(val).map(|_| val.to_ascii_lowercase()),
         // `all` ONLY accepts CSS-wide keywords (`initial`, `inherit`, `unset`, `revert`, `revert-layer`)
         // or `var(--...)`/`env(...)`, both handled above. Any other value is invalid!
         "all" => None,
@@ -2056,6 +2058,8 @@ pub fn is_supported_css_property(prop: &str) -> bool {
             | "font-kerning"
             | "font-variant-ligatures"
             | "font-feature-settings"
+            | "font-variation-settings"
+            | "font-stretch" | "font-width"
             | "line-height"
             | "letter-spacing"
             | "text-align"

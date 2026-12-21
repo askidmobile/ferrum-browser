@@ -5,6 +5,11 @@
 use super::*;
 
 const MARGIN: u32 = 384;
+// Keep a longer display list for a wheel gesture, not a large bitmap.
+// Only bands intersecting the current viewport retain pixels.
+const BAND_ROWS: usize = 192;
+const MAX_TRAVEL: u32 = 12_288;
+const MAX_RECORDING_BYTES: usize = 8 << 20;
 
 fn root_hit(tab: &mut Tab, (vp, x, y): (Rect, f32, f32), scroll_y: f32) -> bool {
     if !vp.contains(x, y) || tab.frame_at(vp, x, y).is_some() {
@@ -41,17 +46,36 @@ fn root_hit(tab: &mut Tab, (vp, x, y): (Rect, f32, f32), scroll_y: f32) -> bool 
 struct Strip {
     rows: usize,
     commands: Option<ferrum_render::PaintDisplayList>,
-    pixels: Vec<u32>,
+    bands: Vec<Option<Vec<u32>>>,
     y: i32,
 }
 
 impl Strip {
-    fn raster(&mut self, stride: u32) -> &[u32] {
-        if let Some(commands) = self.commands.take() {
-            self.pixels.resize(stride as usize * self.rows, 0);
-            commands.replay_band(self.y, &mut self.pixels, stride, false);
+    fn copy_rows(&mut self, start: usize, dst: &mut [u32], width: usize) {
+        let end = start + dst.len() / width;
+        debug_assert!(end <= self.rows);
+        for (n, slot) in self.bands.iter_mut().enumerate() {
+            let row = n * BAND_ROWS;
+            let bottom = (row + BAND_ROWS).min(self.rows);
+            let first = start.max(row);
+            let last = end.min(bottom);
+            if first >= last {
+                *slot = None;
+                continue;
+            }
+            let pixels = slot.get_or_insert_with(|| {
+                let mut band = vec![0; (bottom - row) * width];
+                self.commands.as_ref().unwrap().replay_band(
+                    self.y + row as i32,
+                    &mut band,
+                    width as u32,
+                    false,
+                );
+                band
+            });
+            dst[(first - start) * width..(last - start) * width]
+                .copy_from_slice(&pixels[(first - row) * width..(last - row) * width]);
         }
-        &self.pixels
     }
 }
 
@@ -68,11 +92,13 @@ pub(super) struct Pan {
     point: Option<(Rect, f32, f32)>,
     top_hit: bool,
     bottom_hit: bool,
+    verified_radius: f32,
     offset: i32,
     animator: SmoothWheelAnimator,
     accepted: i32,
     target: Option<f32>,
     sampled: Instant,
+    preview_time: Option<Instant>,
 }
 
 impl Pan {
@@ -149,7 +175,12 @@ impl Pan {
         // At the end of a feed a wheel packet can reach the boundary
         // while JS is still running. Validate the hit at the landing point
         // too so that a following reversal need not wait for another frame.
-        let margin = MARGIN.min(frame.h - 1).min(1_048_576 / frame.w.max(1)) as f32;
+        let short = MARGIN.min(frame.h - 1).min(1_048_576 / frame.w.max(1));
+        let margin = if wheel.is_some() {
+            MAX_TRAVEL.min((16 << 20) / frame.w.max(1)).max(short)
+        } else {
+            short
+        } as f32;
         let top_hit = point.is_some_and(|p| {
             tab.scroll_y <= margin && (tab.scroll_y == 0. || root_hit(tab, p, 0.))
         });
@@ -175,6 +206,31 @@ impl Pan {
             fixed
         };
         let js = tab.js.as_mut()?;
+        let mut verified_radius = 0.;
+        // During a long callback the queue can contain down/up/down
+        // packets at the end of a feed. A point test alone cannot cover
+        // the second reversal. Prove a short range around the committed
+        // point instead, falling back to the exact tests if uncertain.
+        if let Some((rect, x, y)) = point
+            && tab.scroll_y.min(max - tab.scroll_y) <= MARGIN as f32
+            && (anywhere
+                || !js.has_non_passive_wheel_listener(
+                    js.doc.body().or_else(|| js.doc.document_element()),
+                ))
+            && layout.root_wheel_band(
+                (tab.scroll_x, tab.scroll_y),
+                tab.zoom,
+                (x - rect.x, y - rect.y),
+                MARGIN as f32,
+                |id| {
+                    anywhere
+                        || (!js.doc.as_element(id).is_some_and(|el| el.tag_name == "svg")
+                            && !js.has_non_passive_wheel_listener(Some(id)))
+                },
+            )
+        {
+            verified_radius = MARGIN as f32;
+        }
         let vp = Rect {
             x: 0.,
             y: 0.,
@@ -195,7 +251,10 @@ impl Pan {
                     images: &tab.images,
                     frame_surfaces: None,
                     svg_cache: &mut tab.svg_cache,
-                    viewport_rect: vp,
+                    viewport_rect: Rect {
+                        height: painter.height as f32,
+                        ..vp
+                    },
                     scroll_x: 0.,
                     scroll_y: y,
                     zoom: tab.zoom,
@@ -234,36 +293,56 @@ impl Pan {
         };
         let mut strip = |distance: i32| -> Option<Strip> {
             let rows = distance.unsigned_abs() as usize;
+            let height = frame.h.max(rows as u32);
             let y = if distance > 0 {
-                frame.h as i32 - distance
+                height as i32 - distance
             } else {
                 0
+            };
+            let origin = if distance > 0 {
+                tab.scroll_y + frame.h as f32 - y as f32
+            } else {
+                tab.scroll_y + distance as f32
             };
             let commands = if rows == 0 {
                 None
             } else {
-                painter.begin_recording();
-                paint(
-                    &mut painter,
-                    tab.scroll_y + distance as f32,
-                    &[Rect {
-                        y: y as f32,
-                        height: rows as f32,
-                        ..vp
-                    }],
-                    false,
-                );
-                Some(painter.finish_recording()?)
+                let list = Painter::record_display_list(frame.w, height, |out| {
+                    paint(
+                        out,
+                        origin,
+                        &[Rect {
+                            y: y as f32,
+                            height: rows as f32,
+                            ..vp
+                        }],
+                        false,
+                    );
+                })?;
+                if list.buffer_bytes() > MAX_RECORDING_BYTES {
+                    return None;
+                }
+                Some(list)
             };
             Some(Strip {
                 rows,
                 commands,
-                pixels: Vec::new(),
+                bands: (0..rows.div_ceil(BAND_ROWS)).map(|_| None).collect(),
                 y,
             })
         };
-        let above = strip(-(tab.scroll_y.min(margin) as i32))?;
-        let below = strip((max - tab.scroll_y).min(margin) as i32)?;
+        let mut capture = |travel: f32| {
+            let distance = travel.clamp(-margin, margin) as i32;
+            strip(distance).or_else(|| {
+                if distance.unsigned_abs() <= short {
+                    None
+                } else {
+                    strip(distance.signum() * short as i32)
+                }
+            })
+        };
+        let above = capture(-tab.scroll_y)?;
+        let below = capture(max - tab.scroll_y)?;
         let backing = painter.pixels.clone();
         if let Some((len, _)) = &header {
             painter.pixels[..*len].copy_from_slice(&frame.pixels_slice()[..*len]);
@@ -281,11 +360,13 @@ impl Pan {
             point,
             top_hit,
             bottom_hit,
+            verified_radius,
             offset: 0,
             animator: tab.smooth_scroll.clone(),
             accepted: 0,
             target,
             sampled: Instant::now(),
+            preview_time: None,
         })
     }
 
@@ -310,7 +391,7 @@ impl Pan {
     }
 
     fn pending(&self, pipe: &Pipe) -> Option<f32> {
-        if !self.preview || !pipe.interrupt.is_yield_requested() {
+        if !self.preview || !pipe.motion_input_pending() {
             return None;
         }
         let state = pipe.lock();
@@ -331,10 +412,9 @@ impl Pan {
                 {
                     wheel = true;
                     y = (y + dy).clamp(0., self.max);
-                    // Only the committed point and separately hit-tested
-                    // boundaries are known. Stop before any other target.
+                    // Stop before reaching any unverified target.
                     if self.point.is_some()
-                        && y != self.start
+                        && (y - self.start).abs() > self.verified_radius
                         && !(y == 0. && self.top_hit)
                         && !(y == self.max && self.bottom_hit)
                     {
@@ -383,10 +463,29 @@ impl Pan {
             self.sampled = now;
         }
         let offset = match self.pending(pipe) {
-            Some(y) => ((y - self.start).round() as i32).clamp(lo, hi),
+            Some(y) => {
+                let target = ((y - self.start).round() as i32).clamp(lo, hi);
+                let last = self.preview_time.replace(now);
+                // Show the first impulse and reversals immediately. Between
+                // packets ease toward the latest coalesced position, never
+                // integrating an already queued delta a second time.
+                if was_previewing
+                    && let Some(last) = last
+                    && (target - self.offset).signum() == self.offset.signum()
+                    && self.offset != 0
+                {
+                    let dt = now.saturating_duration_since(last).as_secs_f32();
+                    let alpha = (1. - (-dt / 0.024).exp()).clamp(0.25, 1.);
+                    let left = target - self.offset;
+                    let step = ((left.abs() as f32 * alpha).round() as i32).max(1);
+                    self.offset + left.signum() * step.min(left.abs())
+                } else {
+                    target
+                }
+            }
             // The owner has taken the input but has not yet retired this
             // scene. Don't publish the old position during that handoff.
-            None if was_previewing && pipe.interrupt.is_yield_requested() => self.offset,
+            None if was_previewing && pipe.motion_input_pending() => self.offset,
             None if was_previewing => return Some(false),
             None => self.accepted,
         };
@@ -406,22 +505,25 @@ impl Pan {
                 return None;
             }
         }
-        let w = self.painter.width;
-        let cut = offset.unsigned_abs() as usize * w as usize;
+        let w = self.painter.width as usize;
         let len = self.backing.len();
+        let rows = offset.unsigned_abs() as usize;
+        let visible = rows.min(self.painter.height as usize);
+        let cut = visible * w;
         let pixels = &mut self.painter.pixels;
         if offset < 0 {
-            let above = self.above.raster(w);
-            pixels[..cut].copy_from_slice(&above[above.len() - cut..]);
+            self.above
+                .copy_rows(self.above.rows - rows, &mut pixels[..cut], w);
             pixels[cut..].copy_from_slice(&self.backing[..len - cut]);
         } else {
             pixels[..len - cut].copy_from_slice(&self.backing[cut..]);
             if cut > 0 {
-                pixels[len - cut..].copy_from_slice(&self.below.raster(w)[..cut]);
+                self.below
+                    .copy_rows(rows - visible, &mut pixels[len - cut..], w);
             }
         }
         if let Some((len, commands)) = &self.header {
-            commands.replay_band(0, &mut pixels[..*len], w, true);
+            commands.replay_band(0, &mut pixels[..*len], w as u32, true);
         }
         if let Some(scene) = &mut self.overlay
             && scene.foreground
@@ -481,6 +583,73 @@ mod tests {
             vp,
             pipe,
         )
+    }
+
+    #[test]
+    fn continuous_wheel_replays_multiple_viewports_with_a_bounded_raster() {
+        let (mut tab, frame, mut fonts, vp, pipe) = root(
+            "<header style='position:fixed;top:0;left:0;right:0;height:32px;background:rgba(30,10,10,.7);z-index:10'>fixed</header>",
+        );
+        let point = (vp, 135., 130.);
+        let mut pan = Pan::capture(
+            &mut tab,
+            &frame,
+            false,
+            true,
+            Some(point),
+            &mut Tracks::new(),
+        )
+        .unwrap();
+        let now = Instant::now();
+        for (i, delta) in [100., 190., 380., 720., 1305., 1900., 1200., 172., -480., 0.]
+            .into_iter()
+            .enumerate()
+        {
+            {
+                let mut state = pipe.lock();
+                state.input.clear();
+                state.enqueue(Input::Wheel(
+                    vp,
+                    135.,
+                    130.,
+                    0.,
+                    delta,
+                    Modifiers::default(),
+                ));
+            }
+            pipe.interrupt.request_yield();
+            assert_eq!(
+                pan.sample(
+                    &pipe,
+                    &mut fonts,
+                    now + Duration::from_millis(16 * i as u64),
+                    i == 0
+                ),
+                Some(true)
+            );
+            if i == 0 || delta == 0. {
+                assert_eq!(pan.y(), 500. + delta);
+            }
+            let visible = pan
+                .below
+                .bands
+                .iter()
+                .flatten()
+                .map(Vec::len)
+                .sum::<usize>();
+            assert!(visible <= frame.w as usize * (frame.h as usize + 2 * BAND_ROWS));
+            tab.set_scroll_position(pan.y());
+            tab.retained_scroll_bufs.clear();
+            let mut expected = Painter::new(frame.w, frame.h);
+            tab.paint(&mut expected, &mut fonts, vp, false);
+            let mismatch = pan
+                .painter
+                .pixels
+                .iter()
+                .zip(&expected.pixels)
+                .position(|(a, b)| a != b);
+            assert_eq!(mismatch, None, "scroll {delta}");
+        }
     }
 
     #[test]
@@ -658,6 +827,48 @@ mod tests {
             );
             assert_eq!(pan.y(), if blocked { max } else { max - 80. });
             assert_eq!(pipe.lock().input.len(), 2);
+        }
+    }
+
+    #[test]
+    fn repeated_reversals_only_cross_verified_hit_paths() {
+        for (obstacle, blocked) in [
+            ("", false),
+            ("onwheel='return false'", true),
+            ("style='overflow:auto'", true),
+        ] {
+            let mut extra = String::from(
+                "<header onwheel='return false' style='position:fixed;top:0;width:100%;height:24px;z-index:9'>header</header>",
+            );
+            if blocked {
+                extra.push_str(&format!("<style>aside{{position:absolute;left:0;top:2800px;width:200px;height:48px;z-index:4}}</style><aside {obstacle}><div></div><div></div></aside>"));
+            }
+            let (mut tab, _, mut fonts, vp, pipe) = root(&extra);
+            tab.scroll_by(0., 10000.);
+            let start = tab.scroll_y;
+            let mut p = Painter::new(400, 240);
+            tab.paint(&mut p, &mut fonts, vp, false);
+            let frame = Frame::from_owned(400, 240, p.pixels, 2);
+            let mut pan = Pan::capture(
+                &mut tab,
+                &frame,
+                false,
+                true,
+                Some((vp, 115., 130.)),
+                &mut Tracks::new(),
+            )
+            .unwrap();
+            for dy in [-120., 100., -40.] {
+                pipe.lock()
+                    .enqueue(Input::Wheel(vp, 115., 130., 0., dy, Modifiers::default()));
+            }
+            pipe.interrupt.request_yield();
+            assert_eq!(
+                pan.sample(&pipe, &mut fonts, Instant::now(), true),
+                Some(true)
+            );
+            assert_eq!(pan.y(), start - if blocked { 120. } else { 60. });
+            assert_eq!(pipe.lock().input.len(), 3);
         }
     }
 

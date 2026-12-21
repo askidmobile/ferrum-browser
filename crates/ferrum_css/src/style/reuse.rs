@@ -1015,8 +1015,10 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
             && old.line_height != new.line_height)
         || old.letter_spacing != new.letter_spacing
         || old.text_align != new.text_align
+        || old.legacy_center != new.legacy_center
         || old.direction_rtl != new.direction_rtl
         || old.underline != new.underline
+        || old.explicit_decoration_inherit != new.explicit_decoration_inherit
         || old.line_through != new.line_through
         || old.text_transform != new.text_transform
         || old.white_space != new.white_space

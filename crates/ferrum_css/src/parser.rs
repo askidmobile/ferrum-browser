@@ -38,6 +38,8 @@ pub(crate) struct Layer {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FontFace {
+    /// Inclusive range in tenths of a percent, e.g. 625 = 62.5%.
+    pub widths: (u16, u16),
     pub family: String,
     pub sources: Vec<String>,
     pub weight: (u16, u16),
@@ -49,6 +51,7 @@ pub struct FontFace {
 impl FontFace {
     fn parse(block: &str, media: Option<&str>) -> Option<Self> {
         let mut face = Self {
+            widths: (1000, 1000),
             family: String::new(),
             sources: Vec::new(),
             weight: (400, 400),
@@ -56,10 +59,25 @@ impl FontFace {
             ranges: Vec::new(),
             media: media.map(str::to_owned),
         };
-        for d in parse_declarations(block) {
+        for d in parse_declarations_in(block, true) {
             let value = d.value.trim();
             match d.property.as_str() {
                 "font-family" => face.family = value.trim_matches(['"', '\'']).to_owned(),
+                "font-stretch" | "font-width" => {
+                    let mut words = value.split_ascii_whitespace();
+                    if let Some(a) = words.next().and_then(crate::FontFeatures::parse_width) {
+                        let b = match words.next() {
+                            None => a,
+                            Some(v) => match crate::FontFeatures::parse_width(v) {
+                                Some(n) => n,
+                                None => continue,
+                            },
+                        };
+                        if words.next().is_none() {
+                            face.widths = (a.min(b), a.max(b));
+                        }
+                    }
+                }
                 "src" => {
                     let sources: Vec<_> = crate::values::split_top_level_commas(value)
                         .into_iter().filter_map(extract_css_url_local).take(8).collect();
@@ -103,6 +121,20 @@ impl FontFace {
 #[cfg(test)]
 mod font_tests {
     use super::*;
+
+    #[test]
+    fn width_ranges_are_valid_only_as_font_face_descriptors() {
+        for property in ["font-stretch", "font-width"] {
+            let value = format!("{property}: 75% 125%");
+            let face = FontFace::parse(&format!("font-family: Test; src:url(test.woff2); {value}"), None).unwrap();
+            assert_eq!(face.widths, (750, 1250));
+            assert!(parse_declarations(&value).is_empty());
+            for bad in ["30% broken", "40% 50% 60%", "-1% 50%"] {
+                let face = FontFace::parse(&format!("font-family: Test; src:url(test.woff2); {property}:{bad}"), None).unwrap();
+                assert_eq!(face.widths, (1000, 1000));
+            }
+        }
+    }
     #[test]
     fn malformed_url_does_not_trigger_font_requests() {
         let sheet = parse_stylesheet(r#"
@@ -1604,6 +1636,10 @@ fn read_balanced_braces(s: &str, open_idx: usize) -> (&str, usize) {
 }
 
 fn parse_single_declaration(item: &str) -> Option<Declaration> {
+    parse_declaration_in(item, false)
+}
+
+fn parse_declaration_in(item: &str, font_face: bool) -> Option<Declaration> {
     if item.is_empty() {
         return None;
     }
@@ -1633,7 +1669,19 @@ fn parse_single_declaration(item: &str) -> Option<Declaration> {
     if val.is_empty() {
         return None;
     }
-    let canonical = crate::validate::validate_property_value(&property, val)?;
+    let canonical = if font_face && matches!(property.as_str(), "font-stretch" | "font-width") {
+        // The descriptor accepts a range. The element property accepts
+        // one value only. Both use the same numeric and keyword grammar.
+        let mut words = val.split_ascii_whitespace();
+        crate::FontFeatures::parse_width(words.next()?)?;
+        if let Some(high) = words.next() {
+            crate::FontFeatures::parse_width(high)?;
+        }
+        if words.next().is_some() { return None; }
+        val.to_owned()
+    } else {
+        crate::validate::validate_property_value(&property, val)?
+    };
     Some(Declaration {
         property,
         value: canonical,
@@ -1642,6 +1690,10 @@ fn parse_single_declaration(item: &str) -> Option<Declaration> {
 }
 
 pub fn parse_declarations(input: &str) -> Vec<Declaration> {
+    parse_declarations_in(input, false)
+}
+
+fn parse_declarations_in(input: &str, font_face: bool) -> Vec<Declaration> {
     let clean = without_comments(input);
     let mut out = Vec::new();
     let bytes = clean.as_bytes();
@@ -1696,7 +1748,7 @@ pub fn parse_declarations(input: &str) -> Vec<Declaration> {
         let item = clean[start..i].trim();
         i += 1;
         start = i;
-        if let Some(decl) = parse_single_declaration(item) {
+        if let Some(decl) = parse_declaration_in(item, font_face) {
             out.push(decl);
         }
     }

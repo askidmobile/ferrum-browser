@@ -555,7 +555,18 @@ impl TrueTypeFont {
         weight: u16,
         italic: bool,
     ) -> RasterizedGlyph {
-        self.rasterize_instance(glyph_id, px_size, self.instance(weight, italic))
+        self.rasterize_with_axes(glyph_id, px_size, weight, italic, Default::default())
+    }
+
+    pub(crate) fn rasterize_with_axes(
+        &self,
+        glyph_id: u16,
+        px_size: f32,
+        weight: u16,
+        italic: bool,
+        variations: ferrum_css::FontVariations,
+    ) -> RasterizedGlyph {
+        self.rasterize_instance(glyph_id, px_size, self.instance(weight, italic, variations))
     }
 
     fn rasterize_instance(
