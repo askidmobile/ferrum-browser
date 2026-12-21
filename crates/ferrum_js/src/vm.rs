@@ -3913,6 +3913,7 @@ impl JsRuntime {
         if crate::interrupt::requested() {
             return false;
         }
+        let visual_before = self.doc.visual_generation;
         let mut ran_any = !self.microtasks.is_empty() || self.doc.mutations.busy();
         macro_rules! dispatch {
             ($source:expr) => {{
@@ -4001,6 +4002,14 @@ impl JsRuntime {
         dispatch!(crate::observers::tick(self));
         dispatch!(crate::performance::tick(self));
         dispatch!(self.run_cleanups());
+        if self.page_visible
+            && self.scheduling.yield_for_paint(
+                self.doc.visual_generation != visual_before,
+                self.now_ms() - now,
+            )
+        {
+            return true;
+        }
         if !crate::interrupt::yield_requested() {
             dispatch!(self.run_idle(now));
         }

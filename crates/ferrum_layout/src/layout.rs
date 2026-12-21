@@ -3193,6 +3193,26 @@ fn measure_intrinsic_width_inner(
         }
         return result;
     }
+    let raw_outer = measure_unwrapped_flow(ctx, node_id, &st, false) + extra;
+    let result = if !ignore_self_width && width_applies {
+        apply_intrinsic_max_constraints(ctx, node_id, &st, mar, extra, Some(raw_outer), raw_outer)
+    } else {
+        raw_outer
+    };
+    if !ignore_self_width {
+        ctx.intrinsic_cache.insert(node_id, result);
+    }
+    result
+}
+
+// The parent keeps inline siblings on one line. An atomic inline has its
+// own formatting context: its contents can still wrap at min-content size.
+fn measure_unwrapped_flow(
+    ctx: &mut LayoutSession<'_, '_>,
+    node_id: NodeId,
+    st: &ComputedStyle,
+    minimum: bool,
+) -> f32 {
     ctx.depth += 1;
     let mut sum_inline = 0.0f32;
     // At inline boundaries the trailing space of one text run collapses
@@ -3207,7 +3227,7 @@ fn measure_intrinsic_width_inner(
     let flex = matches!(st.display, Display::Flex | Display::InlineFlex);
     let is_row_flex = flex && matches!(st.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
     let mut in_flex_text_run = false;
-    if let Some((pseudo, text)) = generated::part(&st, true) {
+    if let Some((pseudo, text)) = generated::part(st, true) {
         let is_contents = pseudo.display == Display::Contents;
         generated::intrinsic_pseudo(
             ctx.fonts,
@@ -3256,7 +3276,7 @@ fn measure_intrinsic_width_inner(
                 }
                 NodeKind::Text(t) => {
                     let owner = text_style_owner(ctx.ctx.doc, ctx.ctx.styles, child, node_id);
-                    let run_style = ctx.ctx.styles.get(&owner).unwrap_or(&st);
+                    let run_style = ctx.ctx.styles.get(&owner).unwrap_or(st);
                     let slice = if flex && !in_flex_text_run {
                         if sum_inline > 0. && is_row_flex {
                             sum_inline += st.column_gap;
@@ -3297,7 +3317,14 @@ fn measure_intrinsic_width_inner(
                         pending = 0.;
                         continue;
                     }
-                    let cw = measure_intrinsic_width_inner(ctx, child, false, false);
+                    let cw = if minimum && ctx.styles.get(&child).is_some_and(|s| {
+                        s.display.is_atomic_inline() || s.display == Display::Inline
+                            && matches!(s.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
+                    }) {
+                        min_content_width(ctx, child)
+                    } else {
+                        measure_intrinsic_width_inner(ctx, child, false, false)
+                    };
                     // A column's flex items are blockified. Adding the widths
                     // of inline siblings would make a shrink-to-fit dialog as wide
                     // as all of its labels laid out on a single line.
@@ -3324,7 +3351,7 @@ fn measure_intrinsic_width_inner(
             },
         }
     }
-    if let Some((pseudo, text)) = generated::part(&st, false) {
+    if let Some((pseudo, text)) = generated::part(st, false) {
         let is_contents = pseudo.display == Display::Contents;
         generated::intrinsic_pseudo(
             ctx.fonts,
@@ -3340,16 +3367,7 @@ fn measure_intrinsic_width_inner(
     if st.display == Display::Inline && (leading > 0. || pending > 0.) {
         ctx.inline_spaces.insert(node_id, (leading,pending));
     }
-    let raw_outer = sum_inline.max(max_block) + extra;
-    let result = if !ignore_self_width && width_applies {
-        apply_intrinsic_max_constraints(ctx, node_id, &st, mar, extra, Some(raw_outer), raw_outer)
-    } else {
-        raw_outer
-    };
-    if !ignore_self_width {
-        ctx.intrinsic_cache.insert(node_id, result);
-    }
-    result
+    sum_inline.max(max_block)
 }
 
 fn apply_intrinsic_max_constraints(
@@ -3640,18 +3658,24 @@ fn min_width_contribution(
             return result;
         }
     }
+    let nowrap = matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre);
     if style.container_type != ferrum_css::ContainerType::Normal && style.display != Display::Inline
-        || matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
+        || nowrap && !matches!(style.display, Display::Block | Display::Inline | Display::InlineBlock | Display::FlowRoot)
         || (preferred && !ignore_self_width && matches!(style.width, LengthVal::Px(_))) {
         return measure_intrinsic_width_inner(ctx, id, is_root, ignore_self_width);
     }
-    let (pad, border, margin) = resolve_edges(&style, 0.);
+    let (pad, border, margin) = resolve_edges(&style, if nowrap { ctx.viewport_w } else { 0. });
     let horizontal_pb = pad.horizontal() + border.horizontal();
     let edges = horizontal_pb + margin.horizontal();
-    if matches!(style.display, Display::Grid | Display::InlineGrid) {
-        ctx.depth += 1;
-        let raw_min = measure_grid_intrinsic_width(ctx, id, &style, true);
-        ctx.depth -= 1;
+    if nowrap || matches!(style.display, Display::Grid | Display::InlineGrid) {
+        let raw_min = if nowrap {
+            measure_unwrapped_flow(ctx, id, &style, true)
+        } else {
+            ctx.depth += 1;
+            let width = measure_grid_intrinsic_width(ctx, id, &style, true);
+            ctx.depth -= 1;
+            width
+        };
         let content = if !ignore_self_width && width_applies {
             apply_intrinsic_min_constraints(ctx, id, &style, horizontal_pb, raw_min)
         } else {

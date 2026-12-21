@@ -195,6 +195,7 @@ struct MediaTask {
 
 #[derive(Default)]
 pub(crate) struct State {
+    defer_start: bool,
     mse: mse::Registry,
     items: HashMap<NodeId, Element>,
     queue: VecDeque<MediaTask>,
@@ -1466,7 +1467,9 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         return repaint;
     }
     let changed = rt.media.generation != rt.doc.dirty_generation;
-    rt.media.generation = rt.doc.dirty_generation;
+    if !rt.media.defer_start {
+        rt.media.generation = rt.doc.dirty_generation;
+    }
     let now = rt.now_ms();
     let ids = rt.doc.media_elements.clone();
     for id in ids {
@@ -1476,7 +1479,7 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         let run_realm = realm_opt
             .or_else(|| crate::realms::active_realm_for_node(rt, id))
             .unwrap_or(0);
-        if changed || requested {
+        if !rt.media.defer_start && (changed || requested) {
             if attached || requested || rt.media.items.contains_key(&id) {
                 rt.with_realm(run_realm, |rt| select(rt, id, attached));
             }
@@ -1569,6 +1572,27 @@ impl JsRuntime {
     pub fn take_dirty_media_nodes(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.media.dirty_nodes)
     }
+    /// The visible renderer can hold source selection until it has drawn
+    /// the document. Retain pending play requests and media events in order.
+    pub fn defer_media_start(&mut self, defer: bool) {
+        self.media.defer_start = defer;
+    }
+
+    /// A stop before first paint must not start the pending players later.
+    pub fn cancel_deferred_media(&mut self) {
+        if std::mem::take(&mut self.media.defer_start) {
+            for id in self.doc.media_elements.clone() {
+                if self.media.items.get(&id).is_some_and(|e| e.request || e.want_play) {
+                    reset(self, id, "stop_before_paint");
+                    if let Some(item) = self.media.items.get_mut(&id) {
+                        item.request = false;
+                    }
+                }
+            }
+            self.media.generation = self.doc.dirty_generation;
+        }
+    }
+
     /// True while any media element is actively playing, used to enable frame-budget
     /// time-slicing during heavy page hydration so video frames present smoothly.
     pub fn has_playing_media(&self) -> bool {

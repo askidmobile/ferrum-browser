@@ -36,6 +36,7 @@ pub(super) fn sprite_request(
 #[derive(Default)]
 pub(super) struct ImageQueue {
     lazy: BTreeSet<NodeId>,
+    pub(super) before_paint: BTreeSet<NodeId>,
     failed: HashSet<String>,
     original: HashMap<String, String>,
     aliases: HashMap<String, Vec<String>>,
@@ -282,6 +283,11 @@ impl Tab {
     /// decoded-image byte accounting for images retained in `self.images`.
     pub(super) fn stop_image_loading(&mut self) {
         self.image_queue.lazy.clear();
+        for id in std::mem::take(&mut self.image_queue.before_paint) {
+            if let Some(js) = &mut self.js {
+                js.finish_image(id, false);
+            }
+        }
         self.image_queue.aliases.clear();
         let images = &self.images;
         let failed = &self.image_queue.failed;
@@ -311,10 +317,11 @@ impl Tab {
                     .is_some_and(|s| s.eq_ignore_ascii_case("lazy"));
             if !js.doc.image_sources.contains_key(&id) {
                 self.image_queue.lazy.remove(&id);
+                self.image_queue.before_paint.remove(&id);
                 continue;
             }
             if lazy && !js.image_requested_decode(id) {
-                if selected.is_some() {
+                if self.image_queue.before_paint.remove(&id) || selected.is_some() {
                     self.image_queue.lazy.insert(id);
                 }
             } else if selected.is_some() || self.image_queue.lazy.contains(&id) {
@@ -356,7 +363,17 @@ impl Tab {
         }
     }
 
+    pub(super) fn release_initial_images(&mut self) {
+        for id in std::mem::take(&mut self.image_queue.before_paint) {
+            self.start_image(id);
+        }
+    }
+
     fn start_image(&mut self, id: NodeId) {
+        if self.queue.holding() {
+            self.image_queue.before_paint.insert(id);
+            return;
+        }
         let Some(js) = &mut self.js else {
             return;
         };
@@ -440,7 +457,7 @@ impl Tab {
                     &req_url,
                     started_at,
                 );
-                super::pool::TabPool::global().spawn(move || {
+                super::pool::TabPool::assets().spawn(move || {
                     if current.upgrade().is_none() {
                         return;
                     }
@@ -525,7 +542,7 @@ impl Tab {
                     &req_url,
                     started_at,
                 );
-                super::pool::TabPool::global().spawn(move || {
+                super::pool::TabPool::assets().spawn(move || {
                     if current.upgrade().is_none() {
                         return;
                     }

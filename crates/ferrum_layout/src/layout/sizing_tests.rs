@@ -34,6 +34,44 @@ fn boxes(html: &str, css: &str, ids: &[&str]) -> Vec<Rect> {
 }
 
 #[test]
+fn nowrap_flex_item_keeps_icon_and_wrapping_caption_in_the_dialog() {
+    let markup = r#"<section><div id="row"><i id="icon"></i><span id="caption">После обновления страницы видео на ней не меняются</span></div></section>"#;
+    let css = r#"body { margin:0; font:16px Arial }
+        section { display:flex; align-items:center }
+        #row { width:100%; padding:8px 24px; white-space:nowrap; line-height:0 }
+        i { display:inline-block; width:20px; height:20px; vertical-align:middle }
+        span { display:inline-block; position:relative; padding-left:16px;
+               white-space:normal; line-height:20px; vertical-align:middle }"#;
+    for width in [260., 325., 380.] {
+        let rules = format!("{css} section {{width:{width}px}}");
+        let b = boxes(markup, &rules, &["row", "icon", "caption"]);
+        assert_eq!(b[0].width, width, "{b:?}");
+        assert_eq!(b[1].width, 20.);
+        assert_eq!(b[2].x, 44.);
+        assert_eq!(b[2].width, width - 48.);
+        assert!(b[2].right() <= width && b[2].height >= 40.);
+        assert_eq!(b[0].height, b[2].height + 16.);
+    }
+}
+
+#[test]
+fn nowrap_min_content_adds_atomic_minima_but_preserves_unbreakable_runs() {
+    let html = r#"<div id="min"><i></i><b>break here</b></div>
+        <div id="max"><i></i><b>break here</b></div>
+        <div id="ref"><i></i><b>break</b></div>
+        <div id="solid"><i></i><b>break here</b></div>"#;
+    let css = r#"div {white-space:nowrap; width:min-content}
+        i {display:inline-block; width:20px}
+        b {display:inline-block; padding-left:8px; white-space:normal}
+        #max, #ref {width:max-content}
+        #solid b {white-space:nowrap}"#;
+    let b = boxes(html, css, &["min", "max", "ref", "solid"]);
+    assert!((b[0].width - b[2].width).abs() < 0.1, "{b:?}");
+    assert!(b[1].width > b[0].width);
+    assert_eq!(b[3].width, b[1].width);
+}
+
+#[test]
 fn definite_container_transfers_percentage_height_into_flex_base_width() {
     let b = boxes(
         r#"<section><div><header id=slot><img id=banner src=banner.png></header></div></section>"#,
