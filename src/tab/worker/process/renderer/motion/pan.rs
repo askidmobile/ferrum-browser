@@ -262,10 +262,13 @@ impl Pan {
             self.accepted = (self.accepted + dy as i32).clamp(lo, hi);
             self.sampled = now;
         }
-        let offset = self
-            .pending(pipe)
-            .map(|y| ((y - self.start).round() as i32).clamp(lo, hi))
-            .unwrap_or(self.accepted);
+        let offset = match self.pending(pipe) {
+            Some(y) => ((y - self.start).round() as i32).clamp(lo, hi),
+            // The owner has taken the input but has not yet retired this
+            // scene. Don't publish the old position during that handoff.
+            None if self.previewing() => return Some(false),
+            None => self.accepted,
+        };
         if offset == self.offset && self.overlay.is_none() {
             return Some(false);
         }

@@ -378,6 +378,10 @@ pub(super) struct MotionPump {
 }
 
 impl MotionPump {
+    pub(super) fn has_preview(&self) -> bool {
+        self.previewed.load(Ordering::Acquire)
+    }
+
     /// Called with the packet writer held. Metadata-only updates must not
     /// stop animation, and later samples must never rewind an ack or URL.
     pub(super) fn refresh(&self, update: &Update) {

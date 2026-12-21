@@ -803,6 +803,7 @@ fn paint(
     let mut last_ack = None;
     let mut reported = (0, 0);
     let mut motion = motion::MotionPump::default();
+    let mut held_for_input = false;
     while let Some(work) = pipe.work() {
         let version = work.version;
         let may_move_video = work.view.w != last_view.w
@@ -850,6 +851,18 @@ fn paint(
                 direct_video.deactivate();
                 continue;
             }
+            // A busy callback may return a status with the old scroll offset
+            // while the wheel already shown by the compositor is queued.
+            // Merge this output into the next turn, which applies the live
+            // input, rather than sending a one-frame rewind. Hold at most once.
+            if !held_for_input && motion.has_preview()
+                && state.input.iter().any(|ev| matches!(ev, Input::Wheel(..)))
+            {
+                state.force_full_paint = true;
+                held_for_input = true;
+                continue;
+            }
+            held_for_input = false;
             std::mem::take(&mut state.output)
         };
         // A page repaint needs UI pixels, but not another copy of the NV12
