@@ -1,11 +1,15 @@
 //! Configuration and random access checks for supported 8-bit video profiles.
-//! No container parsing is performed here. AVC without a description uses
-//! Annex B, as specified by the WebCodecs AVC registration.
+//! No container parsing is performed here. AVC and HEVC without a
+//! description use Annex B, with parameter sets in the key chunk.
 use ferrum_media::{Codec, Configuration, Decoder};
+
+mod hevc;
 
 #[derive(Copy, Clone)]
 pub(super) enum StreamFormat {
+    Vp8,
     Vp9,
+    Hevc,
     Avc(u32, u32),
     Av1(u32, u32),
 }
@@ -15,7 +19,11 @@ impl StreamFormat {
         size: Option<(u32, u32)>,
         description: bool,
     ) -> Option<Self> {
-        let candidate = if vp9(codec) {
+        let candidate = if codec == "vp8" && !description {
+            Self::Vp8
+        } else if !description && ferrum_media::hevc_main_codec(codec) {
+            Self::Hevc
+        } else if vp9(codec) {
             Self::Vp9
         } else {
             let (w, h) = size?;
@@ -37,7 +45,9 @@ impl StreamFormat {
     }
     fn codec(self) -> Codec {
         match self {
+            Self::Vp8 => Codec::Vp8,
             Self::Vp9 => Codec::Vp9,
+            Self::Hevc => Codec::Hevc,
             Self::Avc(..) => Codec::H264,
             Self::Av1(..) => Codec::Av1,
         }
@@ -53,7 +63,9 @@ impl StreamFormat {
     }
     pub(super) fn dimensions(self, data: &[u8]) -> Option<(u32, u32)> {
         let (w, h) = match self {
+            Self::Vp8 => vp8_dimensions(data)?,
             Self::Vp9 => vp9_dimensions(data)?,
+            Self::Hevc => hevc::key_dimensions(data)?,
             Self::Avc(w, h) if avc_key(data) => (w, h),
             Self::Av1(w, h) if av1_key(data) => (w, h),
             _ => return None,
@@ -64,8 +76,26 @@ impl StreamFormat {
     pub(super) fn visible(self, data: &[u8]) -> bool {
         // A VP9 frame with show_existing_frame or show_frame set yields
         // a presentation timestamp. An AV1 chunk contains a temporal unit.
-        !matches!(self, Self::Vp9) || data.first().is_some_and(|b| b & 0x0a != 0)
+        match self {
+            Self::Vp8 => data.first().is_some_and(|b| b & 0x10 != 0),
+            Self::Vp9 => data.first().is_some_and(|b| b & 0x0a != 0),
+            _ => true,
+        }
     }
+}
+
+// RFC 6386 §9.1. The first partition length excludes the 10-byte
+// uncompressed key-frame header. Derive the dimensions from the stream.
+fn vp8_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let header = data.first_chunk::<10>()?;
+    let tag = u32::from_le_bytes([header[0], header[1], header[2], 0]);
+    let size = (tag >> 5) as usize;
+    if tag & 9 != 0 || header[3..6] != [0x9d, 1, 0x2a] || size == 0 || size > data.len() - 10 {
+        return None;
+    }
+    let width = u16::from_le_bytes([header[6], header[7]]) & 0x3fff;
+    let height = u16::from_le_bytes([header[8], header[9]]) & 0x3fff;
+    Some((u32::from(width), u32::from(height)))
 }
 
 fn avc(codec: &str) -> bool {
@@ -235,6 +265,60 @@ fn vp9_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vp8_dimensions_require_a_complete_first_partition_and_visible_bit_tracks_output() {
+        let mut packet = [0x30, 0, 0, 0x9d, 1, 0x2a, 0x40, 1, 0xf0, 0, 1, 2];
+        let stream = StreamFormat::Vp8;
+        assert_eq!(stream.dimensions(&packet), Some((320, 240)));
+        assert!(stream.visible(&packet));
+        for n in 0..11 {
+            assert!(stream.dimensions(&packet[..n]).is_none());
+        }
+        for (at, value) in [(0, 0x31), (0, 0x38), (0, 0x10), (3, 0), (7, 0x20), (8, 0)] {
+            let mut bad = packet;
+            bad[at] = value;
+            assert!(stream.dimensions(&bad).is_none());
+        }
+        packet[0] &= !0x10;
+        assert!(!stream.visible(&packet));
+    }
+
+    #[test]
+    fn hevc_requires_a_matching_main_sequence_and_parameter_set_chain() {
+        // Minimal prefixes through the fields consumed by the key checker.
+        let mut packet = vec![0, 0, 0, 1, 0x40, 1];
+        packet.extend([0; 16]); // VPS id 0
+        let sps = packet.len();
+        packet.extend([0, 0, 1, 0x42, 1, 1, 1]);
+        packet.extend([0xff; 10]);
+        // Level 2, SPS id 0, 4:2:0, 320x240, no cropping, 8-bit luma and chroma.
+        packet.extend([60, 0xa0, 10, 8, 15, 23]);
+        let pps = packet.len();
+        packet.extend([0, 0, 1, 0x44, 1, 0xc0, 1]); // PPS id 0, SPS id 0
+        let slice = packet.len();
+        packet.extend([0, 0, 1, 0x28, 1, 0xa0]); // IDR refers to PPS 0
+        let stream = StreamFormat::Hevc;
+        assert_eq!(stream.dimensions(&packet), Some((320, 240)));
+        for n in 0..packet.len() {
+            assert!(stream.dimensions(&packet[..n]).is_none());
+        }
+        for (at, value) in [
+            (3, 16),           // length-prefixed
+            (4, 0xc0),         // forbidden_zero_bit
+            (5, 0),            // temporal_id_plus1
+            (6, 0x10),         // VPS 1 instead of 0
+            (sps + 6, 2),      // Main10
+            (sps + 17, 99),    // unsupported level
+            (pps + 5, 0xa0),   // references SPS 1
+            (slice + 3, 2),    // non-IRAP
+            (slice + 5, 0x90), // references PPS 1
+        ] {
+            let mut bad = packet.clone();
+            bad[at] = value;
+            assert!(stream.dimensions(&bad).is_none(), "byte {at}");
+        }
+    }
 
     #[test]
     fn random_access_requires_in_band_headers_and_bounded_payload_sizes() {

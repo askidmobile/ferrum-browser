@@ -133,8 +133,7 @@ impl NalConfig {
         let header = take(&mut data, 23)?;
         let len = 1 + usize::from(header[21] & 3);
         if header[0] != 1
-            || header[1] & 0xdf != 1
-            || !types::hevc_level(header[12], header[1] & 0x20 != 0)
+            || !types::hevc_main_profile(header[1], header[12])
             || header[16] & 3 != 1
             || header[17] & 7 != 0
             || header[18] & 7 != 0

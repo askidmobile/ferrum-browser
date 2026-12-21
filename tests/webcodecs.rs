@@ -1,5 +1,5 @@
-//! WebCodecs buffer ownership, asynchronous lifecycle and an end-to-end
-//! demuxed VP9 decode with the WPT clip also used in ferrum_media.
+//! WebCodecs buffer ownership, asynchronous lifecycle and end-to-end
+//! video decoding with the WPT clips also used in ferrum_media.
 use ferrum_html::parse_html;
 use ferrum_js::{JsRuntime, JsVal, value::ObjectKind};
 use ferrum_net::{HttpClient, Url};
@@ -325,8 +325,56 @@ fn config_only_advertises_supported_profiles_and_packet_formats() {
 }
 
 #[test]
-#[ignore = "Requires WPT webcodecs h264.mp4, vp9.mp4, av1.mp4 and system video decoders"]
-fn wpt_codec_switching_decodes_avc_vp9_av1_and_preserves_output_timing() {
+fn vp8_and_hevc_configs_require_supported_profiles_and_in_band_headers() {
+    let mut rt = page("https://video.test/");
+    eval(
+        &mut rt,
+        r#"
+        var result="", errors=[];
+        const base={codedWidth:640,codedHeight:360,hardwareAcceleration:"no-preference"};
+        Promise.all([
+           {codec:"vp8", ...base},
+           {codec:"hvc1.1.6.L93.B0", ...base},
+           {codec:"hev1.1.6.L93.B0", ...base},
+           {codec:"hvc1.2.4.L93.B0", ...base},
+           {codec:"hev1.1.6.L93.B0", ...base,description:new Uint8Array([1,1,0])},
+           {codec:"vp8", ...base,description:new Uint8Array([1])},
+           {codec:"vp8.1", ...base},
+           {codec:"hev1.1.6.H93.B0", ...base}
+        ].map(c=>VideoDecoder.isConfigSupported(c).then(r=>r.supported))).then(a=>result=a.join());
+        var d=new VideoDecoder({output:f=>f.close(),error:e=>errors.push(e.name)});
+        for (const [codec,bytes] of [
+            ["vp8",[48,0,0,0,0,0,64,1,240,0,0]],
+            ["vp8",[48,0,0,157,1,42,64,1,240,0]],
+            ["hvc1.1.6.L93.B0",[0,0,0,3,40,1,175]],
+            ["hev1.1.6.L93.B0",[0,0,1,40,1,175]]
+        ]) {
+            d.configure({codec,...base});
+            try {
+                d.decode(new EncodedVideoChunk({type:"key",timestamp:0,data:new Uint8Array(bytes)}));
+                errors.push("accepted");
+            } catch(e) { errors.push(e.name); }
+        }
+        d.reset();
+        d.close();
+    "#,
+    );
+    wait(&mut rt, "result!==''");
+    let vp8 = ferrum_media::Decoder::supports(ferrum_media::Codec::Vp8);
+    let hevc = ferrum_media::Decoder::supports(ferrum_media::Codec::Hevc);
+    assert_eq!(
+        eval(&mut rt, "result"),
+        format!("{vp8},{hevc},{hevc},false,false,false,false,false")
+    );
+    assert_eq!(
+        eval(&mut rt, "errors.join()"),
+        "DataError,DataError,DataError,DataError"
+    );
+}
+
+#[test]
+#[ignore = "Requires WPT webcodecs h264.mp4, h265.mp4, vp8.webm, vp9.mp4, av1.mp4 and system video decoders"]
+fn wpt_codec_switching_preserves_real_frames_and_output_timing() {
     let base = std::path::PathBuf::from(std::env::var_os("FERRUM_WPT_MEDIA").unwrap());
     let mut rt = page("https://video.test/");
     eval(
@@ -334,7 +382,7 @@ fn wpt_codec_switching_decodes_avc_vp9_av1_and_preserves_output_timing() {
         r#"
         var error="", out=[], seen=[], done=false;
         var d=new VideoDecoder({error:e=>error=e.name,output:f=>{
-            out.push(f.timestamp);
+            out.push([f.timestamp,f.duration,f.codedWidth,f.codedHeight].join('/'));
             let data=new Uint8Array(f.allocationSize());
             f.copyTo(data).then(()=>seen.push(data));
             f.close();
@@ -343,6 +391,9 @@ fn wpt_codec_switching_decodes_avc_vp9_av1_and_preserves_output_timing() {
     );
     for (file, codec) in [
         ("h264.mp4", "avc1.64000B"),
+        ("vp8.webm", "vp8"),
+        ("h265.mp4", "hvc1.1.6.L93.B0"),
+        ("h265.mp4", "hev1.1.6.L93.B0"),
         ("vp9.mp4", "vp09.00.10.08"),
         ("av1.mp4", "av01.0.05M.08"),
     ] {
@@ -350,12 +401,42 @@ fn wpt_codec_switching_decodes_avc_vp9_av1_and_preserves_output_timing() {
         let movie = ferrum_media::Movie::open(&mut bytes).unwrap();
         let track = movie.tracks.iter().find(|t| t.is_video()).unwrap();
         let (w, h) = track.dimensions().unwrap();
+        // For VP8 and HEVC the sequence defines the actual coded size.
+        // The configuration can provide a size hint from a different source.
+        let (cw, ch) = if matches!(file, "vp8.webm" | "h265.mp4") {
+            (640, 360)
+        } else {
+            (w, h)
+        };
         eval(
             &mut rt,
             &format!(
-                "out=[];seen=[];done=false;d.configure({{codec:'{codec}',codedWidth:{w},codedHeight:{h}}})"
+                "out=[];seen=[];done=false;var config={{codec:'{codec}',codedWidth:{cw},codedHeight:{ch},hardwareAcceleration:'no-preference'}};d.configure(config)"
             ),
         );
+        if matches!(file, "vp8.webm" | "h265.mp4") {
+            let packet = track.packet(&track.frames[0], &mut bytes).unwrap();
+            let id = rt.alloc_obj(None, ObjectKind::ArrayBuffer(packet.into()));
+            rt.set_global("firstPacket", JsVal::Object(id));
+            eval(
+                &mut rt,
+                r#"
+                var resetResult="";
+                d.decode(new EncodedVideoChunk({type:"key",timestamp:-1,data:firstPacket}));
+                d.flush().then(()=>resetResult="flushed",e=>resetResult=e.name);
+                d.reset();
+            "#,
+            );
+            wait(&mut rt, "resetResult!==''");
+            assert_eq!(
+                eval(
+                    &mut rt,
+                    "[resetResult,d.state,d.decodeQueueSize,out.length].join()"
+                ),
+                "AbortError,unconfigured,0,0"
+            );
+            eval(&mut rt, "d.configure(config)");
+        }
         let mut timestamps = vec![];
         for frame in &track.frames {
             let packet = track.packet(frame, &mut bytes).unwrap();
@@ -369,7 +450,7 @@ fn wpt_codec_switching_decodes_avc_vp9_av1_and_preserves_output_timing() {
                     frame.pts, frame.duration
                 ),
             );
-            timestamps.push(frame.pts);
+            timestamps.push((frame.pts, frame.duration));
         }
         eval(&mut rt, "d.flush().then(()=>done=true,e=>error=e.name)");
         wait(&mut rt, "done || error!==''");
@@ -379,7 +460,7 @@ fn wpt_codec_switching_decodes_avc_vp9_av1_and_preserves_output_timing() {
             eval(&mut rt, "out.join()"),
             timestamps
                 .iter()
-                .map(i64::to_string)
+                .map(|(pts, duration)| format!("{pts}/{duration}/{w}/{h}"))
                 .collect::<Vec<_>>()
                 .join(","),
             "{file}"
@@ -393,6 +474,7 @@ fn wpt_codec_switching_decodes_avc_vp9_av1_and_preserves_output_timing() {
         for i in 0..10 {
             let v = rt.eval_script(&format!("seen[{i}]")).unwrap();
             let pixels = rt.extract_buffer_source(&v).unwrap();
+            assert_eq!(pixels.len(), (w * h * 3 / 2) as usize);
             assert!(pixels.iter().any(|&v| v != 0), "{file}");
             pictures.push(pixels);
         }

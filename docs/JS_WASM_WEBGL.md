@@ -21,7 +21,9 @@
 
 | Кодек | Входные данные |
 |---|---|
+| VP8 | [Пакет VP8](https://www.w3.org/TR/webcodecs-vp8-codec-registration/) с идентификатором `vp8` без `description`. Размер берётся из заголовка ключевого кадра. |
 | VP9 | Профиль 0 с глубиной 8 бит. Размер берётся из ключевого кадра. |
+| HEVC | [Annex B](https://www.w3.org/TR/webcodecs-hevc-codec-registration/) для `hvc1` и `hev1` с указанием профиля Main, 8 бит, 4:2:0. В ключевом пакете требуются VPS, SPS и PPS перед первым срезом кадра IRAP. Размер берётся из SPS. При передаче `description` поддержка не заявляется. |
 | H.264 | [Annex B](https://www.w3.org/TR/webcodecs-avc-codec-registration/) с SPS, PPS и IDR в ключевом пакете. Нужны `codedWidth` и `codedHeight`. При передаче `description` для AVC с префиксами длины возвращается `supported: false`. |
 | AV1 | [Временная единица AV1](https://www.w3.org/TR/webcodecs-av1-codec-registration/) профиля Main с глубиной 8 бит. Нужны `codedWidth` и `codedHeight`, для ключевого пакета требуется заголовок последовательности. |
 
@@ -31,7 +33,7 @@
 
 Кадр хранится в NV12. `copyTo()` копирует плоскости яркости и цветности с учётом заданных смещений и шагов строк. Доступны создание из NV12, `clone()` и независимое закрытие копий. Кадры и пакеты пока нельзя передавать через структурное клонирование. Также не реализованы обрезка, преобразование в другие форматы, кодирование и аудиоинтерфейсы WebCodecs.
 
-Тест `tests/webcodecs.rs` проверяет работу API. Для проверки реального декодирования укажите в `FERRUM_WPT_MEDIA` каталог с [образцом movie_5.webm](https://wpt.live/media/movie_5.webm) и файлами `h264.mp4`, `vp9.mp4`, `av1.mp4` из [набора WPT WebCodecs](https://wpt.live/webcodecs/). Выполните `cargo test --locked --test webcodecs -- --include-ignored`.
+Тест `tests/webcodecs.rs` проверяет работу API. Для проверки реального декодирования укажите в `FERRUM_WPT_MEDIA` каталог с [образцом movie_5.webm](https://wpt.live/media/movie_5.webm) и файлами `h264.mp4`, `h265.mp4`, `vp8.webm`, `vp9.mp4`, `av1.mp4` из [набора WPT WebCodecs](https://wpt.live/webcodecs/). Выполните `cargo test --locked --test webcodecs -- --include-ignored`.
 
 ### Декораторы классов
 

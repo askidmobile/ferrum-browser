@@ -21,9 +21,17 @@ pub struct MediaType {
 
 // The video path emits 8-bit NV12 only. Limit the HEVC capability to
 // Main, up to level 5.2, and reject High tier below level 4.
-pub(super) fn hevc_level(level: u8, high_tier: bool) -> bool {
-    matches!(level, 30 | 60 | 63 | 90 | 93 | 120 | 123 | 150 | 153 | 156)
-        && (!high_tier || level >= 120)
+pub fn hevc_main_profile(profile: u8, level: u8) -> bool {
+    profile & 0xdf == 1
+        && matches!(level, 30 | 60 | 63 | 90 | 93 | 120 | 123 | 150 | 153 | 156)
+        && (profile & 0x20 == 0 || level >= 120)
+}
+
+/// Check a single fully qualified WebCodecs HEVC identifier without
+/// constructing a synthetic MIME string from script-supplied text.
+pub fn hevc_main_codec(codec: &str) -> bool {
+    let mut parts = codec.split('.');
+    matches!(parts.next(), Some("hvc1" | "hev1")) && hevc_main(parts).is_some()
 }
 
 // ISO/IEC 14496-15 Annex E. Profile space 0, profile_idc 1 (Main),
@@ -38,10 +46,17 @@ fn hevc_main(mut parts: std::str::Split<'_, char>) -> Option<Codec> {
     }
     let tier_level = parts.next()?;
     let (tier, level) = tier_level.split_at_checked(1)?;
-    if !matches!(tier, "l" | "h")
+    if !matches!(tier, "l" | "h" | "L" | "H")
         || !(2..=3).contains(&level.len())
         || !level.bytes().all(|x| x.is_ascii_digit())
-        || !hevc_level(level.parse().ok()?, tier == "h")
+        || !hevc_main_profile(
+            if tier.eq_ignore_ascii_case("h") {
+                0x21
+            } else {
+                1
+            },
+            level.parse().ok()?,
+        )
     {
         return None;
     }
