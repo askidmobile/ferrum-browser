@@ -1,7 +1,6 @@
 //! Real-time GUI & DevTools Processing / Rendering Load Telemetry (`Нагрузка`):
 //! - 60-frame stacked pipeline history ring & rolling 1-second FPS counter
 //! - Persistent 22 px Live Telemetry Strip across all DevTools tabs
-//! - Subtle omnibox busy / background-network pill when stalled (`>= 120 ms`) or active
 //! - `DevToolsTab::Performance` (`Нагрузка`) 4-section live profiler & Long Tasks log
 
 use super::*;
@@ -295,103 +294,6 @@ pub fn stage_tag(stage: u8) -> &'static str {
         9 => "PNT",
         _ => "TASK",
     }
-}
-
-/// Computes the width reserved inside the right side of the unfocused omnibox
-/// when the subtle busy/background-network status pill is visible.
-pub fn toolbar_pill_text(
-    tab: &Tab,
-    now: Instant,
-    lang: Language,
-    pal: &UiPalette,
-) -> Option<(String, [u8; 4])> {
-    let s = lang.strings();
-    let stall_ms = tab.live_stall_ms(now);
-    if stall_ms >= 120 {
-        let color = if stall_ms >= 1000 {
-            pal.danger
-        } else {
-            pal.warning
-        };
-        let label = format!(
-            "{} {}",
-            s.perf_pill_busy,
-            format_duration_ms(lang, u64::from(stall_ms))
-        );
-        return Some((label, color));
-    }
-    if !tab.is_loading() {
-        let (_, bg_net) = tab.active_network_counts();
-        if bg_net > 0 {
-            return Some((s.perf_pill_net_label(usize::from(bg_net)), pal.warning));
-        }
-    }
-    None
-}
-
-/// Paints the subtle busy / background-network pill inside the right edge of the
-/// omnibox (to the left of the bookmark star). Returns the width consumed (`0.0` when idle).
-pub fn paint_toolbar_pill(
-    p: &mut Painter,
-    fonts: &mut FontSystem,
-    star_btn: Rect,
-    omnibox_rect: Rect,
-    tab: &Tab,
-    now: Instant,
-    lang: Language,
-    pal: &UiPalette,
-) -> f32 {
-    if omnibox_rect.width < 190.0 {
-        return 0.0;
-    }
-    let Some((label, color)) = toolbar_pill_text(tab, now, lang, pal) else {
-        return 0.0;
-    };
-    let tw = fonts.measure_text(&label, FONT_MONO, 10.5, 600, false, 0.0);
-    let pw = (tw + 14.0).ceil();
-    let ph = 20.0;
-    let px = star_btn.x - pw - 4.0;
-    if px <= omnibox_rect.x + 80.0 {
-        return 0.0;
-    }
-    let py = omnibox_rect.y + (omnibox_rect.height - ph) * 0.5;
-    let r = Rect {
-        x: px,
-        y: py,
-        width: pw,
-        height: ph,
-    };
-    p.fill_rounded_rect(
-        r.x,
-        r.y,
-        r.width,
-        r.height,
-        [5.0; 4],
-        [color[0], color[1], color[2], 32],
-    );
-    p.stroke_rounded_border(
-        r.x,
-        r.y,
-        r.width,
-        r.height,
-        [5.0; 4],
-        [1.0; 4],
-        [[color[0], color[1], color[2], 120]; 4],
-    );
-    let pill_base_y = text_baseline(fonts, r, 10.5);
-    p.draw_text(
-        fonts,
-        r.x + 7.0,
-        pill_base_y,
-        &label,
-        FONT_MONO,
-        10.5,
-        600,
-        false,
-        0.0,
-        color,
-    );
-    pw + 6.0
 }
 
 /// Paints the persistent 22 px Live Telemetry Strip shown beneath the 4 DevTools tab buttons.

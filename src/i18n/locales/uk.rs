@@ -176,8 +176,6 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     perf_strip_layout: "Макет",
     perf_strip_paint: "Рендер",
     perf_strip_net_wait: "Мережа: {n} очік.",
-    perf_pill_busy: "Зайнято",
-    perf_pill_net: "Мережа: {n}",
     perf_sec_budget: "Бюджет кадру (16,7 мс)",
     perf_sec_stages: "Етапи конвеєра",
     perf_sec_memory: "Складність і пам’ять",

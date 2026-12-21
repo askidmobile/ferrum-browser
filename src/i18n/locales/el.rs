@@ -176,8 +176,6 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     perf_strip_layout: "Διάταξη",
     perf_strip_paint: "Σχεδ.",
     perf_strip_net_wait: "Δίκτυο: {n} αναμ.",
-    perf_pill_busy: "Απασχ.",
-    perf_pill_net: "Δίκτυο: {n}",
     perf_sec_budget: "Όριο καρέ (16,7 ms)",
     perf_sec_stages: "Στάδια σωλήνωσης",
     perf_sec_memory: "Πολυπλοκότητα & μνήμη",

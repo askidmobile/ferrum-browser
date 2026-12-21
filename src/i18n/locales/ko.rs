@@ -176,8 +176,6 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     perf_strip_layout: "레이아웃",
     perf_strip_paint: "페인트",
     perf_strip_net_wait: "네트워크: {n} 대기",
-    perf_pill_busy: "작업 중",
-    perf_pill_net: "네트워크: {n}",
     perf_sec_budget: "프레임 예산 (16.7 ms)",
     perf_sec_stages: "파이프라인 단계",
     perf_sec_memory: "복잡도 및 메모리",

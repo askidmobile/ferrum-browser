@@ -176,8 +176,6 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     perf_strip_layout: "Düzen",
     perf_strip_paint: "Çizim",
     perf_strip_net_wait: "Ağ: {n} bekl.",
-    perf_pill_busy: "Meşgul",
-    perf_pill_net: "Ağ: {n}",
     perf_sec_budget: "Kare bütçesi (16,7 ms)",
     perf_sec_stages: "Hattın aşamaları",
     perf_sec_memory: "Karmaşıklık ve bellek",

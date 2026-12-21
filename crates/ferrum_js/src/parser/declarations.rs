@@ -2,6 +2,7 @@
 //! but a function starts a new variable environment and label set. Switch
 //! clauses share a single lexical environment.
 use super::*;
+use crate::value::Slots;
 
 type Check = Result<(), String>;
 const CONFLICT: &str = "SyntaxError: conflicting declarations";
@@ -136,9 +137,9 @@ impl<'a> Control<'a> {
         params: &[ParamSpec],
         catch: Option<&'a BindingPattern>,
     ) -> Check {
-        // Most scopes declare only a handful of names. A linear Vec avoids
-        // allocating a HashMap/HashSet for every block and function body.
-        let mut lexical: Vec<(&'a str, bool)> = Vec::new();
+        // Keep small scopes linear, index large ones. The flag records
+        // whether a duplicate legacy block function is permitted.
+        let mut lexical = Slots::<bool, &'a str>::default();
         let mut valid = true;
         for stmt in stmts.clone() {
             match stmt {
@@ -148,29 +149,20 @@ impl<'a> Control<'a> {
                 } => {
                     for (p, _) in decls {
                         p.visit_names(&mut |name| {
-                            if name == "let" || lexical.iter().any(|(n, _)| *n == name) {
+                            if name == "let" || lexical.insert(name, false).is_some() {
                                 valid = false;
-                            } else {
-                                lexical.push((name, false));
                             }
                         })
                     }
                 }
                 JsStmt::ClassDecl(c) => {
-                    if lexical.iter().any(|(n, _)| *n == c.name.as_str()) {
-                        valid = false;
-                    } else {
-                        lexical.push((c.name.as_str(), false));
-                    }
+                    valid &= lexical.insert(&c.name, false).is_none();
                 }
                 JsStmt::FuncDecl(f) if block => {
                     if let Some(name) = &f.name {
                         let legacy = !self.strict && !f.is_generator && !f.is_async;
-                        if let Some((_, old)) = lexical.iter_mut().find(|(n, _)| *n == name.as_str()) {
-                            valid &= *old && legacy;
-                            *old = legacy;
-                        } else {
-                            lexical.push((name.as_str(), legacy));
+                        if let Some(old) = lexical.insert(name, legacy) {
+                            valid &= old && legacy;
                         }
                     }
                 }
@@ -182,20 +174,19 @@ impl<'a> Control<'a> {
         }
         if !lexical.is_empty() {
             for p in params {
-                p.pattern.visit_names(&mut |n| {
-                    valid &= !lexical.iter().any(|(name, _)| *name == n)
-                })
+                p.pattern.visit_names(&mut |n| valid &= !lexical.contains_key(n))
             }
         }
         if let Some(p) = catch {
-            let mut seen: Vec<&'a str> = Vec::new();
+            let mut seen = Slots::<(), &'a str>::default();
             p.visit_names(&mut |n| {
-                valid &= !seen.contains(&n) && !lexical.iter().any(|(name, _)| *name == n);
-                seen.push(n);
+                valid &= seen.insert(n, ()).is_none() && !lexical.contains_key(n);
             });
             // Annex B permits var with an identifier catch parameter.
             if !matches!(p, BindingPattern::Ident(_)) {
-                lexical.extend(seen.into_iter().map(|k| (k, false)));
+                for &name in seen.keys() {
+                    lexical.insert(name, false);
+                }
             }
         }
         if !lexical.is_empty() {
@@ -204,26 +195,24 @@ impl<'a> Control<'a> {
                     && let JsStmt::FuncDecl(f) = st
                     && let Some(n) = &f.name
                 {
-                    valid &= !lexical.iter().any(|(name, _)| *name == n.as_str());
+                    valid &= !lexical.contains_key(n);
                 }
-                st.visit_vars(&mut |n| valid &= !lexical.iter().any(|(name, _)| *name == n));
+                st.visit_vars(&mut |n| valid &= !lexical.contains_key(n));
             }
         }
         if valid { Ok(()) } else { Err(CONFLICT.into()) }
     }
     fn head(&self, patterns: impl Iterator<Item = &'a BindingPattern>, body: &JsStmt) -> Check {
-        let mut names: Vec<&'a str> = Vec::new();
+        let mut names = Slots::<(), &'a str>::default();
         let mut valid = true;
         for p in patterns {
             p.visit_names(&mut |name| {
-                if name == "let" || names.contains(&name) {
+                if name == "let" || names.insert(name, ()).is_some() {
                     valid = false;
-                } else {
-                    names.push(name);
                 }
             });
         }
-        body.visit_vars(&mut |name| valid &= !names.contains(&name));
+        body.visit_vars(&mut |name| valid &= !names.contains_key(name));
         if valid { Ok(()) } else { Err(CONFLICT.into()) }
     }
     fn block(&mut self, stmts: &'a [JsStmt], catch: Option<&'a BindingPattern>) -> Check {

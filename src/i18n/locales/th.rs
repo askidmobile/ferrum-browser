@@ -176,8 +176,6 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     perf_strip_layout: "เลย์เอาต์",
     perf_strip_paint: "วาด",
     perf_strip_net_wait: "เน็ต: {n} รอ",
-    perf_pill_busy: "ไม่ว่าง",
-    perf_pill_net: "เน็ต: {n}",
     perf_sec_budget: "งบเฟรม (16.7 ms)",
     perf_sec_stages: "ขั้นตอนไปป์ไลน์",
     perf_sec_memory: "ความซับซ้อนและหน่วยความจำ",

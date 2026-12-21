@@ -176,8 +176,6 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     perf_strip_layout: "Bố cục",
     perf_strip_paint: "Vẽ",
     perf_strip_net_wait: "Mạng: {n} chờ",
-    perf_pill_busy: "Bận",
-    perf_pill_net: "Mạng: {n}",
     perf_sec_budget: "Ngân sách khung (16,7 ms)",
     perf_sec_stages: "Giai đoạn đường ống",
     perf_sec_memory: "Độ phức tạp & bộ nhớ",

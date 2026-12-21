@@ -176,8 +176,6 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     perf_strip_layout: "Asettelu",
     perf_strip_paint: "Piirto",
     perf_strip_net_wait: "Verkko: {n} od.",
-    perf_pill_busy: "Varattu",
-    perf_pill_net: "Verkko: {n}",
     perf_sec_budget: "Ruutubudjetti (16,7 ms)",
     perf_sec_stages: "Putken vaiheet",
     perf_sec_memory: "Monimutkaisuus ja muisti",

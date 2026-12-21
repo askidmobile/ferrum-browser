@@ -176,8 +176,6 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     perf_strip_layout: "Rozvrž.",
     perf_strip_paint: "Vykres.",
     perf_strip_net_wait: "Síť: {n} čeká",
-    perf_pill_busy: "Zanepr.",
-    perf_pill_net: "Síť: {n}",
     perf_sec_budget: "Rozpočet snímku (16,7 ms)",
     perf_sec_stages: "Fáze vykreslování",
     perf_sec_memory: "Složitost a paměť",

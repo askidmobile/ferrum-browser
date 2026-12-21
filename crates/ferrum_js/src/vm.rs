@@ -482,9 +482,11 @@ impl IdentCache {
 }
 
 fn collect_hoist_plan(ast: &FunctionAst) -> Option<CallHoistPlan> {
-    let mut lexicals: Vec<JsString> = Vec::new();
-    let mut vars: Vec<JsString> = Vec::new();
-    let mut funcs: Vec<(JsString, Arc<FunctionAst>)> = Vec::new();
+    // Borrow names during collection. Slots keeps insertion order, using
+    // an index for large bundles instead of rescanning every earlier name.
+    let mut lexicals = Slots::<(), &str>::default();
+    let mut vars = Slots::<(), &str>::default();
+    let mut funcs = Slots::<&Arc<FunctionAst>, &str>::default();
     let mut stack: Vec<(&JsStmt, bool)> = ast.body.iter().rev().map(|s| (s, true)).collect();
     while let Some((st, is_top)) = stack.pop() {
         match st {
@@ -493,7 +495,7 @@ fn collect_hoist_plan(ast: &FunctionAst) -> Option<CallHoistPlan> {
                 decls,
             } => {
                 for (pat, _) in decls {
-                    pat_visit(pat, &mut vars);
+                    pat.visit_names(&mut |name| { vars.insert(name, ()); });
                 }
             }
             JsStmt::VarDecl {
@@ -501,24 +503,17 @@ fn collect_hoist_plan(ast: &FunctionAst) -> Option<CallHoistPlan> {
                 decls,
             } if is_top => {
                 for (pat, _) in decls {
-                    pat_visit(pat, &mut lexicals);
+                    pat.visit_names(&mut |name| { lexicals.insert(name, ()); });
                 }
             }
             JsStmt::ClassDecl(c) if is_top => {
-                if !lexicals.iter().any(|x| x.as_ref() == c.name.as_str()) {
-                    lexicals.push(JsString::from(c.name.as_str()));
-                }
+                lexicals.insert(&c.name, ());
             }
             JsStmt::FuncDecl(fn_ast) => {
                 if is_top {
                     if let Some(name) = &fn_ast.name {
-                        if let Some((_, existing)) =
-                            funcs.iter_mut().find(|(n, _)| n.as_ref() == name.as_str())
-                        {
-                            *existing = Arc::clone(fn_ast);
-                        } else {
-                            funcs.push((JsString::from(name.as_str()), Arc::clone(fn_ast)));
-                        }
+                        // A repeat replaces the body at the first declaration's position.
+                        funcs.insert(name, fn_ast);
                     }
                 } else if !ast.strict {
                     // Sloppy-mode block-level function declarations follow Annex B.3.3.
@@ -548,7 +543,7 @@ fn collect_hoist_plan(ast: &FunctionAst) -> Option<CallHoistPlan> {
             }
             JsStmt::ForInOf(f) => {
                 if f.var_kind == Some(VarKind::Var) {
-                    pat_visit(&f.pattern, &mut vars);
+                    f.pattern.visit_names(&mut |name| { vars.insert(name, ()); });
                 }
                 stack.push((&f.body, false));
             }
@@ -577,23 +572,16 @@ fn collect_hoist_plan(ast: &FunctionAst) -> Option<CallHoistPlan> {
             _ => {}
         }
     }
-    if !lexicals.is_empty() || !funcs.is_empty() {
-        vars.retain(|v| {
-            !lexicals.contains(v) && !funcs.iter().any(|(fn_name, _)| fn_name == v)
-        });
-    }
     Some(CallHoistPlan {
-        lexicals,
-        vars,
-        funcs,
+        lexicals: lexicals.keys().copied().map(JsString::from).collect(),
+        vars: vars.keys().copied()
+            .filter(|name| !lexicals.contains_key(name) && !funcs.contains_key(name))
+            .map(JsString::from)
+            .collect(),
+        funcs: funcs.iter()
+            .map(|(&name, &func)| (JsString::from(name), Arc::clone(func)))
+            .collect(),
     })
-}
-fn pat_visit(pat: &BindingPattern, out: &mut Vec<JsString>) {
-    pat.visit_names(&mut |n: &str| {
-        if !out.iter().any(|x| x.as_ref() == n) {
-            out.push(JsString::from(n));
-        }
-    });
 }
 
 /// Maximum retained `JsRuntime::console` entries before oldest messages are pruned.
