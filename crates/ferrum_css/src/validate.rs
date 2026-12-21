@@ -1130,45 +1130,41 @@ fn validate_track_list(val: &str, allow_repeat: bool) -> bool {
     has_track
 }
 
-fn validate_subgrid_line_names(rest: &str, allow_repeat: bool) -> bool {
-    let trimmed = rest.trim();
-    if trimmed.is_empty() {
-        return allow_repeat;
-    }
-    let Some(toks) = split_track_tokens(trimmed) else {
-        return false;
-    };
-    if toks.is_empty() {
-        return allow_repeat;
-    }
-    for tok in toks {
-        if tok.starts_with('[') {
-            if !is_valid_line_names(tok) {
-                return false;
-            }
-            continue;
+/// Parse the same local line list for @supports and track construction.
+/// Fixed name repeats are bounded by the grid's track limit and a separate
+/// byte budget. Auto-fill needs the resolved parent span and is not exposed.
+pub(crate) fn subgrid_line_names(rest: &str) -> Option<Vec<Vec<String>>> {
+    let mut names = Vec::new();
+    let mut remaining = 64 * 1024usize;
+    for tok in split_track_tokens(rest)? {
+        let (count, pattern) = if tok.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("repeat(")) {
+            let (count, items) = tok[7..].strip_suffix(')')?.split_once(',')?;
+            let count = usize::try_from(is_valid_integer(count.trim())?).ok()?;
+            (count, split_track_tokens(items)?)
+        } else {
+            (1, vec![tok])
+        };
+        if count == 0 || pattern.is_empty() || count > (1025 - names.len()) / pattern.len() {
+            return None;
         }
-        if allow_repeat {
-            let lower = tok.to_ascii_lowercase();
-            if lower.starts_with("repeat(") && tok.ends_with(')') {
-                let inner = &tok[7..tok.len() - 1];
-                let parts = crate::values::split_top_level_commas(inner);
-                if parts.len() != 2 {
-                    return false;
-                }
-                let c = parts[0].trim();
-                let count_ok = c.eq_ignore_ascii_case("auto-fill")
-                    || is_valid_integer(c).is_some_and(|n| n > 0)
-                    || is_unitless_math_fn(c);
-                if !count_ok || !validate_subgrid_line_names(parts[1].trim(), false) {
-                    return false;
-                }
-                continue;
+        let mut group = Vec::new();
+        for token in pattern {
+            if !is_valid_line_names(token) { return None; }
+            let mut line = Vec::new();
+            for raw in token[1..token.len()-1].split_ascii_whitespace() {
+                let id = crate::values::unescape_css_ident(raw);
+                if id.len() > 256 || line.len() >= 64 { return None; }
+                remaining = remaining.checked_sub(count.checked_mul(id.len() + 24)?)?;
+                line.push(id);
             }
+            group.push(line);
         }
-        return false;
+        for _ in 1..count {
+            names.extend_from_slice(&group);
+        }
+        names.extend(group);
     }
-    true
+    Some(names)
 }
 
 fn validate_grid_template_areas(val: &str) -> bool {
@@ -1820,7 +1816,7 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
                     .is_some_and(|r| r.starts_with('[') || r.starts_with(|c: char| c.is_ascii_whitespace()))
             {
                 let rest = &val["subgrid".len()..];
-                validate_subgrid_line_names(rest, true).then(|| val.to_owned())
+                subgrid_line_names(rest).map(|_| val.to_owned())
             } else if validate_track_list(val, true) {
                 Some(val.to_owned())
             } else {
@@ -2701,6 +2697,12 @@ mod tests {
         assert!(validate_property_value("grid-template-columns", "repeat(max(1, 2), 1fr)").is_some());
         assert!(validate_property_value("grid-template-columns", "subgrid[a]").is_some());
         assert!(validate_property_value("grid-template-columns", "subgrid [a] [b]").is_some());
+        assert!(eval_supports_declaration("grid-template-columns", "subgrid repeat(2,[x]) [y]"));
+        for unsupported in ["subgrid repeat(0,[a])", "subgrid repeat(auto-fill,[x])",
+            "subgrid repeat(99999999,[x])", "subgrid repeat(2,[x],)", "subgrid repeat(2,10px)"]
+        {
+            assert!(!eval_supports_declaration("grid-template-columns", unsupported));
+        }
         assert!(validate_property_value("grid-template-columns", "[a][b] 1fr").is_none());
         assert!(validate_property_value("grid-template-columns", "subgrid 100px").is_none());
 

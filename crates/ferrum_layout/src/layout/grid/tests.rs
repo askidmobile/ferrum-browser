@@ -66,6 +66,19 @@ fn subgrid_uses_only_its_span_and_preserves_gutters_and_insets() {
 }
 
 #[test]
+fn subgrid_fixed_name_repeats_work_and_unsupported_patterns_keep_the_fallback() {
+    check(r#"<main style="width:300px;grid-template-columns:80px 220px">
+        <div style="display:grid;grid-column:1 / 3;grid-template-columns:subgrid repeat(2,[line]) [tail]">
+          <div id=a style="grid-column:2 line / tail;height:20px"></div>
+        </div>
+        <div style="display:grid;grid-column:1 / 3;grid-template-columns:100px 200px;
+                    grid-template-columns:subgrid repeat(auto-fill,[line])">
+          <div id=b style="height:20px"></div><div id=c style="height:20px"></div>
+        </div></main>"#,
+        &[("a", 80, 0, 220, 20), ("b", 0, 20, 100, 20), ("c", 100, 20, 200, 20)]);
+}
+
+#[test]
 fn subgrid_line_aliases_resolve_locally_and_standalone_axes_fall_back_to_auto() {
     check(r#"<main style="width:300px;grid-template-columns:80px 220px">
         <div style="display:grid;grid-column:1 / 3;grid-template-columns:subgrid [left] [right] [end]">
