@@ -551,8 +551,15 @@ pub(super) fn check_vorbis_seek(track: Arc<Track>, src: &mut dyn Bytes, pcm: &[V
         .unwrap().pts.max(0);
     let length = track.duration - first;
     let positions = [first + length / 2, first, first + length * 9 / 10];
+    check_vorbis_points(track, src, pcm, &positions);
+}
+
+#[cfg(test)]
+pub(super) fn check_vorbis_points(
+    track: Arc<Track>, src: &mut dyn Bytes, pcm: &[Vec<f32>], positions: &[i64],
+) {
     let mut stream = Stream::open(track).unwrap();
-    for target in positions {
+    for &target in positions {
         stream.seek(target).unwrap();
         loop {
             let Some(sample) = stream.next_into(src, true, &mut Vec::new()).unwrap() else {

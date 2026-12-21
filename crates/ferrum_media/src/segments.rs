@@ -119,8 +119,15 @@ fn track_ranges(track: &Track) -> Ranges {
     ranges.sort_unstable();
     let mut out: Ranges = Vec::new();
     for (a, b) in ranges {
+        // Vorbis packet boundaries come from an exact sample clock. A
+        // small gap can be an explicitly removed block, not rounding.
+        let tolerance = if track.initial.vorbis.is_some() {
+            0
+        } else {
+            (b - a).saturating_mul(2).clamp(50_000, 120_000)
+        };
         if let Some(last) = out.last_mut()
-            && a <= last.1 + (b - a).saturating_mul(2).clamp(50_000, 120_000)
+            && a <= last.1 + tolerance
         {
             last.1 = last.1.max(b);
         } else {
@@ -166,7 +173,7 @@ struct Storage {
     bytes: BTreeMap<u64, Arc<[u8]>>,
     movie: Movie,
     // A WebM packet can arrive in an earlier append than its overlap partner.
-    // Keep its original unit charged to the buffer until the pair is complete.
+    // Keep its compressed bytes charged to the buffer until the pair is complete.
     vorbis_primer: Option<Frame>,
 }
 impl Storage {
@@ -181,10 +188,17 @@ impl Storage {
     }
     fn trim(&mut self) {
         let mut keep = std::collections::HashSet::new();
-        if let Some(primer) = &self.vorbis_primer
-            && let Some((&base, _)) = self.bytes.range(..=primer.offset).next_back()
-        {
-            keep.insert(base);
+        let mut primers = BTreeMap::new();
+        let mut mark_primer = |f: &Frame| {
+            if let Some((&base, _)) = self.bytes.range(..=f.offset).next_back() {
+                let end = f.offset + u64::from(f.size);
+                let range = primers.entry(base).or_insert(f.offset..end);
+                range.start = range.start.min(f.offset);
+                range.end = range.end.max(end);
+            }
+        };
+        if let Some(primer) = &self.vorbis_primer {
+            mark_primer(primer);
         }
         self.movie.duration = 0;
         for t in &mut self.movie.tracks {
@@ -192,12 +206,31 @@ impl Storage {
             self.movie.duration = self.movie.duration.max(t.duration);
             let mut span = 0..0;
             for f in &t.frames {
+                if t.initial.vorbis.is_some() && f.duration == 0 {
+                    mark_primer(f);
+                    continue;
+                }
                 if !span.contains(&f.offset)
                     && let Some((&base, bytes)) = self.bytes.range(..=f.offset).next_back()
                 {
                     span = base..base + bytes.len() as u64;
                     keep.insert(base);
                 }
+            }
+        }
+        // A single overlap packet must not pin an entire evicted cluster.
+        // Preserve the original virtual offsets and older immutable views.
+        for (base, span) in primers {
+            if keep.contains(&base) {
+                continue;
+            }
+            let data = &self.bytes[&base];
+            let bounds = (span.start - base) as usize..(span.end - base) as usize;
+            if bounds.len() < data.len() && let Some(bytes) = data.get(bounds) {
+                self.bytes.insert(span.start, Arc::from(bytes));
+                keep.insert(span.start);
+            } else {
+                keep.insert(base);
             }
         }
         self.bytes.retain(|start, _| keep.contains(start));
@@ -224,11 +257,28 @@ fn next_revision() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
-fn remove_frames(t: &mut Track, start: i64, end: i64, dependencies: bool) {
+fn remove_frames(t: &mut Track, start: i64, end: i64, dependencies: bool) -> bool {
     let video = t.is_video();
+    let in_cut = |f: &Frame| (start == 0 || start <= f.pts) && f.pts < end;
+    let mut changed = false;
+    if t.initial.vorbis.is_some() {
+        // Overlap-add needs exactly the preceding packet. A zero-duration
+        // primer moves together with its dependent block on subsequent cuts.
+        for i in 1..t.frames.len() {
+            let (before, after) = t.frames.split_at_mut(i);
+            let prev = &mut before[i - 1];
+            let next = &after[0];
+            if prev.duration != 0 && next.duration != 0 && in_cut(prev) && !in_cut(next) {
+                prev.duration = 0;
+                prev.pts = next.pts;
+                changed = true;
+            }
+        }
+    }
+    let before = t.frames.len();
     let mut key_required = false;
     t.frames.retain(|f| {
-        if (start == 0 || start <= f.pts) && f.pts < end {
+        if in_cut(f) {
             key_required = dependencies && video;
             false
         } else {
@@ -238,6 +288,7 @@ fn remove_frames(t: &mut Track, start: i64, end: i64, dependencies: bool) {
             !key_required
         }
     });
+    changed || before != t.frames.len()
 }
 
 /// A retry may cover a GOP the decoder is currently reading. Preserve its
@@ -272,6 +323,28 @@ fn identical_samples(
             && a.size == b.size
             && a.key == b.key
     }) && packets.get(&origin).is_some_and(|old| old.as_ref() == data)
+}
+
+/// A refill can supply the original predecessor as an audible packet.
+/// Drop the saved copy only when the compressed bytes actually match.
+fn replaces_primer(
+    saved: &Frame,
+    last: &Frame,
+    packets: &BTreeMap<u64, Arc<[u8]>>,
+    base: u64,
+    data: &[u8],
+) -> bool {
+    if saved.duration != 0 || saved.pts != last.end() || saved.size != last.size {
+        return false;
+    }
+    let Some((&origin, old)) = packets.range(..=saved.offset).next_back() else {
+        return false;
+    };
+    let Some(at) = last.offset.checked_sub(base) else { return false; };
+    let begin = (saved.offset - origin) as usize;
+    let len = saved.size as usize;
+    old.get(begin..begin + len)
+        .is_some_and(|bytes| data.get(at as usize..at as usize + len) == Some(bytes))
 }
 
 impl Buffer {
@@ -382,9 +455,7 @@ impl Buffer {
     pub fn remove(&mut self, start: i64, end: i64) {
         let mut removed = false;
         for t in &mut self.storage.movie.tracks {
-            let before = t.frames.len();
-            remove_frames(t, start, end, true);
-            removed |= before != t.frames.len();
+            removed |= remove_frames(t, start, end, true);
         }
         if removed {
             self.storage.trim();
@@ -460,8 +531,8 @@ impl Buffer {
                 }
             }
         } else {
-            // Audio-only: cut at the first frame of each later segment so a
-            // whole `Arc<[u8]>` unit is released by every step.
+            // Audio-only: cut at segment boundaries. Vorbis can retain a
+            // single compressed primer from the last removed segment.
             let mut cuts: Vec<i64> = Vec::new();
             for track in &self.storage.movie.tracks {
                 let segment = |offset: u64| {
@@ -592,7 +663,8 @@ impl Buffer {
                 // At a positive append-window start it is discarded by MSE
                 // but still needed to overlap with the next Vorbis block.
                 let before_window = |f: &Frame| {
-                    f.pts < self.window.0 && (self.window.0 != 0 || f.end() <= 0 || video)
+                    (vorbis && f.duration == 0)
+                        || f.pts < self.window.0 && (self.window.0 != 0 || f.end() <= 0 || video)
                 };
                 if vorbis
                     && let Some(prev) = frames.iter().take_while(|f| before_window(f)).last()
@@ -643,7 +715,8 @@ impl Buffer {
                     (result.movie.tracks.last_mut().unwrap(), 0)
                 };
                 let mut lo = frames.iter().map(|f| f.pts).min().unwrap();
-                let mut i = if lo >= t.duration - 2000 {
+                let overlap_limit = if vorbis { t.duration } else { t.duration - 2000 };
+                let mut i = if lo >= overlap_limit {
                     t.frames.len()
                 } else {
                     t.frames
@@ -651,6 +724,24 @@ impl Buffer {
                         .position(|f| f.pts >= lo)
                         .unwrap_or(t.frames.len())
                 };
+                if vorbis && frames[0].duration != 0
+                    && (i == 0 || t.frames[i - 1].end() < lo)
+                {
+                    if let Some(primer) = t.frames.get(i).filter(|f| f.duration == 0 && f.pts == lo) {
+                        frames.insert(0, primer.clone());
+                    } else if frames.len() == 1 {
+                        // remove() may have emptied the entire track between
+                        // appends. Without a predecessor this packet cannot
+                        // produce samples, but it can prime the next one.
+                        result.vorbis_primer = frames.pop();
+                        retained = true;
+                        continue;
+                    } else {
+                        lo = frames[1].pts;
+                        frames[0].pts = lo;
+                        frames[0].duration = 0;
+                    }
+                }
                 if video
                     && !frames[0].key
                     && (i == 0
@@ -668,7 +759,7 @@ impl Buffer {
                     f.description = description;
                 }
                 let hi = frames.iter().map(Frame::end).max().unwrap();
-                if lo < t.duration - 2000 {
+                if lo < overlap_limit {
                     if identical_samples(&t.frames[i..], &frames, &result.bytes, base, &unit.bytes) {
                         continue;
                     }
@@ -682,6 +773,13 @@ impl Buffer {
                         .unwrap_or(t.frames.len());
                 } else {
                     i = t.frames.len();
+                }
+                if vorbis
+                    && let (Some(saved), Some(last)) = (t.frames.get(i), frames.last())
+                    && replaces_primer(saved, last, &result.bytes, base, &unit.bytes)
+                {
+                    t.frames.remove(i);
+                    count -= 1;
                 }
                 count += frames.len();
                 if count > MAX_ENTRIES {

@@ -263,6 +263,170 @@ fn wpt_vorbis_codec_delay_preserves_overlap_and_sample_timing() {
     assert!(segments::Buffer::new(&kind).unwrap().append(&bad).is_err());
 }
 
+fn check_cut(b: &crate::segments::Buffer, pcm: &[Vec<f32>], ranges: &[(i64, i64)]) {
+    let feed = crate::segments::Feed::default();
+    assert_eq!(b.ranges(), ranges);
+    feed.publish(&[b], None, true).unwrap();
+    assert_eq!(feed.buffered(), ranges);
+    let mut view = feed.observe(&mut 0).unwrap();
+    let track = &view.movie().tracks[0];
+    let targets: Vec<_> = track
+        .frames
+        .iter()
+        .filter(|f| f.duration > 0)
+        .map(|f| f.pts)
+        .collect();
+    assert_eq!(track.frames.len() - targets.len(), ranges.len());
+    for &(start, _) in ranges {
+        assert!(targets.contains(&start));
+    }
+    for pair in track.frames.windows(2) {
+        if pair[0].duration == 0 {
+            assert_eq!(pair[0].pts, pair[1].pts);
+            assert!(pair[1].duration > 0);
+        }
+    }
+    crate::playback::check_vorbis_points(Arc::new(track.clone()), &mut view, pcm, &targets);
+}
+
+#[test]
+#[ignore = "WPT media-source/webm/test-a-128k-44100Hz-1ch.webm"]
+fn wpt_vorbis_remove_restores_overlap_without_advertising_a_hole() {
+    use crate::{MediaType, Movie, segments};
+    let (mut bytes, _) = delayed_webm(0, 0);
+    let pcm = Movie::decode_audio_data(&mut bytes, 44100., 44100, || false).unwrap();
+    let kind = MediaType::parse("audio/webm; codecs=vorbis").unwrap();
+    let mut b = segments::Buffer::new(&kind).unwrap();
+    b.append(&bytes).unwrap();
+    let end = b.duration();
+    let before = b.bytes();
+    check_cut(&b, &pcm, &[(0, end)]);
+    b.remove(0, 15963);
+    check_cut(&b, &pcm, &[(15963, end)]);
+    let retained = b.bytes();
+    assert!(retained < before);
+    b.remove(0, 15963);
+    assert_eq!(b.bytes(), retained);
+    check_cut(&b, &pcm, &[(15963, end)]);
+    b.remove(0, 39183);
+    check_cut(&b, &pcm, &[(39183, end)]);
+    assert!(b.bytes() < retained);
+    b.remove(0, end);
+    assert_eq!(b.bytes(), 0);
+    for _ in 0..3 {
+        b.append(&bytes).unwrap();
+        check_cut(&b, &pcm, &[(0, end)]);
+        assert!(b.bytes() <= before);
+        // This cut removes exactly one playable packet. Its storage slot
+        // can survive in place as a primer, so the frame count need not change.
+        b.remove(2902, 15963);
+        check_cut(&b, &pcm, &[(0, 2902), (15963, end)]);
+        b.remove(0, 15963);
+        check_cut(&b, &pcm, &[(15963, end)]);
+    }
+    b.remove(0, end);
+    assert_eq!(b.bytes(), 0);
+}
+
+#[test]
+#[ignore = "WPT media-source/webm/test-a-128k-44100Hz-1ch.webm"]
+fn wpt_vorbis_eviction_releases_the_old_unit_but_keeps_one_packet() {
+    use crate::{MediaType, Movie, segments};
+    let (mut bytes, ends) = delayed_webm(0, 0);
+    let pcm = Movie::decode_audio_data(&mut bytes, 44100., 44100, || false).unwrap();
+    let movie = Movie::open(&mut bytes).unwrap();
+    let primer_size = movie.tracks[0].frames[2].size as usize;
+    let blocks = ends[0] + 5;
+    let mut two = bytes[..ends[0]].to_vec();
+    let mut last_size = 0;
+    for data in [&bytes[blocks..ends[3]], &bytes[ends[3]..]] {
+        let mut payload = vec![0xe7, 0x81, 0];
+        if data[0] == 0xe7 {
+            payload.clear();
+        }
+        payload.extend_from_slice(data);
+        two.extend_from_slice(&[0x1f, 0x43, 0xb6, 0x75]);
+        two.extend_from_slice(&(0x4000 | payload.len() as u16).to_be_bytes());
+        two.extend_from_slice(&payload);
+        last_size = payload.len();
+    }
+    let mut b =
+        segments::Buffer::new(&MediaType::parse("audio/webm; codecs=vorbis").unwrap()).unwrap();
+    b.append(&two).unwrap();
+    let end = b.duration();
+    let before = b.bytes();
+    let time = segments::EVICTION_SAFETY_MARGIN_US + 15963;
+    assert_eq!(b.evict_played(time - 1, 1, before), 0);
+    check_cut(&b, &pcm, &[(0, end)]);
+    assert_eq!(
+        b.evict_played(time, 1, before),
+        before - last_size - primer_size
+    );
+    assert_eq!(b.bytes(), last_size + primer_size);
+    check_cut(&b, &pcm, &[(15963, end)]);
+    assert_eq!(b.evict_played(time, 1, b.bytes()), 0);
+    check_cut(&b, &pcm, &[(15963, end)]);
+    b.remove(0, end);
+    assert_eq!(b.bytes(), 0);
+}
+
+#[test]
+#[ignore = "WPT media-source/webm/test-vp8-vorbis-webvtt.webm"]
+fn wpt_vorbis_eviction_tracks_the_remaining_video_keyframe() {
+    use crate::{Movie, segments, tests::asset, tests::buffer};
+    let mut data = asset("test-vp8-vorbis-webvtt.webm");
+    let pcm = Movie::decode_audio_data(&mut data, 44100., 600_000, || false).unwrap();
+    let mut b = buffer(&data, "video/webm; codecs=vp8,vorbis");
+    let before = b.bytes();
+    let at = 4_250_000;
+    let freed = b.evict_played(segments::EVICTION_SAFETY_MARGIN_US + at, 1, before);
+    assert!(freed > 0);
+    assert_eq!(b.bytes() + freed, before);
+    let feed = segments::Feed::default();
+    feed.publish(&[&b], None, false).unwrap();
+    let mut view = feed.observe(&mut 0).unwrap();
+    let video = view.movie().tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(video.frames[0].pts, at);
+    assert!(video.frames[0].key);
+    let audio = view.movie().tracks.iter().find(|t| !t.is_video()).unwrap();
+    let first = audio.frames[1].pts;
+    assert_eq!(audio.frames[0].duration, 0);
+    assert_eq!(audio.frames[0].pts, first);
+    assert!(first >= at);
+    assert_eq!(feed.buffered()[0].0, first);
+    crate::playback::check_vorbis_points(Arc::new(audio.clone()), &mut view, &pcm, &[first]);
+}
+
+#[test]
+#[ignore = "WPT media-source/webm/test-a-128k-44100Hz-1ch.webm"]
+fn wpt_vorbis_refill_and_continuation_after_removing_every_packet() {
+    use crate::{MediaType, Movie, segments};
+    let (mut bytes, ends) = delayed_webm(0, 0);
+    let pcm = Movie::decode_audio_data(&mut bytes, 44100., 44100, || false).unwrap();
+    let kind = MediaType::parse("audio/webm; codecs=vorbis").unwrap();
+    let mut b = segments::Buffer::new(&kind).unwrap();
+    b.append(&bytes).unwrap();
+    let end = b.duration();
+    let before = b.bytes();
+    for cut in [0, 2902, 0] {
+        b.remove(cut, 15963);
+        b.append(&bytes[..ends[3]]).unwrap();
+        check_cut(&b, &pcm, &[(0, end)]);
+        assert_eq!(b.bytes(), before);
+    }
+
+    // A continuation arriving after an emptying remove has no overlap
+    // partner. Its first packet is decode-only until the next one arrives.
+    b.remove(0, end);
+    assert_eq!(b.bytes(), 0);
+    b.append(&bytes[ends[3]..ends[4]]).unwrap();
+    assert!(b.ranges().is_empty());
+    b.append(&bytes[ends[4]..]).unwrap();
+    check_cut(&b, &pcm, &[(39183, end)]);
+    b.remove(0, end);
+    assert_eq!(b.bytes(), 0);
+}
+
 #[test]
 #[ignore = "WPT media-source/webm Vorbis samples"]
 fn wpt_webm_vorbis_pcm_seek_and_incremental_boundaries() {
