@@ -101,6 +101,9 @@ struct Frame {
     seq: u64,
     base_seq: u64,
     partial_only: bool,
+    // Device-pixel offset of the committed video hole in an intermediate
+    // compositor frame. The decoder keeps delivering the original geometry.
+    video_shift_y: i32,
     scroll_shift: Option<ferrum_platform::GpuScrollShift>,
     dirty_spans: Vec<(u32, u32)>,
     dirty_y0: u32,
@@ -115,6 +118,7 @@ impl Frame {
             seq,
             base_seq: 0,
             partial_only: false,
+            video_shift_y: 0,
             scroll_shift: None,
             dirty_spans: vec![(0, h)],
             dirty_y0: 0,
@@ -138,6 +142,7 @@ impl Frame {
             seq,
             base_seq: 0,
             partial_only: false,
+            video_shift_y: 0,
             scroll_shift: None,
             dirty_spans: if dy1 > dy0 { vec![(dy0, dy1)] } else { Vec::new() },
             dirty_y0: dy0,
@@ -168,6 +173,7 @@ impl Frame {
             seq,
             base_seq,
             partial_only: false,
+            video_shift_y: 0,
             scroll_shift,
             dirty_spans,
             dirty_y0: dy0,
@@ -195,6 +201,7 @@ impl Frame {
             seq,
             base_seq,
             partial_only,
+            video_shift_y: 0,
             scroll_shift,
             dirty_spans,
             dirty_y0: dirty_y0.min(h),
@@ -506,8 +513,8 @@ impl PresentedVideo {
         (current > previous.saturating_add(1)).then_some((previous, current))
     }
 
-    fn as_gpu_overlay(&self, vp: Rect) -> Option<ferrum_platform::GpuVideoOverlay<'_>> {
-        let mut overlay = self.layer.as_gpu_overlay(vp)?;
+    fn as_gpu_overlay(&self, vp: Rect, shift_y: i32) -> Option<ferrum_platform::GpuVideoOverlay<'_>> {
+        let mut overlay = self.layer.as_gpu_overlay(vp, shift_y)?;
         overlay.serial = self.display_serial();
         Some(overlay)
     }
@@ -536,17 +543,18 @@ impl VideoLayer {
     /// Translates viewport-local video coordinates into window coordinates and
     /// strictly intersects `clip_rect` with `vp` so a renderer can never paint
     /// video pixels over trusted browser chrome.
-    fn as_gpu_overlay(&self, vp: Rect) -> Option<ferrum_platform::GpuVideoOverlay<'_>> {
+    fn as_gpu_overlay(&self, vp: Rect, shift_y: i32) -> Option<ferrum_platform::GpuVideoOverlay<'_>> {
+        let top = vp.y + self.clip_rect.y + shift_y as f32;
         let clip_x0 = (vp.x + self.clip_rect.x).max(vp.x);
-        let clip_y0 = (vp.y + self.clip_rect.y).max(vp.y);
+        let clip_y0 = top.max(vp.y);
         let clip_x1 = (vp.x + self.clip_rect.x + self.clip_rect.width).min(vp.x + vp.width);
-        let clip_y1 = (vp.y + self.clip_rect.y + self.clip_rect.height).min(vp.y + vp.height);
+        let clip_y1 = (top + self.clip_rect.height).min(vp.y + vp.height);
         if clip_x1 <= clip_x0 + 0.5 || clip_y1 <= clip_y0 + 0.5 {
             return None;
         }
         let dst_rect = ferrum_platform::VideoRect {
             x: vp.x + self.dst_rect.x,
-            y: vp.y + self.dst_rect.y,
+            y: vp.y + self.dst_rect.y + shift_y as f32,
             width: self.dst_rect.width,
             height: self.dst_rect.height,
         };
@@ -947,6 +955,7 @@ pub(super) struct Client {
     pending_deltas: VecDeque<Frame>,
     committed_seq: Option<u64>,
     video: Option<PresentedVideo>,
+    video_shift_y: i32,
     video_dirty: bool,
     pending_dirty_rows: Option<(u32, u32)>,
     pointer: Option<Cursor>,
@@ -2128,6 +2137,7 @@ impl Client {
             tab.needs_repaint = true;
         }
         if let Some(frame) = out.frame {
+            self.video_shift_y = frame.video_shift_y;
             let frame_seq = frame.seq;
             let new_dirty = if frame.scroll_shift.is_some() {
                 (0, frame.h)
@@ -2481,6 +2491,9 @@ impl Renderer {
         page.store.flush_local_storage();
     }
     fn render(&mut self, work: Work) {
+        self.render_with_scroll(work, |_| {});
+    }
+    fn render_with_scroll(&mut self, work: Work, finish_scroll: impl FnOnce(&mut Tab)) {
         let Work {
             view,
             input,
@@ -2493,6 +2506,7 @@ impl Renderer {
             self.tab.retained_scroll_bufs.clear();
             self.tab.needs_repaint = true;
         }
+        let wheel_input = input.iter().any(|ev| matches!(ev, Input::Wheel(..)));
         let mut has_scroll_input = input
             .iter()
             .any(|ev| matches!(ev, Input::Wheel(..) | Input::Scroll(..)));
@@ -2654,7 +2668,15 @@ impl Renderer {
             && self.last_scroll_service.is_some_and(|last| {
                 now.duration_since(last) < Duration::from_millis(48)
             });
-        let tick_action = if present_scroll {
+        // Present an accepted wheel step before running passive wheel, scroll
+        // and image callbacks. Immediately schedule their normal turn so the
+        // motion thread can continue during JS. The 48 ms service limit above
+        // also applies to a continuous stream of new impulses.
+        let commit_wheel = present_scroll && wheel_input && tab.has_active_smooth_scroll();
+        let tick_action = if commit_wheel {
+            tab.deferred_tick_work = true;
+            TabAction::None
+        } else if present_scroll {
             tab.tick_input_frame(&mut self.store, true)
         } else if scroll_gesture || (resized && !has_non_scroll_task && tab.layout.is_some()) {
             let action = tab.tick_input(&mut self.store);
@@ -2673,6 +2695,7 @@ impl Renderer {
         if version != self.pipe.interrupt.version() {
             return;
         }
+        finish_scroll(tab);
         let skip_paint_for_urgent_scroll =
             !has_scroll_input && self.pipe.interrupt.is_yield_requested();
         if self.sticky_media_activated
@@ -2965,6 +2988,7 @@ impl Renderer {
             }
             self.last = Some(view);
             self.icon = icon;
+            state.tick |= commit_wheel;
             let out = &mut state.output;
             out.ack = serial;
             if old.0 != tab.nav_generation {
@@ -3162,6 +3186,7 @@ impl Tab {
             frame: None,
             pending_deltas: VecDeque::new(),
             committed_seq: None,
+            video_shift_y: 0,
             video: None,
             video_dirty: false,
             pending_dirty_rows: None,
@@ -3217,11 +3242,8 @@ impl Tab {
         &self,
         vp: Rect,
     ) -> Option<ferrum_platform::GpuVideoOverlay<'_>> {
-        self.worker
-            .as_ref()?
-            .video
-            .as_ref()?
-            .as_gpu_overlay(vp)
+        let worker = self.worker.as_ref()?;
+        worker.video.as_ref()?.as_gpu_overlay(vp, worker.video_shift_y)
     }
 
     /// Piggyback only detected losses on a normal renderer turn. No IPC or
@@ -3834,7 +3856,7 @@ mod frame_present_tests {
     #[test]
     fn gpu_texture_identity_is_stable_per_picture_and_distinct_across_renderers() {
         let vp = Rect { x: 0., y: 32., width: 640., height: 360. };
-        let serial = |v: &PresentedVideo| v.as_gpu_overlay(vp).unwrap().serial;
+        let serial = |v: &PresentedVideo| v.as_gpu_overlay(vp, 0).unwrap().serial;
         let local = 1u64 << 40;
         let mut a = PresentedVideo::receive(video_layer(local | 1), None);
         let b = PresentedVideo::receive(video_layer(local | 1), None);
@@ -3964,6 +3986,22 @@ mod frame_present_tests {
     }
 
     #[test]
+    fn video_scroll_preview_translates_clip_and_keeps_texture_identity() {
+        let vp = Rect { x: 10., y: 90., width: 640., height: 360. };
+        let mut layer = video_layer(17);
+        layer.dst_rect = Rect { x: 20., y: 25., width: 320., height: 180. };
+        layer.clip_rect = layer.dst_rect;
+        let initial = layer.as_gpu_overlay(vp, 0).unwrap();
+        let moved = layer.as_gpu_overlay(vp, -55).unwrap();
+        assert_eq!(moved.serial, initial.serial);
+        assert_eq!(moved.dst_rect.y, initial.dst_rect.y - 55.);
+        assert_eq!(moved.clip_rect.y, vp.y);
+        assert_eq!(moved.clip_rect.height, 150.);
+        assert!(layer.as_gpu_overlay(vp, -240).is_none());
+        assert_eq!(layer.as_gpu_overlay(vp, 0).unwrap().dst_rect.y, initial.dst_rect.y);
+    }
+
+    #[test]
     fn video_overlay_clip_cannot_escape_webpage_viewport() {
         let layer = video_layer(7);
         let vp = Rect {
@@ -3972,7 +4010,7 @@ mod frame_present_tests {
             width: 400.0,
             height: 300.0,
         };
-        let gpu = layer.as_gpu_overlay(vp).expect("visible overlap");
+        let gpu = layer.as_gpu_overlay(vp, 0).expect("visible overlap");
         assert!(gpu.clip_rect.x >= vp.x);
         assert!(gpu.clip_rect.y >= vp.y);
         assert!(gpu.clip_rect.x + gpu.clip_rect.width <= vp.x + vp.width + 0.01);
@@ -4136,6 +4174,7 @@ mod frame_present_tests {
                 seq,
                 base_seq,
                 partial_only: true,
+                video_shift_y: 0,
                 scroll_shift,
                 dirty_spans: spans.to_vec(),
                 dirty_y0: dy0.min(dy1),

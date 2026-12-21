@@ -8,6 +8,9 @@ use ferrum_image::ImageResource;
 use ferrum_render::FontSystem;
 use std::collections::HashMap;
 
+mod incremental;
+pub use incremental::TextLayoutCache;
+
 pub struct LayoutContext<'a> {
     pub doc: &'a Document,
     pub styles: &'a HashMap<NodeId, ComputedStyle>,
@@ -130,6 +133,7 @@ fn first_letter_end_offset(s: &str) -> Option<usize> {
 }
 
 struct LayoutSession<'a, 'b> {
+    text_cache: Option<&'a mut TextLayoutCache>,
     ctx: &'a mut LayoutContext<'b>,
     intrinsic_cache: HashMap<NodeId, f32>,
     inline_spaces: HashMap<NodeId, (f32,f32)>,
@@ -374,7 +378,11 @@ pub fn viewport_overflow_element(doc:&Document,styles:&HashMap<NodeId,ComputedSt
         Some(body)
     }else{Some(html)}
 }
-pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
+pub fn build_layout_tree(ctx: LayoutContext<'_>) -> LayoutTree {
+    build_with_cache(ctx, None)
+}
+
+fn build_with_cache(mut ctx: LayoutContext<'_>, text_cache: Option<&mut TextLayoutCache>) -> LayoutTree {
     let vw = ctx.viewport_w.max(100.0);
     let vh = ctx.viewport_h.max(100.0);
 
@@ -400,6 +408,7 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
     let (list_ordinals, pseudo_list_ordinals) =
         collect_list_item_ordinals(ctx.doc, ctx.styles, root_dom);
     let mut session = LayoutSession {
+        text_cache,
         viewport_overflow,
         ctx: &mut ctx,
         intrinsic_cache: HashMap::with_capacity(256),
@@ -5202,7 +5211,7 @@ fn layout_block_and_inline_children(
         let before_children = ln.children.len();
         let prev_consumed = ctx.consumed_first_line;
         ctx.consumed_first_line = false;
-        let used_h = layout_inline_flow_items_ex(
+        let used_h = incremental::layout_batch(
             ctx,
             ln,
             &items,

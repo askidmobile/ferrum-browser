@@ -33,6 +33,7 @@ fn main() {
     run!(form_redirect_and_history_use_separate_processes_and_preserve_document_state);
     run!(window_and_second_tab_progress_while_first_script_is_running);
     run!(css_loader_keeps_moving_during_a_blocking_page_callback);
+    run!(wheel_progresses_during_passive_script_and_returns_to_document);
     run!(navigation_interrupts_a_script_and_prevents_old_status_or_pixels);
     run!(frames_pixels_input_scrolling_and_navigation_are_in_order);
     run!(trusted_fullscreen_ui_exits_and_cannot_reenter_from_a_stale_frame);
@@ -44,6 +45,56 @@ fn main() {
     run!(stop_loading_aborts_running_module_and_clears_loading_state_cleanly);
     run!(reduced_motion_ipc_and_scroll_animations_work_across_renderer);
     run!(oop_scroll_pacing_idle_wake_shm_shift_exactness_and_burst_fetch);
+}
+
+#[cfg(windows)]
+fn wheel_progresses_during_passive_script_and_returns_to_document() {
+    let (url, server) = common::server(1, |_| {
+        let rows = "<div></div><section></section>".repeat(48);
+        common::response("200 OK", "Content-Type: text/html\r\n", &format!(r#"<!doctype html>
+          <title>scroll-ready</title><style>
+          body {{margin:0}} div {{height:47px;background:#189}} section {{height:59px;background:#e81}}
+          </style>{rows}<script>
+          let calls=0;
+          window.addEventListener("wheel", () => {{
+              calls++;
+              localStorage.running="yes";
+              while (localStorage.gate !== "go") {{}}
+              document.title="released-"+calls;
+          }}, {{passive:true}});
+          </script>"#))
+    });
+    let mut d = Desktop::open(&url);
+    d.app.set_reduced_motion(ferrum_browser::storage::ReducedMotionPreference::Off);
+    d.until(|a| a.cur_tab().title == "scroll-ready" && a.cur_tab().max_scroll_y() > 1000.);
+    server.join().unwrap();
+    d.event(WindowEvent::MouseWheel {
+        delta_x: 0., delta_y: -2., x: 250., y: 310., modifiers: Modifiers::default(),
+    });
+    d.until(|a| a.storage.origin_storage.snapshot(&url).contains_key("running"));
+    let start = Instant::now();
+    let mut offsets = Vec::new();
+    let mut pixels = std::collections::HashSet::new();
+    while start.elapsed() < Duration::from_millis(600) && pixels.len() < 4 {
+        d.pump();
+        let app = &d.app;
+        let vp = app.chrome_layout.webpage_viewport;
+        let scroll = app.cur_tab().scroll_y;
+        if scroll > 0. && offsets.last().copied() != Some(scroll) {
+            let base = vp.y as usize * app.painter.width as usize + vp.x as usize + 120;
+            let sig = (0..106).fold(0u64, |a, row| a.wrapping_mul(31).wrapping_add(
+                app.painter.pixels[base + row * app.painter.width as usize] as u64));
+            pixels.insert(sig);
+            offsets.push(scroll);
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    d.app.storage.origin_storage.replace(&url, [("gate".into(), "go".into())].into());
+    assert!(pixels.len() >= 3, "no independently presented scroll: {offsets:?}");
+    assert!(offsets.windows(2).all(|pair| pair[1] > pair[0]));
+    let reached = *offsets.last().unwrap();
+    d.until(|a| a.cur_tab().title=="released-1");
+    assert!(d.app.cur_tab().scroll_y >= reached, "document rewound the compositor");
 }
 
 #[cfg(windows)]

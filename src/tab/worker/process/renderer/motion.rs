@@ -3,8 +3,9 @@
 //! The JS thread retains ownership of the timeline, events and hit testing.
 use super::*;
 use ferrum_layout::LayoutNode;
+mod scroll;
 
-const FRAME_PERIOD: Duration = Duration::from_millis(33);
+const FRAME_PERIOD: Duration = Duration::from_nanos(16_666_667);
 const RESERVED: u64 = 4096;
 const MAX_AREA: f32 = 256. * 256.;
 
@@ -19,7 +20,6 @@ struct Scene {
     zoom: f32,
     regions: Vec<Rect>,
     painter: Painter,
-    seq: u64,
 }
 
 /// Keep just the animated boxes, their descendants and ancestor clips.
@@ -217,7 +217,6 @@ impl Scene {
             zoom: z,
             regions,
             painter,
-            seq: frame.seq,
         })
     }
 
@@ -322,8 +321,14 @@ impl Scene {
     }
 }
 
+enum Content {
+    Animation(Scene),
+    Scroll(scroll::Scroll),
+}
+
 struct Job {
-    scene: Scene,
+    scene: Content,
+    seq: u64,
     version: u64,
     epoch: u64,
     view: View,
@@ -338,9 +343,29 @@ pub(super) struct MotionPump {
     sampled: Arc<AtomicBool>,
     latest: Arc<Mutex<Option<Job>>>,
     tx: Option<SyncSender<()>>,
+    scrolling: bool,
+    presented: Arc<Mutex<Option<(u64, scroll::Progress)>>>,
 }
 
 impl MotionPump {
+    pub(super) fn finish_scroll(&mut self, tab: &mut Tab, link: &Link, version: u64) {
+        if !std::mem::take(&mut self.scrolling) {
+            return;
+        }
+        self.epoch.fetch_add(1, Ordering::Release);
+        // Only adopt a sample after a successful publication. The writer
+        // serializes this handoff with the last epoch check in publish().
+        let sample = {
+            let _writer = lock(&link.writer);
+            lock(&self.presented).take()
+        };
+        if let Some((v, progress)) = sample
+            && v == version
+        {
+            progress.reconcile(tab);
+        }
+    }
+
     pub(super) fn pause(&self, link: &Link, next: Option<&mut Frame>) {
         self.epoch.fetch_add(1, Ordering::Release);
         if self.tx.is_some()
@@ -373,7 +398,13 @@ impl MotionPump {
             return;
         }
         let video = renderer.video_target.map(|(_, dest, _)| dest);
-        let Some(scene) = Scene::capture(&renderer.tab, frame, video) else {
+        let scene = if let Some(scroll) =
+            scroll::Scroll::capture(&mut renderer.tab, frame, &mut renderer.fonts, view.caret)
+        {
+            Content::Scroll(scroll)
+        } else if let Some(animation) = Scene::capture(&renderer.tab, frame, video) {
+            Content::Animation(animation)
+        } else {
             return;
         };
         if self.tx.is_none() {
@@ -382,6 +413,7 @@ impl MotionPump {
             let pipe = renderer.pipe.clone();
             let epoch = self.epoch.clone();
             let sampled = self.sampled.clone();
+            let presented = self.presented.clone();
             let latest = self.latest.clone();
             let result = thread::Builder::new()
                 .name("ferrum-motion".into())
@@ -395,22 +427,32 @@ impl MotionPump {
                             continue;
                         };
                         let mut first = true;
+                        let mut deadline = Instant::now() + FRAME_PERIOD;
                         for _ in 0..RESERVED {
-                            thread::sleep(FRAME_PERIOD);
+                            thread::sleep(deadline.saturating_duration_since(Instant::now()));
                             if !job.current(&epoch, &pipe) {
                                 break;
                             }
-                            if first && !job.scene.validate(&mut fonts) {
+                            let now = Instant::now();
+                            let advanced = match &mut job.scene {
+                                Content::Animation(scene) => {
+                                    (!first || scene.validate(&mut fonts))
+                                        && scene.advance(&mut fonts, now)
+                                }
+                                Content::Scroll(scroll) => scroll.advance(now),
+                            };
+                            if !advanced {
                                 break;
                             }
                             first = false;
-                            if !job.scene.advance(&mut fonts, Instant::now()) {
-                                break;
-                            }
                             if !job.current(&epoch, &pipe) {
                                 break;
                             }
-                            job.publish(&epoch, &pipe, &link, &shm, &sampled);
+                            job.publish(&epoch, &pipe, &link, &shm, &sampled, &presented);
+                            deadline += FRAME_PERIOD;
+                            if deadline <= Instant::now() {
+                                deadline = Instant::now() + FRAME_PERIOD;
+                            }
                         }
                     }
                 });
@@ -425,8 +467,10 @@ impl MotionPump {
         let Some(next) = renderer.next_frame_seq.checked_add(RESERVED) else {
             return;
         };
+        self.scrolling = matches!(scene, Content::Scroll(_));
         let job = Job {
             scene,
+            seq: frame.seq,
             version,
             epoch,
             view,
@@ -470,15 +514,25 @@ impl Job {
         link: &Link,
         shm: &ShmPools,
         sampled: &AtomicBool,
+        presented: &Mutex<Option<(u64, scroll::Progress)>>,
     ) {
-        let painter = &mut self.scene.painter;
-        self.scene.seq += 1;
-        let frame = Frame::from_owned(
+        let (painter, video_shift_y, progress) = match &mut self.scene {
+            Content::Animation(scene) => (&mut scene.painter, 0, None),
+            Content::Scroll(scroll) => {
+                let progress = scroll.progress();
+                self.status.scroll.1 = progress.y;
+                let shift = scroll.video_shift();
+                (&mut scroll.painter, shift, Some(progress))
+            }
+        };
+        self.seq += 1;
+        let mut frame = Frame::from_owned(
             painter.width,
             painter.height,
             std::mem::take(&mut painter.pixels),
-            self.scene.seq,
+            self.seq,
         );
+        frame.video_shift_y = video_shift_y;
         let shared = shm.write_frame(&frame);
         painter.pixels = frame.into_owned_pixels().unwrap();
         let Some(shared) = shared else { return };
@@ -507,7 +561,11 @@ impl Job {
                 return false;
             }
             sampled.store(true, Ordering::Release);
-            packet.send(&mut writer.lock()).is_ok()
+            let sent = packet.send(&mut writer.lock()).is_ok();
+            if sent && let Some(progress) = progress {
+                *lock(presented) = Some((self.version, progress));
+            }
+            sent
         });
         if !sent {
             shm.release(release);

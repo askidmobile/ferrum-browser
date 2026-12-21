@@ -54,6 +54,7 @@ pub(super) struct ShmFrameRef {
     pub partial_only: bool,
     pub shift_rect: (u32, u32, u32, u32),
     pub shift_dy: i32,
+    pub video_shift_y: i32,
     pub dirty_spans: Vec<(u32, u32)>,
     pub dirty_y0: u32,
     pub dirty_y1: u32,
@@ -68,6 +69,7 @@ wire_fields!(ShmFrameRef {
     partial_only,
     shift_rect,
     shift_dy,
+    video_shift_y,
     dirty_spans,
     dirty_y0,
     dirty_y1
