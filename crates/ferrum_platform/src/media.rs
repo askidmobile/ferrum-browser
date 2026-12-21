@@ -46,16 +46,19 @@ impl std::error::Error for AudioError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Codec {
     H264,
+    Hevc,
+    Vp8,
     Vp9,
     Av1,
     Aac,
+    Ac3,
     Mp3,
     Opus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Configuration {
-    /// H.264 Annex B, VP9 frames or AV1 temporal units.
+    /// H.264/HEVC Annex B, VP8/VP9 frames or AV1 temporal units.
     Video {
         codec: Codec,
         width: u32,
@@ -68,6 +71,11 @@ pub enum Configuration {
         rate: u32,
         channels: u16,
         config: Vec<u8>,
+    },
+    /// One big-endian Dolby Digital syncframe per access unit.
+    Ac3 {
+        rate: u32,
+        channels: u16,
     },
     Mp3 {
         rate: u32,
@@ -83,6 +91,7 @@ impl Configuration {
         match self {
             Self::Video { codec, .. } => *codec,
             Self::Aac { .. } => Codec::Aac,
+            Self::Ac3 { .. } => Codec::Ac3,
             Self::Mp3 { .. } => Codec::Mp3,
             Self::Opus { .. } => Codec::Opus,
         }
@@ -99,7 +108,7 @@ impl Configuration {
                 fps_num,
                 fps_den,
             } => {
-                matches!(codec, Codec::H264 | Codec::Vp9 | Codec::Av1)
+                matches!(codec, Codec::H264 | Codec::Hevc | Codec::Vp8 | Codec::Vp9 | Codec::Av1)
                     && (1..=4096).contains(width)
                     && (1..=4096).contains(height)
                     && u64::from(*width) * u64::from(*height) <= 4096 * 2304
@@ -112,6 +121,9 @@ impl Configuration {
                 channels,
                 config,
             } => audio(*rate, *channels) && (2..=64).contains(&config.len()),
+            Self::Ac3 { rate, channels } => {
+                matches!(rate, 32000 | 44100 | 48000) && (1..=6).contains(channels)
+            }
             Self::Mp3 {
                 rate,
                 channels,

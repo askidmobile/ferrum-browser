@@ -260,6 +260,8 @@ fn mpeg(source: &mut dyn Bytes) -> Res<Track> {
 pub(super) fn parse(source: &mut dyn Bytes, head: &[u8]) -> Res<Movie> {
     let track = if head.starts_with(b"RIFF") {
         wave(source, head)?
+    } else if head.starts_with(b"fLaC") {
+        crate::flac::parse(source)?
     } else {
         mpeg(source)?
     };

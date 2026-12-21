@@ -15,6 +15,7 @@ const AUDIO_BITS_PER_SAMPLE: Guid = guid(0xf2deb57f_40fa_4764_aa33_ed4f2d1ff669)
 const AAC_PAYLOAD_TYPE: Guid = guid(0xbfbabe79_7434_4d1c_94f0_72a3b9e17188);
 const AAC_AUDIO_PROFILE_LEVEL_INDICATION: Guid = guid(0x7632f0e6_9538_4d61_acda_ea29c8c14456);
 const FRAME_SIZE: Guid = guid(0x1652c33d_d6b2_4012_b834_72030849a37d);
+const VIDEO_PROFILE: Guid = guid(0xad76a80b_2d5c_4e0b_b375_64e520137036);
 const FRAME_RATE: Guid = guid(0xc459a2e8_3d2c_4e44_b132_fee5156c7bb0);
 const PIXEL_ASPECT_RATIO: Guid = guid(0xc6376a1e_8d0a_4027_be45_6d9a0ad39bb6);
 const INTERLACE_MODE: Guid = guid(0xe2724bb8_e676_4806_b4b2_a8d6efb44ccd);
@@ -31,9 +32,10 @@ const MF_LOW_LATENCY: Guid = guid(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
 const IMF_TRANSFORM: Guid = guid(0xbf94c121_5b05_4e6f_8000_ba598961414d);
 fn class(codec: Codec) -> Guid {
     guid(match codec {
-        Codec::Vp9 | Codec::Av1 => unreachable!("uses a Windows video extension"),
+        Codec::Hevc | Codec::Vp8 | Codec::Vp9 | Codec::Av1 => unreachable!("uses a Windows video extension"),
         Codec::H264 => 0x62ce7e72_4c71_4d20_b15d_452831a87d9d,
         Codec::Aac => 0x32d186a7_218f_4c75_8876_dd77273a8999,
+        Codec::Ac3 => 0x177c0afe_900b_48d4_9e4c_57add250b3d4, // CMSDDPlusDecMFT
         Codec::Mp3 => 0xbbeea841_0a63_4f52_a7ab_a9b3a84ed38a,
         Codec::Opus => 0x63e17c10_2d43_4c42_8fe3_8d8b63e46a6a,
     })
@@ -42,9 +44,12 @@ const fn subtype(v: u32) -> Guid {
     guid(((v as u128) << 96) | 0x0000_0010_8000_00aa00389b71)
 }
 const AUDIO: Guid = subtype(0x73647561);
+const DOLBY_AC3: Guid = guid(0xe06d802c_db46_11cf_b4d1_00805f6cbbea);
 const VIDEO: Guid = subtype(0x73646976);
 const NV12: Guid = subtype(u32::from_le_bytes(*b"NV12"));
 const H264: Guid = subtype(u32::from_le_bytes(*b"H264"));
+const HEVC: Guid = subtype(u32::from_le_bytes(*b"HEVC"));
+const VP8: Guid = subtype(u32::from_le_bytes(*b"VP80"));
 const VP9: Guid = subtype(u32::from_le_bytes(*b"VP90"));
 const AV1: Guid = subtype(u32::from_le_bytes(*b"AV01"));
 const PCM: Guid = subtype(1);
@@ -190,7 +195,9 @@ impl Platform {
             let name = String::from_utf16_lossy(&buf[..n as usize]);
             if !matches!(
                 (video, name.as_str()),
-                (VP9, "VP9VideoExtensionDecoder") | (AV1, "AV1VideoExtension")
+                (VP8 | VP9, "VP9VideoExtensionDecoder")
+                    | (AV1, "AV1VideoExtension")
+                    | (HEVC, "HEVCVideoExtension")
             ) {
                 continue;
             }
@@ -221,11 +228,16 @@ impl Platform {
         };
         let sub = match codec {
             Codec::H264 => H264,
+            Codec::Hevc => HEVC,
+            Codec::Vp8 => VP8,
             Codec::Vp9 => VP9,
             Codec::Av1 => AV1,
             _ => return Err("Invalid video codec".into()),
         };
         let input = self.media_type(&VIDEO, &sub)?;
+        if sub == HEVC {
+            input.uint(&VIDEO_PROFILE, 1)?; // eAVEncH265VProfile_Main_420_8
+        }
         input.pair(&FRAME_SIZE, *width, *height)?;
         input.pair(&FRAME_RATE, *fps_num, *fps_den)?;
         input.pair(&PIXEL_ASPECT_RATIO, 1, 1)?;
@@ -430,22 +442,28 @@ impl Decoder {
     }
     pub fn supports(codec: Codec) -> bool {
         static H: OnceLock<bool> = OnceLock::new();
+        static H265: OnceLock<bool> = OnceLock::new();
+        static V8: OnceLock<bool> = OnceLock::new();
         static V: OnceLock<bool> = OnceLock::new();
         static A1: OnceLock<bool> = OnceLock::new();
         static A: OnceLock<bool> = OnceLock::new();
+        static AC3: OnceLock<bool> = OnceLock::new();
         static M: OnceLock<bool> = OnceLock::new();
         static O: OnceLock<bool> = OnceLock::new();
         let cell = match codec {
             Codec::H264 => &H,
+            Codec::Hevc => &H265,
+            Codec::Vp8 => &V8,
             Codec::Vp9 => &V,
             Codec::Av1 => &A1,
             Codec::Aac => &A,
+            Codec::Ac3 => &AC3,
             Codec::Mp3 => &M,
             Codec::Opus => &O,
         };
         *cell.get_or_init(|| {
             let config = match codec {
-                Codec::H264 | Codec::Vp9 | Codec::Av1 => Configuration::Video {
+                Codec::H264 | Codec::Hevc | Codec::Vp8 | Codec::Vp9 | Codec::Av1 => Configuration::Video {
                     codec,
                     width: 640,
                     height: 360,
@@ -457,6 +475,7 @@ impl Decoder {
                     channels: 2,
                     config: vec![0x12, 0x10],
                 },
+                Codec::Ac3 => Configuration::Ac3 { rate: 48000, channels: 2 },
                 Codec::Mp3 => Configuration::Mp3 {
                     rate: 44100,
                     channels: 2,
@@ -521,6 +540,8 @@ impl Decoder {
         cfg.validate()?;
         let platform = Platform::start()?;
         let sub = match cfg.codec() {
+            Codec::Hevc => HEVC,
+            Codec::Vp8 => VP8,
             Codec::Vp9 => VP9,
             Codec::Av1 => AV1,
             _ => H264,
@@ -588,6 +609,12 @@ impl Decoder {
                 user_data[2] = 0xfe;
                 user_data.extend_from_slice(config);
                 t.blob(&USER_DATA, &user_data)?;
+                t
+            }
+            Configuration::Ac3 { rate, channels } => {
+                let t = platform.media_type(&AUDIO, &DOLBY_AC3)?;
+                t.uint(&AUDIO_NUM_CHANNELS, u32::from(*channels))?;
+                t.uint(&AUDIO_SAMPLES_PER_SECOND, *rate)?;
                 t
             }
             Configuration::Mp3 {
