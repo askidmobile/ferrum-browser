@@ -1,6 +1,5 @@
 //! URL, live search parameters, hyperlink components and ECMAScript URI
 //! encoding. Each URL retains one URLSearchParams instance for its lifetime.
-use crate::events::prototype;
 use crate::pairs;
 use crate::value::{JsString, JsVal, ObjId, ObjectKind};
 use crate::vm::JsRuntime;
@@ -152,7 +151,7 @@ fn parse(rt: &mut JsRuntime, args: &[JsVal]) -> Option<Url> {
     Url::parse_web(&text, base.as_ref()).ok()
 }
 fn create(rt: &mut JsRuntime, parsed: Url) -> JsVal {
-    let proto = prototype(rt, "URL").unwrap_or(rt.object_proto);
+    let proto = rt.dom_interfaces["URL"];
     let o = rt.alloc_obj(Some(proto), ObjectKind::Ordinary);
     let params = pairs::linked_query(rt, o, parsed.query.as_deref().unwrap_or_default());
     rt.heap[o.0].kind = ObjectKind::WebUrl(Box::new(WebUrl { parsed, params }));

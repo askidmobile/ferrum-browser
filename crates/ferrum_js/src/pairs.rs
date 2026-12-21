@@ -110,7 +110,10 @@ pub(crate) fn parse_query(query: &str) -> Entries {
         .collect()
 }
 pub(crate) fn new(rt: &mut JsRuntime, kind: Kind, list: Entries) -> ObjId {
-    let proto = events::prototype(rt, kind.name()).unwrap_or(rt.object_proto);
+    // A script may replace a global constructor (including with an
+    // accessor). Platform-created objects still use the interface
+    // prototype registered in the current realm.
+    let proto = rt.dom_interfaces[kind.name()];
     rt.alloc_obj(
         Some(proto),
         ObjectKind::Pairs(Box::new(Pairs { kind, list })),
