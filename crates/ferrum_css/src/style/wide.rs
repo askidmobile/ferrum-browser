@@ -92,6 +92,7 @@ pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, 
         } else {
             ComputedStyle::default()
         };
+        reset.explicit_decoration_inherit = inherit;
         reset.own_text_props = if inherit || unset {
             0
         } else {
@@ -121,6 +122,9 @@ pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, 
     } else {
         INITIAL.with(|initial| copy(st, initial, name));
         st.own_text_props |= mask;
+    }
+    if mask == super::text_prop_bits::TEXT_DECORATION {
+        st.explicit_decoration_inherit = inherit;
     }
 }
 
@@ -417,7 +421,7 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         }
         "letter-spacing" => fields!(letter_spacing),
         "text-align" => fields!(text_align, legacy_center),
-        "text-decoration" | "text-decoration-line" => fields!(underline, line_through),
+        "text-decoration" | "text-decoration-line" => fields!(underline, line_through, explicit_decoration_inherit),
         "text-transform" => fields!(text_transform),
         "white-space" => fields!(white_space),
         "text-wrap" | "text-wrap-mode" => {

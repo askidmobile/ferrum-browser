@@ -982,6 +982,22 @@ mod tests {
     }
 
     #[test]
+    fn ch_dimensions_are_resolved_before_intrinsic_and_flex_measurements() {
+        check(
+            r#"<body style="margin:0;font:32px monospace">
+               <div id=fit style="display:inline-block"><div id=child style="width:10ch;height:10px"></div></div>
+               <div style="display:flex"><div id=flex style="width:10ch;height:10px"></div>
+               <div id=basis style="flex-basis:10ch;height:10px"></div></div>"#,
+            |b| {
+                let expected = 10. * FontSystem::new().measure_text("0","monospace",32.,400,false,0.);
+                for id in ["fit","child","flex","basis"] {
+                    assert!((b(id).width-expected).abs()<0.01, "{id} {:?} expected {expected}", b(id));
+                }
+            },
+        );
+    }
+
+    #[test]
     fn ch_max_width_uses_the_zero_advance_without_letter_spacing() {
         check(
             r#"<body style="margin:0"><div id=title style="font:32px monospace;letter-spacing:-2px;max-width:12ch">Title</div>"#,

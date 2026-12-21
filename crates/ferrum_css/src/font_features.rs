@@ -4,7 +4,10 @@ use crate::values::{split_top_level_commas, split_top_level_spaces};
 // Keep the common case inline and allocation-free. Values use the bit
 // representation of finite CSS numbers so paint and shaping keys agree.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct FontVariations([([u8; 4], u32); 4]);
+pub struct FontVariations([([u8; 4], u32); EXPLICIT_AXES + 1]);
+// Reserve one additional slot for the high-level width property even
+// when every explicit axis is in use.
+const EXPLICIT_AXES: usize = 4;
 
 impl FontVariations {
     pub fn get(self, tag: &[u8]) -> Option<f32> {
@@ -58,7 +61,7 @@ impl FontVariations {
             if !n.is_finite() {
                 return None;
             }
-            let slot = result.0.iter_mut().find(|(k, _)| *k == key || k[0] == 0)?;
+            let slot = result.0[..EXPLICIT_AXES].iter_mut().find(|(k, _)| *k == key || k[0] == 0)?;
             *slot = (key, n.to_bits());
         }
         Some(result)
@@ -202,6 +205,18 @@ impl FontFeatures {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn four_explicit_axes_do_not_displace_the_stretch_axis() {
+        let mut f = FontFeatures::default();
+        f.parse("font-stretch", "75%");
+        f.parse("font-variation-settings", "'wght' 700, 'opsz' 16, 'GRAD' 0, 'slnt' 0");
+        assert_eq!(f.axes().get(b"wdth"), Some(75.));
+        assert_eq!(f.axes().get(b"slnt"), Some(0.));
+        assert_eq!(f.variations.get(b"wdth"), None);
+        f.parse("font-variation-settings", "'wght' 700, 'opsz' 16, 'GRAD' 0, 'wdth' 85");
+        assert_eq!(f.axes().get(b"wdth"), Some(85.));
+    }
+
     #[test]
     fn variation_axes_and_stretch_are_independent() {
         let mut f = FontFeatures::default();

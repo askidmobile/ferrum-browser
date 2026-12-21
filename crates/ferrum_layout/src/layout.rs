@@ -382,7 +382,22 @@ pub fn build_layout_tree(ctx: LayoutContext<'_>) -> LayoutTree {
     build_with_cache(ctx, None)
 }
 
-fn build_with_cache(mut ctx: LayoutContext<'_>, text_cache: Option<&mut TextLayoutCache>) -> LayoutTree {
+fn build_with_cache(ctx: LayoutContext<'_>, text_cache: Option<&mut TextLayoutCache>) -> LayoutTree {
+    // Intrinsic measurement, flex/grid sizing and final box layout must
+    // all see the same font metrics. Keep the original style map available
+    // for a later layout after a web font has loaded. ComputedStyle is
+    // shared, so only entries with ch lengths need a new style allocation.
+    let mut resolved = None;
+    for (&id, style) in ctx.styles {
+        if has_ch_dimensions(style) {
+            let styles = resolved.get_or_insert_with(|| ctx.styles.clone());
+            resolve_ch_dimensions(ctx.fonts, styles.get_mut(&id).unwrap());
+        }
+    }
+    let mut ctx = LayoutContext {
+        styles: resolved.as_ref().unwrap_or(ctx.styles),
+        ..ctx
+    };
     let vw = ctx.viewport_w.max(100.0);
     let vh = ctx.viewport_h.max(100.0);
 
@@ -4018,7 +4033,10 @@ fn layout_box_internal_in_slot(
         ln.style.overflow_hidden=false;
         ln.style.overflow_y_scrollable=false;
     }
-    resolve_ch_dimensions(ctx.fonts, &mut ln.style);
+    // Anonymous and generated boxes may carry their own sizes.
+    if ln.dom_node.is_none() || ln.pseudo_origin.is_some() {
+        resolve_ch_dimensions(ctx.fonts, &mut ln.style);
+    }
     layout_normal_flow(ctx, ln, origin_x, origin_y, containing_w, available_w, pos_cb, shrink_to_fit);
     if let Some(dom_id) = ln.dom_node
         && ln.style.display.is_list_item()
@@ -4030,20 +4048,22 @@ fn layout_box_internal_in_slot(
     ctx.depth -= 1;
 }
 
+fn has_ch_dimensions(s: &ComputedStyle) -> bool {
+    [&s.width, &s.min_width, &s.max_width, &s.height, &s.min_height,
+        &s.max_height, &s.flex_basis]
+        .into_iter().any(|length| matches!(length, LengthVal::Ch { .. }))
+}
+
 fn resolve_ch_dimensions(fonts: &mut FontSystem, style: &mut ComputedStyle) {
-    let s = &**style;
-    if ![&s.width,&s.min_width,&s.max_width,&s.height,&s.min_height,&s.max_height]
-        .iter().any(|length| matches!(length, LengthVal::Ch { .. })) {
-        return;
-    }
+    if !has_ch_dimensions(style) { return; }
     let mut metrics = style.clone();
     metrics.letter_spacing = 0.;
     let advance = fonts.measure_style("0", &metrics);
-    if !advance.is_finite() || advance <= 0. {return;}
+    if !advance.is_finite() || advance <= 0. { return; }
     let s = &mut **style;
-    for length in [&mut s.width,&mut s.min_width,&mut s.max_width,
-                   &mut s.height,&mut s.min_height,&mut s.max_height] {
-        if let LengthVal::Ch {count, ..} = *length {
+    for length in [&mut s.width, &mut s.min_width, &mut s.max_width,
+                   &mut s.height, &mut s.min_height, &mut s.max_height, &mut s.flex_basis] {
+        if let LengthVal::Ch { count, .. } = *length {
             let px = count * advance;
             if px.is_finite() { *length = LengthVal::Px(px); }
         }

@@ -5653,6 +5653,21 @@ impl Tab {
                 Some(tick_start + std::time::Duration::from_millis(2)),
                 &mut action,
             );
+            // Scripts inserted by a loader can otherwise remain queued for
+            // the entire wheel gesture. Start their normal requests, then
+            // service at most the first ready script in document order.
+            if self.js_enabled && !self.deferred_tick_work
+                && !ferrum_js::Interrupt::requested()
+                && !ferrum_js::Interrupt::yield_requested()
+                && self.js.as_ref().is_some_and(|js| !js.has_pending_microtasks())
+            {
+                self.spawn_pending_dynamic_scripts();
+                if !self.ordered_scripts.is_empty() || !self.defer_scripts.is_empty()
+                    || !self.dynamic_ordered_scripts.is_empty()
+                {
+                    self.flush_ordered_scripts_budgeted(Some(std::time::Instant::now()));
+                }
+            }
         }
         if ferrum_js::Interrupt::requested() {
             return action;
@@ -14573,6 +14588,47 @@ mod scroll_blit_tests {
             fast_p.pixels, ref_p.pixels,
             "inner scroll under stationary abspos descendant must match fresh full paint bit-for-bit"
         );
+    }
+
+    #[test]
+    fn sustained_scroll_services_dynamic_scripts_and_due_timers_after_busy_frames() {
+        let html = r#"<!doctype html><body style="height:4000px">
+            <script>
+                window.loaded = 0;
+                window.fired = 0;
+                function spin() {
+                    const begin = performance.now();
+                    while (performance.now() - begin < 5) {}
+                    requestAnimationFrame(spin);
+                }
+                requestAnimationFrame(spin);
+            </script>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://example.test/scroll-continuation").unwrap();
+        let mut tab = Tab::empty(18, url.clone(), HttpClient::new(), &storage, 400., 300.);
+        tab.install_html_document(url, html.into(), None, None, &mut storage);
+        tab.tick(&mut storage);
+        tab.js.as_mut().unwrap().eval_script(r#"
+            const script = document.createElement('script');
+            script.async = false;
+            script.src = 'data:text/javascript,window.loaded%2B%2B';
+            document.body.appendChild(script);
+            setTimeout(() => window.fired++, 0);
+        "#).unwrap();
+        tab.tick_input_frame(&mut storage, true);
+        let read_str = |tab: &mut Tab, expr: &str| {
+            let js = tab.js.as_mut().unwrap();
+            let value = js.eval_script(expr).unwrap();
+            js.val_to_string(&value)
+        };
+        assert_eq!(read_str(&mut tab, "String(window.fired)"), "0");
+        for _ in 0..100 {
+            tab.scroll_by(0., 5.);
+            tab.tick_input(&mut storage);
+            if read_str(&mut tab, "String(loaded)+'/'+fired") == "1/1" { return; }
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        assert_eq!(read_str(&mut tab, "String(loaded)+'/'+fired"), "1/1");
     }
 
     #[test]

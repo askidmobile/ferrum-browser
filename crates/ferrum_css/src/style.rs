@@ -789,6 +789,7 @@ pub struct StyleData {
     pub direction_rtl: bool,
     pub unicode_bidi: UnicodeBidi,
     pub underline: bool,
+    pub(crate) explicit_decoration_inherit: bool,
     pub line_through: bool,
     pub text_transform: TextTransform,
     pub white_space: WhiteSpace,
@@ -986,6 +987,7 @@ impl Default for StyleData {
             direction_rtl: false,
             unicode_bidi: UnicodeBidi::Normal,
             underline: false,
+            explicit_decoration_inherit: false,
             line_through: false,
             text_transform: TextTransform::None,
             white_space: WhiteSpace::Normal,
@@ -4652,6 +4654,7 @@ fn apply_declaration(
             let low = val.to_ascii_lowercase();
             let has = |token| low.split_ascii_whitespace().any(|t| t == token);
             if has("none") || has("underline") || has("line-through") || has("overline") {
+                st.explicit_decoration_inherit = false;
                 st.underline = has("underline");
                 st.line_through = has("line-through");
                 st.own_text_props |= text_prop_bits::TEXT_DECORATION;
@@ -5192,7 +5195,8 @@ fn finish_text_decoration(st: &mut ComputedStyle, parent: &ComputedStyle) {
     if !boundary {
         st.underline |= parent.underline;
         st.line_through |= parent.line_through;
-    } else if st.own_text_props & text_prop_bits::TEXT_DECORATION == 0 {
+    } else if !st.explicit_decoration_inherit
+        && st.own_text_props & text_prop_bits::TEXT_DECORATION == 0 {
         st.underline = false;
         st.line_through = false;
     }
@@ -6466,6 +6470,22 @@ mod stacking_and_bg_tests {
         let card = &styles[&doc.get_element_by_id("card").unwrap()];
         assert_eq!(card.box_shadows.len(), 1);
         assert_eq!(card.box_shadows[0].color, CssColor::rgba(237,242,244,20));
+    }
+
+    #[test]
+    fn explicitly_inherited_line_crosses_an_atomic_boundary() {
+        let (doc, styles) = styles_for(
+            "<div id=parent><span id=a></span><span id=b></span><span id=c></span><span id=d></span><span id=e></span></div>",
+            "#parent{text-decoration:underline line-through}
+             span{display:inline-block}#a{text-decoration:inherit}
+             #b{position:absolute;text-decoration-line:inherit}
+             #c{float:left;text-decoration:inherit}#d{text-decoration:unset}",
+        );
+        for id in ["a","b","c","d","e"] {
+            let st=&styles[&doc.get_element_by_id(id).unwrap()];
+            let explicit=matches!(id,"a"|"b"|"c");
+            assert_eq!((st.underline,st.line_through),(explicit,explicit),"{id}");
+        }
     }
 
     #[test]
