@@ -205,6 +205,7 @@ impl WebFace {
 }
 
 pub struct FontSystem {
+    metrics_epoch: u64,
     shaping: shape::Cache,
     store: GlyphStore,
     slot_map: FxMap<FontKey, Option<u16>>,
@@ -218,9 +219,26 @@ impl Default for FontSystem {
     }
 }
 
+fn next_metrics_epoch() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl FontSystem {
+    /// Identifies the current font selection, including the owning font store.
+    pub fn metrics_epoch(&self) -> u64 {
+        self.metrics_epoch
+    }
+
+    fn invalidate_selection(&mut self) {
+        self.metrics_epoch = next_metrics_epoch();
+        self.shaping.invalidate();
+    }
+
     pub fn new() -> Self {
         Self {
+            metrics_epoch: next_metrics_epoch(),
             shaping: Default::default(),
             store: GlyphStore::new(),
             slot_map: FxMap::default(),
@@ -301,7 +319,7 @@ impl FontSystem {
     pub fn swap_web_faces(&mut self, other: &mut HashMap<String, Vec<WebFace>>) {
         if !self.custom_fonts.is_empty() || !other.is_empty() {
             if self.custom_fonts != *other {
-                self.shaping.invalidate();
+                self.invalidate_selection();
             }
             std::mem::swap(&mut self.custom_fonts, other);
         }
@@ -316,14 +334,14 @@ impl FontSystem {
         if self.custom_fonts == faces {
             return false;
         }
-        self.shaping.invalidate();
+        self.invalidate_selection();
         self.custom_fonts = faces;
         true
     }
 
     pub fn clear_web_faces(&mut self) {
         if !self.custom_fonts.is_empty() {
-            self.shaping.invalidate();
+            self.invalidate_selection();
         }
         self.custom_fonts.clear();
     }
@@ -331,7 +349,7 @@ impl FontSystem {
     pub fn expose_face(&mut self, family: &str, face: WebFace) {
         if (face.slot as usize) < self.store.fonts.len() {
             let key = family.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
-            self.shaping.invalidate();
+            self.invalidate_selection();
             self.custom_fonts.entry(key).or_default().push(face);
         }
     }

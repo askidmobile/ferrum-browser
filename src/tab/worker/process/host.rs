@@ -683,6 +683,8 @@ impl Host {
                 || fref.dirty_y1 > fref.h
                 || !valid_spans
                 || !valid_shift
+                || fref.video_shift_y.unsigned_abs() > fref.h
+                || (fref.partial_only && fref.video_shift_y != 0)
                 || (fref.partial_only && (fref.base_seq == 0 || fref.seq <= fref.base_seq))
             {
                 return Err(ipc::invalid());
@@ -789,7 +791,7 @@ impl Host {
                 },
                 dy: fref.shift_dy,
             });
-            let frame = Frame::from_shm_damage(
+            let mut frame = Frame::from_shm_damage(
                 lease,
                 fref.w,
                 fref.h,
@@ -801,6 +803,7 @@ impl Host {
                 fref.dirty_y0,
                 fref.dirty_y1,
             );
+            frame.video_shift_y = fref.video_shift_y;
             if fref.partial_only {
                 other.deltas.push_back(frame);
             } else {

@@ -1,0 +1,309 @@
+//! Reuse line breaking and glyph placement for unchanged text blocks.
+//! The containing flow still places each block, so following siblings,
+//! scroll bounds, sticky constraints and hit testing see current geometry.
+use super::*;
+
+const MAX_BLOCKS: usize = 4096;
+const MAX_RUNS: usize = 16384;
+const MAX_TEXT: usize = 2048;
+
+struct Lines {
+    owner: NodeId,
+    text: String,
+    style: ComputedStyle,
+    origin: (f32, f32),
+    width: f32,
+    height: f32,
+    baseline: Option<f32>,
+    runs: Vec<TextRun>,
+    used: bool,
+}
+
+#[derive(Default)]
+pub struct TextLayoutCache {
+    entries: HashMap<NodeId, Lines>,
+    run_count: usize,
+    font_epoch: u64,
+    hits: usize,
+}
+
+impl TextLayoutCache {
+    /// Reuse is document-local and expires after one unreferenced layout.
+    pub fn build(&mut self, ctx: LayoutContext<'_>) -> LayoutTree {
+        let epoch = ctx.fonts.metrics_epoch();
+        if self.font_epoch != epoch {
+            self.entries.clear();
+            self.run_count = 0;
+            self.font_epoch = epoch;
+        }
+        self.hits = 0;
+        let tree = build_with_cache(ctx, Some(self));
+        self.entries.retain(|_, lines| {
+            if std::mem::take(&mut lines.used) {
+                true
+            } else {
+                self.run_count -= lines.runs.len();
+                false
+            }
+        });
+        tree
+    }
+
+    /// Number of inline formatting operations skipped in the last pass.
+    pub fn reused_blocks(&self) -> usize {
+        self.hits
+    }
+}
+
+// Only one direct text node with no generated content, floats, inline
+// wrappers, column fragmentation or inherited typographic overrides. These
+// restrictions also rule out side effects in the positioned-fragment tables.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn layout_batch(
+    ctx: &mut LayoutSession<'_, '_>,
+    parent: &mut LayoutNode,
+    items: &[FlowItem],
+    x: f32,
+    y: f32,
+    width: f32,
+    cb: Rect,
+    before: bool,
+    after: bool,
+    typo: Option<&TypoPropagation>,
+) -> f32 {
+    let key = match (parent.dom_node, items) {
+        (Some(owner), [FlowItem::Node(id)])
+            if ctx.text_cache.is_some()
+                && !before
+                && !after
+                && typo.is_none()
+                && parent.children.is_empty()
+                && parent.text_runs.is_empty()
+                && parent.last_baseline.is_none()
+                && (parent.dims.content.x, parent.dims.content.y) == (x, y)
+                && ctx.doc.nodes[id.0].parent == Some(owner)
+                && ctx.doc.shadow_root(owner).is_none()
+                && multicol::Columns::new(parent, width, cb.height).is_none()
+                && matches!(&ctx.doc.nodes[id.0].kind, NodeKind::Text(t) if t.len() <= MAX_TEXT) =>
+        {
+            Some((owner, *id))
+        }
+        _ => None,
+    };
+    if let Some((owner, id)) = key
+        && let Some(cache) = ctx.text_cache.as_deref_mut()
+        && let Some(lines) = cache.entries.get_mut(&id)
+        && lines.owner == owner
+        && lines.origin == (x, y)
+        && lines.width == width
+        && matches!(&ctx.ctx.doc.nodes[id.0].kind, NodeKind::Text(t) if *t == lines.text)
+        && is_paint_only_change(&lines.style, &parent.style)
+    {
+        lines.used = true;
+        cache.hits += 1;
+        parent.last_baseline = lines.baseline;
+        parent.text_runs.clone_from(&lines.runs);
+        for run in &mut parent.text_runs {
+            let rtl = run.style.direction_rtl;
+            run.style = parent.style.clone();
+            if rtl != run.style.direction_rtl {
+                run.style.direction_rtl = rtl;
+            }
+        }
+        ctx.consumed_first_line = true;
+        return lines.height;
+    }
+    let height =
+        layout_inline_flow_items_ex(ctx, parent, items, x, y, width, cb, before, after, typo);
+    if let Some((owner, id)) = key
+        && let Some(cache) = ctx.text_cache.as_deref_mut()
+        && ctx.consumed_first_line
+        && parent.children.is_empty()
+        && !parent.text_runs.is_empty()
+        && parent.text_runs.len() <= 64
+        && parent.text_runs.iter().all(|run| {
+            run.text_node == id
+                && run.style_node == owner
+                && !run.has_typographic_pseudo
+                && run.inline_bg.is_none()
+        })
+        && let NodeKind::Text(text) = &ctx.ctx.doc.nodes[id.0].kind
+    {
+        if let Some(old) = cache.entries.remove(&id) {
+            cache.run_count -= old.runs.len();
+        }
+        if cache.entries.len() < MAX_BLOCKS && cache.run_count + parent.text_runs.len() <= MAX_RUNS
+        {
+            cache.run_count += parent.text_runs.len();
+            cache.entries.insert(
+                id,
+                Lines {
+                    owner,
+                    text: text.clone(),
+                    style: parent.style.clone(),
+                    origin: (x, y),
+                    width,
+                    height,
+                    baseline: parent.last_baseline,
+                    runs: parent.text_runs.clone(),
+                    used: true,
+                },
+            );
+        }
+    }
+    height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_html::parse_html;
+
+    fn check(
+        doc: &Document,
+        fonts: &mut FontSystem,
+        cache: &mut TextLayoutCache,
+        width: f32,
+    ) -> usize {
+        let vp = MediaViewport {
+            width,
+            height: 480.,
+            ..Default::default()
+        };
+        let sheet = parse_stylesheet(
+            "body{margin:0} p{margin:0} body.alt{color:red} h2::first-letter{font-size:40px}",
+        );
+        let mut styles = compute_styles(doc, &[sheet], vp, &InteractionState::default());
+        crate::resolve_line_heights(&mut styles, fonts);
+        let images = HashMap::new();
+        let actual = cache.build(LayoutContext {
+            doc,
+            styles: &styles,
+            images: &images,
+            fonts,
+            viewport_w: width,
+            viewport_h: 480.,
+        });
+        let full = build_layout_tree(LayoutContext {
+            doc,
+            styles: &styles,
+            images: &images,
+            fonts,
+            viewport_w: width,
+            viewport_h: 480.,
+        });
+        assert_eq!(actual.node_bounds, full.node_bounds);
+        assert_eq!(actual.content_height, full.content_height);
+        fn verify(a: &LayoutNode, b: &LayoutNode) {
+            assert_eq!(a.last_baseline, b.last_baseline);
+            assert_eq!(a.children.len(), b.children.len());
+            assert_eq!(a.text_runs.len(), b.text_runs.len());
+            for (r, s) in a.text_runs.iter().zip(&b.text_runs) {
+                assert_eq!(
+                    (
+                        r.text_node,
+                        r.style_node,
+                        r.rect,
+                        r.baseline_y,
+                        &r.text,
+                        r.space_before
+                    ),
+                    (
+                        s.text_node,
+                        s.style_node,
+                        s.rect,
+                        s.baseline_y,
+                        &s.text,
+                        s.space_before
+                    )
+                );
+                assert_eq!(r.style, s.style);
+            }
+            for (x, y) in a.children.iter().zip(&b.children) {
+                verify(x, y);
+            }
+        }
+        verify(&actual.root, &full.root);
+        cache.reused_blocks()
+    }
+
+    #[test]
+    fn append_reuses_previous_lines_and_drops_stale_metrics() {
+        let mut doc = parse_html(
+            "<!doctype html><body><p>A paragraph with several words to wrap here</p><p id=b>Second אבג</p><h2>Title</h2>",
+        );
+        let mut fonts = FontSystem::new();
+        let mut cache = TextLayoutCache::default();
+        assert_eq!(check(&doc, &mut fonts, &mut cache, 180.), 0);
+        let body = doc.body().unwrap();
+        let last = doc.create_element("p", ferrum_html::Namespace::Html, vec![]);
+        doc.set_text_content(last, "Added after scroll");
+        doc.append_child(body, last);
+        assert_eq!(check(&doc, &mut fonts, &mut cache, 180.), 2);
+        doc.set_attribute(body, "class", "alt");
+        assert_eq!(check(&doc, &mut fonts, &mut cache, 180.), 3);
+        let second = doc.get_element_by_id("b").unwrap();
+        doc.set_text_content(second, "Different text with a very long line");
+        assert!(check(&doc, &mut fonts, &mut cache, 180.) < 3);
+        doc.set_attribute(second, "style", "font-size:21px;direction:rtl");
+        assert!(check(&doc, &mut fonts, &mut cache, 180.) < 3);
+        assert_eq!(check(&doc, &mut fonts, &mut cache, 300.), 0);
+        assert_eq!(check(&doc, &mut FontSystem::new(), &mut cache, 300.), 0);
+    }
+
+    #[test]
+    #[ignore = "manual comparison of append layout in release mode"]
+    fn bench_append_layout() {
+        let mut doc = parse_html(&format!(
+            "<!doctype html><body>{}",
+            "<p>Comment with a few words of text that wraps onto another line.</p>".repeat(900)
+        ));
+        let mut fonts = FontSystem::new();
+        let mut cache = TextLayoutCache::default();
+        let mut times = [Vec::new(), Vec::new()];
+        let images = HashMap::new();
+        for round in 0..18 {
+            let block = doc.create_element("p", ferrum_html::Namespace::Html, vec![]);
+            doc.set_text_content(block, "Another comment");
+            doc.append_child(doc.body().unwrap(), block);
+            let mut styles = compute_styles(
+                &doc,
+                &[],
+                MediaViewport::default(),
+                &InteractionState::default(),
+            );
+            crate::resolve_line_heights(&mut styles, &mut fonts);
+            let mut first = None;
+            for i in [round % 2, 1 - round % 2] {
+                let ctx = LayoutContext {
+                    doc: &doc,
+                    styles: &styles,
+                    images: &images,
+                    fonts: &mut fonts,
+                    viewport_w: 360.,
+                    viewport_h: 720.,
+                };
+                let t = std::time::Instant::now();
+                let tree = if i == 0 {
+                    build_layout_tree(ctx)
+                } else {
+                    cache.build(ctx)
+                };
+                let elapsed = t.elapsed().as_micros();
+                if round >= 3 {
+                    times[i].push(elapsed);
+                }
+                if let Some(prev) = first.take() {
+                    assert_eq!(tree.node_bounds, prev)
+                } else {
+                    first = Some(tree.node_bounds)
+                }
+            }
+        }
+        assert!(cache.reused_blocks() >= 900);
+        for (i, mut v) in times.into_iter().enumerate() {
+            v.sort_unstable();
+            eprintln!("incremental={} median={} us p90={} us", i == 1, v[7], v[13]);
+        }
+    }
+}

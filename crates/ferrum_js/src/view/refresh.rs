@@ -284,7 +284,7 @@ impl JsRuntime {
         images: Option<&HashMap<String, ferrum_image::ImageResource>>,
     ) -> Rc<LayoutTree> {
         for round in 0.. {
-            let tree = build_layout_tree(LayoutContext {
+            let tree = self.view.text_layout.build(LayoutContext {
                 doc: &self.doc,
                 styles,
                 fonts: &mut self.fonts,
