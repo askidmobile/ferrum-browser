@@ -4582,7 +4582,20 @@ impl JsRuntime {
         self.lookup_receiver_impl(env,name,&mut None,false,None)
     }
     #[inline]
-    fn lookup_ident_cached(&mut self, key: usize, env: EnvId, name: &str) -> Result<JsVal, JsVal> {
+    fn lookup_ident_cached(&mut self, key: usize, env: EnvId, name: &IdentExpr) -> Result<JsVal, JsVal> {
+        let scope = &self.envs[env.0];
+        let local = name.slot.load(Ordering::Relaxed);
+        if local != u32::MAX && !scope.with_active
+            && let Some((k, entry)) = scope.bindings.small_at(local as usize)
+            && &**k == name.as_str() && !entry.uninitialized
+        {
+            return Ok(entry.val.clone());
+        }
+        self.lookup_ident_shared(key, env, name)
+    }
+
+    fn lookup_ident_shared(&mut self, key: usize, env: EnvId, site: &IdentExpr) -> Result<JsVal, JsVal> {
+        let name = site.as_str();
         if !self.envs[env.0].with_active
             && let Some(entry) = self.ident_cache.get(key)
         {
@@ -4623,7 +4636,11 @@ impl JsRuntime {
                 }
             }
         }
-        self.lookup_receiver_impl(env,name,&mut None,false,Some(key))
+        let result = self.lookup_receiver_impl(env, name, &mut None, false, Some(key));
+        if let Some(IdentCacheEntry::Local(0, idx)) = self.ident_cache.get(key) {
+            site.slot.store(*idx as u32, Ordering::Relaxed);
+        }
+        result
     }
 
     fn lookup_receiver(&mut self,env:EnvId,name:&str,receiver:&mut Option<ObjId>,typeof_probe:bool)->Result<JsVal,JsVal>{
