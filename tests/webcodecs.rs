@@ -165,10 +165,11 @@ fn vp9_decode_outputs_real_frames_then_flushes_and_restarts() {
     eval(
         &mut rt,
         r#"
-        var frames=[], errors=[], dequeues=0, copies=[], flushed=false, first;
+        var frames=[], errors=[], dequeues=0, copies=[], flushed=false, first, firstQueue;
         var d=new VideoDecoder({
           error:e=>errors.push(e.name),
           output:f=>{
+            if(!first) firstQueue=d.decodeQueueSize;
             frames.push([f.timestamp,f.duration,f.format,f.codedWidth,f.codedHeight].join());
             if(!first || frames.length===80){
                 if (!first) first=f.clone();
@@ -215,9 +216,9 @@ fn vp9_decode_outputs_real_frames_then_flushes_and_restarts() {
     assert_eq!(
         eval(
             &mut rt,
-            "[copies.length,dequeues>0,d.decodeQueueSize,first.allocationSize()].join()"
+            "[copies.length,dequeues>0,d.decodeQueueSize,first.allocationSize(), firstQueue < 120].join()"
         ),
-        "2,true,0,115200"
+        "2,true,0,115200,true"
     );
     // This test clip can contain identical solid frames. Compare actual
     // output against a separate direct decode, omitting NV12 row padding.
@@ -270,6 +271,23 @@ fn vp9_decode_outputs_real_frames_then_flushes_and_restarts() {
         "flushed=false; d.decode(initial); d.flush().then(()=>flushed=true,e=>errors.push(e.name))",
     );
     wait(&mut rt, "flushed || errors.length>0");
+    // A reset from an event callback cancels the previous pipe even when the
+    // native worker has already placed frames into the reply channel.
+    eval(
+        &mut rt,
+        r#"
+        var aborted="", left=-1;
+        d.ondequeue=()=>{ if(left<0){left=d.decodeQueueSize;d.reset();} };
+        d.decode(initial);
+        d.decode(initial);
+        d.flush().catch(e=>aborted=e.name);
+    "#,
+    );
+    wait(&mut rt, "aborted!==''");
+    assert_eq!(
+        eval(&mut rt, "[aborted,left,d.state,d.decodeQueueSize].join()"),
+        "AbortError,1,unconfigured,0"
+    );
     assert_eq!(
         eval(
             &mut rt,
@@ -277,4 +295,111 @@ fn vp9_decode_outputs_real_frames_then_flushes_and_restarts() {
         ),
         "closed,121,0"
     );
+}
+
+#[test]
+fn config_only_advertises_supported_profiles_and_packet_formats() {
+    let mut rt = page("https://video.test/");
+    eval(
+        &mut rt,
+        r#"
+        var result="";
+        const base={codedWidth:320,codedHeight:240};
+        Promise.all([
+           {codec:'avc1.640028', ...base, description:new Uint8Array([1,100,0,40])},
+           {codec:'av01.0.05M.10', ...base},
+           {codec:'avc1.640028'},
+           {codec:'avc1.640028', ...base, hardwareAcceleration:'no-preference'},
+           {codec:'av01.0.05M.08', ...base},
+           {codec:'vp09.00.10.08', codedWidth:20000,codedHeight:10000}
+        ].map(c=>VideoDecoder.isConfigSupported(c).then(r=>r.supported))).then(a=>result=a.join());
+    "#,
+    );
+    wait(&mut rt, "result!==''");
+    let avc = ferrum_media::Decoder::supports(ferrum_media::Codec::H264);
+    let av1 = ferrum_media::Decoder::supports(ferrum_media::Codec::Av1);
+    assert_eq!(
+        eval(&mut rt, "result"),
+        format!("false,false,false,{avc},{av1},false")
+    );
+}
+
+#[test]
+#[ignore = "Requires WPT webcodecs h264.mp4, vp9.mp4, av1.mp4 and system video decoders"]
+fn wpt_codec_switching_decodes_avc_vp9_av1_and_preserves_output_timing() {
+    let base = std::path::PathBuf::from(std::env::var_os("FERRUM_WPT_MEDIA").unwrap());
+    let mut rt = page("https://video.test/");
+    eval(
+        &mut rt,
+        r#"
+        var error="", out=[], seen=[], done=false;
+        var d=new VideoDecoder({error:e=>error=e.name,output:f=>{
+            out.push(f.timestamp);
+            let data=new Uint8Array(f.allocationSize());
+            f.copyTo(data).then(()=>seen.push(data));
+            f.close();
+        }});
+    "#,
+    );
+    for (file, codec) in [
+        ("h264.mp4", "avc1.64000B"),
+        ("vp9.mp4", "vp09.00.10.08"),
+        ("av1.mp4", "av01.0.05M.08"),
+    ] {
+        let mut bytes: Arc<[u8]> = std::fs::read(base.join(file)).unwrap().into();
+        let movie = ferrum_media::Movie::open(&mut bytes).unwrap();
+        let track = movie.tracks.iter().find(|t| t.is_video()).unwrap();
+        let (w, h) = track.dimensions().unwrap();
+        eval(
+            &mut rt,
+            &format!(
+                "out=[];seen=[];done=false;d.configure({{codec:'{codec}',codedWidth:{w},codedHeight:{h}}})"
+            ),
+        );
+        let mut timestamps = vec![];
+        for frame in &track.frames {
+            let packet = track.packet(frame, &mut bytes).unwrap();
+            let id = rt.alloc_obj(None, ObjectKind::ArrayBuffer(packet.into()));
+            rt.set_global("src", JsVal::Object(id));
+            let kind = if frame.key { "key" } else { "delta" };
+            eval(
+                &mut rt,
+                &format!(
+                    "d.decode(new EncodedVideoChunk({{type:'{kind}',timestamp:{},duration:{},data:src}}))",
+                    frame.pts, frame.duration
+                ),
+            );
+            timestamps.push(frame.pts);
+        }
+        eval(&mut rt, "d.flush().then(()=>done=true,e=>error=e.name)");
+        wait(&mut rt, "done || error!==''");
+        assert_eq!(eval(&mut rt, "error"), "", "{file}");
+        timestamps.sort();
+        assert_eq!(
+            eval(&mut rt, "out.join()"),
+            timestamps
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            "{file}"
+        );
+        assert_eq!(
+            eval(&mut rt, "[seen.length,d.decodeQueueSize].join()"),
+            "10,0",
+            "{file}"
+        );
+        let mut pictures = Vec::new();
+        for i in 0..10 {
+            let v = rt.eval_script(&format!("seen[{i}]")).unwrap();
+            let pixels = rt.extract_buffer_source(&v).unwrap();
+            assert!(pixels.iter().any(|&v| v != 0), "{file}");
+            pictures.push(pixels);
+        }
+        assert!(
+            pictures.windows(2).any(|w| w[0] != w[1]),
+            "{file} must show changing content"
+        );
+    }
+    eval(&mut rt, "d.close()");
 }

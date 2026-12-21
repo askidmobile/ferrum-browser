@@ -1,5 +1,5 @@
+use super::bitstream::StreamFormat;
 use super::*;
-use ferrum_media::{Codec, Decoder};
 use std::{collections::VecDeque, sync::mpsc::TryRecvError};
 use worker::{Command, Notice, Pipe};
 
@@ -8,6 +8,7 @@ pub(super) struct Handle {
     error: ObjId,
     closed: bool,
     key_required: bool,
+    format: Option<StreamFormat>,
     pipe: Option<Pipe>,
     queued: usize,
     pending: usize,
@@ -81,6 +82,7 @@ fn create(rt: &mut JsRuntime, _: JsVal, a: &[JsVal]) -> ResultVal {
             error,
             closed: false,
             key_required: true,
+            format: None,
             pipe: None,
             pending: 0,
             queued: 0,
@@ -90,30 +92,7 @@ fn create(rt: &mut JsRuntime, _: JsVal, a: &[JsVal]) -> ResultVal {
     );
     Ok(JsVal::Object(id))
 }
-fn vp9(codec: &str) -> bool {
-    let Some(rest) = codec.strip_prefix("vp09.00.") else {
-        return false;
-    };
-    let mut fields = rest.split('.');
-    if !matches!(
-        fields.next(),
-        Some("10" | "11" | "20" | "21" | "30" | "31" | "40" | "41" | "50" | "51" | "52")
-    ) || fields.next() != Some("08")
-    {
-        return false;
-    }
-    // Optional chroma, primaries, transfer, matrix, and range fields.
-    let Some(chroma) = fields.next() else {
-        return true;
-    };
-    matches!(chroma, "00" | "01")
-        && matches!(fields.next(), Some("01" | "02" | "06"))
-        && matches!(fields.next(), Some("01" | "02" | "06" | "13"))
-        && matches!(fields.next(), Some("01" | "02" | "06"))
-        && matches!(fields.next(), Some("00" | "01"))
-        && fields.next().is_none()
-}
-fn config(rt: &mut JsRuntime, v: &JsVal) -> Result<(bool, ObjId), JsVal> {
+fn config(rt: &mut JsRuntime, v: &JsVal) -> Result<(Option<StreamFormat>, ObjId), JsVal> {
     object(rt, v)?;
     let codec = rt.get_prop(v, "codec")?;
     if matches!(codec, JsVal::Undefined) {
@@ -124,14 +103,19 @@ fn config(rt: &mut JsRuntime, v: &JsVal) -> Result<(bool, ObjId), JsVal> {
         return Err(invalid(rt));
     }
     let copy = rt.alloc_plain_obj();
-    let mut eligible = vp9(&codec);
-    rt.set_prop_raw(copy, "codec", JsVal::Str(codec));
+    let mut eligible = true;
+    let mut coded = None;
+    rt.set_prop_raw(copy, "codec", JsVal::Str(codec.clone()));
     for (a, b) in [
         ("codedWidth", "codedHeight"),
         ("displayAspectWidth", "displayAspectHeight"),
     ] {
         if let Some((x, y)) = size(rt, v, a, b)? {
-            eligible &= a == "codedWidth" && worker::supported_size(x, y);
+            if a == "codedWidth" {
+                coded = Some((x, y));
+            } else {
+                eligible = false;
+            }
             rt.set_prop_raw(copy, a, JsVal::Number(x as f64));
             rt.set_prop_raw(copy, b, JsVal::Number(y as f64));
         }
@@ -169,13 +153,22 @@ fn config(rt: &mut JsRuntime, v: &JsVal) -> Result<(bool, ObjId), JsVal> {
             };
         }
     }
-    Ok((eligible && Decoder::supports(Codec::Vp9), copy))
+    let format = if eligible {
+        StreamFormat::for_codec(&codec, coded, !matches!(desc, JsVal::Undefined))
+    } else {
+        None
+    };
+    Ok((format, copy))
 }
 fn supports(rt: &mut JsRuntime, _: JsVal, a: &[JsVal]) -> ResultVal {
     let result = config(rt, first(a)).map(|(supported, dict)| {
         let o = rt.alloc_plain_obj();
         rt.set_prop_raw(o, "config", JsVal::Object(dict));
-        rt.set_prop_raw(o, "supported", JsVal::Bool(supported));
+        rt.set_prop_raw(
+            o,
+            "supported",
+            JsVal::Bool(supported.is_some_and(StreamFormat::supported)),
+        );
         JsVal::Object(o)
     });
     promise(rt, result)
@@ -191,9 +184,12 @@ fn configure(rt: &mut JsRuntime, t: JsVal, a: &[JsVal]) -> ResultVal {
         rt.video_codecs.decoders.get_mut(&id).unwrap().pipe = Some(pipe);
     }
     let h = rt.video_codecs.decoders.get_mut(&id).unwrap();
-    if !h.submit(Command::Configure(supported)) {
+    // Keep the parsed profile for synchronous key-chunk validation, even
+    // when the worker will asynchronously report an unavailable codec.
+    if !h.submit(Command::Configure(supported.filter(|f| f.supported()))) {
         return Err(quota(rt));
     }
+    h.format = supported;
     h.key_required = true;
     Ok(JsVal::Undefined)
 }
@@ -204,7 +200,11 @@ fn decode(rt: &mut JsRuntime, t: JsVal, a: &[JsVal]) -> ResultVal {
     if h.pipe.is_none() {
         return Err(state_error(rt));
     }
-    if h.key_required && !input.key || input.key && worker::dimensions(&input.data.data).is_none() {
+    if h.key_required && !input.key
+        || input.key
+            && h.format
+                .is_some_and(|f| f.dimensions(&input.data.data).is_none())
+    {
         return Err(dom(rt, 0, "DataError"));
     }
     if !h.submit(Command::Decode(input)) {
@@ -278,9 +278,9 @@ fn process(rt: &mut JsRuntime, id: ObjId) -> bool {
     };
     match notice {
         Notice::Configured => h.pending -= 1,
-        Notice::Consumed => {
+        Notice::Consumed => h.pending -= 1,
+        Notice::Dequeued => {
             h.queued -= 1;
-            h.pending -= 1;
             h.notify = true;
         }
         Notice::Output(f) => {

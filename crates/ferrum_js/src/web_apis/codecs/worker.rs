@@ -1,16 +1,18 @@
 //! One codec transform per configured decoder. A small result channel
 //! prevents a slow JS consumer from accumulating decoded surfaces.
+use super::bitstream::StreamFormat;
 use super::*;
-use ferrum_media::{Codec, Configuration, Decoder};
+use ferrum_media::Decoder;
 use std::{collections::VecDeque, sync::mpsc};
 
 pub(super) enum Command {
-    Configure(bool),
+    Configure(Option<StreamFormat>),
     Decode(Chunk),
     Flush,
 }
 pub(super) enum Notice {
     Configured,
+    Dequeued,
     Consumed,
     Output(frame::Frame),
     Flushed,
@@ -50,6 +52,7 @@ pub(super) fn spawn(rt: &mut JsRuntime) -> Result<Pipe, JsVal> {
             let _permit = permit;
             let mut stream = Stream {
                 decoder: None,
+                format: None,
                 size: None,
                 stamps: VecDeque::new(),
                 budget,
@@ -80,37 +83,9 @@ pub(super) fn spawn(rt: &mut JsRuntime) -> Result<Pipe, JsVal> {
     Ok(Pipe { commands, notices })
 }
 
-// VP9 profile 0 key frame. The width and height fields follow the sync
-// code, color space and range flags. These are the actual coded dimensions,
-// even when a caller omits the size hint in VideoDecoderConfig.
-pub(super) fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
-    if data.len() < 9
-        || data[0] & 0xfc != 0x80
-        || data[1..4] != [0x49, 0x83, 0x42]
-        || data[4] >> 5 == 7
-    {
-        return None;
-    }
-    let bits = u64::from_be_bytes([0, 0, 0, data[4], data[5], data[6], data[7], data[8]]);
-    let width = ((bits >> 20) & 0xffff) as u32 + 1;
-    let height = ((bits >> 4) & 0xffff) as u32 + 1;
-    config(width, height).validate().ok()?;
-    Some((width, height))
-}
-fn config(width: u32, height: u32) -> Configuration {
-    Configuration::Video {
-        codec: Codec::Vp9,
-        width,
-        height,
-        fps_num: 30,
-        fps_den: 1,
-    }
-}
-pub(super) fn supported_size(w: u32, h: u32) -> bool {
-    config(w, h).validate().is_ok()
-}
 struct Stream {
     decoder: Option<Decoder>,
+    format: Option<StreamFormat>,
     size: Option<(u32, u32)>,
     stamps: VecDeque<Stamp>,
     budget: Arc<AtomicUsize>,
@@ -130,7 +105,8 @@ impl Stream {
         match cmd {
             Command::Configure(supported) => {
                 self.drain()?;
-                if !supported {
+                self.format = supported;
+                if supported.is_none() {
                     return Err("NotSupportedError");
                 }
                 Ok(Notice::Configured)
@@ -140,12 +116,15 @@ impl Stream {
                 Ok(Notice::Flushed)
             }
             Command::Decode(c) => {
+                self.send(Notice::Dequeued)?;
+                let format = self.format.ok_or("EncodingError")?;
                 if c.key {
-                    let dim = dimensions(&c.data.data).ok_or("EncodingError")?;
+                    let dim = format.dimensions(&c.data.data).ok_or("EncodingError")?;
                     if self.size != Some(dim) {
                         self.drain()?;
                         self.decoder = Some(
-                            Decoder::open(&config(dim.0, dim.1)).map_err(|_| "EncodingError")?,
+                            Decoder::open(&format.config(dim.0, dim.1))
+                                .map_err(|_| "EncodingError")?,
                         );
                         self.size = Some(dim);
                     }
@@ -159,9 +138,7 @@ impl Stream {
                         c.key,
                     )
                     .map_err(|_| "EncodingError")?;
-                // Only visible pictures produce output. A VP9 show-existing
-                // frame also yields a presentation timestamp.
-                if c.data.data.first().is_some_and(|b| b & 0x0a != 0) {
+                if format.visible(&c.data.data) {
                     if self.stamps.len() >= MAX_PENDING {
                         return Err("EncodingError");
                     }

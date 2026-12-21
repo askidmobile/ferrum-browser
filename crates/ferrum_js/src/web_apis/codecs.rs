@@ -1,5 +1,6 @@
 //! Bounded WebCodecs video decoding. Only owned bytes and presentation metadata
 //! cross the decoder thread boundary. JavaScript resources stay in the owning VM.
+mod bitstream;
 mod decoder;
 mod frame;
 mod worker;
