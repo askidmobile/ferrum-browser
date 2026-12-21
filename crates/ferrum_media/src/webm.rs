@@ -92,7 +92,7 @@ fn track(b: &[u8]) -> Res<Option<Track>> {
     }
     let codec = field(b, 0x86)?.ok_or(INVALID)?;
     let default_ns = number(b, 0x23e383, 0)?;
-    let config = match (kind, codec) {
+    let mut track = match (kind, codec) {
         (2, b"A_VORBIS") => {
             let info = field(b, 0xe1)?.ok_or(INVALID)?;
             let private = field(b, 0x63a2)?.ok_or(INVALID)?;
@@ -102,11 +102,11 @@ fn track(b: &[u8]) -> Res<Option<Track>> {
             {
                 return Err("Vorbis channel mismatch".into());
             }
-            return Ok(Some(track));
+            track
         }
         (1, b"V_VP8" | b"V_VP9" | b"V_AV1") => {
             let info = field(b, 0xe0)?.ok_or(INVALID)?;
-            Configuration::Video {
+            let config = Configuration::Video {
                 codec: match codec {
                     b"V_VP8" => Codec::Vp8,
                     b"V_VP9" => Codec::Vp9,
@@ -120,7 +120,8 @@ fn track(b: &[u8]) -> Res<Option<Track>> {
                 } else {
                     (default_ns / 1000).try_into().map_err(|_| INVALID)?
                 },
-            }
+            };
+            Track::new(id, Encoding::Encoded(config), 1000)?
         }
         (2, b"A_OPUS") => {
             let info = field(b, 0xe1)?.ok_or(INVALID)?;
@@ -134,16 +135,17 @@ fn track(b: &[u8]) -> Res<Option<Track>> {
             {
                 return Err("Unsupported Opus mapping".into());
             }
-            Configuration::Opus { channels }
+            Track::new(id, Encoding::Encoded(Configuration::Opus { channels }), 1000)?
         }
         _ => return Ok(None),
     };
-    let mut track = Track::new(id, Encoding::Encoded(config), 1000)?;
-    let delay = number(b, 0x56aa, 0)? / 1000;
-    if delay > 10_000_000 {
+    // CodecDelay is in nanoseconds irrespective of TimestampScale. Validate
+    // the original value before converting to the shared microsecond clock.
+    let delay_ns = number(b, 0x56aa, 0)?;
+    if delay_ns > 10_000_000_000 {
         return Err(INVALID.into());
     }
-    track.delay = -(delay as i64);
+    track.delay = -((delay_ns / 1000) as i64);
     track.defaults.duration = (default_ns / 1000).try_into().map_err(|_| INVALID)?;
     Ok(Some(track))
 }
@@ -406,6 +408,19 @@ pub(super) fn parse(source: &mut dyn Bytes) -> Res<Movie> {
         pos += size;
     }
     Ok(movie)
+}
+
+#[test]
+fn reject_invalid_webm_codec_delay_before_converting_to_microseconds() {
+    let entry = |delay: &[u8]| {
+        let mut data = b"\xd7\x81\x01\x83\x81\x01\x86\x85V_VP8\xe0\x86\xb0\x81\x10\xba\x81\x10\x56\xaa".to_vec();
+        data.push(0x80 | delay.len() as u8);
+        data.extend(delay);
+        track(&data)
+    };
+    assert_eq!(entry(&10_000_000_000u64.to_be_bytes()).unwrap().unwrap().delay, -10_000_000);
+    assert!(entry(&10_000_000_001u64.to_be_bytes()).is_err());
+    assert!(entry(&[0; 9]).is_err());
 }
 
 #[test]

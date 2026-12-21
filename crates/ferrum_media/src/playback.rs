@@ -558,11 +558,14 @@ pub(super) fn check_vorbis_seek(track: Arc<Track>, src: &mut dyn Bytes, pcm: &[V
                 continue;
             }
             let Format::Pcm { rate, channels } = sample.format else { panic!() };
-            let first = ((sample.pts_us * i64::from(rate) + 500_000) / 1_000_000) as usize;
+            let first = (sample.pts_us * i64::from(rate) + sample.pts_us.signum() * 500_000)
+                / 1_000_000;
             let count = usize::from(channels);
             assert!(sample.pts_us <= target);
             for (i, value) in sample.data.chunks_exact(2).enumerate() {
-                let wanted = (pcm[i % count][first + i / count] * 32768.).round() as i16;
+                let at = first + (i / count) as i64;
+                if at < 0 { continue; }
+                let wanted = (pcm[i % count][at as usize] * 32768.).round() as i16;
                 assert_eq!(i16::from_le_bytes([value[0], value[1]]), wanted);
             }
             break;

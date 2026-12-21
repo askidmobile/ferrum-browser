@@ -44,6 +44,121 @@ fn vorbis_mime_tracks_require_explicit_compatible_codecs() {
     }
 }
 
+// Rewrap real compressed packets in a small WebM with selectable
+// CodecDelay. An unknown-size cluster lets MSE release individual blocks.
+fn delayed_webm(delay_ns: u64, timestamp_ms: u16) -> (Arc<[u8]>, Vec<usize>) {
+    fn element(out: &mut Vec<u8>, id: &[u8], payload: &[u8]) {
+        assert!(payload.len() < 0x3fff);
+        out.extend_from_slice(id);
+        out.extend_from_slice(&(0x4000 | payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+    let mut source = crate::tests::asset("test-a-128k-44100Hz-1ch.webm");
+    let original = crate::Movie::open(&mut source).unwrap();
+    let t = &original.tracks[0];
+    let (ident, setup) = t.initial.compressed_config.split_at(30);
+    let comments = b"\x03vorbis\0\0\0\0\0\0\0\0\x01";
+    let mut config = vec![2, ident.len() as u8, comments.len() as u8];
+    config.extend_from_slice(ident);
+    config.extend_from_slice(comments);
+    config.extend_from_slice(setup);
+    let mut entry = b"\xd7\x81\x01\x83\x81\x02\x86\x88A_VORBIS\xe1\x83\x9f\x81\x01".to_vec();
+    element(&mut entry, &[0x63, 0xa2], &config);
+    element(&mut entry, &[0x56, 0xaa], &delay_ns.to_be_bytes());
+    let mut tracks = Vec::new();
+    element(&mut tracks, &[0xae], &entry);
+    let mut bytes = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff".to_vec();
+    element(&mut bytes, &[0x16, 0x54, 0xae, 0x6b], &tracks);
+    let mut ends = vec![bytes.len()];
+    bytes.extend_from_slice(&[0x1f, 0x43, 0xb6, 0x75, 0xff]);
+    element(&mut bytes, &[0xe7], &timestamp_ms.to_be_bytes());
+    for (frame, stamp) in t.frames.iter().zip([0, 3, 6, 19, 42, 65]) {
+        let mut block = vec![0x81, 0, stamp, 0x80];
+        block.extend(t.packet(frame, &mut source).unwrap());
+        element(&mut bytes, &[0xa3], &block);
+        ends.push(bytes.len());
+    }
+    (bytes.into(), ends)
+}
+
+#[test]
+#[ignore = "WPT media-source/webm/test-a-128k-44100Hz-1ch.webm"]
+fn wpt_vorbis_preroll_is_private_and_cleared_at_stream_boundaries() {
+    use crate::{MediaType, segments};
+    let (bytes, ends) = delayed_webm(1_000_000, 0);
+    let init = &bytes[..ends[0]];
+    let primer = &bytes[..ends[1]];
+    for action in 0..4 {
+        let kind = MediaType::parse("audio/webm; codecs=vorbis").unwrap();
+        let mut b = segments::Buffer::new(&kind).unwrap();
+        b.append(primer).unwrap();
+        assert!(b.bytes() > 0);
+        assert_eq!(b.duration(), 0);
+        assert!(b.ranges().is_empty());
+        let feed = segments::Feed::default();
+        feed.publish(&[&b], None, false).unwrap();
+        assert!(feed.buffered().is_empty());
+        assert!(feed.observe(&mut 0).unwrap().movie().tracks.is_empty());
+        match action {
+            0 => b.abort(),
+            1 => b
+                .change_type(&MediaType::parse("audio/webm; codecs=opus").unwrap())
+                .unwrap(),
+            2 => b.append(init).unwrap(),
+            _ => b.append(&[primer, init].concat()).unwrap(),
+        }
+        assert_eq!(b.bytes(), 0);
+        assert!(b.ranges().is_empty());
+    }
+}
+
+#[test]
+#[ignore = "WPT media-source/webm/test-a-128k-44100Hz-1ch.webm"]
+fn wpt_vorbis_codec_delay_preserves_overlap_and_sample_timing() {
+    use crate::{MediaType, Movie, segments};
+    let mut source = crate::tests::asset("test-a-128k-44100Hz-1ch.webm");
+    let reference = Movie::decode_audio_data(&mut source, 44100., 90_000, || false).unwrap();
+    // A 128-sample short pair followed by a 576-sample transition
+    // and three full 1024-sample overlaps.
+    let end = 128 + 576 + 3 * 1024;
+    let kind = MediaType::parse("audio/webm; codecs=vorbis").unwrap();
+    for (delay, skip) in [(1_000_000, 44), (2_902_000, 128), (10_000_000, 441)] {
+        let (mut bytes, ends) = delayed_webm(delay, 0);
+        let movie = Movie::open(&mut bytes).unwrap();
+        let t = &movie.tracks[0];
+        assert_eq!(t.delay, -(delay as i64 / 1000));
+        assert_eq!(t.frames[0].pts, t.delay);
+        assert_eq!(t.frames[1].pts, t.delay);
+        let pcm = Movie::decode_audio_data(&mut bytes, 44100., end - skip, || false).unwrap();
+        assert_eq!(pcm[0], reference[0][skip..end]);
+        crate::playback::check_vorbis_seek(Arc::new(t.clone()), &mut bytes, &pcm);
+        let mut b = segments::Buffer::new(&kind).unwrap();
+        let mut start = 0;
+        for next in ends {
+            b.append(&bytes[start..next]).unwrap();
+            start = next;
+        }
+        assert_eq!(b.ranges(), [(0, t.duration)]);
+        let feed = segments::Feed::default();
+        feed.publish(&[&b], None, true).unwrap();
+        assert_eq!(feed.buffered(), [(0, t.duration)]);
+        let mut view = feed.observe(&mut 0).unwrap();
+        let published = view.movie().tracks[0].clone();
+        assert_eq!(published.frames[0].duration, 0);
+        assert!(published.frames[1].pts <= 0 && published.frames[1].end() > 0);
+        crate::playback::check_vorbis_seek(Arc::new(published), &mut view, &pcm);
+    }
+    let (mut bytes, _) = delayed_webm(10_000_000, 20);
+    let pcm = Movie::decode_audio_data(&mut bytes, 44100., end + 441, || false).unwrap();
+    assert!(pcm[0][..441].iter().all(|&x| x == 0.));
+    assert_eq!(pcm[0][441..], reference[0][..end]);
+    let (mut max, _) = delayed_webm(10_000_000_000, 10_000);
+    assert_eq!(Movie::open(&mut max).unwrap().tracks[0].frames[0].pts, 0);
+    let (mut bad, _) = delayed_webm(10_000_000_001, 0);
+    assert!(Movie::open(&mut bad).is_err());
+    assert!(segments::Buffer::new(&kind).unwrap().append(&bad).is_err());
+}
+
 #[test]
 #[ignore = "WPT media-source/webm Vorbis samples"]
 fn wpt_webm_vorbis_pcm_seek_and_incremental_boundaries() {
