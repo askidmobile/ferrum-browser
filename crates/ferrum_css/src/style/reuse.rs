@@ -2235,4 +2235,123 @@ mod tests {
         assert_eq!(s5[&c2].color, crate::CssColor::rgb(10, 10, 10));
         assert_eq!(s5[&c3].color, crate::CssColor::rgb(10, 10, 10));
     }
+
+    /// Feed-style dose benchmark: a list of `base` cards, then `DOSES` doses of
+    /// `DOSE` cards appended to the list, one cascade per dose. Mirrors the
+    /// `feed.html` scenario (`:nth-child(even)`, `:hover`, plus a sibling rule).
+    /// Every dose is verified against a cold full cascade so reuse stays exact.
+    #[test]
+    #[ignore = "manual performance comparison, run in release mode"]
+    fn bench_dose_append_cards() {
+        const DOSE: usize = 20;
+        const DOSES: usize = 24;
+        const CSS: &str = r#"
+            .card { display: flex; gap: 12px; }
+            .card .thumb { width: 96px; height: 64px; background: rgb(142, 197, 255); flex: none; }
+            .card:nth-child(even) .thumb { background: rgb(221, 238, 238); }
+            .card + .card { border-top: 1px solid rgb(238, 238, 238); }
+            .card h3 { margin: 0 0 6px; font-size: 16px; }
+            .card p { margin: 0; color: rgb(102, 102, 102); }
+            .card .meta { margin-top: 6px; font-size: 12px; color: rgb(153, 153, 153); }
+            .card:hover h3 { color: rgb(0, 102, 204); }
+        "#;
+        fn push_card(html: &mut String, k: usize) {
+            html.push_str(&format!(
+                "<article class=card><div class=thumb></div><div class=body>\
+                 <h3>Item {k} title</h3><p>Description number {k} with some ordinary words.</p>\
+                 <div class=meta>author{k} \u{b7} {} views</div></div></article>",
+                k * 37
+            ));
+        }
+        fn append_card(doc: &mut Document, list: NodeId, k: usize) {
+            let card = doc.create_element("article", Namespace::Html, vec![]);
+            doc.set_attribute(card, "class", "card");
+            let thumb = doc.create_element("div", Namespace::Html, vec![]);
+            doc.set_attribute(thumb, "class", "thumb");
+            doc.append_child(card, thumb);
+            let body = doc.create_element("div", Namespace::Html, vec![]);
+            doc.set_attribute(body, "class", "body");
+            let h3 = doc.create_element("h3", Namespace::Html, vec![]);
+            doc.set_text_content(h3, &format!("Item {k} title"));
+            doc.append_child(body, h3);
+            let p = doc.create_element("p", Namespace::Html, vec![]);
+            doc.set_text_content(
+                p,
+                &format!("Description number {k} with some ordinary words."),
+            );
+            doc.append_child(body, p);
+            let meta = doc.create_element("div", Namespace::Html, vec![]);
+            doc.set_attribute(meta, "class", "meta");
+            doc.set_text_content(meta, &format!("author{k} \u{b7} {} views", k * 37));
+            doc.append_child(body, meta);
+            doc.append_child(card, body);
+            doc.append_child(list, card);
+        }
+        let vp = MediaViewport::default();
+        let sheet = Rc::new(parse_stylesheet(CSS));
+        let sheets = [Rc::clone(&sheet)];
+        let state = InteractionState::default();
+        for &base in &[200usize, 1000, 3000] {
+            let mut html = String::from("<!doctype html><body><main id=feed><div id=list>");
+            for k in 0..base {
+                push_card(&mut html, k);
+            }
+            html.push_str("</div></main></body>");
+            let mut doc = parse_html(&html);
+            let list = doc.get_element_by_id("list").unwrap();
+            let mut cache = StyleCache::default();
+            // Cold pass fills the cache; after that each dose appends DOSE cards.
+            let cold = std::time::Instant::now();
+            let styles = cache.compute(&doc, &sheets, vp, &state);
+            let cold_ms = cold.elapsed().as_micros() as usize;
+            let expected_cold = compute_styles_from_root(
+                &doc,
+                doc.root(),
+                sheets.iter().map(Rc::as_ref),
+                vp,
+                &state,
+            );
+            assert_eq!(styles.len(), expected_cold.len());
+            let mut next = base;
+            let mut timings = Vec::new();
+            let mut invalids = Vec::new();
+            for _ in 0..DOSES {
+                for k in next..next + DOSE {
+                    append_card(&mut doc, list, k);
+                }
+                next += DOSE;
+                let start = std::time::Instant::now();
+                let styles = cache.compute(&doc, &sheets, vp, &state);
+                timings.push(start.elapsed().as_micros() as usize);
+                invalids.push(cache.nodes.invalid_count);
+                // Reuse must match a sequential full recomputation exactly.
+                let expected = compute_styles_from_root(
+                    &doc,
+                    doc.root(),
+                    sheets.iter().map(Rc::as_ref),
+                    vp,
+                    &state,
+                );
+                assert_eq!(styles.len(), expected.len(), "base={base}");
+                for (id, st) in &styles {
+                    assert_eq!(st, &expected[&id], "dose mismatch on {id:?} at base={base}");
+                }
+            }
+            timings.sort_unstable();
+            let total: usize = timings.iter().sum();
+            eprintln!(
+                "dose-append base={base} nodes={} cold={}us doses={} total={}us \
+                 med={}us p90={}us max={}us invalid[min={} max={}]",
+                styles.len(),
+                cold_ms,
+                DOSES,
+                total,
+                timings[DOSES / 2],
+                timings[DOSES * 9 / 10],
+                timings[DOSES - 1],
+                invalids.iter().min().unwrap(),
+                invalids.iter().max().unwrap(),
+            );
+        }
+    }
 }
