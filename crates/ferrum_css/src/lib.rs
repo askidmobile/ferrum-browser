@@ -78,6 +78,33 @@ mod tests {
     }
 
     #[test]
+    fn implicit_scope_limits_cannot_borrow_ancestors_above_the_root() {
+        let doc = parse_html(r#"<body class="outside">
+          <section class="area">
+            <div class="limit"><div id="outer" class="target"></div></div>
+            <div class="outside"><div class="limit"><div id="inner" class="target"></div></div></div>
+            <div class="other"><div id="other" class="target"></div></div>
+          </section>
+        </body>"#);
+        for (stop, outer) in [
+            (".outside .limit", 51.),
+            (":scope .outside .limit", 51.),
+            ("& .outside .limit", 51.),
+            (".outside :scope .limit", 11.),
+            (".outside & .limit", 11.),
+        ] {
+            let sheet = parse_stylesheet(&format!(
+                ".target{{width:11px}} @scope (.area) to ({stop}, > .other) {{ .target{{width:51px}} }}"
+            ));
+            let styles = compute_styles(&doc, &[sheet], MediaViewport::default(), &InteractionState::default());
+            for (id, expected) in [("outer", outer), ("inner", 11.), ("other", 11.)] {
+                let style = &styles[&doc.get_element_by_id(id).unwrap()];
+                assert_eq!(style.width, LengthVal::Px(expected), "{stop} at {id}");
+            }
+        }
+    }
+
+    #[test]
     fn import_at_eof_uses_the_same_rules_as_a_semicolon() {
         for css in [
             r#"@import url("theme.css")"#,

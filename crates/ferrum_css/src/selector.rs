@@ -126,6 +126,38 @@ pub fn parse_selector_list(input: &str) -> Result<Vec<ComplexSelector>, String> 
     parse_list(input, 0)
 }
 
+/// Each selector in a scope limit is relative to its root unless it already
+/// names the root. Inspect parsed pseudos so a quoted ":scope" is just data.
+pub(crate) fn parse_scope_limits(input: &str) -> Option<Vec<ComplexSelector>> {
+    fn anchored(selector: &ComplexSelector) -> bool {
+        selector.parts.iter().any(|part| part.pseudos.iter().any(|pseudo| match pseudo {
+            PseudoClass::Scope => true,
+            PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list)
+            | PseudoClass::Host(list) | PseudoClass::HostContext(list)
+            | PseudoClass::Slotted(list) => list.iter().any(anchored),
+            PseudoClass::Has(list) => list.iter().any(|r| anchored(&r.selector)),
+            _ => false,
+        }))
+    }
+    let mut limits = Vec::new();
+    for raw in crate::values::split_top_level_char(input, b',') {
+        let mut selector = if raw.starts_with(['>', '+', '~']) {
+            parse_complex_selector(&format!(":scope {raw}"), 0).ok()?
+        } else {
+            parse_complex_selector(raw, 0).ok()?
+        };
+        if !anchored(&selector) {
+            selector.parts.insert(0, CompoundSelector {
+                pseudos: vec![PseudoClass::Scope],
+                ..CompoundSelector::default()
+            });
+            selector.combinators.insert(0, Combinator::Descendant);
+        }
+        limits.push(selector);
+    }
+    Some(limits)
+}
+
 fn is_supported_complex_selector(sel: &ComplexSelector) -> bool {
     sel.parts.iter().all(|part| {
         part.pseudos.iter().all(|ps| match ps {

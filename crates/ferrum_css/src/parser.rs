@@ -997,7 +997,14 @@ fn parse_scoped_block(
         let limit = rest[2..].trim();
         if limit.len() > MAX_SINGLE_SELECTOR_BYTES || find_matching_paren(limit, 0) != limit.len().checked_sub(1)
             || limit.len() < 3 { return; }
-        let Ok(stops) = parse_selector_list(&limit[1..limit.len()-1]) else { return; };
+        let raw = &limit[1..limit.len()-1];
+        let replaced = replace_unquoted_ampersand(raw, ":scope", MAX_SINGLE_SELECTOR_BYTES);
+        let stops = match &replaced {
+            AmpReplace::NotFound => raw,
+            AmpReplace::Replaced(s) => s.as_str(),
+            AmpReplace::Overflow => return,
+        };
+        let Some(stops) = crate::selector::parse_scope_limits(stops) else { return; };
         let roots = if let Some(raw) = root {
             let Ok(roots) = parse_selector_list(raw) else { return; };
             roots
@@ -1113,6 +1120,13 @@ fn replace_unquoted_ampersand(child: &str, parent: &str, max_bytes: usize) -> Am
             }
             out.push(b as char);
             i += 1;
+        } else if b == b'\\' {
+            let next = crate::values::advance_css_escape(child, i);
+            if out.len().saturating_add(next - i) > max_bytes {
+                return AmpReplace::Overflow;
+            }
+            out.push_str(&child[i..next]);
+            i = next;
         } else if b == b'&' {
             found = true;
             if out.len().saturating_add(parent.len()) > max_bytes {
