@@ -39,13 +39,7 @@ pub(super) struct Pan {
 }
 
 impl Pan {
-    pub fn capture(
-        tab: &mut Tab,
-        frame: &Frame,
-        fonts: &mut FontSystem,
-        caret: bool,
-        recent: bool,
-    ) -> Option<Self> {
+    pub fn capture(tab: &mut Tab, frame: &Frame, caret: bool, recent: bool) -> Option<Self> {
         if tab.needs_style_and_layout
             || !tab.smooth_wheel_enabled
             || tab.inspected_node.is_some()
@@ -100,7 +94,7 @@ impl Pan {
         if !layout.independent_root_plane((tab.scroll_x, tab.scroll_y), tab.zoom, &ids) {
             return None;
         }
-        let js = tab.js.as_ref()?;
+        let js = tab.js.as_mut()?;
         let vp = Rect {
             x: 0.,
             y: 0.,
@@ -113,7 +107,7 @@ impl Pan {
             ferrum_layout::paint_plane(
                 Some(&tab.svg_sprites),
                 painter,
-                fonts,
+                &mut js.fonts,
                 PaintWebpageParams {
                     doc: &js.doc,
                     layout,
@@ -306,7 +300,7 @@ mod tests {
         let mut storage = BrowserStorage::in_memory();
         let url = Url::parse("about:blank").unwrap();
         let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 400., 240.);
-        let rows = "<section></section><div></div>".repeat(50);
+        let rows = "<section>row</section><div>строка</div>".repeat(50);
         tab.install_html_document(url,format!(
             "<!doctype html><style>body{{margin:0}}section{{height:25px;background:#eef}}div{{height:36px;background:#aad}}</style><body>{extra}{rows}"
         ),None,None,&mut storage);
@@ -349,8 +343,7 @@ mod tests {
     fn pending_wheel_does_not_drain_input_and_matches_root_pixels() {
         for dy in [-90., 120., 700.] {
             let (mut tab, frame, mut fonts, vp, pipe) = root("");
-            let mut pan =
-                Pan::capture(&mut tab, &frame, &mut fonts, false, true).expect("single root");
+            let mut pan = Pan::capture(&mut tab, &frame, false, true).expect("single root");
             pipe.lock()
                 .enqueue(Input::Wheel(vp, 135., 130., 0., dy, Modifiers::default()));
             pipe.interrupt.request_yield();
@@ -383,15 +376,15 @@ mod tests {
             "<article style='height:25px;overflow:auto'><div></div><div></div></article>",
             "<aside style='position:sticky;top:0'>moving boundary</aside>",
         ] {
-            let (mut tab, frame, mut fonts, _, _) = root(html);
+            let (mut tab, frame, _, _, _) = root(html);
             assert!(
-                Pan::capture(&mut tab, &frame, &mut fonts, false, true).is_none(),
+                Pan::capture(&mut tab, &frame, false, true).is_none(),
                 "{html}"
             );
         }
         let (mut tab, frame, mut fonts, vp, pipe) =
             root("<script>window.addEventListener('wheel',()=>{},{passive:true})</script>");
-        let mut pan = Pan::capture(&mut tab, &frame, &mut fonts, false, true).unwrap();
+        let mut pan = Pan::capture(&mut tab, &frame, false, true).unwrap();
         for dy in [100., -100.] {
             pipe.lock()
                 .enqueue(Input::Wheel(vp, 150., 130., 0., dy, Modifiers::default()));

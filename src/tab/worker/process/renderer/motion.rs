@@ -467,17 +467,10 @@ impl MotionPump {
             .last_scroll_input
             .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
         let scene = if video.is_none()
-            && let Some(layer) = pan::Pan::capture(
-                &mut renderer.tab,
-                frame,
-                &mut renderer.fonts,
-                view.caret,
-                recent,
-            ) {
-            Content::Pan(layer)
-        } else if let Some(scroll) =
-            scroll::Scroll::capture(&mut renderer.tab, frame, &mut renderer.fonts, view.caret)
+            && let Some(layer) = pan::Pan::capture(&mut renderer.tab, frame, view.caret, recent)
         {
+            Content::Pan(layer)
+        } else if let Some(scroll) = scroll::Scroll::capture(&mut renderer.tab, frame, view.caret) {
             Content::Scroll(scroll)
         } else if let Some(animation) = Scene::capture(&renderer.tab, frame, video) {
             Content::Animation(animation)
