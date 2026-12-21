@@ -102,6 +102,57 @@ mod tests {
     }
 
     #[test]
+    fn mixed_currentcolor_uses_final_foreground_for_borders_and_backgrounds() {
+        let doc = parse_html(r#"<body style="color:red">
+            <div id="early"></div><div id="late"></div><div id="layered"></div>
+            <div id="inline" style="color:lime"></div><div id="inherited"></div>
+            <div id="self"></div><div id="pseudo"></div><div id="reset"></div>
+        </body>"#);
+        let sheet = parse_stylesheet(r#"
+            @layer base, app;
+            @layer base { #layered { color:lime } }
+            @layer app { #layered { color:red; color:revert-layer } }
+            div {
+                --mix: color-mix(in srgb, currentColor, blue);
+                border:1px solid; border-color:color-mix(in srgb,currentColor,blue);
+                background-color:var(--mix)
+            }
+            #early { color:lime; border-color:var(--mix); background-color:var(--mix) }
+            #late { border:1px solid; border-color:color-mix(in srgb,currentColor,blue);
+                    background-color:var(--mix); color:lime }
+            #inherited { color:blue; color:currentColor }
+            #self { color:lime; color:color-mix(in srgb, currentColor, blue) }
+            #pseudo::before {
+                content:"x"; border:1px solid color-mix(in srgb,currentColor,blue);
+                background:color-mix(in srgb,currentColor,blue); color:lime
+            }
+            #pseudo::after {
+                content:"y"; position:absolute;
+                background-color:var(--mix); color:lime
+            }
+            #reset {
+                color:blue; all:unset; background:var(--mix);
+                border:1px solid var(--mix); color:lime !important
+            }
+        "#);
+        let styles = compute_styles(&doc, &[sheet], MediaViewport::default(), &InteractionState::default());
+        let style = |id| &styles[&doc.get_element_by_id(id).unwrap()];
+        for id in ["early", "late", "layered", "inline", "reset", "pseudo"] {
+            let target = if id == "pseudo" { style(id).before_block.as_deref().unwrap() } else { style(id) };
+            assert_eq!(target.color, CssColor::rgb(0, 255, 0), "{id}");
+            assert_eq!(target.border_top_color, CssColor::rgb(0, 128, 128), "border {id}");
+            assert_eq!(target.background_color, CssColor::rgb(0, 128, 128), "background {id}");
+        }
+        assert_eq!(style("inherited").color, CssColor::rgb(255, 0, 0));
+        let after = style("pseudo").after_positioned.as_deref().unwrap();
+        assert_eq!(after.color, CssColor::rgb(0, 255, 0));
+        assert_eq!(after.background_color, CssColor::rgb(0, 128, 128));
+        assert_eq!(style("inherited").background_color, CssColor::rgb(128, 0, 128));
+        assert_eq!(style("self").color, CssColor::rgb(128, 0, 128));
+        assert_eq!(style("self").border_top_color, CssColor::rgb(64, 0, 192));
+    }
+
+    #[test]
     fn implicit_scope_limits_cannot_borrow_ancestors_above_the_root() {
         let doc = parse_html(r#"<body class="outside">
           <section class="area">

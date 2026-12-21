@@ -7,6 +7,10 @@ thread_local! {
     static INITIAL: ComputedStyle = ComputedStyle::default();
 }
 
+pub(super) fn initial_color() -> CssColor {
+    INITIAL.with(|style| style.color)
+}
+
 fn inherited(name: &str) -> bool {
     matches!(
         name,

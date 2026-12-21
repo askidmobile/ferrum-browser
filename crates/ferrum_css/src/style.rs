@@ -2332,6 +2332,18 @@ fn compute_node<'a, 'b>(
         container: Some(containers.units()),
     };
 
+    // Resolve currentColor after custom properties and color-scheme, before
+    // parsing dependent paint values in physical, logical or shorthand form.
+    let paint = DeclarationContext {
+        units: unit_ctx,
+        color: cascaded_color(
+            &style,
+            parent_style,
+            matched.iter().filter(|m| m.pseudo_el.is_none()).map(|m| (m.decl, Some(m))),
+            &rollback_levels,
+        ),
+    };
+
     // Pass C: Apply all cascaded declarations
     let mut legacy_box = false;
     let mut legacy_direction = FlexDirection::Row;
@@ -2507,16 +2519,6 @@ fn compute_node<'a, 'b>(
                     }
                     "top" => ap.top = parse_px(v, unit_ctx),
                     "left" => ap.left = parse_px(v, unit_ctx),
-                    "color" => {
-                        if let Some(c) = parse_color_themed(v, style.color, style.dark_color_scheme) {
-                            ap.color = c;
-                        }
-                    }
-                    "background" | "background-color" => {
-                        if let Some(c) = parse_color_themed(v, style.color, style.dark_color_scheme) {
-                            ap.background_color = c;
-                        }
-                    }
                     "font" => {
                         if let Some(p) = parse_font_shorthand(v, style.font_weight, unit_ctx) {
                             ap.font_size = p.font_size.clamp(0.0, 400.0);
@@ -2593,7 +2595,7 @@ fn compute_node<'a, 'b>(
                             parent_style,
                             &item.property,
                             iv,
-                            unit_ctx,
+                            paint,
                             parent_unit_ctx,
                         );
                     }
@@ -2626,7 +2628,7 @@ fn compute_node<'a, 'b>(
             parent_style,
             &m.decl.property,
             trimmed_val,
-            unit_ctx,
+            paint,
             parent_unit_ctx,
         );
     }
@@ -2809,6 +2811,12 @@ fn compute_node<'a, 'b>(
             ast.content_url = after_content_url;
             ast.finish_line_height();
             finalize_box_paint(&mut ast);
+            // The lightweight positioned representation shares the
+            // pseudo-element's actual cascade, including custom properties.
+            if let Some(ap) = &mut style.after_positioned {
+                ap.color = ast.color;
+                ap.background_color = ast.background_color;
+            }
             style.after_out_of_flow = matches!(ast.position,Position::Absolute|Position::Fixed);
             let has_rich_box = ast.background_image_url.is_some()
                 || !ast.background_layers.is_empty()
@@ -3028,13 +3036,60 @@ fn extract_presentational_attrs(el: &ferrum_html::ElementData) -> Vec<Declaratio
     out
 }
 
+#[derive(Clone, Copy)]
+struct DeclarationContext {
+    units: UnitContext,
+    color: CssColor,
+}
+
+// The text color is independent of other paint declarations. Its own
+// currentColor (even inside a nested color-mix) means the inherited color.
+// Use the same layer boundaries as the main pass without cloning styles.
+fn cascaded_color<'a>(
+    style: &ComputedStyle,
+    parent: &ComputedStyle,
+    declarations: impl Iterator<Item = (&'a Declaration, Option<&'a MatchedDecl<'a>>)>,
+    rollback_levels: &[(u8, u32)],
+) -> CssColor {
+    let mut color = parent.color;
+    let mut ua = None;
+    let mut layers = layers::Rollback::new(rollback_levels);
+    for (decl, matched) in declarations {
+        if !matches!(decl.property.as_str(), "color" | "all") {
+            continue;
+        }
+        if let Some(m) = matched {
+            if m.key.0 >= 1 {
+                ua.get_or_insert(color);
+            }
+            layers.enter(m, || color);
+        }
+        let value = style.custom_props.substitute(&decl.value);
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("revert-layer") {
+            color = matched.and_then(|m| layers.before(m)).copied().or(ua).unwrap_or(parent.color);
+        } else if value.eq_ignore_ascii_case("revert") {
+            color = ua.unwrap_or(parent.color);
+        } else if value.eq_ignore_ascii_case("initial") {
+            color = wide::initial_color();
+        } else if value.eq_ignore_ascii_case("inherit") || value.eq_ignore_ascii_case("unset") {
+            color = parent.color;
+        } else if decl.property == "color"
+            && let Some(c) = parse_color_themed(value, parent.color, style.dark_color_scheme)
+        {
+            color = c;
+        }
+    }
+    color
+}
+
 fn resolve_pseudo_unit_ctx(
     pseudo: &mut ComputedStyle,
     parent: &ComputedStyle,
     decls: &[&Declaration],
     parent_unit_ctx: UnitContext,
     viewport_dark_mode: bool,
-) -> UnitContext {
+) -> DeclarationContext {
     for decl in decls {
         if decl.property.starts_with("--") {
             continue;
@@ -3106,9 +3161,9 @@ fn resolve_pseudo_unit_ctx(
             _ => {}
         }
     }
-    UnitContext {
-        font_size: pseudo.font_size,
-        ..parent_unit_ctx
+    DeclarationContext {
+        units: UnitContext { font_size: pseudo.font_size, ..parent_unit_ctx },
+        color: cascaded_color(pseudo, parent, decls.iter().map(|&d| (d, None)), &[]),
     }
 }
 
@@ -3213,7 +3268,7 @@ fn apply_declaration(
     parent: &ComputedStyle,
     prop: &str,
     val: &str,
-    ctx: UnitContext,
+    context: DeclarationContext,
     parent_ctx: UnitContext,
 ) {
     let prop = crate::shorthand::canonical_property_alias(map_logical_prop(prop, st.direction_rtl));
@@ -3234,7 +3289,7 @@ fn apply_declaration(
         st.motion.get_or_insert_with(Default::default).set(motion_prop, val);
         return;
     }
-    let cc = st.color;
+    let DeclarationContext { units: ctx, color: cc } = context;
     let dark = st.dark_color_scheme;
 
     match prop {
@@ -3988,7 +4043,7 @@ fn apply_declaration(
             if val.eq_ignore_ascii_case("currentcolor") {
                 st.color = parent.color;
                 st.own_text_props &= !text_prop_bits::COLOR;
-            } else if let Some(c) = parse_color_themed(val, cc, dark) {
+            } else if let Some(c) = parse_color_themed(val, parent.color, dark) {
                 st.color = c;
                 st.own_text_props |= text_prop_bits::COLOR;
             }
