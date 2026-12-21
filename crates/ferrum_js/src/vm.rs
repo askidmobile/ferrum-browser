@@ -2254,6 +2254,15 @@ impl JsRuntime {
         for &proto in self.dom_interfaces.values() {
             mark_obj(proto, &mut obj_marked, &mut obj_work);
         }
+        // Compiled inline handlers pin their closure and §8.1.7.1 scope
+        // chain; entries of torn-down realms are dropped with their objects.
+        self.events.attr_handlers.retain(|key, entry| {
+            if !self.realms.is_active_identity(key.realm, key.realm_generation) {
+                return false;
+            }
+            mark_obj(entry.f, &mut obj_marked, &mut obj_work);
+            true
+        });
         if let Some(langs_obj) = self.navigator_languages_obj {
             mark_obj(langs_obj, &mut obj_marked, &mut obj_work);
         }

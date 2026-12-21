@@ -7,6 +7,7 @@ use crate::{
 };
 use ferrum_html::NodeId;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hasher;
 
 pub(crate) mod web_storage;
 mod progress;
@@ -27,6 +28,35 @@ pub(crate) struct PointerCapture {
     pub(crate) capture: HashMap<i32, NodeId>,
     pub(crate) pending: HashMap<i32, NodeId>,
 }
+
+/// WHATWG HTML §8.1.7.1 keeps one compiled handler function per element and
+/// attribute in an internal slot. This key mirrors that slot: the node, the
+/// generation of its attributes, the owning realm identity and the lexical
+/// scope chain objects (document, optional form, element). Any attribute
+/// write bumps `attribute_generation`; navigation swaps in a fresh runtime.
+/// The entry stores the handler source and a hit only counts when it still
+/// matches, so the name hash never has to be collision-free.
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) struct AttrHandlerKey {
+    attr_hash: u64,
+    node: NodeId,
+    owner_doc: NodeId,
+    attr_generation: u64,
+    pub(crate) realm: u16,
+    pub(crate) realm_generation: u64,
+    scopes: [usize; 3],
+    scope_count: u8,
+}
+
+/// A compiled inline handler plus the source it was built from (verified on
+/// every cache hit).
+pub(crate) struct AttrHandlerEntry {
+    code: String,
+    pub(crate) f: ObjId,
+}
+
+/// Upper bound for compiled inline handlers kept per runtime.
+const MAX_ATTR_HANDLERS: usize = 256;
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -58,6 +88,9 @@ pub(crate) struct State {
     /// Conservative superset of `NodeId`s present in `JsRuntime::node_listeners`
     /// so event dispatch and wheel checks skip non-listened ancestors with zero `String` allocations.
     pub(crate) listened_nodes: HashSet<NodeId>,
+    /// Compiled inline `on*` handlers keyed by `AttrHandlerKey` (see above).
+    pub(crate) attr_handlers:
+        crate::value::fxhash::FxHashMap<AttrHandlerKey, AttrHandlerEntry>,
 }
 #[derive(Default)]
 struct Signal {
@@ -958,13 +991,70 @@ fn property(rt: &mut JsRuntime, id: ObjId, name: &str, event: ObjId) {
                 }
                 scopes.push(wrap_dom_node(rt, elem_nid));
             }
-            rt.compile_event_handler(&code, &scopes)
+            match node {
+                Some(n) => compiled_attribute_handler(rt, key, n, &code, &scopes),
+                None => rt.compile_event_handler(&code, &scopes),
+            }
         });
         if let Some(JsVal::Object(f)) = compiled {
             call(rt, f, id, event, true);
         }
     }
 }
+
+/// Compiles (or reuses) the inline `on*` handler function for `node`, keyed
+/// by `AttrHandlerKey`. Cached functions pin their §8.1.7.1 scope chain, so
+/// the GC marks them alongside the elements they wrap.
+fn compiled_attribute_handler(
+    rt: &mut JsRuntime,
+    attr: &str,
+    node: NodeId,
+    code: &str,
+    scopes: &[JsVal],
+) -> Option<JsVal> {
+    let key = {
+        let owner_doc = rt.doc.nodes[node.0].owner_doc;
+        let attr_generation = rt.doc.as_element(node).map_or(0, |el| el.attribute_generation);
+        let (realm, realm_generation) = rt.realms.realm_identity(rt.realms.current)?;
+        let mut hasher = crate::value::fxhash::FxHasher::default();
+        hasher.write(attr.as_bytes());
+        let mut slots = [0usize; 3];
+        let mut scope_count = 0usize;
+        for scope in scopes {
+            let JsVal::Object(obj) = scope else { return None };
+            if scope_count == slots.len() {
+                return None;
+            }
+            slots[scope_count] = obj.0;
+            scope_count += 1;
+        }
+        AttrHandlerKey {
+            attr_hash: hasher.finish(),
+            node,
+            owner_doc,
+            attr_generation,
+            realm,
+            realm_generation,
+            scopes: slots,
+            scope_count: scope_count as u8,
+        }
+    };
+    if let Some(entry) = rt.events.attr_handlers.get(&key)
+        && entry.code == code
+    {
+        return Some(JsVal::Object(entry.f));
+    }
+    let compiled = rt.compile_event_handler(code, scopes)?;
+    let JsVal::Object(f) = compiled else { return Some(compiled) };
+    if rt.events.attr_handlers.len() >= MAX_ATTR_HANDLERS {
+        rt.events.attr_handlers.clear();
+    }
+    rt.events
+        .attr_handlers
+        .insert(key, AttrHandlerEntry { code: code.to_owned(), f });
+    Some(JsVal::Object(f))
+}
+
 fn phase(rt: &mut JsRuntime, id: ObjId, name: &str, ev: ObjId, capture: bool, at_target: bool) {
     if own(rt, ev, "_stopped").to_bool() {
         return;

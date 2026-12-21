@@ -651,6 +651,19 @@ impl SelectedImage {
     }
 }
 
+/// Persistent per-document element-id index entry: the first element in tree
+/// order carrying the id and the total number of connected elements with it.
+#[derive(Debug, Clone, Copy)]
+struct IdEntry {
+    first: NodeId,
+    count: u32,
+}
+
+/// Caps for the persistent id index; oversized documents disable it and
+/// `get_element_by_id` falls back to the ordinary subtree walk.
+const MAX_ID_INDEX_ENTRIES: usize = 16_384;
+const MAX_ID_INDEX_BYTES: usize = 256 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct Document {
     pub nodes: Vec<Node>,
@@ -680,6 +693,11 @@ pub struct Document {
     /// Last change to tree order or an ID. Styling and unrelated attributes
     /// need not invalidate the script engine's document ID index.
     pub id_generation: u64,
+    /// Persistent index of connected element ids: value -> the first element
+    /// in tree order plus how many elements carry that id. `None` once the
+    /// document outgrows the caps below; lookups then fall back to a walk.
+    id_index: Option<HashMap<String, IdEntry>>,
+    id_index_bytes: usize,
     pub mutations: crate::mutation::Observers,
     pub doc_meta: HashMap<NodeId, DocNodeMeta>,
     pub cdata_nodes: std::collections::HashSet<NodeId>,
@@ -724,6 +742,8 @@ impl Document {
             visual_generation: 1,
             tree_mutations: HashMap::new(),
             id_generation: 1,
+            id_index: Some(HashMap::new()),
+            id_index_bytes: 0,
             mutations: Default::default(),
             doc_meta: HashMap::new(),
             cdata_nodes: Default::default(),
@@ -1069,6 +1089,7 @@ impl Document {
     pub fn detach(&mut self, child: NodeId) {
         let Some(node) = self.nodes.get(child.0) else { return; };
         let Some(parent_id) = node.parent else { return; };
+        let was_connected = self.in_document_tree(child);
         let (prev, next) = (node.prev_sibling, node.next_sibling);
         self.child_record(parent_id, child, false);
         if let Some(prev) = prev {
@@ -1084,6 +1105,9 @@ impl Document {
         self.nodes[child.0].parent = None;
         self.nodes[child.0].prev_sibling = None;
         self.nodes[child.0].next_sibling = None;
+        if was_connected {
+            self.id_index_detached(child);
+        }
         if !self.modal_dialogs.is_empty() {
             let subtree = self.including_shadow(child);
             self.modal_dialogs.retain(|id| !subtree.contains(id));
@@ -1127,6 +1151,7 @@ impl Document {
         }
         self.nodes[parent.0].last_child = Some(child);
         self.child_record(parent, child, true);
+        self.id_index_attached(child);
         self.mark_tree_dirty_for(parent);
     }
 
@@ -1175,6 +1200,7 @@ impl Document {
             self.nodes[parent.0].first_child = Some(new_child);
         }
         self.child_record(parent, new_child, true);
+        self.id_index_attached(new_child);
         self.mark_tree_dirty_for(parent);
     }
 
@@ -1338,6 +1364,12 @@ impl Document {
         if target_id.is_empty() {
             return None;
         }
+        // The persistent index maps an id to its first element in tree order;
+        // entries only ever reference elements connected under the document
+        // root, so a hit never needs revalidation.
+        if let Some(table) = &self.id_index {
+            return table.get(target_id).map(|entry| entry.first);
+        }
         for id in self.descendant_ids(self.root()) {
             if let Some(el) = self.as_element(id) {
                 if el.id.as_deref() == Some(target_id) {
@@ -1347,6 +1379,227 @@ impl Document {
         }
         None
     }
+
+    /// True while `node` hangs off the main document root — the subtree that
+    /// `get_element_by_id` scans. Shadow trees and nested documents stay out.
+    fn in_document_tree(&self, node: NodeId) -> bool {
+        self.tree_root_id(node) == self.root()
+    }
+
+    /// True when `a` comes before `b` in document (pre-)order. Only used for
+    /// duplicate-id conflicts; walks the shallow ancestor chains up to the
+    /// shared root and compares sibling positions.
+    fn tree_order_before(&self, a: NodeId, b: NodeId) -> bool {
+        if a == b {
+            return false;
+        }
+        let chain = |mut n: NodeId| -> Vec<NodeId> {
+            let mut path = Vec::new();
+            while let Some(parent) = self.nodes.get(n.0).and_then(|node| node.parent) {
+                path.push(n);
+                n = parent;
+            }
+            path.push(n);
+            path.reverse();
+            path
+        };
+        let (pa, pb) = (chain(a), chain(b));
+        for (sa, sb) in pa.iter().zip(pb.iter()) {
+            if sa != sb {
+                return self.sibling_position(*sa) < self.sibling_position(*sb);
+            }
+        }
+        // One chain is a prefix of the other: the ancestor comes first.
+        pa.len() < pb.len()
+    }
+
+    fn sibling_position(&self, node: NodeId) -> usize {
+        let mut position = 0;
+        let mut cursor = self.nodes.get(node.0).and_then(|n| n.prev_sibling);
+        while let Some(prev) = cursor {
+            position += 1;
+            cursor = self.nodes.get(prev.0).and_then(|n| n.prev_sibling);
+        }
+        position
+    }
+
+    /// Adds `id` (element `holder`) to the persistent index, keeping the
+    /// first element in tree order. Disables the index past the caps.
+    fn id_index_track(&mut self, key: String, holder: NodeId) {
+        let existing = self
+            .id_index
+            .as_ref()
+            .and_then(|table| table.get(&key))
+            .map(|entry| (entry.first, entry.count));
+        match existing {
+            Some((first, count)) => {
+                let first = if self.tree_order_before(holder, first) { holder } else { first };
+                if let Some(entry) = self
+                    .id_index
+                    .as_mut()
+                    .and_then(|table| table.get_mut(&key))
+                {
+                    entry.first = first;
+                    entry.count = count.saturating_add(1);
+                }
+            }
+            None => {
+                let table_len = self.id_index.as_ref().map_or(0, HashMap::len);
+                let bytes = self.id_index_bytes + key.len();
+                if table_len >= MAX_ID_INDEX_ENTRIES || bytes > MAX_ID_INDEX_BYTES {
+                    self.id_index = None;
+                    self.id_index_bytes = 0;
+                    return;
+                }
+                self.id_index_bytes = bytes;
+                if let Some(table) = self.id_index.as_mut() {
+                    table.insert(key, IdEntry { first: holder, count: 1 });
+                }
+            }
+        }
+    }
+
+    fn id_index_drop_entry(&mut self, key: &str) {
+        if let Some(table) = self.id_index.as_mut()
+            && table.remove(key).is_some()
+        {
+            self.id_index_bytes -= key.len();
+        }
+    }
+
+    /// Rebuilds entries for `keys` whose indexed first element is gone or was
+    /// replaced: one document-order pass keeps the first remaining element.
+    fn id_index_recompute(&mut self, keys: Vec<String>) {
+        let Some(mut table) = self.id_index.take() else { return };
+        let mut pending: std::collections::HashSet<String> = keys.into_iter().collect();
+        for id in self.descendant_ids(self.root()) {
+            if pending.is_empty() {
+                break;
+            }
+            let Some(el) = self.as_element(id) else { continue };
+            let Some(key) = el.id.as_ref() else { continue };
+            if pending.remove(key)
+                && let Some(entry) = table.get_mut(key)
+            {
+                entry.first = id;
+            }
+        }
+        for key in pending {
+            if table.remove(&key).is_some() {
+                self.id_index_bytes -= key.len();
+            }
+        }
+        self.id_index = Some(table);
+    }
+
+    /// Index maintenance when `subtree` left the document tree. The caller
+    /// checked connectivity before unlinking; the subtree is already detached.
+    fn id_index_detached(&mut self, subtree: NodeId) {
+        if self.id_index.is_none() {
+            return;
+        }
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        let mut retarget: Vec<String> = Vec::new();
+        for id in std::iter::once(subtree).chain(self.descendant_ids(subtree)) {
+            let Some(el) = self.as_element(id) else { continue };
+            let Some(key) = el.id.as_ref() else { continue };
+            *counts.entry(key.clone()).or_insert(0) += 1;
+            if self
+                .id_index
+                .as_ref()
+                .and_then(|table| table.get(key))
+                .is_some_and(|entry| entry.first == id)
+            {
+                retarget.push(key.clone());
+            }
+        }
+        for (key, removed) in counts {
+            let Some(entry) = self
+                .id_index
+                .as_ref()
+                .and_then(|table| table.get(&key))
+                .map(|entry| (entry.first, entry.count))
+            else {
+                continue;
+            };
+            let count = entry.1.saturating_sub(removed);
+            if count == 0 {
+                self.id_index_drop_entry(&key);
+            } else if let Some(table) = self.id_index.as_mut()
+                && let Some(entry) = table.get_mut(&key)
+            {
+                entry.count = count;
+            }
+        }
+        let retarget: Vec<String> = retarget
+            .into_iter()
+            .filter(|key| self.id_index.as_ref().is_some_and(|table| table.contains_key(key)))
+            .collect();
+        if !retarget.is_empty() {
+            self.id_index_recompute(retarget);
+        }
+    }
+
+    /// Index maintenance when `subtree` entered the document tree. Must be
+    /// called after the subtree has been linked under its parent.
+    fn id_index_attached(&mut self, subtree: NodeId) {
+        if self.id_index.is_none() || self.tree_root_id(subtree) != self.root() {
+            return;
+        }
+        let mut found: Vec<(String, NodeId)> = Vec::new();
+        for id in std::iter::once(subtree).chain(self.descendant_ids(subtree)) {
+            if let Some(el) = self.as_element(id)
+                && let Some(key) = el.id.as_ref()
+            {
+                found.push((key.clone(), id));
+            }
+        }
+        for (key, holder) in found {
+            self.id_index_track(key, holder);
+        }
+    }
+
+    /// Index maintenance when the `id` fast field of a connected element
+    /// changed from `old` to `new`. `ElementData::id` mirrors exactly the
+    /// namespace-less `id` attribute, so callers only pass that mirror.
+    fn id_index_attr_changed(&mut self, holder: NodeId, old: Option<&str>, new: Option<&str>) {
+        if old == new || self.id_index.is_none() || !self.in_document_tree(holder) {
+            return;
+        }
+        if let Some(old_key) = old {
+            let entry = self
+                .id_index
+                .as_ref()
+                .and_then(|table| table.get(old_key))
+                .map(|entry| (entry.first, entry.count));
+            match entry {
+                Some((first, count)) if first == holder => {
+                    if count <= 1 {
+                        self.id_index_drop_entry(old_key);
+                    } else {
+                        if let Some(table) = self.id_index.as_mut()
+                            && let Some(entry) = table.get_mut(old_key)
+                        {
+                            entry.count = count - 1;
+                        }
+                        self.id_index_recompute(vec![old_key.to_owned()]);
+                    }
+                }
+                Some((_, count)) => {
+                    if let Some(table) = self.id_index.as_mut()
+                        && let Some(entry) = table.get_mut(old_key)
+                    {
+                        entry.count = count.saturating_sub(1);
+                    }
+                }
+                None => {}
+            }
+        }
+        if let Some(new_key) = new {
+            self.id_index_track(new_key.to_owned(), holder);
+        }
+    }
+
 
     pub fn get_elements_by_tag_name(&self, root: NodeId, tag: &str) -> Vec<NodeId> {
         if tag == "*" {
@@ -1440,6 +1693,9 @@ impl Document {
                 return;
             }
         }
+        let id_before = (canonical.eq_ignore_ascii_case("id"))
+            .then(|| self.as_element(node).and_then(|el| el.id.clone()))
+            .flatten();
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
             let had_cssom =
@@ -1471,6 +1727,8 @@ impl Document {
         self.mark_tree_mutated(node);
         if canonical.eq_ignore_ascii_case("id") {
             self.id_generation = self.dirty_generation;
+            let id_after = self.as_element(node).and_then(|el| el.id.clone());
+            self.id_index_attr_changed(node, id_before.as_deref(), id_after.as_deref());
         }
     }
 
@@ -1486,6 +1744,9 @@ impl Document {
         };
         self.component_attribute(node, &canonical, None);
         self.attribute_record(node, &canonical, true);
+        let id_before = (canonical.eq_ignore_ascii_case("id"))
+            .then(|| self.as_element(node).and_then(|el| el.id.clone()))
+            .flatten();
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
             let had_cssom =
@@ -1521,6 +1782,8 @@ impl Document {
         self.mark_tree_mutated(node);
         if canonical.eq_ignore_ascii_case("id") {
             self.id_generation = self.dirty_generation;
+            let id_after = self.as_element(node).and_then(|el| el.id.clone());
+            self.id_index_attr_changed(node, id_before.as_deref(), id_after.as_deref());
         }
     }
 
@@ -1588,6 +1851,9 @@ impl Document {
         let old_value = self
             .as_element(node)
             .and_then(|el| el.find_attr_ns(ns, local).map(|i| el.attributes[i].1.clone()));
+        let id_before = (ns.is_none() && local.eq_ignore_ascii_case("id"))
+            .then(|| self.as_element(node).and_then(|el| el.id.clone()))
+            .flatten();
         self.component_attribute_ns(node, ns, local, old_value.as_deref(), Some(value));
         self.attribute_ns_record(node, ns, local, old_value.as_deref());
         let change = self.dirty_generation.wrapping_add(1);
@@ -1636,6 +1902,8 @@ impl Document {
         self.mark_tree_mutated(node);
         if ns.is_none() && local.eq_ignore_ascii_case("id") {
             self.id_generation = self.dirty_generation;
+            let id_after = self.as_element(node).and_then(|el| el.id.clone());
+            self.id_index_attr_changed(node, id_before.as_deref(), id_after.as_deref());
         }
         stored_qname
     }
@@ -1654,6 +1922,9 @@ impl Document {
         };
         self.component_attribute_ns(node, ns, local_name, Some(&old_val), None);
         self.attribute_ns_record(node, ns, local_name, Some(&old_val));
+        let id_before = (ns.is_none() && local_name.eq_ignore_ascii_case("id"))
+            .then(|| self.as_element(node).and_then(|el| el.id.clone()))
+            .flatten();
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
             if ns.is_none() && local_name.eq_ignore_ascii_case("style") {
@@ -1686,6 +1957,8 @@ impl Document {
         self.mark_tree_mutated(node);
         if ns.is_none() && local_name.eq_ignore_ascii_case("id") {
             self.id_generation = self.dirty_generation;
+            let id_after = self.as_element(node).and_then(|el| el.id.clone());
+            self.id_index_attr_changed(node, id_before.as_deref(), id_after.as_deref());
         }
         Some((old_qname, old_val))
     }
