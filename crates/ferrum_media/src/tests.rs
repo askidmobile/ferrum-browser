@@ -82,6 +82,98 @@ fn wpt_movie_5_webm() {
 }
 
 #[test]
+#[ignore = "WPT webcodecs/av1.mp4 and Windows AV1 decoder"]
+fn wpt_av1_mp4() {
+    verify("av1.mp4");
+}
+
+#[test]
+#[ignore = "WPT webcodecs/h265.mp4 and Windows HEVC decoder"]
+fn wpt_hevc_mp4() {
+    let input = asset("h265.mp4");
+    assert_eq!(can_play_type("video/mp4; codecs=hvc1.1.6.L60.90"), "probably");
+    verify("h265.mp4");
+    let p = Player::open(Source::Memory(input)).unwrap();
+    p.configure(0., 1.);
+    wait_until(&p, |s| s.ready && s.picture.is_some());
+    p.seek(500_000);
+    let after = wait_until(&p, |s| !s.seeking && s.position == 500_000);
+    assert_eq!(after.picture.unwrap().pts, 500_000);
+}
+
+#[test]
+#[ignore = "WPT webcodecs/h265.mp4 and Windows HEVC decoder"]
+fn wpt_hevc_in_band_hev1_mse() {
+    // Repackage the same access units as fragmented hev1. Move all hvcC
+    // arrays into the key sample, leaving numOfArrays zero in the init.
+    let mut input = asset("h265.mp4");
+    let original = Movie::open(&mut input).unwrap().tracks.remove(0);
+    let start = input.windows(4).position(|w| w == b"hvcC").unwrap() + 4;
+    let mut config = input[start..start + 23].to_vec();
+    assert_eq!(config[21] & 3, 3);
+    let mut arrays = &input[start + 23..];
+    let mut parameter_sets = Vec::new();
+    let size = |src: &mut &[u8]| u16::from_be_bytes(take(src, 2).unwrap().try_into().unwrap());
+    for _ in 0..config[22] {
+        take(&mut arrays, 1).unwrap();
+        for _ in 0..size(&mut arrays) {
+            let len = size(&mut arrays);
+            parameter_sets.extend_from_slice(&u32::from(len).to_be_bytes());
+            parameter_sets.extend_from_slice(take(&mut arrays, len as usize).unwrap());
+        }
+    }
+    config[22] = 0;
+    let mut file = video_init(b"hev1", 240, 1000, &atom(b"hvcC", &config));
+    let mut packets = Vec::new();
+    let mut entries = Vec::new();
+    for (i, frame) in original.frames.iter().enumerate() {
+        let start = packets.len();
+        if frame.key {
+            packets.extend_from_slice(&parameter_sets);
+        }
+        packets.extend(input.read(frame.offset, frame.size as usize).unwrap());
+        entries.extend(((packets.len() - start) as u32).to_be_bytes());
+        entries.extend((if frame.key { 0x0200_0000u32 } else { 0x0101_0000u32 }).to_be_bytes());
+        entries.extend(((frame.pts / 1000) as i32 - i as i32 * 100).to_be_bytes());
+    }
+    let moof = |offset: u32| {
+        let mut tfhd = 0x0002_0008u32.to_be_bytes().to_vec();
+        tfhd.extend(1u32.to_be_bytes());
+        tfhd.extend(100u32.to_be_bytes());
+        let mut trun = 0x0100_0e01u32.to_be_bytes().to_vec();
+        trun.extend((original.frames.len() as u32).to_be_bytes());
+        trun.extend(offset.to_be_bytes());
+        trun.extend_from_slice(&entries);
+        let mut traf = atom(b"tfhd", &tfhd);
+        traf.extend(atom(b"trun", &trun));
+        atom(b"moof", &atom(b"traf", &traf))
+    };
+    file.extend(moof(moof(0).len() as u32 + 8));
+    file.extend(atom(b"mdat", &packets));
+    let mime = "video/mp4; codecs=hev1.1.6.L93.B0";
+    assert!(MediaType::parse(mime).unwrap().mse_enabled());
+    let b = buffer(&file, mime);
+    let feed = segments::Feed::default();
+    feed.publish(&[&b], None, true).unwrap();
+    let mut view = feed.observe(&mut 0).unwrap();
+    let track = view.movie().tracks[0].clone();
+    assert_eq!(track.frames.len(), original.frames.len());
+    for (frame, source) in track.frames.iter().zip(&original.frames) {
+        assert_eq!(frame.pts, source.pts);
+        assert_eq!(
+            track.packet(frame, &mut view).unwrap(),
+            original.packet(source, &mut input).unwrap()
+        );
+    }
+    let p = Player::open(Source::Segmented(feed)).unwrap();
+    p.configure(0., 1.);
+    wait_until(&p, |s| s.ready && s.picture.is_some());
+    p.seek(500_000);
+    let after = wait_until(&p, |s| !s.seeking && s.position == 500_000);
+    assert_eq!(after.picture.unwrap().pts, 500_000);
+}
+
+#[test]
 #[ignore = "WPT webcodecs/vp8.webm and Windows VP8 decoder"]
 fn wpt_vp8_webm() {
     verify("vp8.webm");
@@ -787,22 +879,23 @@ fn mse_track_ranges_tolerate_micro_gaps_and_split_real_holes() {
     assert_eq!(b.ranges()[1].0, 400_000);
 }
 
-#[test]
-fn fmp4_sample_depends_on_marks_non_keyframe() {
-    fn atom(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + payload.len());
-        out.extend(((8 + payload.len()) as u32).to_be_bytes());
-        out.extend(tag);
-        out.extend(payload);
-        out
-    }
-    let mut vp09 = vec![0u8; 78];
-    vp09[6..8].copy_from_slice(&1u16.to_be_bytes());
-    vp09[24..26].copy_from_slice(&320u16.to_be_bytes());
-    vp09[26..28].copy_from_slice(&180u16.to_be_bytes());
+fn atom(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend(((8 + payload.len()) as u32).to_be_bytes());
+    out.extend(tag);
+    out.extend(payload);
+    out
+}
+
+fn video_init(tag: &[u8; 4], height: u16, duration: u32, extra: &[u8]) -> Vec<u8> {
+    let mut entry = vec![0u8; 78];
+    entry[6..8].copy_from_slice(&1u16.to_be_bytes());
+    entry[24..26].copy_from_slice(&320u16.to_be_bytes());
+    entry[26..28].copy_from_slice(&height.to_be_bytes());
+    entry.extend_from_slice(extra);
 
     let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
-    stsd.extend(atom(b"vp09", &vp09));
+    stsd.extend(atom(tag, &entry));
     let stbl = atom(b"stbl", &atom(b"stsd", &stsd));
     let minf = atom(b"minf", &stbl);
     let mut mdhd = vec![0u8; 24];
@@ -822,10 +915,16 @@ fn fmp4_sample_depends_on_marks_non_keyframe() {
 
     let mut mvhd = vec![0u8; 20];
     mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
-    mvhd[16..20].copy_from_slice(&100u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&duration.to_be_bytes());
     let mut moov_payload = atom(b"mvhd", &mvhd);
     moov_payload.extend(trak);
+    let mut file = atom(b"ftyp", b"isom\0\0\0\0");
+    file.extend(atom(b"moov", &moov_payload));
+    file
+}
 
+#[test]
+fn fmp4_sample_depends_on_marks_non_keyframe() {
     let mut tfhd = Vec::new();
     tfhd.extend(0x0002_0018u32.to_be_bytes()); // default-base-is-moof | default-duration | default-size
     tfhd.extend(1u32.to_be_bytes()); // track id
@@ -848,8 +947,7 @@ fn fmp4_sample_depends_on_marks_non_keyframe() {
     let moof = build_moof(moof_size + 8);
     let mdat = atom(b"mdat", &[0u8; 12]);
 
-    let mut file = atom(b"ftyp", b"isom\0\0\0\0");
-    file.extend(atom(b"moov", &moov_payload));
+    let mut file = video_init(b"vp09", 180, 100, &[]);
     file.extend(moof);
     file.extend(mdat);
 

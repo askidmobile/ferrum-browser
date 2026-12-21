@@ -18,11 +18,46 @@ pub struct MediaType {
     pub codecs: Vec<Codec>,
 }
 
+// The video path emits 8-bit NV12 only. Limit the HEVC capability to
+// Main, up to level 5.2, and reject High tier below level 4.
+pub(super) fn hevc_level(level: u8, high_tier: bool) -> bool {
+    matches!(level, 30 | 60 | 63 | 90 | 93 | 120 | 123 | 150 | 153 | 156)
+        && (!high_tier || level >= 120)
+}
+
+// ISO/IEC 14496-15 Annex E. Profile space 0, profile_idc 1 (Main),
+// 32 compatibility flags in hex, tier/level, up to six constraint bytes.
+fn hevc_main(mut parts: std::str::Split<'_, char>) -> Option<Codec> {
+    if parts.next()? != "1" {
+        return None;
+    }
+    let flags = parts.next()?;
+    if !(1..=8).contains(&flags.len()) || !flags.bytes().all(|x| x.is_ascii_hexdigit()) {
+        return None;
+    }
+    let tier_level = parts.next()?;
+    let (tier, level) = tier_level.split_at_checked(1)?;
+    if !matches!(tier, "l" | "h")
+        || !(2..=3).contains(&level.len())
+        || !level.bytes().all(|x| x.is_ascii_digit())
+        || !hevc_level(level.parse().ok()?, tier == "h")
+    {
+        return None;
+    }
+    for (i, byte) in parts.enumerate() {
+        if i >= 6 || byte.len() != 2 || !byte.bytes().all(|x| x.is_ascii_hexdigit()) {
+            return None;
+        }
+    }
+    Some(Codec::Hevc)
+}
+
 fn parse_codec(container: Container, raw: &str) -> Option<Codec> {
     let mut parts = raw.split('.');
     let id = parts.next()?;
     use Container::*;
     match (container, id) {
+        (Mp4, "hvc1" | "hev1") => hevc_main(parts),
         (Mp4, "avc1" | "avc3") => {
             if let Some(profile) = parts.next() {
                 if profile.len() != 6
@@ -119,7 +154,7 @@ impl MediaType {
             }
             for raw in x.split(',') {
                 let codec = parse_codec(container, raw.trim())?;
-                if !video && matches!(codec, Codec::H264 | Codec::Vp8 | Codec::Vp9 | Codec::Av1) {
+                if !video && matches!(codec, Codec::H264 | Codec::Hevc | Codec::Vp8 | Codec::Vp9 | Codec::Av1) {
                     return None;
                 }
                 if !codecs.contains(&codec) {
@@ -172,6 +207,8 @@ fn mime_and_codec_labels() {
         r#"video/webm; codecs="vp8, opus""#,
         "video/webm; codecs=vp8.0",
         "video/mp4; codecs=av01.0.05M.08",
+        "video/mp4; codecs=hev1.1.6.L93.B0",
+        "video/mp4; codecs=hvc1.1.6.L60.90",
         "audio/webm; codecs=opus",
     ] {
         assert!(MediaType::parse(name).is_some(), "{name}");
@@ -179,6 +216,13 @@ fn mime_and_codec_labels() {
     for name in [
         "application/octet-stream",
         "video/mp4; codecs=hvc1",
+        "video/mp4; codecs=hvc1.2.4.L93.B0",
+        "video/mp4; codecs=hev1.1.6.H93.B0",
+        "video/mp4; codecs=hev1.1.6.L90.00.00.00.00.00.00.01",
+        "video/mp4; codecs=hvc1.1.6.L99.00",
+        "video/mp4; codecs=hvc1.1.6.L90.ZZ",
+        "video/webm; codecs=hvc1.1.6.L93.B0",
+        "audio/mp4; codecs=hev1.1.6.L93.B0",
         "video/mp4; codecs=avc1.6E001F",
         "audio/webm; codecs=vp9",
         "audio/webm; codecs=vp8",

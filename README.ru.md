@@ -113,7 +113,7 @@
 | `ferrum_js` | Движок ECMAScript 2026, DOM/Web API, воркеры, потоки, хранилища, fetch/XHR/WebSocket, привязки MSE/WebGL |
 | `ferrum_wasm` | Декодер, валидатор и ВМ WebAssembly 1.0 + Threads/Atomics |
 | `ferrum_webgl` | Компилятор GLSL ES 1.00/3.00 и 3D-конвейер WebGL 1.0/2.0 |
-| `ferrum_media` | Медиаконтейнеры, MSE/ABR, H.264/AV1/VP8/VP9/AAC/Opus/MP3 при наличии соответствующих декодеров Media Foundation |
+| `ferrum_media` | Медиаконтейнеры, MSE/ABR, H.264/HEVC Main (8 бит)/AV1/VP8/VP9/AAC/Opus/MP3 при наличии соответствующих декодеров Media Foundation |
 
 Полный граф зависимостей и поток данных — в [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 

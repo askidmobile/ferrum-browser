@@ -95,12 +95,13 @@ fn count(b: &mut &[u8]) -> Res<usize> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Avc {
+pub(super) struct NalConfig {
     len: usize,
     sets: Vec<u8>,
+    hevc: bool,
 }
-impl Avc {
-    fn parse(config: &[u8]) -> Res<Self> {
+impl NalConfig {
+    fn avc(config: &[u8]) -> Res<Self> {
         if config.first() != Some(&1) {
             return Err(INVALID.into());
         }
@@ -123,7 +124,60 @@ impl Avc {
                 sets.extend_from_slice(set);
             }
         }
-        Ok(Self { len, sets })
+        Ok(Self { len, sets, hevc: false })
+    }
+
+    // ISO/IEC 14496-15 HEVCDecoderConfigurationRecord. Only the Main
+    // profile (8-bit, single-layer 4:2:0) goes through the NV12 path.
+    fn hevc(mut data: &[u8], hvc1: bool) -> Res<Self> {
+        let header = take(&mut data, 23)?;
+        let len = 1 + usize::from(header[21] & 3);
+        if header[0] != 1
+            || header[1] & 0xdf != 1
+            || !types::hevc_level(header[12], header[1] & 0x20 != 0)
+            || header[16] & 3 != 1
+            || header[17] & 7 != 0
+            || header[18] & 7 != 0
+            || len == 3
+        {
+            return Err("Unsupported HEVC configuration".into());
+        }
+        let mut sets = Vec::new();
+        let mut present = 0u8;
+        for _ in 0..header[22] {
+            let array = take(&mut data, 3)?;
+            let kind = array[0] & 63;
+            if !matches!(kind, 32..=34 | 39 | 40) {
+                return Err("Unsupported HEVC configuration array".into());
+            }
+            let count = u16_at(array, 1)?;
+            for _ in 0..count {
+                let size = usize::from(u16_at(take(&mut data, 2)?, 0)?);
+                let nal = take(&mut data, size)?;
+                if !Self::hevc_unit(nal) || nal[0] >> 1 != kind {
+                    return Err("Invalid HEVC configuration unit".into());
+                }
+                if sets.len() + size + 4 > 128 * 1024 {
+                    return Err(LIMIT.into());
+                }
+                if kind <= 34 {
+                    present |= 1 << (kind - 32);
+                }
+                sets.extend_from_slice(&[0, 0, 0, 1]);
+                sets.extend_from_slice(nal);
+            }
+        }
+        // hvc1 carries all parameter sets here. hev1 also permits
+        // in-band VPS, SPS and PPS as part of the sample itself.
+        if !data.is_empty() || (hvc1 && present != 7) {
+            return Err("Invalid HEVC configuration".into());
+        }
+        Ok(Self { len, sets, hevc: true })
+    }
+
+    fn hevc_unit(unit: &[u8]) -> bool {
+        // forbidden_zero_bit, nuh_layer_id == 0 and nuh_temporal_id_plus1 != 0
+        unit.len() >= 3 && unit[0] & 0x81 == 0 && (1..=7).contains(&unit[1])
     }
     pub(super) fn annex_b(&self, mut data: &[u8], key: bool) -> Res<Vec<u8>> {
         let mut out = Vec::with_capacity(data.len() + self.sets.len());
@@ -139,15 +193,50 @@ impl Avc {
             nals += 1;
             if unit.is_empty()
                 || unit[0] & 128 != 0
+                || self.hevc && !Self::hevc_unit(unit)
                 || nals > 8192
                 || out.len() + len + 4 > MAX_PACKET
             {
-                return Err("Invalid AVC unit".into());
+                return Err("Invalid video NAL unit".into());
             }
             out.extend_from_slice(&[0, 0, 0, 1]);
             out.extend_from_slice(unit);
         }
         Ok(out)
+    }
+}
+
+#[test]
+fn hevc_annex_b_rejects_bad_lengths_headers_and_profiles() {
+    let mut config = vec![1, 1, 96, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 60, 0xf0, 0,
+                          0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 3, 0];
+    assert!(NalConfig::hevc(&config, true).is_err()); // missing hvc1 parameter sets
+    let hev1 = NalConfig::hevc(&config, false).unwrap();
+    let packet = [0, 0, 0, 3, 0x28, 1, 0x80];
+    assert_eq!(hev1.annex_b(&packet, true).unwrap(), [0, 0, 0, 1, 0x28, 1, 0x80]);
+    for size in 1..packet.len() {
+        assert!(hev1.annex_b(&packet[..size], false).is_err());
+    }
+    for bad in [[0x80, 1], [0x28, 0], [0x29, 1], [0x28, 8]] {
+        let mut corrupt = packet;
+        corrupt[4..6].copy_from_slice(&bad);
+        assert!(hev1.annex_b(&corrupt, true).is_err());
+    }
+    config[22] = 3;
+    for ty in 32..=34 {
+        config.extend([128 | ty, 0, 1, 0, 3, ty << 1, 1, 0x80]);
+    }
+    let hvc1 = NalConfig::hevc(&config, true).unwrap();
+    assert_eq!(hvc1.annex_b(&packet, true).unwrap().len(), 28);
+    assert_eq!(hvc1.annex_b(&packet, false).unwrap().len(), 7);
+    for size in 0..config.len() {
+        assert!(NalConfig::hevc(&config[..size], true).is_err());
+    }
+    for (index, value) in [(0, 2), (1, 2), (12, 99), (16, 2), (17, 2), (18, 2),
+                           (21, 2), (23, 35), (28, 0x42)] {
+        let mut bad = config.clone();
+        bad[index] = value;
+        assert!(NalConfig::hevc(&bad, true).is_err());
     }
 }
 
@@ -198,12 +287,16 @@ fn sample_entry(id: u64, scale: u32, entry: Atom<'_>) -> Res<Option<Track>> {
     if u16_at(b, 6)? != 1 {
         return Err("Unsupported MP4 data reference".into());
     }
-    let mut avc = None;
+    let mut nals = None;
     let mut compressed_config = Vec::new();
     let cfg = match &entry.tag {
-        b"avc1" | b"avc3" | b"vp09" | b"av01" => {
+        b"avc1" | b"avc3" | b"hev1" | b"hvc1" | b"vp09" | b"av01" => {
             let cfg = b.get(78..).ok_or(INVALID)?;
             let codec = match &entry.tag {
+                b"hev1" | b"hvc1" => {
+                    nals = Some(NalConfig::hevc(first(cfg, b"hvcC")?.data, entry.tag == *b"hvc1")?);
+                    Codec::Hevc
+                }
                 b"vp09" => Codec::Vp9,
                 b"av01" => {
                     let info = first(cfg, b"av1C")?.data;
@@ -214,7 +307,7 @@ fn sample_entry(id: u64, scale: u32, entry: Atom<'_>) -> Res<Option<Track>> {
                     Codec::Av1
                 }
                 _ => {
-                    avc = Some(Avc::parse(first(cfg, b"avcC")?.data)?);
+                    nals = Some(NalConfig::avc(first(cfg, b"avcC")?.data)?);
                     Codec::H264
                 }
             };
@@ -256,7 +349,7 @@ fn sample_entry(id: u64, scale: u32, entry: Atom<'_>) -> Res<Option<Track>> {
         _ => return Ok(None),
     };
     let mut t = Track::new(id, Encoding::Encoded(cfg), scale)?;
-    t.initial.avc = avc.map(Arc::new);
+    t.initial.nals = nals.map(Arc::new);
     t.initial.compressed_config = compressed_config.into();
     Ok(Some(t))
 }

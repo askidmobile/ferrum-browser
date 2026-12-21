@@ -112,7 +112,7 @@ pub enum Encoding {
 #[derive(Clone, Debug)]
 struct Description {
     format: Encoding,
-    avc: Option<Arc<mp4::Avc>>,
+    nals: Option<Arc<mp4::NalConfig>>,
     compressed_config: Arc<[u8]>,
 }
 
@@ -137,7 +137,7 @@ impl Description {
             ) => (a, w, h) == (b, x, y),
             (a, b) => a == b,
         };
-        same && self.avc == other.avc && self.compressed_config == other.compressed_config
+        same && self.nals == other.nals && self.compressed_config == other.compressed_config
     }
 }
 
@@ -164,7 +164,7 @@ impl Track {
             id,
             initial: Description {
                 format,
-                avc: None,
+                nals: None,
                 compressed_config: Arc::default(),
             },
             alternatives: Vec::new(),
@@ -231,8 +231,8 @@ impl Track {
         frame.validate(bytes.size())?;
         let desc = self.description(frame.description)?;
         let data = bytes.read(frame.offset, frame.size as usize)?;
-        if let Some(avc) = &desc.avc {
-            avc.annex_b(&data, frame.key)
+        if let Some(nals) = &desc.nals {
+            nals.annex_b(&data, frame.key)
         } else if frame.key && !desc.compressed_config.is_empty() {
             if desc.compressed_config.len() + data.len() > MAX_PACKET {
                 return Err(LIMIT.into());

@@ -378,7 +378,7 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
         }));
         recordInfo('hevcUnsupported', navigator.mediaCapabilities.decodingInfo({
             type: 'media-source',
-            video: { contentType: 'video/mp4; codecs="hev1.1.6.L93.B0"', width: 1920, height: 1080, bitrate: 4000000, framerate: 30 }
+            video: { contentType: 'video/mp4; codecs="hev1.2.4.L93.B0"', width: 1920, height: 1080, bitrate: 4000000, framerate: 30 }
         }));
         recordInfo('theoraUnsupported', navigator.mediaCapabilities.decodingInfo({
             type: 'file',
@@ -409,6 +409,9 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
         // Cross-check parity with MediaSource.isTypeSupported and video.canPlayType
         var vEl = document.getElementById('v');
         var probes = [
+            ['video/webm; codecs="vp8"', true],
+            ['video/mp4; codecs="hev1.1.6.L93.B0"', true],
+            ['video/mp4; codecs="hvc1.1.6.L60.90"', true],
             ['video/webm; codecs="vp09.00.10.08"', true],
             ['video/mp4; codecs="av01.0.05M.08"', true],
             ['video/mp4; codecs="avc1.42E01E"', true],
