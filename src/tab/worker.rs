@@ -754,6 +754,9 @@ struct Output {
 }
 struct State {
     tick: bool,
+    // A due service turn following a wheel commit may not acknowledge
+    // input which arrived while the committed frame was being published.
+    after_wheel: Option<(View, u64, u64)>,
     force_full_paint: bool,
     closed: bool,
     failed: bool,
@@ -828,6 +831,7 @@ impl Pipe {
             ui_wake,
             state: Mutex::new(State {
                 tick: false,
+                after_wheel: None,
                 force_full_paint: false,
                 closed: false,
                 failed: false,
@@ -870,6 +874,22 @@ impl Pipe {
         #[cfg(windows)]
         if state.next_document.is_some() {
             return None;
+        }
+        // An overlapping stream of wheel packets must not push the service
+        // turn behind yet another input-only frame. Leave those packets,
+        // their yield request and the newer serial available to the pump.
+        // Discrete input, a different document or a new viewport win.
+        if let Some((view, version, serial)) = state.after_wheel.take()
+            && view == state.view && version == self.interrupt.version()
+            && !state.force_full_paint && !state.input.is_empty()
+            && state.input.iter().all(|e| matches!(e, Input::Wheel(..) | Input::Move(..)))
+        {
+            return Some(Work {
+                view, version, serial,
+                input: VecDeque::new(),
+                video_gaps: Vec::new(),
+                force_full_paint: false,
+            });
         }
         state.tick = false;
         let force_full_paint = std::mem::take(&mut state.force_full_paint);
@@ -2691,18 +2711,17 @@ impl Renderer {
         // download callback. The wheel default action has already run, so
         // cancelable listeners and nested scroll routing still take precedence.
         // An input-only burst must not starve observers, media or requests.
-        let present_scroll = scroll_gesture
-            && (tab.scroll_x, tab.scroll_y) != pre_scroll
-            && view.visible && !changed && !tab.needs_style_and_layout
-            && tab.layout.is_some()
-            && self.last_scroll_service.is_some_and(|last| {
-                now.duration_since(last) < Duration::from_millis(48)
-            });
-        // Present an accepted wheel step before running passive wheel, scroll
-        // and image callbacks. Immediately schedule their normal turn so the
-        // motion thread can continue during JS. The 48 ms service limit above
-        // also applies to a continuous stream of new impulses.
-        let commit_wheel = present_scroll && wheel_input && tab.has_active_smooth_scroll();
+        let moved = (tab.scroll_x, tab.scroll_y) != pre_scroll;
+        let can_present = scroll_gesture && view.visible && !changed
+            && !tab.needs_style_and_layout && tab.layout.is_some();
+        let service_due = self.last_scroll_service.is_none_or(|last| {
+            now.duration_since(last) >= Duration::from_millis(48)
+        });
+        let present_scroll = can_present && moved && !service_due;
+        // Taking wheel input retires the previous compositor scene. Even
+        // when a timer is already due, publish the new one before entering
+        // JS. The next turn services the document with that scene armed.
+        let commit_wheel = can_present && wheel_input && (moved || previewed);
         let tick_action = if commit_wheel {
             tab.deferred_tick_work = true;
             TabAction::None
@@ -3017,6 +3036,9 @@ impl Renderer {
             self.last = Some(view);
             self.icon = icon;
             state.tick |= commit_wheel;
+            if commit_wheel && service_due {
+                state.after_wheel = Some((view, version, serial));
+            }
             let out = &mut state.output;
             out.ack = serial;
             if old.0 != tab.nav_generation {
@@ -3740,6 +3762,90 @@ pub(super) fn retains_document(old: Option<&Url>, req: &HttpRequest, push: bool)
 #[cfg(test)]
 mod frame_present_tests {
     use super::*;
+
+    fn scroll_view() -> View {
+        View {
+            w: 400, h: 240, dark: false, reduced_motion: false,
+            preserve_net_log: false, lang: crate::i18n::Language::En,
+            caret: false, visible: true, focused: true, panel: None, gpu_video: false,
+        }
+    }
+
+    #[test]
+    fn wheel_crossing_service_deadline_publishes_before_timer() {
+        let view = scroll_view();
+        let pipe = Pipe::new(view);
+        let url = Url::parse("about:blank").unwrap();
+        let mut renderer = Renderer::new(
+            pipe.clone(), 1, url.clone(), HttpClient::new(), BrowserStorage::in_memory(),
+            view, false, TabPopupInit::default(), None,
+        );
+        renderer.tab.install_html_document(url,
+            "<!doctype html><body style='height:5000px'>scroll</body>".into(),
+            None, None, &mut renderer.store);
+        renderer.tab.tick(&mut renderer.store);
+        renderer.tab.ensure_layout(&mut renderer.fonts);
+        renderer.tab.js.as_mut().unwrap().eval_script(
+            "window.ran = 0; setTimeout(() => window.ran++, 0)").unwrap();
+        renderer.last = Some(view);
+        let now = Instant::now();
+        renderer.last_scroll_input = Some(now);
+        renderer.last_scroll_service = Some(now - Duration::from_millis(60));
+        let vp = Rect { x: 0., y: 0., width: 400., height: 240. };
+        let version = pipe.interrupt.version();
+        renderer.render(Work {
+            view, version, serial: 3, video_gaps: Vec::new(), force_full_paint: false,
+            input: VecDeque::from([Input::Wheel(vp, 100., 100., 0., 120., Modifiers::default())]),
+        });
+        let ran = |renderer: &mut Renderer| {
+            renderer.tab.js.as_mut().unwrap().eval_script("window.ran").unwrap().to_number()
+        };
+        assert!(renderer.tab.scroll_y > 0.);
+        assert_eq!(ran(&mut renderer), 0.);
+        {
+            let mut state = pipe.lock();
+            assert!(state.output.frame.is_some());
+            assert!(state.tick);
+            assert_eq!(state.output.ack, 3);
+            state.serial = 3;
+        }
+        let service = pipe.work().unwrap();
+        assert!(service.input.is_empty());
+        renderer.render(service);
+        assert_eq!(ran(&mut renderer), 1.);
+    }
+
+    #[test]
+    fn post_wheel_service_does_not_consume_or_ack_later_input() {
+        let view = scroll_view();
+        let vp = Rect { x: 0., y: 0., width: 400., height: 240. };
+        for discrete in [false, true] {
+            let pipe = Pipe::new(view);
+            {
+                let mut state = pipe.lock();
+                state.after_wheel = Some((view, pipe.interrupt.version(), 5));
+                state.serial = 6;
+                state.tick = true;
+                state.enqueue(Input::Wheel(vp, 120., 120., 0., 40., Modifiers::default()));
+                if discrete { state.enqueue(Input::Task(Command::Char('x'))); }
+            }
+            pipe.interrupt.request_yield();
+            let work = pipe.work().unwrap();
+            if discrete {
+                assert_eq!(work.serial, 6);
+                assert_eq!(work.input.len(), 2);
+            } else {
+                assert_eq!(work.serial, 5);
+                assert!(work.input.is_empty());
+                assert_eq!(pipe.lock().input.len(), 1);
+                assert!(pipe.interrupt.is_yield_requested());
+                let next = pipe.work().unwrap();
+                assert_eq!(next.serial, 6);
+                assert_eq!(next.input.len(), 1);
+            }
+            assert!(!pipe.interrupt.is_yield_requested());
+        }
+    }
 
     #[test]
     fn clicks_and_keyboard_request_a_safe_yield_but_hover_does_not() {
