@@ -117,6 +117,7 @@ impl JsTickTelemetry {
 
 #[derive(Default)]
 pub(crate) struct JsPerfTracker {
+    pub(super) functions: Option<Box<super::quick::profile::Tracker>>,
     active_stage: PerfStage,
     stage_entered: Option<Instant>,
     tick: JsTickTelemetry,

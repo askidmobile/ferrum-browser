@@ -66,6 +66,8 @@ pub(crate) mod wasm;
 mod chain;
 mod calls;
 pub(crate) mod quick;
+pub use quick::profile::{CompileProfile, FallbackReason, FunctionCost, FunctionProfile};
+use quick::profile::Path as DispatchPath;
 pub(crate) mod array;
 
 use crate::ast::*;
@@ -6220,7 +6222,7 @@ impl JsRuntime {
                     self.switch_realm(target_realm);
                 }
                 self.call_depth += 1;
-                let result = func(self, receiver, &[]);
+                let result = self.direct_builtin(func, receiver, &[]);
                 self.call_depth -= 1;
                 if self.realms.current != saved_realm {
                     self.switch_realm(saved_realm);
@@ -6268,7 +6270,7 @@ impl JsRuntime {
         };
         let initial_frame = frame_for(&self.heap, fn_obj, new_target.is_some());
         self.active_calls.push(initial_frame);
-        let mut result = self.call_function_inner(fn_obj, this_val, args,new_target,&mut next);
+        let mut result = self.dispatch_function(fn_obj, this_val, args,new_target,&mut next);
         self.release_call_scopes(first_scope);
         while let Some(call)=next.take() {
             // The previous activation no longer has any pending cleanup.
@@ -6279,7 +6281,7 @@ impl JsRuntime {
             }
             let replacement = frame_for(&self.heap, call.function, false);
             *self.active_calls.last_mut().unwrap() = replacement;
-            result=self.call_function_inner(call.function,call.receiver,&call.args,None,&mut next);
+            result=self.dispatch_function(call.function,call.receiver,&call.args,None,&mut next);
             self.recycle_args(call.args);
             self.release_call_scopes(first_scope);
         }
@@ -6289,6 +6291,27 @@ impl JsRuntime {
             self.switch_realm(saved_realm);
         }
         self.realms.caller = saved_caller;
+        result
+    }
+
+    #[inline]
+    fn dispatch_function(&mut self, id: ObjId, receiver: JsVal, args: &[JsVal],
+        target: Option<ObjId>, next: &mut Option<calls::Call>) -> Result<JsVal, JsVal> {
+        if self.perf.functions.is_some() {
+            self.dispatch_profiled(id, receiver, args, target, next)
+        } else {
+            self.call_function_inner(id, receiver, args, target, next)
+        }
+    }
+
+    #[inline]
+    fn direct_builtin(&mut self, func: NativeFn, receiver: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+        let Some(tracker) = self.perf.functions.as_deref_mut() else {
+            return func(self, receiver, args);
+        };
+        tracker.enter(DispatchPath::Builtin);
+        let result = func(self, receiver, args);
+        self.perf.functions.as_deref_mut().unwrap().leave();
         result
     }
 
@@ -6402,6 +6425,9 @@ impl JsRuntime {
                     && let Some(code) = &ast.fast_num
                     && let Some(value) = crate::fastnum::eval_args(code, args)
                 {
+                    if let Some(tracker) = &mut self.perf.functions {
+                        tracker.route(DispatchPath::Numeric);
+                    }
                     return Ok(JsVal::Number(value));
                 }
                 // Small single-expression functions (getters, callbacks, tiny
@@ -6410,6 +6436,20 @@ impl JsRuntime {
                 enum TinyBody<'a> {
                     Return(&'a JsExpr),
                     Stmt(&'a JsExpr),
+                }
+                // Look through parentheses and the last comma operand just
+                // as return_expr does. A wrapper alone must not add a
+                // statement step, or hide a strict tail call.
+                fn needs_tail_path(mut expr: &JsExpr) -> bool {
+                    loop {
+                        match expr {
+                            JsExpr::Sequence(list) if !list.is_empty() => expr = list.last().unwrap(),
+                            JsExpr::Binary(JsBinOp::And | JsBinOp::Or | JsBinOp::Nullish, _, right) => expr = right,
+                            JsExpr::OptionalChain(chain) => return matches!(&**chain, JsExpr::Call(_)),
+                            JsExpr::Call(_) | JsExpr::Ternary(..) | JsExpr::TaggedTemplate(_) => return true,
+                            _ => return false,
+                        }
+                    }
                 }
                 let tiny = if new_target.is_none()
                     && ast.constructor.is_none()
@@ -6425,7 +6465,7 @@ impl JsRuntime {
                     match ast.body.as_slice() {
                         [] | [JsStmt::Return(None) | JsStmt::Empty] => return Ok(JsVal::Undefined),
                         [JsStmt::Return(Some(expr))]
-                            if !(ast.strict && matches!(expr, JsExpr::Call(_))) =>
+                            if !(ast.strict && needs_tail_path(expr)) =>
                         {
                             Some(TinyBody::Return(expr))
                         }
@@ -6451,11 +6491,23 @@ impl JsRuntime {
                 } else {
                     this_val
                 };
-                if new_target.is_none() && home.is_none()
-                    && !self.envs[closure.0].with_active
-                    && let Some(program) = quick::Site::get(&ast)
-                {
-                    return program.run(self, closure, &effective_this, args);
+                // The compiler rejects super, private names and dynamic
+                // lookup. An ordinary method may use its actual receiver.
+                let mut probe = None;
+                let reason = if new_target.is_some() {
+                    FallbackReason::Constructor
+                } else if self.envs[closure.0].with_active {
+                    FallbackReason::DynamicScope
+                } else if let Some(program) = quick::Site::get(&ast, self.perf.functions.as_deref(), &mut probe) {
+                    if let Some(tracker) = &mut self.perf.functions {
+                        tracker.route(DispatchPath::Bytecode);
+                    }
+                    return program.run(self, closure, &effective_this, args, tiny.is_some(), next);
+                } else {
+                    ast.quick.reason()
+                };
+                if let Some(tracker) = &mut self.perf.functions {
+                    tracker.route(DispatchPath::Interpreter(reason));
                 }
                 if let Some(body) = tiny {
                     let expr = match body {
@@ -8304,7 +8356,7 @@ impl JsRuntime {
                     self.switch_realm(target_realm);
                 }
                 self.call_depth += 1;
-                let result = func(self, receiver, vals);
+                let result = self.direct_builtin(func, receiver, vals);
                 self.call_depth -= 1;
                 if self.realms.current != saved_realm {
                     self.switch_realm(saved_realm);
@@ -8324,6 +8376,7 @@ impl JsRuntime {
             && !ast.is_generator
             && let Some(code) = &ast.fast_num
         {
+            let started = self.perf.functions.as_ref().map(|_| Instant::now());
             let mut nums = [0f64; 8];
             let mut all_num = true;
             for (i, value) in vals.iter().enumerate() {
@@ -8338,6 +8391,9 @@ impl JsRuntime {
                 && let Some(value) =
                     crate::fastnum::eval_numbers(code, &nums[..vals.len()])
             {
+                if let Some(start) = started && let Some(tracker) = &mut self.perf.functions {
+                    tracker.numeric(ast, start);
+                }
                 return Ok(JsVal::Number(value));
             }
         }

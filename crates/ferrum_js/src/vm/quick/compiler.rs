@@ -1,0 +1,554 @@
+//! Compile a bounded, non-suspending function as a unit. All branches are
+//! checked before publishing any code, even branches not taken during warmup.
+//! Every statement leaves an empty operand stack and every expression one value.
+use super::*;
+
+type Build<T = ()> = Result<T, Reject>;
+
+const MAX_DEPTH: usize = 24;
+
+struct Builder<'a> {
+    // The name stack models visibility during compilation only. Runtime slots
+    // are never re-used for different declarations in the same function.
+    names: Vec<(&'a str, u8)>,
+    slots: usize,
+    constants: Vec<(u8, JsString)>,
+    ops: Vec<Op>,
+    strict: bool,
+}
+
+pub(super) fn eligible(ast: &FunctionAst) -> Build {
+    if ast.is_generator || ast.is_async {
+        return Err(Reject::Coroutine);
+    }
+    if ast.constructor.is_some() {
+        return Err(Reject::Constructor);
+    }
+    if !ast.simple_params {
+        return Err(Reject::Parameters);
+    }
+    if ast.params.len() > MAX_NAMES
+        || ast.body.len() > MAX_OPS
+        || ast
+            .source
+            .as_ref()
+            .is_none_or(|s| s.end.saturating_sub(s.start) > 8192)
+    {
+        return Err(Reject::Limit);
+    }
+    // The parser uses conservative substring tests for eval, arguments and
+    // new.target. Check the actual syntax below so that e.g. event.target and
+    // strings containing "eval" don't exclude an otherwise ordinary function.
+    Ok(())
+}
+
+pub(super) fn compile(ast: &FunctionAst) -> Build<Program> {
+    eligible(ast)?;
+    let mut b = Builder {
+        names: Vec::new(),
+        slots: 0,
+        constants: Vec::new(),
+        ops: Vec::new(),
+        strict: ast.strict,
+    };
+    for param in &ast.params {
+        let BindingPattern::Ident(name) = &param.pattern else {
+            return Err(Reject::Parameters);
+        };
+        b.declare(name, VarKind::Var)?;
+    }
+    // Function-scoped variables are visible even before a nested declaration.
+    let mut left = MAX_OPS;
+    for stmt in &ast.body {
+        b.vars(stmt, 0, &mut left)?;
+    }
+    b.block(&ast.body, 0)?;
+    if !matches!(
+        b.ops.last(),
+        Some(Op::Return | Op::ReturnUndefined | Op::Throw)
+    ) {
+        b.push(Op::ReturnUndefined)?;
+    }
+    CACHED_OPS
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            let next = n + b.ops.len();
+            (next <= MAX_CACHED_OPS).then_some(next)
+        })
+        .map_err(|_| Reject::Capacity)?;
+    Ok(Program {
+        ops: b.ops.into_boxed_slice(),
+        params: ast.params.len(),
+        locals: b.slots,
+        constants: b.constants.into_boxed_slice(),
+    })
+}
+
+impl<'a> Builder<'a> {
+    fn local(&self, key: &str) -> Option<u8> {
+        self.names
+            .iter()
+            .rev()
+            .find(|(name, _)| *name == key)
+            .map(|&(_, slot)| slot)
+    }
+
+    fn declare(&mut self, name: &'a str, kind: VarKind) -> Build<u8> {
+        if name == "arguments" {
+            return Err(Reject::DynamicScope);
+        }
+        if self.slots == MAX_NAMES {
+            return Err(Reject::Limit);
+        }
+        let slot = self.slots as u8;
+        self.slots += 1;
+        self.names.push((name, slot));
+        if kind == VarKind::Const {
+            self.constants.push((slot, JsString::from(name)));
+        }
+        Ok(slot)
+    }
+
+    fn push(&mut self, op: Op) -> Build {
+        if self.ops.len() >= MAX_OPS {
+            return Err(Reject::Limit);
+        }
+        self.ops.push(op);
+        Ok(())
+    }
+
+    fn vars(&mut self, stmt: &'a JsStmt, depth: usize, left: &mut usize) -> Build {
+        if *left == 0 || depth >= MAX_DEPTH {
+            return Err(Reject::Limit);
+        }
+        *left -= 1;
+        match stmt {
+            JsStmt::Block(body) => {
+                for s in body {
+                    self.vars(s, depth + 1, left)?;
+                }
+            }
+            JsStmt::If(i) => {
+                self.vars(&i.then_branch, depth + 1, left)?;
+                if let Some(e) = &i.else_branch {
+                    self.vars(e, depth + 1, left)?;
+                }
+            }
+            JsStmt::VarDecl {
+                kind: VarKind::Var,
+                decls,
+            } => {
+                if decls.len() > MAX_NAMES {
+                    return Err(Reject::Limit);
+                }
+                for (p, _) in decls {
+                    let BindingPattern::Ident(n) = p else {
+                        return Err(Reject::Binding);
+                    };
+                    if self.local(n).is_none() {
+                        self.declare(n, VarKind::Var)?;
+                    }
+                }
+            }
+            JsStmt::With(_) => return Err(Reject::DynamicScope),
+            JsStmt::FuncDecl(_) | JsStmt::ClassDecl(_) => return Err(Reject::Closure),
+            JsStmt::For(_) | JsStmt::ForInOf(_) | JsStmt::While(_) | JsStmt::DoWhile(_) => {
+                return Err(Reject::Loop);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn enter_scope(&mut self, list: &'a [JsStmt]) -> Build<usize> {
+        let mark = self.names.len();
+        let mut tdz = 0u64;
+        for stmt in list {
+            if let JsStmt::VarDecl {
+                kind: kind @ (VarKind::Let | VarKind::Const),
+                decls,
+            } = stmt
+            {
+                for (p, _) in decls {
+                    let BindingPattern::Ident(name) = p else {
+                        return Err(Reject::Binding);
+                    };
+                    let slot = self.declare(name, *kind)?;
+                    tdz |= 1u64 << slot;
+                }
+            }
+        }
+        if tdz != 0 {
+            self.push(Op::Enter(tdz))?;
+        }
+        Ok(mark)
+    }
+
+    fn leave_scope(&mut self, mark: usize) {
+        self.names.truncate(mark);
+    }
+
+    fn block(&mut self, list: &'a [JsStmt], depth: usize) -> Build {
+        let mark = self.enter_scope(list)?;
+        for s in list {
+            self.stmt(s, depth)?;
+        }
+        self.leave_scope(mark);
+        Ok(())
+    }
+
+    fn stmt(&mut self, stmt: &'a JsStmt, depth: usize) -> Build {
+        if depth >= MAX_DEPTH {
+            return Err(Reject::Limit);
+        }
+        self.push(Op::Step)?;
+        let depth = depth + 1;
+        match stmt {
+            JsStmt::Strict | JsStmt::Empty => {}
+            JsStmt::Block(list) => self.block(list, depth)?,
+            JsStmt::VarDecl { kind, decls } if !kind.resource() => {
+                for (pat, init) in decls {
+                    let BindingPattern::Ident(name) = pat else {
+                        return Err(Reject::Binding);
+                    };
+                    if let Some(value) = init {
+                        self.expr(value, depth)?;
+                    } else if *kind == VarKind::Var {
+                        continue;
+                    } else {
+                        self.push(Op::EmptyValue)?;
+                    }
+                    self.push(Op::Store(self.local(name).ok_or(Reject::Binding)?))?;
+                }
+            }
+            JsStmt::If(i) => {
+                self.expr(&i.cond, depth)?;
+                let branch = self.ops.len();
+                self.push(Op::Branch(0))?;
+                self.stmt(&i.then_branch, depth)?;
+                if let Some(else_branch) = &i.else_branch {
+                    let jump = self.ops.len();
+                    self.push(Op::Jump(0))?;
+                    self.ops[branch] = Op::Branch(self.ops.len());
+                    self.stmt(else_branch, depth)?;
+                    self.ops[jump] = Op::Jump(self.ops.len());
+                } else {
+                    self.ops[branch] = Op::Branch(self.ops.len());
+                }
+            }
+            JsStmt::Expr(e) => {
+                self.expr(e, depth)?;
+                self.push(Op::Pop)?;
+            }
+            JsStmt::Return(Some(expr)) => {
+                self.value(expr, depth, self.strict)?;
+                self.push(Op::Return)?;
+            }
+            JsStmt::Return(None) => self.push(Op::ReturnUndefined)?,
+            JsStmt::Throw(e) => {
+                self.expr(e, depth)?;
+                self.push(Op::Throw)?;
+            }
+            _ => return Err(Reject::Statement),
+        }
+        Ok(())
+    }
+
+    fn expr(&mut self, e: &'a JsExpr, depth: usize) -> Build {
+        self.value(e, depth, false)
+    }
+
+    fn value(&mut self, e: &'a JsExpr, depth: usize, tail: bool) -> Build {
+        if depth >= MAX_DEPTH {
+            return Err(Reject::Limit);
+        }
+        let depth = depth + 1;
+        let op = match e {
+            JsExpr::Ident(name) if name == "arguments" => return Err(Reject::DynamicScope),
+            JsExpr::Ident(name) => match self.local(name) {
+                Some(i) => Op::Load(i, name.pos),
+                None => Op::Outer(JsString::from(name.as_str()), name.pos),
+            },
+            JsExpr::This => Op::This,
+            JsExpr::Number(n) => Op::Number(*n),
+            JsExpr::Bool(v) => Op::Bool(*v),
+            JsExpr::Str(v) => Op::Str(v.clone()),
+            JsExpr::Undefined => Op::Undefined,
+            JsExpr::Null => Op::Null,
+            JsExpr::Object(props) if props.is_empty() => Op::Object,
+            JsExpr::Call(call) if !call.optional && call.args.len() <= 8 => {
+                self.push(Op::Step)?;
+                let hint = match &call.callee {
+                    JsExpr::Ident(name) => {
+                        if matches!(name.as_str(), "eval" | "arguments") {
+                            return Err(Reject::DynamicScope);
+                        }
+                        let key = JsString::from(name.as_str());
+                        self.push(Op::Callee(self.local(name), key.clone(), name.pos))?;
+                        key
+                    }
+                    JsExpr::Member(m) if !m.optional && !classes::special(&call.callee) => {
+                        self.expr(&m.object, depth)?;
+                        self.push(Op::Method(
+                            JsString::from(m.prop.as_str()),
+                            m.pos,
+                            MemberIc::new(),
+                        ))?;
+                        JsString::from(format!(".{}", m.prop))
+                    }
+                    JsExpr::Sequence(list) if list.len() >= 2 => {
+                        self.push(Op::EmptyValue)?;
+                        self.expr(&call.callee, depth)?;
+                        JsString::from("<expr>")
+                    }
+                    _ => return Err(Reject::Call),
+                };
+                for arg in &call.args {
+                    let ArrayElem::Single(e) = arg else {
+                        return Err(Reject::Call);
+                    };
+                    self.expr(e, depth)?;
+                }
+                Op::Call(call.args.len(), call.pos, hint, tail)
+            }
+            JsExpr::Member(m) if !m.optional && !classes::special(e) => {
+                self.push(Op::Step)?;
+                self.expr(&m.object, depth)?;
+                Op::Member(JsString::from(m.prop.as_str()), m.pos, MemberIc::new())
+            }
+            JsExpr::Index {
+                object,
+                index,
+                pos,
+                optional: false,
+            } if !classes::special(e) => {
+                self.push(Op::Step)?;
+                self.expr(object, depth)?;
+                self.expr(index, depth)?;
+                Op::Index(*pos)
+            }
+            JsExpr::Unary(op, inner) => return self.unary(*op, inner, depth),
+            JsExpr::Binary(op @ (JsBinOp::And | JsBinOp::Or | JsBinOp::Nullish), l, r) if tail => {
+                self.push(Op::Step)?;
+                self.expr(l, depth)?;
+                return self.short_circuit(*op, r, depth, true);
+            }
+            JsExpr::Binary(_, left, _) if matches!(&**left, JsExpr::Binary(..)) => {
+                self.push(Op::Step)?;
+                return self.spine(e, depth);
+            }
+            JsExpr::Binary(op @ (JsBinOp::And | JsBinOp::Or | JsBinOp::Nullish), l, r) => {
+                self.push(Op::Step)?;
+                self.expr(l, depth)?;
+                return self.short_circuit(*op, r, depth, false);
+            }
+            JsExpr::Binary(op, l, r) => {
+                if *op == JsBinOp::Pow && matches!(&**r, JsExpr::Binary(JsBinOp::Pow, ..)) {
+                    return Err(Reject::Expression);
+                }
+                self.push(Op::Step)?;
+                self.expr(l, depth)?;
+                self.expr(r, depth)?;
+                Op::Binary(*op)
+            }
+            JsExpr::Ternary(cond, yes, no) => {
+                self.push(Op::Step)?;
+                self.expr(cond, depth)?;
+                let test = self.ops.len();
+                self.push(Op::Branch(0))?;
+                self.value(yes, depth, tail)?;
+                let jump = self.ops.len();
+                self.push(Op::Jump(0))?;
+                self.ops[test] = Op::Branch(self.ops.len());
+                self.value(no, depth, tail)?;
+                self.ops[jump] = Op::Jump(self.ops.len());
+                return Ok(());
+            }
+            JsExpr::Sequence(list) if !list.is_empty() => {
+                let (last, rest) = list.split_last().unwrap();
+                if !rest.is_empty() || matches!(last, JsExpr::Sequence(_)) {
+                    self.push(Op::Step)?;
+                }
+                for e in rest {
+                    self.expr(e, depth)?;
+                    self.push(Op::Pop)?;
+                }
+                return self.value(last, depth, tail);
+            }
+            JsExpr::Assign {
+                op,
+                pos,
+                target,
+                value,
+                ..
+            } => {
+                self.push(Op::Step)?;
+                self.push(Op::Mark(*pos))?;
+                return self.assignment(*op, target, value, depth);
+            }
+            JsExpr::Update {
+                target,
+                delta,
+                prefix,
+            } => {
+                let JsExpr::Ident(name) = &**target else {
+                    return Err(Reject::Binding);
+                };
+                self.push(Op::Step)?;
+                self.push(Op::Mark(name.pos))?;
+                Op::Update(self.local(name).ok_or(Reject::Binding)?, *delta, *prefix)
+            }
+            JsExpr::Function(_) | JsExpr::Class(_) => return Err(Reject::Closure),
+            JsExpr::NewTarget | JsExpr::Super => return Err(Reject::DynamicScope),
+            JsExpr::Call(_) => return Err(Reject::Call),
+            _ => return Err(Reject::Expression),
+        };
+        self.push(op)
+    }
+
+    fn assignment(
+        &mut self,
+        op: JsAssignOp,
+        target: &'a JsExpr,
+        value: &'a JsExpr,
+        depth: usize,
+    ) -> Build {
+        // Compound writes to objects and writes to captured bindings stay
+        // in the interpreter, which resolves a Reference before the RHS.
+        if let JsExpr::Index {
+            object,
+            index,
+            optional: false,
+            ..
+        } = target
+            && !classes::special(target)
+            && op == JsAssignOp::Assign
+        {
+            self.expr(object, depth)?;
+            self.expr(index, depth)?;
+            self.expr(value, depth)?;
+            return self.push(Op::SaveIndex(self.strict));
+        }
+        let JsExpr::Ident(name) = target else {
+            return Err(Reject::Binding);
+        };
+        let i = self.local(name).ok_or(Reject::Binding)?;
+        self.push(Op::Mark(name.pos))?;
+        if op == JsAssignOp::Assign {
+            if matches!(
+                value,
+                JsExpr::Assign {
+                    op: JsAssignOp::Assign,
+                    ..
+                }
+            ) {
+                // eval_assign_expr has a separate, iterative reference stack.
+                return Err(Reject::Binding);
+            }
+            self.expr(value, depth)?;
+            return self.push(Op::Set(i));
+        }
+        self.push(Op::Read(i))?;
+        if let Some(binary) = op.arithmetic() {
+            self.expr(value, depth)?;
+            self.push(Op::Binary(binary))?;
+            self.push(Op::Set(i))
+        } else {
+            let logic = match op {
+                JsAssignOp::Or => JsBinOp::Or,
+                JsAssignOp::And => JsBinOp::And,
+                JsAssignOp::Nullish => JsBinOp::Nullish,
+                _ => return Err(Reject::Binding),
+            };
+            let at = self.ops.len();
+            self.push(Op::Logical(logic, 0))?;
+            self.expr(value, depth)?;
+            self.push(Op::Set(i))?;
+            self.ops[at] = Op::Logical(logic, self.ops.len());
+            Ok(())
+        }
+    }
+
+    fn unary(&mut self, first: JsUnaryOp, mut inner: &'a JsExpr, depth: usize) -> Build {
+        // The interpreter charges a chain on unwind, except for typeof
+        // applied to an identifier which short-circuits the chain walk.
+        let mut ops = vec![first];
+        while let JsExpr::Unary(op, e) = inner {
+            if depth + ops.len() >= MAX_DEPTH {
+                return Err(Reject::Limit);
+            }
+            ops.push(*op);
+            inner = e;
+        }
+        if ops.last() == Some(&JsUnaryOp::Typeof)
+            && let JsExpr::Ident(name) = inner
+        {
+            self.push(Op::TypeOf(self.local(name).ok_or(Reject::Binding)?))?;
+            ops.pop();
+            for op in ops.into_iter().rev() {
+                self.push(Op::Unary(op))?;
+            }
+        } else {
+            self.push(Op::Step)?;
+            self.expr(inner, depth + ops.len() - 1)?;
+            let chain = ops.len() > 1;
+            for op in ops.into_iter().rev() {
+                if chain {
+                    self.push(Op::Step)?;
+                }
+                self.push(Op::Unary(op))?;
+            }
+        }
+        Ok(())
+    }
+
+    // Direct return expressions in strict code use return_expr, which
+    // propagates a tail position without the logical-chain step.
+    fn short_circuit(&mut self, op: JsBinOp, rhs: &'a JsExpr, depth: usize, tail: bool) -> Build {
+        if depth >= MAX_DEPTH {
+            return Err(Reject::Limit);
+        }
+        let branch = self.ops.len();
+        self.push(Op::Logical(op, 0))?;
+        if tail {
+            self.value(rhs, depth, true)?;
+        } else {
+            self.push(Op::Step)?;
+            if let JsExpr::Binary(next, l, r) = rhs
+                && *next == op
+            {
+                self.expr(l, depth + 1)?;
+                self.short_circuit(op, r, depth + 1, false)?;
+            } else {
+                self.expr(rhs, depth)?;
+            }
+        }
+        self.ops[branch] = Op::Logical(op, self.ops.len());
+        Ok(())
+    }
+
+    // Match eval_binary_chain: charge each left-spine operator after
+    // evaluating its accumulated left value, before the right operand.
+    fn spine(&mut self, e: &'a JsExpr, depth: usize) -> Build {
+        if depth >= MAX_DEPTH {
+            return Err(Reject::Limit);
+        }
+        let JsExpr::Binary(op, l, r) = e else {
+            return self.expr(e, depth);
+        };
+        if *op == JsBinOp::Pow {
+            return Err(Reject::Expression);
+        }
+        self.spine(l, depth + 1)?;
+        self.push(Op::Step)?;
+        if matches!(op, JsBinOp::And | JsBinOp::Or | JsBinOp::Nullish) {
+            let branch = self.ops.len();
+            self.push(Op::Logical(*op, 0))?;
+            self.expr(r, depth + 1)?;
+            self.ops[branch] = Op::Logical(*op, self.ops.len());
+            Ok(())
+        } else {
+            self.expr(r, depth + 1)?;
+            self.push(Op::Binary(*op))
+        }
+    }
+}
