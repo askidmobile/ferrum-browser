@@ -731,6 +731,37 @@ pub(crate) fn matches_scoped(
 ) -> bool {
     matches_step(doc, node, sel, sel.parts.len() - 1, state, Scope{host,subject,query:None})
 }
+
+/// A scope's limit excludes the matching element and its descendants. A
+/// closer root can start a new instance inside another instance's limit.
+pub(crate) fn within_scope_limits(
+    doc: &Document, node: NodeId, state: &InteractionState, host: Option<NodeId>,
+    sheet: &crate::Stylesheet, mut boundary: Option<usize>,
+) -> bool {
+    while let Some(id) = boundary {
+        let rule = &sheet.scope_limits[id];
+        let mut root = node;
+        if !rule.roots.is_empty() {
+            while !rule.roots.iter().any(|s| matches_scoped(doc, root, s, state, host, None)) {
+                let Some(parent) = doc.nodes[root.0].parent else { return false; };
+                root = parent;
+            }
+        } else if let Some(element) = doc.document_element() {
+            root = element;
+        }
+        let scope = Scope { host, subject: None, query: Some(root) };
+        let mut current = node;
+        while current != root {
+            if rule.stops.iter().any(|s| matches_step(doc, current, s, s.parts.len() - 1, state, scope)) {
+                return false;
+            }
+            let Some(parent) = doc.nodes[current.0].parent else { break; };
+            current = parent;
+        }
+        boundary = rule.outer;
+    }
+    true
+}
 impl CompoundSelector {
     pub(crate) fn selects_host(&self) -> bool {
         self.pseudos.iter().any(|p|matches!(p,PseudoClass::Host(_)|PseudoClass::HostContext(_)))

@@ -43,6 +43,41 @@ mod tests {
     use ferrum_html::parse_html;
 
     #[test]
+    fn scope_limits_exclude_the_boundary_and_subtree_but_allow_new_roots() {
+        let doc = parse_html(r#"<body>
+            <div class="area" id="outer">
+              <div class="target" id="before"></div>
+              <div class="target limit" id="boundary">
+                <div class="target" id="inside"></div>
+                <div class="area"><div class="target" id="nested"></div></div>
+              </div>
+              <div class="target" id="after"></div>
+            </div>
+            <div class="target" id="outside"></div>
+        </body>"#);
+        let sheet = parse_stylesheet(r#"
+            .target { width:11px }
+            @scope (.area) to (.limit, .other) {
+                :scope { height:37px }
+                .target { width:51px }
+            }
+            @scope (.area) to (:scope > .limit) { .target { height:73px } }
+            @scope (.area) to (.limit) extra { .target { width:99px } }
+        "#);
+        let styles = compute_styles(&doc, &[sheet], MediaViewport::default(), &InteractionState::default());
+        let style = |id| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(style("outer").height, LengthVal::Px(37.));
+        for id in ["before", "after", "nested"] {
+            assert_eq!(style(id).width, LengthVal::Px(51.), "{id}");
+            assert_eq!(style(id).height, LengthVal::Px(73.), "{id}");
+        }
+        for id in ["outside", "boundary", "inside"] {
+            assert_eq!(style(id).width, LengthVal::Px(11.), "{id}");
+            assert_ne!(style(id).height, LengthVal::Px(73.), "{id}");
+        }
+    }
+
+    #[test]
     fn import_at_eof_uses_the_same_rules_as_a_semicolon() {
         for css in [
             r#"@import url("theme.css")"#,

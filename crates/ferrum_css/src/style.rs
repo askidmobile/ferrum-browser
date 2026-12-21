@@ -1402,6 +1402,11 @@ impl RuleIndex {
         let mut media = HashMap::new();
         let layer_ranks = layers::ranks(sheets, viewport);
         for (s, sheet) in sheets.iter().enumerate() {
+            for limit in &sheet.scope_limits {
+                for selector in &limit.stops {
+                    filter::Relation::collect(selector, &mut idx.relational);
+                }
+            }
             let tree = if let Some(scope) = sheet.scope {
                 idx.shadows.entry(scope).or_default()
             } else { &mut idx.document };
@@ -2075,6 +2080,11 @@ fn compute_node<'a, 'b>(
             let rule = &sheets[ir.sheet as usize].rules[ir.rule as usize];
             let selector = &rule.selectors[ir.selector as usize];
             if !matches_scoped(doc, selector_node, selector, interaction, host, projected){
+                continue;
+            }
+            if rule.scope_limit.is_some() && !crate::selector::within_scope_limits(
+                doc, selector_node, interaction, host, sheets[ir.sheet as usize], rule.scope_limit,
+            ) {
                 continue;
             }
             if !rule.containers.iter().all(|q| containers.matches(q, *root_font_size)) {

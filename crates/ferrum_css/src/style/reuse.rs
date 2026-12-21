@@ -41,6 +41,11 @@ impl HoverIndex {
         let mut idx = Self::default();
         let mut media = HashMap::new();
         for sheet in sheets {
+            for limit in &sheet.scope_limits {
+                for sel in &limit.stops {
+                    idx.visit_complex(sel, true, false);
+                }
+            }
             for rule in &sheet.rules {
                 if let Some(cond) = &rule.media_condition
                     && !*media
@@ -200,6 +205,11 @@ impl SiblingIndex {
         let mut idx = Self::default();
         let mut media = HashMap::new();
         for sheet in sheets {
+            for limit in &sheet.scope_limits {
+                for sel in &limit.stops {
+                    idx.visit_complex(sel, false);
+                }
+            }
             for rule in &sheet.rules {
                 if let Some(cond) = &rule.media_condition
                     && !*media
