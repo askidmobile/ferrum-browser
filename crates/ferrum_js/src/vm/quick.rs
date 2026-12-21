@@ -36,6 +36,20 @@ static CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
 struct CacheCharge(usize);
 
 impl CacheCharge {
+    // Opcode storage includes only the pointers to these payloads. The
+    // underlying function ASTs are already owned by the source program.
+    fn payload_bytes(op: &Op) -> usize {
+        match op {
+            Op::SaveMember(..)
+            | Op::ReadMember(..)
+            | Op::UpdateMember(..)
+            | Op::Method(..)
+            | Op::Member(..) => std::mem::size_of::<Field>(),
+            Op::Closure(plan) => plan.storage_bytes(),
+            _ => 0,
+        }
+    }
+
     fn reserve(
         ast: &FunctionAst,
         ops: &[Op],
@@ -44,6 +58,7 @@ impl CacheCharge {
         let source = ast.source.as_ref().ok_or(Reject::Limit)?;
         let bytes = std::mem::size_of::<Program>()
             + std::mem::size_of_val(ops)
+            + ops.iter().map(Self::payload_bytes).sum::<usize>()
             + std::mem::size_of_val(constants)
             + 2 * (source.end.saturating_sub(source.start) as usize);
         CACHE_BYTES

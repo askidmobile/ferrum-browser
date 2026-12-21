@@ -120,6 +120,12 @@ pub(super) struct Returned {
 }
 
 impl Returned {
+    pub(super) fn storage_bytes(&self) -> usize {
+        std::mem::size_of_val(self)
+            + std::mem::size_of_val(&*self.functions)
+            + std::mem::size_of_val(&*self.cells)
+    }
+
     // A terminal return is the point at which an activation cannot make
     // another access. Only this case can transfer slots to shared cells
     // without requiring a write barrier for live frame locals.
