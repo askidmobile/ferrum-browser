@@ -47,6 +47,21 @@ fn measure(label: &str, setup: &str, source: &str, expected: f64) {
     );
 }
 fn main() {
+    // Simulate a timer draining a batch of dependent reads and updates.
+    // The consumer must observe each new version, even on the second pass.
+    measure(
+        "dependent reads",
+        concat!(
+            "function fresh(c){return c.live || c.next!==void 0}",
+            "function touch(c,p){if(fresh(c)&&c.version!==p.version){c.value=p.value+1;c.version=p.version}return c.value}",
+            "function link(c,p){return function(){return touch(c,p)}}",
+            "var cells=[], work=[], source={value:0,version:0}, last=source;",
+            "for(let i=0;i<128;i++){let c={live:true,version:-1,value:0};cells.push(c);work.push(link(c,last));last=c}",
+            "function batch(){let s=0;for(let j=0;j<512;j++){source.value=j;source.version++;for(let i=0;i<128;i++)s+=work[i]()}return s}"
+        ),
+        "batch()",
+        20971520.,
+    );
     measure(
         "branching loops",
         "function branch(n){let s=0;for(let i=0;i<n;i++){if(i&1)continue;s+=i;if(i===90)break}return s}",

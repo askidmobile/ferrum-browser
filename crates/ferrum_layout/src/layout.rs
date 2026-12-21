@@ -475,18 +475,45 @@ impl LayoutTree {
     /// replayable foreground groups. Never split an effects group.
     pub fn independent_root_plane(&self, scroll: (f32, f32), zoom: f32,
         targets: &std::collections::HashSet<NodeId>) -> bool {
+        self.root_planes_fit(scroll, zoom, Some(targets))
+    }
+
+    /// Replay a stationary top band above an independently scrolling surface.
+    /// The caller has already hit-tested both wheel directions at the one
+    /// point allowed to continue the gesture. An unrelated scrollport does
+    /// not move relative to its own parent.
+    pub fn fixed_header_rows(&self, scroll: (f32, f32), zoom: f32) -> Option<u32> {
+        if !self.root_planes_fit(scroll, zoom, None) {
+            return None;
+        }
+        let rects = self.fixed_and_sticky_viewport_rects(scroll.0 / zoom, scroll.1 / zoom, None)?;
+        let bottom = rects.iter().map(Rect::bottom).fold(0.0, f32::max);
+        (bottom <= self.viewport_height / 3.0).then(|| (bottom * zoom).ceil() as u32)
+    }
+
+    fn root_planes_fit(&self, scroll: (f32, f32), zoom: f32,
+        targets: Option<&std::collections::HashSet<NodeId>>) -> bool {
         let placed = self.placements(scroll.0 / zoom, scroll.1 / zoom, None);
         let mut roots = 0;
         for (idx, sn) in self.static_nodes.iter().enumerate() {
-            if (sn.wheel_scroll_y && sn.scroll_limits.1 != 0.) || sn.position == Position::Sticky
+            if (targets.is_some() && sn.wheel_scroll_y && sn.scroll_limits.1 != 0.) || sn.position == Position::Sticky
                 || sn.is_top_layer
             {
                 return false;
             }
-            let target = sn.dom_node.is_some_and(|id| targets.contains(&id));
+            let target = targets.is_some_and(|ids| sn.dom_node.is_some_and(|id| ids.contains(&id)));
             if target && !placed.item(idx).fixed { return false; }
             if sn.position != Position::Fixed { continue; }
-            if !target || sn.fixed_cb.is_some() { return false; }
+            // A transform can make a fixed-position descendant part of the
+            // containing block's plane. It needs no independent split when
+            // it stays on that plane together with its parent.
+            if targets.is_none() && let Some(cb) = sn.fixed_cb
+                && placed.item(idx).fixed == placed.item(cb).fixed
+                && sn.parent.is_some_and(|p| placed.item(p).fixed == placed.item(idx).fixed)
+            {
+                continue;
+            }
+            if (targets.is_some() && !target) || sn.fixed_cb.is_some() { return false; }
             roots += 1;
             let mut ancestor = sn.parent;
             while let Some(parent) = ancestor {
@@ -500,9 +527,16 @@ impl LayoutTree {
                 ancestor = p.parent;
             }
         }
-        if roots == 0 { return targets.is_empty(); }
+        if roots == 0 { return targets.is_none_or(|ids| ids.is_empty()); }
         let mut foreground = false;
         for step in &self.plan {
+            if targets.is_none() {
+                let item = placed.item(step.index);
+                let node = placed.node(step.index);
+                if item.opacity == 0. || node.style.visibility_hidden { continue; }
+                if item.fixed && (item.clip.width <= 0. || item.clip.height <= 0.
+                    || !Self::node_paints_itself(node)) { continue; }
+            }
             if placed.item(step.index).fixed {
                 foreground = true;
             } else if foreground && Self::node_paints_itself(placed.node(step.index)) {
@@ -519,7 +553,7 @@ impl LayoutTree {
                 if paints { return false; }
             }
         }
-        foreground
+        foreground || targets.is_none()
     }
 
     /// Verify the area of a compositor sample. Traverse in placement order so

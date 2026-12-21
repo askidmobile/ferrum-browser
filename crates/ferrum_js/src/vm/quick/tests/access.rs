@@ -1,6 +1,49 @@
 use super::*;
 
 #[test]
+fn local_reads_follow_getters_and_keep_the_budget_and_receiver() {
+    for (source, body) in [
+        (
+            "function subject(x){return x.count+x.count}",
+            "let x={get count(){Object.defineProperty(this,'count',{value:5});return 2}};subject(x)",
+        ),
+        (
+            "function subject(x){return x.value}",
+            "let o={value:2},p=new Proxy(o,{get(){return 4}});[subject(o),subject(p),subject(Object.create(o))].join()",
+        ),
+        (
+            "function subject(x){tryOther();return x.a} function tryOther(){}",
+            "let x={get a(){return subject({a:7})}};subject(x)",
+        ),
+        (
+            "function subject(x){return this.value+x.value}",
+            "subject.call({value:4},{value:3})",
+        ),
+    ] {
+        assert_eq!(execute(source, body, false), execute(source, body, true));
+    }
+    let mut rt = runtime();
+    rt.eval_script("function subject(o){return o.value} var item={value:4}")
+        .unwrap();
+    let ast = definition(&mut rt);
+    ast.quick.calls.store(WARMUP, Ordering::Relaxed);
+    let code = compile(&ast).unwrap();
+    assert!(code.ops.iter().any(|op| matches!(op, Op::LocalMember(..))));
+    let test = parse_script("subject(item)").unwrap();
+    let budgets = |rt: &mut JsRuntime| {
+        (1..15)
+            .map(|budget| {
+                let result = rt.eval_parsed(&test, budget);
+                (result.is_err(), rt.step_budget)
+            })
+            .collect::<Vec<_>>()
+    };
+    let reference = budgets(&mut rt);
+    ast.quick.code.set(Box::new(code)).unwrap();
+    assert_eq!(budgets(&mut rt), reference);
+}
+
+#[test]
 fn cache_accounts_for_boxed_fields_and_shared_cell_tables() {
     let mut rt = runtime();
     rt.eval_script("function subject(o){let x=o.x;return [()=>x,()=>++x]}")
