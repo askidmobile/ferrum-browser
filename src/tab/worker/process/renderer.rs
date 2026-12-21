@@ -838,7 +838,11 @@ fn paint(
             motion.finish_scroll(&mut renderer.tab, &link, version);
         }
         pipe.interrupt.run(version, || {
-            renderer.render_with_scroll(work, previewed, |tab| motion.finish_scroll(tab, &link, version))
+            renderer.render_with_scroll(work, previewed, |tab| {
+                if motion.needs_handoff(tab) {
+                    motion.finish_scroll(tab, &link, version);
+                }
+            })
         });
         if !last_view.visible || !last_view.gpu_video {
             // Hidden tabs skip page paint. Do not reactivate a retained target

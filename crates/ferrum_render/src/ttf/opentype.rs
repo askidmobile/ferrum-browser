@@ -306,6 +306,7 @@ pub(crate) struct Pair {
     pub skip: u64,
 }
 struct Variation<'a> {
+    settings: ferrum_css::FontVariations,
     font: &'a TrueTypeFont,
     weight: u16,
     italic: bool,
@@ -323,7 +324,7 @@ impl Variation<'_> {
         }
         let instance = self
             .axes
-            .get_or_insert_with(|| self.font.instance(self.weight, self.italic))
+            .get_or_insert_with(|| self.font.instance(self.weight, self.italic, self.settings))
             .as_ref()?;
         instance.positioning_delta(
             &self.font.data[store.offset..store.offset + store.length],
@@ -415,13 +416,36 @@ impl Bytes<'_> {
 impl TrueTypeFont {
     /// The second glyph starts the following pair except when an explicit
     /// second ValueRecord advances this lookup past both glyphs.
-    pub(crate) fn positioning(
+    #[cfg(test)]
+    fn positioning(
         &self,
         left: u16,
         right: u16,
         script: u16,
         weight: u16,
         italic: bool,
+        skip: u64,
+    ) -> Pair {
+        self.positioning_with_axes(
+            left,
+            right,
+            script,
+            weight,
+            italic,
+            Default::default(),
+            skip,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn positioning_with_axes(
+        &self,
+        left: u16,
+        right: u16,
+        script: u16,
+        weight: u16,
+        italic: bool,
+        settings: ferrum_css::FontVariations,
         skip: u64,
     ) -> Pair {
         let mut result = Pair::default();
@@ -435,6 +459,7 @@ impl TrueTypeFont {
         };
         let mask = plan.mask(script);
         let mut variation = Variation {
+            settings,
             font: self,
             weight,
             italic,
@@ -511,10 +536,16 @@ impl TrueTypeFont {
     }
     /// When HVAR is absent, variable advances can still be determined by
     /// gvar's phantom points. Let the caller reuse the outline in that case.
-    pub(crate) fn advance_units(&self, id: u16, weight: u16, italic: bool) -> Option<f32> {
+    pub(crate) fn advance_units(
+        &self,
+        id: u16,
+        weight: u16,
+        italic: bool,
+        settings: ferrum_css::FontVariations,
+    ) -> Option<f32> {
         let base = self.glyph_h_metrics(id).0 as f32;
         if weight != 0
-            && let Some(instance) = self.instance(weight, italic)
+            && let Some(instance) = self.instance(weight, italic, settings)
         {
             return Some((base + instance.advance_delta(id)?).clamp(0., 65535.));
         }

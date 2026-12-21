@@ -33,6 +33,100 @@ fn next(input: &[u8]) -> Res<Option<(u64, &[u8], usize)>> {
     };
     Ok(Some((ty, body, input.len() - rest.len())))
 }
+/// HPACK prefixed integer (RFC 9204 Section 4.1.1). `Ok(None)` means the
+/// buffer ended inside the integer; parsing must wait for more bytes.
+fn prefixed(input: &mut &[u8], bits: u8) -> Res<Option<u64>> {
+    let Some((&first, mut rest)) = input.split_first() else {
+        return Ok(None);
+    };
+    let mask = 255u64 >> (8 - bits);
+    let mut n = first as u64 & mask;
+    if n < mask {
+        *input = rest;
+        return Ok(Some(n));
+    }
+    for shift in (0..=56).step_by(7) {
+        let Some(&byte) = rest.first() else {
+            return Ok(None);
+        };
+        rest = &rest[1..];
+        n = n
+            .checked_add(((byte & 127) as u64) << shift)
+            .ok_or("Invalid QPACK instruction")?;
+        if byte & 128 == 0 {
+            *input = rest;
+            return Ok(Some(n));
+        }
+    }
+    Err("Invalid QPACK instruction".into())
+}
+/// The peer's encoder stream (RFC 9204 Section 4.3). The client advertises
+/// a zero-capacity dynamic table, so the encoder must not insert (Section
+/// 3.2.3) and Set Dynamic Table Capacity must stay within the advertised
+/// limit (Section 4.3.1). Returns the length consumed by complete
+/// instructions; a trailing partial instruction stays buffered.
+fn encoder_instructions(ready: &[u8]) -> Res<usize> {
+    let mut at = 0;
+    while let Some(&op) = ready.get(at) {
+        let mut rest = &ready[at..];
+        if op & 0xe0 != 0x20 {
+            return Err(match op & 0xe0 {
+                0 => "QPACK Duplicate instruction on a zero-capacity dynamic table".into(),
+                0x40 => {
+                    "QPACK Insert With Literal Name on a zero-capacity dynamic table".into()
+                }
+                _ => "QPACK Insert With Name Reference on a zero-capacity dynamic table".into(),
+            });
+        }
+        let Some(capacity) = prefixed(&mut rest, 5)? else {
+            break;
+        };
+        if capacity > qpack::ADVERTISED_TABLE_CAPACITY {
+            return Err(format!(
+                "QPACK dynamic table capacity {capacity} exceeds the advertised limit"
+            ));
+        }
+        at = ready.len() - rest.len();
+    }
+    Ok(at)
+}
+/// The peer's decoder stream (RFC 9204 Section 4.4). It decodes our request
+/// fields, which declare Required Insert Count zero on every stream, so a
+/// Section Acknowledgment has nothing to acknowledge (Section 4.4.1), an
+/// Insert Count Increment exceeds the zero insertions our encoder sent
+/// (Section 4.4.3), and only Stream Cancellation after we reset or stop a
+/// request legitimately arrives. Returns the length consumed by complete
+/// instructions; a trailing partial instruction stays buffered.
+fn decoder_instructions(ready: &[u8]) -> Res<usize> {
+    let mut at = 0;
+    while let Some(&op) = ready.get(at) {
+        let mut rest = &ready[at..];
+        if op & 0x80 != 0 {
+            let Some(stream) = prefixed(&mut rest, 7)? else {
+                break;
+            };
+            return Err(format!(
+                "Unexpected QPACK Section Acknowledgment for stream {stream}"
+            ));
+        } else if op & 0xc0 == 0x40 {
+            if prefixed(&mut rest, 6)?.is_none() {
+                break;
+            }
+            // Stream Cancellation (Section 4.4.2): no dynamic references
+            // are outstanding, so unknown and repeated stream IDs stay
+            // legal no-ops and only free encoder-side tracking state.
+        } else {
+            let Some(increment) = prefixed(&mut rest, 6)? else {
+                break;
+            };
+            return Err(format!(
+                "Invalid QPACK Insert Count Increment {increment}"
+            ));
+        }
+        at = ready.len() - rest.len();
+    }
+    Ok(at)
+}
 
 pub(super) enum Fragment<'a> {
     Headers(&'a Head),
@@ -215,13 +309,16 @@ impl Control {
                 return Ok(());
             }
             1 => return Err("HTTP/3 push was not enabled".into()),
-            2 if ready.iter().any(|&v| v != 0x20) => {
-                return Err("Unexpected QPACK encoder instruction".into());
+            2 => {
+                let at = encoder_instructions(ready)?;
+                ready.drain(..at);
             }
-            3 if !ready.is_empty() => return Err("Unexpected QPACK decoder instruction".into()),
-            _ => {}
+            3 => {
+                let at = decoder_instructions(ready)?;
+                ready.drain(..at);
+            }
+            _ => ready.clear(),
         }
-        ready.clear();
         Ok(())
     }
 }
@@ -229,6 +326,110 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn decoder_stream_cancellation_is_a_bounded_no_op() {
+        let mut c = Control::default();
+        let mut ready = vec![3];
+        c.parse(7, &mut ready, false).unwrap();
+        assert!(ready.is_empty());
+        // Cancellation of request stream 4 after a reset: 0x40 | 4.
+        ready = vec![0x44];
+        c.parse(7, &mut ready, false).unwrap();
+        assert!(ready.is_empty());
+        // Cancellation of request stream 200 needs a multi-byte integer.
+        ready = vec![0x7f, 0x89, 0x01];
+        c.parse(7, &mut ready, false).unwrap();
+        assert!(ready.is_empty());
+    }
+    #[test]
+    fn qpack_instructions_parse_incrementally_at_every_boundary() {
+        let mut c = Control::default();
+        let mut ready = vec![3];
+        c.parse(11, &mut ready, false).unwrap();
+        // Cancellation of stream 4, of stream 200 (multi-byte), then of
+        // stream 5. Every split point must parse cleanly, retain the tail
+        // of an incomplete instruction and finish once the rest arrives.
+        let raw = [0x44, 0x7f, 0x89, 0x01, 0x45];
+        for end in 0..=raw.len() {
+            ready = raw[..end].to_vec();
+            c.parse(11, &mut ready, false).unwrap();
+            assert!(ready.len() <= end, "a tail must stay buffered");
+            ready.extend_from_slice(&raw[end..]);
+            c.parse(11, &mut ready, false).unwrap();
+            assert!(ready.is_empty());
+        }
+    }
+    #[test]
+    fn decoder_stream_rejects_acks_and_out_of_range_increments() {
+        let mut c = Control::default();
+        let mut ready = vec![3];
+        c.parse(19, &mut ready, false).unwrap();
+        // Our field sections declare Required Insert Count zero, so no
+        // acknowledgment can ever be outstanding (RFC 9204 4.4.1): stream
+        // 4 directly, stream 200 via the multi-byte encoding.
+        for ack in [&[0x84][..], &[0xff, 0x49][..]] {
+            ready = ack.to_vec();
+            assert!(c.parse(19, &mut ready, false).is_err());
+        }
+        // An increment of zero is invalid in its own right, and so is any
+        // increment beyond the zero insertions our encoder sent (4.4.3).
+        for increment in [&[0x00][..], &[0x01][..], &[0x3f, 0x25][..]] {
+            ready = increment.to_vec();
+            assert!(c.parse(19, &mut ready, false).is_err());
+        }
+    }
+    #[test]
+    fn encoder_stream_accepts_only_capacity_within_the_advertised_limit() {
+        let mut c = Control::default();
+        let mut ready = vec![2];
+        c.parse(15, &mut ready, false).unwrap();
+        // Set Dynamic Table Capacity 0 is the only legal instruction.
+        ready = vec![0x20];
+        c.parse(15, &mut ready, false).unwrap();
+        assert!(ready.is_empty());
+        // Capacity 1 exceeds the advertised zero (RFC 9204 4.3.1).
+        ready = vec![0x21];
+        assert!(c.parse(15, &mut ready, false).is_err());
+        // Capacity 40 in the multi-byte encoding (0x3f + continuation).
+        ready = vec![0x3f, 0x09];
+        assert!(c.parse(15, &mut ready, false).is_err());
+        // Inserts and duplicates are prohibited at zero capacity (3.2.3):
+        // name reference static/dynamic, literal name, duplicate.
+        for op in [0x80, 0xc0, 0x40, 0x00] {
+            ready = vec![op, 0x20, b'a'];
+            assert!(c.parse(15, &mut ready, false).is_err(), "op {op:#04x}");
+        }
+    }
+    #[test]
+    fn a_truncated_qpack_instruction_waits_for_more_bytes() {
+        let mut c = Control::default();
+        let mut ready = vec![3];
+        c.parse(23, &mut ready, false).unwrap();
+        // Cancellation of stream 200 with the last continuation missing.
+        ready = vec![0x7f, 0x89];
+        c.parse(23, &mut ready, false).unwrap();
+        assert_eq!(ready, [0x7f, 0x89]);
+        ready.push(0x01);
+        c.parse(23, &mut ready, false).unwrap();
+        assert!(ready.is_empty());
+    }
+    #[test]
+    fn critical_streams_must_not_end_and_push_stays_disabled() {
+        let mut c = Control::default();
+        for (id, kind) in [(3u64, 0u8), (7, 2), (11, 3)] {
+            let mut ready = vec![kind];
+            assert!(c.parse(id, &mut ready, true).is_err());
+        }
+        let mut ready = vec![1];
+        assert!(c.parse(27, &mut ready, false).is_err());
+    }
+    #[test]
+    fn unknown_unidirectional_stream_types_are_discarded() {
+        let mut c = Control::default();
+        let mut ready = vec![0x41, 0x01];
+        c.parse(31, &mut ready, false).unwrap();
+        assert!(ready.is_empty());
+    }
     #[test]
     fn response_fragmentation_info_and_trailers() {
         let mut raw = frame(1, &[0, 0, 0xd8]);

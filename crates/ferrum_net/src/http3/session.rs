@@ -51,7 +51,17 @@ impl Connection {
     }
     pub fn initialize(&mut self, deadline: Instant) -> Res<()> {
         let mut control = vec![0];
-        control.extend(frame(4, &values(&[1, 0, 7, 0, 6, MAX_HEADER_BYTES as u64])));
+        control.extend(frame(
+            4,
+            &values(&[
+                1,
+                qpack::ADVERTISED_TABLE_CAPACITY,
+                7,
+                0,
+                6,
+                MAX_HEADER_BYTES as u64,
+            ]),
+        ));
         while self.limits.uni_count < 3
             || self.limits.count == 0
             || self.limits.connection < control.len() as u64 + 2

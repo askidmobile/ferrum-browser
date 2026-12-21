@@ -106,6 +106,64 @@ fn variable_woff2_reconstructs_glyphs_metrics_and_cached_instances() {
 }
 
 #[test]
+fn width_axis_affects_layout_and_paint_without_poisoning_other_runs() {
+    let mut bytes = triangle();
+    let at = bytes.windows(4).position(|b| b == b"wght").unwrap();
+    bytes[at..at + 4].copy_from_slice(b"wdth");
+    bytes[at + 4..at + 16].copy_from_slice(&words(&[100, 0, 100, 0, 200, 0]));
+    let mut system = FontSystem::new();
+    assert!(system.register_web_font("Test", bytes));
+    let doc = ferrum_html::parse_html(
+        "<div id=normal></div><div id=wide><span id=child></span><span id=reset></span></div>",
+    );
+    let sheet = ferrum_css::parse_stylesheet(
+        r#"div { font: 20px Test }
+        #wide { font-variation-settings: "ROND" 0, "wdth" 120, "wdth" 200 }
+        #reset { font-variation-settings: normal }"#,
+    );
+    let styles =
+        ferrum_css::compute_styles(&doc, &[sheet], Default::default(), &Default::default());
+    let mut ink = Vec::new();
+    for (id, w) in [
+        ("normal", 30.),
+        ("wide", 36.),
+        ("reset", 30.),
+        ("child", 36.),
+        ("normal", 30.),
+    ] {
+        let style = &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(system.measure_style("AAA", style), w);
+        let mut painter = ferrum_render::Painter::new(60, 32);
+        assert_eq!(
+            painter.draw_styled_text(&mut system, 1., 22., "AAA", style, 1., [0, 0, 0, 255]),
+            w
+        );
+        ink.push(painter.pixels);
+    }
+    assert_ne!(ink[0], ink[1]);
+    assert_eq!(ink[0], ink[2]);
+    assert_eq!(ink[1], ink[3]);
+    assert_eq!(ink[0], ink[4]);
+}
+
+#[test]
+fn computed_ch_constraints_match_layout_but_inline_css_retains_units() {
+    let mut rt = ferrum_js::JsRuntime::new(
+        ferrum_html::parse_html("<!doctype html><body><div id='target' style='font:20px monospace;max-width:12ch;min-height:3ch;letter-spacing:2px'>text</div></body>"),
+        Url::parse("https://example.test/").unwrap(),
+        HttpClient::new(),
+    );
+    let value = rt.eval_script(r#"
+        const box = document.getElementById("target");
+        const st = getComputedStyle(box);
+        st.maxWidth.endsWith("px") && st.minHeight.endsWith("px") &&
+            Math.abs(parseFloat(st.maxWidth) - 4 * parseFloat(st.minHeight)) < 0.01 &&
+            parseFloat(st.maxWidth) > 50 && box.style.maxWidth === "12ch"
+    "#).unwrap();
+    assert_eq!(rt.val_to_string(&value), "true");
+}
+
+#[test]
 fn rejects_truncated_streams_and_invalid_table_lengths() {
     let original = triangle();
     for length in 0..original.len() - 3 {

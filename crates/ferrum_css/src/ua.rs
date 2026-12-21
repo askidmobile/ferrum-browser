@@ -52,10 +52,6 @@ div, form, fieldset, address, center {
 center {
     text-align: center;
 }
-center > table {
-    margin-left: auto;
-    margin-right: auto;
-}
 
 h1 { display: block; font-size: 2em; font-weight: 700; margin: 0.67em 0; }
 h2 { display: block; font-size: 1.5em; font-weight: 700; margin: 0.83em 0; }

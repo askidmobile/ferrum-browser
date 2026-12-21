@@ -6,6 +6,10 @@ use crate::{
     http2::hpack::{integer, put_int, put_str, string},
 };
 const INVALID: &str = "Invalid QPACK field section";
+/// The table capacity advertised in `session::initialize`. `encode` emits
+/// only static references and literals, so every request field section
+/// declares Required Insert Count zero and never needs an acknowledgment.
+pub(super) const ADVERTISED_TABLE_CAPACITY: u64 = 0;
 
 pub fn encode(fields: &Fields, limit: usize) -> Res<Vec<u8>> {
     if fields.len() > MAX_FIELDS {
