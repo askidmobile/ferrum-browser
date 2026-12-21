@@ -60,6 +60,21 @@ cargo test --locked --test tab_processes
 
 ## 2. JavaScript VM (`examples/js_bench.rs`, до и после оптимизаций)
 
+### Ленивое формирование стека ошибок (декабрь 2026)
+
+При создании `Error` (включая внутренние исключения, которые перехватывает скрипт) движок больше не строит текст `stack` заранее: кадры фиксируются снимком, строка `\n    at …` собирается при первом чтении `.stack` и кэшируется. Текст, порядок кадров, `Error.captureStackTrace` и собственное свойство `stack` не меняются; своды Test262 для `built-ins/Error` (186/186), `language/statements/for-of` (1442/1442) и `built-ins/Array` (6103/6129) побайтно совпадают с базовой ревизией. Набора `annexB/built-ins/Error` в закреплённой ревизии архива нет, выборка по нему пуста.
+
+Замер: `cargo test --release -p ferrum_js --test js_error_stack -- --ignored --nocapture --test-threads=1` (медианы 9 прогонов на сценарий, пары «до/после» чередовались AB/BA в одном сеансе). «До» — сборка `a1cdc9d`, «после» — та же ревизия с ленивым снимком.
+
+| Сценарий | До, мс | После, мс | Дельта |
+| --- | ---: | ---: | ---: |
+| `shallow new Error` (200 000 созданий, `.stack` не читается) | 302,2 | **189,5** | **−37,3%** |
+| `throw+catch depth 12` (20 000 перехватов, `.stack` не читается) | 211,7 | **153,8** | **−27,3%** |
+| `throw+catch depth 32` (10 000 перехватов, `.stack` не читается) | 178,0 | **155,9** | −12,4% |
+| `throw+catch with stack read` (20 000 перехватов с чтением `.stack`) | 207,7 | **173,4** | −16,5% |
+
+Во всех 36 парных сравнениях (9 пар × 4 сценария) новая версия быстрее. Регрессий на нагрузках `js_compare` нет: все контрольные суммы совпали, расхождения в пределах шума машины (±10% между раундами при параллельных сборках других задач).
+
 ```powershell
 cargo build --release --locked --example js_bench
 python -X utf8 tools/js_compare.py --before target/qa-ferrum/handoff-base-20261214/js_bench-before.exe --browser 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe' --batch 8 --rounds 3

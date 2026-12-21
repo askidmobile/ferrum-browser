@@ -3,7 +3,7 @@
 use crate::{
     JsRuntime, JsVal, ObjId,
     events::prototype,
-    value::{DomError, ErrorData, JsFunction, NativeFn, ObjectKind},
+    value::{DomError, ErrorData, JsFunction, JsString, NativeFn, ObjectKind},
 };
 
 const NAMES: [&str; 12] = [
@@ -165,11 +165,237 @@ impl JsRuntime {
     }
 }
 
-fn capture_trace(rt: &JsRuntime, skip_until: Option<ObjId>) -> std::rc::Rc<str> {
+/// One captured call frame. Names, origins and positions are resolved at
+/// throw time; the text is only built when `.stack` is first read.
+#[derive(Clone)]
+pub(crate) enum TraceEntry {
+    User {
+        name: Option<JsString>,
+        origin: Option<std::sync::Arc<crate::ast::ScriptOrigin>>,
+        pos: u32,
+        constructor: bool,
+    },
+    Native {
+        name: &'static str,
+        constructor: bool,
+    },
+    Wasm {
+        name: JsString,
+        index: u32,
+    },
+    Script {
+        label: Option<&'static str>,
+        origin: std::sync::Arc<crate::ast::ScriptOrigin>,
+        pos: u32,
+    },
+}
+
+/// Captured frames. Most traces hold one or two entries, so they stay
+/// inline and the whole `Trace` costs a single `Rc` allocation.
+#[derive(Clone)]
+enum TraceEntries {
+    None,
+    One([TraceEntry; 1]),
+    Two([TraceEntry; 2]),
+    Many(Box<[TraceEntry]>),
+}
+
+impl TraceEntries {
+    fn as_slice(&self) -> &[TraceEntry] {
+        match self {
+            Self::None => &[],
+            Self::One(entries) => entries.as_slice(),
+            Self::Two(entries) => entries.as_slice(),
+            Self::Many(entries) => &**entries,
+        }
+    }
+}
+
+/// A captured stack trace. Storing resolved frames instead of a formatted
+/// string keeps internal (usually caught) errors cheap: the `\n    at ...`
+/// block is only rendered when a page actually reads `.stack`, once.
+#[derive(Clone)]
+pub(crate) struct Trace {
+    entries: TraceEntries,
+    /// Default script URL at capture time, kept only when some captured
+    /// frame has no resolvable URL of its own.
+    fallback: Option<std::sync::Arc<str>>,
+    rendered: std::cell::OnceCell<std::rc::Rc<str>>,
+}
+
+impl Trace {
+    /// Rebuilds the `\n    at ...` block exactly as the eager formatter did.
+    pub(crate) fn render(&self) -> &str {
+        self.rendered
+            .get_or_init(|| std::rc::Rc::from(self.render_to_string()))
+    }
+
+    fn fallback_url(&self) -> &str {
+        self.fallback.as_deref().unwrap_or("<anonymous>")
+    }
+
+    fn render_to_string(&self) -> String {
+        let mut out = String::new();
+        for entry in self.entries.as_slice() {
+            out.push_str("\n    at ");
+            match entry {
+                TraceEntry::User {
+                    name,
+                    origin,
+                    pos,
+                    constructor,
+                } => match origin {
+                    Some(orig) => {
+                        let url = orig
+                            .resolved_url()
+                            .filter(|u| !u.is_empty())
+                            .unwrap_or_else(|| self.fallback_url());
+                        let (line, col) = orig.line_col(*pos);
+                        if let Some(name) = name {
+                            if *constructor {
+                                out.push_str("new ");
+                            }
+                            push_sanitized(&mut out, name, 128);
+                            out.push_str(" (");
+                            push_sanitized(&mut out, url, 512);
+                            let _ = std::fmt::Write::write_fmt(
+                                &mut out,
+                                format_args!(":{line}:{col})"),
+                            );
+                        } else {
+                            push_sanitized(&mut out, url, 512);
+                            let _ = std::fmt::Write::write_fmt(
+                                &mut out,
+                                format_args!(":{line}:{col}"),
+                            );
+                        }
+                    }
+                    None => {
+                        if *constructor {
+                            out.push_str("new ");
+                        }
+                        push_sanitized(&mut out, name.as_deref().unwrap_or("<anonymous>"), 128);
+                    }
+                },
+                TraceEntry::Native { name, constructor } => {
+                    if *constructor {
+                        out.push_str("new ");
+                    }
+                    push_sanitized(&mut out, name, 128);
+                    out.push_str(" (<anonymous>)");
+                }
+                TraceEntry::Wasm { name, index } => {
+                    push_sanitized(&mut out, name, 128);
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut out,
+                        format_args!(" (wasm://wasm/module:1:{})", index.saturating_add(1)),
+                    );
+                }
+                TraceEntry::Script {
+                    label,
+                    origin,
+                    pos,
+                } => {
+                    let url = origin
+                        .resolved_url()
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or_else(|| self.fallback_url());
+                    let (line, col) = origin.line_col(*pos);
+                    if let Some(lbl) = label.filter(|s| !s.is_empty()) {
+                        push_sanitized(&mut out, lbl, 128);
+                        out.push_str(" (");
+                        push_sanitized(&mut out, url, 512);
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut out,
+                            format_args!(":{line}:{col})"),
+                        );
+                    } else {
+                        push_sanitized(&mut out, url, 512);
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut out,
+                            format_args!(":{line}:{col}"),
+                        );
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Collects up to two frames inline before spilling into a boxed slice.
+struct TraceBuilder {
+    entries: TraceEntries,
+    count: usize,
+    needs_fallback: bool,
+}
+
+impl TraceBuilder {
+    fn new() -> Self {
+        Self {
+            entries: TraceEntries::None,
+            count: 0,
+            needs_fallback: false,
+        }
+    }
+
+    fn push(&mut self, entry: TraceEntry) {
+        self.needs_fallback |= match &entry {
+            TraceEntry::User { origin, .. } => origin
+                .as_ref()
+                .is_some_and(|o| o.resolved_url().is_none_or(|u| u.is_empty())),
+            TraceEntry::Script { origin, .. } => {
+                origin.resolved_url().is_none_or(|u| u.is_empty())
+            }
+            TraceEntry::Native { .. } | TraceEntry::Wasm { .. } => false,
+        };
+        match &mut self.entries {
+            TraceEntries::None => self.entries = TraceEntries::One([entry]),
+            TraceEntries::One(one) => {
+                let first = std::mem::replace(
+                    &mut one[0],
+                    TraceEntry::Native {
+                        name: "",
+                        constructor: false,
+                    },
+                );
+                self.entries = TraceEntries::Two([first, entry]);
+            }
+            TraceEntries::Two(two) => {
+                let second = std::mem::replace(
+                    &mut two[1],
+                    TraceEntry::Native {
+                        name: "",
+                        constructor: false,
+                    },
+                );
+                let mut rest = Vec::with_capacity(self.count + 1);
+                rest.push(std::mem::replace(
+                    &mut two[0],
+                    TraceEntry::Native {
+                        name: "",
+                        constructor: false,
+                    },
+                ));
+                rest.push(second);
+                rest.push(entry);
+                self.entries = TraceEntries::Many(rest.into_boxed_slice());
+            }
+            TraceEntries::Many(many) => {
+                let mut rest = std::mem::take(many).into_vec();
+                rest.push(entry);
+                *many = rest.into_boxed_slice();
+            }
+        }
+        self.count += 1;
+    }
+}
+
+fn capture_trace(rt: &JsRuntime, skip_until: Option<ObjId>) -> std::rc::Rc<Trace> {
     // Capture only JS call names and script URLs + 1-based line:column offsets.
     // Never retain a closure/environment or put source text, receiver, or argument
     // values into a page-visible trace.
-    let mut trace = String::new();
+    let mut builder = TraceBuilder::new();
     let mut seen_stop = match skip_until {
         None => true,
         Some(stop_fn) => {
@@ -183,7 +409,6 @@ fn capture_trace(rt: &JsRuntime, skip_until: Option<ObjId>) -> std::rc::Rc<str> 
         }
     };
     let mut emitted = 0usize;
-    let fallback_url = rt.current_default_script_url();
     for (idx, frame) in rt.active_calls.iter().rev().enumerate() {
         if let Some(stop_fn) = skip_until
             && !seen_stop
@@ -210,111 +435,60 @@ fn capture_trace(rt: &JsRuntime, skip_until: Option<ObjId>) -> std::rc::Rc<str> 
                         .get("name")
                         .filter(|slot| !slot.accessor)
                         .and_then(|slot| match &slot.value {
-                            JsVal::Str(s) if !s.is_empty() => Some(&**s),
+                            JsVal::Str(s) if !s.is_empty() => Some(s.clone()),
                             _ => None,
                         });
                     let fn_name = ast
                         .name
                         .as_deref()
                         .filter(|s| !s.is_empty())
+                        .map(JsString::from)
                         .or(obj_name);
                     let origin = frame
                         .origin
-                        .as_deref()
-                        .or_else(|| ast.source.as_ref().map(|s| &*s.origin));
-                    trace.push_str("\n    at ");
-                    if let Some(orig) = origin {
-                        let url = orig
-                            .resolved_url()
-                            .filter(|u| !u.is_empty())
-                            .unwrap_or_else(|| {
-                                if fallback_url.is_empty() {
-                                    "<anonymous>"
-                                } else {
-                                    fallback_url.as_str()
-                                }
-                            });
-                        let pos = if frame.pos != crate::ast::NO_POS {
-                            frame.pos
-                        } else {
-                            ast.source.as_ref().map_or(0, |s| s.start)
-                        };
-                        let (line, col) = orig.line_col(pos);
-                        if let Some(name) = fn_name {
-                            if frame.is_constructor {
-                                trace.push_str("new ");
-                            }
-                            push_sanitized(&mut trace, name, 128);
-                            trace.push_str(" (");
-                            push_sanitized(&mut trace, url, 512);
-                            let _ = std::fmt::Write::write_fmt(
-                                &mut trace,
-                                format_args!(":{line}:{col})"),
-                            );
-                        } else {
-                            push_sanitized(&mut trace, url, 512);
-                            let _ = std::fmt::Write::write_fmt(
-                                &mut trace,
-                                format_args!(":{line}:{col}"),
-                            );
-                        }
+                        .clone()
+                        .or_else(|| ast.source.as_ref().map(|s| s.origin.clone()));
+                    let pos = if frame.pos != crate::ast::NO_POS {
+                        frame.pos
                     } else {
-                        if frame.is_constructor {
-                            trace.push_str("new ");
-                        }
-                        push_sanitized(&mut trace, fn_name.unwrap_or("<anonymous>"), 128);
-                    }
+                        ast.source.as_ref().map_or(0, |s| s.start)
+                    };
+                    builder.push(TraceEntry::User {
+                        name: fn_name,
+                        origin,
+                        pos,
+                        constructor: frame.is_constructor,
+                    });
                     emitted += 1;
                 }
                 ObjectKind::Function(JsFunction::Native { name, .. }) => {
                     if name.is_empty() || is_error_ctor_or_capture_name(name) {
                         continue;
                     }
-                    trace.push_str("\n    at ");
-                    if frame.is_constructor {
-                        trace.push_str("new ");
-                    }
-                    push_sanitized(&mut trace, name, 128);
-                    trace.push_str(" (<anonymous>)");
+                    builder.push(TraceEntry::Native {
+                        name: *name,
+                        constructor: frame.is_constructor,
+                    });
                     emitted += 1;
                 }
                 ObjectKind::Function(JsFunction::WasmExport(w)) => {
-                    trace.push_str("\n    at ");
-                    push_sanitized(&mut trace, &w.export_name, 128);
-                    let _ = std::fmt::Write::write_fmt(
-                        &mut trace,
-                        format_args!(" (wasm://wasm/module:1:{})", w.index.saturating_add(1)),
-                    );
+                    builder.push(TraceEntry::Wasm {
+                        name: JsString::from(w.export_name.as_str()),
+                        index: w.index,
+                    });
                     emitted += 1;
                 }
                 _ => continue,
             },
             None => {
-                let Some(orig) = frame.origin.as_deref() else {
+                let Some(origin) = frame.origin.clone() else {
                     continue;
                 };
-                let url = orig
-                    .resolved_url()
-                    .filter(|u| !u.is_empty())
-                    .unwrap_or_else(|| {
-                        if fallback_url.is_empty() {
-                            "<anonymous>"
-                        } else {
-                            fallback_url.as_str()
-                        }
-                    });
-                let (line, col) = orig.line_col(frame.pos);
-                trace.push_str("\n    at ");
-                if let Some(lbl) = frame.label.filter(|s| !s.is_empty()) {
-                    push_sanitized(&mut trace, lbl, 128);
-                    trace.push_str(" (");
-                    push_sanitized(&mut trace, url, 512);
-                    let _ =
-                        std::fmt::Write::write_fmt(&mut trace, format_args!(":{line}:{col})"));
-                } else {
-                    push_sanitized(&mut trace, url, 512);
-                    let _ = std::fmt::Write::write_fmt(&mut trace, format_args!(":{line}:{col}"));
-                }
+                builder.push(TraceEntry::Script {
+                    label: frame.label,
+                    origin,
+                    pos: frame.pos,
+                });
                 emitted += 1;
             }
         }
@@ -323,9 +497,23 @@ fn capture_trace(rt: &JsRuntime, skip_until: Option<ObjId>) -> std::rc::Rc<str> 
         }
     }
     if !seen_stop {
-        return std::rc::Rc::from("");
+        return std::rc::Rc::new(Trace {
+            entries: TraceEntries::None,
+            fallback: None,
+            rendered: std::cell::OnceCell::new(),
+        });
     }
-    trace.into()
+    // Only frames without a resolvable URL consult the document default, so
+    // the (allocated) default URL is captured just when a frame needs it.
+    let fallback = builder
+        .needs_fallback
+        .then(|| rt.current_default_script_url())
+        .and_then(|url| (!url.is_empty()).then(|| std::sync::Arc::from(url.as_str())));
+    std::rc::Rc::new(Trace {
+        entries: builder.entries,
+        fallback,
+        rendered: std::cell::OnceCell::new(),
+    })
 }
 
 fn capture_stack_trace(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
@@ -338,7 +526,7 @@ fn capture_stack_trace(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<J
     };
     let trace = capture_trace(rt, skip_until);
     if matches!(rt.heap[target_id.0].kind, ObjectKind::Error(_)) {
-        let formatted = format_error_object_stack(rt, target_id, &trace);
+        let formatted = format_error_object_stack(rt, target_id, trace.render());
         let existing = rt.heap[target_id.0]
             .props
             .get("stack")
@@ -357,7 +545,7 @@ fn capture_stack_trace(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<J
     }
     let header_val = stringify(rt, JsVal::Object(target_id), &[])?;
     let header = rt.val_to_string(&header_val);
-    let formatted = format!("{header}{trace}");
+    let formatted = format!("{header}{rendered}", rendered = trace.render());
     rt.define_captured_stack(target_id, JsVal::str(formatted))?;
     Ok(JsVal::Undefined)
 }
@@ -502,7 +690,7 @@ fn get_stack(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVa
         return Ok(JsVal::Undefined);
     };
     let trace = err_data.trace.clone();
-    Ok(format_error_object_stack(rt, id, &trace))
+    Ok(format_error_object_stack(rt, id, trace.render()))
 }
 fn set_stack(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     let (JsVal::Object(id), Some(value @ JsVal::Str(_))) = (this, args.first()) else {

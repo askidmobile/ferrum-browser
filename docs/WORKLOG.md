@@ -374,6 +374,19 @@
   - Ранее на базе b04057a релевантные наборы (`language/expressions/assignment`, `language/types/reference`, `language/expressions/delete`, `language/expressions/optional-chaining`, `built-ins/Function/prototype/toString`, `language/statements/for-in`, `language/expressions/call`): 1586/1598 режимов passed (903 файла); 8 `instruction budget`, 4 известных несвязанных падения (`assignment-operator-calls-putvalue-lref` и duplicate `__proto__` в парсере), 9 файлов пропущено (host hook/async-module).
 - **Ограничение**: полное устранение остановки YouTube в этом PR не заявляется; изменения — часть расследования отклонения BotGuard/PoToken-аттестации, следующий агент продолжит проверку по логу `integrityToken`/`webResponse`.
 
+---
+
+## Этап 22. Ленивое формирование стека ошибок JavaScript — PR
+- Работа ведётся в ветке `perf/js-iteration-and-error-stack` (worktree `.zcode/worktrees/perf-js`, база `main` a1cdc9d). Тема исполнителя C: скорость ferrum_js; пункт 1 задания (безобъектный итератор `for-of` по массивам) уже был реализован в базовой ревизии (`RecordState::FastArray` в `vm/iteration.rs`: без `{value, done}`-объекта на шаг и без строковых ключей, с материализацией при первом внешнем обращении) — дополнительной правки не требует, подтверждено отсутствием регрессий в `js_compare`.
+- **Ленивый стек** (`crates/ferrum_js/src/errors.rs`, `value.rs`, `lib.rs`): `ErrorData.trace` хранит `Rc<Trace>` — снимок кадров (имя, `Arc<ScriptOrigin>`, позиция, признак `new`, native/wasm/script-варианты) вместо готовой строки. Текст `\n    at …` строится при первом чтении `.stack` и кэшируется (`OnceCell<Rc<str>>`); 1–2 кадра хранятся инлайн (`TraceEntries::One/Two`), глубокие стеки — `Box<[TraceEntry]>`; URL по умолчанию документа вычисляется и сохраняется только когда снятому кадру он действительно нужен. Правила отбора кадров сохранены дословно (пропуск конструктора Error на вершине, `captureStackTrace(target, omit)`, лимит 32 кадров, санитизация 128/512). Имена фиксируются в момент броска — последующее переименование функции не меняет текст (тест `stack_snapshot_freezes_names_at_creation`).
+- **Тесты**: `crates/ferrum_js/tests/js_error_stack.rs` — 3 теста семантики снимка + `#[ignore]`-бенчмарк создания ошибок (медианы 9 прогонов, пары AB/BA): `shallow new Error` −37,3% (302,2→189,5 мс), `throw+catch depth 12` −27,3% (211,7→153,8), `depth 32` −12,4% (178,0→155,9), с чтением `.stack` −16,5% (207,7→173,4); 36/36 парных сравнений в пользу новой версии.
+- **Верификация**:
+  - `cargo check --workspace --locked` — PASS, 0 предупреждений.
+  - `cargo test --workspace --locked --no-fail-fast` — 110 бинарников, 2147 passed; единственный провал — флак `ferrum_net http2 large_upload…` (os error 10054 на loopback под полной нагрузкой четырёх агентов), изолированно 20/20 и 1/1 PASS; к ferrum_js отношения не имеет.
+  - Test262 (`built-ins/Error`, `language/statements/for-of`, `built-ins/Array`; worker из a1cdc9d против нового): TSV побайтно идентичны, 186/186, 1442/1442, 6103/6129; `annexB/built-ins/Error` в закреплённой ревизии архива отсутствует.
+  - `js_compare --batch 8 --rounds 3` (before abf9fa2 → после): контрольные суммы всех 15 нагрузок совпали, расхождения в пределах шума (±10% между раундами).
+- **Ограничение**: чтение `.stack` при первом обращении форматирует снимок (дальше из кэша) — на нагрузке «с чтением» это перекрыто экономией создания; путь `Error.captureStackTrace` для обычных объектов по-прежнему форматирует сразу (явное намерение пользователя).
+
 
 
 
