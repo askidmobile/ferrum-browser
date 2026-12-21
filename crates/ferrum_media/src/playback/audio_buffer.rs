@@ -37,6 +37,18 @@ impl Movie {
                 let data = track.packet(frame, source)?;
                 pcm.append((rate, channels), bits, float, &data, None, max_samples)?;
             }
+        } else if let Encoding::Vorbis { rate, channels } = *track.format() {
+            let mut stream = Stream::open(Arc::new(track))?;
+            while let Some((frame, samples)) = stream.next_vorbis(source)? {
+                if cancelled() { return Err("Cancelled".into()); }
+                let data: Vec<_> = samples.into_iter().flat_map(f32::to_le_bytes).collect();
+                let time = PacketTime {
+                    pts_us: frame.pts,
+                    track_end_us: stream.track.duration,
+                    coarse_opus: false,
+                };
+                pcm.append((rate, channels), 32, true, &data, Some(time), max_samples)?;
+            }
         } else {
             // Opus carried on a millisecond timebase can round adjacent
             // timestamps in opposite directions. Only allow one tick of

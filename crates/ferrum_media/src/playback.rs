@@ -379,6 +379,7 @@ impl SourceHandle {
 
 struct Stream {
     track: Arc<Track>,
+    vorbis: Option<vorbis::Block>,
     codec: Option<Decoder>,
     description: u8,
     index: usize,
@@ -389,7 +390,7 @@ impl Stream {
     fn decoder(track: &Track, description: u8, previous: Option<Decoder>) -> Res<Option<Decoder>> {
         match &track.description(description)?.format {
             Encoding::Encoded(config) => Decoder::open_after(config, previous).map(Some),
-            Encoding::Pcm { .. } => Ok(None),
+            Encoding::Pcm { .. } | Encoding::Vorbis { .. } => Ok(None),
         }
     }
     fn open(track: Arc<Track>) -> Res<Self> {
@@ -400,6 +401,7 @@ impl Stream {
         let codec = Self::decoder(&track, description, previous)?;
         Ok(Self {
             track,
+            vorbis: None,
             codec,
             description,
             index: 0,
@@ -412,6 +414,7 @@ impl Stream {
     }
     fn jump_to_frame(&mut self, index: usize) -> Res<()> {
         self.index = index;
+        self.vorbis = None;
         self.in_decoder = 0;
         let description = self
             .track
@@ -427,12 +430,44 @@ impl Stream {
         self.draining = false;
         Ok(())
     }
+    fn next_vorbis(&mut self, src: &mut dyn Bytes) -> Res<Option<(Frame, Vec<f32>)>> {
+        let setup = self.track.initial.vorbis.as_ref().ok_or(INVALID)?;
+        while let Some(f) = self.track.frames.get(self.index) {
+            let data = self.track.packet(f, src)?;
+            let block = setup.decode(&data)?;
+            self.index += 1;
+            let Some(previous) = self.vorbis.replace(block) else { continue; };
+            // The first block primes the overlap. An initialization boundary
+            // can introduce another primer in a segmented track.
+            if f.duration == 0 { continue; }
+            let mut pcm = previous.join(self.vorbis.as_ref().unwrap())?;
+            let count = (u64::from(f.duration) * u64::from(setup.rate) + 500_000) / 1_000_000;
+            pcm.truncate(count as usize * usize::from(setup.channels));
+            if !pcm.is_empty() {
+                return Ok(Some((f.clone(), pcm)));
+            }
+        }
+        Ok(None)
+    }
     fn next_into(
         &mut self,
         src: &mut dyn Bytes,
         final_stream: bool,
         reuse: &mut Vec<u8>,
     ) -> Res<Option<Sample>> {
+        if let Encoding::Vorbis { rate, channels } = *self.track.format() {
+            let Some((frame, pcm)) = self.next_vorbis(src)? else { return Ok(None); };
+            reuse.clear();
+            reuse.reserve(pcm.len() * 2);
+            for value in pcm {
+                reuse.extend_from_slice(&((value * 32768.).round() as i16).to_le_bytes());
+            }
+            return Ok(Some(Sample {
+                format: Format::Pcm { rate, channels },
+                pts_us: frame.pts, duration_us: i64::from(frame.duration),
+                data: std::mem::take(reuse),
+            }));
+        }
         if let Encoding::Pcm {
             rate,
             channels,
@@ -506,6 +541,46 @@ impl Stream {
             }
         }
         Err("No decoder progress".into())
+    }
+}
+
+#[cfg(test)]
+pub(super) fn check_vorbis_seek(track: Arc<Track>, src: &mut dyn Bytes, pcm: &[Vec<f32>]) {
+    let first = track.frames.iter()
+        .find(|f| f.duration > 0 && f.end() > 0)
+        .unwrap().pts.max(0);
+    let length = track.duration - first;
+    let positions = [first + length / 2, first, first + length * 9 / 10];
+    check_vorbis_points(track, src, pcm, &positions);
+}
+
+#[cfg(test)]
+pub(super) fn check_vorbis_points(
+    track: Arc<Track>, src: &mut dyn Bytes, pcm: &[Vec<f32>], positions: &[i64],
+) {
+    let mut stream = Stream::open(track).unwrap();
+    for &target in positions {
+        stream.seek(target).unwrap();
+        loop {
+            let Some(sample) = stream.next_into(src, true, &mut Vec::new()).unwrap() else {
+                panic!("Missing Vorbis samples after seek");
+            };
+            if sample.pts_us + sample.duration_us <= target {
+                continue;
+            }
+            let Format::Pcm { rate, channels } = sample.format else { panic!() };
+            let first = (sample.pts_us * i64::from(rate) + sample.pts_us.signum() * 500_000)
+                / 1_000_000;
+            let count = usize::from(channels);
+            assert!(sample.pts_us <= target);
+            for (i, value) in sample.data.chunks_exact(2).enumerate() {
+                let at = first + (i / count) as i64;
+                if at < 0 { continue; }
+                let wanted = (pcm[i % count][at as usize] * 32768.).round() as i16;
+                assert_eq!(i16::from_le_bytes([value[0], value[1]]), wanted);
+            }
+            break;
+        }
     }
 }
 

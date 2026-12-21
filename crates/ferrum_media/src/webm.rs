@@ -92,10 +92,21 @@ fn track(b: &[u8]) -> Res<Option<Track>> {
     }
     let codec = field(b, 0x86)?.ok_or(INVALID)?;
     let default_ns = number(b, 0x23e383, 0)?;
-    let config = match (kind, codec) {
+    let mut track = match (kind, codec) {
+        (2, b"A_VORBIS") => {
+            let info = field(b, 0xe1)?.ok_or(INVALID)?;
+            let private = field(b, 0x63a2)?.ok_or(INVALID)?;
+            let track = vorbis::from_private(id, private)?;
+            if !matches!(track.format(), Encoding::Vorbis {channels,..}
+                if u64::from(*channels) == number(info, 0x9f, 1)?)
+            {
+                return Err("Vorbis channel mismatch".into());
+            }
+            track
+        }
         (1, b"V_VP8" | b"V_VP9" | b"V_AV1") => {
             let info = field(b, 0xe0)?.ok_or(INVALID)?;
-            Configuration::Video {
+            let config = Configuration::Video {
                 codec: match codec {
                     b"V_VP8" => Codec::Vp8,
                     b"V_VP9" => Codec::Vp9,
@@ -109,7 +120,8 @@ fn track(b: &[u8]) -> Res<Option<Track>> {
                 } else {
                     (default_ns / 1000).try_into().map_err(|_| INVALID)?
                 },
-            }
+            };
+            Track::new(id, Encoding::Encoded(config), 1000)?
         }
         (2, b"A_OPUS") => {
             let info = field(b, 0xe1)?.ok_or(INVALID)?;
@@ -123,16 +135,17 @@ fn track(b: &[u8]) -> Res<Option<Track>> {
             {
                 return Err("Unsupported Opus mapping".into());
             }
-            Configuration::Opus { channels }
+            Track::new(id, Encoding::Encoded(Configuration::Opus { channels }), 1000)?
         }
         _ => return Ok(None),
     };
-    let mut track = Track::new(id, Encoding::Encoded(config), 1000)?;
-    let delay = number(b, 0x56aa, 0)? / 1000;
-    if delay > 10_000_000 {
+    // CodecDelay is in nanoseconds irrespective of TimestampScale. Validate
+    // the original value before converting to the shared microsecond clock.
+    let delay_ns = number(b, 0x56aa, 0)?;
+    if delay_ns > 10_000_000_000 {
         return Err(INVALID.into());
     }
-    track.delay = -(delay as i64);
+    track.delay = -((delay_ns / 1000) as i64);
     track.defaults.duration = (default_ns / 1000).try_into().map_err(|_| INVALID)?;
     Ok(Some(track))
 }
@@ -158,7 +171,7 @@ fn tracks(mut data: &[u8]) -> Res<Movie> {
     }
     Ok(movie)
 }
-fn opus_duration(packet: &[u8]) -> Res<u32> {
+pub(super) fn opus_duration(packet: &[u8]) -> Res<u32> {
     let toc = *packet.first().ok_or(INVALID)?;
     let n = match toc & 3 {
         0 => 1,
@@ -264,6 +277,16 @@ fn block(
     for len in sizes {
         let offset = item.offset + (item.data.len() - b.len()) as u64;
         let packet = take(&mut b, len)?;
+        if let Some(setup) = &track.initial.vorbis {
+            let (time, len_us) = track.vorbis_clock.advance(setup, packet, pts.try_into().map_err(|_| INVALID)?)?;
+            let pad = if b.is_empty() { discard } else { 0 };
+            track.push(Frame {
+                description: 0, offset, size: len.try_into().map_err(|_| INVALID)?,
+                pts: time, duration: u64::from(len_us).saturating_sub(pad) as u32, key: true,
+            }, total)?;
+            pts += i128::from(len_us);
+            continue;
+        }
         let span = if !track.is_video() {
             opus_duration(packet)? as u64
         } else if duration == 0 {
@@ -388,6 +411,19 @@ pub(super) fn parse(source: &mut dyn Bytes) -> Res<Movie> {
 }
 
 #[test]
+fn reject_invalid_webm_codec_delay_before_converting_to_microseconds() {
+    let entry = |delay: &[u8]| {
+        let mut data = b"\xd7\x81\x01\x83\x81\x01\x86\x85V_VP8\xe0\x86\xb0\x81\x10\xba\x81\x10\x56\xaa".to_vec();
+        data.push(0x80 | delay.len() as u8);
+        data.extend(delay);
+        track(&data)
+    };
+    assert_eq!(entry(&10_000_000_000u64.to_be_bytes()).unwrap().unwrap().delay, -10_000_000);
+    assert!(entry(&10_000_000_001u64.to_be_bytes()).is_err());
+    assert!(entry(&[0; 9]).is_err());
+}
+
+#[test]
 fn lacing_sizes_and_missing_bytes() {
     assert_eq!(lace(&mut &[1, 3, 0, 1, 2, 3, 4][..], 1).unwrap(), [3, 2]);
     assert_eq!(
@@ -408,6 +444,7 @@ pub(crate) struct Incremental {
     duration: i64,
     inside: bool,
     cluster: bool,
+    released_block: bool,
     stamp: Option<i128>,
 }
 impl Default for Incremental {
@@ -419,6 +456,7 @@ impl Default for Incremental {
             duration: 0,
             inside: false,
             cluster: false,
+            released_block: false,
             stamp: None,
         }
     }
@@ -475,6 +513,7 @@ impl Incremental {
             }
             if id == CLUSTER && unknown {
                 self.cluster = true;
+                self.released_block = false;
                 self.stamp = None;
                 pos += header;
                 continue;
@@ -563,12 +602,20 @@ impl Incremental {
                         }
                     }
                     movie.finish()?;
+                    if let Some(init) = &mut self.init {
+                        for (base, part) in init.tracks.iter_mut().zip(&movie.tracks) {
+                            base.vorbis_clock = part.vorbis_clock;
+                        }
+                    }
                     samples += movie.tracks.iter().map(|t| t.frames.len()).sum::<usize>();
                     if samples > MAX_ENTRIES || units.len() >= 8192 {
                         return Err(LIMIT.into());
                     }
+                    let continues_cluster = self.cluster && self.released_block;
+                    self.released_block |= movie.tracks.iter().any(|t| !t.frames.is_empty());
                     units.push(crate::segments::Unit {
                         new_init: schema.take_init(),
+                        continues_cluster,
                         movie,
                         bytes: Arc::from(payload),
                     });

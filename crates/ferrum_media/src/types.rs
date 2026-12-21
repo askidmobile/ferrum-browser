@@ -7,6 +7,7 @@ use super::{Codec, Decoder};
 pub enum Container {
     Mp4,
     Webm,
+    Ogg,
     Wave,
     Mp3,
     Aac,
@@ -16,6 +17,8 @@ pub enum Container {
 pub struct MediaType {
     pub container: Container,
     pub video: bool,
+    /// Native audio uses its own packet decoder, not a platform transform.
+    pub vorbis: bool,
     pub codecs: Vec<Codec>,
 }
 
@@ -123,7 +126,7 @@ fn parse_codec(container: Container, raw: &str) -> Option<Codec> {
             }
             Some(Codec::Av1)
         }
-        (Webm | Mp4, "opus") if raw == "opus" => Some(Codec::Opus),
+        (Webm | Mp4 | Ogg, "opus") if raw == "opus" => Some(Codec::Opus),
         (Mp3, "mp3") if raw == "mp3" => Some(Codec::Mp3),
         _ => None,
     }
@@ -141,6 +144,7 @@ impl MediaType {
         let container = match mime {
             "video/mp4" | "audio/mp4" | "video/x-m4v" | "audio/x-m4a" => Container::Mp4,
             "video/webm" | "audio/webm" => Container::Webm,
+            "audio/ogg" => Container::Ogg,
             "audio/wav" | "audio/wave" | "audio/x-wav" => Container::Wave,
             "audio/mp3" | "audio/mpeg" => Container::Mp3,
             "audio/aac" => Container::Aac,
@@ -148,6 +152,7 @@ impl MediaType {
             _ => return None,
         };
         let mut codecs = Vec::new();
+        let mut vorbis = false;
         let mut seen = false;
         for param in params {
             if param.trim().is_empty() {
@@ -173,6 +178,10 @@ impl MediaType {
                 continue;
             }
             for raw in x.split(',') {
+                if matches!(container, Container::Webm | Container::Ogg) && raw.trim() == "vorbis" {
+                    vorbis = true;
+                    continue;
+                }
                 let codec = parse_codec(container, raw.trim())?;
                 if !video
                     && matches!(
@@ -187,15 +196,32 @@ impl MediaType {
                 }
             }
         }
+        if vorbis && codecs.contains(&Codec::Opus) {
+            return None;
+        }
         Some(Self {
             container,
             video,
+            vorbis,
             codecs,
         })
     }
     /// Restrictions on the audio configuration that the MIME label alone
     /// cannot express. Unspecified parameters leave the choice to the file.
     pub fn accepts_audio_config(&self, layout: Option<&str>, rate: Option<u32>) -> bool {
+        // Ogg and WebM audio can only select Vorbis or Opus here. Both
+        // decoders are mono/stereo. An unspecified codec can use the full
+        // Vorbis range, which also includes the Opus 48 kHz output clock.
+        if matches!(self.container, Container::Ogg | Container::Webm) {
+            return layout.is_none_or(|s| matches!(s, "1" | "1.0" | "2" | "2.0"))
+                && rate.is_none_or(|hz| {
+                    if self.codecs.contains(&Codec::Opus) {
+                        hz == 48_000
+                    } else {
+                        (7350..=192000).contains(&hz)
+                    }
+                });
+        }
         if self.container == Container::Flac {
             return rate.is_none_or(|r| crate::flac::SAMPLE_RATES.contains(&r))
                 && layout.is_none_or(|s| matches!(s, "1" | "1.0" | "2" | "2.0"));
@@ -211,7 +237,7 @@ impl MediaType {
     }
 
     pub fn supported(&self) -> bool {
-        if self.codecs.is_empty() {
+        if self.codecs.is_empty() && !self.vorbis {
             match self.container {
                 Container::Wave | Container::Flac => true,
                 Container::Mp3 => Decoder::supports(Codec::Mp3),
@@ -220,7 +246,7 @@ impl MediaType {
                 Container::Webm if self.video => {
                     Decoder::supports(Codec::Vp9) || Decoder::supports(Codec::Vp8)
                 }
-                Container::Webm => Decoder::supports(Codec::Opus),
+                Container::Webm | Container::Ogg => true,
             }
         } else {
             self.codecs.iter().copied().all(Decoder::supports)
@@ -235,6 +261,7 @@ pub fn can_play_type(mime: &str) -> &'static str {
         return "";
     }
     if kind.codecs.is_empty()
+        && !kind.vorbis
         && !matches!(
             kind.container,
             Container::Mp3 | Container::Aac | Container::Flac
@@ -248,6 +275,21 @@ pub fn can_play_type(mime: &str) -> &'static str {
 
 #[test]
 fn audio_configuration_limits_match_the_decoder_paths() {
+    for container in ["audio/ogg", "audio/webm"] {
+        for suffix in ["", ";codecs=vorbis", ";codecs=opus"] {
+            let kind = MediaType::parse(&format!("{container}{suffix}")).unwrap();
+            assert!(kind.accepts_audio_config(None, None));
+            for layout in ["1", "1.0", "2", "2.0"] {
+                assert!(kind.accepts_audio_config(Some(layout), Some(48000)));
+            }
+            for layout in ["2.1", "4", "5.1", "6"] {
+                assert!(!kind.accepts_audio_config(Some(layout), Some(48000)));
+            }
+            assert!(!kind.accepts_audio_config(None, Some(7349)));
+            assert!(!kind.accepts_audio_config(None, Some(192001)));
+            assert_eq!(kind.accepts_audio_config(Some("2"), Some(44100)), suffix != ";codecs=opus");
+        }
+    }
     let flac = MediaType::parse("audio/flac").unwrap();
     assert!(flac.accepts_audio_config(Some("1"), Some(7350)));
     assert!(flac.accepts_audio_config(Some("2.0"), Some(192000)));

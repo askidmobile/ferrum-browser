@@ -978,6 +978,7 @@ impl Incremental {
                     }
                     result.push(crate::segments::Unit {
                         new_init: schema.take_init(),
+                        continues_cluster: false,
                         movie,
                         bytes: Arc::from(&self.bytes[start..end]),
                     });

@@ -6,11 +6,13 @@
 mod audio;
 mod flac;
 mod mp4;
+mod ogg;
 mod playback;
 pub use playback::{Picture, Player, Snapshot, Source};
 pub mod remote;
 pub mod segments;
 mod types;
+mod vorbis;
 mod webm;
 pub use ferrum_platform::media::{Codec, Configuration, Decoder, Format, Sample};
 pub use ferrum_platform::Nv12Frame;
@@ -103,6 +105,7 @@ impl Frame {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Encoding {
     Encoded(Configuration),
+    Vorbis { rate: u32, channels: u16 },
     Pcm {
         rate: u32,
         channels: u16,
@@ -115,6 +118,7 @@ struct Description {
     format: Encoding,
     nals: Option<Arc<mp4::NalConfig>>,
     flac: Option<flac::Info>,
+    vorbis: Option<Arc<vorbis::Setup>>,
     compressed_config: Arc<[u8]>,
 }
 
@@ -154,6 +158,8 @@ pub struct Track {
     pub delay: i64,
     scale: u32,
     defaults: mp4::Defaults,
+    vorbis_clock: vorbis::Clock,
+    ogg_fragments: Option<Arc<ogg::Fragments>>,
 }
 impl Track {
     fn new(id: u64, format: Encoding, scale: u32) -> Res<Self> {
@@ -169,6 +175,7 @@ impl Track {
                 format,
                 nals: None,
                 flac: None,
+                vorbis: None,
                 compressed_config: Arc::default(),
             },
             alternatives: Vec::new(),
@@ -177,6 +184,8 @@ impl Track {
             duration: 0,
             delay: 0,
             defaults: Default::default(),
+            vorbis_clock: Default::default(),
+            ogg_fragments: None,
         })
     }
     fn description(&self, index: u8) -> Res<&Description> {
@@ -190,6 +199,9 @@ impl Track {
     fn register(&mut self, desc: Description) -> Res<u8> {
         if desc.compatible(&self.initial) {
             return Ok(0);
+        }
+        if self.initial.vorbis.is_some() || desc.vorbis.is_some() {
+            return Err("Vorbis setup changes require a new source buffer".into());
         }
         if let Some(i) = self.alternatives.iter().position(|v| desc.compatible(v)) {
             return Ok((i + 1) as u8);
@@ -227,15 +239,22 @@ impl Track {
     }
     pub fn supported(&self) -> bool {
         match &self.initial.format {
-            Encoding::Pcm { .. } => true,
+            Encoding::Pcm { .. } | Encoding::Vorbis { .. } => true,
             Encoding::Encoded(cfg) => Decoder::supports(cfg.codec()),
         }
     }
     pub fn packet(&self, frame: &Frame, bytes: &mut dyn Bytes) -> Res<Vec<u8>> {
         frame.validate(bytes.size())?;
         let desc = self.description(frame.description)?;
-        let data = bytes.read(frame.offset, frame.size as usize)?;
-        if let Some(info) = &desc.flac {
+        let data = if let Some(parts) = self.ogg_fragments.as_ref().and_then(|m| m.get(&frame.offset))
+        {
+            ogg::gather(parts, frame.size as usize, bytes)?
+        } else {
+            bytes.read(frame.offset, frame.size as usize)?
+        };
+        if desc.vorbis.is_some() {
+            Ok(data)
+        } else if let Some(info) = &desc.flac {
             info.decode(&data)
         } else if let Some(nals) = &desc.nals {
             nals.annex_b(&data, frame.key)
@@ -262,6 +281,15 @@ impl Track {
         Ok(())
     }
     pub fn seek(&self, time: i64) -> usize {
+        // RFC 7845 §4.6 requires at least 80 ms of Opus pre-roll. Four
+        // packets can represent only 10 ms for the shortest frame size.
+        if self.scale == 48_000
+            && matches!(self.format(), Encoding::Encoded(Configuration::Opus { .. }))
+        {
+            return self.frames.iter()
+                .rposition(|f| f.pts <= time.saturating_sub(80_000))
+                .unwrap_or(0);
+        }
         let n = self
             .frames
             .iter()
@@ -360,6 +388,8 @@ impl Movie {
         let header = source.read(0, source.size().min(16) as usize)?;
         let mut movie = if header.starts_with(b"\x1a\x45\xdf\xa3") {
             webm::parse(source)?
+        } else if header.starts_with(b"OggS") {
+            ogg::parse(source)?
         } else if header.get(4..8).is_some_and(|tag| {
             matches!(
                 tag,
