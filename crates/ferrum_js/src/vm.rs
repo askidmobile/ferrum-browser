@@ -2255,14 +2255,30 @@ impl JsRuntime {
             mark_obj(proto, &mut obj_marked, &mut obj_work);
         }
         // Compiled inline handlers pin their closure and §8.1.7.1 scope
-        // chain; entries of torn-down realms are dropped with their objects.
-        self.events.attr_handlers.retain(|key, entry| {
-            if !self.realms.is_active_identity(key.realm, key.realm_generation) {
-                return false;
-            }
+        // chain. The element is a weak owner: entries of torn-down realms or
+        // disconnected trees are dropped with their objects instead of
+        // pinning detached graphs until eviction.
+        let doomed: Vec<crate::events::AttrHandlerKey> = self
+            .events
+            .attr_handlers
+            .keys()
+            .filter(|key| {
+                if !self.realms.is_active_identity(key.realm, key.realm_generation) {
+                    return true;
+                }
+                let root = self.doc.host_including_root(key.node);
+                !(root == self.doc.root()
+                    || self.realms.is_connected_doc(root)
+                    || crate::frames::live::connected(self, key.node))
+            })
+            .cloned()
+            .collect();
+        for key in doomed {
+            self.events.attr_handlers.remove(&key);
+        }
+        for entry in self.events.attr_handlers.values() {
             mark_obj(entry.f, &mut obj_marked, &mut obj_work);
-            true
-        });
+        }
         if let Some(langs_obj) = self.navigator_languages_obj {
             mark_obj(langs_obj, &mut obj_marked, &mut obj_work);
         }

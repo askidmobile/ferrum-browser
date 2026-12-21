@@ -36,10 +36,10 @@ pub(crate) struct PointerCapture {
 /// write bumps `attribute_generation`; navigation swaps in a fresh runtime.
 /// The entry stores the handler source and a hit only counts when it still
 /// matches, so the name hash never has to be collision-free.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct AttrHandlerKey {
     attr_hash: u64,
-    node: NodeId,
+    pub(crate) node: NodeId,
     owner_doc: NodeId,
     attr_generation: u64,
     pub(crate) realm: u16,

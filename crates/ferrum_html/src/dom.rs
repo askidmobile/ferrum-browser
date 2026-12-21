@@ -1151,7 +1151,7 @@ impl Document {
         }
         self.nodes[parent.0].last_child = Some(child);
         self.child_record(parent, child, true);
-        self.id_index_attached(child);
+        self.id_index_attached(child, true);
         self.mark_tree_dirty_for(parent);
     }
 
@@ -1200,7 +1200,7 @@ impl Document {
             self.nodes[parent.0].first_child = Some(new_child);
         }
         self.child_record(parent, new_child, true);
-        self.id_index_attached(new_child);
+        self.id_index_attached(new_child, false);
         self.mark_tree_dirty_for(parent);
     }
 
@@ -1386,46 +1386,86 @@ impl Document {
         self.tree_root_id(node) == self.root()
     }
 
-    /// True when `a` comes before `b` in document (pre-)order. Only used for
-    /// duplicate-id conflicts; walks the shallow ancestor chains up to the
-    /// shared root and compares sibling positions.
-    fn tree_order_before(&self, a: NodeId, b: NodeId) -> bool {
-        if a == b {
+    /// Decides whether the newly indexed element `candidate` must replace
+    /// `first` as the tree-order-minimum for one id. Cheap structural cases
+    /// go first: an indexed element that is an ancestor of the candidate, or
+    /// any earlier sibling of an element appended last, always wins. Only
+    /// divergent subtrees order the two children of their common ancestor by
+    /// stepping both previous-sibling chains alternately, so nearby elements
+    /// resolve without scanning the whole sibling list.
+    fn candidate_wins(&self, first: NodeId, candidate: NodeId, appended_last: bool) -> bool {
+        if first == candidate {
             return false;
         }
-        let chain = |mut n: NodeId| -> Vec<NodeId> {
-            let mut path = Vec::new();
+        // An indexed element inside the candidate's ancestor chain precedes it.
+        let mut cur = candidate;
+        while let Some(parent) = self.nodes.get(cur.0).and_then(|node| node.parent) {
+            if parent == first {
+                return false;
+            }
+            cur = parent;
+        }
+        let cand_parent = self.nodes.get(candidate.0).and_then(|node| node.parent);
+        if self.nodes.get(first.0).and_then(|node| node.parent) == cand_parent {
+            // Siblings: `append_child` places the candidate after all of them.
+            if appended_last {
+                return false;
+            }
+            return self.sibling_precedes(candidate, first);
+        }
+        // Divergent subtrees: align depths, then order the two children of
+        // the common ancestor.
+        let depth = |mut n: NodeId| -> usize {
+            let mut d = 0;
             while let Some(parent) = self.nodes.get(n.0).and_then(|node| node.parent) {
-                path.push(n);
+                d += 1;
                 n = parent;
             }
-            path.push(n);
-            path.reverse();
-            path
+            d
         };
-        let (pa, pb) = (chain(a), chain(b));
-        for (sa, sb) in pa.iter().zip(pb.iter()) {
-            if sa != sb {
-                return self.sibling_position(*sa) < self.sibling_position(*sb);
-            }
+        let (mut da, mut dc) = (depth(first), depth(candidate));
+        let (mut a, mut c) = (first, candidate);
+        while da > dc {
+            a = self.nodes[a.0].parent.expect("depth>0 implies parent");
+            da -= 1;
         }
-        // One chain is a prefix of the other: the ancestor comes first.
-        pa.len() < pb.len()
+        while dc > da {
+            c = self.nodes[c.0].parent.expect("depth>0 implies parent");
+            dc -= 1;
+        }
+        while self.nodes[a.0].parent != self.nodes[c.0].parent {
+            a = self.nodes[a.0].parent.expect("aligned depths imply parent");
+            c = self.nodes[c.0].parent.expect("aligned depths imply parent");
+        }
+        self.sibling_precedes(c, a)
     }
 
-    fn sibling_position(&self, node: NodeId) -> usize {
-        let mut position = 0;
-        let mut cursor = self.nodes.get(node.0).and_then(|n| n.prev_sibling);
-        while let Some(prev) = cursor {
-            position += 1;
-            cursor = self.nodes.get(prev.0).and_then(|n| n.prev_sibling);
+    /// True when `left` precedes `right` among children of the same parent.
+    /// Both previous-sibling chains step alternately, so the walk stops as
+    /// soon as either side reaches the other.
+    fn sibling_precedes(&self, left: NodeId, right: NodeId) -> bool {
+        let mut pl = Some(left);
+        let mut pr = Some(right);
+        loop {
+            pr = pr.and_then(|p| self.nodes.get(p.0)).and_then(|node| node.prev_sibling);
+            if pr == Some(left) {
+                return true;
+            }
+            pl = pl.and_then(|p| self.nodes.get(p.0)).and_then(|node| node.prev_sibling);
+            if pl == Some(right) {
+                return false;
+            }
+            if pl.is_none() && pr.is_none() {
+                return false;
+            }
         }
-        position
     }
 
     /// Adds `id` (element `holder`) to the persistent index, keeping the
     /// first element in tree order. Disables the index past the caps.
-    fn id_index_track(&mut self, key: String, holder: NodeId) {
+    /// `appended_last` marks elements that `append_child` just linked as the
+    /// final child of their parent.
+    fn id_index_track(&mut self, key: String, holder: NodeId, appended_last: bool) {
         let existing = self
             .id_index
             .as_ref()
@@ -1433,7 +1473,8 @@ impl Document {
             .map(|entry| (entry.first, entry.count));
         match existing {
             Some((first, count)) => {
-                let first = if self.tree_order_before(holder, first) { holder } else { first };
+                let wins = self.candidate_wins(first, holder, appended_last);
+                let first = if wins { holder } else { first };
                 if let Some(entry) = self
                     .id_index
                     .as_mut()
@@ -1542,7 +1583,9 @@ impl Document {
 
     /// Index maintenance when `subtree` entered the document tree. Must be
     /// called after the subtree has been linked under its parent.
-    fn id_index_attached(&mut self, subtree: NodeId) {
+    /// `appended_last` marks an `append_child` link (the subtree is the
+    /// parent's final child).
+    fn id_index_attached(&mut self, subtree: NodeId, appended_last: bool) {
         if self.id_index.is_none() || self.tree_root_id(subtree) != self.root() {
             return;
         }
@@ -1555,7 +1598,7 @@ impl Document {
             }
         }
         for (key, holder) in found {
-            self.id_index_track(key, holder);
+            self.id_index_track(key, holder, appended_last);
         }
     }
 
@@ -1596,7 +1639,7 @@ impl Document {
             }
         }
         if let Some(new_key) = new {
-            self.id_index_track(new_key.to_owned(), holder);
+            self.id_index_track(new_key.to_owned(), holder, false);
         }
     }
 
