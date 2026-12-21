@@ -6437,6 +6437,20 @@ impl JsRuntime {
                     Return(&'a JsExpr),
                     Stmt(&'a JsExpr),
                 }
+                // Look through parentheses and the last comma operand just
+                // as return_expr does. A wrapper alone must not add a
+                // statement step, or hide a strict tail call.
+                fn needs_tail_path(mut expr: &JsExpr) -> bool {
+                    loop {
+                        match expr {
+                            JsExpr::Sequence(list) if !list.is_empty() => expr = list.last().unwrap(),
+                            JsExpr::Binary(JsBinOp::And | JsBinOp::Or | JsBinOp::Nullish, _, right) => expr = right,
+                            JsExpr::OptionalChain(chain) => return matches!(&**chain, JsExpr::Call(_)),
+                            JsExpr::Call(_) | JsExpr::Ternary(..) | JsExpr::TaggedTemplate(_) => return true,
+                            _ => return false,
+                        }
+                    }
+                }
                 let tiny = if new_target.is_none()
                     && ast.constructor.is_none()
                     && !ast.is_async
@@ -6451,8 +6465,7 @@ impl JsRuntime {
                     match ast.body.as_slice() {
                         [] | [JsStmt::Return(None) | JsStmt::Empty] => return Ok(JsVal::Undefined),
                         [JsStmt::Return(Some(expr))]
-                            if !(ast.strict && matches!(expr, JsExpr::Call(_) | JsExpr::Ternary(..)
-                                | JsExpr::Sequence(_) | JsExpr::Binary(JsBinOp::And | JsBinOp::Or | JsBinOp::Nullish, ..))) =>
+                            if !(ast.strict && needs_tail_path(expr)) =>
                         {
                             Some(TinyBody::Return(expr))
                         }
