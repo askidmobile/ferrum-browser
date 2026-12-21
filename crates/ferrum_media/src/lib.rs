@@ -6,6 +6,7 @@
 mod audio;
 mod flac;
 mod mp4;
+mod ogg;
 mod playback;
 pub use playback::{Picture, Player, Snapshot, Source};
 pub mod remote;
@@ -158,6 +159,7 @@ pub struct Track {
     scale: u32,
     defaults: mp4::Defaults,
     vorbis_clock: vorbis::Clock,
+    ogg_fragments: Option<Arc<ogg::Fragments>>,
 }
 impl Track {
     fn new(id: u64, format: Encoding, scale: u32) -> Res<Self> {
@@ -183,6 +185,7 @@ impl Track {
             delay: 0,
             defaults: Default::default(),
             vorbis_clock: Default::default(),
+            ogg_fragments: None,
         })
     }
     fn description(&self, index: u8) -> Res<&Description> {
@@ -243,7 +246,12 @@ impl Track {
     pub fn packet(&self, frame: &Frame, bytes: &mut dyn Bytes) -> Res<Vec<u8>> {
         frame.validate(bytes.size())?;
         let desc = self.description(frame.description)?;
-        let data = bytes.read(frame.offset, frame.size as usize)?;
+        let data = if let Some(parts) = self.ogg_fragments.as_ref().and_then(|m| m.get(&frame.offset))
+        {
+            ogg::gather(parts, frame.size as usize, bytes)?
+        } else {
+            bytes.read(frame.offset, frame.size as usize)?
+        };
         if desc.vorbis.is_some() {
             Ok(data)
         } else if let Some(info) = &desc.flac {
@@ -273,6 +281,15 @@ impl Track {
         Ok(())
     }
     pub fn seek(&self, time: i64) -> usize {
+        // RFC 7845 §4.6 requires at least 80 ms of Opus pre-roll. Four
+        // packets can represent only 10 ms for the shortest frame size.
+        if self.scale == 48_000
+            && matches!(self.format(), Encoding::Encoded(Configuration::Opus { .. }))
+        {
+            return self.frames.iter()
+                .rposition(|f| f.pts <= time.saturating_sub(80_000))
+                .unwrap_or(0);
+        }
         let n = self
             .frames
             .iter()
@@ -371,6 +388,8 @@ impl Movie {
         let header = source.read(0, source.size().min(16) as usize)?;
         let mut movie = if header.starts_with(b"\x1a\x45\xdf\xa3") {
             webm::parse(source)?
+        } else if header.starts_with(b"OggS") {
+            ogg::parse(source)?
         } else if header.get(4..8).is_some_and(|tag| {
             matches!(
                 tag,

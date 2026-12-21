@@ -7,6 +7,7 @@ use super::{Codec, Decoder};
 pub enum Container {
     Mp4,
     Webm,
+    Ogg,
     Wave,
     Mp3,
     Aac,
@@ -125,7 +126,7 @@ fn parse_codec(container: Container, raw: &str) -> Option<Codec> {
             }
             Some(Codec::Av1)
         }
-        (Webm | Mp4, "opus") if raw == "opus" => Some(Codec::Opus),
+        (Webm | Mp4 | Ogg, "opus") if raw == "opus" => Some(Codec::Opus),
         (Mp3, "mp3") if raw == "mp3" => Some(Codec::Mp3),
         _ => None,
     }
@@ -143,6 +144,7 @@ impl MediaType {
         let container = match mime {
             "video/mp4" | "audio/mp4" | "video/x-m4v" | "audio/x-m4a" => Container::Mp4,
             "video/webm" | "audio/webm" => Container::Webm,
+            "audio/ogg" => Container::Ogg,
             "audio/wav" | "audio/wave" | "audio/x-wav" => Container::Wave,
             "audio/mp3" | "audio/mpeg" => Container::Mp3,
             "audio/aac" => Container::Aac,
@@ -176,7 +178,7 @@ impl MediaType {
                 continue;
             }
             for raw in x.split(',') {
-                if container == Container::Webm && raw.trim() == "vorbis" {
+                if matches!(container, Container::Webm | Container::Ogg) && raw.trim() == "vorbis" {
                     vorbis = true;
                     continue;
                 }
@@ -207,6 +209,9 @@ impl MediaType {
     /// Restrictions on the audio configuration that the MIME label alone
     /// cannot express. Unspecified parameters leave the choice to the file.
     pub fn accepts_audio_config(&self, layout: Option<&str>, rate: Option<u32>) -> bool {
+        if self.container == Container::Ogg && self.codecs.contains(&Codec::Opus) {
+            return layout.is_none_or(|s| matches!(s, "1" | "1.0" | "2" | "2.0"));
+        }
         if self.vorbis {
             return rate.is_none_or(|r| (7350..=192000).contains(&r))
                 && layout.is_none_or(|s| matches!(s, "1" | "1.0" | "2" | "2.0"));
@@ -235,7 +240,7 @@ impl MediaType {
                 Container::Webm if self.video => {
                     Decoder::supports(Codec::Vp9) || Decoder::supports(Codec::Vp8)
                 }
-                Container::Webm => true,
+                Container::Webm | Container::Ogg => true,
             }
         } else {
             self.codecs.iter().copied().all(Decoder::supports)

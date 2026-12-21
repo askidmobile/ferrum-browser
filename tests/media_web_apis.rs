@@ -499,6 +499,8 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
             ['audio/mp4; codecs="ac-3"', false],
             ['audio/flac', false],
             ['audio/webm; codecs="vorbis"', false],
+            ['audio/ogg; codecs="vorbis"', false],
+            ['audio/ogg; codecs="opus"', false],
             ['audio/mp4; codecs="mp4a.40.2"', false]
         ];
         Promise.all(probes.map(function(entry) {

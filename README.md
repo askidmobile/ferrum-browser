@@ -113,7 +113,7 @@ The desktop application uses 11 library crates in this Cargo workspace.
 | `ferrum_js` | ECMAScript 2026 engine, DOM/Web APIs, workers, streams, storage, fetch/XHR/WebSocket, MSE/WebGL bindings |
 | `ferrum_wasm` | WebAssembly 1.0 + Threads/Atomics decoder, validator and VM |
 | `ferrum_webgl` | GLSL ES 1.00/3.00 compiler and WebGL 1.0/2.0 3D pipeline |
-| `ferrum_media` | Media containers and MSE/ABR. Built-in FLAC (16-bit) and Vorbis I (WebM, floor 1) decoders for mono and stereo. H.264, HEVC Main (8-bit), AV1, VP8, VP9, AAC, AC-3, Opus and MP3 when the corresponding Media Foundation decoders are available |
+| `ferrum_media` | Media containers and MSE/ABR. Built-in FLAC (16-bit) and Vorbis I (WebM, Ogg, floor 1) decoders for mono and stereo. H.264, HEVC Main (8-bit), AV1, VP8, VP9, AAC, AC-3, Opus and MP3 when the corresponding Media Foundation decoders are available |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full dependency graph and data flow.
 
