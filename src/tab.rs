@@ -8152,7 +8152,7 @@ impl Tab {
                 // pending under a bounded loading budget; deliver this
                 // script's event only after they finish, as the previous
                 // unbounded checkpoints did.
-                while js.has_pending_microtask_checkpoint()
+                while js.has_drainable_microtask_checkpoint()
                     && !ferrum_js::Interrupt::requested()
                 {
                     js.drain_microtasks();
@@ -8175,7 +8175,7 @@ impl Tab {
                 let _ = js.eval_external_script(parsed, muted);
                 js.pop_current_script(saved_cs);
                 js.clear_write_cursor(nid);
-                while js.has_pending_microtask_checkpoint()
+                while js.has_drainable_microtask_checkpoint()
                     && !ferrum_js::Interrupt::requested()
                 {
                     js.drain_microtasks();
@@ -8248,7 +8248,7 @@ impl Tab {
                 // still pending; the next script must not overtake them and
                 // observe partially updated state. Defer it to the next
                 // pass instead.
-                if js.has_pending_microtask_checkpoint() {
+                if js.has_drainable_microtask_checkpoint() {
                     self.deferred_tick_work = true;
                     break;
                 }
@@ -8340,6 +8340,14 @@ impl Tab {
             return;
         }
         if self.ordered_scripts.is_empty() {
+            // Lifecycle transitions must observe the final script's settled
+            // state: a bounded loading checkpoint can yield with its
+            // Promise jobs pending, so give the next pass a chance to
+            // drain them before declaring readiness.
+            if js.has_drainable_microtask_checkpoint() {
+                self.deferred_tick_work = true;
+                return;
+            }
             if !self.document_interactive {
                 self.document_interactive = true;
                 js.set_ready_state("interactive");
@@ -8355,7 +8363,7 @@ impl Tab {
                 // Same bounded-checkpoint gate as the ordered queue: a
                 // deferred script must not start while Promise jobs of the
                 // previous one are still pending.
-                if js.has_pending_microtask_checkpoint() {
+                if js.has_drainable_microtask_checkpoint() {
                     self.deferred_tick_work = true;
                     break;
                 }

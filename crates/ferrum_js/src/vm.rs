@@ -4334,6 +4334,14 @@ impl JsRuntime {
         self.agent_checkpoint_pending()
     }
 
+    /// Pending microtask work this runtime can still drain itself: its own
+    /// queue, mutations and linked same-origin children — without the
+    /// parent frames whose reactions the host checkpoint drains (see
+    /// `frames::call_parent`).
+    pub fn has_drainable_microtask_checkpoint(&self) -> bool {
+        self.agent_checkpoint_pending() && !crate::frames::parent_microtasks_pending(self)
+    }
+
     fn checkpoint_inner(&mut self, limit: usize, allow_gc: bool) {
         let mut remaining = limit;
         let mut jobs_left = 4096usize;
