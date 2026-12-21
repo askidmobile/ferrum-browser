@@ -588,18 +588,20 @@ impl Buffer {
                         .ok_or(INVALID)?;
                 }
                 let vorbis = part.initial.vorbis.is_some();
-                // Vorbis needs the block immediately before the first audible
-                // one, even when CodecDelay moved it entirely before zero.
-                if vorbis && self.window.0 == 0
-                    && let Some(prev) = frames.iter().take_while(|f| f.pts < 0 && f.end() <= 0).last()
+                // At zero a block crossing the boundary is itself audible.
+                // At a positive append-window start it is discarded by MSE
+                // but still needed to overlap with the next Vorbis block.
+                let before_window = |f: &Frame| {
+                    f.pts < self.window.0 && (self.window.0 != 0 || f.end() <= 0 || video)
+                };
+                if vorbis
+                    && let Some(prev) = frames.iter().take_while(|f| before_window(f)).last()
                 {
                     result.vorbis_primer = Some(prev.clone());
                     retained = true;
                 }
                 frames.retain(|f| {
-                    let keep = (f.pts >= self.window.0
-                        || self.window.0 == 0 && f.end() > 0 && !video)
-                        && f.end() <= self.window.1;
+                    let keep = !before_window(f) && f.end() <= self.window.1;
                     if !video {
                         return keep;
                     }
@@ -619,8 +621,10 @@ impl Buffer {
                     && let Some(mut primer) = result.vorbis_primer.take()
                     && primer.end() == frames[0].pts && frames[0].duration != 0
                 {
-                    // Decode only. Do not put the discarded samples back on
-                    // the timeline or in the SourceBuffer's buffered ranges.
+                    // Co-locate the decode-only primer with its dependent
+                    // packet. Removing or replacing an earlier interval must
+                    // not erase this dependency, or vice versa.
+                    primer.pts = frames[0].pts;
                     primer.duration = 0;
                     frames.insert(0, primer);
                 }

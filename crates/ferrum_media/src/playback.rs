@@ -546,7 +546,11 @@ impl Stream {
 
 #[cfg(test)]
 pub(super) fn check_vorbis_seek(track: Arc<Track>, src: &mut dyn Bytes, pcm: &[Vec<f32>]) {
-    let positions = [track.duration / 2, 0, track.duration * 9 / 10];
+    let first = track.frames.iter()
+        .find(|f| f.duration > 0 && f.end() > 0)
+        .unwrap().pts.max(0);
+    let length = track.duration - first;
+    let positions = [first + length / 2, first, first + length * 9 / 10];
     let mut stream = Stream::open(track).unwrap();
     for target in positions {
         stream.seek(target).unwrap();
