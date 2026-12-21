@@ -176,8 +176,6 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     perf_strip_layout: "布局",
     perf_strip_paint: "绘制",
     perf_strip_net_wait: "网络: {n} 等待",
-    perf_pill_busy: "繁忙",
-    perf_pill_net: "网络: {n}",
     perf_sec_budget: "帧预算 (16.7 ms)",
     perf_sec_stages: "管线阶段",
     perf_sec_memory: "复杂度与内存",

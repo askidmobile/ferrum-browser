@@ -15,6 +15,55 @@ fn run(rt: &mut JsRuntime, src: &str) -> String {
 }
 
 #[test]
+fn indexed_declarations_keep_hoisting_and_last_function_body() {
+    let mut rt = runtime();
+    for count in [4, 40, 41, 512] {
+        let mut script = String::from(
+            "(function() { function bulk(arg) { var arg, f0; const first = f0();",
+        );
+        for i in 0..count {
+            script.push_str(&format!(
+                "var v{i}; let l{i} = {i}; function f{i}() {{ return {i}; }}"
+            ));
+        }
+        script.push_str(&format!(
+            "var v0, f0; function f0() {{return 42;}}
+             for (var [v0] of [[arg]]) {{}}
+             return [first, v0, l{last}, f{last}()].join(',');
+             }} return bulk(5) + '|' + bulk(8); }})()",
+            last = count - 1,
+        ));
+        let last = count - 1;
+        assert_eq!(
+            run(&mut rt, &script),
+            format!("42,5,{last},{last}|42,8,{last},{last}")
+        );
+    }
+}
+
+#[test]
+fn indexed_lexical_scope_keeps_early_errors_and_legacy_block_functions() {
+    let mut rt = runtime();
+    let names = (0..96).map(|i| format!("v{i}")).collect::<Vec<_>>().join(",");
+    for bad in [
+        format!("function f() {{ let {names}; class v0 {{}} }}"),
+        format!("function f(v43) {{ let {names}; }}"),
+        format!("function f() {{ let {names}; if (false) {{ var v91; }} }}"),
+        format!("try {{}} catch ([{names},v9]) {{}}"),
+        format!("try {{}} catch ([{names}]) {{ var v2; }}"),
+        format!("for (let [{names}] of []) {{ var v42; }}"),
+        format!("'use strict'; {{ let {names}; function g() {{}} function g() {{}} }}"),
+    ] {
+        let error = rt.eval_script(&bad).unwrap_err();
+        assert!(error.starts_with("SyntaxError"), "{error}");
+    }
+    let legacy = format!(
+        "(function() {{ {{ let {names}; function g() {{return 1}} function g() {{return 2}} return g(); }} }})()"
+    );
+    assert_eq!(run(&mut rt, &legacy), "2");
+}
+
+#[test]
 fn strict_assignment_rechecks_globals_deleted_before_the_write() {
     let mut rt = runtime();
     assert_eq!(

@@ -27,6 +27,7 @@ PAGES = {
     "wikipedia": "https://www.wikipedia.org/",
     "rust": "https://www.rust-lang.org/",
     "market": "https://market.yandex.ru/",
+    "youtube-home": "https://www.youtube.com/",
     "youtube": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
     "speedometer": "https://browserbench.org/Speedometer3.1/",
     "motionmark": "https://browserbench.org/MotionMark1.3/",

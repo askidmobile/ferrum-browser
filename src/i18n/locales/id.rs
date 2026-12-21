@@ -176,8 +176,6 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     perf_strip_layout: "Tata ltk",
     perf_strip_paint: "Lukis",
     perf_strip_net_wait: "Jar: {n} tunggu",
-    perf_pill_busy: "Sibuk",
-    perf_pill_net: "Jar: {n}",
     perf_sec_budget: "Anggaran frame (16,7 md)",
     perf_sec_stages: "Tahap pipeline",
     perf_sec_memory: "Kompleksitas & memori",

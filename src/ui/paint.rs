@@ -801,24 +801,10 @@ pub fn paint_browser_chrome(
         );
     }
 
-    let pill_reserved = if !omni_focused {
-        perf::paint_toolbar_pill(
-            painter,
-            fonts,
-            layout.star_btn,
-            ob,
-            active,
-            std::time::Instant::now(),
-            lang,
-            &pal,
-        )
-    } else {
-        0.0
-    };
     let text_rect = Rect {
         x: ob.x + 30.0,
         y: ob.y + 2.0,
-        width: (ob.width - 64.0 - pill_reserved).max(20.0),
+        width: (ob.width - 64.0).max(20.0),
         height: ob.height - 4.0,
     };
     if !omni_focused && matches!(scheme, "https" | "http") {

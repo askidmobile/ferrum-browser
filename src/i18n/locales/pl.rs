@@ -176,8 +176,6 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     perf_strip_layout: "Układ",
     perf_strip_paint: "Rysow.",
     perf_strip_net_wait: "Sieć: {n} oczek.",
-    perf_pill_busy: "Zajęte",
-    perf_pill_net: "Sieć: {n}",
     perf_sec_budget: "Budżet klatki (16,7 ms)",
     perf_sec_stages: "Etapy potoku",
     perf_sec_memory: "Złożoność i pamięć",

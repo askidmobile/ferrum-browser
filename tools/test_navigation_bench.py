@@ -1,6 +1,6 @@
 import unittest
 
-from navigation_bench import CHALLENGE, chrome_events, summary
+from navigation_bench import CHALLENGE, PAGES, chrome_events, summary
 
 
 def event(name, ts, nav="first", frame="top", main=True):
@@ -10,6 +10,10 @@ def event(name, ts, nav="first", frame="top", main=True):
 
 
 class NavigationTest(unittest.TestCase):
+    def test_home_and_player_are_distinct_targets(self):
+        self.assertEqual(PAGES["youtube-home"], "https://www.youtube.com/")
+        self.assertTrue(PAGES["youtube"].startswith(PAGES["youtube-home"] + "watch?"))
+
     def test_empty_provisional_document_on_renderer_change(self):
         provisional = event("navigationStart", 2000, nav="other")
         provisional["args"]["data"]["documentLoaderURL"] = ""

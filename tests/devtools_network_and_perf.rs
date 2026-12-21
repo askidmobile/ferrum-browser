@@ -184,8 +184,6 @@ fn all_36_locales_define_devtools_perf_strings_and_paint_cleanly() {
         assert!(act.contains('3') && act.contains("19"), "{lang:?}: {act}");
         let nw = s.perf_strip_net_wait_label(4);
         assert!(nw.contains('4'), "{lang:?}: {nw}");
-        let pn = s.perf_pill_net_label(2);
-        assert!(pn.contains('2'), "{lang:?}: {pn}");
         let dom = s.perf_dom_counts_label(120, 95, 88);
         assert!(
             dom.contains("120") && dom.contains("95") && dom.contains("88"),
@@ -1168,6 +1166,17 @@ fn closed_devtools_no_zombie_pending_panel_switch_preserves_network_and_stop_bef
     app.shutdown();
 }
 
+fn address_pixels(app: &BrowserApp) -> Vec<u32> {
+    let rect = app.chrome_layout.omnibox_rect;
+    let x = rect.x as usize;
+    let right = (rect.x + rect.width) as usize;
+    app.painter.pixels.chunks_exact(app.painter.width as usize)
+        .skip(rect.y as usize)
+        .take(rect.height as usize)
+        .flat_map(|row| row[x..right].iter().copied())
+        .collect()
+}
+
 #[test]
 fn live_stall_watchdog_detects_hung_settimeout_after_completed_idle_ticks() {
     // P1-4 regression: after an idle tick completes (`state.output.ack == state.serial`),
@@ -1202,6 +1211,8 @@ fn live_stall_watchdog_detects_hung_settimeout_after_completed_idle_ticks() {
         thread::sleep(Duration::from_millis(10));
     }
 
+    app.render_and_present(&mut window);
+    let idle_address = address_pixels(&app);
     // Schedule a timer 140 ms in the future that blocks for 360 ms, allowing an idle tick
     // to complete quietly in between before the timer fires on a subsequent scheduled tick.
     app.cur_tab_mut().eval_console_repl(
@@ -1212,6 +1223,13 @@ fn live_stall_watchdog_detects_hung_settimeout_after_completed_idle_ticks() {
     while Instant::now() < watch {
         app.tick(&mut window);
         let s = app.cur_tab().live_stall_ms(Instant::now());
+        if s >= 120 && peak_stall < 120 {
+            // Force a full toolbar repaint, even when there is no other damage.
+            app.show_devtools = true;
+            app.render_and_present(&mut window);
+            assert!(idle_address == address_pixels(&app), "stall changed the address bar");
+            app.show_devtools = false;
+        }
         peak_stall = peak_stall.max(s);
         if peak_stall >= 120 && s == 0 {
             break;
@@ -1228,9 +1246,7 @@ fn live_stall_watchdog_detects_hung_settimeout_after_completed_idle_ticks() {
 
 #[test]
 fn can_reuse_chrome_preserves_dirty_rows_scroll_with_active_background_fetch() {
-    // P1-5 regression: when DevTools is closed and a background `fetch` is in flight
-    // (`Сеть: 1` pill shown in omnibox), subsequent viewport frames with unchanged pill count
-    // MUST still take the `can_reuse_chrome` (`PresentMode::DirtyRows`) fast path!
+    // Background transfers must not change the address or invalidate the toolbar.
     let bg_gate = Arc::new(Gate::default());
     let bg = Arc::clone(&bg_gate);
 
@@ -1270,7 +1286,8 @@ fn can_reuse_chrome_preserves_dirty_rows_scroll_with_active_background_fetch() {
     }
     app.render_and_present(&mut window);
 
-    // Start a background `fetch('/bg-hold')` after initial load (`is_loading() == false`, `bg_net == 1`).
+    let idle_address = address_pixels(&app);
+    // Start a background fetch after initial load.
     app.cur_tab_mut().eval_console_repl("fetch('/bg-hold');");
     assert!(bg_gate.wait_entered(1, Duration::from_secs(10)));
     let wait_bg_status = Instant::now() + Duration::from_secs(8);
@@ -1285,9 +1302,8 @@ fn can_reuse_chrome_preserves_dirty_rows_scroll_with_active_background_fetch() {
     assert!(!app.cur_tab().is_loading());
     assert!(app.cur_tab().active_network_counts().1 >= 1);
 
-    // First present after `bg_net` transitions `0 -> 1` repaints top chrome once (`Full`).
     app.render_and_present(&mut window);
-    assert_eq!(app.perf_state.present_mode, PresentMode::Full);
+    assert!(idle_address == address_pixels(&app), "background fetch changed the address bar");
 
     // Now mutate an element inside the viewport while `bg_net == 1` stays unchanged:
     // the next present MUST reuse top chrome (`DirtyRows`), NOT fall back to `Full`!
@@ -1310,7 +1326,7 @@ fn can_reuse_chrome_preserves_dirty_rows_scroll_with_active_background_fetch() {
     bg_gate.release();
     assert!(
         saw_dirty_rows,
-        "can_reuse_chrome must stay enabled (DirtyRows) while background fetch pill count is steady"
+        "can_reuse_chrome must stay enabled (DirtyRows) during a background fetch"
     );
 
     app.shutdown();

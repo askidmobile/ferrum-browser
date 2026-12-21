@@ -176,8 +176,6 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     perf_strip_layout: "განლაგ.",
     perf_strip_paint: "რენდერი",
     perf_strip_net_wait: "ქსელი: {n} მოლ.",
-    perf_pill_busy: "დაკავ.",
-    perf_pill_net: "ქსელი: {n}",
     perf_sec_budget: "კადრის ბიუჯეტი (16,7 მწმ)",
     perf_sec_stages: "კონვეიერის ეტაპები",
     perf_sec_memory: "სირთულე და მეხსიერება",

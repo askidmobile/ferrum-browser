@@ -656,9 +656,6 @@ define_strings! {
     perf_strip_paint,
     /// Template `{n}`: pending network request count in DevTools telemetry strip.
     perf_strip_net_wait,
-    perf_pill_busy,
-    /// Template `{n}`: background pending network count in toolbar status pill.
-    perf_pill_net,
     perf_sec_budget,
     perf_sec_stages,
     perf_sec_memory,
@@ -937,12 +934,6 @@ impl Strings {
         fmt1(self.perf_strip_net_wait, "{n}", &n)
     }
 
-    /// Formats the toolbar background-network status pill (`"Net: {n}"`).
-    pub fn perf_pill_net_label(&self, count: usize) -> String {
-        let n = count.to_string();
-        fmt1(self.perf_pill_net, "{n}", &n)
-    }
-
     /// Formats the DOM / styled / layout box complexity line in the Performance panel.
     pub fn perf_dom_counts_label(&self, dom: u32, styles: u32, boxes: u32) -> String {
         let d = dom.to_string();
@@ -1109,7 +1100,6 @@ mod tests {
         ("net_after_decoding", &["{size}"]),
         ("net_active_total", &["{active}", "{total}"]),
         ("perf_strip_net_wait", &["{n}"]),
-        ("perf_pill_net", &["{n}"]),
         ("perf_dom_counts", &["{dom}", "{styles}", "{boxes}"]),
         ("perf_frames_workers", &["{frames}", "{workers}"]),
         ("perf_stalled_banner", &["{time}"]),
