@@ -764,31 +764,38 @@ pub(crate) fn matches_scoped(
     matches_step(doc, node, sel, sel.parts.len() - 1, state, Scope{host,subject,query:None})
 }
 
-/// A scope's limit excludes the matching element and its descendants. A
-/// closer root can start a new instance inside another instance's limit.
+/// A limit excludes its subtree only from the scope instance rooted at
+/// the element against which that limit matched (CSS Cascade 6).
 pub(crate) fn within_scope_limits(
     doc: &Document, node: NodeId, state: &InteractionState, host: Option<NodeId>,
     sheet: &crate::Stylesheet, mut boundary: Option<usize>,
 ) -> bool {
     while let Some(id) = boundary {
         let rule = &sheet.scope_limits[id];
-        let mut root = node;
-        if !rule.roots.is_empty() {
-            while !rule.roots.iter().any(|s| matches_scoped(doc, root, s, state, host, None)) {
-                let Some(parent) = doc.nodes[root.0].parent else { return false; };
-                root = parent;
+        let includes = |root| {
+            let scope = Scope { host, subject: None, query: Some(root) };
+            let mut current = node;
+            while current != root {
+                if rule.stops.iter().any(|s| matches_step(doc, current, s, s.parts.len() - 1, state, scope)) {
+                    return false;
+                }
+                let Some(parent) = doc.nodes[current.0].parent else { break; };
+                current = parent;
             }
-        } else if let Some(element) = doc.document_element() {
-            root = element;
-        }
-        let scope = Scope { host, subject: None, query: Some(root) };
-        let mut current = node;
-        while current != root {
-            if rule.stops.iter().any(|s| matches_step(doc, current, s, s.parts.len() - 1, state, scope)) {
-                return false;
-            }
-            let Some(parent) = doc.nodes[current.0].parent else { break; };
-            current = parent;
+            true
+        };
+        let in_scope = if rule.roots.is_empty() {
+            includes(doc.document_element().unwrap_or(node))
+        } else {
+            // A direct-child limit of an inner root need not be a limit
+            // of an outer root. Recheck the entire path for each candidate.
+            std::iter::successors(Some(node), |n| doc.nodes[n.0].parent).any(|root| {
+                rule.roots.iter().any(|s| matches_scoped(doc, root, s, state, host, None))
+                    && includes(root)
+            })
+        };
+        if !in_scope {
+            return false;
         }
         boundary = rule.outer;
     }

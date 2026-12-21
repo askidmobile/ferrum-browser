@@ -78,6 +78,30 @@ mod tests {
     }
 
     #[test]
+    fn scope_limit_is_evaluated_for_each_matching_root() {
+        let doc = parse_html(r#"<body>
+            <div class="area"><section class="area">
+              <div class="limit target" id="boundary"><div class="target" id="item"></div></div>
+            </section></div>
+            <div class="area"><div class="limit"><section class="area">
+              <div class="limit"><div class="target" id="both"></div></div>
+            </section></div></div>
+            <div class="area"><div class="limit"><div class="target" id="single"></div></div></div>
+        </body>"#);
+        let sheet = parse_stylesheet(r#"
+            .target { width:11px; height:12px }
+            @scope (.area) to (:scope > .limit) { .target { width:51px } }
+            @scope (.area) to (.limit) { .target { height:52px } }
+        "#);
+        let styles = compute_styles(&doc, &[sheet], MediaViewport::default(), &InteractionState::default());
+        for (id, width) in [("item", 51.), ("boundary", 51.), ("both", 11.), ("single", 11.)] {
+            let style = &styles[&doc.get_element_by_id(id).unwrap()];
+            assert_eq!(style.width, LengthVal::Px(width), "{id}");
+            assert_eq!(style.height, LengthVal::Px(12.), "{id}");
+        }
+    }
+
+    #[test]
     fn implicit_scope_limits_cannot_borrow_ancestors_above_the_root() {
         let doc = parse_html(r#"<body class="outside">
           <section class="area">
