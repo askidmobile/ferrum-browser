@@ -183,10 +183,16 @@ pub fn paint_plane(
     // 2. Compute `layout.placements(...)` ONCE for the entire frame across all dirty rects!
     let layout_ref = params.layout;
     let scale = params.zoom.max(0.1);
-    let placed = layout_ref.placements(
+    let height = if fixed == Some(false) && painter.is_recording() {
+        vp.height / scale
+    } else {
+        layout_ref.viewport_height
+    };
+    let placed = layout_ref.placements_for_band(
         params.scroll_x / scale,
         params.scroll_y / scale,
         params.elem_scroll_y,
+        height,
     );
     let skip_body_bg = body_propagated_to_canvas && !is_fullscreen_non_root;
     let skip_html_bg =

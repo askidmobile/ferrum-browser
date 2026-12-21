@@ -1,4 +1,4 @@
-//! Absolute OKLCH and sRGB mixing for the engine's 8-bit sRGB output.
+//! Absolute OKLCH and sRGB/Lab mixing for the engine's 8-bit sRGB output.
 use super::{CssColor, simple_color, split_top_level_char, split_top_level_spaces};
 use crate::validate::is_valid_number as number;
 
@@ -47,7 +47,16 @@ fn percentage(s: &str) -> Option<f64> {
 fn mix(inner: &str, current: CssColor, dark: bool, depth: u8) -> Option<[f64; 4]> {
     let parts = split_top_level_char(inner, b',');
     let (space, stops) = parts.split_first()?;
-    if !space.split_ascii_whitespace().eq(["in", "srgb"]) || stops.len() < 2 {
+    let mut words = space.split_ascii_whitespace();
+    if words.next()? != "in" || stops.len() < 2 {
+        return None;
+    }
+    let lab = match words.next()? {
+        "lab" => true,
+        "srgb" => false,
+        _ => return None,
+    };
+    if words.next().is_some() {
         return None;
     }
     let mut specified = 0.0;
@@ -61,7 +70,10 @@ fn mix(inner: &str, current: CssColor, dark: bool, depth: u8) -> Option<[f64; 4]
             [c, p] => (*c, Some(percentage(p)?)),
             _ => return None,
         };
-        let rgba = resolve(color, current, dark, depth)?;
+        let mut rgba = resolve(color, current, dark, depth)?;
+        if lab {
+            rgba = to_lab(rgba);
+        }
         if let Some(w) = weight {
             specified += w;
         } else {
@@ -87,7 +99,59 @@ fn mix(inner: &str, current: CssColor, dark: bool, depth: u8) -> Option<[f64; 4]
         }
         result[3] /= specified.max(1.0);
     }
-    Some(result)
+    if lab && result[3] > 0.0 {
+        result = from_lab(result);
+    }
+    result.iter().all(|v| v.is_finite()).then_some(result)
+}
+
+// CSS Color 4. The matrices include Bradford adaptation between the sRGB
+// D65 white point and the D50 white point used for CIE Lab.
+const D50: [f64; 3] = [0.3457 / 0.3585, 1., 0.2958 / 0.3585];
+const DELTA: f64 = 6. / 29.;
+
+fn to_lab([r, g, b, alpha]: [f64; 4]) -> [f64; 4] {
+    let [r, g, b] = [r, g, b].map(|v| {
+        if v.abs() <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v.abs() + 0.055) / 1.055).powf(2.4).copysign(v)
+        }
+    });
+    let xyz = [
+        0.4360657469 * r + 0.3851515096 * g + 0.1430784199 * b,
+        0.2224931771 * r + 0.7168870131 * g + 0.0606198098 * b,
+        0.0139239215 * r + 0.0970813242 * g + 0.7140993568 * b,
+    ];
+    let [x, y, z] = [0, 1, 2].map(|i| {
+        let v = xyz[i] / D50[i];
+        if v > DELTA * DELTA * DELTA {
+            v.cbrt()
+        } else {
+            v / (3. * DELTA * DELTA) + 4. / 29.
+        }
+    });
+    [116. * y - 16., 500. * (x - y), 200. * (y - z), alpha]
+}
+
+fn from_lab([lightness, a, b, alpha]: [f64; 4]) -> [f64; 4] {
+    let y = (lightness + 16.) / 116.;
+    let f = [y + a / 500., y, y - b / 200.];
+    let [x, y, z] = [0, 1, 2].map(|i| {
+        let v = f[i];
+        D50[i]
+            * if v > DELTA {
+                v * v * v
+            } else {
+                3. * DELTA * DELTA * (v - 4. / 29.)
+            }
+    });
+    [
+        srgb(3.134135956 * x - 1.617386333 * y - 0.490661947 * z),
+        srgb(-0.978795503 * x + 1.916254568 * y + 0.033442731 * z),
+        srgb(0.071955379 * x - 0.228976826 * y + 1.405386058 * z),
+        alpha,
+    ]
 }
 
 fn component(s: &str, scale: f64) -> Option<f64> {
@@ -194,6 +258,15 @@ mod tests {
     fn srgb_mixes_premultiplied_colors_and_preserves_context() {
         for (raw, expected) in [
             ("color-mix(in srgb,red,blue)", CssColor::rgb(128, 0, 128)),
+            (
+                "color-mix(in lab,black,white)",
+                CssColor::rgb(119, 119, 119),
+            ),
+            ("color-mix(in lab, red, red)", CssColor::rgb(255, 0, 0)),
+            (
+                "color-mix(in lab, red 8%, transparent)",
+                CssColor::rgba(255, 0, 0, 20),
+            ),
             (
                 "color-mix(In  SRGB, 25% red, blue)",
                 CssColor::rgb(64, 0, 191),
