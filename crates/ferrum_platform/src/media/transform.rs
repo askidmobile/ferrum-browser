@@ -35,6 +35,7 @@ fn class(codec: Codec) -> Guid {
         Codec::Hevc | Codec::Vp8 | Codec::Vp9 | Codec::Av1 => unreachable!("uses a Windows video extension"),
         Codec::H264 => 0x62ce7e72_4c71_4d20_b15d_452831a87d9d,
         Codec::Aac => 0x32d186a7_218f_4c75_8876_dd77273a8999,
+        Codec::Ac3 => 0x177c0afe_900b_48d4_9e4c_57add250b3d4, // CMSDDPlusDecMFT
         Codec::Mp3 => 0xbbeea841_0a63_4f52_a7ab_a9b3a84ed38a,
         Codec::Opus => 0x63e17c10_2d43_4c42_8fe3_8d8b63e46a6a,
     })
@@ -43,6 +44,7 @@ const fn subtype(v: u32) -> Guid {
     guid(((v as u128) << 96) | 0x0000_0010_8000_00aa00389b71)
 }
 const AUDIO: Guid = subtype(0x73647561);
+const DOLBY_AC3: Guid = guid(0xe06d802c_db46_11cf_b4d1_00805f6cbbea);
 const VIDEO: Guid = subtype(0x73646976);
 const NV12: Guid = subtype(u32::from_le_bytes(*b"NV12"));
 const H264: Guid = subtype(u32::from_le_bytes(*b"H264"));
@@ -445,6 +447,7 @@ impl Decoder {
         static V: OnceLock<bool> = OnceLock::new();
         static A1: OnceLock<bool> = OnceLock::new();
         static A: OnceLock<bool> = OnceLock::new();
+        static AC3: OnceLock<bool> = OnceLock::new();
         static M: OnceLock<bool> = OnceLock::new();
         static O: OnceLock<bool> = OnceLock::new();
         let cell = match codec {
@@ -454,6 +457,7 @@ impl Decoder {
             Codec::Vp9 => &V,
             Codec::Av1 => &A1,
             Codec::Aac => &A,
+            Codec::Ac3 => &AC3,
             Codec::Mp3 => &M,
             Codec::Opus => &O,
         };
@@ -471,6 +475,7 @@ impl Decoder {
                     channels: 2,
                     config: vec![0x12, 0x10],
                 },
+                Codec::Ac3 => Configuration::Ac3 { rate: 48000, channels: 2 },
                 Codec::Mp3 => Configuration::Mp3 {
                     rate: 44100,
                     channels: 2,
@@ -604,6 +609,12 @@ impl Decoder {
                 user_data[2] = 0xfe;
                 user_data.extend_from_slice(config);
                 t.blob(&USER_DATA, &user_data)?;
+                t
+            }
+            Configuration::Ac3 { rate, channels } => {
+                let t = platform.media_type(&AUDIO, &DOLBY_AC3)?;
+                t.uint(&AUDIO_NUM_CHANNELS, u32::from(*channels))?;
+                t.uint(&AUDIO_SAMPLES_PER_SECOND, *rate)?;
                 t
             }
             Configuration::Mp3 {

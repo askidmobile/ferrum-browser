@@ -51,6 +51,7 @@ pub enum Codec {
     Vp9,
     Av1,
     Aac,
+    Ac3,
     Mp3,
     Opus,
 }
@@ -71,6 +72,11 @@ pub enum Configuration {
         channels: u16,
         config: Vec<u8>,
     },
+    /// One big-endian Dolby Digital syncframe per access unit.
+    Ac3 {
+        rate: u32,
+        channels: u16,
+    },
     Mp3 {
         rate: u32,
         channels: u16,
@@ -85,6 +91,7 @@ impl Configuration {
         match self {
             Self::Video { codec, .. } => *codec,
             Self::Aac { .. } => Codec::Aac,
+            Self::Ac3 { .. } => Codec::Ac3,
             Self::Mp3 { .. } => Codec::Mp3,
             Self::Opus { .. } => Codec::Opus,
         }
@@ -114,6 +121,9 @@ impl Configuration {
                 channels,
                 config,
             } => audio(*rate, *channels) && (2..=64).contains(&config.len()),
+            Self::Ac3 { rate, channels } => {
+                matches!(rate, 32000 | 44100 | 48000) && (1..=6).contains(channels)
+            }
             Self::Mp3 {
                 rate,
                 channels,

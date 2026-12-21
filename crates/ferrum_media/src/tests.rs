@@ -38,7 +38,11 @@ fn verify(filename: &str) {
         }
         println!("decoded {count} samples {total} bytes, time range {range:?}");
         assert!(count > 0 && total > 1024 && range.1 > range.0);
-        if filename == "test.mp4" && !t.is_video() {
+        if filename == "bear-ac3-only-frag.mp4" {
+            assert_eq!(count, t.frames.len());
+            assert_eq!(total, count * 1536 * 2 * 2);
+            assert!(nonzero);
+        } else if filename == "test.mp4" && !t.is_video() {
             // WPT's fragmented clip uses 141 identical AAC stereo silence
             // units. Check the input and exact PCM length as well as zeros.
             assert_eq!(count, 141);
@@ -79,6 +83,28 @@ fn wpt_mp3() {
 #[ignore = "WPT media/movie_5.webm and Windows VP9 + Opus codecs"]
 fn wpt_movie_5_webm() {
     verify("movie_5.webm");
+}
+
+#[test]
+#[ignore = "Chromium media/test/data/bear-ac3-only-frag.mp4 and Windows AC-3 decoder"]
+fn ac3_mp4_and_mse() {
+    let name = "bear-ac3-only-frag.mp4";
+    let mime = "audio/mp4; codecs=ac-3";
+    assert_eq!(can_play_type(mime), "probably");
+    assert!(MediaType::parse(mime).unwrap().mse_enabled());
+    verify(name);
+    let mut source = asset(name);
+    let file = Movie::open(&mut source).unwrap();
+    let b = buffer(&source, mime);
+    let feed = segments::Feed::default();
+    feed.publish(&[&b], None, true).unwrap();
+    let mut view = feed.observe(&mut 0).unwrap();
+    let track = view.movie().tracks[0].clone();
+    let original = &file.tracks[0];
+    assert_eq!(track.frames.len(), original.frames.len());
+    for (frame, input) in track.frames.iter().zip(&original.frames) {
+        assert_eq!(track.packet(frame, &mut view).unwrap(), original.packet(input, &mut source).unwrap());
+    }
 }
 
 #[test]

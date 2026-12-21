@@ -58,6 +58,7 @@ fn parse_codec(container: Container, raw: &str) -> Option<Codec> {
     use Container::*;
     match (container, id) {
         (Mp4, "hvc1" | "hev1") => hevc_main(parts),
+        (Mp4, "ac-3") if raw == "ac-3" => Some(Codec::Ac3),
         (Mp4, "avc1" | "avc3") => {
             if let Some(profile) = parts.next() {
                 if profile.len() != 6
@@ -203,6 +204,7 @@ fn mime_and_codec_labels() {
         r#"video/mp4; codecs="avc1.42E01E, mp4a.40.2""#,
         "audio/wav",
         "audio/mpeg",
+        r#"audio/mp4; codecs="ac-3""#,
         "video/webm; codecs=vp09.00.10.08",
         r#"video/webm; codecs="vp8, opus""#,
         "video/webm; codecs=vp8.0",
@@ -225,6 +227,9 @@ fn mime_and_codec_labels() {
         "audio/mp4; codecs=hev1.1.6.L93.B0",
         "video/mp4; codecs=avc1.6E001F",
         "audio/webm; codecs=vp9",
+        "audio/webm; codecs=ac-3",
+        "audio/mp4; codecs=ec-3",
+        "audio/mp4; codecs=ac-3.0",
         "audio/webm; codecs=vp8",
         "video/mp4; codecs=vp8",
         "video/webm; codecs=vp8.1",

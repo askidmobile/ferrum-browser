@@ -282,6 +282,89 @@ const RATES: [u32; 13] = [
     96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
 ];
 
+// ETSI TS 102 366, Annex F. The channel count in the sample entry is
+// explicitly ignored. Decode the layout from acmod and lfeon in dac3.
+const AC3_RATES: [u32; 3] = [48000, 44100, 32000];
+const AC3_KBPS: [usize; 19] = [
+    32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
+];
+fn ac3_config(dac3: &[u8], sample_rate: u32) -> Res<Configuration> {
+    let &[first, second, third] = dac3 else { return Err(INVALID.into()) };
+    let rate = *AC3_RATES.get((first >> 6) as usize).ok_or(INVALID)?;
+    let bsid = (first >> 1) & 31;
+    let bitrate = ((second & 3) << 3) | (third >> 5);
+    if bsid > 8 || bitrate as usize >= AC3_KBPS.len() || third & 31 != 0 || rate != sample_rate {
+        return Err("Unsupported AC-3 configuration".into());
+    }
+    let mode = (second >> 3) & 7;
+    let lfe = (second >> 2) & 1;
+    let channels = [2, 1, 2, 3, 3, 4, 4, 5][mode as usize] + u16::from(lfe);
+    Ok(Configuration::Ac3 { rate, channels })
+}
+
+pub(super) fn ac3_packet(mut data: Vec<u8>, dac3: &[u8]) -> Res<Vec<u8>> {
+    // A sample is exactly one syncframe. The optional little-endian
+    // representation swaps each 16-bit word, not the entire sample.
+    if data.starts_with(&[0x77, 0x0b]) {
+        for word in data.chunks_exact_mut(2) {
+            word.swap(0, 1);
+        }
+    }
+    if data.len() < 7 || !data.starts_with(&[0x0b, 0x77]) {
+        return Err("Missing AC-3 syncword".into());
+    }
+    let fscod = data[4] >> 6;
+    let rate = *AC3_RATES.get(fscod as usize).ok_or(INVALID)? as usize;
+    let size_code = data[4] & 63;
+    let bitrate = size_code >> 1;
+    let kbps = *AC3_KBPS.get(bitrate as usize).ok_or(INVALID)?;
+    let words = kbps * 96000 / rate + usize::from(fscod == 1 && size_code & 1 != 0);
+    let mode = data[6] >> 5;
+    // The optional cmixlev, surmixlev and dsurmod fields precede lfeon.
+    let shift = [4, 4, 2, 2, 2, 0, 2, 0][mode as usize];
+    let lfe = (data[6] >> shift) & 1;
+    let fields = (u32::from(fscod) << 22)
+        | (u32::from(data[5]) << 14)
+        | (u32::from(mode) << 11)
+        | (u32::from(lfe) << 10)
+        | (u32::from(bitrate) << 5);
+    if fields.to_be_bytes()[1..] != *dac3 || words * 2 != data.len() {
+        return Err("Invalid AC-3 syncframe".into());
+    }
+    Ok(data)
+}
+
+#[test]
+fn ac3_syncframe_must_match_dac3_and_sample_boundaries() {
+    // AC-3 at 44.1 kHz, bsid 8, stereo, 192 kbit/s. The nominal bit rate
+    // admits both 417 and 418 words per frame at this sample rate.
+    let dac3 = [0x50, 0x11, 0x40];
+    assert_eq!(ac3_config(&dac3, 44100).unwrap(), Configuration::Ac3 {
+        rate: 44100, channels: 2,
+    });
+    assert!(ac3_config(&dac3, 48000).is_err());
+    for bad in [[0xd0, 0x11, 0x40], [0x60, 0x11, 0x40], [0x50, 0x13, 0x40],
+                [0x50, 0x11, 0x41]] {
+        assert!(ac3_config(&bad, 44100).is_err());
+    }
+    let mut packet = vec![0u8; 834];
+    packet[..7].copy_from_slice(&[0x0b, 0x77, 0, 0, 0x54, 0x40, 0x43]);
+    assert_eq!(ac3_packet(packet.clone(), &dac3).unwrap(), packet);
+    packet[4] |= 1;
+    assert!(ac3_packet(packet.clone(), &dac3).is_err());
+    packet.extend([0, 0]);
+    let mut little = packet.clone();
+    for word in little.chunks_exact_mut(2) {
+        word.swap(0, 1);
+    }
+    assert_eq!(ac3_packet(little, &dac3).unwrap(), packet);
+    for index in [0, 4, 5, 6] {
+        let mut bad = packet.clone();
+        bad[index] ^= 0x80;
+        assert!(ac3_packet(bad, &dac3).is_err());
+    }
+}
+
 fn sample_entry(id: u64, scale: u32, entry: Atom<'_>) -> Res<Option<Track>> {
     let b = entry.data;
     if u16_at(b, 6)? != 1 {
@@ -341,6 +424,15 @@ fn sample_entry(id: u64, scale: u32, entry: Atom<'_>) -> Res<Option<Track>> {
                     channels
                 },
             }
+        }
+        b"ac-3" => {
+            if u16_at(b, 8)? != 0 {
+                return Err(INVALID.into());
+            }
+            let dac3 = first(b.get(28..).ok_or(INVALID)?, b"dac3")?.data;
+            let config = ac3_config(dac3, u16_at(b, 24)?.into())?;
+            compressed_config.extend_from_slice(dac3);
+            config
         }
         b"Opus" => Configuration::Opus {
             channels: u16_at(b, 16)?,

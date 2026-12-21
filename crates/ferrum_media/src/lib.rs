@@ -233,6 +233,8 @@ impl Track {
         let data = bytes.read(frame.offset, frame.size as usize)?;
         if let Some(nals) = &desc.nals {
             nals.annex_b(&data, frame.key)
+        } else if matches!(desc.format, Encoding::Encoded(Configuration::Ac3 { .. })) {
+            mp4::ac3_packet(data, &desc.compressed_config)
         } else if frame.key && !desc.compressed_config.is_empty() {
             if desc.compressed_config.len() + data.len() > MAX_PACKET {
                 return Err(LIMIT.into());
