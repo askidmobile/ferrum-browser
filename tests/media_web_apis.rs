@@ -30,6 +30,144 @@ fn eval(rt: &mut JsRuntime, code: &str) -> String {
     rt.val_to_string(&val)
 }
 
+fn wait_decode(rt: &mut JsRuntime, condition: &str) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while eval(rt, condition) != "true" {
+        assert!(Instant::now() < deadline, "decode timed out: {:?}", rt.console);
+        rt.tick_timers_and_raf();
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+const WAVE_HELPER: &str = r#"
+    function wave(rate, channels, data) {
+        const b = new ArrayBuffer(44 + 2 * data.length), d = new DataView(b);
+        d.setUint32(0, 0x52494646); d.setUint32(4, b.byteLength-8, true);
+        d.setUint32(8, 0x57415645); d.setUint32(12, 0x666d7420);
+        d.setUint32(16,16,true); d.setUint16(20,1,true); d.setUint16(22,channels,true);
+        d.setUint32(24,rate,true); d.setUint32(28,rate*channels*2,true);
+        d.setUint16(32,channels*2,true); d.setUint16(34,16,true);
+        d.setUint32(36,0x64617461); d.setUint32(40,2*data.length,true);
+        for(let i=0;i<data.length;i++) d.setInt16(44+i*2,data[i],true);
+        return b;
+    }
+"#;
+
+#[test]
+fn decode_audio_data_detaches_and_delivers_real_pcm_after_gc() {
+    let mut rt = page("https://audio.test/");
+    eval(&mut rt, WAVE_HELPER);
+    assert_eq!(eval(&mut rt, r#"
+        var ac = new AudioContext({sampleRate:48000}), cb, decoded, log=[];
+        var pcm=new Int16Array(4800); pcm[0]=16384; pcm[4799]=-32768;
+        var src=wave(48000,1,pcm), view=new Uint8Array(src);
+        ac.decodeAudioData(src, b=>{cb=b;log.push("callback")}, e=>log.push(e.name))
+            .then(b=>{decoded=b;log.push("promise")}, e=>log.push(e.name));
+        [src.byteLength,view.length,log.length].join()
+    "#), "0,0,0");
+    rt.collect_garbage();
+    wait_decode(&mut rt, "log.length === 2");
+    assert_eq!(eval(&mut rt, r#"
+        [log.join(), decoded===cb, decoded instanceof AudioBuffer, decoded.length,
+         decoded.sampleRate, decoded.numberOfChannels, decoded.duration,
+         decoded.getChannelData(0)[0], decoded.getChannelData(0)[4799]].join()
+    "#), "callback,promise,true,true,4800,48000,1,0.1,0.5,-1");
+}
+
+#[test]
+fn decode_audio_data_resamples_channels_and_uses_the_context_realm() {
+    let mut rt = page("https://audio.test/");
+    eval(&mut rt, WAVE_HELPER);
+    eval(&mut rt, r#"
+        var frame=document.createElement("iframe");document.body.appendChild(frame);
+        var child=frame.contentWindow, ac=new child.OfflineAudioContext(1,64,48000);
+        var up, down, errors=[];
+        ac.decodeAudioData(wave(24000,2,[0,-16384,16384,0,-32768,16384]))
+            .then(b=>up=b,e=>errors.push(e.name));
+        ac.decodeAudioData(wave(96000,1,[0,16384,0,-16384]), null, null)
+            .then(b=>down=b,e=>errors.push(e.name));
+    "#);
+    rt.collect_garbage();
+    wait_decode(&mut rt, "errors.length>0 || !!(up && down)");
+    assert_eq!(eval(&mut rt, "errors.join()"), "");
+    assert_eq!(eval(&mut rt, r#"
+        [up instanceof child.AudioBuffer,up.getChannelData(0) instanceof child.Float32Array,
+         up.sampleRate,up.length,up.numberOfChannels,up.getChannelData(0).join(),
+         up.getChannelData(1).join(),down.getChannelData(0).join()].join("/")
+    "#), "true/true/48000/6/2/0,0.25,0.5,-0.25,-1,-1/-0.5,-0.25,0,0.25,0.5,0.5/0.25,-0.25");
+}
+
+#[test]
+fn decode_audio_data_releases_queue_slots_before_callbacks_and_skips_removed_frames() {
+    let mut rt = page("https://audio.test/");
+    eval(&mut rt, WAVE_HELPER);
+    eval(&mut rt, r#"
+        var frame=document.createElement("iframe");document.body.appendChild(frame);
+        var child=new frame.contentWindow.AudioContext(), ac=new AudioContext({sampleRate:48000});
+        var log=[], next="pending", gone=0, quota="", quotaCallback="";
+        function input(){ return wave(48000,1,[16384]); }
+        ac.decodeAudioData(input(), first=>{
+            log.push(first.getChannelData(0)[0]);
+            frame.remove();
+            ac.decodeAudioData(input()).then(
+                second=>{log.push(second!==first, second.getChannelData(0)[0]);next="done"},
+                e=>next=e.name
+            );
+        });
+        for (let i=0;i<31;i++) {
+            child.decodeAudioData(input(), ()=>gone++, ()=>gone++);
+        }
+        ac.decodeAudioData(input(), null, e=>quotaCallback=e.name).catch(e=>quota=e.name);
+    "#);
+    rt.collect_garbage();
+    wait_decode(&mut rt, "next!=='pending' && !!quotaCallback");
+    assert_eq!(eval(&mut rt, "[next,log.join(),gone,quota,quotaCallback].join('/')"),
+        "done/0.5,true,0.5/0/QuotaExceededError/QuotaExceededError");
+}
+
+#[test]
+fn decode_audio_data_rejects_bad_data_detached_and_illegal_inputs() {
+    let mut rt = page("https://audio.test/");
+    assert_eq!(eval(&mut rt, r#"
+        var ac = new AudioContext(), src = new Uint8Array([0,1,2,3]).buffer;
+        var errors=[], bad, cloned;
+        ac.decodeAudioData(src, null, e=>bad=e).catch(e=>errors.push(["bad",e.name,e===bad].join("/")));
+        var thrown;
+        ac.decodeAudioData(src, null, e=>cloned=e).catch(e=>{thrown=e;errors.push(e.name)});
+        ac.decodeAudioData(new Uint8Array(8)).catch(e=>errors.push(e.name));
+        var buf=new ArrayBuffer(44);
+        ac.decodeAudioData(buf, 12).catch(e=>errors.push(e.name));
+        [buf.byteLength,typeof cloned,typeof bad].join()
+    "#), "44,undefined,undefined");
+    rt.collect_garbage();
+    wait_decode(&mut rt, "errors.length===4 && !!cloned");
+    assert_eq!(eval(&mut rt, "[errors.sort().join(),cloned===thrown,bad instanceof DOMException].join()"),
+        "DataCloneError,TypeError,TypeError,bad/EncodingError/true,true,true");
+}
+
+#[test]
+#[ignore = "Requires WPT movie_5.mp4/movie_5.webm/sound_5.mp3 and Windows audio decoders"]
+fn decode_audio_data_uses_real_compressed_tracks() {
+    use ferrum_js::{JsVal, value::ObjectKind};
+    let base = std::path::PathBuf::from(std::env::var_os("FERRUM_WPT_MEDIA").unwrap());
+    let mut rt = page("https://audio.test/");
+    eval(&mut rt, "var ac=new AudioContext({sampleRate:48000}), answer");
+    for file in ["movie_5.mp4", "movie_5.webm", "sound_5.mp3"] {
+        let data = std::fs::read(base.join(file)).unwrap();
+        let id = rt.alloc_obj(None, ObjectKind::ArrayBuffer(data.into()));
+        rt.set_global("src", JsVal::Object(id));
+        eval(&mut rt, r#"
+            answer=null;
+            ac.decodeAudioData(src).then(b=>{
+                answer=[b.sampleRate,b.duration>4 && b.duration<6,
+                    b.getChannelData(0).some(v=>v!==0)].join();
+            },e=>answer=e.name);
+        "#);
+        wait_decode(&mut rt, "answer!==null");
+        assert_eq!(eval(&mut rt, "answer"), "48000,true,true", "{file}");
+    }
+}
+
 #[test]
 fn js_fetch_and_xhr_invoke_runtime_net_waker() {
     let (base, peer) = server(2, |_req| {

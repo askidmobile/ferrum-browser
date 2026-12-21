@@ -1,6 +1,7 @@
 //! W3C Web Audio API (`BaseAudioContext`, `AudioContext`, `OfflineAudioContext`,
 //! `AudioBuffer` with genuine `Float32Array` channels, `OfflineAudioCompletionEvent`,
 //! and real pure-Rust DSP offline graph rendering).
+mod decode;
 mod dsp;
 
 use super::media_session::native_accessor_enum;
@@ -152,9 +153,11 @@ struct PendingRender {
     ended_sources: Vec<(f64, ObjId)>,
 }
 
+#[derive(Clone, Copy)]
 enum AudioEventKind {
     StateChange,
     Complete { buffer: ObjId },
+    DecodeFailure { callback: ObjId, error: ObjId },
 }
 
 struct PendingAudioEvent {
@@ -169,6 +172,7 @@ pub(crate) struct State {
     contexts: HashMap<ObjId, ContextData>,
     nodes: HashMap<ObjId, AudioNodeData>,
     params: HashMap<ObjId, AudioParamData>,
+    decodes: decode::Queue,
     pending_renders: VecDeque<PendingRender>,
     active_renders: Vec<PendingRender>,
     pending_events: VecDeque<PendingAudioEvent>,
@@ -178,10 +182,11 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn busy(&self) -> bool {
-        !self.pending_events.is_empty()
+        !self.pending_events.is_empty() || self.decodes.busy()
     }
 
     pub(crate) fn trace(&self, mut mark: impl FnMut(ObjId)) {
+        self.decodes.trace(&mut mark);
         for r in self.pending_renders.iter().chain(self.active_renders.iter()) {
             mark(r.ctx);
             mark(r.buffer);
@@ -192,8 +197,13 @@ impl State {
         }
         for ev in self.pending_events.iter().chain(self.active_events.iter()) {
             mark(ev.ctx);
-            if let AudioEventKind::Complete { buffer } = ev.kind {
-                mark(buffer);
+            match ev.kind {
+                AudioEventKind::Complete { buffer } => mark(buffer),
+                AudioEventKind::DecodeFailure { callback, error } => {
+                    mark(callback);
+                    mark(error);
+                }
+                AudioEventKind::StateChange => {}
             }
         }
     }
@@ -1759,21 +1769,15 @@ fn finish_offline_render(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<Js
 }
 
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
-    if rt.web_audio.pending_events.is_empty() {
-        return false;
-    }
     let count = rt.web_audio.pending_events.len().min(256);
-    let mut ran = false;
+    let mut ran = decode::tick(rt);
     for _ in 0..count {
         let Some(item) = rt.web_audio.pending_events.pop_front() else {
             break;
         };
         let ev_id = item.id;
         let ctx = item.ctx;
-        let kind = match item.kind {
-            AudioEventKind::StateChange => AudioEventKind::StateChange,
-            AudioEventKind::Complete { buffer } => AudioEventKind::Complete { buffer },
-        };
+        let kind = item.kind;
         let ctx_realm = rt.heap.get(ctx.0).map_or(0, |o| o.realm);
         if ctx_realm != 0 && !rt.realms.is_active(ctx_realm) {
             continue;
@@ -1782,6 +1786,9 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         rt.web_audio.active_events.push(item);
         rt.with_realm(ctx_realm, |rt| {
             match kind {
+                AudioEventKind::DecodeFailure { callback, error } => {
+                    decode::invoke(rt, callback, JsVal::Object(error));
+                }
                 AudioEventKind::StateChange => {
                     let ev = crate::events::create(rt, "statechange", true);
                     crate::events::dispatch(rt, ctx, ev);
@@ -3052,25 +3059,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
         Ok(JsVal::Object(buf))
     });
 
-    rt.set_native_method(base_proto, "decodeAudioData", |rt, this, args| {
-        let Ok(ctx_id) = require_context(rt, &this) else {
-            let err = rt.throw_str("TypeError: Illegal invocation");
-            return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
-        };
-        let ctx_realm = rt.heap[ctx_id.0].realm;
-        let buf = rt.with_realm(ctx_realm, |rt| {
-            alloc_audio_buffer(rt, None, 1, 1, 48_000.0, None)
-        });
-        if let Some(JsVal::Object(cb)) = args.get(1)
-            && rt.is_callable(*cb)
-        {
-            let _ = rt.call_function(*cb, JsVal::Undefined, &[JsVal::Object(buf)]);
-        }
-        let promise = rt.with_realm(ctx_realm, |rt| {
-            rt.create_promise(PromiseState::Fulfilled(JsVal::Object(buf)))
-        });
-        Ok(JsVal::Object(promise))
-    });
+    rt.set_native_method(base_proto, "decodeAudioData", decode::decode_audio_data);
     idl::finish(
         rt,
         "BaseAudioContext",
