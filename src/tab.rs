@@ -12586,6 +12586,11 @@ fn svg_subtree_fingerprint(
                 mix(&mut h, 0);
             }
             let mix_length = |h: &mut u64, len: &ferrum_css::LengthVal| match len {
+                ferrum_css::LengthVal::Ch { count, fallback } => {
+                    mix(h, 7);
+                    mix(h, u64::from(count.to_bits()));
+                    mix(h, u64::from(fallback.to_bits()));
+                }
                 ferrum_css::LengthVal::Auto => mix(h, 1),
                 ferrum_css::LengthVal::None => mix(h, 2),
                 ferrum_css::LengthVal::Px(px) => {

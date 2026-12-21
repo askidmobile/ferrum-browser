@@ -553,6 +553,7 @@ impl ClipPath {
     pub fn css_text(&self) -> String {
         fn fmt_len(v: &LengthVal) -> String {
             match v {
+                LengthVal::Ch { .. } => v.css_text(),
                 LengthVal::Px(n) => {
                     let r = (n * 1000.).round() / 1000.;
                     if r == 0. { "0px".into() } else { format!("{r}px") }
@@ -782,6 +783,9 @@ pub struct StyleData {
     leading: FontLineHeight,
     pub letter_spacing: f32,
     pub text_align: TextAlign,
+    // HTML center alignment can cross a form or another block wrapper.
+    // Plain CSS text-align:center alone does not align block tables.
+    pub(crate) legacy_center: bool,
     pub direction_rtl: bool,
     pub unicode_bidi: UnicodeBidi,
     pub underline: bool,
@@ -978,6 +982,7 @@ impl Default for StyleData {
             leading: FontLineHeight::Normal,
             letter_spacing: 0.0,
             text_align: TextAlign::Start,
+            legacy_center: false,
             direction_rtl: false,
             unicode_bidi: UnicodeBidi::Normal,
             underline: false,
@@ -1171,7 +1176,7 @@ impl StyleData {
 
     pub fn has_border_radius(&self) -> bool {
         self.border_radius_len.iter().any(|r| match r {
-            LengthVal::Px(v) | LengthVal::Percent(v) => *v > 0.0,
+            LengthVal::Px(v) | LengthVal::Percent(v) | LengthVal::Ch { fallback:v, .. } => *v > 0.0,
             LengthVal::Calc { px, percent } => *px > 0.0 || *percent > 0.0,
             LengthVal::Math(_) => true,
             LengthVal::Auto | LengthVal::None => false,
@@ -1326,6 +1331,7 @@ impl ComputedStyle {
             leading: parent.leading,
             letter_spacing: parent.letter_spacing,
             text_align: parent.text_align,
+            legacy_center: parent.legacy_center,
             direction_rtl: parent.direction_rtl,
             underline: parent.underline,
             line_through: parent.line_through,
@@ -2069,6 +2075,11 @@ fn compute_node<'a, 'b>(
     };
 
     let mut style = ComputedStyle::inherit_from(parent_style);
+    if parent_style.legacy_center && el.namespace == ferrum_html::Namespace::Html && el.tag_name == "table" {
+        // Apply before declarations, so explicit author margins still win.
+        style.margin_left = LengthVal::Auto;
+        style.margin_right = LengthVal::Auto;
+    }
     let mut matched: Vec<MatchedDecl<'_>> = Vec::with_capacity(32);
 
     // UA rules apply in all trees. Author rules stay in their tree, with
@@ -2635,7 +2646,11 @@ fn compute_node<'a, 'b>(
             parent_unit_ctx,
         );
     }
+    if el.namespace == ferrum_html::Namespace::Html && el.tag_name == "center" {
+        style.legacy_center = style.text_align == TextAlign::Center;
+    }
     style.finish_line_height();
+    finish_text_decoration(&mut style, parent_style);
     finalize_box_paint(&mut style);
     // The pseudo-element has its own cascade, even when the host uses all:inherit.
     style.webkit_scrollbar_hidden = if scrollbar_decls.is_empty() {
@@ -2750,6 +2765,7 @@ fn compute_node<'a, 'b>(
             }
             bst.content_url = before_content_url;
             bst.finish_line_height();
+            finish_text_decoration(&mut bst, &style);
             finalize_box_paint(&mut bst);
             style.before_out_of_flow = matches!(bst.position,Position::Absolute|Position::Fixed);
             if bst.display != Display::None {
@@ -2813,6 +2829,7 @@ fn compute_node<'a, 'b>(
             }
             ast.content_url = after_content_url;
             ast.finish_line_height();
+            finish_text_decoration(&mut ast, &style);
             finalize_box_paint(&mut ast);
             // The lightweight positioned representation shares the
             // pseudo-element's actual cascade, including custom properties.
@@ -4581,7 +4598,7 @@ fn apply_declaration(
                 st.own_text_props |= text_prop_bits::FONT_FAMILY;
             }
         }
-        name @ ("font-kerning" | "font-variant-ligatures" | "font-feature-settings") => {
+        name @ ("font-kerning" | "font-variant-ligatures" | "font-feature-settings" | "font-variation-settings" | "font-stretch" | "font-width") => {
             st.font_features.parse(name, val);
         }
         "font-weight" => {
@@ -4620,6 +4637,7 @@ fn apply_declaration(
             }
         }
         "text-align" => {
+            st.legacy_center = false;
             st.text_align = match val.to_ascii_lowercase().as_str() {
                 "left" => TextAlign::Left,
                 "start" => TextAlign::Start,
@@ -4632,23 +4650,11 @@ fn apply_declaration(
         }
         "text-decoration" | "text-decoration-line" => {
             let low = val.to_ascii_lowercase();
-            if low.contains("none") {
-                st.underline = false;
-                st.line_through = false;
+            let has = |token| low.split_ascii_whitespace().any(|t| t == token);
+            if has("none") || has("underline") || has("line-through") || has("overline") {
+                st.underline = has("underline");
+                st.line_through = has("line-through");
                 st.own_text_props |= text_prop_bits::TEXT_DECORATION;
-            } else {
-                let mut hit = false;
-                if low.contains("underline") {
-                    st.underline = true;
-                    hit = true;
-                }
-                if low.contains("line-through") {
-                    st.line_through = true;
-                    hit = true;
-                }
-                if hit {
-                    st.own_text_props |= text_prop_bits::TEXT_DECORATION;
-                }
             }
         }
         "text-transform" => {
@@ -5163,7 +5169,33 @@ fn parse_sizing_prop(
         return Some((base_len, IntrinsicSize::StretchFn, Some(len)));
     }
     let len = parse_nonneg_padding(trimmed, ctx)?;
+    if let Some(n) = low.strip_suffix("ch")
+        && let Some(count) = crate::validate::is_valid_number(n)
+        && count >= 0. && (count as f32).is_finite()
+        && let LengthVal::Px(fallback) = len
+    {
+        return Some((LengthVal::Ch { count: count as f32, fallback }, IntrinsicSize::None, None));
+    }
     Some((len, IntrinsicSize::None, None))
+}
+
+// CSS Text Decoration 3 §2. These flags describe the lines to paint, not
+// inherited CSS properties. An inline child cannot erase an ancestor's
+// line, but a positioned badge or an atomic inline starts a new context.
+fn finish_text_decoration(st: &mut ComputedStyle, parent: &ComputedStyle) {
+    if !parent.underline && !parent.line_through {
+        return;
+    }
+    let boundary = st.display.is_atomic_inline()
+        || st.float != FloatMode::None
+        || matches!(st.position, Position::Absolute | Position::Fixed);
+    if !boundary {
+        st.underline |= parent.underline;
+        st.line_through |= parent.line_through;
+    } else if st.own_text_props & text_prop_bits::TEXT_DECORATION == 0 {
+        st.underline = false;
+        st.line_through = false;
+    }
 }
 
 fn finalize_box_paint(st: &mut ComputedStyle) {
@@ -5352,7 +5384,7 @@ fn parse_font_shorthand(
 fn parse_bg_pos_length(low: &str, ctx: UnitContext) -> Option<BgPos> {
     match parse_length(low, ctx)? {
         LengthVal::Auto | LengthVal::None => None,
-        LengthVal::Px(px) => px.is_finite().then_some(BgPos::Px(px)),
+        LengthVal::Px(px) | LengthVal::Ch { fallback:px, .. } => px.is_finite().then_some(BgPos::Px(px)),
         LengthVal::Percent(pct) => pct.is_finite().then_some(BgPos::Ratio(pct / 100.0)),
         len @ (LengthVal::Calc { .. } | LengthVal::Math(_)) => {
             let (p0, p100) = (len.resolve(0.0)?, len.resolve(100.0)?);
@@ -5717,7 +5749,7 @@ fn parse_bg_dim(tok: &str, ctx: UnitContext) -> Option<BgDim> {
     match parse_length(&low, ctx)? {
         LengthVal::Auto => Some(BgDim::Auto),
         LengthVal::None => None,
-        LengthVal::Px(px) => (px.is_finite() && px >= 0.0).then_some(BgDim::Px(px)),
+        LengthVal::Px(px) | LengthVal::Ch { fallback:px, .. } => (px.is_finite() && px >= 0.0).then_some(BgDim::Px(px)),
         LengthVal::Percent(pct) => (pct.is_finite() && pct >= 0.0).then_some(BgDim::Percent(pct)),
         len @ (LengthVal::Calc { .. } | LengthVal::Math(_)) => {
             let (p0, p100) = (len.resolve(0.0)?, len.resolve(100.0)?);
@@ -6419,6 +6451,39 @@ mod stacking_and_bg_tests {
             &InteractionState::default(),
         );
         (doc, styles)
+    }
+
+    #[test]
+    fn lab_support_query_selects_translucent_shadow_with_custom_properties() {
+        let (doc,styles) = styles_for(
+            "<html><body><div id=card></div></body></html>",
+            ":root { --ink: #edf2f4; --depth: 0 12px 32px var(--ink) }
+             @supports (color:color-mix(in lab,red,red)) {
+                :root { --depth: 0 12px 32px color-mix(in srgb,var(--ink) 8%,transparent) }
+             }
+             #card { box-shadow: var(--depth) }",
+        );
+        let card = &styles[&doc.get_element_by_id("card").unwrap()];
+        assert_eq!(card.box_shadows.len(), 1);
+        assert_eq!(card.box_shadows[0].color, CssColor::rgba(237,242,244,20));
+    }
+
+    #[test]
+    fn link_decorations_stop_at_atomic_and_out_of_flow_boxes() {
+        let (doc, styles) = styles_for(
+            r#"<a href="/"><span id=inline>title</span><span id=badge><span id=inner>New</span></span>
+               <span id=fixed>0:30</span><span id=float>rating</span><span id=atomic>count</span>
+               <span id=own>old</span></a>"#,
+            "#inline{text-decoration:none}#badge{position:absolute;display:flex}
+             #fixed{position:fixed}#float{float:left}#atomic{display:inline-grid}
+             #own{display:inline-block;text-decoration:line-through}",
+        );
+        let st = |id| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert!(st("inline").underline);
+        for id in ["badge", "inner", "fixed", "float", "atomic", "own"] {
+            assert!(!st(id).underline, "{id}");
+        }
+        assert!(st("own").line_through);
     }
 
     #[test]

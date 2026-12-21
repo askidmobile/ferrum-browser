@@ -34,6 +34,9 @@ fn inherited(name: &str) -> bool {
             | "font-kerning"
             | "font-variant-ligatures"
             | "font-feature-settings"
+            | "font-variation-settings"
+            | "font-stretch"
+            | "font-width"
             | "font-size"
             | "font-weight"
             | "font-style"
@@ -406,12 +409,14 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "font-kerning" => st.font_features.kerning = from.font_features.kerning,
         "font-variant-ligatures" => st.font_features.common = from.font_features.common,
         "font-feature-settings" => st.font_features.settings = from.font_features.settings,
+        "font-variation-settings" => st.font_features.variations = from.font_features.variations,
+        "font-stretch" | "font-width" => st.font_features.stretch = from.font_features.stretch,
         "font-style" => fields!(italic),
         "line-height" => {
             fields!(leading, line_height);
         }
         "letter-spacing" => fields!(letter_spacing),
-        "text-align" => fields!(text_align),
+        "text-align" => fields!(text_align, legacy_center),
         "text-decoration" | "text-decoration-line" => fields!(underline, line_through),
         "text-transform" => fields!(text_transform),
         "white-space" => fields!(white_space),

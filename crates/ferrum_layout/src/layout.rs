@@ -4018,6 +4018,7 @@ fn layout_box_internal_in_slot(
         ln.style.overflow_hidden=false;
         ln.style.overflow_y_scrollable=false;
     }
+    resolve_ch_dimensions(ctx.fonts, &mut ln.style);
     layout_normal_flow(ctx, ln, origin_x, origin_y, containing_w, available_w, pos_cb, shrink_to_fit);
     if let Some(dom_id) = ln.dom_node
         && ln.style.display.is_list_item()
@@ -4027,6 +4028,26 @@ fn layout_box_internal_in_slot(
         attach_list_marker(ctx, ln, &st, pos_cb, ord);
     }
     ctx.depth -= 1;
+}
+
+fn resolve_ch_dimensions(fonts: &mut FontSystem, style: &mut ComputedStyle) {
+    let s = &**style;
+    if ![&s.width,&s.min_width,&s.max_width,&s.height,&s.min_height,&s.max_height]
+        .iter().any(|length| matches!(length, LengthVal::Ch { .. })) {
+        return;
+    }
+    let mut metrics = style.clone();
+    metrics.letter_spacing = 0.;
+    let advance = fonts.measure_style("0", &metrics);
+    if !advance.is_finite() || advance <= 0. {return;}
+    let s = &mut **style;
+    for length in [&mut s.width,&mut s.min_width,&mut s.max_width,
+                   &mut s.height,&mut s.min_height,&mut s.max_height] {
+        if let LengthVal::Ch {count, ..} = *length {
+            let px = count * advance;
+            if px.is_finite() { *length = LengthVal::Px(px); }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1033,6 +1033,7 @@ impl JsRuntime {
                 };
                 out.push(ferrum_render::text::WebFace {
                     slot: local_slot,
+                    widths: face.widths,
                     weights: face.weights,
                     italic: face.italic,
                     ranges: face.ranges.clone(),

@@ -60,7 +60,12 @@ pub(super) struct Instance<'a> {
 }
 
 impl TrueTypeFont {
-    pub(super) fn instance(&self, weight: u16, italic: bool) -> Option<Instance<'_>> {
+    pub(super) fn instance(
+        &self,
+        weight: u16,
+        italic: bool,
+        settings: ferrum_css::FontVariations,
+    ) -> Option<Instance<'_>> {
         let tables = self.variations?;
         let data = |r: TableRecord| Reader(&self.data[r.offset..r.offset + r.length]);
         let table = data(tables.axes);
@@ -82,7 +87,7 @@ impl TrueTypeFont {
             if min > default || default > max {
                 return None;
             }
-            let value = match tag {
+            let value = settings.get(tag).unwrap_or_else(|| match tag {
                 b"wght" => weight as f32,
                 b"ital" if italic => 1.,
                 b"slnt" if italic => {
@@ -93,7 +98,7 @@ impl TrueTypeFont {
                     }
                 }
                 _ => default,
-            }
+            })
             .clamp(min, max);
             let mut coord = if value == default {
                 0.

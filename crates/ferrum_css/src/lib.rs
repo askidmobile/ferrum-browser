@@ -5,7 +5,7 @@ pub use container::ContainerType;
 pub mod effects;
 pub mod gradient;
 mod font_features;
-pub use font_features::FontFeatures;
+pub use font_features::{FontFeatures, FontVariations};
 pub mod matrix;
 pub mod motion;
 pub mod parser;

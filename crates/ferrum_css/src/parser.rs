@@ -38,6 +38,8 @@ pub(crate) struct Layer {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FontFace {
+    /// Inclusive range in tenths of a percent, e.g. 625 = 62.5%.
+    pub widths: (u16, u16),
     pub family: String,
     pub sources: Vec<String>,
     pub weight: (u16, u16),
@@ -49,6 +51,7 @@ pub struct FontFace {
 impl FontFace {
     fn parse(block: &str, media: Option<&str>) -> Option<Self> {
         let mut face = Self {
+            widths: (1000, 1000),
             family: String::new(),
             sources: Vec::new(),
             weight: (400, 400),
@@ -60,6 +63,21 @@ impl FontFace {
             let value = d.value.trim();
             match d.property.as_str() {
                 "font-family" => face.family = value.trim_matches(['"', '\'']).to_owned(),
+                "font-stretch" | "font-width" => {
+                    let mut words = value.split_ascii_whitespace();
+                    if let Some(a) = words.next().and_then(crate::FontFeatures::parse_width) {
+                        let b = match words.next() {
+                            None => a,
+                            Some(v) => match crate::FontFeatures::parse_width(v) {
+                                Some(n) => n,
+                                None => continue,
+                            },
+                        };
+                        if words.next().is_none() {
+                            face.widths = (a.min(b), a.max(b));
+                        }
+                    }
+                }
                 "src" => {
                     let sources: Vec<_> = crate::values::split_top_level_commas(value)
                         .into_iter().filter_map(extract_css_url_local).take(8).collect();
