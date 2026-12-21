@@ -207,20 +207,26 @@ fn straight_line_reductions_keep_the_numeric_tier() {
 #[test]
 fn inlined_numeric_helpers_keep_a_proven_register_loop() {
     let mut rt = runtime();
+    // The numeric compiler resolves data bindings, not arbitrary global
+    // object properties. Supply the call target through a formal parameter.
+    rt.reset_numeric_bytecode_stats();
     rt.eval_script(
         r#"
         function twice(x){return x*2}
-        function subject(n){let s=0;for(let i=0;i<n;i++)s+=twice(i);return s}
-        subject(128);
+        function subject(n,scale){let s=0;for(let i=0;i<n;i++)s+=scale(i);return s}
+        subject(128,twice);
     "#,
     )
     .unwrap();
+    assert_eq!(rt.numeric_bytecode_stats().2, 117);
     let ast = definition(&mut rt);
     assert_eq!(compile(&ast).unwrap_err(), Reject::Loop);
     rt.reset_numeric_bytecode_stats();
-    let value = rt.eval_script("subject(64)").unwrap();
+    let value = rt.eval_script("subject(64,twice)").unwrap();
     assert_eq!(rt.val_to_string(&value), "4032");
     assert!(rt.numeric_bytecode_stats().2 >= 60);
+    let changed = rt.eval_script("subject(64,x=>x*3)").unwrap();
+    assert_eq!(rt.val_to_string(&changed), "6048");
 }
 
 #[test]
