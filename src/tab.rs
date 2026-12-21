@@ -45,6 +45,7 @@ mod worker;
 use worker::Command;
 mod fonts;
 mod images;
+mod startup;
 mod history;
 mod frames;
 mod view;
@@ -515,6 +516,28 @@ enum NetResourceKind {
     Favicon,
 }
 
+impl NetResourceKind {
+    fn is_media_asset(&self) -> bool {
+        matches!(self,
+            Self::Image { .. } | Self::Favicon | Self::SvgSprite
+            | Self::Preload {
+                key: PreloadKey { as_kind: PreloadAs::Image, .. },
+                ..
+            }
+        )
+    }
+
+    fn worker_pool(&self) -> &'static pool::TabPool {
+        if self.is_media_asset() || matches!(self, Self::WebFont | Self::Preload {
+            key: PreloadKey { as_kind: PreloadAs::Font, .. }, ..
+        }) {
+            pool::TabPool::assets()
+        } else {
+            pool::TabPool::parser()
+        }
+    }
+}
+
 struct NetWorkerMsg {
     req_id: u64,
     started_at: std::time::Instant,
@@ -925,7 +948,7 @@ pub struct Tab {
     rx: Receiver<NetWorkerMsg>,
     loading: Arc<()>,
     active_downloads: usize,
-    queue: VecDeque<(u64, std::time::Instant, HttpRequest, NetResourceKind)>,
+    queue: startup::Downloads,
     pub nav_generation: u64,
     pub(super) doc_committed_gen: Option<u64>,
     pub(super) synced_parent_doc_gen: Option<u64>,
@@ -1370,7 +1393,7 @@ impl Tab {
             rx,
             loading: Arc::new(()),
             active_downloads: 0,
-            queue: VecDeque::new(),
+            queue: startup::Downloads::default(),
             nav_generation: 0,
             doc_committed_gen: None,
             synced_parent_doc_gen: None,
@@ -2107,6 +2130,7 @@ impl Tab {
 
     pub fn is_loading(&self) -> bool {
         self.pending_requests > 0
+            || !self.image_queue.before_paint.is_empty()
             || self.pending_link_events.iter().any(|(_, _, k)| k.is_none())
             || !self.dynamic_ordered_scripts.is_empty()
             || self.js.as_ref().is_some_and(|rt| {
@@ -2138,6 +2162,7 @@ impl Tab {
         const IMMINENT_TIMER_WINDOW: std::time::Duration = std::time::Duration::from_millis(120);
         self.is_loading()
             || self.pending_preload_requests > 0
+            || self.queue.holding()
             || self.font_set.has_coalesced_ready()
             || !self.pending_passive_wheel.is_empty()
             || (self.page_visible && self.smooth_scroll.is_active())
@@ -2295,6 +2320,7 @@ impl Tab {
         self.frames.stop_loading(self.js.as_mut());
         if let Some(js) = &mut self.js {
             js.pending_scripts.clear();
+            js.cancel_deferred_media();
             js.stop_modules();
             js.cancel_all_requests_for_stop();
             js.frames.waiting = 0;
@@ -3201,24 +3227,7 @@ impl Tab {
             &req.url.to_string(),
             started_at,
         );
-        // Dynamic scripts and stylesheets should not get stuck behind a
-        // document full of images. Execution order is tracked separately.
-        if matches!(
-            kind,
-            NetResourceKind::ExternalScript { .. }
-                | NetResourceKind::Stylesheet { .. }
-                | NetResourceKind::Preload {
-                    key: PreloadKey {
-                        as_kind: PreloadAs::Style | PreloadAs::Script,
-                        ..
-                    },
-                    ..
-                }
-        ) {
-            self.queue.push_front((req_id, started_at, req, kind));
-        } else {
-            self.queue.push_back((req_id, started_at, req, kind));
-        }
+        self.queue.enqueue((req_id, started_at, req, kind));
         self.pump_network();
     }
 
@@ -3261,9 +3270,8 @@ impl Tab {
     }
 
     fn pump_network(&mut self) {
-        const MAX_ACTIVE_DOWNLOADS: usize = 28;
-        while self.active_downloads < MAX_ACTIVE_DOWNLOADS {
-            let Some((req_id, started_at, req, kind)) = self.queue.pop_front() else { break; };
+        while self.active_downloads < startup::MAX_DOWNLOADS {
+            let Some((req_id, started_at, req, kind)) = self.queue.next() else { break; };
             self.mark_net_log_pending(req_id);
             self.active_downloads += 1;
             let generation = self.fetch_generation;
@@ -3334,7 +3342,7 @@ impl Tab {
                     // Free the HTTP transport worker immediately and run CPU-bound
                     // image decoding, CSS parsing, WebFont decoding, and JS script
                     // pre-parsing in parallel across cores on `TabPool`!
-                    pool::TabPool::global().spawn(move || {
+                    kind.worker_pool().spawn(move || {
                         if current.upgrade().is_none() {
                             return;
                         }
@@ -3562,6 +3570,9 @@ impl Tab {
         self.fetched_img_urls.clear();
         self.svg_sprites = Default::default();
         self.image_queue = Default::default();
+        // Only a visible top-level renderer guarantees a presentation loop.
+        // Offscreen documents and child realms may never paint on their own.
+        self.queue.begin(self.page_visible);
         self.image_animations.retain_present(&self.images);
         self.suppress_char = false;
         self.edited_field = None;
@@ -3885,11 +3896,14 @@ impl Tab {
         // Parse multiple inline `<style>` sheets in parallel across CPU cores when non-trivial.
         let total_inline_css: usize = inline_style_raw.iter().map(|(_, _, _, s, _)| s.len()).sum();
         let parsed_inline = if inline_style_raw.len() >= 2 && total_inline_css >= 8192 {
-            pool::TabPool::global().parallel_map(inline_style_raw, |(ord, nid, scope, css_text, nonce)| {
-                let mut sheet = parse_stylesheet(&css_text);
-                sheet.scope = scope;
-                (ord, nid, css_text, nonce, sheet)
-            })
+            pool::TabPool::parser().parallel_map(
+                inline_style_raw,
+                |(ord, nid, scope, css_text, nonce)| {
+                    let mut sheet = parse_stylesheet(&css_text);
+                    sheet.scope = scope;
+                    (ord, nid, css_text, nonce, sheet)
+                },
+            )
         } else {
             inline_style_raw
                 .into_iter()
@@ -3921,6 +3935,7 @@ impl Tab {
         let mut rt = JsRuntime::new_document(doc, final_url.clone(), self.http.clone(),
             self.cross_origin_isolated && self.frames.context.is_none());
         rt.view.cascade.set_cpu_pressure_probe(ferrum_platform::system::cpu_saturated);
+        rt.defer_media_start(self.queue.holding());
         rt.popup_sandbox = self.popup_sandbox;
         if !self.host_named_windows.is_empty() {
             rt.set_host_named_windows(&self.host_named_windows);
@@ -4343,7 +4358,7 @@ impl Tab {
                         let src = inline_code.clone();
                         let doc_url = rt.base_url.to_string();
                         let wake = self.net_waker.clone();
-                        pool::TabPool::global().spawn(move || {
+                        pool::TabPool::parser().spawn(move || {
                             let parsed = ferrum_js::pre_parse_script_with_url(&src, Some(&doc_url));
                             if tx.send(parsed).is_ok() && let Some(wake) = wake {
                                 wake();
@@ -4454,6 +4469,7 @@ impl Tab {
         let mut action = TabAction::None;
         let tick_start = std::time::Instant::now();
         self.deferred_tick_work = false;
+        self.start_painted_media();
         let playing_media = self.has_playing_media();
         let image_anim_changed = self.advance_animated_images();
 
@@ -4593,6 +4609,7 @@ impl Tab {
                 }
             }
             if !msg.from_preload {
+                self.queue.finished(&msg.kind);
                 self.active_downloads = self.active_downloads.saturating_sub(1);
             }
             self.pump_network();
@@ -5615,6 +5632,7 @@ impl Tab {
             return TabAction::None;
         }
         self.deferred_tick_work = presentation_only;
+        self.start_painted_media();
         let mut action = TabAction::None;
         let tick_start = std::time::Instant::now();
         let image_anim_changed = self.advance_animated_images();
@@ -7428,8 +7446,7 @@ impl Tab {
                 return;
             }
         }
-        // Kick off eager `<img>` downloads before the CSS cascade & layout pass
-        // so network fetches overlap with style/layout computation.
+        // Select sources now. The initial media queue opens after painting.
         self.scan_eager_images();
         let Some(js) = &mut self.js else {
             return;
@@ -7640,13 +7657,16 @@ impl Tab {
         }
         if !pending_inline_imgs.is_empty() {
             let decoded_inline = if pending_inline_imgs.len() >= 2 {
-                pool::TabPool::global().parallel_map(pending_inline_imgs, |(key, bytes, blob_url)| {
-                    let res = decode_image_resource(&bytes).map(|img| {
-                        img.prewarm_mip_pyramid();
-                        img
-                    });
-                    (key, blob_url, res)
-                })
+                pool::TabPool::assets().parallel_map(
+                    pending_inline_imgs,
+                    |(key, bytes, blob_url)| {
+                        let res = decode_image_resource(&bytes).map(|img| {
+                            img.prewarm_mip_pyramid();
+                            img
+                        });
+                        (key, blob_url, res)
+                    },
+                )
             } else {
                 pending_inline_imgs
                     .into_iter()
@@ -8364,6 +8384,7 @@ impl Tab {
 
         if self.dom_load_events_fired && !self.window_load_fired
             && self.pending_requests == 0
+            && self.image_queue.before_paint.is_empty()
             && !self.pending_link_events.iter().any(|(_, _, k)| k.is_none())
             && js.pending_scripts.is_empty()
             && js.written_scripts.is_empty()
@@ -9168,6 +9189,7 @@ impl Tab {
             prev_layout_ptr,
         );
         let paint_us = paint_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        self.note_page_paint();
         self.telemetry.paint_us = paint_us;
         self.telemetry.cum_paint_us = self
             .telemetry

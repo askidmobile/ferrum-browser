@@ -45,6 +45,15 @@ impl Input {
     fn transient(&self) -> bool {
         matches!(self, Self::Move(..) | Self::Scroll(..) | Self::Wheel(..))
     }
+
+    // A continuous stream of hover updates must not starve a loading page.
+    // Discrete input asks the running batch to yield at the next safe point.
+    fn requests_yield(&self) -> bool {
+        matches!(self, Self::Scroll(..) | Self::Wheel(..) | Self::Task(
+            Command::MouseDown(..) | Command::MouseUp(..) | Command::KeyDown(..)
+                | Command::KeyUp(..) | Command::Char(..) | Command::ScrollBy(..)
+        ))
+    }
 }
 
 #[cfg(windows)]
@@ -1040,7 +1049,7 @@ impl Client {
             return;
         }
         let is_scroll_pos = matches!(input, Input::Scroll(..));
-        let urgent_scroll = is_scroll_pos || matches!(input, Input::Wheel(..));
+        let urgent_input = input.requests_yield();
         state.enqueue(input);
         state.serial = state.serial.wrapping_add(1);
         if is_scroll_pos {
@@ -1049,7 +1058,7 @@ impl Client {
         if self.work_dispatched_at.get().is_none() {
             self.work_dispatched_at.set(Some(Instant::now()));
         }
-        if urgent_scroll {
+        if urgent_input {
             let now = Instant::now();
             self.pipe.interrupt.request_yield();
             self.busy.set(true);
@@ -2398,6 +2407,7 @@ impl Renderer {
         session_storage: Option<ferrum_js::StorageNamespace>,
     ) -> Self {
         let mut tab = Tab::empty(id, url, http, &store, initial.w as f32, initial.h as f32);
+        tab.queue.has_frame_loop = true;
         if let Some(session) = session_storage {
             tab.session_storage = session;
         }
@@ -2507,6 +2517,7 @@ impl Renderer {
             self.tab.needs_repaint = true;
         }
         let wheel_input = input.iter().any(|ev| matches!(ev, Input::Wheel(..)));
+        let interactive = input.iter().any(Input::requests_yield);
         let mut has_scroll_input = input
             .iter()
             .any(|ev| matches!(ev, Input::Wheel(..) | Input::Scroll(..)));
@@ -2696,8 +2707,8 @@ impl Renderer {
             return;
         }
         finish_scroll(tab);
-        let skip_paint_for_urgent_scroll =
-            !has_scroll_input && self.pipe.interrupt.is_yield_requested();
+        let skip_stale_paint =
+            !interactive && !has_scroll_input && self.pipe.interrupt.is_yield_requested();
         if self.sticky_media_activated
             && self.activated_gen != Some(tab.nav_generation)
             && let Some(js) = &mut tab.js
@@ -2712,11 +2723,9 @@ impl Renderer {
         }
         let mut frame = None;
         let mut video_update: Option<Option<VideoLayer>> = None;
-        // If a wheel/scroll event arrived while this background tick was running,
-        // skip painting the stale pre-scroll frame (so the queued wheel input is
-        // processed on the very next loop iteration) while still committing any
-        // side effects (`opened`, `pointer`, `report`, `out.ack`, `self.last`).
-        if !skip_paint_for_urgent_scroll
+        // Let new input supersede a background frame. Always finish painting
+        // input already handled so sustained typing still makes progress.
+        if !skip_stale_paint
             && view.visible
             && tab.needs_repaint
             && (view.w as usize).saturating_mul(view.h as usize) <= MAX_PIXELS
@@ -3712,6 +3721,19 @@ pub(super) fn retains_document(old: Option<&Url>, req: &HttpRequest, push: bool)
 #[cfg(test)]
 mod frame_present_tests {
     use super::*;
+
+    #[test]
+    fn clicks_and_keyboard_request_a_safe_yield_but_hover_does_not() {
+        let vp = Rect { x: 0., y: 0., width: 640., height: 480. };
+        let mods = Modifiers::default();
+        assert!(Input::Task(Command::MouseDown(vp, MouseButton::Left, 4., 6., mods)).requests_yield());
+        assert!(Input::Task(Command::MouseUp(vp, MouseButton::Left, 4., 6., mods, None)).requests_yield());
+        assert!(Input::Task(Command::KeyDown(Key::Enter, "Enter".into(), 13, mods, false)).requests_yield());
+        assert!(Input::Task(Command::Char('a')).requests_yield());
+        assert!(Input::Wheel(vp, 4., 6., 0., 100., mods).requests_yield());
+        assert!(!Input::Move(vp, 4., 6., mods).requests_yield());
+        assert!(!Input::Task(Command::ClearNetLog).requests_yield());
+    }
 
     #[test]
     fn early_input_wakeups_do_not_miss_the_next_animation_deadline() {

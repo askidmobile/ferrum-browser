@@ -24,6 +24,39 @@ fn trace(rt: &mut JsRuntime) -> String {
 }
 
 #[test]
+fn slow_visual_update_is_presentable_before_idle_work_without_starving_it() {
+    let mut rt = page();
+    rt.eval_script(r#"
+        const seen = [];
+        function render() {
+            document.body.textContent = 'menu ' + seen.length;
+            seen.push('render');
+            queueMicrotask(() => seen.push('promise'));
+            advanceClock();
+            requestAnimationFrame(render);
+        }
+        requestAnimationFrame(render);
+        requestIdleCallback(() => seen.push('idle'));
+    "#).unwrap();
+    rt.tick_timers_and_raf();
+    assert_eq!(trace(&mut rt), "render,promise");
+    rt.tick_timers_and_raf();
+    assert_eq!(trace(&mut rt), "render,promise,render,promise,idle");
+}
+
+#[test]
+fn slow_nonvisual_callback_preserves_the_idle_opportunity() {
+    let mut rt = page();
+    rt.eval_script(r#"
+        const seen = [];
+        setTimeout(() => { seen.push('timer'); advanceClock(); }, 0);
+        requestIdleCallback(() => seen.push('idle'));
+    "#).unwrap();
+    rt.tick_timers_and_raf();
+    assert_eq!(trace(&mut rt), "timer,idle");
+}
+
+#[test]
 fn posted_work_yields_to_the_next_frame_without_losing_microtasks() {
     let mut rt = page();
     rt.eval_script(

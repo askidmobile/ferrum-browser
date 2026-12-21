@@ -732,14 +732,12 @@ fn incoming(
                 state.tick = true;
                 let room = MAX_INPUT.saturating_sub(state.video_gaps.len());
                 state.video_gaps.extend(work.video_gaps.into_iter().take(room));
-                let mut urgent_scroll = false;
+                let mut urgent_input = false;
                 for event in work.input {
-                    if matches!(event, Input::Wheel(..) | Input::Scroll(..)) {
-                        urgent_scroll = true;
-                    }
+                    urgent_input |= event.requests_yield();
                     state.enqueue(event);
                 }
-                if urgent_scroll || resized {
+                if urgent_input || resized {
                     pipe.interrupt.request_yield();
                 }
                 pipe.wake.notify_one();

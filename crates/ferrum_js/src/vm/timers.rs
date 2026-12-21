@@ -19,8 +19,18 @@ pub(super) struct Scheduling {
     nesting: u8,
     idle: BTreeMap<u32, (ObjId, f64, u16)>,
     raf_realms: HashMap<u32, u16>,
+    deferred_for_paint: bool,
 }
 impl Scheduling {
+    /// A long callback may have produced a visible update even when the
+    /// turn began with no rAF, animation or video demand. Give the host a
+    /// chance to present it before idle work and the extra task drain.
+    /// Never defer two successive opportunities, even on a busy page.
+    pub(super) fn yield_for_paint(&mut self, changed: bool, elapsed_ms: f64) -> bool {
+        self.deferred_for_paint = !self.deferred_for_paint && changed && elapsed_ms >= 8.;
+        self.deferred_for_paint
+    }
+
     pub(super) fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.idle.values().map(|v| v.0)
     }

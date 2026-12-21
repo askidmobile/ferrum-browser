@@ -2,8 +2,7 @@
 //! pipelines (parallel image decoding, CSS stylesheet parsing, JS script
 //! pre-parsing, WebFont decoding, and parallel pixel band processing).
 //!
-//! Spawns `min(available_parallelism, 4).max(2)` reusable worker threads lazily
-//! per renderer process (fully compatible with Windows AppContainer sandbox).
+//! Separate lazy queues for document code, asset decoding and raster work.
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -26,10 +25,22 @@ pub(crate) struct TabPool {
 }
 
 impl TabPool {
-    /// Process-wide lazily initialized worker pool (`4..=8` threads) for I/O & asset decode.
-    pub(crate) fn global() -> &'static Self {
+    // Share the former 4..=8 thread budget without making a parser wait
+    // behind a full batch of image decodes already in progress.
+    fn resource_pool(prefix: &str, parser: bool) -> Self {
+        let total = thread::available_parallelism().map_or(4, usize::from).clamp(4, 8);
+        let count = if parser { total.div_ceil(2) } else { total / 2 };
+        Self::new_named(prefix, count, count)
+    }
+
+    pub(super) fn parser() -> &'static Self {
         static POOL: OnceLock<TabPool> = OnceLock::new();
-        POOL.get_or_init(|| Self::new_named("ferrum-worker", 4, 8))
+        POOL.get_or_init(|| Self::resource_pool("ferrum-parse", true))
+    }
+
+    pub(super) fn assets() -> &'static Self {
+        static POOL: OnceLock<TabPool> = OnceLock::new();
+        POOL.get_or_init(|| Self::resource_pool("ferrum-decode", false))
     }
 
     /// Dedicated CPU-only band rasterization pool (`2..=8` threads), isolated from
@@ -365,8 +376,28 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
+    fn parsing_and_decode_do_not_share_a_queue_or_workers() {
+        let parser = TabPool::parser();
+        let assets = TabPool::assets();
+        assert!(!Arc::ptr_eq(&parser.queue, &assets.queue));
+        assert!(!Arc::ptr_eq(&parser.queue, &TabPool::raster().queue));
+        assert!((4..=8).contains(&(parser.worker_count() + assets.worker_count())));
+        let (tx, rx) = mpsc::channel();
+        for pool in [parser, assets] {
+            let tx = tx.clone();
+            pool.spawn(move || {
+                tx.send(thread::current().name().unwrap_or("").to_owned()).unwrap()
+            });
+        }
+        drop(tx);
+        let names = rx.into_iter().collect::<Vec<_>>();
+        assert!(names.iter().any(|n| n.starts_with("ferrum-parse-")));
+        assert!(names.iter().any(|n| n.starts_with("ferrum-decode-")));
+    }
+
+    #[test]
     fn spawn_runs_jobs_and_survives_panics() {
-        let pool = TabPool::global();
+        let pool = TabPool::assets();
         assert!(pool.worker_count() >= 2);
         let (tx, rx) = mpsc::channel();
         pool.spawn(|| panic!("intentional panic must not kill pool worker"));
@@ -385,7 +416,7 @@ mod tests {
 
     #[test]
     fn parallel_map_preserves_order() {
-        let pool = TabPool::global();
+        let pool = TabPool::parser();
         let input: Vec<u64> = (0..64).collect();
         let out = pool.parallel_map(input, |x| x.wrapping_mul(2654435761) ^ 0xA5A5);
         assert_eq!(out.len(), 64);
@@ -396,7 +427,7 @@ mod tests {
 
     #[test]
     fn parallel_bands_mut_covers_every_row_once() {
-        let pool = TabPool::global();
+        let pool = TabPool::raster();
         let (w, h) = (1000usize, 500usize);
         let mut buf = vec![0u32; w * h];
         pool.parallel_bands_mut(&mut buf, w, 400_000, |start_row, band| {

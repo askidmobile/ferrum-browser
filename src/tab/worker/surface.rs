@@ -70,7 +70,7 @@ impl Delta {
         let mut ranges = vec![(0u32, 0u32); num_bands];
         let total_px = width.saturating_mul(h as usize);
         if total_px >= 400_000 && num_bands >= 16 {
-            crate::tab::pool::TabPool::global().parallel_bands_mut(&mut ranges, 1, 16, |start_band, out| {
+            crate::tab::pool::TabPool::raster().parallel_bands_mut(&mut ranges, 1, 16, |start_band, out| {
                 for (off, slot) in out.iter_mut().enumerate() {
                     *slot = diff_band(start_band + off);
                 }
