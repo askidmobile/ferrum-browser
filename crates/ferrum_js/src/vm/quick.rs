@@ -1,32 +1,38 @@
-//! A small, non-blocking compilation tier for frequently invoked functions.
-//! Only the immutable syntax tree crosses threads. Code contains no heap
-//! handles, argument values, receivers, or references to a particular realm.
+//! Background translation of frequently invoked, non-suspending JS functions.
+//! Selection happens before invocation. A declined function always executes
+//! wholly in the AST interpreter, never by replaying an effectful prefix.
 use super::*;
 use std::sync::{
     OnceLock, Weak,
-    atomic::{AtomicU8, AtomicUsize},
+    atomic::{AtomicU8, AtomicU64, AtomicUsize},
     mpsc,
 };
+
+mod compiler;
+pub(super) mod profile;
+use compiler::{compile, eligible};
+use profile::{FallbackReason as Reject, Tracker};
 
 #[cfg(test)]
 mod tests;
 
 const WARMUP: u8 = 6;
-const MAX_OPS: usize = 64;
-const MAX_NAMES: usize = 12;
+const RETRY: u8 = 64;
+const MAX_OPS: usize = 256;
+const MAX_NAMES: usize = u64::BITS as usize;
 const QUEUE: usize = 256;
-// Bound the live instruction arrays across the renderer and its workers.
-// No eviction of a program which may be on an active JS stack.
+// Bound live instruction arrays across the renderer and its workers.
 const MAX_CACHED_OPS: usize = 128 * 1024;
 static CACHED_OPS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Default)]
 pub(crate) struct Site {
     calls: AtomicU8,
+    reason: AtomicU8,
+    id: AtomicU64,
     code: OnceLock<Box<Program>>,
 }
 
-// Cloning a function definition may be followed by rewriting the AST.
 impl Clone for Site {
     fn clone(&self) -> Self {
         Self::default()
@@ -34,62 +40,196 @@ impl Clone for Site {
 }
 
 impl Site {
-    #[inline]
-    pub(super) fn get(ast: &Arc<FunctionAst>) -> Option<&Program> {
-        let site = &ast.quick;
-        if site.calls.load(Ordering::Relaxed) < WARMUP {
-            if site.calls.fetch_add(1, Ordering::Relaxed) == WARMUP - 1 {
-                schedule(ast);
+    // An anonymous stable identity is only assigned when profiling. Holding
+    // the identity across a GC never keeps an AST or a closure alive.
+    fn id(&self) -> u64 {
+        static SERIAL: AtomicU64 = AtomicU64::new(1);
+        match self.id.load(Ordering::Relaxed) {
+            0 => {
+                let next = SERIAL.fetch_add(1, Ordering::Relaxed);
+                self.id
+                    .compare_exchange(0, next, Ordering::Relaxed, Ordering::Relaxed)
+                    .map_or_else(|id| id, |_| next)
             }
-            return None;
+            id => id,
         }
-        site.code.get().map(Box::as_ref)
+    }
+
+    pub(super) fn reason(&self) -> Reject {
+        Reject::ALL[self.reason.load(Ordering::Relaxed) as usize]
+    }
+
+    fn declined(&self, reason: Reject) {
+        self.reason.store(reason as u8, Ordering::Relaxed);
+        // Retrying a syntax error on each invocation would saturate the
+        // compiler. Only transient resource pressure gets another chance.
+        if matches!(reason, Reject::QueueFull | Reject::Capacity) {
+            self.calls.store(0, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(super) fn get<'a>(
+        ast: &'a Arc<FunctionAst>,
+        tracker: Option<&Tracker>,
+        probe: &mut Option<Probe<'a>>,
+    ) -> Option<&'a Program> {
+        let site = &ast.quick;
+        if let Some(code) = site.code.get() {
+            return Some(code);
+        }
+        let calls = site.calls.load(Ordering::Acquire);
+        if calls < WARMUP
+            || (calls < RETRY && matches!(site.reason(), Reject::QueueFull | Reject::Capacity))
+        {
+            Self::warmup(ast, tracker, probe);
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn warmup<'a>(
+        ast: &'a Arc<FunctionAst>,
+        tracker: Option<&Tracker>,
+        probe: &mut Option<Probe<'a>>,
+    ) {
+        let site = &ast.quick;
+        let limit = match site.reason() {
+            Reject::Cold => WARMUP,
+            Reject::QueueFull | Reject::Capacity => RETRY,
+            _ => return,
+        };
+        let count = site
+            .calls
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < limit).then(|| n + 1)
+            });
+        if count == Ok(limit - 1) {
+            schedule(ast, tracker);
+        } else if count == Ok(1) && limit == WARMUP && ast.body.len() > 1 && eligible(ast).is_ok() {
+            // One sample for a repeated, non-trivial candidate. Avoid a
+            // clock read on every call just for deciding when to compile.
+            *probe = Some(Probe {
+                site,
+                start: Instant::now(),
+            });
+        }
+    }
+}
+
+pub(super) struct Probe<'a> {
+    site: &'a Site,
+    start: Instant,
+}
+
+impl Drop for Probe<'_> {
+    fn drop(&mut self) {
+        if self.start.elapsed() >= std::time::Duration::from_micros(100) {
+            // Don't overwrite decisions made by a nested or concurrent call.
+            let _ = self.site.calls.compare_exchange(
+                2,
+                WARMUP - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+}
+
+type Reporter = Arc<std::sync::Mutex<profile::CompileProfile>>;
+
+struct Job {
+    ast: Weak<FunctionAst>,
+    report: Option<(Reporter, Instant)>,
+}
+
+impl Job {
+    fn run(self) {
+        let Some(ast) = self.ast.upgrade() else {
+            if let Some((report, _)) = self.report {
+                let mut state = report.lock().unwrap_or_else(|e| e.into_inner());
+                state.expired = state.expired.saturating_add(1);
+            }
+            return;
+        };
+        let started = self.report.as_ref().map(|_| Instant::now());
+        let rejection = match compile(&ast) {
+            Ok(program) => {
+                let _ = ast.quick.code.set(Box::new(program));
+                None
+            }
+            Err(reason) => {
+                ast.quick.declined(reason);
+                Some(reason)
+            }
+        };
+        if let Some((report, submitted)) = self.report
+            && let Some(start) = started
+        {
+            let elapsed = profile::ns(start.elapsed());
+            let mut p = report.lock().unwrap_or_else(|e| e.into_inner());
+            p.compile_ns = p.compile_ns.saturating_add(elapsed);
+            p.queue_wait_ns = p
+                .queue_wait_ns
+                .saturating_add(profile::ns(start.saturating_duration_since(submitted)));
+            if let Some(reason) = rejection {
+                p.reject(reason);
+            } else {
+                p.published = p.published.saturating_add(1);
+            }
+        }
     }
 }
 
 #[cold]
-fn schedule(ast: &Arc<FunctionAst>) {
-    if !eligible(ast) {
+fn schedule(ast: &Arc<FunctionAst>, tracker: Option<&Tracker>) {
+    let reject = |reason| {
+        ast.quick.declined(reason);
+        if let Some(t) = tracker {
+            t.compiler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reject(reason);
+        }
+    };
+    if let Err(reason) = eligible(ast) {
+        reject(reason);
         return;
     }
     // At most one compiler per process, including pages with many workers.
-    // Saturation, cancellation and thread creation failure simply leave the
-    // existing interpreter in charge. Never wait on the document thread.
-    static SENDER: OnceLock<Option<mpsc::SyncSender<Weak<FunctionAst>>>> = OnceLock::new();
-    if let Some(tx) = SENDER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Weak<FunctionAst>>(QUEUE);
+    static SENDER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
+    let Some(tx) = SENDER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Job>(QUEUE);
         std::thread::Builder::new()
             .name("ferrum-js-compile".into())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    if let Some(ast) = job.upgrade()
-                        && let Some(program) = compile(&ast)
-                    {
-                        let _ = ast.quick.code.set(Box::new(program));
-                    }
+                for job in rx {
+                    job.run();
                 }
             })
             .ok()
             .map(|_| tx)
+    }) else {
+        reject(Reject::Unavailable);
+        return;
+    };
+    let report = tracker.map(|t| (t.compiler.clone(), Instant::now()));
+    ast.quick
+        .reason
+        .store(Reject::Pending as u8, Ordering::Relaxed);
+    match tx.try_send(Job {
+        ast: Arc::downgrade(ast),
+        report,
     }) {
-        let _ = tx.try_send(Arc::downgrade(ast));
+        Ok(()) => {
+            if let Some(t) = tracker {
+                let mut p = t.compiler.lock().unwrap_or_else(|e| e.into_inner());
+                p.submitted = p.submitted.saturating_add(1);
+            }
+        }
+        Err(mpsc::TrySendError::Full(_)) => reject(Reject::QueueFull),
+        Err(mpsc::TrySendError::Disconnected(_)) => reject(Reject::Unavailable),
     }
-}
-
-fn eligible(ast: &FunctionAst) -> bool {
-    ast.simple_params
-        && ast.params.len() <= MAX_NAMES
-        && !ast.is_generator
-        && !ast.is_async
-        && ast.constructor.is_none()
-        && matches!(ast.body.last(), Some(JsStmt::Return(Some(_))))
-        && ast.body.len() <= 8
-        && ast.source.as_ref().is_some_and(|s| {
-            !s.may_eval
-                && !s.needs_arguments
-                && !s.needs_target
-                && s.end.saturating_sub(s.start) <= 1024
-        })
 }
 
 #[derive(Debug)]
@@ -97,6 +237,7 @@ pub(super) struct Program {
     ops: Box<[Op]>,
     params: usize,
     locals: usize,
+    constants: Box<[(u8, JsString)]>,
 }
 
 impl Drop for Program {
@@ -108,16 +249,25 @@ impl Drop for Program {
 #[derive(Debug)]
 enum Op {
     Step,
+    Enter(u64),
     Load(u8, u32),
     Store(u8),
+    Set(u8),
+    Read(u8),
+    Update(u8, f64, bool),
     SaveIndex(bool),
     Mark(u32),
+    Pop,
+    Return,
+    ReturnUndefined,
+    Throw,
+    EmptyValue,
     Logical(JsBinOp, usize),
     Object,
     Outer(JsString, u32),
     Callee(Option<u8>, JsString, u32),
     Method(JsString, u32, MemberIc),
-    Call(usize, u32, JsString),
+    Call(usize, u32, JsString, bool),
     This,
     Number(f64),
     Bool(bool),
@@ -133,289 +283,23 @@ enum Op {
     Jump(usize),
 }
 
-struct Builder<'a> {
-    names: Vec<&'a str>,
-    ops: Vec<Op>,
-    strict: bool,
-}
-
-fn compile(ast: &FunctionAst) -> Option<Program> {
-    if !eligible(ast) {
-        return None;
-    }
-    let mut b = Builder {
-        names: Vec::new(),
-        ops: Vec::new(),
-        strict: ast.strict,
-    };
-    for param in &ast.params {
-        let BindingPattern::Ident(name) = &param.pattern else {
-            return None;
-        };
-        b.names.push(name);
-    }
-    // No scope can escape. All supported local declarations are function-
-    // scoped var bindings, initialized to undefined before the first read.
-    let (JsStmt::Return(Some(result)), init) = ast.body.split_last()? else {
-        return None;
-    };
-    for stmt in init {
-        if matches!(
-            stmt,
-            JsStmt::Expr(JsExpr::Assign {
-                op: JsAssignOp::Assign,
-                ..
-            })
-        ) {
-            continue;
-        }
-        let JsStmt::VarDecl {
-            kind: VarKind::Var,
-            decls,
-        } = stmt
-        else {
-            return None;
-        };
-        if decls.len() > MAX_NAMES {
-            return None;
-        }
-        for (pat, _) in decls {
-            let BindingPattern::Ident(name) = pat else {
-                return None;
-            };
-            if b.local(name).is_none() {
-                if b.names.len() == MAX_NAMES {
-                    return None;
-                }
-                b.names.push(name);
-            }
-        }
-    }
-    for stmt in init {
-        b.push(Op::Step)?;
-        if let JsStmt::Expr(JsExpr::Assign {
-            pos, target, value, ..
-        }) = stmt
-        {
-            // Plain assignment statement. Resolve the reference before the
-            // RHS, but convert an indexed key only after evaluating the RHS.
-            if matches!(&**value, JsExpr::Assign { .. }) {
-                return None;
-            }
-            b.push(Op::Step)?;
-            b.push(Op::Mark(*pos))?;
-            match &**target {
-                JsExpr::Ident(name) => {
-                    b.push(Op::Mark(name.pos))?;
-                    b.expr(value, 0)?;
-                    b.push(Op::Store(b.local(name)?))?;
-                }
-                JsExpr::Index {
-                    object,
-                    index,
-                    optional: false,
-                    ..
-                } if !classes::special(target) => {
-                    b.expr(object, 0)?;
-                    b.expr(index, 0)?;
-                    b.expr(value, 0)?;
-                    b.push(Op::SaveIndex(ast.strict))?;
-                }
-                _ => return None,
-            }
-            continue;
-        }
-        let JsStmt::VarDecl { decls, .. } = stmt else {
-            return None;
-        };
-        for (pat, value) in decls {
-            let BindingPattern::Ident(name) = pat else {
-                return None;
-            };
-            if let Some(expr) = value {
-                b.expr(expr, 0)?;
-                b.push(Op::Store(b.local(name)?))?;
-            }
-        }
-    }
-    // The VM's existing single-expression shortcut charges the expression
-    // directly, whereas a statement list first enters its return statement.
-    if !init.is_empty() {
-        b.push(Op::Step)?;
-    }
-    b.expr(result, 0)?;
-    CACHED_OPS
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            let next = n + b.ops.len();
-            (next <= MAX_CACHED_OPS).then_some(next)
-        })
-        .ok()?;
-    Some(Program {
-        ops: b.ops.into_boxed_slice(),
-        params: ast.params.len(),
-        locals: b.names.len(),
-    })
-}
-
-impl Builder<'_> {
-    fn local(&self, key: &str) -> Option<u8> {
-        self.names.iter().position(|s| *s == key).map(|i| i as u8)
-    }
-
-    fn push(&mut self, op: Op) -> Option<()> {
-        if self.ops.len() >= MAX_OPS {
-            return None;
-        }
-        self.ops.push(op);
-        Some(())
-    }
-
-    fn expr(&mut self, e: &JsExpr, depth: usize) -> Option<()> {
-        if depth >= 12 {
-            return None;
-        }
-        let depth = depth + 1;
-        let op = match e {
-            JsExpr::Ident(name) => match self.local(name) {
-                Some(i) => Op::Load(i, name.pos),
-                None => Op::Outer(JsString::from(name.as_str()), name.pos),
-            },
-            JsExpr::This => Op::This,
-            JsExpr::Number(n) => Op::Number(*n),
-            JsExpr::Bool(v) => Op::Bool(*v),
-            JsExpr::Str(v) => Op::Str(v.clone()),
-            JsExpr::Undefined => Op::Undefined,
-            JsExpr::Null => Op::Null,
-            JsExpr::Object(props) if props.is_empty() => Op::Object,
-            // Keep strict tail calls in the ordinary frame-reuse machinery.
-            JsExpr::Call(call) if !self.strict && !call.optional && call.args.len() <= 8 => {
-                self.push(Op::Step)?;
-                let hint = match &call.callee {
-                    JsExpr::Ident(name) if name != "eval" => {
-                        let key = JsString::from(name.as_str());
-                        self.push(Op::Callee(self.local(name), key.clone(), name.pos))?;
-                        key
-                    }
-                    JsExpr::Member(m) if !m.optional && !classes::special(&call.callee) => {
-                        self.expr(&m.object, depth)?;
-                        self.push(Op::Method(
-                            JsString::from(m.prop.as_str()),
-                            m.pos,
-                            MemberIc::new(),
-                        ))?;
-                        JsString::from(format!(".{}", m.prop))
-                    }
-                    _ => return None,
-                };
-                for arg in &call.args {
-                    let ArrayElem::Single(e) = arg else {
-                        return None;
-                    };
-                    self.expr(e, depth)?;
-                }
-                Op::Call(call.args.len(), call.pos, hint)
-            }
-            JsExpr::Member(m) if !m.optional && !classes::special(e) => {
-                self.push(Op::Step)?;
-                self.expr(&m.object, depth)?;
-                Op::Member(JsString::from(m.prop.as_str()), m.pos, MemberIc::new())
-            }
-            JsExpr::Index {
-                object,
-                index,
-                pos,
-                optional: false,
-            } if !classes::special(e) => {
-                self.push(Op::Step)?;
-                self.expr(object, depth)?;
-                self.expr(index, depth)?;
-                Op::Index(*pos)
-            }
-            JsExpr::Unary(JsUnaryOp::Typeof, inner) if matches!(&**inner, JsExpr::Ident(_)) => {
-                let JsExpr::Ident(name) = &**inner else {
-                    return None;
-                };
-                Op::TypeOf(self.local(name)?)
-            }
-            JsExpr::Unary(op, inner) if !matches!(&**inner, JsExpr::Unary(..)) => {
-                self.push(Op::Step)?;
-                self.expr(inner, depth)?;
-                Op::Unary(*op)
-            }
-            JsExpr::Binary(op @ (JsBinOp::And | JsBinOp::Or | JsBinOp::Nullish), l, r)
-                if !self.strict
-                    && !matches!(&**l, JsExpr::Binary(..))
-                    && !matches!(&**r, JsExpr::Binary(next, ..) if op == next) =>
-            {
-                self.push(Op::Step)?;
-                self.expr(l, depth)?;
-                let branch = self.ops.len();
-                self.push(Op::Logical(*op, 0))?;
-                self.push(Op::Step)?;
-                self.expr(r, depth)?;
-                self.ops[branch] = Op::Logical(*op, self.ops.len());
-                return Some(());
-            }
-            JsExpr::Binary(op, l, r)
-                if !matches!(
-                    op,
-                    JsBinOp::And | JsBinOp::Or | JsBinOp::Nullish | JsBinOp::Pow
-                ) =>
-            {
-                self.push(Op::Step)?;
-                self.binary_left(l, depth)?;
-                self.expr(r, depth)?;
-                Op::Binary(*op)
-            }
-            JsExpr::Ternary(cond, yes, no) => {
-                self.push(Op::Step)?;
-                self.expr(cond, depth)?;
-                let test = self.ops.len();
-                self.push(Op::Branch(0))?;
-                self.expr(yes, depth)?;
-                let jump = self.ops.len();
-                self.push(Op::Jump(0))?;
-                self.ops[test] = Op::Branch(self.ops.len());
-                self.expr(no, depth)?;
-                self.ops[jump] = Op::Jump(self.ops.len());
-                return Some(());
-            }
-            _ => return None,
-        };
-        self.push(op)
-    }
-
-    // Match eval_binary_chain's budget checks along a left spine. The
-    // accumulator is evaluated before each right operand is charged.
-    fn binary_left(&mut self, left: &JsExpr, depth: usize) -> Option<()> {
-        if !matches!(left, JsExpr::Binary(..)) {
-            return self.expr(left, depth);
-        }
-        self.spine(left, depth)?;
-        self.push(Op::Step)
-    }
-
-    fn spine(&mut self, e: &JsExpr, depth: usize) -> Option<()> {
-        if depth >= 12 {
-            return None;
-        }
-        let JsExpr::Binary(op, l, r) = e else {
-            return self.expr(e, depth);
-        };
-        if matches!(
-            op,
-            JsBinOp::And | JsBinOp::Or | JsBinOp::Nullish | JsBinOp::Pow
-        ) {
-            return None;
-        }
-        self.spine(l, depth + 1)?;
-        self.push(Op::Step)?;
-        self.expr(r, depth + 1)?;
-        self.push(Op::Binary(*op))
-    }
-}
-
 impl Program {
+    fn writable(&self, rt: &mut JsRuntime, slot: u8, tdz: u64) -> Result<(), JsVal> {
+        Self::initialized(rt, slot, tdz)?;
+        if let Some((_, name)) = self.constants.iter().find(|(id, _)| *id == slot) {
+            return Err(rt.throw_str(format!("TypeError: Assignment to constant '{name}'")));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn initialized(rt: &mut JsRuntime, slot: u8, tdz: u64) -> Result<(), JsVal> {
+        if tdz & (1u64 << slot) != 0 {
+            return Err(rt.throw_str("ReferenceError: binding is not initialized"));
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     pub(super) fn run(
         &self,
@@ -423,6 +307,8 @@ impl Program {
         closure: EnvId,
         this: &JsVal,
         args: &[JsVal],
+        tiny: bool,
+        next: &mut Option<calls::Call>,
     ) -> Result<JsVal, JsVal> {
         // Match the normal call's GC boundary. Getters and coercions can
         // reenter the VM, so each invocation owns its scratch storage.
@@ -432,7 +318,7 @@ impl Program {
             .unwrap_or_else(|| Vec::with_capacity(self.locals + 4));
         frame.extend_from_slice(&args[..args.len().min(self.params)]);
         frame.resize(self.locals, JsVal::Undefined);
-        let result = self.execute(rt, closure, this, &mut frame);
+        let result = self.execute(rt, closure, this, &mut frame, tiny, next);
         rt.recycle_args(frame);
         result
     }
@@ -443,8 +329,13 @@ impl Program {
         closure: EnvId,
         this: &JsVal,
         frame: &mut Vec<JsVal>,
+        tiny: bool,
+        next: &mut Option<calls::Call>,
     ) -> Result<JsVal, JsVal> {
-        let mut pc = 0;
+        // Tiny bodies skip the leading statement charge in the AST tier.
+        debug_assert!(!tiny || matches!(self.ops.first(), Some(Op::Step)));
+        let mut pc = usize::from(tiny);
+        let mut tdz = 0u64;
         while let Some(op) = self.ops.get(pc) {
             pc += 1;
             let value = match op {
@@ -452,7 +343,36 @@ impl Program {
                     rt.check_budget()?;
                     continue;
                 }
+                Op::ReturnUndefined => return Ok(JsVal::Undefined),
+                Op::Return => return Ok(frame.pop().unwrap()),
+                Op::Throw => return Err(frame.pop().unwrap()),
+                Op::EmptyValue => JsVal::Undefined,
+                Op::Enter(mask) => {
+                    tdz |= mask;
+                    continue;
+                }
+                Op::Pop => {
+                    frame.pop();
+                    continue;
+                }
+                Op::Set(i) => {
+                    self.writable(rt, *i, tdz)?;
+                    frame[*i as usize] = frame.last().unwrap().clone();
+                    continue;
+                }
+                Op::Read(i) => {
+                    Self::initialized(rt, *i, tdz)?;
+                    frame[*i as usize].clone()
+                }
+                Op::Update(i, delta, prefix) => {
+                    Self::initialized(rt, *i, tdz)?;
+                    let (prev, value) = rt.increment(&frame[*i as usize], *delta)?;
+                    self.writable(rt, *i, tdz)?;
+                    frame[*i as usize] = value.clone();
+                    if *prefix { value } else { prev }
+                }
                 Op::Store(i) => {
+                    tdz &= !(1u64 << *i);
                     frame[*i as usize] = frame.pop().unwrap();
                     continue;
                 }
@@ -465,8 +385,8 @@ impl Program {
                     let key = frame.pop().unwrap();
                     let obj = frame.pop().unwrap();
                     let key = rt.reference_key(&obj, key, true)?;
-                    rt.write_property(&obj, &key, rhs, true, *strict)?;
-                    continue;
+                    rt.write_property(&obj, &key, rhs.clone(), true, *strict)?;
+                    rhs
                 }
                 Op::Logical(op, end) => {
                     let left = frame.last().unwrap();
@@ -496,7 +416,10 @@ impl Program {
                     rt.set_frame_pos(*pos);
                     frame.push(JsVal::Undefined);
                     match slot {
-                        Some(i) => frame[*i as usize].clone(),
+                        Some(i) => {
+                            Self::initialized(rt, *i, tdz)?;
+                            frame[*i as usize].clone()
+                        }
                         None => rt.lookup_ident(closure, name)?,
                     }
                 }
@@ -512,7 +435,7 @@ impl Program {
                     }
                     rt.get_member_ic(obj, name, ic)?
                 }
-                Op::Call(count, pos, hint) => {
+                Op::Call(count, pos, hint, tail) => {
                     let start = frame.len() - count;
                     let JsVal::Object(id) = frame[start - 1] else {
                         rt.set_frame_pos(*pos);
@@ -523,6 +446,17 @@ impl Program {
                         return Err(rt.throw_str(format!("TypeError: {hint} is not a function")));
                     }
                     let receiver = std::mem::replace(&mut frame[start - 2], JsVal::Undefined);
+                    if *tail {
+                        rt.set_frame_pos(*pos);
+                        let mut args = rt.free_args.pop().unwrap_or_default();
+                        args.extend(frame.drain(start..));
+                        *next = Some(calls::Call {
+                            function: id,
+                            receiver,
+                            args,
+                        });
+                        return Ok(JsVal::Undefined);
+                    }
                     let result = rt.invoke_simple(id, receiver, &frame[start..], *pos)?;
                     frame.truncate(start - 2);
                     result
@@ -557,13 +491,17 @@ impl Program {
                     match op {
                         Op::Load(i, pos) => {
                             rt.set_frame_pos(*pos);
+                            Self::initialized(rt, *i, tdz)?;
                             frame[*i as usize].clone()
                         }
                         Op::Outer(name, pos) => {
                             rt.set_frame_pos(*pos);
                             rt.lookup_ident(closure, name)?
                         }
-                        Op::TypeOf(i) => JsVal::str(frame[*i as usize].typeof_str(&rt.heap)),
+                        Op::TypeOf(i) => {
+                            Self::initialized(rt, *i, tdz)?;
+                            JsVal::str(frame[*i as usize].typeof_str(&rt.heap))
+                        }
                         Op::This => rt.resolve_this(this)?,
                         Op::Number(n) => JsVal::Number(*n),
                         Op::Bool(b) => JsVal::Bool(*b),
@@ -577,7 +515,7 @@ impl Program {
             };
             frame.push(value);
         }
-        debug_assert_eq!(frame.len(), self.locals + 1);
-        Ok(frame.pop().unwrap())
+        debug_assert_eq!(frame.len(), self.locals);
+        Ok(JsVal::Undefined)
     }
 }

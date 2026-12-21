@@ -117,16 +117,14 @@ fn unsupported_scopes_and_syntax_remain_interpreted() {
         "function subject(a){return ()=>a}",
         "function subject(a){return typeof unknownName}",
         "function subject(a){return a?.name}",
-        "function subject(a){'use strict';return subject(a)}",
         "async function subject(a){return a}",
         "function* subject(a){return a}",
-        "function subject(a){let b=0;return a+b}",
         "function subject(a,b){return a(...b)}",
-        "function subject(a,b){return a**b}",
+        "function subject(a,b){return a**b**a}",
     ] {
         let mut rt = runtime();
         rt.eval_script(source).unwrap();
-        assert!(compile(&definition(&mut rt)).is_none(), "{source}");
+        assert!(compile(&definition(&mut rt)).is_err(), "{source}");
     }
 }
 
@@ -238,4 +236,213 @@ fn large_free_list_reuses_recent_bindings_with_a_bounded_capacity() {
     assert!(rt.envs[next.0].bindings.capacity() > 0);
     rt.release_temp_env(next);
     rt.call_depth = 0;
+}
+
+#[test]
+fn block_control_tdz_and_assignment_effects_match() {
+    for (decl, script, expected) in [
+        (
+            "function subject(a,b){ if(a){const b = 8; if(a===1)return b; else return a+b} return b }",
+            "[subject(1,4),subject(0,7),subject(2,9)].join()",
+            "8,7,10",
+        ),
+        (
+            "function subject(flag){if(flag){var x=3;return x}return x}",
+            "[subject(true),typeof subject(false)].join()",
+            "3,undefined",
+        ),
+        (
+            "function subject(a){if(a){let y; y ??= 9;return y} else if (a===0) return; }",
+            "[subject(true),typeof subject(0),typeof subject(false)].join()",
+            "9,undefined,undefined",
+        ),
+        (
+            "function subject(x){if (x) {let x=x+1;return x}return x}",
+            "try{subject(1)}catch(e){e.name}",
+            "ReferenceError",
+        ),
+        (
+            "function subject(x){if(x){return typeof x; const x=1;}}",
+            "try{subject(1)}catch(e){e.name}",
+            "ReferenceError",
+        ),
+        (
+            "function subject(f){x=f(); let x;}",
+            "let n=0; try{subject(()=>n++)}catch(e){e.name+':'+n}",
+            "ReferenceError:1",
+        ),
+        (
+            "function subject(f){const n=4;n+=f();return n}",
+            "var hits=[];try{subject(()=>{hits.push(2);return 3})}catch(e){hits.push(e.name)}hits.join()",
+            "2,TypeError",
+        ),
+        (
+            "function subject(a,b){ let v=a; v+=b; v*=2; v%=9; return v++ + ++v; }",
+            "subject(1,2)",
+            "14",
+        ),
+        (
+            "function subject(a,b){let n=(a&&b) || a || 9; return !!n ? (n+=1,n) : 8}",
+            "[subject(3,0),subject(0,3),subject(2,7)].join()",
+            "4,10,8",
+        ),
+        (
+            "function subject(a,f){let x=a;x &&= f();x ||= 3; x ??= f();return x}",
+            "let n=0; function hit(){n++;return 5} [subject(false,hit),subject(true,hit),n].join()",
+            "3,5,1",
+        ),
+        (
+            "function subject(a){let x=1; if(a===1){let x=2; x++;}else{let x=4;x+=2;} return x;}",
+            "subject(1)+subject(0)",
+            "2",
+        ),
+        (
+            "function subject(f){if(f())throw 99;return 1}",
+            "var n=0;try{subject(()=>++n)}catch(e){e+n}",
+            "100",
+        ),
+        (
+            "function subject(f){f();}",
+            "let n=0;[typeof subject(()=>++n),n].join()",
+            "undefined,1",
+        ),
+        (
+            "function subject(a){return a.target === 'arguments' ? 'eval' : a.target}",
+            "subject({target:'arguments'})",
+            "eval",
+        ),
+        (
+            "function subject(a){let x=a; {const y=4;x=y} return x + a}",
+            "subject(2)",
+            "6",
+        ),
+        (
+            "function subject(a){return a>1 && a<4 && a!==3 ? 1 : 2}",
+            "[subject(2),subject(3),subject(7)].join()",
+            "1,2,2",
+        ),
+        (
+            "function subject(a,b,c){return a || (b || c)}",
+            "[subject(1,4,6),subject(0,0,5)].join()",
+            "1,5",
+        ),
+        (
+            "function subject(a){return !(!a) && !!(typeof a)}",
+            "subject(3)",
+            "true",
+        ),
+        (
+            "function subject(a) {'use strict'; return a ? add(a,1) : (a||add(2,3))} function add(a,b){return a+b}",
+            "[subject(2),subject(0)].join()",
+            "3,5",
+        ),
+        (
+            "function subject(x) {'use strict'; let t=x.t(5); return (t, x.t(t))}",
+            "subject({base:1, t(x){return this.base+x}})",
+            "7",
+        ),
+        (
+            "const o={add(n){let base=this.base; return n+base}}; var subject=o.add",
+            "subject.call({base:5},6)",
+            "11",
+        ),
+        (
+            "class A { calc(n){if(n) return n+this.n;return 0} } var subject=A.prototype.calc",
+            "subject.call({n:5},8)",
+            "13",
+        ),
+        (
+            "function subject(x,k){return x[k]=5}",
+            "var o={}; [subject(o,'v'),o.v].join()",
+            "5,5",
+        ),
+    ] {
+        let baseline = execute(decl, script, false);
+        assert_eq!(baseline.0, expected, "{decl}");
+        assert_eq!(execute(decl, script, true), baseline, "{decl}");
+    }
+}
+
+#[test]
+fn strict_tail_calls_preserve_receiver_and_constant_native_depth() {
+    let mut rt = runtime();
+    rt.eval_script(
+        r#"
+        "use strict";
+        const entry={count:20000, go(n){if(n===0) return this.count;return this.go(n-1)}};
+        var subject=entry.go;
+    "#,
+    )
+    .unwrap();
+    let ast = definition(&mut rt);
+    let program = compile(&ast).unwrap();
+    assert!(
+        program
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::Call(_, _, _, true)))
+    );
+    ast.quick.code.set(Box::new(program)).unwrap();
+    let result = rt.eval_script("entry.go(20000)").unwrap();
+    assert_eq!(rt.val_to_string(&result), "20000");
+    assert_eq!(rt.call_depth, 0);
+    assert!(rt.active_calls.is_empty());
+}
+
+#[test]
+fn syntax_rejections_are_distinct_from_temporary_failures() {
+    let mut rt = runtime();
+    rt.eval_script("function subject(n){while(n>1)n--;return n}")
+        .unwrap();
+    let ast = definition(&mut rt);
+    assert_eq!(compile(&ast).unwrap_err(), Reject::Loop);
+    ast.quick.calls.store(WARMUP, Ordering::Relaxed);
+    ast.quick.declined(Reject::Loop);
+    assert!(Site::get(&ast, None, &mut None).is_none());
+    assert_eq!(ast.quick.calls.load(Ordering::Relaxed), WARMUP);
+    for reason in [Reject::QueueFull, Reject::Capacity] {
+        ast.quick.declined(reason);
+        for _ in 1..RETRY {
+            assert!(Site::get(&ast, None, &mut None).is_none());
+        }
+        assert_eq!(ast.quick.calls.load(Ordering::Relaxed), RETRY - 1);
+        assert_eq!(ast.quick.reason(), reason);
+    }
+}
+
+#[test]
+fn profile_resets_and_separates_native_and_compiled_calls() {
+    let mut rt = runtime();
+    rt.eval_script("function subject(a){let b=Math.abs(a);return b>0?b:0}")
+        .unwrap();
+    let ast = definition(&mut rt);
+    ast.quick.calls.store(WARMUP, Ordering::Relaxed);
+    rt.eval_script("subject(1)").unwrap();
+    assert_eq!(
+        rt.take_function_profile(),
+        profile::FunctionProfile::default()
+    );
+    rt.set_function_profiling(true);
+    rt.eval_script("subject(-2)").unwrap();
+    ast.quick
+        .code
+        .set(Box::new(compile(&ast).unwrap()))
+        .unwrap();
+    rt.eval_script("subject(-3)").unwrap();
+    let p = rt.take_function_profile();
+    assert_eq!(p.functions, 1);
+    assert_eq!(p.interpreter.calls, 1);
+    assert_eq!(p.bytecode.calls, 1);
+    assert_eq!(p.builtin.calls, 2);
+    assert_eq!(p.fallback[Reject::Cold as usize].calls, 1);
+    assert_eq!(
+        rt.take_function_profile(),
+        profile::FunctionProfile::default()
+    );
+    rt.set_function_profiling(false);
+    rt.eval_script("subject(-5)").unwrap();
+    assert_eq!(
+        rt.take_function_profile(),
+        profile::FunctionProfile::default()
+    );
 }
