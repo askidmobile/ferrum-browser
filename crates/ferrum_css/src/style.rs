@@ -1498,7 +1498,9 @@ pub fn compute_styles_from_root<'a>(
 ) -> HashMap<NodeId, ComputedStyle> {
     let sheets: Vec<_> = std::iter::once(ua_stylesheet()).chain(author_sheets).collect();
     let index = RuleIndex::build(&sheets, viewport);
-    cascade(doc, doc_root, &sheets, &index, viewport, interaction, None, &HashMap::new())
+    parallel::Pass {
+        doc, sheets: &sheets, index: &index, viewport, interaction, sizes: &HashMap::new(),
+    }.run(doc_root, None, parallel::lanes())
 }
 
 /// Computes `ComputedStyle` on demand for a single connected element along its
@@ -1846,22 +1848,6 @@ fn compute_element_style_with_index(
         parent_style = style;
     }
     Some(parent_style)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cascade(
-    doc: &Document,
-    doc_root: NodeId,
-    sheets: &[&Stylesheet],
-    rule_index: &RuleIndex,
-    viewport: MediaViewport,
-    interaction: &InteractionState,
-    cache: Option<&mut reuse::Elements>,
-    sizes: &crate::container::Sizes,
-) -> HashMap<NodeId, ComputedStyle> {
-    parallel::Pass {
-        doc, sheets, index: rule_index, viewport, interaction, sizes,
-    }.run(doc_root, cache, parallel::lanes())
 }
 
 fn is_mathml_element(doc: &Document, node: NodeId) -> bool {

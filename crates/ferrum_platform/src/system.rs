@@ -1,9 +1,12 @@
-//! System hardware capability queries (physical RAM and volume free space).
+//! System resource queries (CPU load, physical RAM and volume free space).
 //!
 //! Used by subsystems such as the adaptive HTTP cache to size memory and disk
 //! budgets safely for the host machine without external dependencies.
 
 use std::path::{Path, PathBuf};
+
+mod pressure;
+pub use pressure::cpu_saturated;
 
 /// Host physical RAM totals reported by the operating system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

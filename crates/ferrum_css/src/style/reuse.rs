@@ -1,7 +1,7 @@
 //! Retain the unanimated cascade, separately from the sampled styles seen
 //! by script and layout. No global keys or pointers into a previous document.
 use super::{
-    RuleIndex, adjust_box, cascade, compute_element_style_with_index, compute_node, flat_parent,
+    RuleIndex, adjust_box, compute_element_style_with_index, compute_node, flat_parent, parallel,
     filter::{Filter, MAX_RELATIONAL, Relation, RelationBits},
     ua_stylesheet,
 };
@@ -319,9 +319,16 @@ pub struct StyleCache {
     nodes: Elements,
     sizes: crate::container::Sizes,
     dirty_containers: HashSet<NodeId>,
+    cpu_busy: Option<fn() -> bool>,
 }
 
 impl StyleCache {
+    /// The embedder can opt out of starting extra threads for a pass.
+    /// The probe only runs on the owner of the cache.
+    pub fn set_cpu_pressure_probe(&mut self, probe: fn() -> bool) {
+        self.cpu_busy = Some(probe);
+    }
+
     /// Store container content sizes and record ONLY containers whose `(w, h)`
     /// actually changed (added, removed, or resized) so the next cascade
     /// invalidates only their descendant subtrees instead of wiping the whole cache.
@@ -452,34 +459,20 @@ impl StyleCache {
             self.nodes = Elements::default();
             self.dirty_containers.clear();
         }
+        let pass = parallel::Pass {
+            doc, sheets: &sheets, index: &self.index, viewport, interaction, sizes: &self.sizes,
+        };
+        let lanes = parallel::available_lanes(doc, self.cpu_busy);
         if self.index.relational.len() > MAX_RELATIONAL {
             self.nodes = Elements::default();
             self.dirty_containers.clear();
-            return cascade(
-                doc,
-                doc.root(),
-                &sheets,
-                &self.index,
-                viewport,
-                interaction,
-                None,
-                &self.sizes,
-            );
+            return pass.run(doc.root(), None, lanes);
         }
         // On cold start, cascade first so `display: none` subtrees (such as a
         // 130K-option `<datalist>`) are never materialized into `Elements`.
         if self.nodes.entries.is_empty() {
             self.dirty_containers.clear();
-            let styles = cascade(
-                doc,
-                doc.root(),
-                &sheets,
-                &self.index,
-                viewport,
-                interaction,
-                None,
-                &self.sizes,
-            );
+            let styles = pass.run(doc.root(), None, lanes);
             if !self.nodes.populate(
                 doc,
                 interaction,
@@ -507,16 +500,7 @@ impl StyleCache {
             self.nodes = Elements::default();
             None
         };
-        cascade(
-            doc,
-            doc.root(),
-            &sheets,
-            &self.index,
-            viewport,
-            interaction,
-            cache,
-            &self.sizes,
-        )
+        pass.run(doc.root(), cache, lanes)
     }
 
     /// Fast O(|changed_path|) localized style recomputation when ONLY

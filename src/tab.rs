@@ -1333,6 +1333,9 @@ impl Tab {
         id: u32, initial_url: Url, mut http: HttpClient, storage: &BrowserStorage,
         viewport_w: f32, viewport_h: f32,
     ) -> Self {
+        // Take a baseline before navigation so the first expensive style pass
+        // can already see contention with other applications.
+        ferrum_platform::system::cpu_saturated();
         http.cache_tab = Some(id);
         let (tx, rx) = mpsc::channel();
         let dark_mode = storage.settings.dark_mode;
@@ -3917,6 +3920,7 @@ impl Tab {
 
         let mut rt = JsRuntime::new_document(doc, final_url.clone(), self.http.clone(),
             self.cross_origin_isolated && self.frames.context.is_none());
+        rt.view.cascade.set_cpu_pressure_probe(ferrum_platform::system::cpu_saturated);
         rt.popup_sandbox = self.popup_sandbox;
         if !self.host_named_windows.is_empty() {
             rt.set_host_named_windows(&self.host_named_windows);
