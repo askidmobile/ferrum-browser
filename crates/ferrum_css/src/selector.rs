@@ -126,6 +126,38 @@ pub fn parse_selector_list(input: &str) -> Result<Vec<ComplexSelector>, String> 
     parse_list(input, 0)
 }
 
+/// Each selector in a scope limit is relative to its root unless it already
+/// names the root. Inspect parsed pseudos so a quoted ":scope" is just data.
+pub(crate) fn parse_scope_limits(input: &str) -> Option<Vec<ComplexSelector>> {
+    fn anchored(selector: &ComplexSelector) -> bool {
+        selector.parts.iter().any(|part| part.pseudos.iter().any(|pseudo| match pseudo {
+            PseudoClass::Scope => true,
+            PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list)
+            | PseudoClass::Host(list) | PseudoClass::HostContext(list)
+            | PseudoClass::Slotted(list) => list.iter().any(anchored),
+            PseudoClass::Has(list) => list.iter().any(|r| anchored(&r.selector)),
+            _ => false,
+        }))
+    }
+    let mut limits = Vec::new();
+    for raw in crate::values::split_top_level_char(input, b',') {
+        let mut selector = if raw.starts_with(['>', '+', '~']) {
+            parse_complex_selector(&format!(":scope {raw}"), 0).ok()?
+        } else {
+            parse_complex_selector(raw, 0).ok()?
+        };
+        if !anchored(&selector) {
+            selector.parts.insert(0, CompoundSelector {
+                pseudos: vec![PseudoClass::Scope],
+                ..CompoundSelector::default()
+            });
+            selector.combinators.insert(0, Combinator::Descendant);
+        }
+        limits.push(selector);
+    }
+    Some(limits)
+}
+
 fn is_supported_complex_selector(sel: &ComplexSelector) -> bool {
     sel.parts.iter().all(|part| {
         part.pseudos.iter().all(|ps| match ps {
@@ -730,6 +762,62 @@ pub(crate) fn matches_scoped(
     host: Option<NodeId>, subject: Option<NodeId>
 ) -> bool {
     matches_step(doc, node, sel, sel.parts.len() - 1, state, Scope{host,subject,query:None})
+}
+
+/// A limit excludes its subtree only from the scope instance rooted at
+/// the element against which that limit matched (CSS Cascade 6).
+pub(crate) fn matches_limited_scope(
+    doc: &Document, node: NodeId, selector: &ComplexSelector, state: &InteractionState,
+    host: Option<NodeId>, subject: Option<NodeId>, sheet: &crate::Stylesheet, mut id: usize,
+) -> bool {
+    // At the innermost level the selector targets the original element.
+    // At each enclosing level it targets an eligible inner scope root.
+    // Only nested limits require storing candidates.
+    let mut selectors = std::slice::from_ref(selector);
+    let mut inner = Vec::new();
+    loop {
+        let rule = &sheet.scope_limits[id];
+        let includes = |root| {
+            let scope = Scope { host, subject: None, query: Some(root) };
+            let matches = |target, projected| selectors.iter().any(|s| {
+                matches_step(doc, target, s, s.parts.len() - 1, state, Scope { subject: projected, ..scope })
+            });
+            let selected = if inner.is_empty() {
+                matches(node, subject)
+            } else {
+                inner.iter().any(|&target| matches(target, None))
+            };
+            if !selected {
+                return false;
+            }
+            let mut current = node;
+            while current != root {
+                if rule.stops.iter().any(|s| matches_step(doc, current, s, s.parts.len() - 1, state, scope)) {
+                    return false;
+                }
+                let Some(parent) = doc.nodes[current.0].parent else { break; };
+                current = parent;
+            }
+            true
+        };
+        if rule.roots.is_empty() {
+            return includes(doc.document_element().unwrap_or(node));
+        }
+        let mut ancestors = std::iter::successors(Some(node), |n| doc.nodes[n.0].parent);
+        let Some(outer) = rule.outer else {
+            return ancestors.any(|root| {
+                rule.roots.iter().any(|s| matches_scoped(doc, root, s, state, host, None))
+                    && includes(root)
+            });
+        };
+        let candidates: Vec<_> = ancestors.filter(|&root| includes(root)).collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        inner = candidates;
+        selectors = &rule.roots;
+        id = outer;
+    }
 }
 impl CompoundSelector {
     pub(crate) fn selects_host(&self) -> bool {

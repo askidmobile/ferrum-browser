@@ -22,6 +22,103 @@ fn eval_str(rt: &mut JsRuntime, script: &str) -> String {
 }
 
 #[test]
+fn css_color_supports_matches_computed_styles_and_keeps_valid_fallbacks() {
+    let mut rt = make_rt(
+        r#"<!doctype html>
+        <style>
+          body { color: rgb(1,2,3); --hue:120; }
+          #mix { color:red; color:color-mix(in srgb,red,blue); }
+          #bad { color:blue; color:oklch(.5 .2 bogus); }
+          @supports (color:oklch(0.5 0.2 120)) {
+            #lch { color:oklch(50% .2 var(--hue)); }
+          }
+          @supports not (color:color-mix(in xyz,red,blue)) {
+            #fallback { color:lime; }
+          }
+        </style>
+        <body><div id="mix"></div><div id="lch"></div><div id="bad"></div><div id="fallback"></div>"#,
+    );
+    let result = eval_str(&mut rt, r#"
+        const computed = id => getComputedStyle(document.getElementById(id)).color;
+        const style = document.createElement('div').style;
+        style.color = 'red';
+        style.color = 'color-mix(in srgb, blue 0%, white 0%)';
+        [
+          CSS.supports('color','color-mix(in srgb,red,blue)'),
+          CSS.supports('(color: oklch(0.5 0.2 120))'),
+          CSS.supports('color','oklch(.5 .2 120px)'),
+          CSS.supports('background-color','color-mix(in xyz,red,blue)'),
+          CSS.supports('border-color','color-mix(in srgb,red,blue) #333'),
+          computed('mix'), computed('lch'), computed('bad'), computed('fallback'), style.color
+        ].join('|')
+    "#);
+    assert_eq!(result, "true|true|false|false|true|rgb(128, 0, 128)|rgb(87, 112, 0)|rgb(0, 0, 255)|rgb(0, 255, 0)|red");
+}
+
+#[test]
+fn text_wrap_balance_validates_modes_and_persists_across_inheritance() {
+    let mut rt = make_rt(r#"<!doctype html>
+        <style>body { text-wrap: balance } #off { text-wrap-mode:nowrap }
+        #plain { text-wrap: wrap } #balanced { text-wrap:unknown }</style>
+        <body><div id="balanced"></div><div id="off"></div><div id="plain"></div>"#);
+    let result = eval_str(&mut rt, r#"
+        const wrap = id => getComputedStyle(document.getElementById(id));
+        [
+          CSS.supports('text-wrap','balance'), CSS.supports('text-wrap','unknown'),
+          CSS.supports('text-wrap-mode','balance'), CSS.supports('text-wrap','wrap nowrap'),
+          wrap('balanced').textWrap,wrap('off').textWrapMode,
+          wrap('off').textWrapStyle,wrap('plain').textWrapStyle
+        ].join('|')
+    "#);
+    assert_eq!(result, "true|false|false|false|balance|nowrap|balance|auto");
+}
+
+#[test]
+fn text_wrap_cssom_setter_replaces_both_longhands_and_tracks_priority() {
+    let mut rt = make_rt("<!doctype html><body><div id='box'></div></body>");
+    let result = eval_str(&mut rt, r#"
+        const box = document.getElementById('box'), s = box.style;
+        s.cssText = 'text-wrap:balance;text-wrap-style:auto';
+        const result = [getComputedStyle(box).textWrapStyle];
+        s.textWrap = 'balance';
+        result.push(s.textWrapMode, s.textWrapStyle, s.length, s.cssText,
+                    getComputedStyle(box).textWrapStyle);
+        s.setProperty('text-wrap', 'balance nowrap', 'important');
+        result.push(s.textWrap, s.getPropertyPriority('text-wrap-mode'),
+                    s.getPropertyPriority('text-wrap-style'));
+        s.textWrapMode = 'wrap';
+        result.push(s.textWrap, s.getPropertyPriority('text-wrap-style'));
+        s.removeProperty('text-wrap');
+        result.push(s.length);
+        s.cssText = 'text-wrap:wrap;white-space:nowrap';
+        s.textWrap = 'balance';
+        result.push(getComputedStyle(box).textWrap);
+        result.join('|')
+    "#);
+    assert_eq!(result, "auto|wrap|balance|2|text-wrap: balance;|balance|nowrap balance|important|important||important|0|balance");
+}
+
+#[test]
+fn subgrid_computed_templates_follow_the_parent_after_resize() {
+    let mut rt = make_rt(r#"<!doctype html><style>
+      #parent { display:grid; width:300px; grid-template-columns:80px 1fr; }
+      #sub { display:grid; grid-column:1 / 3; grid-template-columns:subgrid; }
+      #sub > div {height:20px}
+    </style>
+    <body><div id="parent"><div id="sub"><div id="left"></div><div id="right"></div></div></div>"#);
+    let result = eval_str(&mut rt, r#"
+        const byId = id => document.getElementById(id);
+        const widths = () => [byId('left').offsetWidth, byId('right').offsetWidth].join('/');
+        const results = [CSS.supports('grid-template-columns','subgrid'),
+           getComputedStyle(byId('sub')).gridTemplateColumns, widths()];
+        byId('parent').style.width = '360px';
+        results.push(widths());
+        results.join('|')
+    "#);
+    assert_eq!(result, "true|subgrid|80/220|80/280");
+}
+
+#[test]
 fn cssom_shorthand_expansion_serialization_priority_and_removal() {
     let mut rt = make_rt("<!doctype html><body><div id='box'></div></body>");
     let res = eval_str(

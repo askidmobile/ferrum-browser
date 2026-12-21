@@ -12249,33 +12249,7 @@ impl Tab {
     }
 
     fn compute_stylesheets_use_hover(stylesheets: &[(usize, Rc<Stylesheet>)]) -> bool {
-        fn pseudo_uses_hover(ps: &ferrum_css::selector::PseudoClass) -> bool {
-            use ferrum_css::selector::PseudoClass;
-            match ps {
-                PseudoClass::Hover => true,
-                PseudoClass::Not(list)
-                | PseudoClass::Is(list)
-                | PseudoClass::Where(list)
-                | PseudoClass::Host(list)
-                | PseudoClass::HostContext(list)
-                | PseudoClass::Slotted(list) => list.iter().any(complex_uses_hover),
-                PseudoClass::Has(rel) => rel.iter().any(|r| complex_uses_hover(&r.selector)),
-                _ => false,
-            }
-        }
-        fn complex_uses_hover(sel: &ferrum_css::selector::ComplexSelector) -> bool {
-            sel.parts
-                .iter()
-                .any(|p| p.pseudos.iter().any(pseudo_uses_hover))
-        }
-        for (_, sheet) in stylesheets {
-            for r in &sheet.rules {
-                if r.selectors.iter().any(complex_uses_hover) {
-                    return true;
-                }
-            }
-        }
-        false
+        stylesheets.iter().any(|(_, sheet)| sheet.uses_hover())
     }
 }
 
@@ -13276,6 +13250,37 @@ mod scroll_blit_tests {
         ref_tab.bump_paint_epoch();
         ref_tab.paint(&mut ref_p, &mut fonts, vp, false);
         assert_eq!(fast_p.pixels, ref_p.pixels, "localized hover repaint must pixel-match full paint");
+    }
+
+    #[test]
+    fn limited_scope_root_hover_updates_layout_on_pointer_entry_and_exit() {
+        let html = r#"<!doctype html><style>
+            body { margin:0 }
+            .area { width:160px; height:80px }
+            #item, #excluded { width:11px; height:10px }
+            @scope (.area:hover) to (.limit) { #item, #excluded { width:51px } }
+        </style><section class=area><div id=item></div>
+            <div class=limit><div id=excluded></div></div>
+        </section>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://example.test/scope-hover").unwrap();
+        let mut fonts = FontSystem::new();
+        let mut tab = Tab::empty(12, url.clone(), HttpClient::new(), &storage, 320., 160.);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        tab.ensure_layout(&mut fonts);
+        let item = tab.doc().unwrap().get_element_by_id("item").unwrap();
+        let excluded = tab.doc().unwrap().get_element_by_id("excluded").unwrap();
+        let vp = Rect { x: 0., y: 0., width: 320., height: 160. };
+        assert!(tab.stylesheets_use_hover());
+        assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&item].width, 11.);
+        // Point at the section itself, so neither tested descendant is hovered.
+        for (x, width) in [(100., 51.), (250., 11.)] {
+            tab.handle_mouse_move(vp, x, 50., Modifiers::default(), &mut fonts);
+            tab.ensure_layout(&mut fonts);
+            let boxes = &tab.layout.as_ref().unwrap().node_bounds;
+            assert_eq!(boxes[&item].width, width);
+            assert_eq!(boxes[&excluded].width, 11.);
+        }
     }
 
     #[test]

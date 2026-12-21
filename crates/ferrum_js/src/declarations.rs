@@ -116,6 +116,9 @@ const RESOLVED: &[&str] = &[
     "vertical-align",
     "text-overflow",
     "text-transform",
+    "text-wrap",
+    "text-wrap-mode",
+    "text-wrap-style",
     "top",
     "transform",
     "transition-behavior",
@@ -305,6 +308,16 @@ fn length(v: &LengthVal) -> String {
     }
 }
 fn format_grid_tracks(tracks: &[GridTrack], names: &[Vec<String>], empty: &str) -> String {
+    if matches!(tracks, [GridTrack::Subgrid]) {
+        let mut out = String::from("subgrid");
+        for names in names {
+            out.push_str(" [");
+            out.push_str(&names.iter().map(|s| ferrum_css::values::serialize_css_ident(s))
+                .collect::<Vec<_>>().join(" "));
+            out.push(']');
+        }
+        return out;
+    }
     if tracks.is_empty() {
         return empty.to_owned();
     }
@@ -419,6 +432,9 @@ fn is_layout_independent_computed_prop(k: &str) -> bool {
             | "direction"
             | "unicode-bidi"
             | "white-space"
+            | "text-wrap"
+            | "text-wrap-mode"
+            | "text-wrap-style"
             | "text-align"
             | "text-transform"
             | "text-overflow"
@@ -604,6 +620,11 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "position" => keyword(s.position),
         "float" => keyword(s.float),
         "white-space" => keyword(s.white_space),
+        "text-wrap-mode" => if s.white_space.allows_wrap() { "wrap" } else { "nowrap" }.into(),
+        "text-wrap-style" => if s.text_wrap_balance { "balance" } else { "auto" }.into(),
+        "text-wrap" => ferrum_css::shorthand::serialize_text_wrap(
+            s.white_space.allows_wrap(), s.text_wrap_balance,
+        ).into(),
         "visibility" => if s.visibility_hidden {
             "hidden"
         } else {

@@ -7,6 +7,10 @@ thread_local! {
     static INITIAL: ComputedStyle = ComputedStyle::default();
 }
 
+pub(super) fn initial_color() -> CssColor {
+    INITIAL.with(|style| style.color)
+}
+
 fn inherited(name: &str) -> bool {
     matches!(
         name,
@@ -38,6 +42,9 @@ fn inherited(name: &str) -> bool {
             | "text-align"
             | "text-shadow"
             | "white-space"
+            | "text-wrap"
+            | "text-wrap-mode"
+            | "text-wrap-style"
             | "text-transform"
             | "list-style"
             | "list-style-type"
@@ -408,6 +415,13 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "text-decoration" | "text-decoration-line" => fields!(underline, line_through),
         "text-transform" => fields!(text_transform),
         "white-space" => fields!(white_space),
+        "text-wrap" | "text-wrap-mode" => {
+            st.white_space = st.white_space.with_wrap(from.white_space.allows_wrap());
+            if name == "text-wrap" {
+                st.text_wrap_balance = from.text_wrap_balance;
+            }
+        }
+        "text-wrap-style" => fields!(text_wrap_balance),
         "vertical-align" => fields!(cell_align, vertical_align),
         "flex" => {
             fields!(flex_grow, flex_shrink, flex_basis, flex_basis_intrinsic);

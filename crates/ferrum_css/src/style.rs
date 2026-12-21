@@ -256,6 +256,21 @@ pub enum WhiteSpace {
     PreWrap,
 }
 
+impl WhiteSpace {
+    pub fn allows_wrap(self) -> bool {
+        matches!(self, Self::Normal | Self::PreWrap)
+    }
+
+    fn with_wrap(self, wrap: bool) -> Self {
+        match (matches!(self, Self::Pre | Self::PreWrap), wrap) {
+            (true, true) => Self::PreWrap,
+            (true, false) => Self::Pre,
+            (false, true) => Self::Normal,
+            (false, false) => Self::Nowrap,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlexDirection {
     Row,
@@ -305,6 +320,8 @@ pub enum ListStyleType {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum GridTrack {
+    /// The axis shares the tracks spanned by this item in its parent grid.
+    Subgrid,
     MinMax(Box<(GridTrack, GridTrack)>),
     Math(LengthVal),
     Px(f32),
@@ -325,6 +342,7 @@ impl GridTrack {
             format!("{v}")
         };
         match self {
+            Self::Subgrid => "subgrid".to_owned(),
             Self::Auto => "auto".to_owned(),
             Self::MinContent => "min-content".to_owned(),
             Self::MaxContent => "max-content".to_owned(),
@@ -770,6 +788,7 @@ pub struct StyleData {
     pub line_through: bool,
     pub text_transform: TextTransform,
     pub white_space: WhiteSpace,
+    pub text_wrap_balance: bool,
 
     pub container_type: crate::ContainerType,
     pub container_name: String,
@@ -965,6 +984,7 @@ impl Default for StyleData {
             line_through: false,
             text_transform: TextTransform::None,
             white_space: WhiteSpace::Normal,
+            text_wrap_balance: false,
 
             container_type: crate::ContainerType::Normal,
             container_name: String::new(),
@@ -1311,6 +1331,7 @@ impl ComputedStyle {
             line_through: parent.line_through,
             text_transform: parent.text_transform,
             white_space: parent.white_space,
+            text_wrap_balance: parent.text_wrap_balance,
             list_style_type: parent.list_style_type,
             border_collapse: parent.border_collapse,
             border_spacing: parent.border_spacing,
@@ -1334,6 +1355,7 @@ fn ua_stylesheet() -> &'static Stylesheet {
 }
 
 mod filter;
+mod layers;
 mod wide;
 mod reuse;
 mod parallel;
@@ -1347,6 +1369,7 @@ struct IndexedRule {
     rule: u32,
     selector: u32,
     source_order: u32,
+    layer: u32,
 }
 
 #[derive(Default)]
@@ -1377,7 +1400,11 @@ impl RuleIndex {
         let mut idx = Self::default();
         let mut order = 0u32;
         let mut media = HashMap::new();
+        let layer_ranks = layers::ranks(sheets, viewport);
         for (s, sheet) in sheets.iter().enumerate() {
+            for selector in sheet.scope_selectors() {
+                filter::Relation::collect(selector, &mut idx.relational);
+            }
             let tree = if let Some(scope) = sheet.scope {
                 idx.shadows.entry(scope).or_default()
             } else { &mut idx.document };
@@ -1393,6 +1420,7 @@ impl RuleIndex {
                         filter: Filter::selector(sel),
                         sheet: s as u32, rule: r as u32, selector: i as u32,
                         source_order: order,
+                        layer: rule.layer.map_or(u32::MAX, |id| layer_ranks[s][id]),
                     };
                     filter::Relation::collect(sel, &mut idx.relational);
                     if s == 0 {
@@ -1473,8 +1501,10 @@ impl Buckets {
 
 #[derive(Clone)]
 struct MatchedDecl<'a> {
-    /// `(origin_rank, important_flag, inline_flag, specificity, source_order, decl_idx)`
-    key: (u8, u8, u8, Specificity, u32, u16),
+    /// `(origin_rank, important_flag, inline_flag, layer, specificity, source_order, decl_idx)`
+    key: (u8, u8, u8, u32, Specificity, u32, u16),
+    /// Position before reversing encapsulation and layer order for !important.
+    normal_layer: (u8, u32),
     decl: &'a Declaration,
     pseudo_el: Option<PseudoElement>,
 }
@@ -2049,7 +2079,15 @@ fn compute_node<'a, 'b>(
             if !filter.permits(ir.filter) {continue;}
             let rule = &sheets[ir.sheet as usize].rules[ir.rule as usize];
             let selector = &rule.selectors[ir.selector as usize];
-            if !matches_scoped(doc, selector_node, selector, interaction, host, projected){
+            let matches = if let Some(limit) = rule.scope_limit {
+                crate::selector::matches_limited_scope(
+                    doc, selector_node, selector, interaction, host, projected,
+                    sheets[ir.sheet as usize], limit,
+                )
+            } else {
+                matches_scoped(doc, selector_node, selector, interaction, host, projected)
+            };
+            if !matches {
                 continue;
             }
             if !rule.containers.iter().all(|q| containers.matches(q, *root_font_size)) {
@@ -2057,9 +2095,11 @@ fn compute_node<'a, 'b>(
             }
             for (di, d) in rule.declarations.iter().enumerate() {
                 let origin = if ir.sheet == 0 { 0 } else if d.important { important } else { normal };
+                let layer = if d.important { u32::MAX - ir.layer } else { ir.layer };
                 matched.push(MatchedDecl {
-                    key: (origin, u8::from(d.important), 0, selector.specificity,
+                    key: (origin, u8::from(d.important), 0, layer, selector.specificity,
                           ir.source_order, di as u16),
+                    normal_layer: (if ir.sheet == 0 { 0 } else { normal }, ir.layer),
                     decl: d,
                     pseudo_el: selector.pseudo_element,
                 });
@@ -2107,7 +2147,8 @@ fn compute_node<'a, 'b>(
     let pres_decls = extract_presentational_attrs(el);
     for (di, d) in pres_decls.iter().enumerate() {
         matched.push(MatchedDecl {
-            key: (1, 0, 0, Specificity(0, 0, 0), 0, di as u16),
+            key: (1, 0, 0, 0, Specificity(0, 0, 0), 0, di as u16),
+            normal_layer: (1, 0),
             decl: d,
             pseudo_el: None,
         });
@@ -2131,10 +2172,12 @@ fn compute_node<'a, 'b>(
                 if d.important { 8 } else { 4 },
                 u8::from(d.important),
                 1,
+                0,
                 Specificity(1000, 0, 0),
                 0,
                 di as u16,
             ),
+            normal_layer: (4, 0),
             decl: d,
             pseudo_el: None,
         });
@@ -2163,9 +2206,38 @@ fn compute_node<'a, 'b>(
                 || m.decl.value.eq_ignore_ascii_case("revert-layer")
                 || contains_ascii_ci_var(&m.decl.value))
     });
+    let mut rollback_levels = Vec::new();
+    if has_revert {
+        let mut inline_rollbacks = Vec::new();
+        for m in &matched {
+            if m.decl.important && m.pseudo_el.is_none()
+                && !m.decl.property.starts_with("--")
+                && style.custom_props.substitute(&m.decl.value).trim().eq_ignore_ascii_case("revert-layer")
+            {
+                if m.key.2 == 1 {
+                    // Apply the same property rollback at the end of the
+                    // normal inline level, before important sheet rules.
+                    // Both passes then use their regular snapshots, including
+                    // shorthand components, logical edges and CSSOM subsets.
+                    let mut normal = m.clone();
+                    normal.key.0 = m.normal_layer.0;
+                    normal.key.1 = 0;
+                    normal.key.3 = m.normal_layer.1;
+                    inline_rollbacks.push(normal);
+                } else {
+                    rollback_levels.push(m.normal_layer);
+                }
+            }
+        }
+        if let Some(first) = inline_rollbacks.first() {
+            let end = matched.partition_point(|m| m.key.0 <= first.key.0);
+            matched.splice(end..end, inline_rollbacks);
+        }
+        rollback_levels.sort_unstable();
+        rollback_levels.dedup();
+    }
     let mut ua_b: Option<(f32, bool, bool)> = None;
-    let mut sheet_b: Option<(f32, bool, bool)> = None;
-    let mut prev_inline_b = false;
+    let mut sheet_b = layers::Rollback::new(&rollback_levels);
     for m in &matched {
         if m.pseudo_el.is_some() {
             continue;
@@ -2174,16 +2246,13 @@ fn compute_node<'a, 'b>(
             if ua_b.is_none() && m.key.0 >= 1 {
                 ua_b = Some((style.font_size, style.dark_color_scheme, style.direction_rtl));
             }
-            if m.key.2 == 1 && !prev_inline_b {
-                sheet_b = Some((style.font_size, style.dark_color_scheme, style.direction_rtl));
-            }
-            prev_inline_b = m.key.2 == 1;
+            sheet_b.enter(m, || (style.font_size, style.dark_color_scheme, style.direction_rtl));
         }
         let revert_target = |v: &str| -> Option<(f32, bool, bool)> {
             if v.eq_ignore_ascii_case("revert") {
                 Some(ua_b.unwrap_or((parent_style.font_size, parent_style.dark_color_scheme, parent_style.direction_rtl)))
             } else if v.eq_ignore_ascii_case("revert-layer") {
-                let snap = if m.key.2 == 1 { sheet_b.or(ua_b) } else { ua_b };
+                let snap = sheet_b.before(m).copied().or(ua_b);
                 Some(snap.unwrap_or((parent_style.font_size, parent_style.dark_color_scheme, parent_style.direction_rtl)))
             } else {
                 None
@@ -2266,6 +2335,18 @@ fn compute_node<'a, 'b>(
         container: Some(containers.units()),
     };
 
+    // Resolve currentColor after custom properties and color-scheme, before
+    // parsing dependent paint values in physical, logical or shorthand form.
+    let paint = DeclarationContext {
+        units: unit_ctx,
+        color: cascaded_color(
+            &style,
+            parent_style,
+            matched.iter().filter(|m| m.pseudo_el.is_none()).map(|m| (m.decl, Some(m))),
+            &rollback_levels,
+        ),
+    };
+
     // Pass C: Apply all cascaded declarations
     let mut legacy_box = false;
     let mut legacy_direction = FlexDirection::Row;
@@ -2280,8 +2361,7 @@ fn compute_node<'a, 'b>(
     let mut before_content_url: Option<String> = None;
     let mut after_content_url: Option<String> = None;
     let mut ua_snapshot: Option<ComputedStyle> = None;
-    let mut sheet_snapshot: Option<ComputedStyle> = None;
-    let mut prev_inline_c = false;
+    let mut sheet_snapshot = layers::Rollback::new(&rollback_levels);
     let mut cached_sibling_index: Option<i32> = None;
     for m in &matched {
         if m.pseudo_el == Some(PseudoElement::Placeholder) {
@@ -2318,21 +2398,18 @@ fn compute_node<'a, 'b>(
             if ua_snapshot.is_none() && m.key.0 >= 1 {
                 ua_snapshot = Some(style.clone());
             }
-            if m.key.2 == 1 && !prev_inline_c {
-                sheet_snapshot = Some(style.clone());
-            }
-            prev_inline_c = m.key.2 == 1;
+            sheet_snapshot.enter(m, || style.clone());
         }
         let val = style.custom_props.substitute(&m.decl.value);
         let inline_owned = (m.key.2 == 1)
-            .then(|| inline_subsets.get(m.key.5 as usize).and_then(Option::as_deref))
+            .then(|| inline_subsets.get(m.key.6 as usize).and_then(Option::as_deref))
             .flatten();
         if m.pseudo_el.is_none() {
             let trimmed = val.trim();
             if trimmed.eq_ignore_ascii_case("revert") || trimmed.eq_ignore_ascii_case("revert-layer") {
                 let fallback;
-                let snap = if trimmed.eq_ignore_ascii_case("revert-layer") && m.key.2 == 1 {
-                    sheet_snapshot.as_ref().or(ua_snapshot.as_ref())
+                let snap = if trimmed.eq_ignore_ascii_case("revert-layer") {
+                    sheet_snapshot.before(m).or(ua_snapshot.as_ref())
                 } else {
                     ua_snapshot.as_ref()
                 };
@@ -2445,16 +2522,6 @@ fn compute_node<'a, 'b>(
                     }
                     "top" => ap.top = parse_px(v, unit_ctx),
                     "left" => ap.left = parse_px(v, unit_ctx),
-                    "color" => {
-                        if let Some(c) = parse_color_themed(v, style.color, style.dark_color_scheme) {
-                            ap.color = c;
-                        }
-                    }
-                    "background" | "background-color" => {
-                        if let Some(c) = parse_color_themed(v, style.color, style.dark_color_scheme) {
-                            ap.background_color = c;
-                        }
-                    }
                     "font" => {
                         if let Some(p) = parse_font_shorthand(v, style.font_weight, unit_ctx) {
                             ap.font_size = p.font_size.clamp(0.0, 400.0);
@@ -2531,7 +2598,7 @@ fn compute_node<'a, 'b>(
                             parent_style,
                             &item.property,
                             iv,
-                            unit_ctx,
+                            paint,
                             parent_unit_ctx,
                         );
                     }
@@ -2564,7 +2631,7 @@ fn compute_node<'a, 'b>(
             parent_style,
             &m.decl.property,
             trimmed_val,
-            unit_ctx,
+            paint,
             parent_unit_ctx,
         );
     }
@@ -2747,6 +2814,12 @@ fn compute_node<'a, 'b>(
             ast.content_url = after_content_url;
             ast.finish_line_height();
             finalize_box_paint(&mut ast);
+            // The lightweight positioned representation shares the
+            // pseudo-element's actual cascade, including custom properties.
+            if let Some(ap) = &mut style.after_positioned {
+                ap.color = ast.color;
+                ap.background_color = ast.background_color;
+            }
             style.after_out_of_flow = matches!(ast.position,Position::Absolute|Position::Fixed);
             let has_rich_box = ast.background_image_url.is_some()
                 || !ast.background_layers.is_empty()
@@ -2966,13 +3039,60 @@ fn extract_presentational_attrs(el: &ferrum_html::ElementData) -> Vec<Declaratio
     out
 }
 
+#[derive(Clone, Copy)]
+struct DeclarationContext {
+    units: UnitContext,
+    color: CssColor,
+}
+
+// The text color is independent of other paint declarations. Its own
+// currentColor (even inside a nested color-mix) means the inherited color.
+// Use the same layer boundaries as the main pass without cloning styles.
+fn cascaded_color<'a>(
+    style: &ComputedStyle,
+    parent: &ComputedStyle,
+    declarations: impl Iterator<Item = (&'a Declaration, Option<&'a MatchedDecl<'a>>)>,
+    rollback_levels: &[(u8, u32)],
+) -> CssColor {
+    let mut color = parent.color;
+    let mut ua = None;
+    let mut layers = layers::Rollback::new(rollback_levels);
+    for (decl, matched) in declarations {
+        if !matches!(decl.property.as_str(), "color" | "all") {
+            continue;
+        }
+        if let Some(m) = matched {
+            if m.key.0 >= 1 {
+                ua.get_or_insert(color);
+            }
+            layers.enter(m, || color);
+        }
+        let value = style.custom_props.substitute(&decl.value);
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("revert-layer") {
+            color = matched.and_then(|m| layers.before(m)).copied().or(ua).unwrap_or(parent.color);
+        } else if value.eq_ignore_ascii_case("revert") {
+            color = ua.unwrap_or(parent.color);
+        } else if value.eq_ignore_ascii_case("initial") {
+            color = wide::initial_color();
+        } else if value.eq_ignore_ascii_case("inherit") || value.eq_ignore_ascii_case("unset") {
+            color = parent.color;
+        } else if decl.property == "color"
+            && let Some(c) = parse_color_themed(value, parent.color, style.dark_color_scheme)
+        {
+            color = c;
+        }
+    }
+    color
+}
+
 fn resolve_pseudo_unit_ctx(
     pseudo: &mut ComputedStyle,
     parent: &ComputedStyle,
     decls: &[&Declaration],
     parent_unit_ctx: UnitContext,
     viewport_dark_mode: bool,
-) -> UnitContext {
+) -> DeclarationContext {
     for decl in decls {
         if decl.property.starts_with("--") {
             continue;
@@ -3044,9 +3164,9 @@ fn resolve_pseudo_unit_ctx(
             _ => {}
         }
     }
-    UnitContext {
-        font_size: pseudo.font_size,
-        ..parent_unit_ctx
+    DeclarationContext {
+        units: UnitContext { font_size: pseudo.font_size, ..parent_unit_ctx },
+        color: cascaded_color(pseudo, parent, decls.iter().map(|&d| (d, None)), &[]),
     }
 }
 
@@ -3151,7 +3271,7 @@ fn apply_declaration(
     parent: &ComputedStyle,
     prop: &str,
     val: &str,
-    ctx: UnitContext,
+    context: DeclarationContext,
     parent_ctx: UnitContext,
 ) {
     let prop = crate::shorthand::canonical_property_alias(map_logical_prop(prop, st.direction_rtl));
@@ -3172,7 +3292,7 @@ fn apply_declaration(
         st.motion.get_or_insert_with(Default::default).set(motion_prop, val);
         return;
     }
-    let cc = st.color;
+    let DeclarationContext { units: ctx, color: cc } = context;
     let dark = st.dark_color_scheme;
 
     match prop {
@@ -3926,7 +4046,7 @@ fn apply_declaration(
             if val.eq_ignore_ascii_case("currentcolor") {
                 st.color = parent.color;
                 st.own_text_props &= !text_prop_bits::COLOR;
-            } else if let Some(c) = parse_color_themed(val, cc, dark) {
+            } else if let Some(c) = parse_color_themed(val, parent.color, dark) {
                 st.color = c;
                 st.own_text_props |= text_prop_bits::COLOR;
             }
@@ -4544,16 +4664,15 @@ fn apply_declaration(
                 st.own_text_props |= text_prop_bits::TEXT_TRANSFORM;
             }
         }
-        "text-wrap" | "text-wrap-mode" => {
-            // Changing wrap mode leaves the space-collapsing mode intact.
-            let preserve = matches!(st.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
-            st.white_space = match (val.to_ascii_lowercase().as_str(), preserve) {
-                ("nowrap", true) => WhiteSpace::Pre,
-                ("nowrap", false) => WhiteSpace::Nowrap,
-                ("wrap", true) => WhiteSpace::PreWrap,
-                ("wrap", false) => WhiteSpace::Normal,
-                _ => st.white_space,
-            };
+        "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
+            if let Some((wrap, balance)) = crate::validate::text_wrap(prop, val) {
+                if prop != "text-wrap-style" {
+                    st.white_space = st.white_space.with_wrap(wrap);
+                }
+                if prop != "text-wrap-mode" {
+                    st.text_wrap_balance = balance;
+                }
+            }
         }
         "white-space" => {
             st.white_space = match val.to_ascii_lowercase().as_str() {
@@ -6143,6 +6262,12 @@ fn parse_grid_tracks_with_names(
     val: &str,
     ctx: UnitContext,
 ) -> (Vec<GridTrack>, Vec<Vec<String>>, Option<f32>) {
+    if val.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("subgrid")) {
+        return match crate::validate::subgrid_line_names(&val[7..]) {
+            Some(names) => (vec![GridTrack::Subgrid], names, None),
+            None => (Vec::new(), Vec::new(), None),
+        };
+    }
     parse_grid_tracks(val, ctx, 0)
 }
 

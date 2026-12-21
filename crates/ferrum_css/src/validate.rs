@@ -436,7 +436,7 @@ fn is_math_fn(tok: &str) -> bool {
         && has_balanced_delimiters(tok)
 }
 
-fn is_valid_number(tok: &str) -> Option<f64> {
+pub(crate) fn is_valid_number(tok: &str) -> Option<f64> {
     let bytes = tok.as_bytes();
     if bytes.is_empty() {
         return None;
@@ -1130,45 +1130,41 @@ fn validate_track_list(val: &str, allow_repeat: bool) -> bool {
     has_track
 }
 
-fn validate_subgrid_line_names(rest: &str, allow_repeat: bool) -> bool {
-    let trimmed = rest.trim();
-    if trimmed.is_empty() {
-        return allow_repeat;
-    }
-    let Some(toks) = split_track_tokens(trimmed) else {
-        return false;
-    };
-    if toks.is_empty() {
-        return allow_repeat;
-    }
-    for tok in toks {
-        if tok.starts_with('[') {
-            if !is_valid_line_names(tok) {
-                return false;
-            }
-            continue;
+/// Parse the same local line list for @supports and track construction.
+/// Fixed name repeats are bounded by the grid's track limit and a separate
+/// byte budget. Auto-fill needs the resolved parent span and is not exposed.
+pub(crate) fn subgrid_line_names(rest: &str) -> Option<Vec<Vec<String>>> {
+    let mut names = Vec::new();
+    let mut remaining = 64 * 1024usize;
+    for tok in split_track_tokens(rest)? {
+        let (count, pattern) = if tok.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("repeat(")) {
+            let (count, items) = tok[7..].strip_suffix(')')?.split_once(',')?;
+            let count = usize::try_from(is_valid_integer(count.trim())?).ok()?;
+            (count, split_track_tokens(items)?)
+        } else {
+            (1, vec![tok])
+        };
+        if count == 0 || pattern.is_empty() || count > (1025 - names.len()) / pattern.len() {
+            return None;
         }
-        if allow_repeat {
-            let lower = tok.to_ascii_lowercase();
-            if lower.starts_with("repeat(") && tok.ends_with(')') {
-                let inner = &tok[7..tok.len() - 1];
-                let parts = crate::values::split_top_level_commas(inner);
-                if parts.len() != 2 {
-                    return false;
-                }
-                let c = parts[0].trim();
-                let count_ok = c.eq_ignore_ascii_case("auto-fill")
-                    || is_valid_integer(c).is_some_and(|n| n > 0)
-                    || is_unitless_math_fn(c);
-                if !count_ok || !validate_subgrid_line_names(parts[1].trim(), false) {
-                    return false;
-                }
-                continue;
+        let mut group = Vec::new();
+        for token in pattern {
+            if !is_valid_line_names(token) { return None; }
+            let mut line = Vec::new();
+            for raw in token[1..token.len()-1].split_ascii_whitespace() {
+                let id = crate::values::unescape_css_ident(raw);
+                if id.len() > 256 || line.len() >= 64 { return None; }
+                remaining = remaining.checked_sub(count.checked_mul(id.len() + 24)?)?;
+                line.push(id);
             }
+            group.push(line);
         }
-        return false;
+        for _ in 1..count {
+            names.extend_from_slice(&group);
+        }
+        names.extend(group);
     }
-    true
+    Some(names)
 }
 
 fn validate_grid_template_areas(val: &str) -> bool {
@@ -1366,6 +1362,25 @@ fn validate_flex_shorthand(val: &str) -> Option<String> {
     Some(format!("{g} {s} {b}"))
 }
 
+/// The shorthand resets both longhands, unlike white-space which changes
+/// only the mode. Defer variable substitution to the cascade as usual.
+pub(crate) fn text_wrap(prop: &str, val: &str) -> Option<(bool, bool)> {
+    let mut mode = None;
+    let mut style = None;
+    for word in val.split_ascii_whitespace() {
+        match word.to_ascii_lowercase().as_str() {
+            s @ ("nowrap" | "wrap") if mode.is_none() && prop != "text-wrap-style" => {
+                mode = Some(s == "wrap");
+            }
+            s @ ("auto" | "balance") if style.is_none() && prop != "text-wrap-mode" => {
+                style = Some(s == "balance");
+            }
+            _ => return None,
+        }
+    }
+    (mode.is_some() || style.is_some()).then_some((mode.unwrap_or(true), style.unwrap_or(false)))
+}
+
 /// Validates and canonicalizes a single CSS declaration value.
 /// Returns `Some(canonical)` if valid, `None` if syntactically invalid for `property`.
 pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String> {
@@ -1392,6 +1407,21 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
         // `all` ONLY accepts CSS-wide keywords (`initial`, `inherit`, `unset`, `revert`, `revert-layer`)
         // or `var(--...)`/`env(...)`, both handled above. Any other value is invalid!
         "all" => None,
+        "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
+            text_wrap(property, val).map(|_| val.to_ascii_lowercase())
+        }
+        "accent-color" if val.eq_ignore_ascii_case("auto") => Some("auto".to_owned()),
+        "color" | "background-color" | "accent-color" | "outline-color"
+        | "border-top-color" | "border-right-color" | "border-bottom-color"
+        | "border-left-color" | "border-inline-start-color" | "border-inline-end-color" => {
+            crate::values::parse_color(val, crate::CssColor::BLACK).map(|_| val.to_owned())
+        }
+        "border-color" => {
+            let tokens = crate::values::split_top_level_spaces(val);
+            ((1..=4).contains(&tokens.len()) && tokens.iter().all(|c| {
+                crate::values::parse_color(c, crate::CssColor::BLACK).is_some()
+            })).then(|| val.to_owned())
+        }
         "direction" => {
             let low = val.to_ascii_lowercase();
             matches!(low.as_str(), "ltr" | "rtl").then_some(low)
@@ -1786,7 +1816,7 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
                     .is_some_and(|r| r.starts_with('[') || r.starts_with(|c: char| c.is_ascii_whitespace()))
             {
                 let rest = &val["subgrid".len()..];
-                validate_subgrid_line_names(rest, true).then(|| val.to_owned())
+                subgrid_line_names(rest).map(|_| val.to_owned())
             } else if validate_track_list(val, true) {
                 Some(val.to_owned())
             } else {
@@ -2034,6 +2064,7 @@ pub fn is_supported_css_property(prop: &str) -> bool {
             | "text-transform"
             | "text-wrap"
             | "text-wrap-mode"
+            | "text-wrap-style"
             | "white-space"
             | "vertical-align"
             | "list-style"
@@ -2666,6 +2697,12 @@ mod tests {
         assert!(validate_property_value("grid-template-columns", "repeat(max(1, 2), 1fr)").is_some());
         assert!(validate_property_value("grid-template-columns", "subgrid[a]").is_some());
         assert!(validate_property_value("grid-template-columns", "subgrid [a] [b]").is_some());
+        assert!(eval_supports_declaration("grid-template-columns", "subgrid repeat(2,[x]) [y]"));
+        for unsupported in ["subgrid repeat(0,[a])", "subgrid repeat(auto-fill,[x])",
+            "subgrid repeat(99999999,[x])", "subgrid repeat(2,[x],)", "subgrid repeat(2,10px)"]
+        {
+            assert!(!eval_supports_declaration("grid-template-columns", unsupported));
+        }
         assert!(validate_property_value("grid-template-columns", "[a][b] 1fr").is_none());
         assert!(validate_property_value("grid-template-columns", "subgrid 100px").is_none());
 

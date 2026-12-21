@@ -142,7 +142,7 @@ pub(in super::super) fn intrinsic_columns(
             .map(|child| measure_grid_child(ctx, style, child, min_only))
             .fold(0., f32::max);
     }
-    let grid = placement::place(style, ctx.styles, items, explicit.len());
+    let grid = placement::place(style, ctx.styles, items, explicit.len(), [false; 2]);
     let expanded;
     let defs = if grid.columns.first == 0 && grid.columns.count == explicit.len() {
         explicit

@@ -43,6 +43,183 @@ mod tests {
     use ferrum_html::parse_html;
 
     #[test]
+    fn scope_limits_exclude_the_boundary_and_subtree_but_allow_new_roots() {
+        let doc = parse_html(r#"<body>
+            <div class="area" id="outer">
+              <div class="target" id="before"></div>
+              <div class="target limit" id="boundary">
+                <div class="target" id="inside"></div>
+                <div class="area"><div class="target" id="nested"></div></div>
+              </div>
+              <div class="target" id="after"></div>
+            </div>
+            <div class="target" id="outside"></div>
+        </body>"#);
+        let sheet = parse_stylesheet(r#"
+            .target { width:11px }
+            @scope (.area) to (.limit, .other) {
+                :scope { height:37px }
+                .target { width:51px }
+            }
+            @scope (.area) to (:scope > .limit) { .target { height:73px } }
+            @scope (.area) to (.limit) extra { .target { width:99px } }
+        "#);
+        let styles = compute_styles(&doc, &[sheet], MediaViewport::default(), &InteractionState::default());
+        let style = |id| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(style("outer").height, LengthVal::Px(37.));
+        for id in ["before", "after", "nested"] {
+            assert_eq!(style(id).width, LengthVal::Px(51.), "{id}");
+            assert_eq!(style(id).height, LengthVal::Px(73.), "{id}");
+        }
+        for id in ["outside", "boundary", "inside"] {
+            assert_eq!(style(id).width, LengthVal::Px(11.), "{id}");
+            assert_ne!(style(id).height, LengthVal::Px(73.), "{id}");
+        }
+    }
+
+    #[test]
+    fn scope_limit_is_evaluated_for_each_matching_root() {
+        let doc = parse_html(r#"<body>
+            <div class="area"><section class="area">
+              <div class="limit target" id="boundary"><div class="target" id="item"></div></div>
+            </section></div>
+            <div class="area"><div class="limit"><section class="area">
+              <div class="limit"><div class="target" id="both"></div></div>
+            </section></div></div>
+            <div class="area"><div class="limit"><div class="target" id="single"></div></div></div>
+        </body>"#);
+        let sheet = parse_stylesheet(r#"
+            .target { width:11px; height:12px }
+            @scope (.area) to (:scope > .limit) { .target { width:51px } }
+            @scope (.area) to (.limit) { .target { height:52px } }
+        "#);
+        let styles = compute_styles(&doc, &[sheet], MediaViewport::default(), &InteractionState::default());
+        for (id, width) in [("item", 51.), ("boundary", 51.), ("both", 11.), ("single", 11.)] {
+            let style = &styles[&doc.get_element_by_id(id).unwrap()];
+            assert_eq!(style.width, LengthVal::Px(width), "{id}");
+            assert_eq!(style.height, LengthVal::Px(12.), "{id}");
+        }
+    }
+
+    #[test]
+    fn scope_selector_and_limit_must_match_the_same_root() {
+        let doc = parse_html(r#"<body><div class="area">
+            <section class="area"><div class="limit"><div id="item"></div></div></section>
+        </div></body>"#);
+        for (selector, expected) in [
+            ("#item", 51.),
+            (":scope > .limit > #item", 11.),
+            ("& > .limit > #item", 11.),
+            ("> .limit > #item", 11.),
+            (":scope > section > .limit > #item", 51.),
+            ("& > section > .limit > #item", 51.),
+        ] {
+            let sheet = parse_stylesheet(&format!(
+                "#item{{width:11px}} @scope (.area, .other) to (:scope > .limit) {{ {selector} {{width:51px}} }}"
+            ));
+            let styles = compute_styles(&doc, &[sheet], MediaViewport::default(), &InteractionState::default());
+            assert_eq!(styles[&doc.get_element_by_id("item").unwrap()].width,
+                       LengthVal::Px(expected), "{selector}");
+        }
+    }
+
+    #[test]
+    fn nested_scope_limits_preserve_the_chain_of_matching_roots() {
+        let doc = parse_html(r#"<body><main>
+            <section><div id="ok"></div><div class="inner-stop"><div id="inner"></div></div></section>
+            <div class="outer-stop"><section><div id="outer"></div></section></div>
+        </main><section><div id="outside"></div></section></body>"#);
+        let sheet = parse_stylesheet(r#"
+            div { width:11px }
+            @scope (main) to (.outer-stop) {
+                @scope (section) to (.inner-stop) { div { width:51px } }
+            }
+        "#);
+        let styles = compute_styles(&doc, &[sheet], MediaViewport::default(), &InteractionState::default());
+        for (id, expected) in [("ok", 51.), ("inner", 11.), ("outer", 11.), ("outside", 11.)] {
+            assert_eq!(styles[&doc.get_element_by_id(id).unwrap()].width, LengthVal::Px(expected), "{id}");
+        }
+    }
+
+    #[test]
+    fn mixed_currentcolor_uses_final_foreground_for_borders_and_backgrounds() {
+        let doc = parse_html(r#"<body style="color:red">
+            <div id="early"></div><div id="late"></div><div id="layered"></div>
+            <div id="inline" style="color:lime"></div><div id="inherited"></div>
+            <div id="self"></div><div id="pseudo"></div><div id="reset"></div>
+        </body>"#);
+        let sheet = parse_stylesheet(r#"
+            @layer base, app;
+            @layer base { #layered { color:lime } }
+            @layer app { #layered { color:red; color:revert-layer } }
+            div {
+                --mix: color-mix(in srgb, currentColor, blue);
+                border:1px solid; border-color:color-mix(in srgb,currentColor,blue);
+                background-color:var(--mix)
+            }
+            #early { color:lime; border-color:var(--mix); background-color:var(--mix) }
+            #late { border:1px solid; border-color:color-mix(in srgb,currentColor,blue);
+                    background-color:var(--mix); color:lime }
+            #inherited { color:blue; color:currentColor }
+            #self { color:lime; color:color-mix(in srgb, currentColor, blue) }
+            #pseudo::before {
+                content:"x"; border:1px solid color-mix(in srgb,currentColor,blue);
+                background:color-mix(in srgb,currentColor,blue); color:lime
+            }
+            #pseudo::after {
+                content:"y"; position:absolute;
+                background-color:var(--mix); color:lime
+            }
+            #reset {
+                color:blue; all:unset; background:var(--mix);
+                border:1px solid var(--mix); color:lime !important
+            }
+        "#);
+        let styles = compute_styles(&doc, &[sheet], MediaViewport::default(), &InteractionState::default());
+        let style = |id| &styles[&doc.get_element_by_id(id).unwrap()];
+        for id in ["early", "late", "layered", "inline", "reset", "pseudo"] {
+            let target = if id == "pseudo" { style(id).before_block.as_deref().unwrap() } else { style(id) };
+            assert_eq!(target.color, CssColor::rgb(0, 255, 0), "{id}");
+            assert_eq!(target.border_top_color, CssColor::rgb(0, 128, 128), "border {id}");
+            assert_eq!(target.background_color, CssColor::rgb(0, 128, 128), "background {id}");
+        }
+        assert_eq!(style("inherited").color, CssColor::rgb(255, 0, 0));
+        let after = style("pseudo").after_positioned.as_deref().unwrap();
+        assert_eq!(after.color, CssColor::rgb(0, 255, 0));
+        assert_eq!(after.background_color, CssColor::rgb(0, 128, 128));
+        assert_eq!(style("inherited").background_color, CssColor::rgb(128, 0, 128));
+        assert_eq!(style("self").color, CssColor::rgb(128, 0, 128));
+        assert_eq!(style("self").border_top_color, CssColor::rgb(64, 0, 192));
+    }
+
+    #[test]
+    fn implicit_scope_limits_cannot_borrow_ancestors_above_the_root() {
+        let doc = parse_html(r#"<body class="outside">
+          <section class="area">
+            <div class="limit"><div id="outer" class="target"></div></div>
+            <div class="outside"><div class="limit"><div id="inner" class="target"></div></div></div>
+            <div class="other"><div id="other" class="target"></div></div>
+          </section>
+        </body>"#);
+        for (stop, outer) in [
+            (".outside .limit", 51.),
+            (":scope .outside .limit", 51.),
+            ("& .outside .limit", 51.),
+            (".outside :scope .limit", 11.),
+            (".outside & .limit", 11.),
+        ] {
+            let sheet = parse_stylesheet(&format!(
+                ".target{{width:11px}} @scope (.area) to ({stop}, > .other) {{ .target{{width:51px}} }}"
+            ));
+            let styles = compute_styles(&doc, &[sheet], MediaViewport::default(), &InteractionState::default());
+            for (id, expected) in [("outer", outer), ("inner", 11.), ("other", 11.)] {
+                let style = &styles[&doc.get_element_by_id(id).unwrap()];
+                assert_eq!(style.width, LengthVal::Px(expected), "{stop} at {id}");
+            }
+        }
+    }
+
+    #[test]
     fn import_at_eof_uses_the_same_rules_as_a_semicolon() {
         for css in [
             r#"@import url("theme.css")"#,

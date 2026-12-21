@@ -43,25 +43,26 @@ impl CssColor {
     }
 }
 
+mod colors;
+
 pub fn parse_color_themed(
     raw: &str,
     current_color: CssColor,
     dark_mode: bool,
 ) -> Option<CssColor> {
     let s = raw.trim();
-    if s.is_empty() {
-        return None;
+    if s.starts_with('#') {
+        return simple_color(s, current_color, dark_mode);
     }
-    let lower = s.to_ascii_lowercase();
-    if lower.starts_with("light-dark(") && s.ends_with(')') {
-        let inner = &s["light-dark(".len()..s.len() - 1];
-        let args = split_top_level_commas(inner);
-        if args.len() >= 2 {
-            let chosen = if dark_mode { args[1] } else { args[0] };
-            return parse_color_themed(chosen, current_color, dark_mode);
-        }
-    }
-    match lower.as_str() {
+    colors::parse(&s.to_ascii_lowercase(), current_color, dark_mode)
+}
+
+pub fn parse_color(raw: &str, current_color: CssColor) -> Option<CssColor> {
+    parse_color_themed(raw, current_color, false)
+}
+
+fn simple_color(s: &str, current_color: CssColor, dark_mode: bool) -> Option<CssColor> {
+    match s {
         "canvas" => {
             return Some(if dark_mode {
                 CssColor::rgb(30, 30, 30)
@@ -92,11 +93,6 @@ pub fn parse_color_themed(
         }
         _ => {}
     }
-    parse_color(s, current_color)
-}
-
-pub fn parse_color(raw: &str, current_color: CssColor) -> Option<CssColor> {
-    let s = raw.trim();
     if s.is_empty() {
         return None;
     }
@@ -135,23 +131,22 @@ pub fn parse_color(raw: &str, current_color: CssColor) -> Option<CssColor> {
         };
     }
 
-    let lower = s.to_ascii_lowercase();
-    if let Some(inner) = lower
+    if let Some(inner) = s
         .strip_prefix("rgba(")
-        .or_else(|| lower.strip_prefix("rgb("))
+        .or_else(|| s.strip_prefix("rgb("))
         .and_then(|x| x.strip_suffix(')'))
     {
         return parse_rgb_fn(inner);
     }
-    if let Some(inner) = lower
+    if let Some(inner) = s
         .strip_prefix("hsla(")
-        .or_else(|| lower.strip_prefix("hsl("))
+        .or_else(|| s.strip_prefix("hsl("))
         .and_then(|x| x.strip_suffix(')'))
     {
         return parse_hsl_fn(inner);
     }
 
-    named_color(&lower)
+    named_color(s)
 }
 
 fn hex_nib(b: u8) -> Option<u8> {

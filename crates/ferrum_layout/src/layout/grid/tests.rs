@@ -41,6 +41,90 @@ fn check(markup: &str, expected: &[(&str, i32, i32, i32, i32)]) {
 }
 
 #[test]
+fn subgrid_shares_parent_columns_and_matches_an_explicit_control() {
+    check(r#"<main style="width:300px;grid-template-columns:80px 220px">
+        <div style="display:grid;grid-column:1 / 3;grid-template-columns:subgrid">
+            <i id=a style="height:20px"></i><i id=b style="height:20px"></i>
+        </div>
+        <div style="display:grid;grid-column:1 / 3;grid-template-columns:80px 220px">
+            <i id=c style="height:20px"></i><i id=d style="height:20px"></i>
+        </div></main>"#,
+        &[("a", 0, 0, 80, 20), ("b", 80, 0, 220, 20),
+          ("c", 0, 20, 80, 20), ("d", 80, 20, 220, 20)]);
+}
+
+#[test]
+fn subgrid_uses_only_its_span_and_preserves_gutters_and_insets() {
+    check(r#"<main style="width:360px;grid-template-columns:40px 80px 1fr;column-gap:10px;
+                           grid-template-rows:24px 56px;row-gap:6px">
+        <div style="display:grid;grid-column:2 / 4;grid-row:1 / 3;padding:2px;
+                    grid-template-columns:subgrid;grid-template-rows:subgrid">
+            <div id=a></div><div id=b></div><div id=c></div><div id=d></div>
+        </div></main>"#,
+        &[("a", 52, 2, 78, 22), ("b", 140, 2, 218, 22),
+          ("c", 52, 30, 78, 54), ("d", 140, 30, 218, 54)]);
+}
+
+#[test]
+fn subgrid_clamps_outside_spans_to_the_shared_column_and_row() {
+    check(r#"<main style="grid-template-columns:80px 220px;grid-template-rows:24px 56px">
+        <div style="display:grid;grid-column:2;grid-row:2;grid-template-columns:subgrid;
+                    grid-template-rows:subgrid;grid-auto-columns:40px;grid-auto-rows:12px">
+          <div id=a style="grid-column:2 / span 3;grid-row:2 / span 3"></div>
+          <div id=b style="grid-column:-5 / -3;grid-row:-5 / -3"></div>
+          <div id=c></div>
+        </div></main>"#,
+        &[("a", 80, 24, 220, 56), ("b", 80, 24, 220, 56), ("c", 80, 24, 220, 56)]);
+}
+
+#[test]
+fn subgrid_clamps_auto_placement_without_limiting_the_other_axis() {
+    check(r#"<main style="grid-template-columns:80px 220px">
+        <div style="display:grid;grid-column:1 / 3;grid-template-columns:subgrid;
+                    grid-auto-columns:40px;grid-auto-rows:12px">
+          <div id=a style="grid-row:1"></div><div id=b style="grid-row:1"></div>
+          <div id=c style="grid-row:1"></div>
+          <div id=d style="grid-row:2;grid-column:2 / span 3"></div>
+          <div id=e style="grid-row:3;grid-column:-5 / 2"></div>
+        </div></main>"#,
+        &[("a", 0, 0, 80, 12), ("b", 80, 0, 220, 12), ("c", 80, 0, 220, 12),
+          ("d", 80, 12, 220, 12), ("e", 0, 24, 80, 12)]);
+    check(r#"<main style="grid-template-columns:120px;grid-template-rows:24px 56px">
+        <div style="display:grid;grid-row:1 / 3;grid-template-rows:subgrid;
+                    grid-auto-flow:column;grid-auto-columns:40px;grid-auto-rows:12px">
+          <div id=a style="grid-column:1"></div><div id=b style="grid-column:1"></div>
+          <div id=c style="grid-column:1"></div>
+          <div id=d style="grid-column:2;grid-row:2 / span 3"></div>
+        </div></main>"#,
+        &[("a", 0, 0, 40, 24), ("b", 0, 24, 40, 56), ("c", 0, 24, 40, 56),
+          ("d", 40, 24, 40, 56)]);
+}
+
+#[test]
+fn subgrid_fixed_name_repeats_work_and_unsupported_patterns_keep_the_fallback() {
+    check(r#"<main style="width:300px;grid-template-columns:80px 220px">
+        <div style="display:grid;grid-column:1 / 3;grid-template-columns:subgrid repeat(2,[line]) [tail]">
+          <div id=a style="grid-column:2 line / tail;height:20px"></div>
+        </div>
+        <div style="display:grid;grid-column:1 / 3;grid-template-columns:100px 200px;
+                    grid-template-columns:subgrid repeat(auto-fill,[line])">
+          <div id=b style="height:20px"></div><div id=c style="height:20px"></div>
+        </div></main>"#,
+        &[("a", 80, 0, 220, 20), ("b", 0, 20, 100, 20), ("c", 100, 20, 200, 20)]);
+}
+
+#[test]
+fn subgrid_line_aliases_resolve_locally_and_standalone_axes_fall_back_to_auto() {
+    check(r#"<main style="width:300px;grid-template-columns:80px 220px">
+        <div style="display:grid;grid-column:1 / 3;grid-template-columns:subgrid [left] [right] [end]">
+            <div id=b style="grid-column:right / end;height:24px"></div>
+        </div></main><aside style="display:grid;grid-template-columns:subgrid;width:120px">
+          <div id=c style="height:10px"></div>
+        </aside>"#,
+        &[("b", 80, 0, 220, 24), ("c", 0, 24, 120, 10)]);
+}
+
+#[test]
 fn spanning_intrinsic_width_subtracts_fixed_tracks_and_internal_gutters() {
     for (tracks, span) in [
         ("1fr 30px", "1 / span 2"),
