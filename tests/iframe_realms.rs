@@ -237,6 +237,39 @@ fn dynamic_and_parser_blank_iframes_expose_independent_realms_and_window_links()
 }
 
 #[test]
+fn browser_created_collections_keep_the_child_realms_prototypes() {
+    let mut rt = runtime("<!doctype html><iframe id=f></iframe>");
+    assert_eq!(eval(&mut rt, r#"
+        const child = document.getElementById('f').contentWindow;
+        const cols = child.eval(`(() => {
+            const U = URL, P = URLSearchParams, F = FormData, H = Headers;
+            window.URLSearchParams = function Replacement(){};
+            window.URL = function Replacement(){};
+            window.FormData = undefined;
+            window.Headers = undefined;
+            const address = new U('https://example.org/?x=1&x=2');
+            const form = new F();
+            form.append('a', 'b');
+            const headers = new H([['x-test', 'yes']]);
+            const params = new P('n=3');
+            return [address, address.searchParams, params, form, headers,
+                    U.prototype, P.prototype, F.prototype, H.prototype];
+        })()`);
+        [0,1,2,3,4].every((i)=>Object.getPrototypeOf(cols[i])===cols[[5,6,6,7,8][i]])
+            && cols[6]!==URLSearchParams.prototype && cols[0] instanceof child.Object
+    "#),"true");
+    rt.collect_garbage();
+    assert_eq!(eval(&mut rt, r#"
+        const entries = [];
+        for (const list of cols.slice(1,5)) {
+            list.forEach((v,k,owner)=>entries.push((list===owner ? k : 'bad')+'='+v));
+        }
+        cols[1].append('y', '3');
+        entries.join(',') + '|' + cols[0].search
+    "#), "x=1,x=2,n=3,a=b,x-test=yes|?x=1&x=2&y=3");
+}
+
+#[test]
 fn eval_function_script_and_dom_objects_preserve_child_realm_prototypes() {
     let mut rt = runtime("<!doctype html><body></body>");
     let res = eval(
