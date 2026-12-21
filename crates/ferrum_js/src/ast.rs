@@ -141,12 +141,15 @@ pub(crate) struct LoopHeader {
 /// compiled this loop into `numeric_loop`. Stored directly on `ForStmt` /
 /// `WhileStmt` (instead of a pointer-keyed `HashSet`) so freed `eval()` ASTs
 /// whose heap address is reused never trigger spurious warmups.
-pub struct LoopHot(AtomicU16);
+pub struct LoopHot(
+    AtomicU16,
+    pub(crate) std::sync::OnceLock<Box<crate::vm::numeric_loop::Template>>,
+);
 
 impl LoopHot {
     #[inline]
     pub const fn new() -> Self {
-        Self(AtomicU16::new(0))
+        Self(AtomicU16::new(0), std::sync::OnceLock::new())
     }
 
     #[inline]

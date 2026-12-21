@@ -48,6 +48,24 @@ fn measure(label: &str, setup: &str, source: &str, expected: f64) {
 }
 fn main() {
     measure(
+        "repeated loops",
+        "function recur(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}",
+        "var total=0;for(var j=0;j<4096;j++)total+=recur(24);total",
+        1130496.,
+    );
+    measure(
+        "short typed loops",
+        "var short=new Uint8Array(32).fill(7);function repeat(a){let s=0;for(let i=0;i<a.length;i++)s+=a[i];return s}",
+        "var total=0;for(var j=0;j<4096;j++)total+=repeat(short);total",
+        917504.,
+    );
+    measure(
+        "byte reduction",
+        "var data=new Uint8Array(131072).fill(3);",
+        "var s=0;for(var i=0;i<data.length;i++)s+=data[i];s",
+        393216.,
+    );
+    measure(
         "byte stream",
         r#"function fill(out, len, state){
             for(let i=0; i<len; ++i){

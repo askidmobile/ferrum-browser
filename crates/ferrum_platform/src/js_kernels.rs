@@ -131,6 +131,29 @@ pub fn has_avx2() -> bool {
     }
 }
 
+/// Sum an unsigned byte range, modulo 2^64. Callers in the numeric VM
+/// restrict each chunk to 4096 bytes, so their result is always exact.
+pub fn sum_bytes(bytes: &[u8]) -> u64 {
+    #[cfg(all(target_arch = "x86_64", not(feature = "portable-js-kernels")))]
+    if bytes.len() >= 64 && has_avx2() {
+        // SAFETY: AVX2 is available and the kernel never reads past the slice.
+        return unsafe { asm_x64::sum_bytes(bytes) };
+    }
+    bytes.iter().fold(0u64, |sum, &b| sum.wrapping_add(u64::from(b)))
+}
+
+#[test]
+fn sums_unsigned_byte_chunks_at_unaligned_offsets() {
+    let data: Vec<u8> = (0..4144).map(|i| (i * 187 + 37) as u8).collect();
+    for at in 0..32 {
+        for n in [0, 1, 31, 32, 33, 63, 64, 65, 255, 4095, 4096, 4097] {
+            let src = &data[at..at + n];
+            assert_eq!(sum_bytes(src), src.iter().map(|&x| u64::from(x)).sum::<u64>());
+        }
+    }
+    assert_eq!(sum_bytes(&[255; 4096]), 4096 * 255);
+}
+
 /// Returns `true` when baseline AArch64 NEON JS kernels are enabled at compile
 /// time (`target_arch = "aarch64"`, `target_endian = "little"`, and
 /// `not(feature = "portable-js-kernels")`). Baseline AdvSIMD (NEON) is

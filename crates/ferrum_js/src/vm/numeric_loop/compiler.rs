@@ -1,8 +1,28 @@
-//! Compile straight-line numeric code in SSA form. Identifiers are resolved
-//! against this execution only, with no assumptions cached across calls.
+//! Compile straight-line numeric code in SSA form. The execution plan
+//! resolves all names and storage afresh, even on a template hit.
 use super::*;
+mod cache;
+pub(crate) use cache::{Inputs, Template};
 
 impl<'a> Plan<'a> {
+    fn empty() -> Self {
+        Self {
+            scalars: Vec::new(),
+            arrays: Vec::new(),
+            buffers: Vec::new(),
+            buffer_written: Vec::new(),
+            code: Cow::default(),
+            const_regs: Vec::new(),
+            stores: Cow::default(),
+            regs: Box::new([0.; REGISTERS]),
+            count: 0,
+            inspected: 0,
+            completion: Completion::Empty,
+            append: None,
+            template: None,
+            inputs: None,
+        }
+    }
     pub(super) fn compile(
         rt: &mut JsRuntime,
         env: EnvId,
@@ -11,20 +31,8 @@ impl<'a> Plan<'a> {
         step: Option<&'a JsExpr>,
         this_val: &JsVal,
     ) -> Option<Self> {
-        let mut p = Self {
-            scalars: Vec::new(),
-            arrays: Vec::new(),
-            buffers: Vec::new(),
-            buffer_written: Vec::new(),
-            code: Vec::new(),
-            const_regs: Vec::new(),
-            stores: Vec::new(),
-            regs: Box::new([0.; REGISTERS]),
-            count: 0,
-            inspected: 0,
-            completion: Completion::Empty,
-            append: None,
-        };
+        let mut p = Self::empty();
+        p.inputs = Some(Inputs::default());
         let mut c = Compiler {
             rt,
             env,
@@ -107,6 +115,30 @@ fn compile_fast_function(
 }
 
 impl<'a> Compiler<'_, 'a> {
+    // Storing into a hole can invoke an inherited setter or be rejected.
+    // A cached dense plan must reevaluate this on each activation.
+    fn can_create_elements(&self, id: ObjId) -> bool {
+        let receiver = &self.rt.heap[id.0];
+        if !receiver.extensible || receiver.sealed_elements {
+            return false;
+        }
+        let mut parent = receiver.proto;
+        for _ in 0..16 {
+            let Some(id) = parent else { return true };
+            let p = &self.rt.heap[id.0];
+            if !matches!(&p.kind, ObjectKind::Ordinary)
+                && !matches!(&p.kind, ObjectKind::Array(a) if a.is_empty() && p.sparse_len() == 0)
+            {
+                return false;
+            }
+            if p.props.len() > 256 || p.props.keys().any(|name| array::index(name).is_some()) {
+                return false;
+            }
+            parent = p.proto;
+        }
+        false
+    }
+
     fn enter(&mut self, depth: usize) -> Option<()> {
         self.nodes += 1;
         (self.nodes <= 256 && depth <= 24).then_some(())
@@ -121,7 +153,7 @@ impl<'a> Compiler<'_, 'a> {
         if self.plan.code.len() == MAX_CODE {
             return None;
         }
-        self.plan.code.push(op);
+        self.plan.code.to_mut().push(op);
         Some(())
     }
     fn binary(&mut self, op: JsBinOp, l: Reg, r: Reg) -> Option<Reg> {
@@ -281,7 +313,7 @@ impl<'a> Compiler<'_, 'a> {
         };
         compile_fast_function(&*self.rt, *closure, ast, 0)
     }
-    fn sequence(&mut self, object: &JsExpr) -> Option<usize> {
+    fn sequence(&mut self, object: &'a JsExpr) -> Option<usize> {
         let id = match object {
             JsExpr::Ident(name) => {
                 let (_, &JsVal::Object(id), _, _) = self.binding(name)? else {
@@ -290,6 +322,7 @@ impl<'a> Compiler<'_, 'a> {
                 id
             }
             JsExpr::Member(m) if !m.optional && matches!(m.object, JsExpr::This) => {
+                self.plan.inputs = None;
                 let tid = self.this_obj?;
                 let parent = &self.rt.heap[tid.0];
                 if !matches!(&parent.kind, ObjectKind::Ordinary | ObjectKind::Array(_)) {
@@ -306,6 +339,21 @@ impl<'a> Compiler<'_, 'a> {
             }
             _ => return None,
         };
+        let n = self.sequence_for(id)?;
+        if let Some(inputs) = &mut self.plan.inputs
+            && let JsExpr::Ident(name) = object
+        {
+            if n == inputs.names.len() {
+                inputs.names.push(name.as_str());
+            } else if inputs.names.get(n).copied() != Some(name.as_str()) {
+                // Two different names currently denote the same object.
+                self.plan.inputs = None;
+            }
+        }
+        Some(n)
+    }
+
+    fn sequence_for(&mut self, id: ObjId) -> Option<usize> {
         if let Some(n) = self.plan.arrays.iter().position(|s| s.id == Some(id)) {
             return Some(n);
         }
@@ -352,7 +400,10 @@ impl<'a> Compiler<'_, 'a> {
                     && o.props.len() < 64
                     && !o.props.keys().any(|k| array::index(k).is_some()) =>
             {
-                (Elements::Dense(id), a.len(), !o.frozen_elements)
+                let writable = !o.frozen_elements
+                    && (!a.is_empty() || !o.length_readonly)
+                    && (!a.is_empty() && !o.has_holes() || self.can_create_elements(id));
+                (Elements::Dense(id), a.len(), writable)
             }
 
             // A dense, read-only view of ordinary objects with exactly
@@ -418,11 +469,20 @@ impl<'a> Compiler<'_, 'a> {
         });
         Some(index)
     }
-    fn length(&mut self, object: &JsExpr) -> Option<Reg> {
+    fn length(&mut self, object: &'a JsExpr) -> Option<Reg> {
         if let Some(text) = self.str_const(object) {
+            self.plan.inputs = None;
             return self.const_reg(text.utf16_len() as f64);
         }
         let n = self.sequence(object)?;
+        let reg = self.reg(self.checked_length(n)? as f64)?;
+        if let Some(inputs) = &mut self.plan.inputs {
+            inputs.lengths.push((n, reg));
+        }
+        Some(reg)
+    }
+
+    fn checked_length(&self, n: usize) -> Option<usize> {
         let array = &self.plan.arrays[n];
         let rt = &*self.rt;
         if array.growable || matches!(array.elements, Elements::Properties(_)) {
@@ -459,7 +519,7 @@ impl<'a> Compiler<'_, 'a> {
                 return None;
             }
         }
-        self.reg(array.length as f64)
+        Some(array.length)
     }
     fn read(&mut self, n: usize, i: Reg) -> Option<Reg> {
         // A fixed bit set records only earlier writes to the same storage.
@@ -619,6 +679,7 @@ impl<'a> Compiler<'_, 'a> {
                 }
             }
             JsExpr::Ternary(cond, a, b) => {
+                self.plan.inputs = None;
                 if self.bool_const(cond, d + 1)? {
                     self.number(a, d + 1)
                 } else {
@@ -647,6 +708,7 @@ impl<'a> Compiler<'_, 'a> {
                 self.binary(*op, a, b)
             }
             JsExpr::Call(call) if !call.optional => {
+                self.plan.inputs = None;
                 let args = &call.args;
                 if let JsExpr::Member(m) = &call.callee
                     && !m.optional
@@ -698,6 +760,7 @@ impl<'a> Compiler<'_, 'a> {
             JsExpr::Binary(op @ (Eq | StrictEq | Ne | StrictNe), l, r)
                 if let (Some(a), Some(b)) = (self.str_const(l), self.str_const(r)) =>
             {
+                self.plan.inputs = None;
                 let eq = a == b;
                 let value = match op {
                     Eq | StrictEq => eq,
@@ -788,7 +851,7 @@ impl<'a> Compiler<'_, 'a> {
                         if let Elements::Typed(_, _, _, slot) = self.plan.arrays[seq].elements {
                             self.plan.buffer_written[slot] = true;
                         }
-                        self.plan.stores.push(Store {
+                        self.plan.stores.to_mut().push(Store {
                             sequence: seq,
                             index: key,
                             value,
