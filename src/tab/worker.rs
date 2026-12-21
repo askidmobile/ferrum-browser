@@ -784,11 +784,13 @@ impl State {
                 (Input::Move(..), Input::Move(..)) | (Input::Scroll(..), Input::Scroll(..)) => {
                     self.input.pop_back();
                 }
-                (Input::Wheel(_, x, y, dx, dy, mods), Input::Wheel(_, nx, ny, ndx, ndy, nmods))
-                    if (*x - *nx).abs() <= 8.0 && (*y - *ny).abs() <= 8.0 && *mods == *nmods =>
+                // At a limit, clamping two opposite steps separately can
+                // produce movement even when their sum would be zero.
+                (Input::Wheel(vp, x, y, dx, dy, mods), Input::Wheel(next, nx, ny, ndx, ndy, nmods))
+                    if *vp == *next && *x == *nx && *y == *ny && *mods == *nmods
+                        && dx.signum() == ndx.signum() && dy.signum() == ndy.signum()
+                        && (*dx == 0.) == (*ndx == 0.) && (*dy == 0.) == (*ndy == 0.) =>
                 {
-                    *x = *nx;
-                    *y = *ny;
                     *dx += ndx;
                     *dy += ndy;
                     return;
@@ -2501,9 +2503,9 @@ impl Renderer {
         page.store.flush_local_storage();
     }
     fn render(&mut self, work: Work) {
-        self.render_with_scroll(work, |_| {});
+        self.render_with_scroll(work, false, |_| {});
     }
-    fn render_with_scroll(&mut self, work: Work, finish_scroll: impl FnOnce(&mut Tab)) {
+    fn render_with_scroll(&mut self, work: Work, previewed: bool, finish_scroll: impl FnOnce(&mut Tab)) {
         let Work {
             view,
             input,
@@ -2512,7 +2514,7 @@ impl Renderer {
             serial,
             force_full_paint,
         } = work;
-        if force_full_paint {
+        if force_full_paint || previewed {
             self.tab.retained_scroll_bufs.clear();
             self.tab.needs_repaint = true;
         }
@@ -2629,7 +2631,17 @@ impl Renderer {
                     pointer = Some(Cursor { x, y, icon, hit });
                 }
                 Input::Wheel(rect, x, y, dx, dy, mods) => {
+                    // The compositor never consumes the queue. Apply the live
+                    // wheel default once, with fresh targeting and cancellation.
+                    // A second easing pass would rewind the presented preview.
+                    let old_y = tab.scroll_y;
                     tab.scroll_at_with_modifiers(rect, x, y, dx, dy, mods);
+                    if previewed && dx == 0. && tab.scroll_y != old_y {
+                        // Let add_for_target combine any outstanding root
+                        // travel first. A reversal discards only the previous
+                        // direction, and a cancelled event has no tail.
+                        tab.settle_previewed_root();
+                    }
                 }
                 Input::Scroll(pos) => tab.set_scroll_position(pos),
                 Input::Leave => tab.leave_fullscreen(),

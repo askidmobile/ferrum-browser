@@ -79,8 +79,21 @@ pub fn paint_dirty_rects_with_sprites(
     sprites: Option<&ferrum_image::svg::SvgSprites>,
     painter: &mut Painter,
     fonts: &mut FontSystem,
+    params: PaintWebpageParams<'_>,
+    dirty_rects: &[Rect],
+) {
+    paint_plane(sprites, painter, fonts, params, dirty_rects, None);
+}
+
+/// Split a layout validated by `independent_root_plane` into its scrolling
+/// backing and fixed foreground. A foreground pass preserves the backing.
+pub fn paint_plane(
+    sprites: Option<&ferrum_image::svg::SvgSprites>,
+    painter: &mut Painter,
+    fonts: &mut FontSystem,
     mut params: PaintWebpageParams<'_>,
     dirty_rects: &[Rect],
+    fixed: Option<bool>,
 ) {
     if dirty_rects.is_empty() {
         return;
@@ -232,14 +245,10 @@ pub fn paint_dirty_rects_with_sprites(
 
     for clip_vp in clips {
         painter.push_clip(clip_vp.x, clip_vp.y, clip_vp.width, clip_vp.height);
-        painter.fill_rect(
-            clip_vp.x,
-            clip_vp.y,
-            clip_vp.width,
-            clip_vp.height,
-            canvas_bg,
-        );
-        if let Some((cst, origin_bounds, origin_edges)) = canvas_bg_origin {
+        if fixed != Some(true) {
+            painter.fill_rect(clip_vp.x, clip_vp.y, clip_vp.width, clip_vp.height, canvas_bg);
+        }
+        if fixed != Some(true) && let Some((cst, origin_bounds, origin_edges)) = canvas_bg_origin {
             background::paint_canvas(
                 painter,
                 &params,
@@ -266,6 +275,7 @@ pub fn paint_dirty_rects_with_sprites(
             skip_body_bg,
             skip_html_bg,
             elem_scroll_empty,
+            fixed,
         );
     }
 }
@@ -285,6 +295,7 @@ fn paint_placed_clip(
     skip_body_bg: bool,
     skip_html_bg: bool,
     elem_scroll_empty: bool,
+    fixed: Option<bool>,
 ) {
     let base_clip = painter.current_clip();
     let mut layers = crate::effects::Layers::default();
@@ -307,6 +318,9 @@ fn paint_placed_clip(
             }
         }
         let item = placed.item(step.index);
+        if fixed.is_some_and(|want| want != item.fixed) {
+            continue;
+        }
         let sn = &layout_ref.static_nodes[step.index];
         let fast_no_layer = layers_empty
             && item.local == Affine::IDENTITY

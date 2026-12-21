@@ -33,6 +33,7 @@ fn main() {
     run!(form_redirect_and_history_use_separate_processes_and_preserve_document_state);
     run!(window_and_second_tab_progress_while_first_script_is_running);
     run!(css_loader_keeps_moving_during_a_blocking_page_callback);
+    run!(new_wheel_and_fixed_loader_progress_together_while_a_callback_is_busy);
     run!(wheel_progresses_during_passive_script_and_returns_to_document);
     run!(navigation_interrupts_a_script_and_prevents_old_status_or_pixels);
     run!(frames_pixels_input_scrolling_and_navigation_are_in_order);
@@ -148,6 +149,67 @@ fn css_loader_keeps_moving_during_a_blocking_page_callback() {
     d.app.storage.origin_storage.replace(&url, [("gate".into(), "go".into())].into());
     assert_eq!(pictures.len(), 4, "the CSS timeline stopped with the JS thread");
     d.until(|a| a.cur_tab().title == "done" && sample(a) == 0);
+}
+
+#[cfg(windows)]
+fn new_wheel_and_fixed_loader_progress_together_while_a_callback_is_busy() {
+    let (url, server) = common::server(1, |_| {
+        let rows = "<section></section><div></div>".repeat(48);
+        common::response("200 OK", "Content-Type: text/html\r\n", &format!(r#"<!doctype html>
+          <title>ready</title><style>
+          body {{margin:0}} section {{height:47px;background:#eef}} div {{height:59px;background:#fea}}
+          #spinner {{position:fixed;left:50px;top:50px;width:36px;height:36px;
+             border-radius:50%;border:5px solid transparent;border-top-color:#222;
+             animation:spin 900ms linear infinite}}
+          @keyframes spin {{from{{transform:rotate(0deg)}}to{{transform:rotate(360deg)}}}}
+          </style><main>{rows}</main><aside id="spinner"></aside>
+          <script>
+            addEventListener("click",()=>setTimeout(()=>{{
+              localStorage.running="1";
+              while(localStorage.gate!=="go"){{}}
+              document.title="released";
+            }},100));
+          </script>"#))
+    });
+    let mut d=Desktop::open(&url);
+    d.app.set_reduced_motion(ferrum_browser::storage::ReducedMotionPreference::Off);
+    d.until(|a| a.cur_tab().title=="ready" && a.cur_tab().max_scroll_y()>1000.);
+    server.join().unwrap();
+    d.app.cur_tab_mut().scroll_by(0., 100000.);
+    d.until(|a| a.cur_tab().scroll_y == a.cur_tab().max_scroll_y());
+    d.click(250., 310.);
+    d.until(|a| a.storage.origin_storage.snapshot(&url).contains_key("running"));
+    let bottom=d.app.cur_tab().scroll_y;
+    let start=Instant::now();
+    for delta_y in [-1.,1.] {
+        d.event(WindowEvent::MouseWheel {
+            delta_x:0., delta_y, x:250., y:310., modifiers:Modifiers::default(),
+        });
+    }
+    let mut pictures=std::collections::HashSet::new();
+    let mut first=None;
+    while start.elapsed()<Duration::from_millis(800) && pictures.len()<4 {
+        d.pump();
+        if d.app.cur_tab().scroll_y<bottom {
+            first.get_or_insert_with(||start.elapsed());
+            let vp=d.app.chrome_layout.webpage_viewport;
+            let mut ink=0;
+            for y in 43..103 {
+                let row=(vp.y as usize+y)*d.app.painter.width as usize+vp.x as usize;
+                for x in 43..103 {
+                    if d.app.painter.pixels[row+x]&255<128 {ink+=1+x+100*y;}
+                }
+            }
+            pictures.insert(ink);
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    let shown=d.app.cur_tab().scroll_y;
+    d.app.storage.origin_storage.replace(&url,[("gate".into(),"go".into())].into());
+    assert!(first.is_some(), "wheel waited for the script at {bottom}");
+    assert_eq!(pictures.len(),4,"fixed spinner did not advance at {shown}");
+    d.until(|a| a.cur_tab().title=="released");
+    assert_eq!(shown,d.app.cur_tab().scroll_y,"duplicate default action or rewind");
 }
 
 #[cfg(windows)]

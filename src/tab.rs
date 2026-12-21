@@ -8492,6 +8492,14 @@ impl Tab {
         self.smooth_scroll.is_active()
     }
 
+    fn settle_previewed_root(&mut self) {
+        let Some(entry) = self.smooth_scroll.entries.iter()
+            .find(|e| e.target.is_none() && e.rem_x == 0.) else { return; };
+        let dy = entry.rem_y.round();
+        self.smooth_scroll.cancel_target(None);
+        self.scroll_by(0., dy);
+    }
+
     /// Advances the 60 Hz smooth wheel animator by one integer-pixel vsync step
     /// per active scroll target without firing duplicate `WheelEvent`s or letting
     /// residual travel bleed across targets. Returns `true` if any target moved.
@@ -8738,7 +8746,8 @@ impl Tab {
                     if let Some(prev) = self
                         .pending_passive_wheel
                         .back_mut()
-                        .filter(|p| p.mods == mods && p.target == target)
+                        .filter(|p| p.mods == mods && p.target == target
+                            && p.delta_x * dx >= 0. && p.delta_y * dy >= 0.)
                     {
                         prev.client_x = client_x;
                         prev.client_y = client_y;

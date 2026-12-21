@@ -18,11 +18,11 @@ pub(super) struct Scroll {
 
 pub(super) struct Progress {
     pub y: f32,
-    target: f32,
-    sample_time: Instant,
+    pub(super) target: f32,
+    pub(super) sample_time: Instant,
 }
 
-fn remaining(animator: &SmoothWheelAnimator) -> Option<f32> {
+pub(super) fn remaining(animator: &SmoothWheelAnimator) -> Option<f32> {
     let [entry] = animator.entries.as_slice() else {
         return None;
     };
@@ -62,7 +62,6 @@ impl Scroll {
     pub fn capture(
         tab: &mut Tab,
         frame: &Frame,
-        fonts: &mut FontSystem,
         caret: bool,
     ) -> Option<Self> {
         let rem = remaining(&tab.smooth_scroll)?;
@@ -172,7 +171,7 @@ impl Scroll {
                 return None;
             }
         }
-        let js = tab.js.as_ref()?;
+        let js = tab.js.as_mut()?;
         if !js.doc.fullscreen.is_empty() || !js.doc.modal_dialogs.is_empty() {
             return None;
         }
@@ -191,7 +190,7 @@ impl Scroll {
         paint_dirty_rects_with_sprites(
             Some(&tab.svg_sprites),
             &mut painter,
-            fonts,
+            &mut js.fonts,
             PaintWebpageParams {
                 doc: &js.doc,
                 layout,
@@ -326,7 +325,7 @@ mod tests {
     fn accepted_scroll_matches_full_paints_in_both_directions() {
         for delta in [140., -140.] {
             let (mut tab, mut fonts, frame, vp) = scene(delta, "");
-            let mut layer = Scroll::capture(&mut tab, &frame, &mut fonts, false).unwrap();
+            let mut layer = Scroll::capture(&mut tab, &frame, false).unwrap();
             let start = layer.animator.entries[0].last_step_at.unwrap();
             let mut n = 0;
             for k in 1..=24 {
@@ -354,9 +353,24 @@ mod tests {
     }
 
     #[test]
+    fn preview_preserves_accepted_travel_and_discards_only_reversed_tail() {
+        for dy in [110., -110.] {
+            let (mut tab, _, _, vp) = scene(140., "");
+            let start = tab.scroll_y;
+            let pending = remaining(&tab.smooth_scroll).unwrap();
+            assert!(pending > 0.);
+            tab.scroll_at(vp, 100., 100., 0., dy);
+            tab.settle_previewed_root();
+            let expected = start + dy + if dy > 0. { pending } else { 0. };
+            assert_eq!(tab.scroll_y, expected);
+            assert!(!tab.has_active_smooth_scroll());
+        }
+    }
+
+    #[test]
     fn capped_strip_preserves_the_rest_of_a_large_impulse() {
-        let (mut tab, mut fonts, frame, _) = scene(1200., "");
-        let mut layer = Scroll::capture(&mut tab, &frame, &mut fonts, false).unwrap();
+        let (mut tab, _, frame, _) = scene(1200., "");
+        let mut layer = Scroll::capture(&mut tab, &frame, false).unwrap();
         let start = layer.animator.entries[0].last_step_at.unwrap();
         let target = tab.scroll_y + remaining(&tab.smooth_scroll).unwrap();
         assert!(layer.advance(start + Duration::from_millis(80)));
@@ -373,10 +387,10 @@ mod tests {
 
     #[test]
     fn newer_scroll_and_overlapping_layers_keep_authority() {
-        let (mut tab, mut fonts, frame, _) = scene(140., "header{opacity:0.5}");
-        assert!(Scroll::capture(&mut tab, &frame, &mut fonts, false).is_none());
-        let (mut tab, mut fonts, frame, _) = scene(140., "");
-        let mut layer = Scroll::capture(&mut tab, &frame, &mut fonts, false).unwrap();
+        let (mut tab, _, frame, _) = scene(140., "header{opacity:0.5}");
+        assert!(Scroll::capture(&mut tab, &frame, false).is_none());
+        let (mut tab, _, frame, _) = scene(140., "");
+        let mut layer = Scroll::capture(&mut tab, &frame, false).unwrap();
         assert!(layer.advance(Instant::now() + FRAME_PERIOD));
         tab.smooth_scroll.cancel();
         tab.scroll_by(0., -10.);

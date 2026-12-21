@@ -3,6 +3,7 @@
 //! The JS thread retains ownership of the timeline, events and hit testing.
 use super::*;
 use ferrum_layout::LayoutNode;
+mod pan;
 mod scroll;
 
 const FRAME_PERIOD: Duration = Duration::from_nanos(16_666_667);
@@ -20,6 +21,7 @@ struct Scene {
     zoom: f32,
     regions: Vec<Rect>,
     painter: Painter,
+    foreground: bool,
 }
 
 /// Keep just the animated boxes, their descendants and ancestor clips.
@@ -130,6 +132,15 @@ impl Scene {
     }
 
     fn capture(tab: &Tab, frame: &Frame, video: Option<Rect>) -> Option<Self> {
+        Self::capture_mode(tab, frame, video, false)
+    }
+
+    fn capture_mode(
+        tab: &Tab,
+        frame: &Frame,
+        video: Option<Rect>,
+        foreground: bool,
+    ) -> Option<Self> {
         let js = tab.js.as_ref()?;
         let tree = tab.layout.as_ref()?;
         if tab.needs_style_and_layout
@@ -196,9 +207,11 @@ impl Scene {
             return None;
         }
         let scroll = (tab.scroll_x, tab.scroll_y);
-        if !tree.motion_regions_fit(scroll, z, &regions, &part.targets, |id| {
-            part.remap.contains_key(&id)
-        }) {
+        if !foreground
+            && !tree.motion_regions_fit(scroll, z, &regions, &part.targets, |id| {
+                part.remap.contains_key(&id)
+            })
+        {
             return None;
         }
         part.remap
@@ -217,6 +230,7 @@ impl Scene {
             zoom: z,
             regions,
             painter,
+            foreground,
         })
     }
 
@@ -227,7 +241,7 @@ impl Scene {
             width: self.painter.width as f32,
             height: self.painter.height as f32,
         };
-        paint_dirty_rects_with_sprites(
+        ferrum_layout::paint_plane(
             None,
             &mut self.painter,
             fonts,
@@ -251,6 +265,7 @@ impl Scene {
                 elem_scroll_y: None,
             },
             &self.regions,
+            self.foreground.then_some(true),
         );
     }
 
@@ -258,6 +273,10 @@ impl Scene {
     // them. This excludes overlaps with frames, custom fonts and UI overlays
     // the independent painter cannot reproduce.
     fn validate(&mut self, fonts: &mut FontSystem) -> bool {
+        self.validate_on(fonts, None)
+    }
+
+    fn validate_on(&mut self, fonts: &mut FontSystem, base: Option<&[u32]>) -> bool {
         let w = self.painter.width as usize;
         let h = self.painter.height as usize;
         let spans: Vec<_> = self
@@ -272,6 +291,9 @@ impl Scene {
             .iter()
             .flat_map(|s| self.painter.pixels[s.clone()].iter().copied())
             .collect();
+        if let Some(pixels) = base {
+            self.painter.pixels.copy_from_slice(pixels);
+        }
         self.paint(fonts);
         // An antialiased edge can round differently when the same layer is
         // rasterized into a smaller clip. Allow one RGB level on sparse edge
@@ -324,6 +346,7 @@ impl Scene {
 enum Content {
     Animation(Scene),
     Scroll(scroll::Scroll),
+    Pan(pan::Pan),
 }
 
 struct Job {
@@ -332,6 +355,11 @@ struct Job {
     version: u64,
     epoch: u64,
     view: View,
+    meta: Arc<Mutex<Metadata>>,
+    previewed: Arc<AtomicBool>,
+}
+
+struct Metadata {
     ack: u64,
     status: Status,
     segments: (usize, u64),
@@ -345,9 +373,46 @@ pub(super) struct MotionPump {
     tx: Option<SyncSender<()>>,
     scrolling: bool,
     presented: Arc<Mutex<Option<(u64, scroll::Progress)>>>,
+    previewed: Arc<AtomicBool>,
+    meta: Option<Arc<Mutex<Metadata>>>,
 }
 
 impl MotionPump {
+    pub(super) fn has_preview(&self) -> bool {
+        self.previewed.load(Ordering::Acquire)
+    }
+
+    /// Called with the packet writer held. Metadata-only updates must not
+    /// stop animation, and later samples must never rewind an ack or URL.
+    pub(super) fn refresh(&self, update: &Update) {
+        let Some(shared) = &self.meta else { return };
+        let mut meta = lock(shared);
+        if let Some(status) = &update.status {
+            if status.generation != meta.status.generation
+                || status.scroll != meta.status.scroll
+                || status.height != meta.status.height
+                || status.zoom != meta.status.zoom
+                || status.top_layer != meta.status.top_layer
+            {
+                self.epoch.fetch_add(1, Ordering::Release);
+            }
+            meta.status = status.clone();
+        }
+        meta.ack = update.ack;
+        meta.segments = update.segments;
+    }
+
+    pub(super) fn take_preview(&self, link: &Link) -> bool {
+        if self.tx.is_none() {
+            return false;
+        }
+        let _writer = lock(&link.writer);
+        let shown = self.previewed.swap(false, Ordering::AcqRel);
+        if shown {
+            self.epoch.fetch_add(1, Ordering::Release);
+        }
+        shown
+    }
     pub(super) fn finish_scroll(&mut self, tab: &mut Tab, link: &Link, version: u64) {
         if !std::mem::take(&mut self.scrolling) {
             return;
@@ -398,9 +463,14 @@ impl MotionPump {
             return;
         }
         let video = renderer.video_target.map(|(_, dest, _)| dest);
-        let scene = if let Some(scroll) =
-            scroll::Scroll::capture(&mut renderer.tab, frame, &mut renderer.fonts, view.caret)
+        let recent = renderer
+            .last_scroll_input
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        let scene = if video.is_none()
+            && let Some(layer) = pan::Pan::capture(&mut renderer.tab, frame, view.caret, recent)
         {
+            Content::Pan(layer)
+        } else if let Some(scroll) = scroll::Scroll::capture(&mut renderer.tab, frame, view.caret) {
             Content::Scroll(scroll)
         } else if let Some(animation) = Scene::capture(&renderer.tab, frame, video) {
             Content::Animation(animation)
@@ -440,6 +510,17 @@ impl MotionPump {
                                         && scene.advance(&mut fonts, now)
                                 }
                                 Content::Scroll(scroll) => scroll.advance(now),
+                                Content::Pan(pan) => {
+                                    match pan.sample(&pipe, &mut fonts, now, first) {
+                                        None => break,
+                                        Some(false) => {
+                                            first = false;
+                                            deadline = Instant::now() + FRAME_PERIOD;
+                                            continue;
+                                        }
+                                        Some(true) => true,
+                                    }
+                                }
                             };
                             if !advanced {
                                 break;
@@ -467,16 +548,22 @@ impl MotionPump {
         let Some(next) = renderer.next_frame_seq.checked_add(RESERVED) else {
             return;
         };
-        self.scrolling = matches!(scene, Content::Scroll(_));
+        self.scrolling = matches!(scene, Content::Scroll(_))
+            || matches!(&scene, Content::Pan(pan) if pan.accepted());
+        let meta = Arc::new(Mutex::new(Metadata {
+            ack: update.ack,
+            status: status.clone(),
+            segments: update.segments,
+        }));
+        self.meta = Some(meta.clone());
         let job = Job {
             scene,
             seq: frame.seq,
             version,
             epoch,
             view,
-            ack: update.ack,
-            status: status.clone(),
-            segments: update.segments,
+            meta,
+            previewed: self.previewed.clone(),
         };
         renderer.next_frame_seq = next;
         let displaced = lock(&self.latest).replace(job);
@@ -516,11 +603,20 @@ impl Job {
         sampled: &AtomicBool,
         presented: &Mutex<Option<(u64, scroll::Progress)>>,
     ) {
+        let preview = matches!(&self.scene, Content::Pan(pan) if pan.previewing());
+        let scroll_y = match &self.scene {
+            Content::Pan(pan) => Some(pan.y()),
+            Content::Scroll(scroll) => Some(scroll.progress().y),
+            _ => None,
+        };
         let (painter, video_shift_y, progress) = match &mut self.scene {
             Content::Animation(scene) => (&mut scene.painter, 0, None),
+            Content::Pan(pan) => {
+                let progress = pan.progress();
+                (&mut pan.painter, 0, progress)
+            }
             Content::Scroll(scroll) => {
                 let progress = scroll.progress();
-                self.status.scroll.1 = progress.y;
                 let shift = scroll.video_shift();
                 (&mut scroll.painter, shift, Some(progress))
             }
@@ -541,20 +637,33 @@ impl Job {
             shm_id: shared.shm_id,
             slot: shared.slot,
         };
+        let writer = lock(&link.writer);
+        if self.epoch != epoch.load(Ordering::Acquire)
+            || self.version != pipe.interrupt.version()
+            || (preview && !pipe.interrupt.is_yield_requested())
+        {
+            drop(writer);
+            shm.release(release);
+            return;
+        }
+        let meta = lock(&self.meta);
+        let mut status = meta.status.clone();
+        if let Some(y) = scroll_y {
+            status.scroll.1 = y;
+        }
         let (update, _) = Update::from_output(
             Output {
-                ack: self.ack,
-                status: Some(self.status.clone()),
+                ack: meta.ack,
+                status: Some(status),
                 ..Output::default()
             },
             None,
-            self.segments,
+            meta.segments,
             Some(shared),
             None,
             0,
         );
         let sent = Packet::new(UPDATE, self.version, &update).is_ok_and(|packet| {
-            let writer = lock(&link.writer);
             if self.epoch != epoch.load(Ordering::Acquire)
                 || self.version != pipe.interrupt.version()
             {
@@ -562,11 +671,16 @@ impl Job {
             }
             sampled.store(true, Ordering::Release);
             let sent = packet.send(&mut writer.lock()).is_ok();
+            if sent && preview {
+                self.previewed.store(true, Ordering::Release);
+            }
             if sent && let Some(progress) = progress {
                 *lock(presented) = Some((self.version, progress));
             }
             sent
         });
+        drop(meta);
+        drop(writer);
         if !sent {
             shm.release(release);
         }
