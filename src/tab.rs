@@ -3961,6 +3961,11 @@ impl Tab {
         rt.frames.host_managed = true;
         rt.set_gpu_video_overlay(self.gpu_video_overlay_enabled);
         rt.initialize_visibility(self.page_visible,self.page_focused);
+        if self.frames.context.is_none() && !self.frames.is_visual_mirror
+            && self.popup_sandbox.is_none() && final_url.is_https()
+        {
+            rt.connect_gamepads(self.permissions_policy.allows_self("gamepad", &final_url.web_origin()));
+        }
         if !self.frames.is_visual_mirror {
             rt.restrict_fullscreen(self.allow_fullscreen);
         }

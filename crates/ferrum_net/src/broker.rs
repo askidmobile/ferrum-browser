@@ -144,6 +144,9 @@ pub struct Attachment {
 struct Context {
     top: Url,
     main: Option<HttpRequest>,
+    // Keep the server's fields in the browser. Device access cannot be
+    // authorized by a permission assertion from the sandbox.
+    top_permissions: Option<Vec<String>>,
     sources: Vec<(Url, Option<CspPolicy>, crate::EmbedderPolicy)>,
     transport: Transport,
     attachment: Option<Attachment>,
@@ -205,6 +208,7 @@ impl Network {
             ctx: Arc::new(Mutex::new(Context {
                 top,
                 main,
+                top_permissions: None,
                 sources,
                 transport: Transport::default(),
                 attachment: None,
@@ -229,6 +233,11 @@ impl Network {
     }
     pub fn top(&self) -> Url {
         self.context().top.clone()
+    }
+    /// Only populated for the response to the authorized top-level request.
+    pub fn top_permissions(&self) -> Option<(Url, Vec<String>)> {
+        let ctx = self.context();
+        Some((ctx.top.clone(), ctx.top_permissions.clone()?))
     }
     pub fn transport(&self) -> Transport {
         self.context().transport.clone()
@@ -358,6 +367,18 @@ impl Network {
                     from_cache: resp.from_cache,
                     csp: resp.csp.is_some(),
                 };
+                if (200..300).contains(&resp.status)
+                    && !matches!(resp.status, 204 | 205)
+                    && !resp.csp.as_ref().is_some_and(|p| p.has_directive("sandbox"))
+                    && resp.header("content-disposition").is_none()
+                {
+                    ctx.top_permissions = Some(
+                        resp.headers.iter()
+                            .filter(|(key, _)| key.eq_ignore_ascii_case("Permissions-Policy"))
+                            .map(|(_, value)| value.clone())
+                            .collect(),
+                    );
+                }
                 // Save only the actual response the browser received. The
                 // renderer cannot submit bytes, a filename or a destination.
                 if let Some(filename) = resp
@@ -576,6 +597,28 @@ mod tests {
         let mut client = HttpClient::for_renderer(peer);
         client.set_document_id(7);
         (net, client)
+    }
+
+    #[test]
+    fn top_permissions_come_only_from_the_main_response() {
+        let (url, server) = server(2, |index, _, mut s| {
+            let fields = if index == 0 {
+                "Permissions-Policy: camera=()\r\npermissions-policy: gamepad=()"
+            } else {
+                "Permissions-Policy: gamepad=*"
+            };
+            write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\n{fields}\r\nContent-Length: 2\r\n\r\nok").unwrap();
+        });
+        let (net, client) = pair(&url, true);
+        assert!(net.top_permissions().is_none());
+        client.fetch_url(&url).unwrap();
+        let policy = net.top_permissions().unwrap();
+        assert_eq!(policy.0, url);
+        assert_eq!(policy.1, ["camera=()", "gamepad=()"]);
+        let req = HttpRequest::subresource_get(url.join("item").unwrap(), &url);
+        client.send_for_script(req, &url, None, Credentials::SameOrigin).unwrap();
+        assert_eq!(net.top_permissions(), Some(policy));
+        server.join().unwrap();
     }
 
     #[test]
