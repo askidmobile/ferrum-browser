@@ -14,6 +14,26 @@
 
 use core::arch::{asm, x86_64::*};
 
+/// # Safety
+/// The caller has checked AVX2 support.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn sum_bytes(bytes: &[u8]) -> u64 {
+    let mut chunks = bytes.chunks_exact(32);
+    let zero = _mm256_setzero_si256();
+    let mut acc = zero;
+    for chunk in &mut chunks {
+        // SAFETY: Every complete chunk provides 32 readable bytes. The
+        // unaligned load also supports views with a nonzero byte offset.
+        let v = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast()) };
+        acc = _mm256_add_epi64(acc, _mm256_sad_epu8(v, zero));
+    }
+    let mut lanes = [0u64; 4];
+    // SAFETY: Four u64 lanes provide exactly 32 writable bytes.
+    unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), acc) };
+    let total = lanes.into_iter().fold(0u64, u64::wrapping_add);
+    chunks.remainder().iter().fold(total, |sum, &b| sum.wrapping_add(u64::from(b)))
+}
+
 /// 32-byte/iter AVX2 `asm!` prefix scanner for ASCII whitespace
 /// (`0x09..=0x0D` or `0x20`) while tracking whether any `\n` (`0x0A`) or `\r`
 /// (`0x0D`) occurred strictly before the first non-whitespace byte.

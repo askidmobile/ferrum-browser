@@ -1,6 +1,7 @@
 use super::*;
 use ferrum_html::parse_html;
 mod access;
+mod loops;
 
 fn runtime() -> JsRuntime {
     JsRuntime::new(

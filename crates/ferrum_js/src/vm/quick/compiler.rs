@@ -2,6 +2,7 @@
 //! checked before publishing any code, even branches not taken during warmup.
 //! Every statement leaves an empty operand stack and every expression one value.
 use super::*;
+mod loops;
 
 type Build<T = ()> = Result<T, Reject>;
 
@@ -13,6 +14,7 @@ struct Builder<'a> {
     names: Vec<(&'a str, u8)>,
     slots: usize,
     constants: Vec<(u8, JsString)>,
+    loops: Vec<loops::Loop<'a>>,
     ops: Vec<Op>,
     strict: bool,
 }
@@ -48,6 +50,7 @@ pub(super) fn compile(ast: &FunctionAst) -> Build<Program> {
         names: Vec::new(),
         slots: 0,
         constants: Vec::new(),
+        loops: Vec::new(),
         ops: Vec::new(),
         strict: ast.strict,
     };
@@ -151,9 +154,28 @@ impl<'a> Builder<'a> {
             }
             JsStmt::With(_) => return Err(Reject::DynamicScope),
             JsStmt::FuncDecl(_) | JsStmt::ClassDecl(_) => return Err(Reject::Closure),
-            JsStmt::For(_) | JsStmt::ForInOf(_) | JsStmt::While(_) | JsStmt::DoWhile(_) => {
-                return Err(Reject::Loop);
+            JsStmt::For(f) if f.ic.hot.accelerated.load(Ordering::Relaxed) => return Err(Reject::Loop),
+            JsStmt::While(w) if w.hot.accelerated.load(Ordering::Relaxed) => return Err(Reject::Loop),
+            JsStmt::For(f) => {
+                if let Some(init) = &f.init {
+                    self.vars(init, depth + 1, left)?;
+                }
+                self.vars(&f.body, depth + 1, left)?;
             }
+            JsStmt::While(w) => self.vars(&w.body, depth + 1, left)?,
+            JsStmt::DoWhile(d) => self.vars(&d.body, depth + 1, left)?,
+            JsStmt::ForInOf(f) if f.is_of && !f.is_await => {
+                if f.var_kind == Some(VarKind::Var) {
+                    let BindingPattern::Ident(name) = &f.pattern else {
+                        return Err(Reject::Binding);
+                    };
+                    if self.local(name).is_none() {
+                        self.declare(name, VarKind::Var)?;
+                    }
+                }
+                self.vars(&f.body, depth + 1, left)?;
+            }
+            JsStmt::ForInOf(_) => return Err(Reject::Loop),
             _ => {}
         }
         Ok(())
@@ -205,6 +227,15 @@ impl<'a> Builder<'a> {
         match stmt {
             JsStmt::Strict | JsStmt::Empty => {}
             JsStmt::Block(list) => self.block(list, depth)?,
+            JsStmt::For(f) => {
+                self.counted(&f.label, f.init.as_ref(), f.cond.as_ref(), f.step.as_ref(),
+                    &f.body, depth)?;
+            }
+            JsStmt::While(w) => self.counted(&w.label, None, Some(&w.cond), None, &w.body, depth)?,
+            JsStmt::DoWhile(d) => self.do_while(d, depth)?,
+            JsStmt::ForInOf(f) if f.is_of && !f.is_await => self.for_of(f, depth)?,
+            JsStmt::Break(label) => self.transfer(label, false)?,
+            JsStmt::Continue(label) => self.transfer(label, true)?,
             JsStmt::VarDecl { kind, decls } if !kind.resource() => {
                 for (pat, init) in decls {
                     let BindingPattern::Ident(name) = pat else {
@@ -243,7 +274,7 @@ impl<'a> Builder<'a> {
                 if let Some(plan) = Returned::plan(expr, &self.names) {
                     self.push(Op::Closure(plan))?;
                 } else {
-                    self.value(expr, depth, self.strict)?;
+                    self.value(expr, depth, self.can_tail_call())?;
                 }
                 self.push(Op::Return)?;
             }

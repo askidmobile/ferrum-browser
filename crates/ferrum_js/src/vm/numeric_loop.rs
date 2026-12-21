@@ -3,7 +3,10 @@
 //! of bindings and commits its stores only after all guards succeed. A
 //! failed guard replays *that iteration* in the ordinary interpreter.
 use super::*;
+use std::borrow::Cow;
 mod compiler;
+mod reduction;
+pub(crate) use compiler::Template;
 
 const WARMUP: u8 = 12;
 const REGISTERS: usize = 128;
@@ -30,6 +33,7 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[derive(Clone, Copy)]
 enum Op {
     Arithmetic(JsBinOp, Reg, Reg, Reg),
     Unary(JsUnaryOp, Reg, Reg),
@@ -83,6 +87,7 @@ struct Sequence {
     /// Empty dense array that the loop appends to; stores may grow it.
     growable: bool,
 }
+#[derive(Clone, Copy)]
 struct Store {
     sequence: usize,
     index: Reg,
@@ -99,6 +104,7 @@ struct Append<'a> {
     unit: Reg,
     suffix: Vec<u16>,
 }
+#[derive(Clone, Copy)]
 enum Completion {
     Empty,
     Undefined,
@@ -109,14 +115,24 @@ struct Plan<'a> {
     arrays: Vec<Sequence>,
     buffers: Vec<Rc<std::cell::RefCell<Vec<u8>>>>,
     buffer_written: Vec<bool>,
-    code: Vec<Op>,
+    code: Cow<'a, [Op]>,
     const_regs: Vec<(f64, Reg)>,
-    stores: Vec<Store>,
+    stores: Cow<'a, [Store]>,
     regs: Box<[f64; REGISTERS]>,
     count: usize,
     inspected: usize,
     completion: Completion,
     append: Option<Append<'a>>,
+    // All references into the live heap and environment stay in this plan.
+    template: Option<&'a Template>,
+    inputs: Option<compiler::Inputs<'a>>,
+}
+
+struct Lowered {
+    code: Vec<super::numeric_vm::BcInst>,
+    stores: Vec<super::numeric_vm::DeferredStore>,
+    completion_reg: i32,
+    reduction: Option<reduction::Reduction>,
 }
 
 #[inline]
@@ -278,7 +294,7 @@ impl Plan<'_> {
         bufs: &mut [BorrowedBuf<'_>],
         last: &mut JsVal,
     ) -> Option<bool> {
-        for op in &self.code {
+        for op in self.code.iter() {
             let r = &mut self.regs;
             match *op {
                 Op::Arithmetic(op, l, b, d) => {
@@ -336,7 +352,7 @@ impl Plan<'_> {
             }
             output.suffix.push(integer_bits(r[output.unit as usize]) as u16);
         }
-        for s in &self.stores {
+        for s in self.stores.iter() {
             self.arrays[s.sequence].save(
                 rt,
                 bufs,
@@ -356,82 +372,12 @@ impl Plan<'_> {
         }
         Some(true)
     }
-    fn try_run_bytecode(
-        &mut self,
-        rt: &mut JsRuntime,
-        bufs: &mut [BorrowedBuf<'_>],
-        last: &mut JsVal,
-        cost: usize,
-    ) -> Option<(bool, bool, u32)> {
+    fn lower(&self) -> Option<Lowered> {
         use super::numeric_vm::*;
-        if self.append.is_some() || self.arrays.iter().any(|a| a.growable) {
-            return None;
-        }
-
-        // 1. Prepare contiguous `SeqDesc` descriptors (snapshotting small dense numeric arrays).
-        let mut dense_snapshots: Vec<(usize, ObjId, Vec<f64>, bool, Option<Vec<u8>>)> =
-            Vec::new();
-        let mut seq_kinds: Vec<u32> = Vec::with_capacity(self.arrays.len());
-        let mut array_written = vec![false; self.arrays.len()];
-        for s in &self.stores {
-            array_written[s.sequence] = true;
-        }
-        for (idx, arr) in self.arrays.iter().enumerate() {
-            match &arr.elements {
-                Elements::Properties(_) => seq_kinds.push(SEQ_F64),
-                Elements::Ascii(_) | Elements::Utf16(_) if array_written[idx] => return None,
-                Elements::Ascii(_) => seq_kinds.push(SEQ_U8),
-                Elements::Utf16(_) => seq_kinds.push(SEQ_U16),
-                Elements::Dense(id) => {
-                    if arr.length > 8192 {
-                        return None;
-                    }
-                    let ObjectKind::Array(items) = &rt.heap[id.0].kind else {
-                        return None;
-                    };
-                    let mut snap = Vec::with_capacity(items.len());
-                    let mut bits = vec![0u8; items.len().div_ceil(8)];
-                    let mut any_missing = false;
-                    for (i, item) in items.iter().enumerate() {
-                        match *item {
-                            JsVal::Number(v) => {
-                                snap.push(v);
-                                bits[i >> 3] |= 1 << (i & 7);
-                            }
-                            _ => {
-                                snap.push(0.0);
-                                any_missing = true;
-                            }
-                        }
-                    }
-                    let defined = any_missing.then_some(bits);
-                    dense_snapshots.push((idx, *id, snap, array_written[idx], defined));
-                    seq_kinds.push(SEQ_F64);
-                }
-                Elements::Typed(kind, _, _, _) => {
-                    let sk = match kind {
-                        TypedKind::Float64 => SEQ_F64,
-                        TypedKind::Uint8 => SEQ_U8,
-                        TypedKind::Int8 => SEQ_I8,
-                        TypedKind::Uint8Clamped => SEQ_U8_CLAMPED,
-                        TypedKind::Uint16 => SEQ_U16,
-                        TypedKind::Int16 => SEQ_I16,
-                        TypedKind::Uint32 => SEQ_U32,
-                        TypedKind::Int32 => SEQ_I32,
-                        TypedKind::Float32 => SEQ_F32,
-                        TypedKind::Float16 | TypedKind::BigInt64 | TypedKind::BigUint64 => {
-                            return None;
-                        }
-                    };
-                    seq_kinds.push(sk);
-                }
-            }
-        }
-
-        // 2. Lower SSA `Op` stream into flat 8-byte `BcInst` bytecode.
+        // Lower SSA `Op` stream into flat 8-byte `BcInst` bytecode.
         let mut code: Vec<BcInst> = Vec::with_capacity(self.code.len() + self.scalars.len() + 4);
         let mut next_reg = self.count;
-        for op in &self.code {
+        for op in self.code.iter() {
             match *op {
                 Op::Test(v) => code.push(BcInst::new(OP_TEST_EXIT, 0, v, 0, 0)),
                 Op::SideExit(v) => code.push(BcInst::new(OP_SIDE_EXIT, 0, v, 0, 0)),
@@ -544,6 +490,92 @@ impl Plan<'_> {
         }
         code.push(BcInst::new(OP_BACKEDGE, 0, 0, 0, 0));
 
+        Some(Lowered { code, stores, completion_reg, reduction: reduction::Reduction::detect(self) })
+    }
+
+    fn try_run_bytecode(
+        &mut self,
+        rt: &mut JsRuntime,
+        bufs: &mut [BorrowedBuf<'_>],
+        last: &mut JsVal,
+        cost: usize,
+    ) -> Option<(bool, bool, u32)> {
+        use super::numeric_vm::*;
+        if self.append.is_some() || self.arrays.iter().any(|a| a.growable) {
+            return None;
+        }
+
+        // 1. Prepare contiguous `SeqDesc` descriptors (snapshotting small dense numeric arrays).
+        let mut dense_snapshots: Vec<(usize, ObjId, Vec<f64>, bool, Option<Vec<u8>>)> =
+            Vec::new();
+        let mut seq_kinds: Vec<u32> = Vec::with_capacity(self.arrays.len());
+        let mut array_written = vec![false; self.arrays.len()];
+        for s in self.stores.iter() {
+            array_written[s.sequence] = true;
+        }
+        for (idx, arr) in self.arrays.iter().enumerate() {
+            match &arr.elements {
+                Elements::Properties(_) => seq_kinds.push(SEQ_F64),
+                Elements::Ascii(_) | Elements::Utf16(_) if array_written[idx] => return None,
+                Elements::Ascii(_) => seq_kinds.push(SEQ_U8),
+                Elements::Utf16(_) => seq_kinds.push(SEQ_U16),
+                Elements::Dense(id) => {
+                    if arr.length > 8192 {
+                        return None;
+                    }
+                    let ObjectKind::Array(items) = &rt.heap[id.0].kind else {
+                        return None;
+                    };
+                    let mut snap = Vec::with_capacity(items.len());
+                    let mut defined: Option<Vec<u8>> = None;
+                    for (i, item) in items.iter().enumerate() {
+                        match *item {
+                            JsVal::Number(v) => snap.push(v),
+                            _ => {
+                                snap.push(0.0);
+                                // Allocate a validity map only for a mixed or
+                                // sparse array. All preceding values are numbers.
+                                let bits = defined.get_or_insert_with(|| vec![0xff; items.len().div_ceil(8)]);
+                                bits[i >> 3] &= !(1 << (i & 7));
+                            }
+                        }
+                    }
+                    dense_snapshots.push((idx, *id, snap, array_written[idx], defined));
+                    seq_kinds.push(SEQ_F64);
+                }
+                Elements::Typed(kind, _, _, _) => {
+                    let sk = match kind {
+                        TypedKind::Float64 => SEQ_F64,
+                        TypedKind::Uint8 => SEQ_U8,
+                        TypedKind::Int8 => SEQ_I8,
+                        TypedKind::Uint8Clamped => SEQ_U8_CLAMPED,
+                        TypedKind::Uint16 => SEQ_U16,
+                        TypedKind::Int16 => SEQ_I16,
+                        TypedKind::Uint32 => SEQ_U32,
+                        TypedKind::Int32 => SEQ_I32,
+                        TypedKind::Float32 => SEQ_F32,
+                        TypedKind::Float16 | TypedKind::BigInt64 | TypedKind::BigUint64 => {
+                            return None;
+                        }
+                    };
+                    seq_kinds.push(sk);
+                }
+            }
+        }
+
+        // 2. Lower once for an immutable, validated template. Nothing
+        // pointing into this activation is stored in the bytecode.
+        let local;
+        let lowered = if let Some(template) = self.template {
+            template.lowered.get_or_init(|| self.lower()).as_ref()?
+        } else {
+            local = self.lower()?;
+            &local
+        };
+        let code = &lowered.code;
+        let stores = &lowered.stores;
+        let completion_reg = lowered.completion_reg;
+
         // 3. Build `SeqDesc` pointer table (borrowing `bufs`, `Properties`, and `dense_snapshots`).
         let mut seqs: Vec<SeqDesc> = Vec::with_capacity(self.arrays.len());
         let mut snap_cursor = 0usize;
@@ -601,6 +633,19 @@ impl Plan<'_> {
                 break (false, false);
             }
             let chunk = max_iters.min(4096);
+            let fused = lowered.reduction.and_then(|sum| {
+                let array = &self.arrays[0];
+                let dense = match &array.elements {
+                    Elements::Dense(_) => {
+                        let (_, _, values, _, bitmap) = dense_snapshots.first()?;
+                        if bitmap.is_some() { return None; }
+                        Some(values.as_slice())
+                    }
+                    Elements::Properties(data) => Some(data.as_slice()),
+                    _ => None,
+                };
+                sum.run(&mut self.regs, array, bufs, dense, chunk)
+            });
             let mut ctx = VmExecCtx {
                 code: code.as_ptr(),
                 regs: self.regs.as_mut_ptr(),
@@ -616,18 +661,24 @@ impl Plan<'_> {
                 _pad: 0,
                 helpers: &JS_VM_HELPERS,
             };
-            // SAFETY: All pointers, register indices (< 128), sequence bounds, and jump
-            // targets were validated during lowering above and live across this call.
-            #[cfg(test)]
-            if FORCE_PORTABLE_BYTECODE.with(|f| f.get()) {
-                unsafe { exec_bytecode_portable(&mut ctx) };
+            if let Some((count, value)) = fused {
+                ctx.iters_done = count;
+                ctx.completion_val = value;
+                ctx.exit_status = if count == chunk { EXIT_BUDGET } else { EXIT_FINISHED };
             } else {
-                unsafe { exec_bytecode(&mut ctx) };
+                // SAFETY: All pointers, register indices (< 128), sequence bounds, and jump
+                // targets were validated during lowering above and live across this call.
+                #[cfg(test)]
+                if FORCE_PORTABLE_BYTECODE.with(|f| f.get()) {
+                    unsafe { exec_bytecode_portable(&mut ctx) };
+                } else {
+                    unsafe { exec_bytecode(&mut ctx) };
+                }
+                #[cfg(not(test))]
+                unsafe {
+                    exec_bytecode(&mut ctx)
+                };
             }
-            #[cfg(not(test))]
-            unsafe {
-                exec_bytecode(&mut ctx)
-            };
             #[cfg(any(test, feature = "conformance"))]
             NUMERIC_BYTECODE_STATS.with(|c| {
                 let (entries, chunks, iters, bitmaps) = c.get();
@@ -758,7 +809,7 @@ impl JsRuntime {
         if self.step_budget < 64 || ferrum_platform::stack_is_low() {
             return Ok(false);
         }
-        let Some(mut plan) = Plan::compile(self, env, test, body, step, this_val) else {
+        let Some(mut plan) = Plan::prepare(self, env, test, body, step, this_val, hot) else {
             return Ok(false);
         };
         hot.mark_hot(self.runtime_id);
@@ -819,6 +870,11 @@ impl JsRuntime {
             return Err(self.throw_str("AbortError: Script interrupted"));
         }
         if iters >= u32::from(WARMUP) {
+            // A hot straight-line loop may inline a numeric helper. Keep
+            // this fast path when the surrounding function later warms up.
+            if finished {
+                hot.accelerated.store(true, Ordering::Relaxed);
+            }
             *warm = 0;
         }
         Ok(finished)
@@ -839,6 +895,7 @@ pub(super) fn hot(warm: &mut u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod reuse;
     use ferrum_html::parse_html;
     use ferrum_net::{HttpClient, Url};
 

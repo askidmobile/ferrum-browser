@@ -36,7 +36,7 @@ mod buffers;
 pub(crate) mod bigints;
 mod numeric_vm;
 pub use numeric_vm::uses_native_vm;
-mod numeric_loop;
+pub(crate) mod numeric_loop;
 mod math;
 mod timers;
 #[cfg(test)]
