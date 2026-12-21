@@ -220,9 +220,14 @@ impl Scene {
             return None;
         }
         if !foreground
-            && !tree.motion_regions_fit(scroll, z, &regions, &part.targets, |id| {
-                part.remap.contains_key(&id)
-            })
+            && !tree.motion_regions_fit_in(
+                Some(&js.doc),
+                scroll,
+                z,
+                &regions,
+                &part.targets,
+                |id| part.remap.contains_key(&id),
+            )
         {
             return None;
         }
@@ -828,6 +833,91 @@ mod tests {
     }
 
     #[test]
+    fn fractional_edge_keeps_a_rotating_indicator_after_a_wheel_reversal() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 400., 400.);
+        let html = r#"<!doctype html><style>
+            body{margin:0;background:white}
+            main{height:1000px;background:#eaf1f9}
+            #spin{position:absolute;left:50px;top:1029px;width:36px;height:36px;border-radius:50%;border:5px solid transparent;border-top-color:#222;animation:spin 20s linear infinite}
+            @keyframes spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+            </style><header onwheel="return false" style="position:fixed;z-index:15;top:0;left:0;right:0;height:56px;background:rgba(220,225,230,0.96)"></header>
+            <div id=spin></div><main></main><div style="height:322.5px"></div>"#;
+        tab.install_html_document(url, html.to_owned(), None, None, &mut storage);
+        tab.set_smooth_wheel_enabled(true);
+        let mut fonts = FontSystem::new();
+        tab.tick(&mut storage);
+        tab.ensure_layout(&mut fonts);
+        tab.scroll_by(0., 2000.);
+        let vp = Rect {
+            x: 0.,
+            y: 0.,
+            width: 400.,
+            height: 400.,
+        };
+        let mut painter = Painter::new(400, 400);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        let frame = Frame::from_owned(400, 400, painter.pixels, 2);
+        let point = (vp, 150., 310.);
+        assert!(
+            tab.js.as_ref().unwrap().compositor_animations().is_some(),
+            "track"
+        );
+        assert!(Scene::capture(&tab, &frame, None).is_some(), "scene");
+        let Some(Content::Pan(mut pan)) =
+            Content::capture(&mut tab, &frame, None, false, true, Some(point))
+        else {
+            panic!("pan")
+        };
+        let pipe = Pipe::new(View {
+            w: 400,
+            h: 400,
+            visible: true,
+            focused: true,
+            dark: false,
+            reduced_motion: false,
+            preserve_net_log: false,
+            lang: crate::i18n::Language::En,
+            caret: false,
+            panel: None,
+            gpu_video: false,
+        });
+        pipe.lock().enqueue(Input::Wheel(
+            vp,
+            point.1,
+            point.2,
+            0.,
+            -100.,
+            Modifiers::default(),
+        ));
+        pipe.interrupt.request_yield();
+        let now = Instant::now();
+        assert_eq!(pan.sample(&pipe, &mut fonts, now, true), Some(true));
+        assert_eq!(pan.y(), tab.scroll_y - 100.);
+        let before = pan.painter.pixels.clone();
+        for i in 1..=16 {
+            assert_eq!(
+                pan.sample(
+                    &pipe,
+                    &mut fonts,
+                    now + Duration::from_millis(500 * i),
+                    false
+                ),
+                Some(true)
+            );
+        }
+        assert_ne!(
+            before
+                .iter()
+                .zip(&pan.painter.pixels)
+                .filter(|(a, b)| a != b)
+                .count(),
+            0
+        );
+    }
+
+    #[test]
     fn document_loader_survives_rejected_foreground() {
         let (mut tab, frame) = loader_frame();
         assert!(tab.max_scroll_y() > 0.);
@@ -901,6 +991,21 @@ mod tests {
     fn opaque_box_cannot_hide_missing_backdrop_from_validation() {
         let boxes = "<div id=under></div><div id=moving></div>";
         assert!(capture_boxes(boxes, "").is_none());
+        assert!(capture_boxes(boxes, "#under { background: transparent }").is_some());
+        assert!(
+            capture_boxes(
+                boxes,
+                "#under { background: transparent; border: 1px solid black }"
+            )
+            .is_none()
+        );
+        assert!(
+            capture_boxes(
+                "<img id=under><div id=moving></div>",
+                "#under { background: transparent }"
+            )
+            .is_none()
+        );
         assert!(capture_boxes(boxes, "#under {left:190px}").is_some());
         assert!(capture_boxes(boxes, "#under {height:0}").is_some());
     }

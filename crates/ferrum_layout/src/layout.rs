@@ -567,6 +567,21 @@ impl LayoutTree {
         targets: &std::collections::HashSet<NodeId>,
         retained: impl Fn(NodeId) -> bool,
     ) -> bool {
+        self.motion_regions_fit_in(None, scroll, zoom, regions, targets, retained)
+    }
+
+    /// During capture we can distinguish a plain spacer from a replaced
+    /// leaf whose bitmap is invisible to the layout style. A detached
+    /// compositor sample does not use or retain the original document.
+    pub fn motion_regions_fit_in(
+        &self,
+        doc: Option<&Document>,
+        scroll: (f32, f32),
+        zoom: f32,
+        regions: &[Rect],
+        targets: &std::collections::HashSet<NodeId>,
+        retained: impl Fn(NodeId) -> bool,
+    ) -> bool {
         let placed = self.placements(scroll.0 / zoom, scroll.1 / zoom, None);
         let mut moving = vec![false; placed.len()];
         for (i, sn) in self.static_nodes.iter().enumerate() {
@@ -630,6 +645,17 @@ impl LayoutTree {
             }
             if node.list_marker_rect().is_some_and(|r| !check(r, 4.)) { return false; }
             if represented || !Self::node_paints_itself(node) { continue; }
+            if node.children.is_empty() && node.pseudo_origin.is_none()
+                && node.style.box_shadows.is_empty() && !node.style.outline_visible
+                && !Self::node_has_paint(node)
+                && let Some(id) = node.dom_node
+                && let Some(el) = doc.and_then(|d| d.as_element(id))
+                && el.namespace == ferrum_html::Namespace::Html
+                && matches!(el.tag_name.as_str(), "div" | "span" | "section")
+                && node.overlay_scrollbars(sn.scroll_limits) == (false,false)
+            {
+                continue;
+            }
             let mut pad = 0.0_f32;
             if node.style.outline_visible {
                 pad = node.style.outline_width + node.style.outline_offset.max(0.) + 2.;
@@ -962,6 +988,11 @@ impl LayoutTree {
     /// border, shadow, mask, replaced content, text, marker, filter). Used to skip
     /// transparent fixed/sticky layout wrappers in dirty-rect tracking.
     fn node_paints_itself(ln: &LayoutNode) -> bool {
+        Self::node_has_paint(ln)
+            || (!ln.style.visibility_hidden && ln.children.is_empty() && ln.dom_node.is_some())
+    }
+
+    fn node_has_paint(ln: &LayoutNode) -> bool {
         let st = &ln.style;
         if st.visibility_hidden {
             return false;
@@ -994,9 +1025,7 @@ impl LayoutTree {
         if ln.list_marker.is_some() || !ln.text_runs.is_empty() {
             return true;
         }
-        // Leaf DOM elements may be replaced content (<img>/<svg>/<canvas>/<video>/controls)
-        // whose pixels don't show up in ComputedStyle backgrounds.
-        ln.children.is_empty() && ln.dom_node.is_some()
+        false
     }
 
     /// Collects conservative viewport CSS-pixel bounding rects of every
