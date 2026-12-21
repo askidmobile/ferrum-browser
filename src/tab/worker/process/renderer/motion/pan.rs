@@ -6,7 +6,7 @@ use super::*;
 
 const MARGIN: u32 = 384;
 
-fn root_hit(tab: &mut Tab, (vp, x, y): (Rect, f32, f32)) -> bool {
+fn root_hit(tab: &mut Tab, (vp, x, y): (Rect, f32, f32), scroll_y: f32) -> bool {
     if !vp.contains(x, y) || tab.frame_at(vp, x, y).is_some() {
         return false;
     }
@@ -17,7 +17,7 @@ fn root_hit(tab: &mut Tab, (vp, x, y): (Rect, f32, f32)) -> bool {
         x: &tab.elem_scroll_x,
         y: &tab.elem_scroll_y,
     };
-    let scroll = (tab.scroll_x, tab.scroll_y);
+    let scroll = (tab.scroll_x, scroll_y);
     let (hit, targets) = layout.wheel_hit_and_targets(
         &js.doc,
         &tab.styles,
@@ -66,6 +66,8 @@ pub(super) struct Pan {
     max: f32,
     preview: bool,
     point: Option<(Rect, f32, f32)>,
+    top_hit: bool,
+    bottom_hit: bool,
     offset: i32,
     animator: SmoothWheelAnimator,
     accepted: i32,
@@ -138,12 +140,22 @@ impl Pan {
         let point = if anywhere && simple {
             None
         } else {
-            wheel.filter(|&p| root_hit(tab, p))
+            wheel.filter(|&p| root_hit(tab, p, tab.scroll_y))
         };
         let preview = (anywhere && simple) || point.is_some();
         if fixed.is_none() && (!recent || !preview) {
             return None;
         }
+        // At the end of a feed a wheel packet can reach the boundary
+        // while JS is still running. Validate the hit at the landing point
+        // too so that a following reversal need not wait for another frame.
+        let margin = MARGIN.min(frame.h - 1).min(1_048_576 / frame.w.max(1)) as f32;
+        let top_hit = point.is_some_and(|p| {
+            tab.scroll_y <= margin && (tab.scroll_y == 0. || root_hit(tab, p, 0.))
+        });
+        let bottom_hit = point.is_some_and(|p| {
+            max - tab.scroll_y <= margin && (tab.scroll_y == max || root_hit(tab, p, max))
+        });
         let layout = tab.layout.as_ref()?;
         let header_rows = if simple {
             0
@@ -250,7 +262,6 @@ impl Pan {
                 y,
             })
         };
-        let margin = MARGIN.min(frame.h - 1).min(1_048_576 / frame.w.max(1)) as f32;
         let above = strip(-(tab.scroll_y.min(margin) as i32))?;
         let below = strip((max - tab.scroll_y).min(margin) as i32)?;
         let backing = painter.pixels.clone();
@@ -268,6 +279,8 @@ impl Pan {
             max,
             preview,
             point,
+            top_hit,
+            bottom_hit,
             offset: 0,
             animator: tab.smooth_scroll.clone(),
             accepted: 0,
@@ -318,10 +331,13 @@ impl Pan {
                 {
                     wheel = true;
                     y = (y + dy).clamp(0., self.max);
-                    // A point hit test authorizes one displacement only.
-                    // A clamped impulse at the edge leaves the same hit in
-                    // place, so the next impulse can still reverse direction.
-                    if self.point.is_some() && (y - self.start).abs() >= 0.5 {
+                    // Only the committed point and separately hit-tested
+                    // boundaries are known. Stop before any other target.
+                    if self.point.is_some()
+                        && y != self.start
+                        && !(y == 0. && self.top_hit)
+                        && !(y == self.max && self.bottom_hit)
+                    {
                         break;
                     }
                 }
@@ -542,7 +558,7 @@ mod tests {
             let (mut tab, frame, mut fonts, vp, pipe) = root(html);
             assert!(tab.js.as_mut().unwrap().wheel_may_cancel());
             let blocked = (vp, 145., 14.);
-            assert!(!root_hit(&mut tab, blocked));
+            assert!(!root_hit(&mut tab, blocked, 500.));
             assert!(
                 Pan::capture(
                     &mut tab,
@@ -598,6 +614,50 @@ mod tests {
                     .position(|(a, b)| a != b),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn reversal_uses_the_listener_path_at_the_new_edge() {
+        for blocked in [false, true] {
+            let (mut tab, _, mut fonts, vp, pipe) = root(if blocked {
+                "<aside onwheel='return false' style='position:absolute;top:2810px;left:0;width:300px;height:32px;z-index:4'></aside>"
+            } else {
+                "<aside onwheel='return false' style='position:absolute;top:10px;left:0;width:300px;height:32px'></aside>"
+            });
+            let max = tab.max_scroll_y();
+            tab.scroll_by(0., max - tab.scroll_y - 120.);
+            let mut painter = Painter::new(400, 240);
+            tab.paint(&mut painter, &mut fonts, vp, false);
+            let frame = Frame::from_owned(400, 240, painter.pixels, 3);
+            let point = (vp, 100., 20.);
+            let mut pan = Pan::capture(
+                &mut tab,
+                &frame,
+                false,
+                true,
+                Some(point),
+                &mut Tracks::new(),
+            )
+            .unwrap();
+            assert_eq!(pan.bottom_hit, !blocked);
+            for delta in [180., -80.] {
+                pipe.lock().enqueue(Input::Wheel(
+                    vp,
+                    point.1,
+                    point.2,
+                    0.,
+                    delta,
+                    Modifiers::default(),
+                ));
+            }
+            pipe.interrupt.request_yield();
+            assert_eq!(
+                pan.sample(&pipe, &mut fonts, Instant::now(), true),
+                Some(true)
+            );
+            assert_eq!(pan.y(), if blocked { max } else { max - 80. });
+            assert_eq!(pipe.lock().input.len(), 2);
         }
     }
 
