@@ -140,6 +140,12 @@ fn compiler_publishes_code_only_for_hot_functions() {
     rt.eval_script("subject({x:2})").unwrap();
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     while ast.quick.code.get().is_none() && Instant::now() < deadline {
+        // Parallel tests can temporarily fill the shared compilation queue.
+        if matches!(ast.quick.reason(), Reject::QueueFull | Reject::Capacity) {
+            for _ in 0..RETRY {
+                rt.eval_script("subject({x:2})").unwrap();
+            }
+        }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(ast.quick.code.get().is_some());
@@ -399,8 +405,8 @@ fn syntax_rejections_are_distinct_from_temporary_failures() {
     ast.quick.calls.store(WARMUP, Ordering::Relaxed);
     ast.quick.declined(Reject::Loop);
     assert!(Site::get(&ast, None, &mut None).is_none());
-    assert_eq!(ast.quick.calls.load(Ordering::Relaxed), WARMUP);
-    for reason in [Reject::QueueFull, Reject::Capacity] {
+    assert_eq!(ast.quick.calls.load(Ordering::Relaxed), u8::MAX);
+    for reason in [Reject::QueueFull, Reject::Capacity, Reject::Unavailable] {
         ast.quick.declined(reason);
         for _ in 1..RETRY {
             assert!(Site::get(&ast, None, &mut None).is_none());
@@ -445,4 +451,70 @@ fn profile_resets_and_separates_native_and_compiled_calls() {
         rt.take_function_profile(),
         profile::FunctionProfile::default()
     );
+}
+
+#[test]
+fn expensive_nontrivial_calls_move_the_next_attempt_forward() {
+    let mut rt = runtime();
+    rt.eval_script("function subject(a){let n=a;return n+1}")
+        .unwrap();
+    let ast = definition(&mut rt);
+    let mut probe = None;
+    Site::get(&ast, None, &mut probe);
+    assert!(probe.is_none());
+    Site::get(&ast, None, &mut probe);
+    let mut probe = probe.unwrap();
+    probe.start -= std::time::Duration::from_millis(1);
+    drop(probe);
+    assert_eq!(ast.quick.calls.load(Ordering::Relaxed), WARMUP - 1);
+}
+
+#[test]
+fn compiled_branches_match_at_every_interruptible_step() {
+    for body in [
+        "let n=a; if(a>2 && (n+=2)) { const x=n; return x>4 ? -x : 0; }",
+        "let v; { const a=2;v=a; } v ||= 1; v++; return v + (a && v);",
+        "var x=3; return x>1 && a>2 && x!==a ? +x : !(!a)",
+        "'use strict'; if (a) return (a, a && next(a)); return 0",
+    ] {
+        let mut rt = runtime();
+        rt.eval_script(&format!(
+            "function next(a){{return a+2}} function subject(a){{{body}}}"
+        ))
+        .unwrap();
+        let ast = definition(&mut rt);
+        ast.quick.calls.store(WARMUP, Ordering::Relaxed);
+        let run = |rt: &mut JsRuntime| {
+            let mut outcomes = Vec::new();
+            for src in ["subject(0)", "subject(4)"] {
+                let script = parse_script(src).unwrap();
+                for budget in 1..64 {
+                    let result = rt.eval_parsed(&script, budget);
+                    outcomes.push((result.ok().map(|v| rt.val_to_string(&v)), rt.step_budget));
+                }
+            }
+            outcomes
+        };
+        let expected = run(&mut rt);
+        ast.quick
+            .code
+            .set(Box::new(compile(&ast).unwrap()))
+            .unwrap();
+        assert_eq!(run(&mut rt), expected, "{body}");
+    }
+}
+
+#[test]
+fn super_and_special_bindings_fall_back_before_any_effect() {
+    for source in [
+        "const o={m(){return super.value}}; var subject=o.m",
+        "function subject(){return arguments[0]}",
+        r#"function subject(){return \u0065val("0")}"#,
+        "function subject(a){if (a) return 1; return new.target}",
+        "function subject(o) {with (o) {return value}}",
+    ] {
+        let mut rt = runtime();
+        rt.eval_script(source).unwrap();
+        assert!(compile(&definition(&mut rt)).is_err(), "{source}");
+    }
 }

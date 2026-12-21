@@ -4,7 +4,7 @@
 use super::*;
 use std::sync::{
     OnceLock, Weak,
-    atomic::{AtomicU8, AtomicU64, AtomicUsize},
+    atomic::{AtomicU8, AtomicU32, AtomicUsize},
     mpsc,
 };
 
@@ -29,7 +29,7 @@ static CACHED_OPS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) struct Site {
     calls: AtomicU8,
     reason: AtomicU8,
-    id: AtomicU64,
+    id: AtomicU32,
     code: OnceLock<Box<Program>>,
 }
 
@@ -42,8 +42,8 @@ impl Clone for Site {
 impl Site {
     // An anonymous stable identity is only assigned when profiling. Holding
     // the identity across a GC never keeps an AST or a closure alive.
-    fn id(&self) -> u64 {
-        static SERIAL: AtomicU64 = AtomicU64::new(1);
+    fn id(&self) -> u32 {
+        static SERIAL: AtomicU32 = AtomicU32::new(1);
         match self.id.load(Ordering::Relaxed) {
             0 => {
                 let next = SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -63,8 +63,13 @@ impl Site {
         self.reason.store(reason as u8, Ordering::Relaxed);
         // Retrying a syntax error on each invocation would saturate the
         // compiler. Only transient resource pressure gets another chance.
-        if matches!(reason, Reject::QueueFull | Reject::Capacity) {
+        if matches!(
+            reason,
+            Reject::QueueFull | Reject::Capacity | Reject::Unavailable
+        ) {
             self.calls.store(0, Ordering::Release);
+        } else {
+            self.calls.store(u8::MAX, Ordering::Release);
         }
     }
 
@@ -80,7 +85,11 @@ impl Site {
         }
         let calls = site.calls.load(Ordering::Acquire);
         if calls < WARMUP
-            || (calls < RETRY && matches!(site.reason(), Reject::QueueFull | Reject::Capacity))
+            || (calls < RETRY
+                && matches!(
+                    site.reason(),
+                    Reject::QueueFull | Reject::Capacity | Reject::Unavailable
+                ))
         {
             Self::warmup(ast, tracker, probe);
         }
@@ -96,7 +105,7 @@ impl Site {
         let site = &ast.quick;
         let limit = match site.reason() {
             Reject::Cold => WARMUP,
-            Reject::QueueFull | Reject::Capacity => RETRY,
+            Reject::QueueFull | Reject::Capacity | Reject::Unavailable => RETRY,
             _ => return,
         };
         let count = site
@@ -197,10 +206,14 @@ fn schedule(ast: &Arc<FunctionAst>, tracker: Option<&Tracker>) {
         return;
     }
     // At most one compiler per process, including pages with many workers.
-    static SENDER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
-    let Some(tx) = SENDER.get_or_init(|| {
+    static SENDER: std::sync::Mutex<Option<mpsc::SyncSender<Job>>> = std::sync::Mutex::new(None);
+    let Ok(mut sender) = SENDER.try_lock() else {
+        reject(Reject::QueueFull);
+        return;
+    };
+    if sender.is_none() {
         let (tx, rx) = mpsc::sync_channel::<Job>(QUEUE);
-        std::thread::Builder::new()
+        *sender = std::thread::Builder::new()
             .name("ferrum-js-compile".into())
             .spawn(move || {
                 for job in rx {
@@ -208,8 +221,9 @@ fn schedule(ast: &Arc<FunctionAst>, tracker: Option<&Tracker>) {
                 }
             })
             .ok()
-            .map(|_| tx)
-    }) else {
+            .map(|_| tx);
+    }
+    let Some(tx) = sender.as_ref() else {
         reject(Reject::Unavailable);
         return;
     };
@@ -228,7 +242,10 @@ fn schedule(ast: &Arc<FunctionAst>, tracker: Option<&Tracker>) {
             }
         }
         Err(mpsc::TrySendError::Full(_)) => reject(Reject::QueueFull),
-        Err(mpsc::TrySendError::Disconnected(_)) => reject(Reject::Unavailable),
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            *sender = None;
+            reject(Reject::Unavailable);
+        }
     }
 }
 

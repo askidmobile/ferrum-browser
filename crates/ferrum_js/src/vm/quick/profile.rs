@@ -113,7 +113,7 @@ struct Span {
 #[derive(Default)]
 pub(in crate::vm) struct Tracker {
     report: FunctionProfile,
-    definitions: HashSet<u64>,
+    definitions: HashSet<u32>,
     frames: Vec<Span>,
     pub(super) compiler: Arc<Mutex<CompileProfile>>,
 }
@@ -219,5 +219,25 @@ impl JsRuntime {
         let value = self.call_function_inner(id, receiver, args, new_target, next);
         self.perf.functions.as_deref_mut().unwrap().leave();
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_spans_are_subtracted_exactly_once() {
+        let mut p = Tracker::default();
+        p.enter(Path::Bytecode);
+        p.enter(Path::Interpreter(FallbackReason::Cold));
+        p.record(Path::Builtin, 10, 0);
+        let frame = p.frames.pop().unwrap();
+        p.record(frame.path, 30, frame.nested_ns);
+        let frame = p.frames.pop().unwrap();
+        p.record(frame.path, 70, frame.nested_ns);
+        assert_eq!(p.report.builtin.self_ns, 10);
+        assert_eq!(p.report.interpreter.self_ns, 20);
+        assert_eq!(p.report.bytecode.self_ns, 40);
     }
 }
