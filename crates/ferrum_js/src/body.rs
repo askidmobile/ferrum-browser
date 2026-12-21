@@ -221,6 +221,12 @@ fn read(rt: &mut JsRuntime, this: JsVal, how: &'static str) -> ResultVal {
         } else {
             Vec::new()
         };
+        let data = if how == "json" {
+            match crate::vm::async_json::submit(rt, receiver_realm, None, data) {
+                Ok(promise) => return Ok(JsVal::Object(promise)),
+                Err(bytes) => bytes,
+            }
+        } else { data };
         let result = rt.with_realm(receiver_realm, |rt| convert(rt, how, &mime, data));
         blob::promise(rt, result)
     })();

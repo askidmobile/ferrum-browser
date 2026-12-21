@@ -6,7 +6,7 @@ use crate::web_apis::{unwrap_dom_node, wrap_dom_node};
 use crate::{ConsoleEntry, JsRuntime, LogLevel};
 use ferrum_html::{Document, NodeId};
 use ferrum_layout::{ClientBox, Rect};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Default)]
 pub(crate) struct Observations {
@@ -17,13 +17,19 @@ pub(crate) struct Observations {
     pub scroll_dirty: bool,
     /// Round-robin cursor so budgeted scroll frames never starve later observers.
     rr_cursor: usize,
+    // A host with a presentation loop can paint the sampled geometry before
+    // invoking script. Keep every crossing, even when several happen while
+    // presentation-only scroll ticks precede the next document task.
+    post_frame: bool,
+    delivery: VecDeque<ObjId>,
+    resume_resize: Option<(u64, usize)>,
 }
 impl Observations {
     pub fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
-        self.active.iter().copied()
+        self.active.iter().chain(&self.delivery).copied()
     }
     pub fn pending(&self) -> bool {
-        (self.dirty || self.scroll_dirty) && !self.active.is_empty()
+        !self.delivery.is_empty() || (self.dirty || self.scroll_dirty) && !self.active.is_empty()
     }
     pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
         if realm == 0 {
@@ -31,6 +37,8 @@ impl Observations {
         }
         self.active
             .retain(|id| heap.get(id.0).is_none_or(|o| o.realm != realm));
+        self.delivery
+            .retain(|id| heap.get(id.0).is_some_and(|o| o.realm != realm));
     }
 }
 
@@ -119,6 +127,7 @@ pub struct IntersectionEntryData {
 enum Entry {
     Resize(NodeId, Rect, Rect),
     Intersection {
+        time: f64,
         node: NodeId,
         root: Option<Rect>,
         bounds: Rect,
@@ -133,6 +142,7 @@ pub struct Observer {
     intersection: Option<Intersection>,
     targets: Vec<Target>,
     pending: Vec<Entry>,
+    queued: bool,
 }
 
 impl Observer {
@@ -303,6 +313,7 @@ fn create(rt: &mut JsRuntime, args: &[JsVal], intersections: bool) -> Result<JsV
     let observer = Observer {
         callback,
         intersection,
+        queued: false,
         targets: Vec::new(),
         pending: Vec::new(),
     };
@@ -363,6 +374,7 @@ impl Observer {
         client: &HashMap<NodeId, ClientBox>,
         viewport: Rect,
         pass: &mut ResizePass,
+        time: f64,
     ) {
         let mut root = viewport;
         let mut connected = true;
@@ -425,6 +437,7 @@ impl Observer {
                 if target.previous != state {
                     target.previous = state;
                     self.pending.push(Entry::Intersection {
+                        time,
                         node,
                         root: entry_root,
                         bounds,
@@ -496,6 +509,7 @@ fn entry(rt: &mut JsRuntime, entry: Entry) -> JsVal {
             JsVal::Object(id)
         }
         Entry::Intersection {
+            time,
             node,
             root,
             bounds,
@@ -507,7 +521,6 @@ fn entry(rt: &mut JsRuntime, entry: Entry) -> JsVal {
             let bounding_client_rect = rect(rt, bounds);
             let intersection_rect = rect(rt, intersection);
             let target = wrap_dom_node(rt, node);
-            let time = rt.now_ms();
             let proto = rt.dom_interfaces["IntersectionObserverEntry"];
             let id = rt.alloc_obj(
                 Some(proto),
@@ -629,6 +642,7 @@ fn broadcast(
         }
     }
     let mut callbacks = Vec::new();
+    let time = rt.now_ms();
     for &id in &rt.view.observers.active {
         let obs_realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
         if !rt.is_live_context_realm(obs_realm) {
@@ -659,8 +673,16 @@ fn broadcast(
             height: vp_size.1,
         };
         if let ObjectKind::LayoutObserver(o) = &mut rt.heap[id.0].kind {
-            o.gather(&rt.doc, &boxes, viewport, pass);
-            if !o.pending.is_empty() {
+            o.gather(&rt.doc, &boxes, viewport, pass, time);
+            if o.pending.is_empty() {
+                continue;
+            }
+            if intersection && rt.view.observers.post_frame {
+                if !o.queued {
+                    o.queued = true;
+                    rt.view.observers.delivery.push_back(id);
+                }
+            } else {
                 callbacks.push((obs_realm, id, o.callback));
             }
         }
@@ -696,38 +718,83 @@ fn broadcast(
         if deadline.is_some() && n_cb > 1 {
             rt.view.observers.rr_cursor = (idx + 1) % n_cb;
         }
-        let obs_kind = if intersection {
-            "IntersectionObserver"
-        } else {
-            "ResizeObserver"
-        };
-        rt.with_perf_stage(
-            crate::vm::PerfStage::JsMicrotasksObs,
-            move |rt| rt.fn_perf_detail(callback, obs_kind),
-            |rt| {
-                rt.with_realm(obs_realm, |rt| {
-                    let this = JsVal::Object(id);
-                    let events = take(rt, id);
-                    rt.step_budget = rt.task_budget();
-                    if let Err(err) = rt.call_function(callback, this.clone(), &[events, this]) {
-                        let msg = rt.format_console_val(&err, 0);
-                        rt.push_console_entry(ConsoleEntry {
-                            level: LogLevel::Error,
-                            text: format!("Observer: {msg}"),
-                        });
-                    }
-                    rt.drain_microtasks();
-                });
-            },
-        );
+        invoke(rt, obs_realm, id, callback, intersection);
         ran = true;
     }
     (ran, deferred)
 }
+
+fn invoke(rt: &mut JsRuntime, obs_realm: u16, id: ObjId, callback: ObjId, intersection: bool) {
+    let obs_kind = if intersection {
+        "IntersectionObserver"
+    } else {
+        "ResizeObserver"
+    };
+    rt.with_perf_stage(
+        crate::vm::PerfStage::JsMicrotasksObs,
+        move |rt| rt.fn_perf_detail(callback, obs_kind),
+        |rt| {
+            rt.with_realm(obs_realm, |rt| {
+                let this = JsVal::Object(id);
+                let events = take(rt, id);
+                rt.step_budget = rt.task_budget();
+                if let Err(err) = rt.call_function(callback, this.clone(), &[events, this]) {
+                    let msg = rt.format_console_val(&err, 0);
+                    rt.push_console_entry(ConsoleEntry {
+                        level: LogLevel::Error,
+                        text: format!("Observer: {msg}"),
+                    });
+                }
+                rt.drain_microtasks();
+            });
+        },
+    );
+}
+
+impl JsRuntime {
+    /// Enable a separate observer task between rendering opportunities.
+    /// Hosts which drive the VM without presenting frames deliver inline.
+    pub fn use_post_frame_intersections(&mut self) {
+        self.view.observers.post_frame = true;
+    }
+}
+
+pub(crate) fn deliver_after_frame(rt: &mut JsRuntime) -> bool {
+    if rt.view.observers.delivery.is_empty() {
+        return false;
+    }
+    let end = rt.now_ms() + 2.;
+    let mut ran = false;
+    while !rt.agent_checkpoint_pending()
+        && !crate::interrupt::requested()
+        && !crate::interrupt::yield_requested()
+        && (!ran || rt.now_ms() < end)
+    {
+        let Some(id) = rt.view.observers.delivery.pop_front() else {
+            break;
+        };
+        let realm = rt.heap[id.0].realm;
+        let ObjectKind::LayoutObserver(o) = &mut rt.heap[id.0].kind else {
+            continue;
+        };
+        o.queued = false;
+        if o.pending.is_empty() {
+            continue;
+        } // takeRecords() may have consumed the batch.
+        let callback = o.callback;
+        if rt.is_live_context_realm(realm) {
+            invoke(rt, realm, id, callback, true);
+            ran = true;
+        }
+    }
+    ran
+}
+
 /// Run after animation callbacks, before presentation. A mutation in a
 /// callback invalidates the snapshot used to compute intersection entries.
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
-    tick_with_budget(rt, None)
+    let budget = rt.view.observers.post_frame.then_some(4.0);
+    tick_with_budget(rt, budget)
 }
 
 /// Budgeted variant used during active scroll gestures (`budget_ms = Some(4.0)`):
@@ -762,7 +829,17 @@ pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bo
     let start = std::time::Instant::now();
     let deadline = budget_ms.map(|b| rt.now_ms() + b);
     let mut ran = false;
-    let mut after = 0;
+    // Resize feedback may require another geometry snapshot. On the desktop
+    // carry the depth threshold across slices only while the generation is
+    // unchanged. A newer mutation starts a new observation opportunity.
+    let mut after = rt
+        .view
+        .observers
+        .resume_resize
+        .take()
+        .filter(|(generation, _)| *generation == rt.doc.visual_generation)
+        .map_or(0, |(_, depth)| depth);
+    let mut reflows = 0;
     // Also bound pathological trees and long callback chains. Deferred
     // changes stay dirty and will be considered on the next frame.
     for _ in 0..32 {
@@ -775,6 +852,7 @@ pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bo
         }
         let layout_pending = rt.pending_layout();
         if layout_pending || rt.view.layout.is_none() {
+            reflows += 1;
             rt.flush_for_observers();
             if rt.pending_layout() {
                 return ran;
@@ -805,9 +883,13 @@ pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bo
                     return i_ran || ran;
                 }
                 let exceeded = deadline.is_some_and(|d| rt.now_ms() >= d)
+                    || (rt.view.observers.post_frame && reflows >= 2)
                     || start.elapsed().as_millis() > 80
                     || crate::interrupt::yield_requested();
                 if exceeded {
+                    if rt.view.observers.post_frame {
+                        rt.view.observers.resume_resize = Some((rt.doc.visual_generation, after));
+                    }
                     break;
                 }
                 continue;

@@ -181,6 +181,9 @@ struct Pending {
     alive: Arc<()>,
     done: Arc<std::sync::OnceLock<Instant>>,
     incoming: Option<download::Inbox>,
+    // A worker may finish while its fragments are still waiting for JS.
+    // Keep the terminal event in the same lifetime as its pending request.
+    terminal: Option<Box<Response>>,
     stream: Option<ObjId>,
     owner: ObjId,
     realm: crate::realms::RealmId,
@@ -201,6 +204,7 @@ struct Job {
 }
 
 pub(crate) struct Requests {
+    pub(crate) json: crate::vm::async_json::Queue,
     serial: u64,
     pub(crate) activity_gen: u64,
     sender: mpsc::Sender<(u64, Response)>,
@@ -210,6 +214,8 @@ pub(crate) struct Requests {
     running_origin: HashMap<u64, String>,
     pending: HashMap<u64, Pending>,
     queue: VecDeque<Job>,
+    window: Window,
+    last_delivery: u64,
     pub(crate) net_waker: Option<Arc<dyn Fn() + Send + Sync>>,
     pub xhr: HashMap<ObjId, crate::xhr::State>,
     pub targets: HashMap<ObjId, HashMap<&'static str, ObjId>>,
@@ -218,6 +224,7 @@ impl Default for Requests {
     fn default() -> Self {
         let (sender, receiver) = mpsc::channel();
         Self {
+            json: Default::default(),
             serial: 0,
             activity_gen: 0,
             sender,
@@ -227,6 +234,8 @@ impl Default for Requests {
             running_origin: HashMap::new(),
             pending: HashMap::new(),
             queue: VecDeque::new(),
+            window: Window::default(),
+            last_delivery: 0,
             net_waker: None,
             xhr: HashMap::new(),
             targets: HashMap::new(),
@@ -281,6 +290,7 @@ impl JsRuntime {
     /// `fetch()` promises / response body streams with `AbortError`, running
     /// `XMLHttpRequest` abort transitions, and recording each as `Canceled`.
     pub fn cancel_all_requests_for_stop(&mut self) {
+        crate::vm::async_json::stop(self);
         let mut ids: Vec<u64> = self.requests.pending.keys().copied().collect();
         ids.sort_unstable();
         self.requests.queue.clear();
@@ -327,6 +337,7 @@ impl Requests {
         self.pending
             .values()
             .flat_map(|p| std::iter::once(p.owner).chain(p.signal).chain(p.stream))
+            .chain(self.json.roots())
     }
     pub fn busy(&self) -> bool {
         !self.pending.is_empty() || self.active != 0
@@ -407,6 +418,7 @@ impl Requests {
         }
         self.xhr
             .retain(|id, _| heap.get(id.0).is_none_or(|o| o.realm != realm));
+        self.json.discard_realm(realm, heap);
         self.targets
             .retain(|id, _| heap.get(id.0).is_none_or(|o| o.realm != realm));
     }
@@ -603,6 +615,7 @@ fn enqueue_with_snapshot(
             alive: Arc::new(()),
             done: Default::default(),
             incoming: None,
+            terminal: None,
             stream: None,
             owner,
             realm,
@@ -779,86 +792,121 @@ fn complete(rt: &mut JsRuntime, id: u64, result: Response, timed_out: bool, reas
     });
     rt.drain_microtasks_reclaiming();
 }
+
+// One shared allowance even if the event loop calls drain again while
+// pumping ready messages. Time is checked only between complete tasks.
+struct Window {
+    bytes: usize,
+    parts: usize,
+    remaining_ms: f64,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self {
+            bytes: 512 * 1024,
+            parts: MAX_RUNNING_TOTAL,
+            remaining_ms: 4.0,
+        }
+    }
+}
+
+impl Requests {
+    pub(crate) fn begin_delivery_window(&mut self) {
+        self.window = Window::default();
+    }
+
+    fn accept_completions(&mut self) {
+        while let Ok((id, result)) = self.receiver.try_recv() {
+            self.active -= 1;
+            if let Some(origin) = self.running_origin.remove(&id)
+                && let Some(count) = self.active_by_origin.get_mut(&origin)
+            {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.active_by_origin.remove(&origin);
+                }
+            }
+            if let Some(p) = self.pending.get_mut(&id) {
+                p.terminal = Some(Box::new(result));
+            }
+        }
+    }
+}
+
+fn step(rt: &mut JsRuntime, id: u64, bytes: &mut usize) -> bool {
+    let Some(p) = rt.requests.pending.get(&id) else {
+        return false;
+    };
+    // Deadlines apply to the transport. A busy document delaying the
+    // delivery of a timely response cannot turn it into a timeout.
+    let timeout = p
+        .deadline
+        .is_some_and(|d| d <= p.done.get().copied().unwrap_or_else(Instant::now));
+    let reason = p.signal.and_then(|s| aborted(rt, s));
+    if timeout || reason.is_some() {
+        rt.requests.queue.retain(|j| j.id != id);
+        complete(rt, id, Err("Request cancelled".into()), timeout, reason);
+        return true;
+    }
+    if download::deliver(rt, id, bytes) {
+        return true;
+    }
+    // A terminal is queued by the worker strictly after its last fragment.
+    // Since no fragment was taken above, no data can follow this event.
+    if let Some(end) = rt
+        .requests
+        .pending
+        .get_mut(&id)
+        .and_then(|p| p.terminal.take())
+    {
+        complete(rt, id, *end, false, None);
+        return true;
+    }
+    false
+}
+
 pub(crate) fn drain(rt: &mut JsRuntime) -> bool {
     if !rt.requests.busy() {
         return false;
     }
+    rt.requests.accept_completions();
+    let mut window = std::mem::take(&mut rt.requests.window);
+    let start = rt.now_ms();
     let mut changed = false;
-    let now = Instant::now();
-    let check: Vec<_> = rt
-        .requests
-        .pending
-        .iter()
-        .filter_map(|(&id, p)| {
-            // A long foreground script may delay dispatch of an already
-            // completed response. Compare the worker's finish time first.
-            let timeout = p
-                .deadline
-                .is_some_and(|d| d <= p.done.get().copied().unwrap_or(now));
-            (timeout || p.signal.is_some() || p.incoming.is_some()).then_some((id, timeout))
-        })
-        .collect();
-    for (id, timeout) in check {
-        if rt.agent_checkpoint_pending()
-            || crate::interrupt::requested()
-            || crate::interrupt::yield_requested()
-            || (changed && rt.scroll_deadline.is_some_and(|d| rt.now_ms() >= d))
-        {
-            break;
-        }
-        let Some(signal) = rt.requests.pending.get(&id).map(|p| p.signal) else {
-            continue;
-        };
-        let reason = signal.and_then(|s| aborted(rt, s));
-        if timeout || reason.is_some() {
-            rt.requests.queue.retain(|j| j.id != id);
-            complete(rt, id, Err("Request cancelled".into()), timeout, reason);
-            changed = true;
-        } else {
-            changed |= download::drain(rt, id);
-        }
-    }
-    // Bound script callbacks per tick, including those that enqueue another request.
-    for _ in 0..MAX_RUNNING_TOTAL {
-        if rt.agent_checkpoint_pending()
-            || crate::interrupt::requested()
-            || crate::interrupt::yield_requested()
-            || (changed && rt.scroll_deadline.is_some_and(|d| rt.now_ms() >= d))
-        {
-            break;
-        }
-        let Ok((id, result)) = rt.requests.receiver.try_recv() else {
-            break;
-        };
-        rt.requests.active -= 1;
-        if let Some(origin) = rt.requests.running_origin.remove(&id)
-            && let Some(count) = rt.requests.active_by_origin.get_mut(&origin)
-        {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                rt.requests.active_by_origin.remove(&origin);
+    let mut ids: Vec<u64> = rt.requests.pending.keys().copied().collect();
+    // Round robin by request, preserving the FIFO order within a stream.
+    ids.sort_unstable();
+    let split = ids.partition_point(|&id| id <= rt.requests.last_delivery);
+    ids.rotate_left(split);
+    'rounds: loop {
+        let mut progress = false;
+        for &id in &ids {
+            if window.parts == 0
+                || window.bytes == 0
+                || window.remaining_ms <= 0.
+                || rt.agent_checkpoint_pending()
+                || crate::interrupt::requested()
+                || crate::interrupt::yield_requested()
+                || (changed
+                    && (rt.now_ms() - start >= window.remaining_ms
+                        || rt.scroll_deadline.is_some_and(|d| rt.now_ms() >= d)))
+            {
+                break 'rounds;
+            }
+            if step(rt, id, &mut window.bytes) {
+                rt.requests.last_delivery = id;
+                window.parts -= 1;
+                progress = true;
+                changed = true;
             }
         }
-        // A last fragment may have arrived between the previous tick
-        // and the worker completion. Never close before delivering it.
-        if rt.requests.pending.get(&id).is_some_and(|p| {
-            p.deadline
-                .is_some_and(|d| p.done.get().is_some_and(|end| *end >= d))
-        }) {
-            complete(rt, id, Err("Request timed out".into()), true, None);
-            changed = true;
-            continue;
+        if !progress {
+            break;
         }
-        download::drain(rt, id);
-        let reason = rt
-            .requests
-            .pending
-            .get(&id)
-            .and_then(|p| p.signal)
-            .and_then(|s| aborted(rt, s));
-        complete(rt, id, result, false, reason);
-        changed = true;
     }
+    window.remaining_ms -= (rt.now_ms() - start).max(0.);
+    rt.requests.window = window;
     run_queue(rt);
     changed
 }

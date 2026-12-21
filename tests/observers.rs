@@ -311,3 +311,81 @@ fn named_navigation_milestones_use_relative_time_and_reject_missing_events() {
         "true"
     );
 }
+
+#[test]
+fn post_frame_delivery_keeps_brief_intersections_and_allows_take_records() {
+    use std::time::Duration;
+    let mut rt = JsRuntime::new(
+        parse_html(
+            r#"<!doctype html><body style='margin:0;height:3000px'>
+        <div id='target' style='position:absolute;top:800px;width:30px;height:40px'></div>"#,
+        ),
+        Url::parse("https://example.test/").unwrap(),
+        HttpClient::new(),
+    );
+    rt.use_post_frame_intersections();
+    rt.viewport_size = (600., 400.);
+    rt.eval_script(
+        r#"
+        var seen=0,log=[], times=[];
+        const ob=new IntersectionObserver(entries=>{
+            seen++;
+            for (const e of entries){log.push(e.isIntersecting);times.push(e.time)}
+        });
+        ob.observe(document.getElementById('target'));
+    "#,
+    )
+    .unwrap();
+    for y in [0., 600., 1200.] {
+        rt.scroll_pos = (0., y);
+        rt.view_changed();
+        rt.tick_scroll_presentation();
+        rt.start_instant -= Duration::from_millis(15);
+    }
+    assert_eq!(eval(&mut rt, "String(seen)"), "0");
+    rt.collect_garbage();
+    rt.tick_timers_and_raf();
+    assert_eq!(
+        eval(&mut rt, "[seen,log,times[2]-times[0]>=25].join()"),
+        "1,false,true,false,true"
+    );
+    rt.scroll_pos = (0., 600.);
+    rt.view_changed();
+    rt.tick_scroll_presentation();
+    assert_eq!(eval(&mut rt, "ob.takeRecords().length"), "1");
+    rt.tick_timers_and_raf();
+    assert_eq!(eval(&mut rt, "String(seen)"), "1");
+}
+
+#[test]
+fn a_resize_chain_yields_between_layout_passes_without_losing_observations() {
+    let mut rt = JsRuntime::new(
+        parse_html("<div id=a><div id=b><div id=c><div id=d>test</div></div></div></div>"),
+        Url::parse("https://example.test/").unwrap(),
+        HttpClient::new(),
+    );
+    rt.use_post_frame_intersections();
+    eval(
+        &mut rt,
+        r#"
+        const ids=['a','b','c','d'], changes=[];
+        const resize = new ResizeObserver(entries => {
+            for(const e of entries) changes.push(e.target.id);
+            const next = document.getElementById(ids[changes.length]);
+            if (next) {
+                next.style.height = (30 + changes.length) + 'px';
+                resize.observe(next);
+            }
+        });
+        document.getElementById('a').style.height='150px';
+        resize.observe(document.getElementById('a'));
+    "#,
+    );
+    rt.tick_timers_and_raf();
+    let first = eval(&mut rt, "changes.join()");
+    assert!(matches!(first.as_str(), "a" | "a,b"), "{first}");
+    for _ in 0..6 {
+        rt.tick_timers_and_raf();
+    }
+    assert_eq!(eval(&mut rt, "changes.join()"), "a,b,c,d");
+}
