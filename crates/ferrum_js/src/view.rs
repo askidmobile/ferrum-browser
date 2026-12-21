@@ -28,6 +28,7 @@ pub struct BoxMetrics {
 pub struct View {
     pub sources: StyleSources,
     pub cascade: ferrum_css::style::StyleCache,
+    pub text_layout: ferrum_layout::layout::TextLayoutCache,
     generation: Option<u64>,
     visual_generation: Option<u64>,
     style_generation: Option<u64>,

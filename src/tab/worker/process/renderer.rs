@@ -200,6 +200,7 @@ impl ShmPools {
             partial_only: is_incremental,
             shift_rect,
             shift_dy,
+            video_shift_y: frame.video_shift_y,
             dirty_spans: if is_incremental {
                 frame.dirty_spans.clone()
             } else {
@@ -813,8 +814,7 @@ fn paint(
             || work.input.iter().any(|ev| {
                 matches!(
                     ev,
-                    Input::Wheel(..)
-                        | Input::Scroll(..)
+                    Input::Scroll(..)
                         | Input::Leave
                         | Input::Task(
                             Command::Navigate(..)
@@ -830,7 +830,15 @@ fn paint(
         if may_move_video {
             direct_video.pause();
         }
-        pipe.interrupt.run(version, || renderer.render(work));
+        // Commit the last presented scroll offset before hit testing another
+        // input. During a timer/network turn let the compositor keep moving
+        // until the JS callback returns and we can paint the next frame.
+        if !work.input.is_empty() || may_move_video || work.view.reduced_motion {
+            motion.finish_scroll(&mut renderer.tab, &link, version);
+        }
+        pipe.interrupt.run(version, || {
+            renderer.render_with_scroll(work, |tab| motion.finish_scroll(tab, &link, version))
+        });
         if !last_view.visible || !last_view.gpu_video {
             // Hidden tabs skip page paint. Do not reactivate a retained target
             // and continue uploading every frame to an invisible viewport.
