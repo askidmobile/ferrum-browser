@@ -473,6 +473,10 @@ impl JsRuntime {
             }
             self.events.wheel_registered = false;
         }
+        self.has_wheel_attribute()
+    }
+
+    fn has_wheel_attribute(&mut self) -> bool {
         let generation = self.doc.visual_generation;
         if self.events.wheel_attr_gen != Some(generation) {
             self.events.has_wheel_attr = self.doc.nodes.iter().any(|node| {
@@ -482,6 +486,23 @@ impl JsRuntime {
             self.events.wheel_attr_gen = Some(generation);
         }
         self.events.has_wheel_attr
+    }
+
+    /// Conservative document-wide test for the last committed wheel policy.
+    /// A preview never consumes an event or replaces the live hit test.
+    pub fn wheel_may_cancel(&mut self) -> bool {
+        if !self.has_wheel_listener() { return false; }
+        let blocking = |list: &Vec<Listener>| list.iter().any(|listener| !listener.passive);
+        self.events.wheel_defined_prop || self.has_wheel_attribute()
+            || ["wheel", "mousewheel"].iter().any(|&ty| {
+                self.win_listeners.get(ty).is_some_and(blocking)
+                    || self.doc_listeners.get(ty).is_some_and(blocking)
+                    || self.events.handlers.values().any(|m| m.contains_key(ty))
+                    || self.events.other.values().any(|m| m.get(ty).is_some_and(blocking))
+            })
+            || self.node_listeners.iter().any(|((_, ty), v)| {
+                matches!(ty.as_str(), "wheel" | "mousewheel") && blocking(v)
+            })
     }
 
     /// Returns `true` when any non-passive `wheel` or `mousewheel` listener (or

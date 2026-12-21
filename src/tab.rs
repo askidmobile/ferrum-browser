@@ -8738,7 +8738,8 @@ impl Tab {
                     if let Some(prev) = self
                         .pending_passive_wheel
                         .back_mut()
-                        .filter(|p| p.mods == mods && p.target == target)
+                        .filter(|p| p.mods == mods && p.target == target
+                            && p.delta_x * dx >= 0. && p.delta_y * dy >= 0.)
                     {
                         prev.client_x = client_x;
                         prev.client_y = client_y;

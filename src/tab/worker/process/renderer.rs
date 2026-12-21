@@ -831,11 +831,13 @@ fn paint(
         // Commit the last presented scroll offset before hit testing another
         // input. During a timer/network turn let the compositor keep moving
         // until the JS callback returns and we can paint the next frame.
+        let previewed = (!work.input.is_empty() || may_move_video || work.view.reduced_motion)
+            && motion.take_preview(&link);
         if !work.input.is_empty() || may_move_video || work.view.reduced_motion {
             motion.finish_scroll(&mut renderer.tab, &link, version);
         }
         pipe.interrupt.run(version, || {
-            renderer.render_with_scroll(work, |tab| motion.finish_scroll(tab, &link, version))
+            renderer.render_with_scroll(work, previewed, |tab| motion.finish_scroll(tab, &link, version))
         });
         if !last_view.visible || !last_view.gpu_video {
             // Hidden tabs skip page paint. Do not reactivate a retained target
@@ -889,7 +891,9 @@ fn paint(
         }
         // The compositor may keep presenting the last committed scene during
         // JS. Stop it before sending a new surface so no older sample can win.
-        motion.pause(&link, out.frame.as_mut());
+        if out.frame.is_some() || may_move_video || !last_view.visible || last_view.reduced_motion {
+            motion.pause(&link, out.frame.as_mut());
+        }
 
         let mut frame_shm = None;
         if let Some(frame) = out.frame.as_ref() {
@@ -968,6 +972,9 @@ fn paint(
         let packet = Packet::new(UPDATE, version, &update)?;
         {
             let out = lock(&link.writer);
+            if frame.is_none() {
+                motion.refresh(&update);
+            }
             let mut stream = out.lock();
             packet.send(&mut stream)?;
             if let (Some(delta), Some(frame)) = (&update.delta, &frame) {

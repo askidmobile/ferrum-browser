@@ -18,11 +18,11 @@ pub(super) struct Scroll {
 
 pub(super) struct Progress {
     pub y: f32,
-    target: f32,
-    sample_time: Instant,
+    pub(super) target: f32,
+    pub(super) sample_time: Instant,
 }
 
-fn remaining(animator: &SmoothWheelAnimator) -> Option<f32> {
+pub(super) fn remaining(animator: &SmoothWheelAnimator) -> Option<f32> {
     let [entry] = animator.entries.as_slice() else {
         return None;
     };

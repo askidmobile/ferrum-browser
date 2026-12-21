@@ -1,0 +1,404 @@
+//! Composite a committed root backing and a small fixed animation together.
+//! New wheel input is previewed only while it is still in the document's
+//! queue. No event is removed, acknowledged or dispatched by this thread.
+use super::*;
+
+const MARGIN: u32 = 384;
+
+struct Strip {
+    rows: usize,
+    commands: Option<ferrum_render::PaintDisplayList>,
+    pixels: Vec<u32>,
+    y: i32,
+}
+
+impl Strip {
+    fn raster(&mut self, stride: u32) -> &[u32] {
+        if let Some(commands) = self.commands.take() {
+            self.pixels.resize(stride as usize * self.rows, 0);
+            commands.replay_band(self.y, &mut self.pixels, stride, false);
+        }
+        &self.pixels
+    }
+}
+
+pub(super) struct Pan {
+    pub painter: Painter,
+    backing: Vec<u32>,
+    overlay: Option<Scene>,
+    above: Strip,
+    below: Strip,
+    start: f32,
+    max: f32,
+    preview: bool,
+    offset: i32,
+    animator: SmoothWheelAnimator,
+    accepted: i32,
+    target: Option<f32>,
+    sampled: Instant,
+}
+
+impl Pan {
+    pub fn capture(
+        tab: &mut Tab,
+        frame: &Frame,
+        fonts: &mut FontSystem,
+        caret: bool,
+        recent: bool,
+    ) -> Option<Self> {
+        if tab.needs_style_and_layout
+            || !tab.smooth_wheel_enabled
+            || tab.inspected_node.is_some()
+            || tab.select_popup.is_some()
+            || tab.root_scroll_locked(false)
+            || tab.has_fixed_bg
+            || tab.scroll_y.fract() != 0.
+            || tab.scroll_x != 0.
+            || !tab.sel_rects.is_empty()
+            || !tab.search_matches.is_empty()
+            || !tab.elem_scroll_y.is_empty()
+            || !tab.elem_scroll_x.is_empty()
+            || !tab.frames.surfaces.is_empty()
+            || tab.frames.child_tabs().next().is_some()
+            || tab.promoted_video_node.is_some()
+            || frame.h < 32
+            || frame.w as u64 * frame.h as u64 > 4_194_304
+        {
+            return None;
+        }
+        let max = tab.max_scroll_y().floor();
+        if max < 1. || tab.scroll_y < 0. || tab.scroll_y > max {
+            return None;
+        }
+        let target = if tab.smooth_scroll.is_active() {
+            Some(tab.scroll_y + scroll::remaining(&tab.smooth_scroll)?)
+        } else {
+            None
+        };
+        let js = tab.js.as_mut()?;
+        if !js.doc.fullscreen.is_empty() || !js.doc.modal_dialogs.is_empty() {
+            return None;
+        }
+        let animated = js.compositor_animations().is_some();
+        if !animated && (target.is_some() || !recent) {
+            return None;
+        }
+        let preview = !js.wheel_may_cancel();
+        if !animated && !preview {
+            return None;
+        }
+        let overlay = if animated {
+            Some(Scene::capture_mode(tab, frame, None, true)?)
+        } else {
+            None
+        };
+        let ids = overlay
+            .as_ref()
+            .map(|s| s.remap.keys().copied().collect())
+            .unwrap_or_default();
+        let layout = tab.layout.as_ref()?;
+        if !layout.independent_root_plane((tab.scroll_x, tab.scroll_y), tab.zoom, &ids) {
+            return None;
+        }
+        let js = tab.js.as_ref()?;
+        let vp = Rect {
+            x: 0.,
+            y: 0.,
+            width: frame.w as f32,
+            height: frame.h as f32,
+        };
+        let mut painter = Painter::new(frame.w, frame.h);
+        painter.pixels.copy_from_slice(frame.pixels_slice());
+        let mut paint = |painter: &mut Painter, y, regions: &[Rect]| {
+            ferrum_layout::paint_plane(
+                Some(&tab.svg_sprites),
+                painter,
+                fonts,
+                PaintWebpageParams {
+                    doc: &js.doc,
+                    layout,
+                    styles: &tab.styles,
+                    images: &tab.images,
+                    frame_surfaces: None,
+                    svg_cache: &mut tab.svg_cache,
+                    viewport_rect: vp,
+                    scroll_x: 0.,
+                    scroll_y: y,
+                    zoom: tab.zoom,
+                    focused_node: tab.interaction.focused,
+                    caret_visible: caret,
+                    search_matches: &[],
+                    active_match_idx: None,
+                    selection_rects: &[],
+                    inspected_node: None,
+                    elem_scroll_y: None,
+                },
+                regions,
+                Some(false),
+            );
+        };
+        // Reconstruct the pixels obscured by the fixed foreground only.
+        if let Some(scene) = &overlay {
+            paint(&mut painter, tab.scroll_y, &scene.regions);
+        }
+        let mut strip = |distance: i32| -> Option<Strip> {
+            let rows = distance.unsigned_abs() as usize;
+            let y = if distance > 0 {
+                frame.h as i32 - distance
+            } else {
+                0
+            };
+            let commands = if rows == 0 {
+                None
+            } else {
+                painter.begin_recording();
+                paint(
+                    &mut painter,
+                    tab.scroll_y + distance as f32,
+                    &[Rect {
+                        y: y as f32,
+                        height: rows as f32,
+                        ..vp
+                    }],
+                );
+                Some(painter.finish_recording()?)
+            };
+            Some(Strip {
+                rows,
+                commands,
+                pixels: Vec::new(),
+                y,
+            })
+        };
+        let margin = MARGIN.min(frame.h - 1).min(1_048_576 / frame.w.max(1)) as f32;
+        let above = strip(-(tab.scroll_y.min(margin) as i32))?;
+        let below = strip((max - tab.scroll_y).min(margin) as i32)?;
+        let backing = painter.pixels.clone();
+        Some(Self {
+            painter,
+            backing,
+            overlay,
+            above,
+            below,
+            start: tab.scroll_y,
+            max,
+            preview,
+            offset: 0,
+            animator: tab.smooth_scroll.clone(),
+            accepted: 0,
+            target,
+            sampled: Instant::now(),
+        })
+    }
+
+    pub fn accepted(&self) -> bool {
+        self.target.is_some()
+    }
+
+    pub fn progress(&self) -> Option<scroll::Progress> {
+        Some(scroll::Progress {
+            y: self.start + self.accepted as f32,
+            target: self.target?,
+            sample_time: self.sampled,
+        })
+    }
+
+    pub fn y(&self) -> f32 {
+        self.start + self.offset as f32
+    }
+
+    pub fn previewing(&self) -> bool {
+        self.offset != self.accepted
+    }
+
+    fn pending(&self, pipe: &Pipe) -> Option<f32> {
+        if !self.preview || !pipe.interrupt.is_yield_requested() {
+            return None;
+        }
+        let state = pipe.lock();
+        let mut y = self.start + self.accepted as f32;
+        let mut wheel = false;
+        for input in &state.input {
+            match input {
+                Input::Wheel(vp, x, y_pos, dx, dy, mods)
+                    if *dx == 0.
+                        && dy.is_finite()
+                        && !mods.ctrl
+                        && !mods.shift
+                        && !mods.alt
+                        && vp.width == self.painter.width as f32
+                        && vp.height == self.painter.height as f32
+                        && vp.contains(*x, *y_pos) =>
+                {
+                    wheel = true;
+                    y = (y + dy).clamp(0., self.max);
+                }
+                Input::Move(..) => (),
+                _ => return None,
+            }
+        }
+        wheel.then_some(y)
+    }
+
+    // Return None for an invalidated scene and Some(false) for a static
+    // viewport still able to respond to the next impulse.
+    pub fn sample(
+        &mut self,
+        pipe: &Pipe,
+        fonts: &mut FontSystem,
+        now: Instant,
+        first: bool,
+    ) -> Option<bool> {
+        if first && let Some(scene) = &mut self.overlay {
+            if !scene.validate_on(fonts, Some(&self.backing)) {
+                return None;
+            }
+            // After validation both passes use one output surface.
+            scene.painter.pixels = Vec::new();
+        }
+        let lo = -(self.above.rows as i32);
+        let hi = self.below.rows as i32;
+        if let Some((_, _, _, _, dy)) = self.animator.advance(now) {
+            self.accepted = (self.accepted + dy as i32).clamp(lo, hi);
+            self.sampled = now;
+        }
+        let offset = self
+            .pending(pipe)
+            .map(|y| ((y - self.start).round() as i32).clamp(lo, hi))
+            .unwrap_or(self.accepted);
+        if offset == self.offset && self.overlay.is_none() {
+            return Some(false);
+        }
+        self.offset = offset;
+        let w = self.painter.width;
+        let cut = offset.unsigned_abs() as usize * w as usize;
+        let len = self.backing.len();
+        let pixels = &mut self.painter.pixels;
+        if offset < 0 {
+            let above = self.above.raster(w);
+            pixels[..cut].copy_from_slice(&above[above.len() - cut..]);
+            pixels[cut..].copy_from_slice(&self.backing[..len - cut]);
+        } else {
+            pixels[..len - cut].copy_from_slice(&self.backing[cut..]);
+            if cut > 0 {
+                pixels[len - cut..].copy_from_slice(&self.below.raster(w)[..cut]);
+            }
+        }
+        if let Some(scene) = &mut self.overlay {
+            std::mem::swap(&mut scene.painter.pixels, pixels);
+            let ok = scene.advance(fonts, now);
+            std::mem::swap(&mut scene.painter.pixels, pixels);
+            if !ok {
+                return None;
+            }
+        }
+        Some(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn root(extra: &str) -> (Tab, Frame, FontSystem, Rect, Arc<Pipe>) {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 400., 240.);
+        let rows = "<section></section><div></div>".repeat(50);
+        tab.install_html_document(url,format!(
+            "<!doctype html><style>body{{margin:0}}section{{height:25px;background:#eef}}div{{height:36px;background:#aad}}</style><body>{extra}{rows}"
+        ),None,None,&mut storage);
+        let mut fonts = FontSystem::new();
+        tab.set_smooth_wheel_enabled(true);
+        tab.tick(&mut storage);
+        tab.ensure_layout(&mut fonts);
+        tab.scroll_by(0., 500.);
+        let vp = Rect {
+            x: 0.,
+            y: 0.,
+            width: 400.,
+            height: 240.,
+        };
+        let mut p = Painter::new(400, 240);
+        tab.paint(&mut p, &mut fonts, vp, false);
+        let pipe = Pipe::new(View {
+            w: 400,
+            h: 240,
+            visible: true,
+            focused: true,
+            dark: false,
+            reduced_motion: false,
+            preserve_net_log: false,
+            lang: crate::i18n::Language::En,
+            caret: false,
+            panel: None,
+            gpu_video: false,
+        });
+        (
+            tab,
+            Frame::from_owned(400, 240, p.pixels, 1),
+            fonts,
+            vp,
+            pipe,
+        )
+    }
+
+    #[test]
+    fn pending_wheel_does_not_drain_input_and_matches_root_pixels() {
+        for dy in [-90., 120., 700.] {
+            let (mut tab, frame, mut fonts, vp, pipe) = root("");
+            let mut pan =
+                Pan::capture(&mut tab, &frame, &mut fonts, false, true).expect("single root");
+            pipe.lock()
+                .enqueue(Input::Wheel(vp, 135., 130., 0., dy, Modifiers::default()));
+            pipe.interrupt.request_yield();
+            assert_eq!(
+                pan.sample(&pipe, &mut fonts, Instant::now(), true),
+                Some(true)
+            );
+            assert_eq!(pipe.lock().input.len(), 1);
+            assert_eq!(tab.scroll_y, 500.);
+            assert_eq!(pan.y(), 500. + dy.clamp(-239., 239.));
+            tab.scroll_by(0., pan.y() - tab.scroll_y);
+            let mut expected = Painter::new(400, 240);
+            tab.retained_scroll_bufs.clear();
+            tab.paint(&mut expected, &mut fonts, vp, false);
+            let mismatch = pan
+                .painter
+                .pixels
+                .iter()
+                .zip(&expected.pixels)
+                .position(|(p, q)| p != q);
+            assert_eq!(mismatch, None, "delta {dy}");
+        }
+    }
+
+    #[test]
+    fn only_unambiguous_wheels_use_a_committed_plane() {
+        for html in [
+            "<script>window.addEventListener('wheel',e=>e.preventDefault(),{passive:false})</script>",
+            "<p onwheel='return false'>test</p>",
+            "<article style='height:25px;overflow:auto'><div></div><div></div></article>",
+            "<aside style='position:sticky;top:0'>moving boundary</aside>",
+        ] {
+            let (mut tab, frame, mut fonts, _, _) = root(html);
+            assert!(
+                Pan::capture(&mut tab, &frame, &mut fonts, false, true).is_none(),
+                "{html}"
+            );
+        }
+        let (mut tab, frame, mut fonts, vp, pipe) =
+            root("<script>window.addEventListener('wheel',()=>{},{passive:true})</script>");
+        let mut pan = Pan::capture(&mut tab, &frame, &mut fonts, false, true).unwrap();
+        for dy in [100., -100.] {
+            pipe.lock()
+                .enqueue(Input::Wheel(vp, 150., 130., 0., dy, Modifiers::default()));
+        }
+        assert_eq!(pipe.lock().input.len(), 2);
+        pipe.interrupt.request_yield();
+        pipe.lock().enqueue(Input::Scroll(1.));
+        assert_eq!(
+            pan.sample(&pipe, &mut fonts, Instant::now(), true),
+            Some(false)
+        );
+    }
+}

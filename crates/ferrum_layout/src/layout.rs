@@ -470,6 +470,58 @@ fn build_with_cache(mut ctx: LayoutContext<'_>, text_cache: Option<&mut TextLayo
 }
 
 impl LayoutTree {
+    /// A new wheel impulse may move this surface without a hit test only if
+    /// there is a single scroll root and all fixed layers are independently
+    /// replayable foreground groups. Never split an effects group.
+    pub fn independent_root_plane(&self, scroll: (f32, f32), zoom: f32,
+        targets: &std::collections::HashSet<NodeId>) -> bool {
+        let placed = self.placements(scroll.0 / zoom, scroll.1 / zoom, None);
+        let mut roots = 0;
+        for (idx, sn) in self.static_nodes.iter().enumerate() {
+            if (sn.wheel_scroll_y && sn.scroll_limits.1 != 0.) || sn.position == Position::Sticky
+                || sn.is_top_layer
+            {
+                return false;
+            }
+            let target = sn.dom_node.is_some_and(|id| targets.contains(&id));
+            if target && !placed.item(idx).fixed { return false; }
+            if sn.position != Position::Fixed { continue; }
+            if !target || sn.fixed_cb.is_some() { return false; }
+            roots += 1;
+            let mut ancestor = sn.parent;
+            while let Some(parent) = ancestor {
+                let p = &self.static_nodes[parent];
+                if p.opacity != 1. || p.has_filter || p.has_transform || p.has_shape_clip
+                    || p.has_self_clip || p.has_overflow_hidden
+                    || placed.node(parent).style.mask_gradients.is_some()
+                {
+                    return false;
+                }
+                ancestor = p.parent;
+            }
+        }
+        if roots == 0 { return targets.is_empty(); }
+        let mut foreground = false;
+        for step in &self.plan {
+            if placed.item(step.index).fixed {
+                foreground = true;
+            } else if foreground && Self::node_paints_itself(placed.node(step.index)) {
+                // Box backgrounds precede the overlay. A later empty text
+                // phase of that same box does not paint over it.
+                use crate::stacking::Phase;
+                let node = placed.node(step.index);
+                let paints = match step.phase {
+                    Phase::Text => !node.text_runs.is_empty() || node.list_marker.is_some(),
+                    Phase::Outline => node.style.outline_visible,
+                    Phase::Scrollbar => node.overlay_scrollbars(self.static_nodes[step.index].scroll_limits) != (false, false),
+                    _ => true,
+                };
+                if paints { return false; }
+            }
+        }
+        foreground
+    }
+
     /// Verify the area of a compositor sample. Traverse in placement order so
     /// a transform covers *all* descendants, even boxes without DOM IDs. On
     /// capture also reject any omitted paint that could be uncovered later.
