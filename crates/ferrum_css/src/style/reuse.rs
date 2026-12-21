@@ -238,6 +238,10 @@ struct SiblingIndex {
     /// A declaration value (grid placement directly, or through a custom
     /// property) resolves `sibling-index()` from the live sibling index.
     decl_positional: bool,
+    /// A `:has()` argument contains a sibling combinator somewhere in its
+    /// nested chain: the anchor's match can then depend on its own previous
+    /// siblings, which the leading-combinator `crosses_siblings` check misses.
+    has_sibling_inside: bool,
 }
 
 impl SiblingIndex {
@@ -316,14 +320,46 @@ impl SiblingIndex {
             }
             PseudoClass::Has(rel) => {
                 for r in rel.iter() {
-                    for part in &r.selector.parts {
-                        for inner in &part.pseudos {
-                            self.note_positional_pseudo(inner);
-                        }
-                    }
+                    self.note_has_argument(&r.selector);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Scans a `:has()` argument: positional pseudo-classes feed the nth
+    /// flags, and a sibling combinator anywhere inside the nested chain marks
+    /// [`Self::has_sibling_inside`].
+    fn note_has_argument(&mut self, sel: &ComplexSelector) {
+        if sel
+            .combinators
+            .iter()
+            .any(|c| matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling))
+        {
+            self.has_sibling_inside = true;
+        }
+        for part in &sel.parts {
+            for ps in &part.pseudos {
+                self.note_positional_pseudo(ps);
+                match ps {
+                    PseudoClass::Not(list)
+                    | PseudoClass::Is(list)
+                    | PseudoClass::Where(list)
+                    | PseudoClass::Host(list)
+                    | PseudoClass::HostContext(list)
+                    | PseudoClass::Slotted(list) => {
+                        for sub in list {
+                            self.note_has_argument(sub);
+                        }
+                    }
+                    PseudoClass::Has(rel) => {
+                        for r in rel.iter() {
+                            self.note_has_argument(&r.selector);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -1509,10 +1545,10 @@ impl Elements {
         // selector or declaration observes sibling identity (`+` / `~`), index
         // among preceding siblings (`:nth-child`...), the sibling total
         // (`:last-child`...), a type-relative tail (`:last-of-type`...), an
-        // end-relative index (`:nth-last-child`), or `sibling-index()`.
-        // `:has()` anchors with inner positional pseudos are covered by the
-        // scan; remaining relational anchors re-evaluate from `subtree_changed`
-        // / `later_changed` above.
+        // end-relative index (`:nth-last-child`), `sibling-index()`, or a
+        // `:has()` argument with positional pseudos or sibling combinators in
+        // its nested chain. Remaining relational anchors re-evaluate from
+        // `subtree_changed` / `later_changed` above.
         let sibling_sensitive = siblings.all_next
             || siblings.all_subsequent
             || !siblings.next_lhs.is_empty()
@@ -1522,7 +1558,8 @@ impl Elements {
             || siblings.nth_tail_child
             || siblings.nth_tail_type
             || siblings.nth_last_child
-            || siblings.decl_positional;
+            || siblings.decl_positional
+            || siblings.has_sibling_inside;
         // These observers can be touched by any surviving sibling on any list
         // change, so they give up the append/truncate fast paths entirely.
         let shift_all = siblings.nth_tail_type
@@ -2935,6 +2972,38 @@ mod tests {
             cache.nodes.get(c2).unwrap().color,
             crate::CssColor::rgb(200, 5, 5),
             "previous last card must lose the :has() match after the append"
+        );
+    }
+
+    /// A sibling combinator nested inside `:has()` can constrain the anchor
+    /// through its own previous siblings; inserting a marker before a cached
+    /// anchor must refresh its match even though the leading combinator of the
+    /// relative selector is `>`.
+    #[test]
+    fn has_argument_with_nested_sibling_combinator_revalidates_on_insert() {
+        let sheet = Rc::new(parse_stylesheet(
+            ".card:has(> :is(.marker + .card > .child)) { color: rgb(200, 5, 5); }",
+        ));
+        let sheets = [Rc::clone(&sheet)];
+        let mut doc = parse_html(
+            "<div id=list>\
+             <div class=card id=c1><span class=child></span></div>\
+             <div class=card id=c2><span class=child></span></div></div>",
+        );
+        let list = doc.get_element_by_id("list").unwrap();
+        let mut cache = StyleCache::default();
+        let state = InteractionState::default();
+        let vp = MediaViewport::default();
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let marker = doc.create_element("div", Namespace::Html, vec![]);
+        doc.set_attribute(marker, "class", "marker");
+        let c2 = doc.get_element_by_id("c2").unwrap();
+        doc.insert_before(list, marker, Some(c2));
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        assert_eq!(
+            cache.nodes.get(c2).unwrap().color,
+            crate::CssColor::rgb(200, 5, 5),
+            "card behind the inserted marker must gain the :has() match"
         );
     }
 }
