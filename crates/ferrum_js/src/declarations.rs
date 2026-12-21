@@ -622,12 +622,9 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "white-space" => keyword(s.white_space),
         "text-wrap-mode" => if s.white_space.allows_wrap() { "wrap" } else { "nowrap" }.into(),
         "text-wrap-style" => if s.text_wrap_balance { "balance" } else { "auto" }.into(),
-        "text-wrap" => match (s.white_space.allows_wrap(), s.text_wrap_balance) {
-            (true, false) => "wrap",
-            (true, true) => "balance",
-            (false, false) => "nowrap",
-            (false, true) => "nowrap balance",
-        }.into(),
+        "text-wrap" => ferrum_css::shorthand::serialize_text_wrap(
+            s.white_space.allows_wrap(), s.text_wrap_balance,
+        ).into(),
         "visibility" => if s.visibility_hidden {
             "hidden"
         } else {

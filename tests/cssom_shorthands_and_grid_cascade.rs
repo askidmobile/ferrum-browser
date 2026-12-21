@@ -74,6 +74,31 @@ fn text_wrap_balance_validates_modes_and_persists_across_inheritance() {
 }
 
 #[test]
+fn text_wrap_cssom_setter_replaces_both_longhands_and_tracks_priority() {
+    let mut rt = make_rt("<!doctype html><body><div id='box'></div></body>");
+    let result = eval_str(&mut rt, r#"
+        const box = document.getElementById('box'), s = box.style;
+        s.cssText = 'text-wrap:balance;text-wrap-style:auto';
+        const result = [getComputedStyle(box).textWrapStyle];
+        s.textWrap = 'balance';
+        result.push(s.textWrapMode, s.textWrapStyle, s.length, s.cssText,
+                    getComputedStyle(box).textWrapStyle);
+        s.setProperty('text-wrap', 'balance nowrap', 'important');
+        result.push(s.textWrap, s.getPropertyPriority('text-wrap-mode'),
+                    s.getPropertyPriority('text-wrap-style'));
+        s.textWrapMode = 'wrap';
+        result.push(s.textWrap, s.getPropertyPriority('text-wrap-style'));
+        s.removeProperty('text-wrap');
+        result.push(s.length);
+        s.cssText = 'text-wrap:wrap;white-space:nowrap';
+        s.textWrap = 'balance';
+        result.push(getComputedStyle(box).textWrap);
+        result.join('|')
+    "#);
+    assert_eq!(result, "auto|wrap|balance|2|text-wrap: balance;|balance|nowrap balance|important|important||important|0|balance");
+}
+
+#[test]
 fn subgrid_computed_templates_follow_the_parent_after_resize() {
     let mut rt = make_rt(r#"<!doctype html><style>
       #parent { display:grid; width:300px; grid-template-columns:80px 1fr; }

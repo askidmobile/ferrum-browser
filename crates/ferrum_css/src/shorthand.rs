@@ -45,6 +45,7 @@ pub fn shorthand_longhands(prop: &str) -> Option<&'static [&'static str]> {
         "grid-row" => Some(&["grid-row-start", "grid-row-end"]),
         "grid-column" => Some(&["grid-column-start", "grid-column-end"]),
         "gap" => Some(&["row-gap", "column-gap"]),
+        "text-wrap" => Some(&["text-wrap-mode", "text-wrap-style"]),
         "place-items" => Some(&["align-items", "justify-items"]),
         "place-self" => Some(&["align-self", "justify-self"]),
         "place-content" => Some(&["align-content", "justify-content"]),
@@ -77,6 +78,7 @@ const SERIALIZABLE_SHORTHANDS: &[&str] = &[
     "grid-row",
     "grid-column",
     "gap",
+    "text-wrap",
     "place-items",
     "place-self",
     "place-content",
@@ -105,6 +107,15 @@ pub fn serialize_box_4(t: &str, r: &str, b: &str, l: &str) -> String {
         }
     } else {
         format!("{t} {r} {b} {l}")
+    }
+}
+
+pub fn serialize_text_wrap(wrap: bool, balance: bool) -> &'static str {
+    match (wrap, balance) {
+        (true, false) => "wrap",
+        (true, true) => "balance",
+        (false, false) => "nowrap",
+        (false, true) => "nowrap balance",
     }
 }
 
@@ -458,6 +469,20 @@ pub fn expand_declaration(decl: &Declaration) -> Vec<Declaration> {
             }
         }
         "gap" => expand_box_2(val, imp, ["row-gap", "column-gap"], canonical_gap_item),
+        "text-wrap" => crate::validate::text_wrap(prop, val).map(|(wrap, balance)| {
+            vec![
+                Declaration {
+                    property: "text-wrap-mode".to_owned(),
+                    value: if wrap { "wrap" } else { "nowrap" }.to_owned(),
+                    important: imp,
+                },
+                Declaration {
+                    property: "text-wrap-style".to_owned(),
+                    value: if balance { "balance" } else { "auto" }.to_owned(),
+                    important: imp,
+                },
+            ]
+        }),
         "place-items" => {
             parse_place_shorthand(val, "align-items", "justify-items", false).map(|(a, j)| {
                 vec![
@@ -946,6 +971,7 @@ pub fn serialize_shorthand(prop: &str, decls: &[Declaration]) -> Option<(String,
     }
 
     let serialized = match canon {
+        "text-wrap" => serialize_text_wrap(vals[0] == "wrap", vals[1] == "balance").to_owned(),
         "flex" => format!("{} {} {}", vals[0], vals[1], vals[2]),
         "flex-flow" => match (vals[0], vals[1]) {
             (d, "nowrap") => d.to_owned(),
@@ -1007,6 +1033,9 @@ fn mapping_group(prop: &str) -> Option<u8> {
         "max-width" | "max-height" | "max-inline-size" | "max-block-size" => Some(4),
         "min-width" | "min-height" | "min-inline-size" | "min-block-size" => Some(5),
         "width" | "height" | "inline-size" | "block-size" => Some(6),
+        // Both properties set the wrapping mode. A setter must not leave a
+        // later white-space declaration in a position to undo the change.
+        "white-space" | "text-wrap-mode" => Some(8),
         p if p.starts_with("border-top")
             || p.starts_with("border-right")
             || p.starts_with("border-bottom")
