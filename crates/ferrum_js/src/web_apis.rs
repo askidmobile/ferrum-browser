@@ -12,6 +12,7 @@ pub(crate) mod clipboard;
 pub(crate) mod idl;
 pub(crate) mod media_session;
 pub(crate) mod selectors;
+pub(crate) mod codecs;
 
 use crate::value::*;
 use crate::collections::{self as lists, Source};
@@ -35,6 +36,7 @@ pub fn install_web_apis(rt: &mut JsRuntime) {
         crate::interfaces::event_target(rt);
         crate::events::install_window(rt);
         crate::events::install(rt);
+        codecs::install(rt);
         install_navigator(rt);
         rt.set_global_fn("fetch", crate::requests::fetch);
         rt.set_global_fn("reportError", report_error);
@@ -57,6 +59,7 @@ pub fn install_web_apis(rt: &mut JsRuntime) {
     install_dom_and_document(rt);
     crate::images::install(rt);
     crate::events::install(rt);
+    codecs::install(rt);
     audio::install(rt);
     crate::media_query::install(rt);
     crate::media::install(rt);

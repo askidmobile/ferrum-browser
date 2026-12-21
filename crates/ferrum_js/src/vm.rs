@@ -318,6 +318,7 @@ pub struct JsRuntime {
     pub(crate) indexed:crate::indexed::State,
     pub(crate) streams:crate::streams::State,
     pub(crate) web_audio: crate::web_apis::audio::State,
+    pub(crate) video_codecs: crate::web_apis::codecs::State,
     pub(crate) media_session: crate::web_apis::media_session::State,
     pub(crate) history: crate::history::Session,
     pub pending_navigation: Option<String>,
@@ -758,6 +759,7 @@ impl JsRuntime {
             indexed:Default::default(),
             streams:Default::default(),
             web_audio: Default::default(),
+            video_codecs: Default::default(),
             media_session: Default::default(),
             history: Default::default(),
             pending_navigation: None,
@@ -2317,6 +2319,7 @@ impl JsRuntime {
         self.realtime.trace(self, |id| mark_obj(id, &mut obj_marked, &mut obj_work));
         self.crypto_jobs.trace(|id| mark_obj(id, &mut obj_marked, &mut obj_work));
         self.web_audio.trace(|id| mark_obj(id, &mut obj_marked, &mut obj_work));
+        self.video_codecs.trace(|id| mark_obj(id, &mut obj_marked, &mut obj_work));
         self.media_session.trace(|id| mark_obj(id, &mut obj_marked, &mut obj_work));
         for id in self.events.roots().chain(self.trusted.roots()) {
             mark_obj(id, &mut obj_marked, &mut obj_work);
@@ -2392,6 +2395,9 @@ impl JsRuntime {
         let mut edges = std::mem::take(&mut self.gc_edges);
         edges.clear();
         edges.resize(self.heap.len(), 0u8);
+        for id in self.video_codecs.owners() {
+            edges[id.0] |= EXTERNAL;
+        }
         for id in self.events.owners().chain(self.trusted.owners()).chain(self.classes.owners()).chain(self.media.owners()).chain(self.web_audio.owners()).chain(self.media_session.owners()).chain(self.continuations.keys().copied()).chain(self.async_arrays.keys().copied()).chain(self.requests.targets.keys().copied()) {
             edges[id.0] |= EXTERNAL;
         }
@@ -2538,6 +2544,9 @@ impl JsRuntime {
                         for child in x.edges(){mark_obj(child,&mut obj_marked,&mut obj_work)}
                     }
                     for child in self.events.edges(oid).chain(self.trusted.edges(oid)).chain(self.media.edges(oid)).chain(self.media_session.edges(oid)).chain(self.web_audio.edges(oid)) {
+                        mark_obj(child, &mut obj_marked, &mut obj_work);
+                    }
+                    for child in self.video_codecs.edges(oid) {
                         mark_obj(child, &mut obj_marked, &mut obj_work);
                     }
                 }
@@ -2782,6 +2791,7 @@ impl JsRuntime {
         self.realtime.sweep(&obj_marked);
         self.media.sweep(&obj_marked);
         self.web_audio.sweep(&obj_marked);
+        self.video_codecs.sweep(&obj_marked);
         self.media_session.sweep(&obj_marked);
         self.queries.sweep(&obj_marked);
         self.free_objs.clear();
@@ -3753,6 +3763,9 @@ impl JsRuntime {
             }
             // 1. Coalesced `scroll` events and active video/audio presentation first.
             dispatch!(self.flush_scroll_events());
+            if !crate::interrupt::yield_requested() {
+                dispatch!(crate::web_apis::codecs::tick(self));
+            }
             if self.has_playing_media() && !crate::interrupt::yield_requested() {
                 dispatch!(crate::media::tick(self));
                 dispatch!(crate::web_apis::audio::tick(self));
@@ -3967,6 +3980,7 @@ impl JsRuntime {
         dispatch!(crate::media::tick(self));
         dispatch!(crate::web_apis::audio::tick(self));
         dispatch!(crate::webcrypto::tick(self));
+        dispatch!(crate::web_apis::codecs::tick(self));
         if crate::interrupt::yield_requested() {
             return ran_any;
         }
@@ -4063,6 +4077,7 @@ impl JsRuntime {
             || self.realtime.busy()
             || self.media.busy()
             || self.web_audio.busy()
+            || self.video_codecs.busy()
             || self.crypto_jobs.busy()
             || !self.raf_queue.is_empty()
             || self.pending_frame_count > 0
@@ -6283,6 +6298,9 @@ impl JsRuntime {
             DispatchFn::Native { func,name } => {
                 if name == "Profiler" && new_target.is_none() {
                     return Err(self.throw_str("TypeError: Profiler requires new"));
+                }
+                if new_target.is_none() && matches!(name, "VideoDecoder" | "VideoFrame" | "EncodedVideoChunk") {
+                    return Err(self.throw_str(format!("TypeError: {name} requires new")));
                 }
                 if fn_obj==self.regexp_ctor && new_target.is_some(){return patterns::construct(self,args,false)}
                 if new_target.is_none()

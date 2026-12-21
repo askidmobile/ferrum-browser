@@ -170,6 +170,7 @@ impl Encoder {
     }
     fn encode(&mut self, rt: &mut JsRuntime, id: ObjId) -> Result<Node, JsVal> {
         if rt.trusted.is_platform_object(id)
+            || rt.video_codecs.owns(id)
             || rt.events.is_event_or_signal(id)
             || rt.realms.timeline_is_platform_object_any_realm(&rt.timeline, id)
             || crate::web_apis::uadata_realm(rt, &JsVal::Object(id)).is_some()
