@@ -309,6 +309,9 @@ enum Op {
     Binary(JsBinOp),
     Branch(usize),
     Jump(usize),
+    IterOpen,
+    IterNext(usize),
+    IterClose,
 }
 
 impl Program {
@@ -346,7 +349,13 @@ impl Program {
             .unwrap_or_else(|| Vec::with_capacity(self.locals + 4));
         frame.extend_from_slice(&args[..args.len().min(self.params)]);
         frame.resize(self.locals, JsVal::Undefined);
-        let result = self.execute(rt, closure, this, &mut frame, tiny, next);
+        // A return or a throw can leave several for-of loops. Unwind their
+        // iterators in reverse order, preserving the original exception.
+        let mut iterators = Vec::new();
+        let mut result = self.execute(rt, closure, this, &mut frame, tiny, next, &mut iterators);
+        while let Some(mut iter) = iterators.pop() {
+            result = iter.finish(rt, result);
+        }
         rt.recycle_args(frame);
         result
     }
@@ -359,6 +368,7 @@ impl Program {
         frame: &mut Vec<JsVal>,
         tiny: bool,
         next: &mut Option<calls::Call>,
+        iterators: &mut Vec<iteration::Record>,
     ) -> Result<JsVal, JsVal> {
         // Tiny bodies skip the leading statement charge in the AST tier.
         debug_assert!(!tiny || matches!(self.ops.first(), Some(Op::Step)));
@@ -486,6 +496,23 @@ impl Program {
                 }
                 Op::Jump(target) => {
                     pc = *target;
+                    continue;
+                }
+                Op::IterOpen => {
+                    let value = frame.pop().unwrap();
+                    iterators.push(iteration::Record::get(rt, &value)?);
+                    continue;
+                }
+                Op::IterNext(end) => {
+                    let Some(item) = iterators.last_mut().unwrap().step(rt, true)? else {
+                        iterators.pop();
+                        pc = *end;
+                        continue;
+                    };
+                    item
+                }
+                Op::IterClose => {
+                    iterators.pop().unwrap().finish(rt, Ok(()))?;
                     continue;
                 }
                 Op::Callee(slot, name, pos) => {

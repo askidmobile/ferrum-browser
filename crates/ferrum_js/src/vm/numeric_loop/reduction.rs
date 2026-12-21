@@ -89,6 +89,10 @@ impl Reduction {
         dense: Option<&[f64]>,
         budget: u64,
     ) -> Option<(u64, f64)> {
+        // Keep the explicit portable-kernels build as the unfused reference.
+        if ferrum_platform::js_kernels::is_portable_mode() {
+            return None;
+        }
         #[cfg(test)]
         if FORCE_PORTABLE_BYTECODE.with(|v| v.get()) {
             return None;

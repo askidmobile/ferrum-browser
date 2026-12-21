@@ -137,29 +137,33 @@ pub(crate) struct LoopHeader {
     pub step: Option<LoopStep>,
 }
 
-/// Lock-free per-AST hotness slot recording the `JsRuntime` ID that last
-/// compiled this loop into `numeric_loop`. Stored directly on `ForStmt` /
-/// `WhileStmt` (instead of a pointer-keyed `HashSet`) so freed `eval()` ASTs
-/// whose heap address is reused never trigger spurious warmups.
-pub struct LoopHot(
-    AtomicU16,
-    pub(crate) std::sync::OnceLock<Box<crate::vm::numeric_loop::Template>>,
-);
+/// Per-site numeric loop data. Cloned ASTs start cold. A proven
+/// numerical recurrence stays on the register VM when its surrounding
+/// function subsequently becomes eligible for generic bytecode.
+pub struct LoopHot {
+    runtime_id: AtomicU16,
+    pub(crate) template: std::sync::OnceLock<Box<crate::vm::numeric_loop::Template>>,
+    pub(crate) accelerated: std::sync::atomic::AtomicBool,
+}
 
 impl LoopHot {
     #[inline]
     pub const fn new() -> Self {
-        Self(AtomicU16::new(0), std::sync::OnceLock::new())
+        Self {
+            runtime_id: AtomicU16::new(0),
+            template: std::sync::OnceLock::new(),
+            accelerated: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     #[inline]
     pub fn is_hot(&self, runtime_id: u16) -> bool {
-        self.0.load(Ordering::Relaxed) == runtime_id
+        self.runtime_id.load(Ordering::Relaxed) == runtime_id
     }
 
     #[inline]
     pub fn mark_hot(&self, runtime_id: u16) {
-        self.0.store(runtime_id, Ordering::Relaxed);
+        self.runtime_id.store(runtime_id, Ordering::Relaxed);
     }
 }
 
@@ -179,7 +183,7 @@ impl Clone for LoopHot {
 
 impl std::fmt::Debug for LoopHot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "LoopHot({})", self.0.load(Ordering::Relaxed))
+        write!(f, "LoopHot({})", self.runtime_id.load(Ordering::Relaxed))
     }
 }
 

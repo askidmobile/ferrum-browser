@@ -174,17 +174,17 @@ impl<'a> Plan<'a> {
         this_val: &JsVal,
         hot: &'a LoopHot,
     ) -> Option<Self> {
-        if let Some(t) = hot.1.get()
+        if let Some(t) = hot.template.get()
             && let Some(p) = t.bind(rt, env)
         {
             return Some(p);
         }
         let mut plan = Self::compile(rt, env, test, body, step, this_val)?;
-        if hot.1.get().is_none()
+        if hot.template.get().is_none()
             && let Some(template) = Template::capture(&plan)
-            && hot.1.set(Box::new(template)).is_ok()
+            && hot.template.set(Box::new(template)).is_ok()
         {
-            plan.template = hot.1.get().map(Box::as_ref);
+            plan.template = hot.template.get().map(Box::as_ref);
         }
         Some(plan)
     }

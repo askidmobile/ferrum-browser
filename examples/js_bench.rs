@@ -48,6 +48,18 @@ fn measure(label: &str, setup: &str, source: &str, expected: f64) {
 }
 fn main() {
     measure(
+        "branching loops",
+        "function branch(n){let s=0;for(let i=0;i<n;i++){if(i&1)continue;s+=i;if(i===90)break}return s}",
+        "var total=0;for(var j=0;j<256;j++)total+=branch(128);total",
+        529920.,
+    );
+    measure(
+        "nested for-of",
+        "var rows=[[1,2,3],[4,5,6]];function scan(rows){let s=0;for(const row of rows){for(const x of row){if(x<2)continue;s+=x}}return s}",
+        "var total=0;for(var j=0;j<1024;j++)total+=scan(rows);total",
+        20480.,
+    );
+    measure(
         "repeated loops",
         "function recur(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}",
         "var total=0;for(var j=0;j<4096;j++)total+=recur(24);total",

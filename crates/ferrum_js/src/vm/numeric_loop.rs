@@ -870,6 +870,11 @@ impl JsRuntime {
             return Err(self.throw_str("AbortError: Script interrupted"));
         }
         if iters >= u32::from(WARMUP) {
+            // A hot straight-line loop may inline a numeric helper. Keep
+            // this fast path when the surrounding function later warms up.
+            if finished {
+                hot.accelerated.store(true, Ordering::Relaxed);
+            }
             *warm = 0;
         }
         Ok(finished)

@@ -169,7 +169,10 @@ fn fused_reductions_match_vm_at_chunk_limits_and_side_exits() {
                 } else {
                     previous = Some(observed);
                 }
-                assert_eq!(reduction::FUSED.with(|n| n.get()) > 0, !force);
+                assert_eq!(
+                    reduction::FUSED.with(|n| n.get()) > 0,
+                    !force && !ferrum_platform::js_kernels::is_portable_mode()
+                );
             }
         }
     }
