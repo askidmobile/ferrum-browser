@@ -1402,10 +1402,8 @@ impl RuleIndex {
         let mut media = HashMap::new();
         let layer_ranks = layers::ranks(sheets, viewport);
         for (s, sheet) in sheets.iter().enumerate() {
-            for limit in &sheet.scope_limits {
-                for selector in &limit.stops {
-                    filter::Relation::collect(selector, &mut idx.relational);
-                }
+            for selector in sheet.scope_selectors() {
+                filter::Relation::collect(selector, &mut idx.relational);
             }
             let tree = if let Some(scope) = sheet.scope {
                 idx.shadows.entry(scope).or_default()

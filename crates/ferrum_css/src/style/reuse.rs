@@ -15,6 +15,22 @@ use std::{
     rc::Rc,
 };
 
+impl Stylesheet {
+    /// Limited scopes bind :scope at match time. Their roots and limits live
+    /// outside the rule body, but both affect every descendant it can match.
+    pub(super) fn scope_selectors(&self) -> impl Iterator<Item = &ComplexSelector> {
+        self.scope_limits.iter().flat_map(|scope| scope.roots.iter().chain(&scope.stops))
+    }
+
+    /// The tab must schedule hover processing even if the only :hover occurs
+    /// in a scope selector or a nested selector function.
+    pub fn uses_hover(&self) -> bool {
+        self.scope_selectors()
+            .chain(self.rules.iter().flat_map(|rule| &rule.selectors))
+            .any(HoverIndex::complex_has_hover)
+    }
+}
+
 #[derive(Default)]
 struct HoverIndex {
     any_hover: bool,
@@ -31,6 +47,9 @@ struct HoverIndex {
     sibling_next: Vec<Filter>,
     /// Subject filters for compounds with `:hover` followed by `~` (or chained `+`).
     sibling_subsequent: Vec<Filter>,
+    /// Sibling selectors that can change which descendants belong to a scope
+    /// even when the sibling's own computed style does not change.
+    sibling_subtree: Vec<Filter>,
     /// Subject filters for compounds with `:hover` that can affect descendants
     /// (via ` ` / `>` combinators or `--*` custom property declarations).
     ancestor_or_vars: Vec<Filter>,
@@ -41,10 +60,8 @@ impl HoverIndex {
         let mut idx = Self::default();
         let mut media = HashMap::new();
         for sheet in sheets {
-            for limit in &sheet.scope_limits {
-                for sel in &limit.stops {
-                    idx.visit_complex(sel, true, false);
-                }
+            for sel in sheet.scope_selectors() {
+                idx.visit_complex(sel, true, false);
             }
             for rule in &sheet.rules {
                 if let Some(cond) = &rule.media_condition
@@ -107,7 +124,7 @@ impl HoverIndex {
         }
     }
 
-    fn visit_complex(&mut self, sel: &ComplexSelector, declares_var: bool, in_host: bool) {
+    fn visit_complex(&mut self, sel: &ComplexSelector, affects_descendants: bool, in_host: bool) {
         for (i, part) in sel.parts.iter().enumerate() {
             let is_host = in_host || part.selects_host();
             for ps in &part.pseudos {
@@ -129,7 +146,7 @@ impl HoverIndex {
                     }
                     PseudoClass::Host(list) => {
                         for sub in list {
-                            self.visit_complex(sub, declares_var, true);
+                            self.visit_complex(sub, affects_descendants, true);
                         }
                     }
                     PseudoClass::Not(list)
@@ -137,7 +154,7 @@ impl HoverIndex {
                     | PseudoClass::Where(list)
                     | PseudoClass::Slotted(list) => {
                         for sub in list {
-                            self.visit_complex(sub, declares_var, is_host);
+                            self.visit_complex(sub, affects_descendants, is_host);
                         }
                     }
                     _ => {}
@@ -155,6 +172,11 @@ impl HoverIndex {
                 Self::push_unique(&mut self.part_hover, filter);
             }
             if i + 1 < sel.parts.len() {
+                if affects_descendants && matches!(sel.combinators[i],
+                    Combinator::NextSibling | Combinator::SubsequentSibling)
+                {
+                    Self::push_unique(&mut self.sibling_subtree, filter);
+                }
                 match sel.combinators[i] {
                     Combinator::NextSibling => {
                         let tail = &sel.combinators[i + 1..];
@@ -178,7 +200,7 @@ impl HoverIndex {
                         }
                     }
                 }
-            } else if declares_var {
+            } else if affects_descendants {
                 if is_host {
                     self.host_descendant_hover = true;
                 } else {
@@ -205,10 +227,8 @@ impl SiblingIndex {
         let mut idx = Self::default();
         let mut media = HashMap::new();
         for sheet in sheets {
-            for limit in &sheet.scope_limits {
-                for sel in &limit.stops {
-                    idx.visit_complex(sel, false);
-                }
+            for sel in sheet.scope_selectors() {
+                idx.visit_complex(sel, false);
             }
             for rule in &sheet.rules {
                 if let Some(cond) = &rule.media_condition
@@ -562,6 +582,7 @@ impl StyleCache {
         let changed_set: HashSet<NodeId> = changed_nodes.iter().copied().collect();
         let mut work_roots: Vec<NodeId> = Vec::with_capacity(changed_nodes.len() * 2);
         let mut work_seen: HashSet<NodeId> = HashSet::with_capacity(changed_nodes.len() * 2);
+        let mut sibling_subtrees = HashSet::new();
         let mut push_root = |id: NodeId| {
             if work_seen.insert(id) {
                 work_roots.push(id);
@@ -575,6 +596,7 @@ impl StyleCache {
             }
             let el = doc.as_element(id)?;
             let ef = Filter::element(Filter::default(), el);
+            let subtree = self.hover.sibling_subtree.iter().any(|f| ef.permits(*f));
             let match_subseq = self
                 .hover
                 .sibling_subsequent
@@ -589,6 +611,7 @@ impl StyleCache {
                             return None;
                         }
                         push_root(sib);
+                        if subtree { sibling_subtrees.insert(sib); }
                         added += 1;
                     }
                     cur = doc.nodes[sib.0].next_sibling;
@@ -599,6 +622,7 @@ impl StyleCache {
                     if doc.as_element(sib).is_some() {
                         if current_styles.contains_key(&sib) {
                             push_root(sib);
+                            if subtree { sibling_subtrees.insert(sib); }
                         }
                         break;
                     }
@@ -735,7 +759,7 @@ impl StyleCache {
                         || (is_host && self.hover.part_hover.iter().any(|f| ef.permits(*f)))
                         || (has_shadows && self.hover.slot_hover && doc.is_slot(node))
                 };
-                let next_force = force_descend || node_matches_anc_hover;
+                let next_force = force_descend || node_matches_anc_hover || sibling_subtrees.contains(&node);
                 let items = matches!(
                     style.display,
                     Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
@@ -1584,6 +1608,105 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&sib_before.0, &cache.nodes.get(sib).unwrap().0));
         assert!(std::sync::Arc::ptr_eq(&leaf_before.0, &cache.nodes.get(leaf).unwrap().0));
         assert!(cache.nodes.get(host).is_none());
+    }
+
+    #[test]
+    fn limited_scope_hover_delta_matches_full_cascade_on_entry_and_exit() {
+        let doc = parse_html(r#"<body>
+            <main id=outer><button id=trigger></button>
+              <section id=area class=area>
+                <div><div id=item></div></div>
+                <div id=boundary class=limit><div id=blocked></div></div>
+              </section>
+            </main><aside id=other></aside>
+        </body>"#);
+        let id = |name| doc.get_element_by_id(name).unwrap();
+        let vp = MediaViewport::default();
+        let rule = "{ #item, #boundary, #blocked { width:51px } }";
+        for (target, prelude) in [
+            ("area", "@scope (.area:hover) to (.limit)"),
+            ("area", "@scope (section.area:is(:hover, .pinned)) to (.limit)"),
+            ("trigger", "@scope (#trigger:hover + .area) to (.limit)"),
+            ("trigger", "@scope (#trigger:hover ~ .area) to (.limit)"),
+            ("outer", "@scope (main:hover) to (.stop) { @scope (.area) to (.limit)"),
+            ("area", "@scope (main) to (.stop) { @scope (.area:hover) to (.limit)"),
+        ] {
+            let end = if prelude.contains('{') { "}" } else { "" };
+            let sheet = format!("div {{ width:11px }} {prelude} {rule} {end}");
+            let sheets = [Rc::new(parse_stylesheet(&sheet))];
+            let mut cache = StyleCache::default();
+            let mut state = InteractionState::default();
+            let mut styles = cache.compute(&doc, &sheets, vp, &state);
+            assert_eq!(styles[&id("item")].width.resolve(0.), Some(11.));
+            for hover in [true, false] {
+                state.hovered.clear();
+                if hover {
+                    state.hovered.insert(id(target));
+                }
+                let delta = cache.compute_hover_delta(&doc, &sheets, vp, &state, &[id(target)], &styles)
+                    .expect("scope permits a localized hover update");
+                assert!(!delta.contains_key(&id("other")));
+                styles.extend(delta);
+                let full = compute_styles_from_root(&doc, doc.root(), sheets.iter().map(Rc::as_ref), vp, &state);
+                let cached = cache.compute(&doc, &sheets, vp, &state);
+                for name in ["item", "boundary", "blocked"] {
+                    let expected = if hover && name == "item" { 51. } else { 11. };
+                    let node = id(name);
+                    assert_eq!(full[&node].width.resolve(0.), Some(expected), "{prelude} at {name}, hover={hover}");
+                    assert_eq!(styles[&node].width, full[&node].width, "{prelude} at {name}, hover={hover}");
+                    assert_eq!(cached[&node].width, full[&node].width, "{prelude} cached {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn limited_scope_roots_invalidate_on_sibling_and_relational_changes() {
+        let mut doc = parse_html("<body><div id=before></div><section class=area><i id=flag></i><div id=item></div></section></body>");
+        let before = doc.get_element_by_id("before").unwrap();
+        let flag = doc.get_element_by_id("flag").unwrap();
+        let item = doc.get_element_by_id("item").unwrap();
+        let vp = MediaViewport::default();
+        let sheets = [Rc::new(parse_stylesheet("
+            #item { width:11px; height:12px }
+            @scope (.on + .area) to (.limit) { #item { width:51px } }
+            @scope (.area:has(> .on)) to (.limit) { #item { height:52px } }
+        "))];
+        let mut cache = StyleCache::default();
+        let state = InteractionState::default();
+        check(&mut cache, &doc, &sheets, &state, vp);
+        for (node, class, width, height) in [
+            (before, "on", 51., 12.), (flag, "on", 51., 52.),
+            (before, "off", 11., 52.), (flag, "off", 11., 12.),
+        ] {
+            doc.set_attribute(node, "class", class);
+            check(&mut cache, &doc, &sheets, &state, vp);
+            let style = cache.nodes.get(item).unwrap();
+            assert_eq!(style.width.resolve(0.), Some(width));
+            assert_eq!(style.height.resolve(0.), Some(height));
+        }
+    }
+
+    #[test]
+    fn limited_scope_relational_hover_requests_full_recalculation() {
+        let doc = parse_html("<body><main><button id=flag></button><div id=item></div></main></body>");
+        let flag = doc.get_element_by_id("flag").unwrap();
+        let item = doc.get_element_by_id("item").unwrap();
+        let vp = MediaViewport::default();
+        let sheets = [Rc::new(parse_stylesheet("div{width:11px}
+            @scope (main:has(button:hover)) to (.limit) { #item {width:51px} }"))];
+        let mut cache = StyleCache::default();
+        let mut state = InteractionState::default();
+        let mut styles = cache.compute(&doc, &sheets, vp, &state);
+        for hover in [true, false] {
+            state.hovered.clear();
+            if hover { state.hovered.insert(flag); }
+            assert!(cache.compute_hover_delta(&doc, &sheets, vp, &state, &[flag], &styles).is_none());
+            styles = cache.compute(&doc, &sheets, vp, &state);
+            let full = compute_styles_from_root(&doc, doc.root(), sheets.iter().map(Rc::as_ref), vp, &state);
+            assert_eq!(styles[&item].width, full[&item].width);
+            assert_eq!(styles[&item].width.resolve(0.), Some(if hover { 51. } else { 11. }));
+        }
     }
 
     #[test]
