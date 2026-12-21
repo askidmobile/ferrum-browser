@@ -10,6 +10,11 @@ const FRAME_PERIOD: Duration = Duration::from_nanos(16_666_667);
 const RESERVED: u64 = 4096;
 const MAX_AREA: f32 = 256. * 256.;
 
+// One synchronous selection pass can try both the foreground plane and
+// a document-space animation. Cache absence as well as a valid snapshot.
+// Never share tracks between frames or across a script turn.
+type Tracks = std::cell::OnceCell<Option<ferrum_js::CompositorAnimations>>;
+
 struct Scene {
     motion: ferrum_js::CompositorAnimations,
     tree: LayoutTree,
@@ -131,8 +136,9 @@ impl Scene {
         regions.push(rect);
     }
 
+    #[cfg(test)]
     fn capture(tab: &Tab, frame: &Frame, video: Option<Rect>) -> Option<Self> {
-        Self::capture_mode(tab, frame, video, false)
+        Self::capture_mode(tab, frame, video, false, &mut Tracks::new())
     }
 
     fn capture_mode(
@@ -140,6 +146,7 @@ impl Scene {
         frame: &Frame,
         video: Option<Rect>,
         foreground: bool,
+        tracks: &mut Tracks,
     ) -> Option<Self> {
         let js = tab.js.as_ref()?;
         let tree = tab.layout.as_ref()?;
@@ -156,7 +163,7 @@ impl Scene {
         {
             return None;
         }
-        let motion = js.compositor_animations()?;
+        let motion = tracks.get_or_init(|| js.compositor_animations()).as_ref()?;
         let z = tab.zoom;
         let mut regions = Vec::new();
         let mut part = Fragment {
@@ -202,11 +209,16 @@ impl Scene {
         {
             return None;
         }
+        // A normal loader moves with the document. Reject its foreground
+        // candidate before copying the DOM fragment and viewport pixels.
+        let scroll = (tab.scroll_x, tab.scroll_y);
+        if foreground && !tree.independent_root_plane(scroll, z, &part.targets) {
+            return None;
+        }
         let root = part.branch(&js.doc, &tree.root, part.doc.root(), false)?;
         if part.targets.iter().any(|id| !part.remap.contains_key(id)) {
             return None;
         }
-        let scroll = (tab.scroll_x, tab.scroll_y);
         if !foreground
             && !tree.motion_regions_fit(scroll, z, &regions, &part.targets, |id| {
                 part.remap.contains_key(&id)
@@ -220,7 +232,7 @@ impl Scene {
         let mut painter = Painter::new(frame.w, frame.h);
         painter.pixels.copy_from_slice(frame.pixels_slice());
         Some(Self {
-            motion,
+            motion: tracks.take()??,
             tree: tree.paint_fragment(root),
             doc: part.doc,
             styles: part.styles,
@@ -349,6 +361,27 @@ enum Content {
     Pan(pan::Pan),
 }
 
+impl Content {
+    fn capture(
+        tab: &mut Tab,
+        frame: &Frame,
+        video: Option<Rect>,
+        caret: bool,
+        recent: bool,
+    ) -> Option<Self> {
+        let mut tracks = Tracks::new();
+        if video.is_none()
+            && let Some(layer) = pan::Pan::capture(tab, frame, caret, recent, &mut tracks)
+        {
+            return Some(Self::Pan(layer));
+        }
+        if let Some(scroll) = scroll::Scroll::capture(tab, frame, caret) {
+            return Some(Self::Scroll(scroll));
+        }
+        Scene::capture_mode(tab, frame, video, false, &mut tracks).map(Self::Animation)
+    }
+}
+
 struct Job {
     scene: Content,
     seq: u64,
@@ -466,15 +499,8 @@ impl MotionPump {
         let recent = renderer
             .last_scroll_input
             .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-        let scene = if video.is_none()
-            && let Some(layer) = pan::Pan::capture(&mut renderer.tab, frame, view.caret, recent)
-        {
-            Content::Pan(layer)
-        } else if let Some(scroll) = scroll::Scroll::capture(&mut renderer.tab, frame, view.caret) {
-            Content::Scroll(scroll)
-        } else if let Some(animation) = Scene::capture(&renderer.tab, frame, video) {
-            Content::Animation(animation)
-        } else {
+        let Some(scene) = Content::capture(&mut renderer.tab, frame, video, view.caret, recent)
+        else {
             return;
         };
         if self.tx.is_none() {
@@ -690,6 +716,78 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loader_frame() -> (Tab, Frame) {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 1516., 850.);
+        tab.install_html_document(
+            url,
+            r#"<!doctype html><style>
+              body { margin:0; background:white; height:3500px }
+              #moving { position:absolute; left:390px; top:590px; width:32px; height:32px;
+                        background:black; animation: spin 20s linear infinite }
+              @keyframes spin { 0%,20% {transform: rotate(0deg)} to {transform:rotate(360deg)} }
+            </style><body><div id=moving></div>"#
+                .to_string(),
+            None,
+            None,
+            &mut storage,
+        );
+        let mut painter = Painter::new(1516, 850);
+        let mut fonts = FontSystem::new();
+        tab.set_smooth_wheel_enabled(true);
+        tab.tick(&mut storage);
+        tab.paint(
+            &mut painter,
+            &mut fonts,
+            Rect {
+                x: 0.,
+                y: 0.,
+                width: 1516.,
+                height: 850.,
+            },
+            false,
+        );
+        (tab, Frame::from_owned(1516, 850, painter.pixels, 3))
+    }
+
+    #[test]
+    fn document_loader_survives_rejected_foreground() {
+        let (mut tab, frame) = loader_frame();
+        assert!(tab.max_scroll_y() > 0.);
+        let Some(Content::Animation(mut scene)) =
+            Content::capture(&mut tab, &frame, None, false, true)
+        else {
+            panic!("expected the ordinary animation layer")
+        };
+        assert!(scene.validate(&mut FontSystem::new()));
+    }
+
+    #[test]
+    #[ignore = "manual timing of the scene selection path"]
+    fn document_loader_capture_latency() {
+        let (mut tab, frame) = loader_frame();
+        let mut samples = Vec::new();
+        for i in 0..11 {
+            let start = Instant::now();
+            for _ in 0..50 {
+                let layer = Content::capture(&mut tab, &frame, None, false, true);
+                assert!(matches!(
+                    std::hint::black_box(layer),
+                    Some(Content::Animation(_))
+                ));
+            }
+            if i >= 2 {
+                samples.push(start.elapsed().as_micros() / 50);
+            }
+        }
+        samples.sort_unstable();
+        println!(
+            "loader capture median_us={} samples={samples:?}",
+            samples[4]
+        );
+    }
 
     fn capture_boxes(markup: &str, extra_style: &str) -> Option<Scene> {
         let mut storage = BrowserStorage::in_memory();

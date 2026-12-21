@@ -100,6 +100,8 @@ python -X utf8 tools/navigation_bench.py --chrome 'C:\Program Files (x86)\Google
 
 ## 3. Память, старт Windows GUI и длительные потоки
 
+Для проверки стоимости выбора слоя у незакреплённого индикатора на прокручиваемой странице используйте `cargo test --locked --lib document_loader_capture_latency -- --ignored --nocapture --test-threads=1`. Стенд измеряет 9 серий по 50 захватов после двух серий прогрева в окне 1516 × 850. Время приводится в микросекундах на один захват. Проверку воспроизведения слоя выполняет `document_loader_survives_rejected_foreground`. Эти тесты не включают сеть и вывод кадра на монитор.
+
 ### Этапы появления страницы в изолированной вкладке
 
 ```powershell
