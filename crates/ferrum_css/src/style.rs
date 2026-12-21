@@ -1355,6 +1355,7 @@ fn ua_stylesheet() -> &'static Stylesheet {
 }
 
 mod filter;
+mod layers;
 mod wide;
 mod reuse;
 mod parallel;
@@ -1368,6 +1369,7 @@ struct IndexedRule {
     rule: u32,
     selector: u32,
     source_order: u32,
+    layer: u32,
 }
 
 #[derive(Default)]
@@ -1398,6 +1400,7 @@ impl RuleIndex {
         let mut idx = Self::default();
         let mut order = 0u32;
         let mut media = HashMap::new();
+        let layer_ranks = layers::ranks(sheets, viewport);
         for (s, sheet) in sheets.iter().enumerate() {
             let tree = if let Some(scope) = sheet.scope {
                 idx.shadows.entry(scope).or_default()
@@ -1414,6 +1417,7 @@ impl RuleIndex {
                         filter: Filter::selector(sel),
                         sheet: s as u32, rule: r as u32, selector: i as u32,
                         source_order: order,
+                        layer: rule.layer.map_or(u32::MAX, |id| layer_ranks[s][id]),
                     };
                     filter::Relation::collect(sel, &mut idx.relational);
                     if s == 0 {
@@ -1494,8 +1498,8 @@ impl Buckets {
 
 #[derive(Clone)]
 struct MatchedDecl<'a> {
-    /// `(origin_rank, important_flag, inline_flag, specificity, source_order, decl_idx)`
-    key: (u8, u8, u8, Specificity, u32, u16),
+    /// `(origin_rank, important_flag, inline_flag, layer, specificity, source_order, decl_idx)`
+    key: (u8, u8, u8, u32, Specificity, u32, u16),
     decl: &'a Declaration,
     pseudo_el: Option<PseudoElement>,
 }
@@ -2078,8 +2082,9 @@ fn compute_node<'a, 'b>(
             }
             for (di, d) in rule.declarations.iter().enumerate() {
                 let origin = if ir.sheet == 0 { 0 } else if d.important { important } else { normal };
+                let layer = if d.important { u32::MAX - ir.layer } else { ir.layer };
                 matched.push(MatchedDecl {
-                    key: (origin, u8::from(d.important), 0, selector.specificity,
+                    key: (origin, u8::from(d.important), 0, layer, selector.specificity,
                           ir.source_order, di as u16),
                     decl: d,
                     pseudo_el: selector.pseudo_element,
@@ -2128,7 +2133,7 @@ fn compute_node<'a, 'b>(
     let pres_decls = extract_presentational_attrs(el);
     for (di, d) in pres_decls.iter().enumerate() {
         matched.push(MatchedDecl {
-            key: (1, 0, 0, Specificity(0, 0, 0), 0, di as u16),
+            key: (1, 0, 0, 0, Specificity(0, 0, 0), 0, di as u16),
             decl: d,
             pseudo_el: None,
         });
@@ -2152,6 +2157,7 @@ fn compute_node<'a, 'b>(
                 if d.important { 8 } else { 4 },
                 u8::from(d.important),
                 1,
+                0,
                 Specificity(1000, 0, 0),
                 0,
                 di as u16,
@@ -2186,7 +2192,7 @@ fn compute_node<'a, 'b>(
     });
     let mut ua_b: Option<(f32, bool, bool)> = None;
     let mut sheet_b: Option<(f32, bool, bool)> = None;
-    let mut prev_inline_b = false;
+    let mut prev_layer_b = None;
     for m in &matched {
         if m.pseudo_el.is_some() {
             continue;
@@ -2195,16 +2201,17 @@ fn compute_node<'a, 'b>(
             if ua_b.is_none() && m.key.0 >= 1 {
                 ua_b = Some((style.font_size, style.dark_color_scheme, style.direction_rtl));
             }
-            if m.key.2 == 1 && !prev_inline_b {
+            let layer = (m.key.0, m.key.3);
+            if prev_layer_b != Some(layer) {
                 sheet_b = Some((style.font_size, style.dark_color_scheme, style.direction_rtl));
+                prev_layer_b = Some(layer);
             }
-            prev_inline_b = m.key.2 == 1;
         }
         let revert_target = |v: &str| -> Option<(f32, bool, bool)> {
             if v.eq_ignore_ascii_case("revert") {
                 Some(ua_b.unwrap_or((parent_style.font_size, parent_style.dark_color_scheme, parent_style.direction_rtl)))
             } else if v.eq_ignore_ascii_case("revert-layer") {
-                let snap = if m.key.2 == 1 { sheet_b.or(ua_b) } else { ua_b };
+                let snap = sheet_b.or(ua_b);
                 Some(snap.unwrap_or((parent_style.font_size, parent_style.dark_color_scheme, parent_style.direction_rtl)))
             } else {
                 None
@@ -2302,7 +2309,7 @@ fn compute_node<'a, 'b>(
     let mut after_content_url: Option<String> = None;
     let mut ua_snapshot: Option<ComputedStyle> = None;
     let mut sheet_snapshot: Option<ComputedStyle> = None;
-    let mut prev_inline_c = false;
+    let mut prev_layer_c = None;
     let mut cached_sibling_index: Option<i32> = None;
     for m in &matched {
         if m.pseudo_el == Some(PseudoElement::Placeholder) {
@@ -2339,20 +2346,21 @@ fn compute_node<'a, 'b>(
             if ua_snapshot.is_none() && m.key.0 >= 1 {
                 ua_snapshot = Some(style.clone());
             }
-            if m.key.2 == 1 && !prev_inline_c {
+            let layer = (m.key.0, m.key.3);
+            if prev_layer_c != Some(layer) {
                 sheet_snapshot = Some(style.clone());
+                prev_layer_c = Some(layer);
             }
-            prev_inline_c = m.key.2 == 1;
         }
         let val = style.custom_props.substitute(&m.decl.value);
         let inline_owned = (m.key.2 == 1)
-            .then(|| inline_subsets.get(m.key.5 as usize).and_then(Option::as_deref))
+            .then(|| inline_subsets.get(m.key.6 as usize).and_then(Option::as_deref))
             .flatten();
         if m.pseudo_el.is_none() {
             let trimmed = val.trim();
             if trimmed.eq_ignore_ascii_case("revert") || trimmed.eq_ignore_ascii_case("revert-layer") {
                 let fallback;
-                let snap = if trimmed.eq_ignore_ascii_case("revert-layer") && m.key.2 == 1 {
+                let snap = if trimmed.eq_ignore_ascii_case("revert-layer") {
                     sheet_snapshot.as_ref().or(ua_snapshot.as_ref())
                 } else {
                     ua_snapshot.as_ref()

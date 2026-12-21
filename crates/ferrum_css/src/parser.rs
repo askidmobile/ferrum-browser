@@ -16,6 +16,16 @@ pub struct StyleRule {
     pub declarations: Vec<Declaration>,
     pub media_condition: Option<String>,
     pub containers: Vec<std::sync::Arc<crate::container::Query>>,
+    pub(crate) layer: Option<usize>,
+}
+
+/// Layer names are relative to their enclosing layer. Unnamed blocks each
+/// have distinct identity, including when they contain other named layers.
+#[derive(Debug, Clone)]
+pub(crate) struct Layer {
+    pub parent: Option<usize>,
+    pub names: Vec<String>,
+    pub media: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,6 +297,10 @@ fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
 /// with no unescaped whitespace around `.`, respecting CSS identifier escapes (e.g. `foo\.bar`,
 /// `\31 st`) and rejecting CSS-wide keywords.
 pub fn canonical_layer_name(s: &str) -> Option<String> {
+    layer_name_parts(s).map(|parts| parts.join("."))
+}
+
+fn layer_name_parts(s: &str) -> Option<Vec<String>> {
     if s.is_empty() {
         return None;
     }
@@ -320,7 +334,7 @@ pub fn canonical_layer_name(s: &str) -> Option<String> {
         return None;
     }
     segs.push(crate::validate::canonical_custom_ident(last_seg)?);
-    Some(segs.join("."))
+    Some(segs)
 }
 
 pub fn is_valid_layer_name(s: &str) -> bool {
@@ -500,6 +514,7 @@ pub struct Stylesheet {
     /// fetch must not apply to a detached, reparented or retargeted link.
     pub owner: Option<(ferrum_html::NodeId, String)>,
     pub rules: Vec<StyleRule>,
+    pub(crate) layers: Vec<Layer>,
     pub imports: Vec<String>,
     pub import_rules: Vec<ImportRule>,
     pub font_faces: Vec<FontFace>,
@@ -602,6 +617,48 @@ struct ParseBudget {
     nesting_bytes: usize,
     rules_remaining: usize,
     materialized_bytes: usize,
+    active_layer: Option<usize>,
+}
+
+fn register_layer(
+    sheet: &mut Stylesheet, budget: &mut ParseBudget, media: Option<&str>, names: Vec<String>,
+) -> Option<usize> {
+    let cost = names.iter().fold(std::mem::size_of::<Layer>() + media.map_or(0, str::len),
+        |n, s| n.saturating_add(64).saturating_add(s.len()));
+    budget.materialized_bytes = budget.materialized_bytes.checked_sub(cost)?;
+    let index = sheet.layers.len();
+    sheet.layers.push(Layer { parent: budget.active_layer, names, media: media.map(str::to_owned) });
+    Some(index)
+}
+
+fn layer_header(header: &str) -> Option<&str> {
+    let rest = header.get(6..)?;
+    (header[..6].eq_ignore_ascii_case("@layer")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace)))
+        .then(|| trim_unescaped_ws(rest))
+}
+
+fn layer_statement(
+    header: &str, sheet: &mut Stylesheet, budget: &mut ParseBudget, media: Option<&str>,
+) {
+    let Some(raw) = layer_header(header) else { return };
+    if raw.len() > budget.materialized_bytes { return; }
+    // Parse the whole statement before recording any order.
+    let Some(names) = split_unescaped_commas(raw).into_iter()
+        .map(|s| layer_name_parts(trim_unescaped_ws(s))).collect::<Option<Vec<_>>>()
+    else { return };
+    for parts in names {
+        if register_layer(sheet, budget, media, parts).is_none() { break; }
+    }
+}
+
+fn enter_layer(
+    header: &str, sheet: &mut Stylesheet, budget: &mut ParseBudget, media: Option<&str>,
+) -> Option<usize> {
+    let name = layer_header(header)?;
+    if name.len() > budget.materialized_bytes { return None; }
+    let parts = if name.is_empty() { vec![String::new()] } else { layer_name_parts(name)? };
+    register_layer(sheet, budget, media, parts)
 }
 
 fn pseudo_class_bytes(ps: &crate::selector::PseudoClass) -> usize {
@@ -697,6 +754,7 @@ pub fn parse_stylesheet_with_limits(
         nesting_bytes: MAX_NESTED_SELECTOR_TOTAL_BYTES.min(*materialized_budget),
         rules_remaining: max_rules,
         materialized_bytes: *materialized_budget,
+        active_layer: None,
     };
     parse_rules_into(&clean, None, &mut sheet, 0, &mut budget);
     *materialized_budget = budget.materialized_bytes;
@@ -771,7 +829,11 @@ fn parse_rules_into(
                     i += 1;
                 }
                 let low_hdr = header.to_ascii_lowercase();
-                if low_hdr.starts_with("@charset") || low_hdr.starts_with("@layer") {
+                if low_hdr.starts_with("@layer") {
+                    layer_statement(header, sheet, budget, media);
+                    continue;
+                }
+                if low_hdr.starts_with("@charset") {
                     continue;
                 }
                 if let Some(mut imp) = ImportRule::parse(header) {
@@ -839,9 +901,10 @@ fn parse_rules_into(
                         sheet.keyframes.push(frames);
                     }
                 } else if lower_hdr.starts_with("@layer") {
-                    let layer_name = trim_unescaped_ws(&header["@layer".len()..]);
-                    if layer_name.is_empty() || is_valid_layer_name(layer_name) {
+                    if let Some(layer) = enter_layer(header, sheet, budget, media) {
+                        let outer = budget.active_layer.replace(layer);
                         parse_rules_into(block_inner, media, sheet, depth + 1, budget);
+                        budget.active_layer = outer;
                     }
                 } else if lower_hdr.starts_with("@scope") {
                     let scope_parent = extract_scope_root(header);
@@ -1147,6 +1210,7 @@ fn flush_style_decls(
         declarations: std::mem::take(decls),
         media_condition: media.map(str::to_owned),
         containers: Vec::new(),
+        layer: budget.active_layer,
     });
 }
 
@@ -1240,7 +1304,7 @@ fn parse_style_block(
             let header = trim_css_selector(&block[start..i]);
             let (inner, after) = read_balanced_braces(block, i);
             i = after;
-            if inner.trim().is_empty() {
+            if inner.trim().is_empty() && layer_header(header).is_none() {
                 continue;
             }
             if header.starts_with('@') {
@@ -1319,7 +1383,9 @@ fn parse_style_block(
                         parse_style_block(inner, sel_text, media, sheet, depth + 1, budget);
                     }
                 } else if lower_hdr.starts_with("@layer") {
-                    if let Some(rem) = budget.nesting_bytes.checked_sub(sel_text.len().max(1)) {
+                    if let Some(rem) = budget.nesting_bytes.checked_sub(sel_text.len().max(1))
+                        && let Some(layer) = enter_layer(header, sheet, budget, media)
+                    {
                         flush_style_decls(
                             &mut parsed_sel,
                             sel_bytes,
@@ -1330,7 +1396,9 @@ fn parse_style_block(
                             false,
                         );
                         budget.nesting_bytes = rem;
+                        let outer = budget.active_layer.replace(layer);
                         parse_style_block(inner, sel_text, media, sheet, depth + 1, budget);
+                        budget.active_layer = outer;
                     }
                 } else if lower_hdr.starts_with("@scope") {
                     if let Some(root) = extract_scope_root(header) {
@@ -1387,6 +1455,10 @@ fn parse_style_block(
         let item = block[start..i].trim();
         if hit_semi {
             i += 1;
+        }
+        if item.starts_with('@') && layer_header(item).is_some() {
+            layer_statement(item, sheet, budget, media);
+            continue;
         }
         if parsed_sel.is_some()
             && let Some(decl) = parse_single_declaration(item)
