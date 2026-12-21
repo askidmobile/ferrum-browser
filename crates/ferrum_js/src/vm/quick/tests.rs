@@ -1,5 +1,6 @@
 use super::*;
 use ferrum_html::parse_html;
+mod access;
 
 fn runtime() -> JsRuntime {
     JsRuntime::new(
@@ -114,7 +115,7 @@ fn unsupported_scopes_and_syntax_remain_interpreted() {
         "function subject(a=2){return a}",
         "function subject(a){return eval('a')}",
         "function subject(a){return arguments[0]}",
-        "function subject(a){return ()=>a}",
+        "function subject(a){let g=()=>a; return g}",
         "function subject(a){return typeof unknownName}",
         "function subject(a){return a?.name}",
         "async function subject(a){return a}",

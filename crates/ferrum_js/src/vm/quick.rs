@@ -8,7 +8,9 @@ use std::sync::{
     mpsc,
 };
 
+mod access;
 mod compiler;
+use access::{Field, Outer, Returned};
 pub(super) mod profile;
 use compiler::{compile, eligible};
 use profile::{FallbackReason as Reject, Tracker};
@@ -273,6 +275,15 @@ enum Op {
     Read(u8),
     Update(u8, f64, bool),
     SaveIndex(bool),
+    SaveMember(Box<Field>, bool),
+    ReadMember(Box<Field>),
+    UpdateMember(Box<Field>, f64, bool, bool),
+    Resolve(JsString, bool, bool),
+    WriteOuter(JsString, bool),
+    UpdateOuter(JsString, f64, bool, bool),
+    Define(JsString),
+    Array(usize),
+    Closure(Box<Returned>),
     Mark(u32),
     Pop,
     Return,
@@ -281,9 +292,9 @@ enum Op {
     EmptyValue,
     Logical(JsBinOp, usize),
     Object,
-    Outer(JsString, u32),
-    Callee(Option<u8>, JsString, u32),
-    Method(JsString, u32, MemberIc),
+    Outer(Outer, u32),
+    Callee(Option<u8>, Outer, u32),
+    Method(Box<Field>, u32),
     Call(usize, u32, JsString, bool),
     This,
     Number(f64),
@@ -291,7 +302,7 @@ enum Op {
     Str(JsString),
     Null,
     Undefined,
-    Member(JsString, u32, MemberIc),
+    Member(Box<Field>, u32),
     Index(u32),
     TypeOf(u8),
     Unary(JsUnaryOp),
@@ -353,6 +364,7 @@ impl Program {
         debug_assert!(!tiny || matches!(self.ops.first(), Some(Op::Step)));
         let mut pc = usize::from(tiny);
         let mut tdz = 0u64;
+        let mut references = Vec::new();
         while let Some(op) = self.ops.get(pc) {
             pc += 1;
             let value = match op {
@@ -397,6 +409,53 @@ impl Program {
                     rt.set_frame_pos(*pos);
                     continue;
                 }
+                Op::Closure(plan) => plan.create(rt, closure, this, frame, tdz, self)?,
+                Op::Array(count) => {
+                    let values = frame.split_off(frame.len() - count);
+                    JsVal::Object(rt.alloc_array(values))
+                }
+                Op::Define(key) => {
+                    let v = frame.pop().unwrap();
+                    let Some(JsVal::Object(obj)) = frame.last() else {
+                        unreachable!()
+                    };
+                    rt.set_prop_raw(*obj, key, v);
+                    continue;
+                }
+                Op::ReadMember(site) => site.get(rt, frame.last().unwrap())?,
+                Op::SaveMember(site, strict) => {
+                    let rhs = frame.pop().unwrap();
+                    let obj = frame.pop().unwrap();
+                    site.put(rt, &obj, rhs.clone(), *strict)?;
+                    rhs
+                }
+                Op::UpdateMember(site, delta, prefix, strict) => {
+                    let obj = frame.pop().unwrap();
+                    let v = site.get(rt, &obj)?;
+                    let (old, new) = rt.increment(&v, *delta)?;
+                    site.put(rt, &obj, new.clone(), *strict)?;
+                    if *prefix { new } else { old }
+                }
+                Op::Resolve(name, strict, read) => {
+                    let reference = rt.resolve_name_ref(closure, name)?;
+                    if *read {
+                        frame.push(reference.read(rt, name, *strict)?);
+                    }
+                    references.push(reference);
+                    continue;
+                }
+                Op::WriteOuter(name, strict) => {
+                    let v = frame.last().unwrap().clone();
+                    references.pop().unwrap().write(rt, name, v, *strict)?;
+                    continue;
+                }
+                Op::UpdateOuter(name, delta, prefix, strict) => {
+                    let reference = rt.resolve_name_ref(closure, name)?;
+                    let old = reference.read(rt, name, *strict)?;
+                    let (old, new) = rt.increment(&old, *delta)?;
+                    reference.write(rt, name, new.clone(), *strict)?;
+                    if *prefix { new } else { old }
+                }
                 Op::SaveIndex(strict) => {
                     let rhs = frame.pop().unwrap();
                     let key = frame.pop().unwrap();
@@ -437,20 +496,20 @@ impl Program {
                             Self::initialized(rt, *i, tdz)?;
                             frame[*i as usize].clone()
                         }
-                        None => rt.lookup_ident(closure, name)?,
+                        None => name.load(rt, closure)?,
                     }
                 }
-                Op::Method(name, pos, ic) => {
+                Op::Method(site, pos) => {
                     let obj = frame.last().unwrap();
                     rt.set_frame_pos(*pos);
                     if obj.is_nullish() {
                         return Err(rt.nullish_property_error(
                             obj,
-                            &JsVal::Str(name.clone()),
+                            &JsVal::Str(site.key.clone()),
                             false,
                         ));
                     }
-                    rt.get_member_ic(obj, name, ic)?
+                    site.get(rt, obj)?
                 }
                 Op::Call(count, pos, hint, tail) => {
                     let start = frame.len() - count;
@@ -478,10 +537,10 @@ impl Program {
                     frame.truncate(start - 2);
                     result
                 }
-                Op::Member(name, pos, ic) => {
+                Op::Member(site, pos) => {
                     let obj = frame.pop().unwrap();
                     rt.set_frame_pos(*pos);
-                    rt.get_member_ic(&obj, name, ic)?
+                    site.get(rt, &obj)?
                 }
                 Op::Index(pos) => {
                     let key = frame.pop().unwrap();
@@ -513,7 +572,7 @@ impl Program {
                         }
                         Op::Outer(name, pos) => {
                             rt.set_frame_pos(*pos);
-                            rt.lookup_ident(closure, name)?
+                            name.load(rt, closure)?
                         }
                         Op::TypeOf(i) => {
                             Self::initialized(rt, *i, tdz)?;
