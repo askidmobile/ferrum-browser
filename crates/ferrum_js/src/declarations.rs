@@ -70,6 +70,9 @@ const RESOLVED: &[&str] = &[
     "font-style",
     "font-weight",
     "font-kerning",
+    "font-variation-settings",
+    "font-stretch",
+    "font-width",
     "font-variant-ligatures",
     "height",
     "justify-content",
@@ -297,6 +300,7 @@ fn length(v: &LengthVal) -> String {
         LengthVal::Auto => "auto".into(),
         LengthVal::None => "none".into(),
         LengthVal::Px(n) => px(*n),
+        LengthVal::Ch { fallback, .. } => px(*fallback),
         LengthVal::Percent(p) => format!("{}%", num_str(*p)),
         LengthVal::Calc { px: n, percent: p } => {
             if *n >= 0.0 {
@@ -575,6 +579,21 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
     if k.starts_with("--") {
         return s.custom_props.get(k).unwrap_or("").to_owned();
     }
+    // The specified declaration retains its unit. Only computed dimensions
+    // use the selected font, with the same advance as intrinsic layout.
+    let mut resolved_sizes;
+    let s = if matches!(k, "width" | "inline-size" | "height" | "block-size"
+        | "min-width" | "min-inline-size" | "max-width" | "max-inline-size"
+        | "min-height" | "min-block-size" | "max-height" | "max-block-size"
+        | "max-size" | "flex-basis" | "flex")
+        && ferrum_layout::layout::has_ch_dimensions(s)
+    {
+        resolved_sizes = s.clone();
+        ferrum_layout::layout::resolve_ch_dimensions(&mut rt.fonts, &mut resolved_sizes);
+        &resolved_sizes
+    } else {
+        s
+    };
     let has_box = pseudo == 0
         && !matches!(s.display, ferrum_css::Display::None | ferrum_css::Display::Contents);
     let metrics = if has_box { rt.view.boxes.get(&n) } else { None };
@@ -641,6 +660,8 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "font-size" => px(s.font_size),
         "font-family" => s.font_family.clone(),
         "font-weight" => s.font_weight.to_string(),
+        "font-variation-settings" => s.font_features.variations.css(),
+        "font-stretch" | "font-width" => format!("{}%",f32::from(s.font_features.stretch.unwrap_or(1000))/10.),
         "font-kerning" => match s.font_features.kerning {
             None => "auto", Some(false) => "none", Some(true) => "normal",
         }.into(),

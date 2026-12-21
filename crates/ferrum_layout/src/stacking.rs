@@ -832,6 +832,19 @@ impl LayoutTree {
         y: f32,
         offsets: Option<&dyn ElementScroll>,
     ) -> PlacedView<'_> {
+        self.placements_for_band(x, y, offsets, self.viewport_height)
+    }
+
+    /// Extend only the outer clip of a recorded document plane. A larger
+    /// clip must never be reused for hit testing or normal viewport paint.
+    pub(crate) fn placements_for_band(
+        &self,
+        x: f32,
+        y: f32,
+        offsets: Option<&dyn ElementScroll>,
+        height: f32,
+    ) -> PlacedView<'_> {
+        let extended = height > self.viewport_height;
         let scroll = offsets.map(ElementScroll::vertical);
         let horizontal = offsets.and_then(ElementScroll::horizontal);
         let n = self.static_nodes.len();
@@ -842,7 +855,7 @@ impl LayoutTree {
         let yb = y.to_bits();
         {
             let mut cache = self.placement_cache.borrow_mut();
-            let hit = cache.valid
+            let hit = !extended && cache.valid
                 && cache.items.len() == n
                 && cache.scroll_x_bits == xb
                 && cache.scroll_y_bits == yb
@@ -853,7 +866,7 @@ impl LayoutTree {
                     x: 0.,
                     y: 0.,
                     width: self.viewport_width,
-                    height: self.viewport_height,
+                    height: self.viewport_height.max(height),
                 };
                 let root_view = View {
                     plane_parent: None,
@@ -1193,7 +1206,7 @@ impl LayoutTree {
                         .scroll_entries
                         .extend(map.iter().map(|(&id, &v)| (id, v.to_bits())));
                 }
-                cache.valid = true;
+                cache.valid = !extended;
             }
         }
         let items = std::cell::Ref::map(self.placement_cache.borrow(), |c| c.items.as_slice());

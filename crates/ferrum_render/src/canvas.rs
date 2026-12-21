@@ -471,6 +471,13 @@ thread_local! {
 }
 
 impl PaintDisplayList {
+    /// Storage owned by the command buffers, excluding shared resources.
+    pub fn buffer_bytes(&self) -> usize {
+        self.ops.capacity() * std::mem::size_of::<PaintOp>()
+            + self.shaded_arena.capacity()
+            + self.glyph_arena.capacity() * std::mem::size_of::<RecordedGlyph>()
+    }
+
     #[inline]
     pub fn op_count(&self) -> usize {
         self.ops.len()
@@ -826,6 +833,26 @@ impl Painter {
 
     pub fn begin_recording(&mut self) {
         self.recorder = Some(DisplayRecorder::default());
+    }
+
+    /// A recording surface has a logical clip but no full-size pixel
+    /// backing. Its commands are rasterized later into bounded bands.
+    pub fn record_display_list(
+        width: u32,
+        height: u32,
+        draw: impl FnOnce(&mut Self),
+    ) -> Option<PaintDisplayList> {
+        if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+            return None;
+        }
+        let mut recorder = Self::new(1, 1);
+        recorder.width = width;
+        recorder.height = height;
+        recorder.clip_stack[0].x1 = width as i32;
+        recorder.clip_stack[0].y1 = height as i32;
+        recorder.begin_recording();
+        draw(&mut recorder);
+        recorder.finish_recording()
     }
 
     pub fn finish_recording(&mut self) -> Option<PaintDisplayList> {

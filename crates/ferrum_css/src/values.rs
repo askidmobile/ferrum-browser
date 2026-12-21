@@ -409,6 +409,12 @@ pub enum LengthVal {
     Auto,
     None,
     Px(f32),
+    /// Direct font-relative sizing. Use the fallback until layout has a
+    /// font system and can measure the actual advance of the zero glyph.
+    Ch {
+        count: f32,
+        fallback: f32,
+    },
     Percent(f32),
     Calc { px: f32, percent: f32 },
     Math(std::sync::Arc<Expression>),
@@ -427,6 +433,7 @@ impl LengthVal {
         match self {
             Self::Auto | Self::None => None,
             Self::Px(px) => Some(*px),
+            Self::Ch { fallback, .. } => Some(*fallback),
             Self::Math(m) => m.resolve(containing),
             Self::Percent(p) => Some(containing * (p / 100.0)),
             Self::Calc { px, percent } => Some(px + containing * (percent / 100.0)),
@@ -455,6 +462,7 @@ impl LengthVal {
             Self::Auto => "auto".to_string(),
             Self::None => "none".to_string(),
             Self::Px(p) => format!("{}px", num(*p)),
+            Self::Ch { count, .. } => format!("{}ch", num(*count)),
             Self::Percent(p) => format!("{}%", num(*p)),
             Self::Calc { px, percent } => {
                 if *px >= 0.0 {

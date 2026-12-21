@@ -982,6 +982,54 @@ mod tests {
     }
 
     #[test]
+    fn ch_dimensions_are_resolved_before_intrinsic_and_flex_measurements() {
+        check(
+            r#"<body style="margin:0;font:32px monospace">
+               <div id=fit style="display:inline-block"><div id=child style="width:10ch;height:10px"></div></div>
+               <div style="display:flex"><div id=flex style="width:10ch;height:10px"></div>
+               <div id=basis style="flex-basis:10ch;height:10px"></div></div>"#,
+            |b| {
+                let expected = 10. * FontSystem::new().measure_text("0","monospace",32.,400,false,0.);
+                for id in ["fit","child","flex","basis"] {
+                    assert!((b(id).width-expected).abs()<0.01, "{id} {:?} expected {expected}", b(id));
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn ch_max_width_uses_the_zero_advance_without_letter_spacing() {
+        check(
+            r#"<body style="margin:0"><div id=title style="font:32px monospace;letter-spacing:-2px;max-width:12ch">Title</div>"#,
+            |b| {
+                let mut fonts = FontSystem::new();
+                let advance = fonts.measure_text("0", "monospace", 32., 400, false, 0.);
+                assert!((b("title").width - 12. * advance).abs() < 0.01);
+            },
+        );
+    }
+
+    #[test]
+    fn html_center_alignment_reaches_a_table_inside_a_form() {
+        check(
+            r#"<body style="margin:0">
+            <center><form><table id=search style="border-spacing:0"><tr><td width="25%"></td>
+            <td style="padding:0"><div id=query style="width:240px;height:25px"></div></td>
+            <td width="25%">Help</td></tr></table></form>
+            <div><table style="margin:0;width:120px" id=override><tr><td>x</td></tr></table></div>
+            <div style="text-align:left"><table id=left><tr><td>left</td></tr></table></div></center>
+            <div style="text-align:center"><table id=css><tr><td>css</td></tr></table></div>"#,
+            |b| {
+                let q = b("query");
+                assert_eq!(q.x + q.width * 0.5, 400.);
+                for id in ["override", "left", "css"] {
+                    assert_eq!(b(id).x, 0., "{id}");
+                }
+            },
+        );
+    }
+
+    #[test]
     fn captions_are_separate_from_anonymous_cells_and_margins_center_the_table() {
         check(
             r#"<body style="margin:0"><div id="table" style="display:table;margin:0 auto;border-spacing:0">

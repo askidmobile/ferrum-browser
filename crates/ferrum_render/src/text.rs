@@ -107,6 +107,7 @@ struct FontKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct GlyphCacheKey {
+    pub(crate) variations: ferrum_css::FontVariations,
     pub(crate) font_slot: u16,
     pub(crate) glyph_or_char: u32,
     pub(crate) size_q4: u16,
@@ -172,7 +173,7 @@ impl GlyphStore {
             if key.weight == 0 {
                 font.rasterize_glyph(id, size)
             } else {
-                font.rasterize_style(id, size, key.weight, key.italic)
+                font.rasterize_with_axes(id, size, key.weight, key.italic, key.variations)
             }
         });
         self.remember(key, &g);
@@ -185,12 +186,27 @@ impl GlyphStore {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebFace {
     pub slot: u16,
+    pub widths: (u16, u16),
     pub weights: (u16, u16),
     pub italic: bool,
     pub ranges: Vec<(u32, u32)>,
 }
 
 impl WebFace {
+    /// Look for widths on the requested side of normal first. The
+    /// download planner and glyph resolver must use the same ranking.
+    pub fn width_score(width: u16, widths: (u16, u16)) -> (bool, u16) {
+        let chosen = width.clamp(widths.0.min(widths.1), widths.0.max(widths.1));
+        (
+            if width <= 1000 {
+                chosen > width
+            } else {
+                chosen < width
+            },
+            width.abs_diff(chosen),
+        )
+    }
+
     /// CSS Fonts matching order (including the special 400..500 interval).
     pub fn score(weight: u16, italic: bool, weights: (u16, u16), oblique: bool) -> (bool, u8, u16) {
         let chosen = weight.clamp(weights.0.min(weights.1), weights.0.max(weights.1));
@@ -282,6 +298,7 @@ impl FontSystem {
                 &key,
                 WebFace {
                     slot,
+                    widths: (1000, 1000),
                     weights: (1, 1000),
                     italic: false,
                     ranges: Vec::new(),
@@ -441,7 +458,7 @@ impl FontSystem {
         italic: bool,
         ch: Option<char>,
     ) -> Option<(u16, u16, bool)> {
-        self.resolve_slot_for(family, weight, italic, ch, ch)
+        self.resolve_slot_for(family, weight, italic, 1000, ch, ch)
     }
 
     /// Resolves a font slot using `range_ch` for CSS `@font-face` `unicode-range`
@@ -452,6 +469,7 @@ impl FontSystem {
         family: &str,
         weight: u16,
         italic: bool,
+        width: u16,
         range_ch: Option<char>,
         glyph_ch: Option<char>,
     ) -> Option<(u16, u16, bool)> {
@@ -483,7 +501,12 @@ impl FontSystem {
                         });
                         range_ok && glyph_ok
                     })
-                    .min_by_key(|face| WebFace::score(weight, italic, face.weights, face.italic));
+                    .min_by_key(|face| {
+                        (
+                            WebFace::width_score(width, face.widths),
+                            WebFace::score(weight, italic, face.weights, face.italic),
+                        )
+                    });
                 if let Some(face) = selected {
                     let (a, b) = face.weights;
                     return Some((
