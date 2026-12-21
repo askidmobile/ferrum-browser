@@ -92,6 +92,7 @@ pub(super) struct Pan {
     point: Option<(Rect, f32, f32)>,
     top_hit: bool,
     bottom_hit: bool,
+    verified_radius: f32,
     offset: i32,
     animator: SmoothWheelAnimator,
     accepted: i32,
@@ -205,6 +206,31 @@ impl Pan {
             fixed
         };
         let js = tab.js.as_mut()?;
+        let mut verified_radius = 0.;
+        // During a long callback the queue can contain down/up/down
+        // packets at the end of a feed. A point test alone cannot cover
+        // the second reversal. Prove a short range around the committed
+        // point instead, falling back to the exact tests if uncertain.
+        if let Some((rect, x, y)) = point
+            && tab.scroll_y.min(max - tab.scroll_y) <= MARGIN as f32
+            && (anywhere
+                || !js.has_non_passive_wheel_listener(
+                    js.doc.body().or_else(|| js.doc.document_element()),
+                ))
+            && layout.root_wheel_band(
+                (tab.scroll_x, tab.scroll_y),
+                tab.zoom,
+                (x - rect.x, y - rect.y),
+                MARGIN as f32,
+                |id| {
+                    anywhere
+                        || (!js.doc.as_element(id).is_some_and(|el| el.tag_name == "svg")
+                            && !js.has_non_passive_wheel_listener(Some(id)))
+                },
+            )
+        {
+            verified_radius = MARGIN as f32;
+        }
         let vp = Rect {
             x: 0.,
             y: 0.,
@@ -334,6 +360,7 @@ impl Pan {
             point,
             top_hit,
             bottom_hit,
+            verified_radius,
             offset: 0,
             animator: tab.smooth_scroll.clone(),
             accepted: 0,
@@ -385,10 +412,9 @@ impl Pan {
                 {
                     wheel = true;
                     y = (y + dy).clamp(0., self.max);
-                    // Only the committed point and separately hit-tested
-                    // boundaries are known. Stop before any other target.
+                    // Stop before reaching any unverified target.
                     if self.point.is_some()
-                        && y != self.start
+                        && (y - self.start).abs() > self.verified_radius
                         && !(y == 0. && self.top_hit)
                         && !(y == self.max && self.bottom_hit)
                     {
@@ -801,6 +827,48 @@ mod tests {
             );
             assert_eq!(pan.y(), if blocked { max } else { max - 80. });
             assert_eq!(pipe.lock().input.len(), 2);
+        }
+    }
+
+    #[test]
+    fn repeated_reversals_only_cross_verified_hit_paths() {
+        for (obstacle, blocked) in [
+            ("", false),
+            ("onwheel='return false'", true),
+            ("style='overflow:auto'", true),
+        ] {
+            let mut extra = String::from(
+                "<header onwheel='return false' style='position:fixed;top:0;width:100%;height:24px;z-index:9'>header</header>",
+            );
+            if blocked {
+                extra.push_str(&format!("<style>aside{{position:absolute;left:0;top:2800px;width:200px;height:48px;z-index:4}}</style><aside {obstacle}><div></div><div></div></aside>"));
+            }
+            let (mut tab, _, mut fonts, vp, pipe) = root(&extra);
+            tab.scroll_by(0., 10000.);
+            let start = tab.scroll_y;
+            let mut p = Painter::new(400, 240);
+            tab.paint(&mut p, &mut fonts, vp, false);
+            let frame = Frame::from_owned(400, 240, p.pixels, 2);
+            let mut pan = Pan::capture(
+                &mut tab,
+                &frame,
+                false,
+                true,
+                Some((vp, 115., 130.)),
+                &mut Tracks::new(),
+            )
+            .unwrap();
+            for dy in [-120., 100., -40.] {
+                pipe.lock()
+                    .enqueue(Input::Wheel(vp, 115., 130., 0., dy, Modifiers::default()));
+            }
+            pipe.interrupt.request_yield();
+            assert_eq!(
+                pan.sample(&pipe, &mut fonts, Instant::now(), true),
+                Some(true)
+            );
+            assert_eq!(pan.y(), start - if blocked { 120. } else { 60. });
+            assert_eq!(pipe.lock().input.len(), 3);
         }
     }
 
