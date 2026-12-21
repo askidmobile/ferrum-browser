@@ -3325,6 +3325,7 @@ impl JsRuntime {
     // --- Public Execution Entry Points ---
 
     pub fn set_ready_state(&mut self, state: &str) {
+        self.perf.compile_client.ready_state(state);
         match state {
             "interactive"=>self.navigation_event("domInteractive"),
             "complete"=>self.navigation_event("domComplete"),
@@ -6493,20 +6494,27 @@ impl JsRuntime {
                 };
                 // The compiler rejects super, private names and dynamic
                 // lookup. An ordinary method may use its actual receiver.
-                let mut probe = None;
-                let reason = if new_target.is_some() {
-                    FallbackReason::Constructor
-                } else if self.envs[closure.0].with_active {
-                    FallbackReason::DynamicScope
-                } else if let Some(program) = quick::Site::get(&ast, self.perf.functions.as_deref(), &mut probe) {
+                let candidate = new_target.is_none() && !self.envs[closure.0].with_active;
+                if candidate && let Some(program) = ast.quick.ready() {
                     if let Some(tracker) = &mut self.perf.functions {
                         tracker.route(DispatchPath::Bytecode);
                     }
                     return program.run(self, closure, &effective_this, args, tiny.is_some(), next);
-                } else {
-                    ast.quick.reason()
-                };
+                }
+                // Do not create a timing guard or inspect fallback counters
+                // on the already-compiled path.
+                let mut probe = None;
+                if candidate {
+                    quick::Site::request(&ast, self, &mut probe);
+                }
                 if let Some(tracker) = &mut self.perf.functions {
+                    let reason = if new_target.is_some() {
+                        FallbackReason::Constructor
+                    } else if !candidate {
+                        FallbackReason::DynamicScope
+                    } else {
+                        ast.quick.reason()
+                    };
                     tracker.route(DispatchPath::Interpreter(reason));
                 }
                 if let Some(body) = tiny {

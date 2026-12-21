@@ -406,12 +406,12 @@ fn syntax_rejections_are_distinct_from_temporary_failures() {
     assert_eq!(compile(&ast).unwrap_err(), Reject::Loop);
     ast.quick.calls.store(WARMUP, Ordering::Relaxed);
     ast.quick.declined(Reject::Loop);
-    assert!(Site::get(&ast, None, &mut None).is_none());
+    Site::request(&ast, &rt, &mut None);
     assert_eq!(ast.quick.calls.load(Ordering::Relaxed), u8::MAX);
     for reason in [Reject::QueueFull, Reject::Capacity, Reject::Unavailable] {
         ast.quick.declined(reason);
         for _ in 1..RETRY {
-            assert!(Site::get(&ast, None, &mut None).is_none());
+            Site::request(&ast, &rt, &mut None);
         }
         assert_eq!(ast.quick.calls.load(Ordering::Relaxed), RETRY - 1);
         assert_eq!(ast.quick.reason(), reason);
@@ -462,9 +462,9 @@ fn expensive_nontrivial_calls_move_the_next_attempt_forward() {
         .unwrap();
     let ast = definition(&mut rt);
     let mut probe = None;
-    Site::get(&ast, None, &mut probe);
+    Site::request(&ast, &rt, &mut probe);
     assert!(probe.is_none());
-    Site::get(&ast, None, &mut probe);
+    Site::request(&ast, &rt, &mut probe);
     let mut probe = probe.unwrap();
     probe.start -= std::time::Duration::from_millis(1);
     drop(probe);
@@ -518,5 +518,35 @@ fn super_and_special_bindings_fall_back_before_any_effect() {
         let mut rt = runtime();
         rt.eval_script(source).unwrap();
         assert!(compile(&definition(&mut rt)).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn fused_binary_operands_preserve_order_tdz_and_budget() {
+    for (definition, script, result) in [
+        (
+            "function subject(x,y){return (x ? 4 : 3) + y + 1}",
+            "[subject(false,3),subject(true,4)].join()",
+            "7,9",
+        ),
+        (
+            "function subject(x){if(x)return 1 + y; let y=1;return y+1}",
+            "try{subject(1)}catch(e){e.name}",
+            "ReferenceError",
+        ),
+        (
+            "function subject(x,y){return x+y*2+y}",
+            "let n=0; let y={valueOf(){return ++n}}; [subject(5,y),n].join()",
+            "9,2",
+        ),
+        (
+            "function subject(x,y){return x+y}",
+            "subject('label',1)",
+            "label1",
+        ),
+    ] {
+        let expected = execute(definition, script, false);
+        assert_eq!(expected.0, result);
+        assert_eq!(execute(definition, script, true), expected);
     }
 }
