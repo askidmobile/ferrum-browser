@@ -456,6 +456,19 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
                 type: 'file', audio: { contentType: 'audio/flac', channels, samplerate }
             }));
         }
+        for (const [name, contentType, channels, samplerate] of [
+            ['oggStereo', 'audio/ogg', '2', 44100],
+            ['oggMono', 'audio/ogg; codecs=vorbis', '1.0', 48000],
+            ['oggSurround', 'audio/ogg', '6', 48000],
+            ['oggLow', 'audio/ogg', '2', 7349],
+            ['oggOpusSurround', 'audio/ogg; codecs=opus', '5.1', 48000],
+            ['oggVorbisSurround', 'audio/ogg; codecs=vorbis', '6', 48000],
+            ['webmSurround', 'audio/webm', '6', 48000],
+        ]) {
+            recordInfo(name, navigator.mediaCapabilities.decodingInfo({
+                type: 'file', audio: { contentType, channels, samplerate }
+            }));
+        }
         recordInfo('hevcUnsupported', navigator.mediaCapabilities.decodingInfo({
             type: 'media-source',
             video: { contentType: 'video/mp4; codecs="hev1.2.4.L93.B0"', width: 1920, height: 1080, bitrate: 4000000, framerate: 30 }
@@ -571,10 +584,13 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
     assert_eq!(eval(&mut rt, "results.ksOnFile"), "false,false,false,true");
     assert_eq!(eval(&mut rt, "results.wavFile"), "true,true,true,true");
     assert_eq!(eval(&mut rt, "results.wavMse"), "false,false,false,true");
-    for key in ["flacStereo", "flacMono"] {
+    for key in ["flacStereo", "flacMono", "oggStereo", "oggMono"] {
         assert_eq!(eval(&mut rt, &format!("results.{key}")), "true,true,true,true");
     }
-    for key in ["flacSurround", "flacLow", "flacHigh"] {
+    for key in [
+        "flacSurround", "flacLow", "flacHigh", "oggSurround", "oggLow",
+        "oggOpusSurround", "oggVorbisSurround", "webmSurround",
+    ] {
         assert_eq!(eval(&mut rt, &format!("results.{key}")), "false,false,false,true");
     }
     assert_eq!(

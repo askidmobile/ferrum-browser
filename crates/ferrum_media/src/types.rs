@@ -209,12 +209,18 @@ impl MediaType {
     /// Restrictions on the audio configuration that the MIME label alone
     /// cannot express. Unspecified parameters leave the choice to the file.
     pub fn accepts_audio_config(&self, layout: Option<&str>, rate: Option<u32>) -> bool {
-        if self.container == Container::Ogg && self.codecs.contains(&Codec::Opus) {
-            return layout.is_none_or(|s| matches!(s, "1" | "1.0" | "2" | "2.0"));
-        }
-        if self.vorbis {
-            return rate.is_none_or(|r| (7350..=192000).contains(&r))
-                && layout.is_none_or(|s| matches!(s, "1" | "1.0" | "2" | "2.0"));
+        // Ogg and WebM audio can only select Vorbis or Opus here. Both
+        // decoders are mono/stereo. An unspecified codec can use the full
+        // Vorbis range, which also includes the Opus 48 kHz output clock.
+        if matches!(self.container, Container::Ogg | Container::Webm) {
+            return layout.is_none_or(|s| matches!(s, "1" | "1.0" | "2" | "2.0"))
+                && rate.is_none_or(|hz| {
+                    if self.codecs.contains(&Codec::Opus) {
+                        hz == 48_000
+                    } else {
+                        (7350..=192000).contains(&hz)
+                    }
+                });
         }
         if self.container == Container::Flac {
             return rate.is_none_or(|r| crate::flac::SAMPLE_RATES.contains(&r))
@@ -269,6 +275,21 @@ pub fn can_play_type(mime: &str) -> &'static str {
 
 #[test]
 fn audio_configuration_limits_match_the_decoder_paths() {
+    for container in ["audio/ogg", "audio/webm"] {
+        for suffix in ["", ";codecs=vorbis", ";codecs=opus"] {
+            let kind = MediaType::parse(&format!("{container}{suffix}")).unwrap();
+            assert!(kind.accepts_audio_config(None, None));
+            for layout in ["1", "1.0", "2", "2.0"] {
+                assert!(kind.accepts_audio_config(Some(layout), Some(48000)));
+            }
+            for layout in ["2.1", "4", "5.1", "6"] {
+                assert!(!kind.accepts_audio_config(Some(layout), Some(48000)));
+            }
+            assert!(!kind.accepts_audio_config(None, Some(7349)));
+            assert!(!kind.accepts_audio_config(None, Some(192001)));
+            assert_eq!(kind.accepts_audio_config(Some("2"), Some(44100)), suffix != ";codecs=opus");
+        }
+    }
     let flac = MediaType::parse("audio/flac").unwrap();
     assert!(flac.accepts_audio_config(Some("1"), Some(7350)));
     assert!(flac.accepts_audio_config(Some("2.0"), Some(192000)));
