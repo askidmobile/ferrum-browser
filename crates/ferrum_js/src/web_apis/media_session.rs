@@ -329,12 +329,15 @@ fn decoding_info_inner(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Resu
             return Err(rt.throw_str("TypeError: Invalid audio 'contentType'"));
         }
         let channels = rt.get_prop(a, "channels")?;
-        if !matches!(channels, JsVal::Undefined) {
+        let layout = if !matches!(channels, JsVal::Undefined) {
             let ch = rt.checked_text(&channels)?;
             if !is_supported_channels(&ch) {
                 supported = false;
             }
-        }
+            Some(ch)
+        } else {
+            None
+        };
         let bitrate = rt.get_prop(a, "bitrate")?;
         if !matches!(bitrate, JsVal::Undefined) {
             let n = rt.number_checked(&bitrate)?;
@@ -343,19 +346,24 @@ fn decoding_info_inner(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Resu
             }
         }
         let samplerate = rt.get_prop(a, "samplerate")?;
-        if !matches!(samplerate, JsVal::Undefined) {
+        let rate = if !matches!(samplerate, JsVal::Undefined) {
             let n = rt.number_checked(&samplerate)?;
             if !n.is_finite() || n < 1.0 || n > (u32::MAX as f64) {
                 return Err(rt.throw_str("TypeError: Invalid audio 'samplerate'"));
             }
-        }
+            Some(n as u32)
+        } else {
+            None
+        };
         let spatial = rt.get_prop(a, "spatialRendering")?;
         if !matches!(spatial, JsVal::Undefined) && spatial.to_bool() {
             supported = false;
         }
 
-        let media_ok = ferrum_media::MediaType::parse(&ct)
-            .is_some_and(|kind| !kind.video && if is_mse { kind.mse_enabled() } else { kind.supported() });
+        let media_ok = ferrum_media::MediaType::parse(&ct).is_some_and(|kind| {
+            !kind.video && kind.accepts_audio_config(layout.as_deref(), rate)
+                && if is_mse { kind.mse_enabled() } else { kind.supported() }
+        });
         supported &= media_ok;
     }
 

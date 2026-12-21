@@ -10,6 +10,7 @@ pub enum Container {
     Wave,
     Mp3,
     Aac,
+    Flac,
 }
 #[derive(PartialEq, Eq, Clone, Debug)]
 pub struct MediaType {
@@ -128,6 +129,7 @@ impl MediaType {
             "audio/wav" | "audio/wave" | "audio/x-wav" => Container::Wave,
             "audio/mp3" | "audio/mpeg" => Container::Mp3,
             "audio/aac" => Container::Aac,
+            "audio/flac" | "audio/x-flac" => Container::Flac,
             _ => return None,
         };
         let mut codecs = Vec::new();
@@ -150,12 +152,19 @@ impl MediaType {
             } else {
                 x
             };
-            if container == Container::Wave && matches!(x, "1" | "3") {
+            if (container == Container::Wave && matches!(x, "1" | "3"))
+                || (container == Container::Flac && x == "flac")
+            {
                 continue;
             }
             for raw in x.split(',') {
                 let codec = parse_codec(container, raw.trim())?;
-                if !video && matches!(codec, Codec::H264 | Codec::Hevc | Codec::Vp8 | Codec::Vp9 | Codec::Av1) {
+                if !video
+                    && matches!(
+                        codec,
+                        Codec::H264 | Codec::Hevc | Codec::Vp8 | Codec::Vp9 | Codec::Av1
+                    )
+                {
                     return None;
                 }
                 if !codecs.contains(&codec) {
@@ -169,14 +178,33 @@ impl MediaType {
             codecs,
         })
     }
+    /// Restrictions on the audio configuration that the MIME label alone
+    /// cannot express. Unspecified parameters leave the choice to the file.
+    pub fn accepts_audio_config(&self, layout: Option<&str>, rate: Option<u32>) -> bool {
+        if self.container == Container::Flac {
+            return rate.is_none_or(|r| crate::flac::SAMPLE_RATES.contains(&r))
+                && layout.is_none_or(|s| matches!(s, "1" | "1.0" | "2" | "2.0"));
+        }
+        if self.codecs.contains(&Codec::Ac3) {
+            return rate.is_none_or(|r| matches!(r, 32000 | 44100 | 48000))
+                && layout.is_none_or(|s| {
+                    let (base, lfe) = s.split_once('.').unwrap_or((s, "0"));
+                    matches!(base.parse::<u8>(), Ok(1..=5)) && matches!(lfe, "0" | "1") || s == "6"
+                });
+        }
+        true
+    }
+
     pub fn supported(&self) -> bool {
         if self.codecs.is_empty() {
             match self.container {
-                Container::Wave => true,
+                Container::Wave | Container::Flac => true,
                 Container::Mp3 => Decoder::supports(Codec::Mp3),
                 Container::Mp4 if self.video => Decoder::supports(Codec::H264),
                 Container::Mp4 | Container::Aac => Decoder::supports(Codec::Aac),
-                Container::Webm if self.video => Decoder::supports(Codec::Vp9) || Decoder::supports(Codec::Vp8),
+                Container::Webm if self.video => {
+                    Decoder::supports(Codec::Vp9) || Decoder::supports(Codec::Vp8)
+                }
                 Container::Webm => Decoder::supports(Codec::Opus),
             }
         } else {
@@ -191,11 +219,30 @@ pub fn can_play_type(mime: &str) -> &'static str {
     if !kind.supported() {
         return "";
     }
-    if kind.codecs.is_empty() && !matches!(kind.container, Container::Mp3 | Container::Aac) {
+    if kind.codecs.is_empty()
+        && !matches!(
+            kind.container,
+            Container::Mp3 | Container::Aac | Container::Flac
+        )
+    {
         "maybe"
     } else {
         "probably"
     }
+}
+
+#[test]
+fn audio_configuration_limits_match_the_decoder_paths() {
+    let flac = MediaType::parse("audio/flac").unwrap();
+    assert!(flac.accepts_audio_config(Some("1"), Some(7350)));
+    assert!(flac.accepts_audio_config(Some("2.0"), Some(192000)));
+    assert!(!flac.accepts_audio_config(Some("2.1"), Some(48000)));
+    assert!(!flac.accepts_audio_config(None, Some(192001)));
+    let ac3 = MediaType::parse("audio/mp4; codecs=ac-3").unwrap();
+    assert!(ac3.accepts_audio_config(Some("2"), Some(44100)));
+    assert!(ac3.accepts_audio_config(Some("5.1"), Some(48000)));
+    assert!(!ac3.accepts_audio_config(Some("7.1"), Some(48000)));
+    assert!(!ac3.accepts_audio_config(None, Some(96000)));
 }
 
 #[test]
@@ -204,6 +251,9 @@ fn mime_and_codec_labels() {
         r#"video/mp4; codecs="avc1.42E01E, mp4a.40.2""#,
         "audio/wav",
         "audio/mpeg",
+        "audio/flac",
+        "audio/x-flac",
+        "audio/flac; codecs=flac",
         r#"audio/mp4; codecs="ac-3""#,
         "video/webm; codecs=vp09.00.10.08",
         r#"video/webm; codecs="vp8, opus""#,
@@ -228,6 +278,9 @@ fn mime_and_codec_labels() {
         "video/mp4; codecs=avc1.6E001F",
         "audio/webm; codecs=vp9",
         "audio/webm; codecs=ac-3",
+        "audio/mp4; codecs=flac",
+        "audio/flac; codecs=mp3",
+        "video/flac",
         "audio/mp4; codecs=ec-3",
         "audio/mp4; codecs=ac-3.0",
         "audio/webm; codecs=vp8",

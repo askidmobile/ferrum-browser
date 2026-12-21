@@ -86,6 +86,37 @@ fn wpt_movie_5_webm() {
 }
 
 #[test]
+#[ignore = "WPT webcodecs/sfx.flac"]
+fn wpt_flac_audio() {
+    assert_eq!(can_play_type("audio/flac"), "probably");
+    assert!(!MediaType::parse("audio/flac").unwrap().mse_enabled());
+    let mut input = asset("sfx.flac");
+    let movie = Movie::open(&mut input).unwrap();
+    let track = &movie.tracks[0];
+    assert_eq!(track.frames.len(), 3);
+    let mut samples = Vec::new();
+    for frame in &track.frames {
+        samples.extend(track.packet(frame, &mut input).unwrap());
+    }
+    assert_eq!(samples.len(), 10240 * 2);
+    // Reference PCM checked against the digest in the WPT STREAMINFO.
+    assert_eq!(ferrum_net::Sha2::Sha256.hash(&samples), [
+        0x64, 0xb6, 0x17, 0x96, 0xb9, 0x5f, 0x02, 0xd0,
+        0x35, 0x30, 0xb7, 0xd9, 0x9b, 0xcc, 0x04, 0x89,
+        0xbe, 0x89, 0x17, 0x34, 0xfc, 0xd5, 0x7b, 0x35,
+        0x19, 0xf0, 0xc0, 0xe9, 0xc4, 0x97, 0xa9, 0xe5,
+    ]);
+    let p = Player::open(Source::Memory(input)).unwrap();
+    p.configure(0., 1.);
+    let first = wait_until(&p, |s| s.ready);
+    assert_eq!(first.duration, 213_333);
+    p.seek(100_000);
+    wait_until(&p, |s| !s.seeking && s.position == 100_000);
+    p.play();
+    wait_until(&p, |s| s.ended);
+}
+
+#[test]
 #[ignore = "Chromium media/test/data/bear-ac3-only-frag.mp4 and Windows AC-3 decoder"]
 fn ac3_mp4_and_mse() {
     let name = "bear-ac3-only-frag.mp4";

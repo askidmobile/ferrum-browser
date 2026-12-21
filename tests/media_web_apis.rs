@@ -376,6 +376,14 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
             type: 'media-source',
             audio: { contentType: 'audio/wav' }
         }));
+        for (const [name, channels, samplerate] of [
+            ['flacStereo', '2', 48000], ['flacMono', '1.0', 8000],
+            ['flacSurround', '5.1', 48000], ['flacLow', '1', 7349], ['flacHigh', '2', 192001]
+        ]) {
+            recordInfo(name, navigator.mediaCapabilities.decodingInfo({
+                type: 'file', audio: { contentType: 'audio/flac', channels, samplerate }
+            }));
+        }
         recordInfo('hevcUnsupported', navigator.mediaCapabilities.decodingInfo({
             type: 'media-source',
             video: { contentType: 'video/mp4; codecs="hev1.2.4.L93.B0"', width: 1920, height: 1080, bitrate: 4000000, framerate: 30 }
@@ -417,6 +425,7 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
             ['video/mp4; codecs="avc1.42E01E"', true],
             ['audio/webm; codecs="opus"', false],
             ['audio/mp4; codecs="ac-3"', false],
+            ['audio/flac', false],
             ['audio/mp4; codecs="mp4a.40.2"', false]
         ];
         Promise.all(probes.map(function(entry) {
@@ -487,6 +496,12 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
     assert_eq!(eval(&mut rt, "results.ksOnFile"), "false,false,false,true");
     assert_eq!(eval(&mut rt, "results.wavFile"), "true,true,true,true");
     assert_eq!(eval(&mut rt, "results.wavMse"), "false,false,false,true");
+    for key in ["flacStereo", "flacMono"] {
+        assert_eq!(eval(&mut rt, &format!("results.{key}")), "true,true,true,true");
+    }
+    for key in ["flacSurround", "flacLow", "flacHigh"] {
+        assert_eq!(eval(&mut rt, &format!("results.{key}")), "false,false,false,true");
+    }
     assert_eq!(
         eval(&mut rt, "results.hevcUnsupported"),
         "false,false,false,true"

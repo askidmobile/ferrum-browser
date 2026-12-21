@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod audio;
+mod flac;
 mod mp4;
 mod playback;
 pub use playback::{Picture, Player, Snapshot, Source};
@@ -113,6 +114,7 @@ pub enum Encoding {
 struct Description {
     format: Encoding,
     nals: Option<Arc<mp4::NalConfig>>,
+    flac: Option<flac::Info>,
     compressed_config: Arc<[u8]>,
 }
 
@@ -137,7 +139,8 @@ impl Description {
             ) => (a, w, h) == (b, x, y),
             (a, b) => a == b,
         };
-        same && self.nals == other.nals && self.compressed_config == other.compressed_config
+        same && self.nals == other.nals && self.flac == other.flac
+            && self.compressed_config == other.compressed_config
     }
 }
 
@@ -165,6 +168,7 @@ impl Track {
             initial: Description {
                 format,
                 nals: None,
+                flac: None,
                 compressed_config: Arc::default(),
             },
             alternatives: Vec::new(),
@@ -231,7 +235,9 @@ impl Track {
         frame.validate(bytes.size())?;
         let desc = self.description(frame.description)?;
         let data = bytes.read(frame.offset, frame.size as usize)?;
-        if let Some(nals) = &desc.nals {
+        if let Some(info) = &desc.flac {
+            info.decode(&data)
+        } else if let Some(nals) = &desc.nals {
             nals.annex_b(&data, frame.key)
         } else if matches!(desc.format, Encoding::Encoded(Configuration::Ac3 { .. })) {
             mp4::ac3_packet(data, &desc.compressed_config)
