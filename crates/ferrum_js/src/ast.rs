@@ -759,10 +759,18 @@ pub struct TemplateParts {
 
 /// Compact identifier reference carrying its UTF-8 byte offset (`pos`) in 24 bytes
 /// (identical inline footprint to `String`, preserving `size_of::<JsExpr>() <= 32`).
-#[derive(Clone)]
 pub struct IdentExpr {
     pub name: Box<str>,
     pub pos: u32,
+    // A hint into the innermost binding vector, never a captured value.
+    // Readers validate the current slot and key before consuming it.
+    pub(crate) slot: AtomicU32,
+}
+
+impl Clone for IdentExpr {
+    fn clone(&self) -> Self {
+        Self::new(self.name.clone(), self.pos)
+    }
 }
 
 impl IdentExpr {
@@ -771,6 +779,7 @@ impl IdentExpr {
         Self {
             name: name.into(),
             pos,
+            slot: AtomicU32::new(u32::MAX),
         }
     }
 
@@ -848,20 +857,14 @@ impl PartialEq<IdentExpr> for &str {
 impl From<String> for IdentExpr {
     #[inline]
     fn from(s: String) -> Self {
-        Self {
-            name: s.into_boxed_str(),
-            pos: NO_POS,
-        }
+        Self::new(s, NO_POS)
     }
 }
 
 impl From<&str> for IdentExpr {
     #[inline]
     fn from(s: &str) -> Self {
-        Self {
-            name: s.into(),
-            pos: NO_POS,
-        }
+        Self::new(s, NO_POS)
     }
 }
 

@@ -20,6 +20,7 @@ pub(super) struct Scheduling {
     idle: BTreeMap<u32, (ObjId, f64, u16)>,
     raf_realms: HashMap<u32, u16>,
     deferred_for_paint: bool,
+    idle_deferred: Option<u32>,
 }
 impl Scheduling {
     /// A long callback may have produced a visible update even when the
@@ -285,19 +286,15 @@ impl JsRuntime {
         // Snapshot this period. A callback may cancel another one (including
         // from a microtask), but requests it posts wait until the next turn.
         let start = self.now_ms();
-        let deadline = self
-            .timers
-            .values()
-            .map(|t| t.fire_at_ms)
-            .filter(|&t| t > start)
-            .fold(start + 12., f64::min);
+        let end_of_turn = start + 12.;
+        let deferred = std::mem::take(&mut self.scheduling.idle_deferred);
         // Expiry can fall *during* a previous callback or one of its
         // microtasks. Recheck the earliest timeout between independent
         // tasks rather than marking every handle at the start of the turn.
         let mut due = Vec::new();
         let mut ordinary = Vec::new();
         for (&id, &(_, timeout, _)) in &self.scheduling.idle {
-            if timeout <= start + 12. {
+            if timeout <= end_of_turn {
                 due.push((timeout, id));
             }
             if timeout > start && ordinary.len() < 128 {
@@ -308,7 +305,6 @@ impl JsRuntime {
         let mut due = due.into_iter().peekable();
         let mut ordinary = ordinary.into_iter();
         let mut count = 0;
-        let mut starved = 0u8;
         while count < 128 {
             let time = self.now_ms();
             if self.agent_checkpoint_pending()
@@ -320,20 +316,18 @@ impl JsRuntime {
             }
             let (id, late, end) = if let Some((_, id)) = due.next_if(|&(t, _)| t <= time) {
                 (id, true, 0.)
-            } else if time < deadline
-                && let Some(id) = ordinary.next()
-            {
-                (id, false, deadline)
-            } else if starved < 1
-                && time >= deadline
-                && let Some(id) = ordinary.next()
-            {
-                // A near timer shrinks this turn's idle window to zero.
-                // Still deliver one ordinary callback with a zero budget so
-                // continuous timer churn cannot starve idle work forever
-                // (YouTube WebPO/BotGuard initialization depends on it).
-                starved += 1;
-                (id, false, time)
+            } else if let Some(id) = ordinary.next() {
+                let deadline = self.timers.values().map(|t| t.fire_at_ms)
+                    .fold(end_of_turn, f64::min);
+                if deadline <= time || self.channels.busy() {
+                    if deferred != Some(id) {
+                        self.scheduling.idle_deferred = Some(id);
+                        break;
+                    }
+                    (id, false, time)
+                } else {
+                    (id, false, deadline)
+                }
             } else {
                 break;
             };
@@ -359,6 +353,9 @@ impl JsRuntime {
                 },
             );
             count += 1;
+            if !late && end <= time {
+                break;
+            }
         }
         count > 0
     }

@@ -57,6 +57,78 @@ fn slow_nonvisual_callback_preserves_the_idle_opportunity() {
 }
 
 #[test]
+fn a_runnable_timer_precedes_ordinary_idle_work() {
+    let mut rt = page();
+    rt.eval_script(r#"
+        const seen = [];
+        requestIdleCallback(() => seen.push('idle'));
+        setTimeout(() => {
+            seen.push('timer');
+            queueMicrotask(() => setTimeout(() => seen.push('ready'), 0));
+        }, 0);
+    "#).unwrap();
+    for _ in 0..4 {
+        rt.tick_timers_and_raf();
+    }
+    assert_eq!(trace(&mut rt), "timer,ready,idle");
+}
+
+#[test]
+fn expired_idle_work_keeps_its_timeout_but_cannot_start_another_idle_period() {
+    let mut rt = page();
+    rt.eval_script(r#"
+        const seen = [];
+        requestIdleCallback(() => seen.push('ordinary'));
+        requestIdleCallback(d => {
+            seen.push([d.didTimeout, d.timeRemaining()].join('/'));
+            Promise.resolve().then(() => setTimeout(() => seen.push('ready'), 0));
+        }, {timeout: 5});
+        advanceClock();
+    "#).unwrap();
+    for _ in 0..4 {
+        rt.tick_timers_and_raf();
+    }
+    assert_eq!(trace(&mut rt), "true/0,ready,ordinary");
+}
+
+#[test]
+fn an_idle_callback_rechecks_ready_messages_after_the_previous_promise() {
+    let mut rt = page();
+    rt.eval_script(r#"
+        const seen = [], pair = new MessageChannel();
+        pair.port1.onmessage = () => seen.push('message');
+        requestIdleCallback(() => {
+            seen.push('first');
+            Promise.resolve().then(() => pair.port2.postMessage(1));
+        });
+        requestIdleCallback(() => seen.push('next'));
+    "#).unwrap();
+    for _ in 0..4 {
+        rt.tick_timers_and_raf();
+    }
+    assert_eq!(trace(&mut rt), "first,message,next");
+}
+
+#[test]
+fn a_continuously_busy_timer_cannot_starve_idle_work() {
+    let mut rt = page();
+    rt.eval_script(r#"
+        const seen = [];
+        function frame() {
+            setTimeout(() => seen.push('timer'), 0);
+            requestAnimationFrame(frame);
+            advanceClock();
+        }
+        requestAnimationFrame(frame);
+        requestIdleCallback(d => seen.push([d.didTimeout, d.timeRemaining()].join('/')));
+    "#).unwrap();
+    rt.tick_timers_and_raf();
+    assert_eq!(trace(&mut rt), "");
+    rt.tick_timers_and_raf();
+    assert_eq!(trace(&mut rt), "timer,false/0");
+}
+
+#[test]
 fn posted_work_yields_to_the_next_frame_without_losing_microtasks() {
     let mut rt = page();
     rt.eval_script(

@@ -15,6 +15,34 @@ fn run(rt: &mut JsRuntime, src: &str) -> String {
 }
 
 #[test]
+fn local_reads_recheck_the_binding_in_each_activation() {
+    let mut rt = runtime();
+    run(&mut rt, r#"
+        function read(mode, value) {
+            if (mode === 1) eval('var another = 0');
+            const next = () => value;
+            return [value, next];
+        }
+        function observe(skip, value) {
+            if (!skip) { let actual = value; return actual; }
+            try {
+                return actual;
+                let actual;
+            } catch (e) { return e.name; }
+        }
+        function readThrough(o) { with (o) { return item; } }
+        var item = 'outer', saved = read(0, 'old')[1];
+    "#);
+    for i in 0..4 {
+        rt.collect_garbage();
+        assert_eq!(run(&mut rt, &format!(r#"
+            [read({i} % 2, {i})[0], saved(), observe(false, {i}), observe(true),
+             readThrough({{ item: {i} }}), readThrough({{}})].join(',')
+        "#)), format!("{i},old,{i},ReferenceError,{i},outer"));
+    }
+}
+
+#[test]
 fn indexed_declarations_keep_hoisting_and_last_function_body() {
     let mut rt = runtime();
     for count in [4, 40, 41, 512] {
