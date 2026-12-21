@@ -240,7 +240,11 @@ impl<'a> Builder<'a> {
                 self.push(Op::Pop)?;
             }
             JsStmt::Return(Some(expr)) => {
-                self.value(expr, depth, self.strict)?;
+                if let Some(plan) = Returned::plan(expr, &self.names) {
+                    self.push(Op::Closure(plan))?;
+                } else {
+                    self.value(expr, depth, self.strict)?;
+                }
                 self.push(Op::Return)?;
             }
             JsStmt::Return(None) => self.push(Op::ReturnUndefined)?,
@@ -266,7 +270,7 @@ impl<'a> Builder<'a> {
             JsExpr::Ident(name) if name == "arguments" => return Err(Reject::DynamicScope),
             JsExpr::Ident(name) => match self.local(name) {
                 Some(i) => Op::Load(i, name.pos),
-                None => Op::Outer(JsString::from(name.as_str()), name.pos),
+                None => Op::Outer(Outer::new(name), name.pos),
             },
             JsExpr::This => Op::This,
             JsExpr::Number(n) => Op::Number(*n),
@@ -274,7 +278,35 @@ impl<'a> Builder<'a> {
             JsExpr::Str(v) => Op::Str(v.clone()),
             JsExpr::Undefined => Op::Undefined,
             JsExpr::Null => Op::Null,
-            JsExpr::Object(props) if props.is_empty() => Op::Object,
+            JsExpr::Array(items) if items.len() <= MAX_NAMES => {
+                self.push(Op::Step)?;
+                for item in items {
+                    let ArrayElem::Single(expr) = item else {
+                        return Err(Reject::Expression);
+                    };
+                    self.expr(expr, depth)?;
+                }
+                Op::Array(items.len())
+            }
+            JsExpr::Object(props) if props.len() <= MAX_NAMES => {
+                self.push(Op::Object)?;
+                for prop in props {
+                    let PropDef::KeyVal {
+                        key: PropKey::Static(key),
+                        val,
+                        kind: MethodKind::Method,
+                    } = prop
+                    else {
+                        return Err(Reject::Expression);
+                    };
+                    if key.starts_with("@@") || key.starts_with('\0') || key == "__proto__" {
+                        return Err(Reject::Expression);
+                    }
+                    self.expr(val, depth)?;
+                    self.push(Op::Define(JsString::from(key.as_str())))?;
+                }
+                return Ok(());
+            }
             JsExpr::Call(call) if !call.optional && call.args.len() <= 8 => {
                 self.push(Op::Step)?;
                 let hint = match &call.callee {
@@ -283,16 +315,12 @@ impl<'a> Builder<'a> {
                             return Err(Reject::DynamicScope);
                         }
                         let key = JsString::from(name.as_str());
-                        self.push(Op::Callee(self.local(name), key.clone(), name.pos))?;
+                        self.push(Op::Callee(self.local(name), Outer::new(name), name.pos))?;
                         key
                     }
                     JsExpr::Member(m) if !m.optional && !classes::special(&call.callee) => {
                         self.expr(&m.object, depth)?;
-                        self.push(Op::Method(
-                            JsString::from(m.prop.as_str()),
-                            m.pos,
-                            MemberIc::new(),
-                        ))?;
+                        self.push(Op::Method(Field::new(&m.prop), m.pos))?;
                         JsString::from(format!(".{}", m.prop))
                     }
                     JsExpr::Sequence(list) if list.len() >= 2 => {
@@ -313,7 +341,7 @@ impl<'a> Builder<'a> {
             JsExpr::Member(m) if !m.optional && !classes::special(e) => {
                 self.push(Op::Step)?;
                 self.expr(&m.object, depth)?;
-                Op::Member(JsString::from(m.prop.as_str()), m.pos, MemberIc::new())
+                Op::Member(Field::new(&m.prop), m.pos)
             }
             JsExpr::Index {
                 object,
@@ -390,12 +418,26 @@ impl<'a> Builder<'a> {
                 delta,
                 prefix,
             } => {
-                let JsExpr::Ident(name) = &**target else {
-                    return Err(Reject::Binding);
-                };
                 self.push(Op::Step)?;
-                self.push(Op::Mark(name.pos))?;
-                Op::Update(self.local(name).ok_or(Reject::Binding)?, *delta, *prefix)
+                match &**target {
+                    JsExpr::Ident(name) if name != "arguments" => {
+                        self.push(Op::Mark(name.pos))?;
+                        match self.local(name) {
+                            Some(i) => Op::Update(i, *delta, *prefix),
+                            None => Op::UpdateOuter(
+                                JsString::from(name.as_str()),
+                                *delta,
+                                *prefix,
+                                self.strict,
+                            ),
+                        }
+                    }
+                    JsExpr::Member(m) if !m.optional && !classes::special(target) => {
+                        self.expr(&m.object, depth)?;
+                        Op::UpdateMember(Field::new(&m.prop), *delta, *prefix, self.strict)
+                    }
+                    _ => return Err(Reject::Binding),
+                }
             }
             JsExpr::Function(_) | JsExpr::Class(_) => return Err(Reject::Closure),
             JsExpr::NewTarget | JsExpr::Super => return Err(Reject::DynamicScope),
@@ -412,8 +454,34 @@ impl<'a> Builder<'a> {
         value: &'a JsExpr,
         depth: usize,
     ) -> Build {
-        // Compound writes to objects and writes to captured bindings stay
-        // in the interpreter, which resolves a Reference before the RHS.
+        // A chained plain assignment uses the interpreter's dedicated
+        // reference stack, including named evaluation.
+        if op == JsAssignOp::Assign
+            && matches!(
+                value,
+                JsExpr::Assign {
+                    op: JsAssignOp::Assign,
+                    ..
+                }
+            )
+        {
+            return Err(Reject::Binding);
+        }
+        if let JsExpr::Member(m) = target
+            && !m.optional
+            && !classes::special(target)
+        {
+            self.expr(&m.object, depth)?;
+            if op != JsAssignOp::Assign {
+                let binary = op.arithmetic().ok_or(Reject::Binding)?;
+                self.push(Op::ReadMember(Field::new(&m.prop)))?;
+                self.expr(value, depth)?;
+                self.push(Op::Binary(binary))?;
+            } else {
+                self.expr(value, depth)?;
+            }
+            return self.push(Op::SaveMember(Field::new(&m.prop), self.strict));
+        }
         if let JsExpr::Index {
             object,
             index,
@@ -431,8 +499,23 @@ impl<'a> Builder<'a> {
         let JsExpr::Ident(name) = target else {
             return Err(Reject::Binding);
         };
-        let i = self.local(name).ok_or(Reject::Binding)?;
         self.push(Op::Mark(name.pos))?;
+        let Some(i) = self.local(name) else {
+            if name == "arguments" {
+                return Err(Reject::DynamicScope);
+            }
+            let key = JsString::from(name.as_str());
+            self.push(Op::Resolve(
+                key.clone(),
+                self.strict,
+                op != JsAssignOp::Assign,
+            ))?;
+            self.expr(value, depth)?;
+            if op != JsAssignOp::Assign {
+                self.push(Op::Binary(op.arithmetic().ok_or(Reject::Binding)?))?;
+            }
+            return self.push(Op::WriteOuter(key, self.strict));
+        };
         if op == JsAssignOp::Assign {
             if matches!(
                 value,
