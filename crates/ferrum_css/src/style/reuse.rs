@@ -224,12 +224,20 @@ struct SiblingIndex {
     /// `:nth-of-type`): inserting or removing a preceding sibling shifts the
     /// match of every later sibling.
     nth_head: bool,
-    /// Matches by following siblings or the sibling total (`:last-child`,
-    /// `:only-child`, `:last-of-type`, `:only-of-type`).
-    nth_tail: bool,
-    /// `:nth-last-child` / `:nth-last-of-type`: even a pure append shifts the
-    /// end-relative index of every existing sibling.
-    nth_last: bool,
+    /// Matches by being the final child or a singleton (`:last-child`,
+    /// `:only-child`): a pure append only moves the honour from the previous
+    /// final child, and a truncate only crowns the new final child.
+    nth_tail_child: bool,
+    /// Matches by type among siblings (`:last-of-type`, `:only-of-type`,
+    /// `:nth-last-of-type`): the affected same-type sibling can sit anywhere
+    /// in the list, so any list change invalidates conservatively.
+    nth_tail_type: bool,
+    /// `:nth-last-child`: the end-relative index of every sibling shifts on
+    /// any list change, including a pure append or truncate.
+    nth_last_child: bool,
+    /// A declaration value (grid placement directly, or through a custom
+    /// property) resolves `sibling-index()` from the live sibling index.
+    decl_positional: bool,
 }
 
 impl SiblingIndex {
@@ -248,9 +256,12 @@ impl SiblingIndex {
                 {
                     continue;
                 }
-            for sel in &rule.selectors {
-                idx.visit_complex(sel, false);
-            }
+                for sel in &rule.selectors {
+                    idx.visit_complex(sel, false);
+                }
+                for decl in &rule.declarations {
+                    idx.note_positional_declaration(&decl.property, &decl.value);
+                }
             }
         }
         idx
@@ -276,22 +287,19 @@ impl SiblingIndex {
     }
 
     /// Records which pseudo-classes make a match depend on sibling position.
-    /// `:has()` arguments are skipped on purpose: relational re-evaluation
-    /// already rechecks those anchors after structural changes.
+    /// `:has()` arguments are scanned too: an inner selector can constrain the
+    /// anchor's own position (`:has(> :is(.x:last-child > .y))`), which the
+    /// relational pass alone does not recheck.
     fn note_positional_pseudo(&mut self, ps: &PseudoClass) {
         match ps {
             PseudoClass::FirstChild
             | PseudoClass::NthChild(..)
             | PseudoClass::FirstOfType
             | PseudoClass::NthOfType(..) => self.nth_head = true,
-            PseudoClass::LastChild
-            | PseudoClass::OnlyChild
-            | PseudoClass::LastOfType
-            | PseudoClass::OnlyOfType => self.nth_tail = true,
-            PseudoClass::NthLastChild(..) | PseudoClass::NthLastOfType(..) => {
-                self.nth_tail = true;
-                self.nth_last = true;
-            }
+            PseudoClass::LastChild | PseudoClass::OnlyChild => self.nth_tail_child = true,
+            PseudoClass::LastOfType | PseudoClass::OnlyOfType => self.nth_tail_type = true,
+            PseudoClass::NthLastChild(..) => self.nth_last_child = true,
+            PseudoClass::NthLastOfType(..) => self.nth_tail_type = true,
             PseudoClass::Not(list)
             | PseudoClass::Is(list)
             | PseudoClass::Where(list)
@@ -306,7 +314,44 @@ impl SiblingIndex {
                     }
                 }
             }
+            PseudoClass::Has(rel) => {
+                for r in rel.iter() {
+                    for part in &r.selector.parts {
+                        for inner in &part.pseudos {
+                            self.note_positional_pseudo(inner);
+                        }
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// True when a declaration value can resolve `sibling-index()` / a live
+    /// sibling count. The engine applies it to grid placement directly and to
+    /// custom properties that feed grid placement through `var()`.
+    fn note_positional_declaration(&mut self, property: &str, value: &str) {
+        if self.decl_positional {
+            return;
+        }
+        let lower = value.to_ascii_lowercase();
+        let positional = lower.contains("sibling-index") || lower.contains("sibling-count");
+        if !positional {
+            return;
+        }
+        if property.starts_with("--")
+            || matches!(
+                property,
+                "grid-area"
+                    | "grid-row"
+                    | "grid-column"
+                    | "grid-row-start"
+                    | "grid-row-end"
+                    | "grid-column-start"
+                    | "grid-column-end"
+            )
+        {
+            self.decl_positional = true;
         }
     }
 
@@ -1089,6 +1134,24 @@ fn has_styled_child(doc: &Document, node: NodeId, styles: &HashMap<NodeId, Compu
     false
 }
 
+/// Inline `sibling-index()` / `sibling-count()` values resolve from the live
+/// sibling index even when the element's own attributes are unchanged, so such
+/// elements must recompute on every reuse pass.
+fn positional_inline_style(el: &ElementData) -> bool {
+    let positional = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("sibling-index") || lower.contains("sibling-count")
+    };
+    if el
+        .cssom_style
+        .as_ref()
+        .is_some_and(|style| style.iter().any(|(p, v, _)| positional(p) || positional(v)))
+    {
+        return true;
+    }
+    el.get_attr("style").is_some_and(positional)
+}
+
 impl Elements {
     pub(super) fn get(&self, id: NodeId) -> Option<&ComputedStyle> {
         let e = self.entries.get(&id)?;
@@ -1296,7 +1359,8 @@ impl Elements {
                     && e.element.attributes == el.attributes
                     && e.element.attr_ns == el.attr_ns
                     && e.element.cssom_style == el.cssom_style);
-            let changed = e.state != state || !element_same;
+            let changed =
+                e.state != state || !element_same || positional_inline_style(el);
             let prev_sibling_mask = e.sibling_mask;
             if !e.element.ptr_eq(el) {
                 e.element = el.clone();
@@ -1442,15 +1506,28 @@ impl Elements {
         };
         update(self.entries.get_mut(&root).unwrap(), root, false);
         // A child-list change only reaches surviving siblings when some active
-        // selector observes sibling identity (`+` / `~`), index among
-        // preceding siblings (`:nth-child`...), or the sibling total
-        // (`:last-child`...). `:has()` is covered separately: its anchors are
-        // re-evaluated from `subtree_changed` / `later_changed` above.
+        // selector or declaration observes sibling identity (`+` / `~`), index
+        // among preceding siblings (`:nth-child`...), the sibling total
+        // (`:last-child`...), a type-relative tail (`:last-of-type`...), an
+        // end-relative index (`:nth-last-child`), or `sibling-index()`.
+        // `:has()` anchors with inner positional pseudos are covered by the
+        // scan; remaining relational anchors re-evaluate from `subtree_changed`
+        // / `later_changed` above.
         let sibling_sensitive = siblings.all_next
             || siblings.all_subsequent
             || !siblings.next_lhs.is_empty()
             || !siblings.subsequent_lhs.is_empty();
-        let position_sensitive = sibling_sensitive || siblings.nth_head || siblings.nth_tail;
+        let position_sensitive = sibling_sensitive
+            || siblings.nth_head
+            || siblings.nth_tail_child
+            || siblings.nth_tail_type
+            || siblings.nth_last_child
+            || siblings.decl_positional;
+        // These observers can be touched by any surviving sibling on any list
+        // change, so they give up the append/truncate fast paths entirely.
+        let shift_all = siblings.nth_tail_type
+            || siblings.nth_last_child
+            || siblings.decl_positional;
         for id in order {
             let e = &self.entries[&id];
             let parent_invalid = e.invalid;
@@ -1462,18 +1539,22 @@ impl Elements {
             } else if e.order_changed {
                 match e.order_shape {
                     OrderShape::Append { from: start } => {
-                        from = if siblings.nth_last {
+                        from = if shift_all {
                             0
-                        } else if siblings.nth_tail {
+                        } else if siblings.nth_tail_child {
                             start.saturating_sub(1)
                         } else {
                             start
                         };
                     }
                     OrderShape::Truncate { last_kept } => {
-                        if siblings.nth_tail || siblings.nth_last {
-                            from = last_kept;
-                        }
+                        from = if shift_all {
+                            0
+                        } else if siblings.nth_tail_child {
+                            last_kept
+                        } else {
+                            usize::MAX
+                        };
                     }
                     _ if position_sensitive => from = 0,
                     _ => {}
@@ -2731,5 +2812,129 @@ mod tests {
             cache.nodes.entries.get_mut(&c).unwrap().style = Some(expected[&c].clone());
         }
         check_exact(&mut cache, &doc, &sheets, &state, vp);
+    }
+
+    /// Removing the last sibling shifts the end-relative index of every
+    /// survivor, so `:nth-last-child` must restyle the whole prefix.
+    #[test]
+    fn nth_last_truncate_restyles_all_surviving_siblings() {
+        let sheet = Rc::new(parse_stylesheet("i:nth-last-child(2) { color: rgb(200, 5, 5); }"));
+        let sheets = [Rc::clone(&sheet)];
+        let mut doc = parse_html("<ul id=list><i id=a></i><i id=b></i><i id=c></i></ul>");
+        let list = doc.get_element_by_id("list").unwrap();
+        let mut cache = StyleCache::default();
+        let state = InteractionState::default();
+        let vp = MediaViewport::default();
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let c = doc.get_element_by_id("c").unwrap();
+        doc.detach(c);
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let a = doc.get_element_by_id("a").unwrap();
+        assert_eq!(
+            cache.nodes.get(a).unwrap().color,
+            crate::CssColor::rgb(200, 5, 5),
+            "first sibling must pick up :nth-last-child(2) after truncation"
+        );
+    }
+
+    /// With mixed element types, the sibling honoured by `:last-of-type` is
+    /// not necessarily the final child, on append or on truncate.
+    #[test]
+    fn last_of_type_shifts_among_same_type_siblings_on_append_and_truncate() {
+        let sheet = Rc::new(parse_stylesheet("i:last-of-type { color: rgb(200, 5, 5); }"));
+        let sheets = [Rc::clone(&sheet)];
+        let state = InteractionState::default();
+        let vp = MediaViewport::default();
+        // Append after a later non-<i> sibling.
+        let mut doc = parse_html("<ul id=list><i id=a></i><span id=s></span></ul>");
+        let list = doc.get_element_by_id("list").unwrap();
+        let mut cache = StyleCache::default();
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let b = doc.create_element("i", Namespace::Html, vec![]);
+        doc.append_child(list, b);
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        // Truncate a later <i>: the earlier <i> gains the honour.
+        let mut doc = parse_html("<ul id=list><i id=x></i><span></span><i id=y></i></ul>");
+        let list = doc.get_element_by_id("list").unwrap();
+        let mut cache = StyleCache::default();
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let y = doc.get_element_by_id("y").unwrap();
+        doc.detach(y);
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let x = doc.get_element_by_id("x").unwrap();
+        assert_eq!(
+            cache.nodes.get(x).unwrap().color,
+            crate::CssColor::rgb(200, 5, 5),
+            "previous same-type sibling must become :last-of-type"
+        );
+    }
+
+    /// `sibling-index()` in declarations (direct, via custom property, and
+    /// inline) depends on the live index with no positional selector present.
+    #[test]
+    fn sibling_index_declarations_track_the_live_sibling_index() {
+        let state = InteractionState::default();
+        let vp = MediaViewport::default();
+        let build = |extra: &str, inline: bool| {
+            let sheet_src = if inline {
+                String::from("i { color: rgb(10, 5, 5); }")
+            } else {
+                format!("i {{ color: rgb(10, 5, 5); {extra} }}")
+            };
+            let mut html = String::from("<ul id=list><i id=a></i><i id=b></i></ul>");
+            if inline {
+                html = String::from(
+                    "<ul id=list>\
+                     <i id=a style=\"grid-row-start: sibling-index(); --row: sibling-index();\">\
+                     </i><i id=b style=\"grid-row-start: sibling-index(); --row: sibling-index();\">\
+                     </i></ul>",
+                );
+            }
+            let mut doc = parse_html(&html);
+            let list = doc.get_element_by_id("list").unwrap();
+            let mut cache = StyleCache::default();
+            let sheets = [Rc::new(parse_stylesheet(&sheet_src))];
+            check_exact(&mut cache, &doc, &sheets, &state, vp);
+            let mid = doc.create_element("i", Namespace::Html, vec![]);
+            let a = doc.get_element_by_id("a").unwrap();
+            doc.insert_before(list, mid, Some(a));
+            check_exact(&mut cache, &doc, &sheets, &state, vp);
+        };
+        build("grid-row-start: sibling-index();", false);
+        build("--row: sibling-index(); grid-row-start: var(--row);", false);
+        build(String::new().as_str(), true);
+    }
+
+    /// A `:has()` anchor can constrain its own sibling position through a
+    /// nested `:is()`; appending a sibling must retire the stale match.
+    #[test]
+    fn has_anchor_with_inner_positional_pseudo_revalidates_on_append() {
+        let sheet = Rc::new(parse_stylesheet(
+            ".card:has(> :is(.card:last-child > .child)) { color: rgb(200, 5, 5); }",
+        ));
+        let sheets = [Rc::clone(&sheet)];
+        let mut doc = parse_html(
+            "<div id=list>\
+             <div class=card id=c1><span class=child></span></div>\
+             <div class=card id=c2><span class=child></span></div></div>",
+        );
+        let list = doc.get_element_by_id("list").unwrap();
+        let mut cache = StyleCache::default();
+        let state = InteractionState::default();
+        let vp = MediaViewport::default();
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let card = doc.create_element("div", Namespace::Html, vec![]);
+        doc.set_attribute(card, "class", "card");
+        let child = doc.create_element("span", Namespace::Html, vec![]);
+        doc.set_attribute(child, "class", "child");
+        doc.append_child(card, child);
+        doc.append_child(list, card);
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let c2 = doc.get_element_by_id("c2").unwrap();
+        assert_ne!(
+            cache.nodes.get(c2).unwrap().color,
+            crate::CssColor::rgb(200, 5, 5),
+            "previous last card must lose the :has() match after the append"
+        );
     }
 }
