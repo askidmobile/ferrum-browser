@@ -77,6 +77,19 @@ pub(crate) fn utf16_len_str(s: &str) -> usize {
 }
 
 impl JsString {
+    /// Owned allocation sizes for bounded deferred destruction. Shared
+    /// allocations are counted per reference, including the Arc counters.
+    #[inline]
+    pub(crate) fn buffer_bytes(&self) -> usize {
+        let header = 2 * std::mem::size_of::<usize>();
+        match &self.0 {
+            Storage::Short(..) => 0,
+            Storage::Long(_, text) => header + std::mem::size_of::<String>() + text.capacity(),
+            Storage::Wide(data) => header + std::mem::size_of::<(String, Vec<u16>)>()
+                + data.0.capacity() + data.1.capacity() * 2,
+        }
+    }
+
     pub(crate) fn from_units(units: &[u16]) -> Self {
         match String::from_utf16(units) {
             Ok(s) => Self::from(s),

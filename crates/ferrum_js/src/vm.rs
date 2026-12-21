@@ -68,6 +68,7 @@ mod calls;
 pub(crate) mod quick;
 pub use quick::profile::{CompileProfile, FallbackReason, FunctionCost, FunctionProfile};
 use quick::profile::Path as DispatchPath;
+mod reclaim;
 pub(crate) mod array;
 
 use crate::ast::*;
@@ -406,6 +407,7 @@ pub struct JsRuntime {
     gc_obj_work: Vec<ObjId>,
     gc_env_work: Vec<EnvId>,
     gc_temp_roots: Vec<ObjId>,
+    gc_reclaim: reclaim::Queue,
     pub(crate) kept_objects: Vec<ObjId>,
     gc_last_time: Option<Instant>,
     gc_last_live: usize,
@@ -830,6 +832,7 @@ impl JsRuntime {
             gc_obj_work: Vec::new(),
             gc_env_work: Vec::new(),
             gc_temp_roots: Vec::new(),
+            gc_reclaim: reclaim::Queue::default(),
             kept_objects: Vec::new(),
             gc_last_time: None,
             gc_last_live: 0,
@@ -2126,6 +2129,10 @@ impl JsRuntime {
     /// Runs a complete Mark-and-Sweep Garbage Collection cycle when at top-level (`call_depth == 0`),
     /// reclaiming dead closures, temporary arrays, TypedArrays, and frames into reusable slot freelists.
     pub fn collect_garbage(&mut self) {
+        self.collect_garbage_mode(false);
+    }
+
+    fn collect_garbage_mode(&mut self, automatic: bool) {
         if self.call_depth > 0 {
             return;
         }
@@ -2137,12 +2144,16 @@ impl JsRuntime {
                     rt.heap.len().saturating_sub(rt.free_objs.len())
                 )
             },
-            Self::collect_garbage_inner,
+            |rt| rt.collect_garbage_inner(automatic),
         );
     }
 
-    fn collect_garbage_inner(&mut self) {
+    fn collect_garbage_inner(&mut self, automatic: bool) {
         let sample = ferrum_media::trace_start().map(|_| (Instant::now(), self.gc_live_counts()));
+        if !automatic {
+            // Explicit collection retains its synchronous release guarantee.
+            self.gc_reclaim = reclaim::Queue::default();
+        }
         // Identifier cache entries hold raw JsVal snapshots; dropping them
         // avoids keeping freed/reused heap slots reachable across a sweep.
         self.ident_cache.clear();
@@ -2810,6 +2821,7 @@ impl JsRuntime {
         self.gamepads.sweep(&obj_marked);
         self.media_session.sweep(&obj_marked);
         self.queries.sweep(&obj_marked);
+        let defer = automatic && self.gc_reclaim.prepare(&obj_marked, self.free_objs.len());
         self.free_objs.clear();
         self.cleanups.clear();
         let new_heap_len = obj_marked
@@ -2821,6 +2833,9 @@ impl JsRuntime {
             if !marked {
                 let keep_buf = self.free_objs.len() < RETAINED_FREE_SLOTS;
                 if self.heap[i].alive {
+                    if defer {
+                        self.gc_reclaim.detach(&mut self.heap[i], keep_buf);
+                    }
                     self.heap[i].recycle(keep_buf);
                 } else {
                     self.heap[i].props.reset_for_pool(keep_buf, 8);
@@ -2835,7 +2850,15 @@ impl JsRuntime {
         }
         self.free_objs.reverse();
         if new_heap_len < self.heap.len() {
+            if defer {
+                for cell in &mut self.heap[new_heap_len..] {
+                    self.gc_reclaim.detach(cell, false);
+                }
+            }
             self.heap.truncate(new_heap_len);
+        }
+        if defer {
+            self.gc_reclaim.release_if_empty();
         }
         Self::shrink_arena(&mut self.heap, 4096);
         Self::shrink_arena(&mut self.free_objs, 4096);
@@ -2935,7 +2958,7 @@ impl JsRuntime {
         {
             return;
         }
-        self.collect_garbage();
+        self.collect_garbage_mode(true);
     }
 
     pub fn set_prop_raw(&mut self, obj: ObjId, key: &str, val: JsVal) {
@@ -3756,6 +3779,7 @@ impl JsRuntime {
         self.view.begin_tick();
         self.requests.begin_delivery_window();
         let now = self.now_ms();
+        let previous_gc = self.gc_last_time;
         let prev_deadline = self.scroll_deadline;
         let frame_cap = now + 4.0;
         self.scroll_deadline = Some(prev_deadline.map_or(frame_cap, |p| p.min(frame_cap)));
@@ -3909,6 +3933,11 @@ impl JsRuntime {
                 self.maybe_collect_garbage();
             }
         }
+        if !presentation_only && self.gc_reclaim.busy()
+            && previous_gc == self.gc_last_time && self.now_ms() < frame_cap
+        {
+            self.reclaim_slice(true);
+        }
         ran_any
     }
 
@@ -3920,6 +3949,7 @@ impl JsRuntime {
         self.view.begin_tick();
         self.requests.begin_delivery_window();
         let now = self.now_ms();
+        let previous_gc = self.gc_last_time;
         let frame_deadline = self.frame_deadline(now);
         // A bounded checkpoint can yield to the host for input or painting,
         // but later tasks must not overtake its remaining Promise jobs across
@@ -3938,6 +3968,10 @@ impl JsRuntime {
             if !crate::interrupt::requested() {
                 self.maybe_collect_garbage();
             }
+        }
+        // Do not stack another release slice onto the original GC pause.
+        if previous_gc == self.gc_last_time {
+            self.reclaim_slice(false);
         }
         ran_any
     }
@@ -4101,6 +4135,7 @@ impl JsRuntime {
 
     fn has_non_timer_active_work(&self) -> bool {
         !self.reads.is_empty()
+            || self.gc_reclaim.busy()
             || !self.cleanups.is_empty()
             || self.scheduling.busy()
             || self.animations.busy()
