@@ -354,6 +354,21 @@ mod tests {
     }
 
     #[test]
+    fn preview_preserves_accepted_travel_and_discards_only_reversed_tail() {
+        for dy in [110., -110.] {
+            let (mut tab, _, _, vp) = scene(140., "");
+            let start = tab.scroll_y;
+            let pending = remaining(&tab.smooth_scroll).unwrap();
+            assert!(pending > 0.);
+            tab.scroll_at(vp, 100., 100., 0., dy);
+            tab.settle_previewed_root();
+            let expected = start + dy + if dy > 0. { pending } else { 0. };
+            assert_eq!(tab.scroll_y, expected);
+            assert!(!tab.has_active_smooth_scroll());
+        }
+    }
+
+    #[test]
     fn capped_strip_preserves_the_rest_of_a_large_impulse() {
         let (mut tab, mut fonts, frame, _) = scene(1200., "");
         let mut layer = Scroll::capture(&mut tab, &frame, &mut fonts, false).unwrap();

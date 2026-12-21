@@ -2634,10 +2634,14 @@ impl Renderer {
                     // The compositor never consumes the queue. Apply the live
                     // wheel default once, with fresh targeting and cancellation.
                     // A second easing pass would rewind the presented preview.
-                    let smooth = tab.smooth_wheel_enabled;
-                    if previewed { tab.set_smooth_wheel_enabled(false); }
+                    let old_y = tab.scroll_y;
                     tab.scroll_at_with_modifiers(rect, x, y, dx, dy, mods);
-                    if previewed { tab.set_smooth_wheel_enabled(smooth); }
+                    if previewed && dx == 0. && tab.scroll_y != old_y {
+                        // Let add_for_target combine any outstanding root
+                        // travel first. A reversal discards only the previous
+                        // direction, and a cancelled event has no tail.
+                        tab.settle_previewed_root();
+                    }
                 }
                 Input::Scroll(pos) => tab.set_scroll_position(pos),
                 Input::Leave => tab.leave_fullscreen(),
