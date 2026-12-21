@@ -6,7 +6,7 @@ use crate::{
     vm::JsRuntime,
 };
 use ferrum_platform::{
-    gamepad::{Reply, Request, SLOTS, Sample},
+    gamepad::{Reply, Request, SLOTS, Sample, Samples},
     ipc::Service,
 };
 use std::collections::HashMap;
@@ -30,6 +30,9 @@ pub(crate) struct State {
     allowed: bool,
     last_query: Option<f64>,
     last_poll: Option<f64>,
+    // Index of the first unpublished slot and the original broker snapshot.
+    // Store no JS references until the transition is actually delivered.
+    pending: Option<(usize, Samples)>,
     slots: [Option<ObjId>; SLOTS],
     length: usize,
     pads: HashMap<ObjId, Pad>,
@@ -66,16 +69,20 @@ fn illegal(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
     Err(rt.throw_str("TypeError: Illegal constructor"))
 }
 
-fn get_pads(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
-    if navigator_realm(rt, &this) != Some(0) {
-        return Err(rt.throw_str("TypeError: Illegal invocation"));
-    }
+fn current_document(rt: &mut JsRuntime) -> bool {
     if rt.gamepads.document != rt.http_client.renderer.as_ref().map(|host| host.document) {
         suspend(rt);
         rt.gamepads.document = None;
         rt.gamepads.allowed = false;
     }
-    let list = if !rt.page_focused || !rt.page_visible || rt.gamepads.document.is_none() {
+    rt.gamepads.document.is_some()
+}
+
+fn get_pads(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    if navigator_realm(rt, &this) != Some(0) {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    }
+    let list = if !current_document(rt) || !rt.page_focused || !rt.page_visible {
         Vec::new()
     } else if !rt.gamepads.allowed {
         return Err(throw_dom_exception(rt, 18, "SecurityError"));
@@ -203,6 +210,7 @@ fn update(rt: &mut JsRuntime, id: ObjId, sample: Option<Sample>) {
 }
 
 pub(crate) fn suspend(rt: &mut JsRuntime) {
+    rt.gamepads.pending = None;
     if rt.gamepads.document.is_none() {
         return;
     }
@@ -214,18 +222,24 @@ pub(crate) fn suspend(rt: &mut JsRuntime) {
     rt.gamepads.last_query = None;
 }
 
+fn active(rt: &JsRuntime) -> bool {
+    rt.gamepads.allowed
+        && rt.page_visible
+        && rt.page_focused
+        && rt.realms.current == 0
+        && rt.scripting_enabled
+        && rt.pending_navigation.is_none()
+        && !rt.pending_reload
+}
+
 /// Idle windows, workers and pages without gamepad consumers never poll.
 pub(crate) fn next_poll(rt: &JsRuntime) -> Option<f64> {
-    let state = &rt.gamepads;
-    if !state.allowed
-        || !rt.page_visible
-        || !rt.page_focused
-        || rt.realms.current != 0
-        || !rt.scripting_enabled
-        || rt.pending_navigation.is_some()
-        || rt.pending_reload
-    {
+    if !active(rt) {
         return None;
+    }
+    let state = &rt.gamepads;
+    if state.pending.is_some() {
+        return Some(0.);
     }
     let active = state.last_query.is_some_and(|q| rt.now_ms() - q <= INTEREST_MS);
     if !active && !events::observes_gamepads(rt) {
@@ -239,10 +253,7 @@ pub(crate) fn next_poll(rt: &JsRuntime) -> Option<f64> {
     Some(state.last_poll.map_or(0., |t| t + interval))
 }
 
-pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
-    if !next_poll(rt).is_some_and(|t| t <= rt.now_ms()) {
-        return false;
-    }
+fn poll(rt: &mut JsRuntime) -> Option<Samples> {
     rt.gamepads.last_poll = Some(rt.now_ms());
     let reply = rt
         .http_client
@@ -263,11 +274,38 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
                 rt.gamepads.document = None;
             }
         }
+        return None;
+    };
+    Some([a, b, c, d])
+}
+
+pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
+    let Some(due) = next_poll(rt) else {
+        rt.gamepads.pending = None;
         return false;
     };
+    if due > rt.now_ms() || rt.agent_checkpoint_pending() || crate::interrupt::requested() {
+        return false;
+    }
+    let (start, samples) = match rt.gamepads.pending.take() {
+        Some(pending) => pending,
+        None => match poll(rt) {
+            Some(samples) => (0, samples),
+            None => return false,
+        },
+    };
     let mut fired = false;
-    for (i, sample) in [a, b, c, d].into_iter().enumerate() {
-        if !rt.page_focused || rt.pending_navigation.is_some() || rt.pending_reload {
+    for (i, sample) in samples.into_iter().enumerate().skip(start) {
+        if !active(rt) || !current_document(rt) {
+            break;
+        }
+        if rt.agent_checkpoint_pending()
+            || crate::interrupt::requested()
+            || (fired && crate::interrupt::yield_requested())
+        {
+            // Resume this poll before sampling again, even if a handler
+            // removed the last listener or the polling interval elapsed.
+            rt.gamepads.pending = Some((i, samples));
             break;
         }
         match (rt.gamepads.slots[i], sample) {
@@ -452,6 +490,118 @@ mod tests {
             "gamepaddisconnected,true,false,true,false,false,4"
         );
         assert!(queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn gamepad_events_from_one_poll_wait_for_the_previous_promise_chain() {
+        let (mut rt, queue) = page("https://host.test/", Reply::Ready, true);
+        eval(
+            &mut rt,
+            r#"
+            const order = [];
+            function record(e) {
+                const index = e.gamepad.index;
+                order.push(e.type + index);
+                if (index !== 0) return;
+                // More than the two 4096-job checkpoints after a listener and dispatch.
+                let remaining = 10000;
+                function step() {
+                    if (--remaining) Promise.resolve().then(step);
+                    else order.push("done");
+                }
+                Promise.resolve().then(step);
+            }
+            addEventListener("gamepadconnected", record);
+            addEventListener("gamepaddisconnected", record);
+        "#,
+        );
+        for (name, sample) in [
+            ("gamepadconnected", Some(Sample::default())),
+            ("gamepaddisconnected", None),
+        ] {
+            eval(&mut rt, "order.length = 0");
+            queue
+                .lock()
+                .unwrap()
+                .push(Reply::Samples(sample, sample, None, None));
+            rt.gamepads.last_poll = None;
+            assert!(rt.tick_timers_and_raf());
+            let yielded = rt.agent_checkpoint_pending();
+            if yielded {
+                assert!(!tick(&mut rt));
+            }
+            rt.collect_garbage();
+            for _ in 0..256 {
+                if !rt.agent_checkpoint_pending() {
+                    break;
+                }
+                rt.tick_microtasks_only();
+            }
+            assert!(!rt.agent_checkpoint_pending());
+            assert_eq!(eval(&mut rt, "order.join()"), format!("{name}0,done"));
+            assert!(yielded);
+            assert_eq!(rt.gamepads.slots[1].is_some(), sample.is_none());
+            assert!(rt.tick_timers_and_raf());
+            assert_eq!(eval(&mut rt, "order.join()"), format!("{name}0,done,{name}1"));
+            assert_eq!(rt.gamepads.slots[1].is_some(), sample.is_some());
+            assert!(queue.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn gamepad_poll_resumes_once_after_interrupt_even_without_a_listener() {
+        let mut rt = yielded_poll();
+        let interrupt = crate::Interrupt::default();
+        let old = interrupt.version();
+        interrupt.cancel();
+        assert!(!interrupt.run(old, || tick(&mut rt)));
+        assert!(rt.gamepads.slots[1].is_none());
+        assert_eq!(next_poll(&rt), Some(0.));
+        // The one-shot listener has gone away and nobody called getGamepads.
+        // Finish the already sampled transition, then return to an idle page.
+        assert!(rt.tick_timers_and_raf());
+        assert!(rt.gamepads.slots[1].is_some());
+        assert!(next_poll(&rt).is_none());
+        assert!(!tick(&mut rt));
+    }
+
+    fn yielded_poll() -> JsRuntime {
+        let (mut rt, queue) = page("https://host.test/", Reply::Ready, true);
+        eval(
+            &mut rt,
+            "addEventListener('gamepadconnected', () => {}, {once:true})",
+        );
+        let pad = Some(Sample::default());
+        queue.lock().unwrap().push(Reply::Samples(pad, pad, None, None));
+        let interrupt = crate::Interrupt::default();
+        interrupt.request_yield();
+        assert!(interrupt.run(interrupt.version(), || tick(&mut rt)));
+        assert!(rt.gamepads.slots[0].is_some());
+        assert!(rt.gamepads.slots[1].is_none());
+        assert_eq!(next_poll(&rt), Some(0.));
+        rt
+    }
+
+    #[test]
+    fn gamepad_drops_unpublished_slots_on_blur_navigation_or_document_replacement() {
+        let mut blurred = yielded_poll();
+        blurred.update_visibility(true, false);
+        blurred.update_visibility(true, true);
+        assert!(!tick(&mut blurred));
+        assert!(blurred.gamepads.roots().next().is_none());
+
+        let mut navigating = yielded_poll();
+        navigating.pending_navigation = Some("https://other.test/".into());
+        assert!(!tick(&mut navigating));
+        navigating.pending_navigation = None;
+        assert!(next_poll(&navigating).is_none());
+        assert!(navigating.gamepads.slots[1].is_none());
+
+        let mut replaced = yielded_poll();
+        replaced.http_client.set_document_id(10);
+        assert!(!tick(&mut replaced));
+        assert!(replaced.gamepads.roots().next().is_none());
+        assert!(next_poll(&replaced).is_none());
     }
 
     #[test]
