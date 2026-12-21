@@ -3,6 +3,7 @@
 //! preventing video decode or JS stalls from starving sound. The video worker
 //! maintains a bounded lookahead queue with pooled RGBA buffers and high-res
 //! frame pacing; a single replaceable frame crosses into the document.
+mod audio_buffer;
 mod decode;
 mod telemetry;
 use crate::{

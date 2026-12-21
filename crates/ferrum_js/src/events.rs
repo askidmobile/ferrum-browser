@@ -34,6 +34,7 @@ pub(crate) struct State {
     other: HashMap<ObjId, HashMap<String, Vec<Listener>>>,
     handlers: HashMap<ObjId, HashMap<String, u64>>,
     dispatching: HashSet<ObjId>,
+    pub(crate) clipboard: Option<crate::web_apis::clipboard::Shortcut>,
     failed: HashSet<ObjId>,
     paths: HashMap<ObjId, Vec<ObjId>>,
     passive: HashSet<ObjId>,
@@ -85,10 +86,14 @@ impl State {
         self.order = self.order.wrapping_add(1);
         self.order
     }
+    pub(crate) fn sole_dispatch(&self, event: ObjId) -> bool {
+        self.dispatching.len() == 1 && self.dispatching.contains(&event)
+    }
     pub(crate) fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.dispatching
             .iter()
             .copied()
+            .chain(self.clipboard.as_ref().and_then(|s| s.promise()))
             .chain(self.signals.iter().filter_map(|(&id, s)| {
                 (s.deadline.is_some()
                     && (self.other.contains_key(&id) || self.handlers.contains_key(&id)))
@@ -1396,6 +1401,9 @@ fn dispatch_positions(
     }
     rt.events.dispatching.remove(&ev);
     let prevented = own(rt, ev, "defaultPrevented").to_bool();
+    if rt.events.clipboard.is_some() {
+        crate::web_apis::clipboard::finish(rt, ev, prevented);
+    }
     if rt.events.dispatching.is_empty() {
         rt.drain_microtasks();
     }

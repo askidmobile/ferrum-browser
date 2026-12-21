@@ -51,6 +51,12 @@
                               └─────────────────────┘
 ```
 
+### Доступ к устройствам из JavaScript
+
+Пока в Ferrum нет механизма доступа к устройству, `ferrum_js` не добавляет соответствующий метод или свойство в `Navigator` и `WorkerNavigator`. Это касается `geolocation`, `getGamepads`, `bluetooth`, `usb`, `xr`, `serial` и `gpu`. Страница может проверить наличие API через `in` и выбрать запасной сценарий. Для этих возможностей [`navigator.permissions.query()`](https://www.w3.org/TR/permissions/#query-method) возвращает промис, отклонённый с `TypeError`.
+
+Реализация нового API должна учитывать контекст документа и разрешения. Системные вызовы остаются в `ferrum_platform`. Проверки доступности в окне, дочернем фрейме и выделенном воркере собраны в `tests/webidl_stack_and_yt_conformance.rs`.
+
 ---
 
 ## 3. Жизненный цикл загрузки и отрисовки вкладки (`TabPipeline`)
