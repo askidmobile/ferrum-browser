@@ -470,6 +470,17 @@ impl MotionPump {
         }
     }
 
+    // A network wakeup can arrive before the next integer-pixel step.
+    // Without a replacement frame or a published sample, retiring the
+    // current scene would leave the following script turn without a pump.
+    pub(super) fn needs_handoff(&self, tab: &Tab) -> bool {
+        self.scrolling
+            && (tab.needs_repaint
+                || tab.needs_style_and_layout
+                || !tab.has_active_smooth_scroll()
+                || lock(&self.presented).is_some())
+    }
+
     pub(super) fn pause(&self, link: &Link, next: Option<&mut Frame>) {
         self.epoch.fetch_add(1, Ordering::Release);
         if self.tx.is_some()
@@ -915,6 +926,38 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn idle_service_keeps_unpublished_motion_until_progress_or_repaint() {
+        let (mut tab, _) = loader_frame();
+        let vp = Rect {
+            x: 0.,
+            y: 0.,
+            width: 1516.,
+            height: 850.,
+        };
+        tab.scroll_at(vp, 200., 180., 0., 150.);
+        assert!(tab.has_active_smooth_scroll());
+        let mut pump = MotionPump::default();
+        pump.scrolling = true;
+        tab.needs_repaint = false;
+        assert!(!pump.needs_handoff(&tab));
+        *lock(&pump.presented) = Some((
+            1,
+            scroll::Progress {
+                y: tab.scroll_y + 5.,
+                target: 150.,
+                sample_time: Instant::now(),
+            },
+        ));
+        assert!(pump.needs_handoff(&tab));
+        lock(&pump.presented).take();
+        tab.needs_repaint = true;
+        assert!(pump.needs_handoff(&tab));
+        tab.needs_repaint = false;
+        tab.smooth_scroll.cancel();
+        assert!(pump.needs_handoff(&tab));
     }
 
     #[test]
