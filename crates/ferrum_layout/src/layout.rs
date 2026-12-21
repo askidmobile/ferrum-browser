@@ -4048,13 +4048,16 @@ fn layout_box_internal_in_slot(
     ctx.depth -= 1;
 }
 
-fn has_ch_dimensions(s: &ComputedStyle) -> bool {
+/// Whether the element has direct dimensions relative to a font's zero.
+pub fn has_ch_dimensions(s: &ComputedStyle) -> bool {
     [&s.width, &s.min_width, &s.max_width, &s.height, &s.min_height,
         &s.max_height, &s.flex_basis]
         .into_iter().any(|length| matches!(length, LengthVal::Ch { .. }))
 }
 
-fn resolve_ch_dimensions(fonts: &mut FontSystem, style: &mut ComputedStyle) {
+/// Resolve a private copy for layout or CSSOM. Keep the specified style
+/// intact so it can be remeasured when a web font becomes available.
+pub fn resolve_ch_dimensions(fonts: &mut FontSystem, style: &mut ComputedStyle) {
     if !has_ch_dimensions(style) { return; }
     let mut metrics = style.clone();
     metrics.letter_spacing = 0.;

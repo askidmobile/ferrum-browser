@@ -579,6 +579,21 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
     if k.starts_with("--") {
         return s.custom_props.get(k).unwrap_or("").to_owned();
     }
+    // The specified declaration retains its unit. Only computed dimensions
+    // use the selected font, with the same advance as intrinsic layout.
+    let mut resolved_sizes;
+    let s = if matches!(k, "width" | "inline-size" | "height" | "block-size"
+        | "min-width" | "min-inline-size" | "max-width" | "max-inline-size"
+        | "min-height" | "min-block-size" | "max-height" | "max-block-size"
+        | "max-size" | "flex-basis" | "flex")
+        && ferrum_layout::layout::has_ch_dimensions(s)
+    {
+        resolved_sizes = s.clone();
+        ferrum_layout::layout::resolve_ch_dimensions(&mut rt.fonts, &mut resolved_sizes);
+        &resolved_sizes
+    } else {
+        s
+    };
     let has_box = pseudo == 0
         && !matches!(s.display, ferrum_css::Display::None | ferrum_css::Display::Contents);
     let metrics = if has_box { rt.view.boxes.get(&n) } else { None };

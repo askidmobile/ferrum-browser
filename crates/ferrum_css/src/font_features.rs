@@ -80,11 +80,9 @@ pub struct FontFeatures {
 }
 impl FontFeatures {
     pub fn width_key(self) -> u16 {
-        self.stretch.unwrap_or_else(|| {
-            self.variations.get(b"wdth").map_or(1000, |p| {
-                (p * 10.).round().clamp(0., u16::MAX as f32) as u16
-            })
-        })
+        // Low-level axis settings apply to the selected face, never to
+        // matching or resource selection (CSS Fonts 4).
+        self.stretch.unwrap_or(1000)
     }
 
     pub fn axes(self) -> FontVariations {
@@ -205,6 +203,17 @@ impl FontFeatures {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn low_level_width_does_not_affect_face_matching() {
+        let mut f = FontFeatures::default();
+        f.parse("font-variation-settings", "'wdth' 75");
+        assert_eq!(f.width_key(),1000);
+        assert_eq!(f.axes().get(b"wdth"),Some(75.));
+        f.parse("font-stretch","normal");
+        assert_eq!(f.width_key(),1000);
+        assert_eq!(f.axes().get(b"wdth"),Some(75.));
+    }
+
     #[test]
     fn four_explicit_axes_do_not_displace_the_stretch_axis() {
         let mut f = FontFeatures::default();

@@ -147,6 +147,23 @@ fn width_axis_affects_layout_and_paint_without_poisoning_other_runs() {
 }
 
 #[test]
+fn computed_ch_constraints_match_layout_but_inline_css_retains_units() {
+    let mut rt = ferrum_js::JsRuntime::new(
+        ferrum_html::parse_html("<!doctype html><body><div id='target' style='font:20px monospace;max-width:12ch;min-height:3ch;letter-spacing:2px'>text</div></body>"),
+        Url::parse("https://example.test/").unwrap(),
+        HttpClient::new(),
+    );
+    let value = rt.eval_script(r#"
+        const box = document.getElementById("target");
+        const st = getComputedStyle(box);
+        st.maxWidth.endsWith("px") && st.minHeight.endsWith("px") &&
+            Math.abs(parseFloat(st.maxWidth) - 4 * parseFloat(st.minHeight)) < 0.01 &&
+            parseFloat(st.maxWidth) > 50 && box.style.maxWidth === "12ch"
+    "#).unwrap();
+    assert_eq!(rt.val_to_string(&value), "true");
+}
+
+#[test]
 fn rejects_truncated_streams_and_invalid_table_lengths() {
     let original = triangle();
     for length in 0..original.len() - 3 {
