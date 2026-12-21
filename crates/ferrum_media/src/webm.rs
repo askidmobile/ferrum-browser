@@ -93,6 +93,17 @@ fn track(b: &[u8]) -> Res<Option<Track>> {
     let codec = field(b, 0x86)?.ok_or(INVALID)?;
     let default_ns = number(b, 0x23e383, 0)?;
     let config = match (kind, codec) {
+        (2, b"A_VORBIS") => {
+            let info = field(b, 0xe1)?.ok_or(INVALID)?;
+            let private = field(b, 0x63a2)?.ok_or(INVALID)?;
+            let track = vorbis::from_private(id, private)?;
+            if !matches!(track.format(), Encoding::Vorbis {channels,..}
+                if u64::from(*channels) == number(info, 0x9f, 1)?)
+            {
+                return Err("Vorbis channel mismatch".into());
+            }
+            return Ok(Some(track));
+        }
         (1, b"V_VP8" | b"V_VP9" | b"V_AV1") => {
             let info = field(b, 0xe0)?.ok_or(INVALID)?;
             Configuration::Video {
@@ -158,7 +169,7 @@ fn tracks(mut data: &[u8]) -> Res<Movie> {
     }
     Ok(movie)
 }
-fn opus_duration(packet: &[u8]) -> Res<u32> {
+pub(super) fn opus_duration(packet: &[u8]) -> Res<u32> {
     let toc = *packet.first().ok_or(INVALID)?;
     let n = match toc & 3 {
         0 => 1,
@@ -264,6 +275,16 @@ fn block(
     for len in sizes {
         let offset = item.offset + (item.data.len() - b.len()) as u64;
         let packet = take(&mut b, len)?;
+        if let Some(setup) = &track.initial.vorbis {
+            let (time, len_us) = track.vorbis_clock.advance(setup, packet, pts.try_into().map_err(|_| INVALID)?)?;
+            let pad = if b.is_empty() { discard } else { 0 };
+            track.push(Frame {
+                description: 0, offset, size: len.try_into().map_err(|_| INVALID)?,
+                pts: time, duration: u64::from(len_us).saturating_sub(pad) as u32, key: true,
+            }, total)?;
+            pts += i128::from(len_us);
+            continue;
+        }
         let span = if !track.is_video() {
             opus_duration(packet)? as u64
         } else if duration == 0 {
@@ -563,6 +584,11 @@ impl Incremental {
                         }
                     }
                     movie.finish()?;
+                    if let Some(init) = &mut self.init {
+                        for (base, part) in init.tracks.iter_mut().zip(&movie.tracks) {
+                            base.vorbis_clock = part.vorbis_clock;
+                        }
+                    }
                     samples += movie.tracks.iter().map(|t| t.frames.len()).sum::<usize>();
                     if samples > MAX_ENTRIES || units.len() >= 8192 {
                         return Err(LIMIT.into());

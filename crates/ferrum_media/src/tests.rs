@@ -351,14 +351,14 @@ fn player_play_pause_seek_and_replay() {
     }
 }
 
-fn asset(name: &str) -> Arc<[u8]> {
+pub(super) fn asset(name: &str) -> Arc<[u8]> {
     std::fs::read(
         std::path::PathBuf::from(std::env::var_os("FERRUM_WPT_MEDIA").unwrap()).join(name),
     )
     .unwrap()
     .into()
 }
-fn buffer(data: &[u8], mime: &str) -> segments::Buffer {
+pub(super) fn buffer(data: &[u8], mime: &str) -> segments::Buffer {
     let mut b = segments::Buffer::new(&MediaType::parse(mime).unwrap()).unwrap();
     let mut input = data;
     for size in [1, 2, 3, 7, 19, 113, 2094, 1543, 1277].into_iter().cycle() {

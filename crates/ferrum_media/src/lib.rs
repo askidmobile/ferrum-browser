@@ -11,6 +11,7 @@ pub use playback::{Picture, Player, Snapshot, Source};
 pub mod remote;
 pub mod segments;
 mod types;
+mod vorbis;
 mod webm;
 pub use ferrum_platform::media::{Codec, Configuration, Decoder, Format, Sample};
 pub use ferrum_platform::Nv12Frame;
@@ -103,6 +104,7 @@ impl Frame {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Encoding {
     Encoded(Configuration),
+    Vorbis { rate: u32, channels: u16 },
     Pcm {
         rate: u32,
         channels: u16,
@@ -115,6 +117,7 @@ struct Description {
     format: Encoding,
     nals: Option<Arc<mp4::NalConfig>>,
     flac: Option<flac::Info>,
+    vorbis: Option<Arc<vorbis::Setup>>,
     compressed_config: Arc<[u8]>,
 }
 
@@ -154,6 +157,7 @@ pub struct Track {
     pub delay: i64,
     scale: u32,
     defaults: mp4::Defaults,
+    vorbis_clock: vorbis::Clock,
 }
 impl Track {
     fn new(id: u64, format: Encoding, scale: u32) -> Res<Self> {
@@ -169,6 +173,7 @@ impl Track {
                 format,
                 nals: None,
                 flac: None,
+                vorbis: None,
                 compressed_config: Arc::default(),
             },
             alternatives: Vec::new(),
@@ -177,6 +182,7 @@ impl Track {
             duration: 0,
             delay: 0,
             defaults: Default::default(),
+            vorbis_clock: Default::default(),
         })
     }
     fn description(&self, index: u8) -> Res<&Description> {
@@ -190,6 +196,9 @@ impl Track {
     fn register(&mut self, desc: Description) -> Res<u8> {
         if desc.compatible(&self.initial) {
             return Ok(0);
+        }
+        if self.initial.vorbis.is_some() || desc.vorbis.is_some() {
+            return Err("Vorbis setup changes require a new source buffer".into());
         }
         if let Some(i) = self.alternatives.iter().position(|v| desc.compatible(v)) {
             return Ok((i + 1) as u8);
@@ -227,7 +236,7 @@ impl Track {
     }
     pub fn supported(&self) -> bool {
         match &self.initial.format {
-            Encoding::Pcm { .. } => true,
+            Encoding::Pcm { .. } | Encoding::Vorbis { .. } => true,
             Encoding::Encoded(cfg) => Decoder::supports(cfg.codec()),
         }
     }
@@ -235,7 +244,9 @@ impl Track {
         frame.validate(bytes.size())?;
         let desc = self.description(frame.description)?;
         let data = bytes.read(frame.offset, frame.size as usize)?;
-        if let Some(info) = &desc.flac {
+        if desc.vorbis.is_some() {
+            Ok(data)
+        } else if let Some(info) = &desc.flac {
             info.decode(&data)
         } else if let Some(nals) = &desc.nals {
             nals.annex_b(&data, frame.key)

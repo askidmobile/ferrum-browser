@@ -172,6 +172,29 @@ fn decode_audio_data_decodes_stereo_flac_and_rejects_bad_frame_crc() {
 }
 
 #[test]
+#[ignore = "WPT media-source/webm/test-a-128k-44100Hz-1ch.webm"]
+fn decode_audio_data_preserves_vorbis_overlap_and_float_samples() {
+    use ferrum_js::{JsVal, value::ObjectKind};
+    let base = std::path::PathBuf::from(std::env::var_os("FERRUM_WPT_MEDIA").unwrap());
+    let data = std::fs::read(base.join("test-a-128k-44100Hz-1ch.webm")).unwrap();
+    let mut rt = page("https://audio.test/");
+    let id = rt.alloc_obj(None, ObjectKind::ArrayBuffer(data.into()));
+    rt.set_global("src", JsVal::Object(id));
+    eval(&mut rt, r#"
+        var ac = new AudioContext({sampleRate:44100}), answer;
+        ac.decodeAudioData(src).then(b=>{
+            const pcm = b.getChannelData(0);
+            const points = [[0,.0019602],[127,-1.0047282],[128,-.9464088],
+                            [44544,.76669592],[89087,.99675083]];
+            const matches = points.every(p => Math.abs(pcm[p[0]] - p[1]) < .000002);
+            answer = [b.sampleRate,b.numberOfChannels,b.length,matches].join();
+        },e=>answer=e.name);
+    "#);
+    wait_decode(&mut rt, "!!answer");
+    assert_eq!(eval(&mut rt, "answer"), "44100,1,89088,true");
+}
+
+#[test]
 #[ignore = "WPT webcodecs/sfx.flac"]
 fn decode_audio_data_preserves_samples_across_wpt_flac_blocks() {
     use ferrum_js::{JsVal, value::ObjectKind};
@@ -475,6 +498,7 @@ fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
             ['audio/webm; codecs="opus"', false],
             ['audio/mp4; codecs="ac-3"', false],
             ['audio/flac', false],
+            ['audio/webm; codecs="vorbis"', false],
             ['audio/mp4; codecs="mp4a.40.2"', false]
         ];
         Promise.all(probes.map(function(entry) {

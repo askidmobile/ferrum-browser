@@ -68,8 +68,12 @@ impl Schema {
         }
         for track in &movie.tracks {
             if track.is_video() && !kind.video
-                || !kind.codecs.is_empty()
-                    && matches!(track.format(), Encoding::Encoded(c) if !kind.codecs.contains(&c.codec()))
+                || (kind.vorbis || !kind.codecs.is_empty())
+                    && match track.format() {
+                        Encoding::Vorbis { .. } => !kind.vorbis,
+                        Encoding::Encoded(c) => !kind.codecs.contains(&c.codec()),
+                        Encoding::Pcm { .. } => true,
+                    }
             {
                 return Err("Undeclared source buffer codec".into());
             }
