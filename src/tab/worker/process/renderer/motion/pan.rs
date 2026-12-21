@@ -39,7 +39,13 @@ pub(super) struct Pan {
 }
 
 impl Pan {
-    pub fn capture(tab: &mut Tab, frame: &Frame, caret: bool, recent: bool) -> Option<Self> {
+    pub fn capture(
+        tab: &mut Tab,
+        frame: &Frame,
+        caret: bool,
+        recent: bool,
+        tracks: &mut Tracks,
+    ) -> Option<Self> {
         if tab.needs_style_and_layout
             || !tab.smooth_wheel_enabled
             || tab.inspected_node.is_some()
@@ -73,7 +79,7 @@ impl Pan {
         if !js.doc.fullscreen.is_empty() || !js.doc.modal_dialogs.is_empty() {
             return None;
         }
-        let animated = js.compositor_animations().is_some();
+        let animated = tracks.get_or_init(|| js.compositor_animations()).is_some();
         if !animated && (target.is_some() || !recent) {
             return None;
         }
@@ -82,16 +88,18 @@ impl Pan {
             return None;
         }
         let overlay = if animated {
-            Some(Scene::capture_mode(tab, frame, None, true)?)
+            Some(Scene::capture_mode(tab, frame, None, true, tracks)?)
         } else {
             None
         };
-        let ids = overlay
-            .as_ref()
-            .map(|s| s.remap.keys().copied().collect())
-            .unwrap_or_default();
         let layout = tab.layout.as_ref()?;
-        if !layout.independent_root_plane((tab.scroll_x, tab.scroll_y), tab.zoom, &ids) {
+        if overlay.is_none()
+            && !layout.independent_root_plane(
+                (tab.scroll_x, tab.scroll_y),
+                tab.zoom,
+                &HashSet::new(),
+            )
+        {
             return None;
         }
         let js = tab.js.as_mut()?;
@@ -343,7 +351,8 @@ mod tests {
     fn pending_wheel_does_not_drain_input_and_matches_root_pixels() {
         for dy in [-90., 120., 700.] {
             let (mut tab, frame, mut fonts, vp, pipe) = root("");
-            let mut pan = Pan::capture(&mut tab, &frame, false, true).expect("single root");
+            let mut pan = Pan::capture(&mut tab, &frame, false, true, &mut Tracks::new())
+                .expect("single root");
             pipe.lock()
                 .enqueue(Input::Wheel(vp, 135., 130., 0., dy, Modifiers::default()));
             pipe.interrupt.request_yield();
@@ -378,13 +387,13 @@ mod tests {
         ] {
             let (mut tab, frame, _, _, _) = root(html);
             assert!(
-                Pan::capture(&mut tab, &frame, false, true).is_none(),
+                Pan::capture(&mut tab, &frame, false, true, &mut Tracks::new()).is_none(),
                 "{html}"
             );
         }
         let (mut tab, frame, mut fonts, vp, pipe) =
             root("<script>window.addEventListener('wheel',()=>{},{passive:true})</script>");
-        let mut pan = Pan::capture(&mut tab, &frame, false, true).unwrap();
+        let mut pan = Pan::capture(&mut tab, &frame, false, true, &mut Tracks::new()).unwrap();
         for dy in [100., -100.] {
             pipe.lock()
                 .enqueue(Input::Wheel(vp, 150., 130., 0., dy, Modifiers::default()));
