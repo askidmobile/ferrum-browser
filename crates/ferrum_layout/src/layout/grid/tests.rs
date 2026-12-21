@@ -41,6 +41,42 @@ fn check(markup: &str, expected: &[(&str, i32, i32, i32, i32)]) {
 }
 
 #[test]
+fn subgrid_shares_parent_columns_and_matches_an_explicit_control() {
+    check(r#"<main style="width:300px;grid-template-columns:80px 220px">
+        <div style="display:grid;grid-column:1 / 3;grid-template-columns:subgrid">
+            <i id=a style="height:20px"></i><i id=b style="height:20px"></i>
+        </div>
+        <div style="display:grid;grid-column:1 / 3;grid-template-columns:80px 220px">
+            <i id=c style="height:20px"></i><i id=d style="height:20px"></i>
+        </div></main>"#,
+        &[("a", 0, 0, 80, 20), ("b", 80, 0, 220, 20),
+          ("c", 0, 20, 80, 20), ("d", 80, 20, 220, 20)]);
+}
+
+#[test]
+fn subgrid_uses_only_its_span_and_preserves_gutters_and_insets() {
+    check(r#"<main style="width:360px;grid-template-columns:40px 80px 1fr;column-gap:10px;
+                           grid-template-rows:24px 56px;row-gap:6px">
+        <div style="display:grid;grid-column:2 / 4;grid-row:1 / 3;padding:2px;
+                    grid-template-columns:subgrid;grid-template-rows:subgrid">
+            <div id=a></div><div id=b></div><div id=c></div><div id=d></div>
+        </div></main>"#,
+        &[("a", 52, 2, 78, 22), ("b", 140, 2, 218, 22),
+          ("c", 52, 30, 78, 54), ("d", 140, 30, 218, 54)]);
+}
+
+#[test]
+fn subgrid_line_aliases_resolve_locally_and_standalone_axes_fall_back_to_auto() {
+    check(r#"<main style="width:300px;grid-template-columns:80px 220px">
+        <div style="display:grid;grid-column:1 / 3;grid-template-columns:subgrid [left] [right] [end]">
+            <div id=b style="grid-column:right / end;height:24px"></div>
+        </div></main><aside style="display:grid;grid-template-columns:subgrid;width:120px">
+          <div id=c style="height:10px"></div>
+        </aside>"#,
+        &[("b", 80, 0, 220, 24), ("c", 0, 24, 120, 10)]);
+}
+
+#[test]
 fn spanning_intrinsic_width_subtracts_fixed_tracks_and_internal_gutters() {
     for (tracks, span) in [
         ("1fr 30px", "1 / span 2"),

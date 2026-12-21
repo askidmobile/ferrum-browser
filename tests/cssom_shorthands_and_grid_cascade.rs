@@ -74,6 +74,26 @@ fn text_wrap_balance_validates_modes_and_persists_across_inheritance() {
 }
 
 #[test]
+fn subgrid_computed_templates_follow_the_parent_after_resize() {
+    let mut rt = make_rt(r#"<!doctype html><style>
+      #parent { display:grid; width:300px; grid-template-columns:80px 1fr; }
+      #sub { display:grid; grid-column:1 / 3; grid-template-columns:subgrid; }
+      #sub > div {height:20px}
+    </style>
+    <body><div id="parent"><div id="sub"><div id="left"></div><div id="right"></div></div></div>"#);
+    let result = eval_str(&mut rt, r#"
+        const byId = id => document.getElementById(id);
+        const widths = () => [byId('left').offsetWidth, byId('right').offsetWidth].join('/');
+        const results = [CSS.supports('grid-template-columns','subgrid'),
+           getComputedStyle(byId('sub')).gridTemplateColumns, widths()];
+        byId('parent').style.width = '360px';
+        results.push(widths());
+        results.join('|')
+    "#);
+    assert_eq!(result, "true|subgrid|80/220|80/280");
+}
+
+#[test]
 fn cssom_shorthand_expansion_serialization_priority_and_removal() {
     let mut rt = make_rt("<!doctype html><body><div id='box'></div></body>");
     let res = eval_str(

@@ -132,7 +132,7 @@ pub(super) fn measure_grid_child(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn layout_grid_child(
+fn layout_grid_child(
     ctx: &mut LayoutSession<'_, '_>,
     parent_ln: &LayoutNode,
     child: &FlexChild,
@@ -141,6 +141,7 @@ pub(super) fn layout_grid_child(
     width: f32,
     height: Option<f32>,
     pos_cb: Rect,
+    area: Option<(&Axis, Option<&Axis>, &Cell)>,
 ) -> LayoutNode {
     let s = &parent_ln.style;
     match child {
@@ -154,6 +155,9 @@ pub(super) fn layout_grid_child(
                             .is_some_and(|t| t.eq_ignore_ascii_case("image")))
             });
             let mut style = ctx.styles[&cid].clone();
+            if let Some((columns, rows, cell)) = area {
+                resolve_subgrid(&mut style, width, columns, rows, cell, s.row_gap);
+            }
             let original = style.height.clone();
             if let Some(h) = height
                 && !is_media_replaced
@@ -499,6 +503,48 @@ impl Axis {
     fn end_offset(&self, origin: f32) -> f32 {
         (self.lines.last().copied().unwrap_or(origin) - self.gap - origin).max(0.)
     }
+
+    fn subgrid_tracks(&self, start: usize, end: usize, before: f32, after: f32) -> Vec<GridTrack> {
+        (start..end).map(|i| {
+            let mut length = self.span(i, i + 1);
+            if i == start { length -= before; }
+            if i + 1 == end { length -= after; }
+            GridTrack::Px(length.max(0.))
+        }).collect()
+    }
+}
+
+// Use only the parent tracks covered by this grid item. The parent's
+// alignment may distribute extra space between tracks, so take the resolved
+// gutters from Axis rather than the specified gap. Keep the original
+// computed style in the document for future layouts at different widths.
+fn resolve_subgrid(
+    style: &mut ComputedStyle, width: f32, columns: &Axis,
+    rows: Option<&Axis>, cell: &Cell, row_gap: f32,
+) {
+    let share_x = matches!(style.grid_template_columns.as_slice(), [GridTrack::Subgrid]);
+    let share_y = matches!(style.grid_template_rows.as_slice(), [GridTrack::Subgrid]);
+    if !share_x && !share_y { return; }
+    let (pad, border, margin) = resolve_edges(style, width);
+    if share_x {
+        style.grid_template_columns = columns.subgrid_tracks(
+            cell.c0, cell.c1, pad.left + border.left + margin.left,
+            pad.right + border.right + margin.right,
+        );
+        style.column_gap = columns.gap;
+    }
+    if share_y {
+        style.grid_template_rows = if let Some(rows) = rows {
+            rows.subgrid_tracks(
+                cell.r0, cell.r1, pad.top + border.top + margin.top,
+                pad.bottom + border.bottom + margin.bottom,
+            )
+        } else {
+            // Measure the nested content before the parent's auto rows settle.
+            vec![GridTrack::Auto; cell.r1 - cell.r0]
+        };
+        style.row_gap = rows.map_or(row_gap, |axis| axis.gap);
+    }
 }
 
 pub(super) fn layout_grid_children(
@@ -508,6 +554,16 @@ pub(super) fn layout_grid_children(
     height: Option<f32>,
 ) -> f32 {
     let Some(dom_id) = ln.dom_node else { return 0. };
+    // A standalone grid without a corresponding parent grid axis falls back
+    // to an implicit grid, as if its template were none.
+    if matches!(ln.style.grid_template_columns.as_slice(), [GridTrack::Subgrid]) {
+        ln.style.grid_template_columns.clear();
+        ln.style.grid_col_line_names.clear();
+    }
+    if matches!(ln.style.grid_template_rows.as_slice(), [GridTrack::Subgrid]) {
+        ln.style.grid_template_rows.clear();
+        ln.style.grid_row_line_names.clear();
+    }
     let cx = ln.dims.content.x;
     let cy = ln.dims.content.y;
     let cw = ln.dims.content.width;
@@ -535,7 +591,10 @@ pub(super) fn layout_grid_children(
         && ln.style.grid_auto_columns.is_empty()
         && items.iter().all(|child| match child {
             FlexChild::Node(id) => {
-                ctx.styles[id].grid_column.is_auto() && ctx.styles[id].grid_row.is_auto()
+                let child = &ctx.styles[id];
+                child.grid_column.is_auto() && child.grid_row.is_auto()
+                    && !matches!(child.grid_template_columns.as_slice(), [GridTrack::Subgrid])
+                    && !matches!(child.grid_template_rows.as_slice(), [GridTrack::Subgrid])
             }
             FlexChild::Pseudo { .. } => child
                 .generated(ctx.styles, &ln.style)
@@ -575,6 +634,7 @@ pub(super) fn layout_grid_children(
                     widths[i],
                     None,
                     pos_cb,
+                    None,
                 );
                 h = h.max(child.dims.margin_box().height);
                 row.push(child);
@@ -642,7 +702,7 @@ fn align_child(
         || is_pct(&child.style.max_height);
     if had_indefinite_cb && pct_height && available > 0.01 {
         if let Some(cid) = child.dom_node {
-            let mut relaid = LayoutNode::new(Some(cid), ctx.styles[&cid].clone());
+            let mut relaid = LayoutNode::new(Some(cid), child.style.clone());
             let cb = Rect {
                 height: available,
                 ..pos_cb
@@ -659,6 +719,7 @@ fn align_child(
                 width,
                 Some(available),
                 pos_cb,
+                None,
             );
         }
     }
@@ -697,7 +758,7 @@ fn align_child(
             && ctx.flex_pass < 3
             && let Some(cid) = child.dom_node
         {
-            let mut style = ctx.styles[&cid].clone();
+            let mut style = child.style.clone();
             let original = style.height.clone();
             let stretched = if style.box_sizing == BoxSizing::BorderBox {
                 new_content_h + child.dims.padding.vertical() + child.dims.border.vertical()

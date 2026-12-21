@@ -368,6 +368,7 @@ pub(super) fn rows(
             width,
             h,
             pos_cb,
+            Some((&columns, h.map(|_| &initial), p)),
         );
         boxes.push(child);
         indefinite.push(h.is_none());
@@ -392,6 +393,21 @@ pub(super) fn rows(
     let rows = Axis::new(cy, &sizes, gap, height.or(Some(intrinsic)), s.align_content);
     ln.grid_extent = [columns.end_offset(ln.dims.content.x), rows.end_offset(cy)];
     for ((p, mut child), was_indef) in cells.iter().zip(boxes).zip(indefinite) {
+        // Intrinsic rows and distributed row gutters are only known now.
+        // Limit nested remeasurement just like percentage and stretch passes.
+        if ctx.flex_pass < 3
+            && let Some(id) = child.dom_node
+            && matches!(ctx.styles[&id].grid_template_rows.as_slice(), [GridTrack::Subgrid])
+            && (was_indef || rows.gap != initial.gap
+                || (p.r0..p.r1).any(|i| rows.span(i,i+1) != initial.span(i,i+1)))
+        {
+            ctx.flex_pass += 1;
+            child = super::layout_grid_child(
+                ctx, ln, &items[p.item], columns.lines[p.c0], cy, columns.span(p.c0, p.c1),
+                Some(rows.span(p.r0, p.r1)), pos_cb, Some((&columns, Some(&rows), p)),
+            );
+            ctx.flex_pass -= 1;
+        }
         align_child(
             ctx,
             ln,

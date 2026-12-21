@@ -320,6 +320,8 @@ pub enum ListStyleType {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum GridTrack {
+    /// The axis shares the tracks spanned by this item in its parent grid.
+    Subgrid,
     MinMax(Box<(GridTrack, GridTrack)>),
     Math(LengthVal),
     Px(f32),
@@ -340,6 +342,7 @@ impl GridTrack {
             format!("{v}")
         };
         match self {
+            Self::Subgrid => "subgrid".to_owned(),
             Self::Auto => "auto".to_owned(),
             Self::MinContent => "min-content".to_owned(),
             Self::MaxContent => "max-content".to_owned(),
@@ -6160,6 +6163,17 @@ fn parse_grid_tracks_with_names(
     val: &str,
     ctx: UnitContext,
 ) -> (Vec<GridTrack>, Vec<Vec<String>>, Option<f32>) {
+    if val.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("subgrid")) {
+        let mut names = Vec::new();
+        for token in tokenize_grid_track_list(&val[7..]).into_iter().take(1025) {
+            let Some(list) = token.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+                return (Vec::new(), Vec::new(), None);
+            };
+            names.push(list.split_ascii_whitespace().take(64)
+                .map(crate::values::unescape_css_ident).filter(|s| s.len() <= 256).collect());
+        }
+        return (vec![GridTrack::Subgrid], names, None);
+    }
     parse_grid_tracks(val, ctx, 0)
 }
 

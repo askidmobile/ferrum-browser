@@ -308,6 +308,16 @@ fn length(v: &LengthVal) -> String {
     }
 }
 fn format_grid_tracks(tracks: &[GridTrack], names: &[Vec<String>], empty: &str) -> String {
+    if matches!(tracks, [GridTrack::Subgrid]) {
+        let mut out = String::from("subgrid");
+        for names in names {
+            out.push_str(" [");
+            out.push_str(&names.iter().map(|s| ferrum_css::values::serialize_css_ident(s))
+                .collect::<Vec<_>>().join(" "));
+            out.push(']');
+        }
+        return out;
+    }
     if tracks.is_empty() {
         return empty.to_owned();
     }
