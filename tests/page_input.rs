@@ -249,6 +249,102 @@ fn parsed_template_scripts_start_on_connection_and_keep_csp_and_clone_state() {
 
 
 #[test]
+fn text_clipboard_is_scoped_to_the_authorized_shortcut_and_keeps_native_defaults() {
+    use ferrum_net::HttpClient;
+    use ferrum_platform::ipc::{Peer, Service, Wire};
+    use std::sync::{Arc, Mutex};
+
+    let (base, server) = common::server(1, |_| common::response(
+        "200 OK", "Content-Type: text/html; charset=utf-8\r\n",
+        "<!doctype html><input id=field value=original><iframe id=child src=about:blank></iframe>",
+    ));
+    let mut page = Page::open(&base);
+    server.join().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    // Both native editing and the page contact this test peer only.
+    let mut client = HttpClient::for_renderer(Peer::new(move |kind, bytes| {
+        assert!(matches!(kind, Service::Clipboard));
+        let (document, text) = <(u64, Option<String>)>::decode(&bytes)?;
+        assert_eq!(document, 71);
+        let answer = match text.as_deref() {
+            Some("denied") => None,
+            Some(_) => Some(String::new()),
+            None => Some("проверка".to_owned()),
+        };
+        recorded.lock().unwrap().push(text);
+        answer.encode()
+    }));
+    client.renderer.as_mut().unwrap().document = 71;
+    let tab = page.app.cur_tab_mut();
+    tab.http.renderer = client.renderer.clone();
+    tab.js.as_mut().unwrap().http_client.renderer = client.renderer;
+    assert_eq!(page.eval(r#"
+        var field=document.getElementById("field"), custom=false, text="copied", result=[];
+        field.focus();
+        field.setSelectionRange(0,8);
+        function record(tag,p) { p.then(v=>result.push(tag+"="+v), e=>result.push(tag+"="+e.name)); }
+        var cb=navigator.clipboard, frame=document.getElementById("child").contentWindow;
+        field.addEventListener("nested",()=>record("synthetic",cb.writeText("nested")));
+        field.addEventListener("keydown",e=>{
+            if(custom) e.preventDefault();
+            if(e.key==="v") { record("read",cb.readText()); return; }
+            field.dispatchEvent(new Event("nested"));
+            record("frame",frame.navigator.clipboard.writeText("frame"));
+            record("direction",cb.readText());
+            record("copy",cb.writeText(text));
+            record("again",cb.writeText("again"));
+        });
+        record("outside",cb.writeText("outside"));
+        [typeof MediaRecorder,!!document.pictureInPictureEnabled,typeof cb.write,typeof cb.read].join()
+    "#), "undefined,false,undefined,undefined");
+    let ctrl = Modifiers { ctrl: true, ..Default::default() };
+    page.key(Key::Char('c'), 67, ctrl, None);
+    page.key(Key::Char('v'), 86, ctrl, None);
+    assert_eq!(page.eval("field.value"), "проверка");
+    assert_eq!(page.eval("result.every(s=>s.endsWith('=NotAllowedError')) && result.length"), "7");
+    page.eval("result=[];custom=true");
+    page.key(Key::Char('c'), 67, ctrl, None);
+    page.key(Key::Char('v'), 86, ctrl, None);
+    assert_eq!(page.eval("result.sort().join()"),
+        "again=NotAllowedError,copy=undefined,direction=NotAllowedError,frame=NotAllowedError,read=проверка,synthetic=NotAllowedError");
+    page.eval("text='denied';result=[]");
+    page.key(Key::Char('x'), 88, ctrl, None);
+    assert_eq!(page.eval("result.includes('copy=NotAllowedError')"), "true");
+    assert_eq!(*requests.lock().unwrap(), [
+        Some("original".to_string()), None, Some("copied".to_string()), None, Some("denied".to_string()),
+    ]);
+}
+
+#[test]
+fn clipboard_shortcut_obeys_document_permissions_policy() {
+    let (base, server) = common::server(1, |_| common::response(
+        "200 OK",
+        "Content-Type: text/html\r\nPermissions-Policy: clipboard-read=(), clipboard-write=()\r\n",
+        "<!doctype html><input id=field>",
+    ));
+    let mut page = Page::open(&base);
+    server.join().unwrap();
+    let peer = ferrum_platform::ipc::Peer::new(|_, _| panic!("Policy denied clipboard IPC"));
+    let tab = page.app.cur_tab_mut();
+    tab.http.renderer = ferrum_net::HttpClient::for_renderer(peer).renderer;
+    tab.js.as_mut().unwrap().http_client.renderer = tab.http.renderer.clone();
+    page.eval(r#"
+        var errors = [], field = document.getElementById('field');
+        field.focus();
+        field.onkeydown = e => {
+            e.preventDefault();
+            const op = e.key === 'v' ? navigator.clipboard.readText() : navigator.clipboard.writeText('text');
+            op.catch(err => errors.push(err.name));
+        };
+    "#);
+    let ctrl = Modifiers { ctrl: true, ..Default::default() };
+    page.key(Key::Char('c'), 67, ctrl, None);
+    page.key(Key::Char('v'), 86, ctrl, None);
+    assert_eq!(page.eval("errors.join()"), "NotAllowedError,NotAllowedError");
+}
+
+#[test]
 fn keyboard_defaults_are_cancellable_and_spaces_do_not_scroll() {
     let mut p = Page::new(
         r#"<!doctype html><form action="https://example.test/search"><textarea role="combobox" id="q" name="q" autofocus></textarea></form>

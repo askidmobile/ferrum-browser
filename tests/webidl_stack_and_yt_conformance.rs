@@ -409,8 +409,7 @@ fn navigator_prototype_webidl_getters_empty_own_keys_and_plugin_mimetype_arrays(
             'globalPrivacyControl', 'userAgentData', 'plugins', 'mimeTypes',
             'mediaCapabilities', 'mediaSession', 'permissions', 'clipboard',
             'storage', 'storageBuckets', 'connection', 'locks', 'keyboard',
-            'bluetooth', 'credentials', 'geolocation', 'usb', 'xr', 'wakeLock',
-            'userActivation'
+            'credentials', 'wakeLock', 'userActivation'
         ];
         const badGetters = [];
         for (const prop of requiredGetters) {
@@ -425,7 +424,7 @@ fn navigator_prototype_webidl_getters_empty_own_keys_and_plugin_mimetype_arrays(
         }
 
         const requiredMethods = [
-            'sendBeacon', 'vibrate', 'javaEnabled', 'canShare', 'share', 'getGamepads', 'getBattery'
+            'sendBeacon', 'vibrate', 'javaEnabled', 'canShare', 'share', 'getBattery'
         ];
         const badMethods = [];
         for (const m of requiredMethods) {
@@ -940,6 +939,49 @@ fn mse_source_buffer_auto_evicts_played_gops_before_quota_exceeded_error() {
 }
 
 #[test]
+fn navigator_omits_unimplemented_devices_and_rejects_their_permission_queries() {
+    for url in ["https://nav.test/", "http://nav.test/", "file:///C:/nav.html"] {
+        let mut rt = js_rt(
+            url,
+            "<!doctype html><body><iframe id='child' src='about:blank'></iframe></body>",
+        );
+        let exposed = eval(
+            &mut rt,
+            r#"
+            const child = document.getElementById('child').contentWindow;
+            const devices = ['geolocation','getGamepads','bluetooth','usb','xr','serial','gpu'];
+            const leaked = devices.filter(p =>
+                p in navigator || p in Navigator.prototype ||
+                p in child.navigator || p in child.Navigator.prototype
+            );
+            const names = [
+                'geolocation', 'gamepad', 'bluetooth', 'usb', 'serial',
+                'xr', 'xr-spatial-tracking', 'gpu', 'webgpu'
+            ];
+            const queries = names.map(name => navigator.permissions.query({name}).then(
+                () => name + ':resolved', e => e instanceof TypeError ? '' : name + ':wrong error'
+            ));
+            const sentinel = {};
+            let reads = 0;
+            queries.push(navigator.permissions.query({
+                get name() { reads++; throw sentinel; }
+            }).then(() => 'getter:resolved', e => e === sentinel && reads === 1 ? '' : 'getter:error'));
+            window.results = null;
+            Promise.all(queries).then(values => { window.results = values.filter(Boolean).join(','); });
+            leaked.join(',')
+            "#,
+        );
+        assert_eq!(exposed, "", "unexpected device exposure at {url}");
+        wait_js(&mut rt, "window.results !== null");
+        assert_eq!(
+            eval(&mut rt, "window.results"),
+            "",
+            "permission for an unavailable device at {url}"
+        );
+    }
+}
+
+#[test]
 fn navigator_secure_context_and_worker_exposure_isolation_and_dataclone_error() {
     // 1. Insecure HTTP context (`http://insecure.nav.test/`): ALL `[SecureContext]` members must
     // be absent from `Navigator.prototype`, while standard non-secure Window members remain present.
@@ -948,8 +990,8 @@ fn navigator_secure_context_and_worker_exposure_isolation_and_dataclone_error() 
         &mut http_rt,
         r#"
         const secureOnly = [
-            'deviceMemory', 'locks', 'usb', 'keyboard', 'bluetooth', 'credentials',
-            'clipboard', 'xr', 'wakeLock', 'share', 'canShare', 'getBattery',
+            'deviceMemory', 'locks', 'keyboard', 'credentials',
+            'clipboard', 'wakeLock', 'share', 'canShare', 'getBattery',
             'storage', 'storageBuckets', 'userAgentData'
         ];
         const leakedOnHttp = secureOnly.filter(
@@ -957,7 +999,7 @@ fn navigator_secure_context_and_worker_exposure_isolation_and_dataclone_error() 
         );
         const nonSecureWindow = [
             'userAgent', 'languages', 'hardwareConcurrency', 'pdfViewerEnabled',
-            'plugins', 'mimeTypes', 'geolocation', 'vibrate', 'getGamepads',
+            'plugins', 'mimeTypes', 'vibrate',
             'sendBeacon', 'javaEnabled', 'permissions', 'mediaCapabilities',
             'mediaSession', 'userActivation', 'connection'
         ];
@@ -1014,12 +1056,8 @@ fn navigator_secure_context_and_worker_exposure_isolation_and_dataclone_error() 
             navigator.connection,
             navigator.locks,
             navigator.keyboard,
-            navigator.bluetooth,
             navigator.credentials,
             navigator.clipboard,
-            navigator.geolocation,
-            navigator.usb,
-            navigator.xr,
             navigator.wakeLock,
             navigator.storage,
             navigator.storageBuckets,
@@ -1040,36 +1078,39 @@ fn navigator_secure_context_and_worker_exposure_isolation_and_dataclone_error() 
 
         window.__workerExposure = '';
         const wUrl = URL.createObjectURL(new Blob([`
-            const windowOnly = [
+            const unavailable = [
                 'geolocation', 'vibrate', 'getGamepads', 'sendBeacon', 'javaEnabled',
                 'plugins', 'mimeTypes', 'userActivation', 'mediaSession', 'keyboard',
                 'bluetooth', 'credentials', 'clipboard', 'xr', 'wakeLock',
-                'share', 'canShare', 'getBattery'
+                'share', 'canShare', 'getBattery', 'usb', 'serial', 'gpu'
             ];
-            const leaked = windowOnly.filter(
+            const leaked = unavailable.filter(
                 p => (p in self.navigator) || (p in WorkerNavigator.prototype)
             );
             const workerAllowed = [
                 'userAgent', 'languages', 'hardwareConcurrency', 'deviceMemory',
-                'locks', 'usb', 'storage', 'storageBuckets', 'permissions',
+                'locks', 'storage', 'storageBuckets', 'permissions',
                 'mediaCapabilities', 'connection', 'userAgentData'
             ];
             const missing = workerAllowed.filter(p => !(p in WorkerNavigator.prototype));
             let cloneErr = '';
             try { structuredClone(self.navigator); } catch (e) { cloneErr = e.name; }
-            postMessage([leaked.join(','), missing.join(','), cloneErr].join('|'));
+            navigator.permissions.query({name:'usb'}).then(
+                () => postMessage('unexpected USB permission'),
+                err => postMessage([leaked.join(','), missing.join(','), cloneErr, err.name].join('|'))
+            );
         `], { type: 'text/javascript' }));
         const w = new Worker(wUrl);
         w.onmessage = e => { window.__workerExposure = e.data; };
         "#,
     );
-    assert_eq!(eval(&mut https_rt, "window.__cloneCheck"), "23/23");
+    assert_eq!(eval(&mut https_rt, "window.__cloneCheck"), "19/19");
     wait_js(
         &mut https_rt,
         "window.__crossStorage !== '' && window.__workerExposure !== ''",
     );
     assert_eq!(eval(&mut https_rt, "window.__crossStorage"), "true|true|true");
-    assert_eq!(eval(&mut https_rt, "window.__workerExposure"), "||DataCloneError");
+    assert_eq!(eval(&mut https_rt, "window.__workerExposure"), "||DataCloneError|TypeError");
 }
 
 #[test]

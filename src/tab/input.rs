@@ -249,6 +249,15 @@ impl Tab {
             .focused
             .or_else(|| js.doc.body())
             .unwrap_or_else(|| js.doc.root());
+        let clipboard_feature = match key {
+            Key::Char('v') => Some("clipboard-read"),
+            Key::Char('c' | 'x') => Some("clipboard-write"),
+            _ => None,
+        };
+        let allow_clipboard = kind == "keydown" && mods.ctrl && !mods.alt && !repeat
+            && self.frames.context.is_none() && self.popup_sandbox.is_none()
+            && !js.doc.get_attribute(target, "type").is_some_and(|s| s.eq_ignore_ascii_case("password"))
+            && clipboard_feature.is_some_and(|f| self.permissions_policy.allows_self(f, &self.url.web_origin()));
         let cancelled = self.frames.with_children(js, |js| {
             dispatch_dom_event(
                 js,
@@ -261,6 +270,7 @@ impl Tab {
                     ctrl_key: mods.ctrl,
                     shift_key: mods.shift,
                     alt_key: mods.alt,
+                    allow_clipboard,
                     repeat,
                     bubbles: true,
                     cancelable: true,
