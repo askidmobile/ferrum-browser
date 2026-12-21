@@ -72,6 +72,7 @@ pub(super) fn compile(ast: &FunctionAst) -> Build<Program> {
     ) {
         b.push(Op::ReturnUndefined)?;
     }
+    let charge = CacheCharge::reserve(ast, &b.ops, &b.constants)?;
     CACHED_OPS
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
             let next = n + b.ops.len();
@@ -79,6 +80,7 @@ pub(super) fn compile(ast: &FunctionAst) -> Build<Program> {
         })
         .map_err(|_| Reject::Capacity)?;
     Ok(Program {
+        _charge: charge,
         ops: b.ops.into_boxed_slice(),
         params: ast.params.len(),
         locals: b.slots,
@@ -406,8 +408,7 @@ impl<'a> Builder<'a> {
                 }
                 self.push(Op::Step)?;
                 self.expr(l, depth)?;
-                self.expr(r, depth)?;
-                Op::Binary(*op)
+                return self.binary_rhs(*op, r, depth);
             }
             JsExpr::Ternary(cond, yes, no) => {
                 self.push(Op::Step)?;
@@ -476,6 +477,24 @@ impl<'a> Builder<'a> {
             _ => return Err(Reject::Expression),
         };
         self.push(op)
+    }
+
+    // Only fuse a known right operand of this exact expression. Peeking
+    // at the previous emitted op would be incorrect at a branch join.
+    fn binary_rhs(&mut self, op: JsBinOp, rhs: &'a JsExpr, depth: usize) -> Build {
+        if depth >= MAX_DEPTH {
+            return Err(Reject::Limit);
+        }
+        if let JsExpr::Ident(name) = rhs
+            && let Some(slot) = self.local(name)
+        {
+            return self.push(Op::BinaryLocal(op, slot, name.pos));
+        }
+        if let JsExpr::Number(n) = rhs {
+            return self.push(Op::BinaryNumber(op, *n));
+        }
+        self.expr(rhs, depth)?;
+        self.push(Op::Binary(op))
     }
 
     fn assignment(
@@ -661,8 +680,7 @@ impl<'a> Builder<'a> {
             self.ops[branch] = Op::Logical(*op, self.ops.len());
             Ok(())
         } else {
-            self.expr(r, depth + 1)?;
-            self.push(Op::Binary(*op))
+            self.binary_rhs(*op, r, depth + 1)
         }
     }
 }

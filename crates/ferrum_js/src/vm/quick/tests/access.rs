@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn cache_accounts_for_boxed_fields_and_shared_cell_tables() {
+    let mut rt = runtime();
+    rt.eval_script("function subject(o){let x=o.x;return [()=>x,()=>++x]}")
+        .unwrap();
+    let ast = definition(&mut rt);
+    let program = compiler::compile(&ast).unwrap();
+    let bytes = program
+        .ops
+        .iter()
+        .map(CacheCharge::payload_bytes)
+        .sum::<usize>();
+    assert_eq!(
+        bytes,
+        std::mem::size_of::<Field>()
+            + std::mem::size_of::<Returned>()
+            + 2 * std::mem::size_of::<Arc<FunctionAst>>()
+            + std::mem::size_of::<(JsString, u8)>()
+    );
+}
+
+#[test]
 fn fields_and_captures_observe_current_values_and_descriptors() {
     for (src, call, expected) in [
         (

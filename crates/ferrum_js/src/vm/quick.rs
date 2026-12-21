@@ -11,9 +11,10 @@ use std::sync::{
 mod access;
 mod compiler;
 use access::{Field, Outer, Returned};
+pub(super) mod pool;
 pub(super) mod profile;
 use compiler::{compile, eligible};
-use profile::{FallbackReason as Reject, Tracker};
+use profile::FallbackReason as Reject;
 
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,54 @@ const QUEUE: usize = 256;
 // Bound live instruction arrays across the renderer and its workers.
 const MAX_CACHED_OPS: usize = 128 * 1024;
 static CACHED_OPS: AtomicUsize = AtomicUsize::new(0);
+// Bound the instruction arrays, local metadata and an allowance for
+// identifiers and diagnostic labels copied from each source span.
+const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
+static CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug)]
+struct CacheCharge(usize);
+
+impl CacheCharge {
+    // Opcode storage includes only the pointers to these payloads. The
+    // underlying function ASTs are already owned by the source program.
+    fn payload_bytes(op: &Op) -> usize {
+        match op {
+            Op::SaveMember(..)
+            | Op::ReadMember(..)
+            | Op::UpdateMember(..)
+            | Op::Method(..)
+            | Op::Member(..) => std::mem::size_of::<Field>(),
+            Op::Closure(plan) => plan.storage_bytes(),
+            _ => 0,
+        }
+    }
+
+    fn reserve(
+        ast: &FunctionAst,
+        ops: &[Op],
+        constants: &[(u8, JsString)],
+    ) -> Result<Self, Reject> {
+        let source = ast.source.as_ref().ok_or(Reject::Limit)?;
+        let bytes = std::mem::size_of::<Program>()
+            + std::mem::size_of_val(ops)
+            + ops.iter().map(Self::payload_bytes).sum::<usize>()
+            + std::mem::size_of_val(constants)
+            + 2 * (source.end.saturating_sub(source.start) as usize);
+        CACHE_BYTES
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(bytes).filter(|sum| *sum <= MAX_CACHE_BYTES)
+            })
+            .map_err(|_| Reject::Capacity)?;
+        Ok(Self(bytes))
+    }
+}
+
+impl Drop for CacheCharge {
+    fn drop(&mut self) {
+        CACHE_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct Site {
@@ -76,34 +125,30 @@ impl Site {
     }
 
     #[inline]
-    pub(super) fn get<'a>(
+    pub(super) fn ready(&self) -> Option<&Program> {
+        self.code.get().map(Box::as_ref)
+    }
+
+    #[inline]
+    pub(super) fn request<'a>(
         ast: &'a Arc<FunctionAst>,
-        tracker: Option<&Tracker>,
+        rt: &JsRuntime,
         probe: &mut Option<Probe<'a>>,
-    ) -> Option<&'a Program> {
-        let site = &ast.quick;
-        if let Some(code) = site.code.get() {
-            return Some(code);
-        }
-        let calls = site.calls.load(Ordering::Acquire);
+    ) {
+        let calls = ast.quick.calls.load(Ordering::Acquire);
         if calls < WARMUP
             || (calls < RETRY
                 && matches!(
-                    site.reason(),
+                    ast.quick.reason(),
                     Reject::QueueFull | Reject::Capacity | Reject::Unavailable
                 ))
         {
-            Self::warmup(ast, tracker, probe);
+            Self::warmup(ast, rt, probe);
         }
-        None
     }
 
     #[inline(never)]
-    fn warmup<'a>(
-        ast: &'a Arc<FunctionAst>,
-        tracker: Option<&Tracker>,
-        probe: &mut Option<Probe<'a>>,
-    ) {
+    fn warmup<'a>(ast: &'a Arc<FunctionAst>, rt: &JsRuntime, probe: &mut Option<Probe<'a>>) {
         let site = &ast.quick;
         let limit = match site.reason() {
             Reject::Cold => WARMUP,
@@ -116,7 +161,7 @@ impl Site {
                 (n < limit).then(|| n + 1)
             });
         if count == Ok(limit - 1) {
-            schedule(ast, tracker);
+            schedule(ast, rt);
         } else if count == Ok(1) && limit == WARMUP && ast.body.len() > 1 && eligible(ast).is_ok() {
             // One sample for a repeated, non-trivial candidate. Avoid a
             // clock read on every call just for deciding when to compile.
@@ -151,11 +196,32 @@ type Reporter = Arc<std::sync::Mutex<profile::CompileProfile>>;
 
 struct Job {
     ast: Weak<FunctionAst>,
+    ticket: pool::Ticket,
     report: Option<(Reporter, Instant)>,
 }
 
 impl Job {
-    fn run(self) {
+    fn cancel(&self, site: &Site) {
+        // Compilations for the same immutable definition never overlap.
+        // A later runtime reusing it may warm the site from scratch.
+        site.reason.store(Reject::Cold as u8, Ordering::Relaxed);
+        site.calls.store(0, Ordering::Release);
+        if let Some((report, _)) = &self.report {
+            let mut p = report.lock().unwrap_or_else(|e| e.into_inner());
+            p.cancelled = p.cancelled.saturating_add(1);
+        }
+    }
+
+    fn run(self, worker: usize, batch: usize) {
+        self.run_with(worker, batch, compile);
+    }
+
+    fn run_with(
+        self,
+        worker: usize,
+        batch: usize,
+        lower: impl FnOnce(&FunctionAst) -> Result<Program, Reject>,
+    ) {
         let Some(ast) = self.ast.upgrade() else {
             if let Some((report, _)) = self.report {
                 let mut state = report.lock().unwrap_or_else(|e| e.into_inner());
@@ -163,8 +229,21 @@ impl Job {
             }
             return;
         };
+        if self.ticket.cancelled() {
+            self.cancel(&ast.quick);
+            return;
+        }
         let started = self.report.as_ref().map(|_| Instant::now());
-        let rejection = match compile(&ast) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lower(&ast)))
+            .unwrap_or(Err(Reject::Unavailable));
+        // A navigation during lowering discards the unpublished program.
+        // Dropping it returns its cache reservation.
+        if self.ticket.cancelled() {
+            drop(result);
+            self.cancel(&ast.quick);
+            return;
+        }
+        let rejection = match result {
             Ok(program) => {
                 let _ = ast.quick.code.set(Box::new(program));
                 None
@@ -180,6 +259,11 @@ impl Job {
             let elapsed = profile::ns(start.elapsed());
             let mut p = report.lock().unwrap_or_else(|e| e.into_inner());
             p.compile_ns = p.compile_ns.saturating_add(elapsed);
+            p.workers_seen |= 1u8 << worker;
+            if batch > 1 {
+                p.batched = p.batched.saturating_add(1);
+            }
+            p.largest_batch = p.largest_batch.max(batch);
             p.queue_wait_ns = p
                 .queue_wait_ns
                 .saturating_add(profile::ns(start.saturating_duration_since(submitted)));
@@ -193,7 +277,8 @@ impl Job {
 }
 
 #[cold]
-fn schedule(ast: &Arc<FunctionAst>, tracker: Option<&Tracker>) {
+fn schedule(ast: &Arc<FunctionAst>, rt: &JsRuntime) {
+    let tracker = rt.perf.functions.as_deref();
     let reject = |reason| {
         ast.quick.declined(reason);
         if let Some(t) = tracker {
@@ -207,52 +292,35 @@ fn schedule(ast: &Arc<FunctionAst>, tracker: Option<&Tracker>) {
         reject(reason);
         return;
     }
-    // At most one compiler per process, including pages with many workers.
-    static SENDER: std::sync::Mutex<Option<mpsc::SyncSender<Job>>> = std::sync::Mutex::new(None);
-    let Ok(mut sender) = SENDER.try_lock() else {
-        reject(Reject::QueueFull);
-        return;
-    };
-    if sender.is_none() {
-        let (tx, rx) = mpsc::sync_channel::<Job>(QUEUE);
-        *sender = std::thread::Builder::new()
-            .name("ferrum-js-compile".into())
-            .spawn(move || {
-                for job in rx {
-                    job.run();
-                }
-            })
-            .ok()
-            .map(|_| tx);
-    }
-    let Some(tx) = sender.as_ref() else {
-        reject(Reject::Unavailable);
-        return;
-    };
     let report = tracker.map(|t| (t.compiler.clone(), Instant::now()));
     ast.quick
         .reason
         .store(Reject::Pending as u8, Ordering::Relaxed);
-    match tx.try_send(Job {
+    let job = Job {
         ast: Arc::downgrade(ast),
+        ticket: pool::Ticket::current(rt),
         report,
-    }) {
-        Ok(()) => {
+    };
+    match pool::submit(job, ast, rt) {
+        Ok(priority) => {
             if let Some(t) = tracker {
                 let mut p = t.compiler.lock().unwrap_or_else(|e| e.into_inner());
                 p.submitted = p.submitted.saturating_add(1);
+                let bucket = match priority {
+                    pool::Priority::Interactive => &mut p.interactive,
+                    pool::Priority::Startup => &mut p.startup,
+                    pool::Priority::Background => &mut p.background,
+                };
+                *bucket = bucket.saturating_add(1);
             }
         }
-        Err(mpsc::TrySendError::Full(_)) => reject(Reject::QueueFull),
-        Err(mpsc::TrySendError::Disconnected(_)) => {
-            *sender = None;
-            reject(Reject::Unavailable);
-        }
+        Err(reason) => reject(reason),
     }
 }
 
 #[derive(Debug)]
 pub(super) struct Program {
+    _charge: CacheCharge,
     ops: Box<[Op]>,
     params: usize,
     locals: usize,
@@ -307,6 +375,8 @@ enum Op {
     TypeOf(u8),
     Unary(JsUnaryOp),
     Binary(JsBinOp),
+    BinaryLocal(JsBinOp, u8, u32),
+    BinaryNumber(JsBinOp, f64),
     Branch(usize),
     Jump(usize),
     IterOpen,
@@ -583,6 +653,17 @@ impl Program {
                         JsUnaryOp::Void => JsVal::Undefined,
                         _ => rt.numeric_unary(*op, &v)?,
                     }
+                }
+                Op::BinaryLocal(op, slot, pos) => {
+                    rt.check_budget()?;
+                    rt.set_frame_pos(*pos);
+                    Self::initialized(rt, *slot, tdz)?;
+                    let right = frame[*slot as usize].clone();
+                    rt.eval_bin_op(*op, frame.pop().unwrap(), right)?
+                }
+                Op::BinaryNumber(op, n) => {
+                    rt.check_budget()?;
+                    rt.eval_bin_op(*op, frame.pop().unwrap(), JsVal::Number(*n))?
                 }
                 Op::Binary(op) => {
                     let r = frame.pop().unwrap();

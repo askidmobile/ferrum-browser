@@ -63,6 +63,15 @@ impl FunctionCost {
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct CompileProfile {
     pub submitted: u64,
+    pub interactive: u64,
+    pub startup: u64,
+    pub background: u64,
+    pub cancelled: u64,
+    /// Completions processed in batches of two or more.
+    pub batched: u64,
+    pub largest_batch: usize,
+    /// One bit per compiler that completed work in this interval.
+    pub workers_seen: u8,
     pub published: u64,
     pub expired: u64,
     pub queue_wait_ns: u64,
