@@ -146,6 +146,55 @@ fn decode_audio_data_rejects_bad_data_detached_and_illegal_inputs() {
 }
 
 #[test]
+fn decode_audio_data_decodes_stereo_flac_and_rejects_bad_frame_crc() {
+    let mut rt = page("https://audio.test/");
+    // One 48 kHz block with two 16-bit constant subframes, -16384 and +8192.
+    assert_eq!(eval(&mut rt, r#"
+        var ac=new AudioContext({sampleRate:48000}), answer, failure;
+        var source=new Uint8Array([
+            102,76,97,67,128,0,0,34,0,16,0,16,0,0,0,0,0,0,11,184,2,240,0,0,0,16,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            255,248,106,24,0,15,168,0,192,0,0,32,0,200,101
+        ]);
+        var broken=source.slice();
+        broken[broken.length-1]^=1;
+        ac.decodeAudioData(source.buffer).then(b=>{
+            answer=[b.sampleRate,b.numberOfChannels,b.length,
+                b.getChannelData(0).every(v=>v===-0.5),b.getChannelData(1).every(v=>v===0.25)].join();
+        },e=>answer=e.name);
+        ac.decodeAudioData(broken.buffer).then(()=>failure="decoded",e=>failure=e.name);
+        [source.length,broken.length].join()
+    "#), "0,0");
+    rt.collect_garbage();
+    wait_decode(&mut rt, "!!answer && !!failure");
+    assert_eq!(eval(&mut rt, "answer"), "48000,2,16,true,true");
+    assert_eq!(eval(&mut rt, "failure"), "EncodingError");
+}
+
+#[test]
+#[ignore = "WPT webcodecs/sfx.flac"]
+fn decode_audio_data_preserves_samples_across_wpt_flac_blocks() {
+    use ferrum_js::{JsVal, value::ObjectKind};
+    let base = std::path::PathBuf::from(std::env::var_os("FERRUM_WPT_MEDIA").unwrap());
+    let data = std::fs::read(base.join("sfx.flac")).unwrap();
+    let mut rt = page("https://audio.test/");
+    let id = rt.alloc_obj(None, ObjectKind::ArrayBuffer(data.into()));
+    rt.set_global("src", JsVal::Object(id));
+    eval(&mut rt, r#"
+        var ac=new AudioContext({sampleRate:48000}), answer;
+        ac.decodeAudioData(src).then(b=>{
+            const pcm=b.getChannelData(0);
+            const pos=[0,1,123,4607,4608,5123,9215,9216,10239];
+            answer=[b.sampleRate,b.numberOfChannels,b.length,pos.map(i=>pcm[i]*32768).join()].join();
+        },e=>answer=e.name);
+    "#);
+    wait_decode(&mut rt, "!!answer");
+    // Reference samples on both sides of each 4608-sample block boundary.
+    assert_eq!(eval(&mut rt, "answer"),
+        "48000,1,10240,0,2057,32509,13951,15786,32509,26509,27666,20887");
+}
+
+#[test]
 #[ignore = "Requires WPT movie_5.mp4/movie_5.webm/sound_5.mp3 and Windows audio decoders"]
 fn decode_audio_data_uses_real_compressed_tracks() {
     use ferrum_js::{JsVal, value::ObjectKind};
