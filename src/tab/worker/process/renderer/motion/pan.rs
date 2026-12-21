@@ -364,7 +364,7 @@ impl Pan {
     }
 
     fn pending(&self, pipe: &Pipe) -> Option<f32> {
-        if !self.preview || !pipe.interrupt.is_yield_requested() {
+        if !self.preview || !pipe.motion_input_pending() {
             return None;
         }
         let state = pipe.lock();
@@ -459,7 +459,7 @@ impl Pan {
             }
             // The owner has taken the input but has not yet retired this
             // scene. Don't publish the old position during that handoff.
-            None if was_previewing && pipe.interrupt.is_yield_requested() => self.offset,
+            None if was_previewing && pipe.motion_input_pending() => self.offset,
             None if was_previewing => return Some(false),
             None => self.accepted,
         };
