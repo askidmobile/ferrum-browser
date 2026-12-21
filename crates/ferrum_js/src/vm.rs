@@ -64,6 +64,7 @@ mod promise;
 pub(crate) mod wasm;
 mod chain;
 mod calls;
+pub(crate) mod quick;
 pub(crate) mod array;
 
 use crate::ast::*;
@@ -573,6 +574,11 @@ fn collect_hoist_plan(ast: &FunctionAst) -> Option<CallHoistPlan> {
         }
     }
     Some(CallHoistPlan {
+        // Compute the collisions once, before throwing away the indexes.
+        disjoint_params: ast.simple_params && ast.params.iter().all(|p| {
+            matches!(&p.pattern, BindingPattern::Ident(name)
+                if !vars.contains_key(name) && !lexicals.contains_key(name))
+        }),
         lexicals: lexicals.keys().copied().map(JsString::from).collect(),
         vars: vars.keys().copied()
             .filter(|name| !lexicals.contains_key(name) && !funcs.contains_key(name))
@@ -586,8 +592,12 @@ fn collect_hoist_plan(ast: &FunctionAst) -> Option<CallHoistPlan> {
 
 /// Maximum retained `JsRuntime::console` entries before oldest messages are pruned.
 pub const MAX_CONSOLE_ENTRIES: usize = 4096;
-/// Maximum dead `heap` / `envs` slots allowed to retain a small pooled `Slots` buffer (`cap <= 8`).
+/// Maximum dead heap slots retaining up to eight properties.
 const RETAINED_FREE_SLOTS: usize = 4096;
+// Keep the same bound on the number of retained bindings while covering
+// helpers with a few parameters followed by a group of local declarations.
+const RETAINED_ENV_SLOTS: usize = RETAINED_FREE_SLOTS / 2;
+const ENV_BUFFER_CAP: usize = 16;
 
 /// Appends a console entry to `console` while keeping it bounded at `MAX_CONSOLE_ENTRIES`.
 pub(crate) fn push_console_vec(console: &mut Vec<ConsoleEntry>, entry: ConsoleEntry) {
@@ -1668,13 +1678,21 @@ impl JsRuntime {
         }
     }
     fn release_env_slot(&mut self, id:usize){
-        let retain_small = self.free_envs.len() < RETAINED_FREE_SLOTS;
+        // Allocation pops the most recently released scope. After a large
+        // sweep, dropping its buffer on every return would cause a fresh
+        // allocation on the very next call. Evict the far end of the
+        // retained window instead, keeping the total bounded.
+        if let Some(i) = self.free_envs.len().checked_sub(RETAINED_ENV_SLOTS) {
+            let oldest = self.free_envs[i];
+            debug_assert!(!self.envs[oldest].live);
+            self.envs[oldest].bindings.reset_for_pool(false, 0);
+        }
         let scope=&mut self.envs[id];
         scope.parent=None;
         scope.resources=None;
         scope.generation=scope.generation.wrapping_add(1);
         scope.live=false;
-        scope.bindings.reset_for_pool(retain_small, 8);
+        scope.bindings.reset_for_pool(true, ENV_BUFFER_CAP);
         self.free_envs.push(id);
         self.allocs_since_gc=self.allocs_since_gc.saturating_sub(1);
     }
@@ -2826,12 +2844,12 @@ impl JsRuntime {
         let mut live_envs = 0usize;
         for (i, &marked) in env_marked[..new_env_len].iter().enumerate() {
             if !marked {
-                let keep_buf = self.free_envs.len() < RETAINED_FREE_SLOTS;
+                let keep_buf = self.free_envs.len() < RETAINED_ENV_SLOTS;
                 let env = &mut self.envs[i];
                 env.live = false;
                 env.resources = None;
                 env.parent = None;
-                env.bindings.reset_for_pool(keep_buf, 8);
+                env.bindings.reset_for_pool(keep_buf, ENV_BUFFER_CAP);
                 self.free_envs.push(i);
             } else {
                 live_envs += 1;
@@ -5076,7 +5094,10 @@ impl JsRuntime {
         }
         if let Some(plan) = ast.hoist_plan.get_or_init(|| collect_hoist_plan(ast)) {
             let bindings = &mut self.envs[env.0].bindings;
-            let was_empty = bindings.is_empty();
+            // An arguments object, home object or new.target can introduce
+            // extra bindings. Only append directly to the known layout.
+            let append_only = bindings.is_empty()
+                || (plan.disjoint_params && bindings.len() == ast.params.len());
             bindings.reserve_small(
                 bindings.len() + plan.lexicals.len() + plan.vars.len() + plan.funcs.len(),
             );
@@ -5089,14 +5110,14 @@ impl JsRuntime {
                     lexical: true,
                     deletable: false,
                 };
-                if was_empty {
+                if append_only {
                     bindings.insert_unique_shaped(name.clone(), entry, 0);
                 } else {
                     bindings.insert(name.clone(), entry);
                 }
             }
             for name in &plan.vars {
-                if was_empty || !bindings.contains_key(name.as_ref()) {
+                if append_only || !bindings.contains_key(name.as_ref()) {
                     bindings.insert_unique_shaped(
                         name.clone(),
                         EnvEntry {
@@ -6371,7 +6392,6 @@ impl JsRuntime {
                 // helpers) avoid environment setup and statement machinery when
                 // they cannot observe or mutate local bindings.
                 enum TinyBody<'a> {
-                    Nothing,
                     Return(&'a JsExpr),
                     Stmt(&'a JsExpr),
                 }
@@ -6387,7 +6407,7 @@ impl JsRuntime {
                     && !source.needs_target
                 {
                     match ast.body.as_slice() {
-                        [] | [JsStmt::Return(None) | JsStmt::Empty] => Some(TinyBody::Nothing),
+                        [] | [JsStmt::Return(None) | JsStmt::Empty] => return Ok(JsVal::Undefined),
                         [JsStmt::Return(Some(expr))]
                             if !(ast.strict && matches!(expr, JsExpr::Call(_))) =>
                         {
@@ -6399,19 +6419,31 @@ impl JsRuntime {
                 } else {
                     None
                 };
+                let derived=ast.constructor==Some(ClassConstructor::Derived);
+                let is_strict = ast.strict;
+                let effective_this = if derived {
+                    let receiver=if let JsVal::Object(o)=this_val {Some(o)}else{None};
+                    JsVal::Object(self.alloc_obj(None,ObjectKind::DerivedThis(Box::new(DerivedThisData{
+                        owner:fn_obj,target:new_target.unwrap(),receiver,instance:None
+                    }))))
+                } else if let Some(lt) = lexical_this {
+                    lt
+                } else if !is_strict && this_val.is_nullish() {
+                    JsVal::Object(self.global_obj)
+                } else if !is_strict && !matches!(this_val, JsVal::Object(_)) {
+                    JsVal::Object(self.box_primitive(this_val))
+                } else {
+                    this_val
+                };
+                if new_target.is_none() && home.is_none()
+                    && !self.envs[closure.0].with_active
+                    && let Some(program) = quick::Site::get(&ast)
+                {
+                    return program.run(self, closure, &effective_this, args);
+                }
                 if let Some(body) = tiny {
                     let expr = match body {
-                        TinyBody::Nothing => return Ok(JsVal::Undefined),
                         TinyBody::Return(expr) | TinyBody::Stmt(expr) => expr,
-                    };
-                    let effective_this = if let Some(lt) = lexical_this {
-                        lt
-                    } else if !ast.strict && this_val.is_nullish() {
-                        JsVal::Object(self.global_obj)
-                    } else if !ast.strict && !matches!(this_val, JsVal::Object(_)) {
-                        JsVal::Object(self.box_primitive(this_val))
-                    } else {
-                        this_val
                     };
                     let result = if ast.params.is_empty() {
                         self.eval_expr(expr, closure, &effective_this)
@@ -6444,27 +6476,10 @@ impl JsRuntime {
                         result
                     };
                     return match body {
-                        TinyBody::Nothing => Ok(JsVal::Undefined),
                         TinyBody::Return(_) => result,
                         TinyBody::Stmt(_) => result.map(|_| JsVal::Undefined),
                     };
                 }
-                let derived=ast.constructor==Some(ClassConstructor::Derived);
-                let is_strict = ast.strict;
-                let effective_this = if derived {
-                    let receiver=if let JsVal::Object(o)=this_val {Some(o)}else{None};
-                    JsVal::Object(self.alloc_obj(None,ObjectKind::DerivedThis(Box::new(DerivedThisData{
-                        owner:fn_obj,target:new_target.unwrap(),receiver,instance:None
-                    }))))
-                } else if let Some(lt) = lexical_this {
-                    lt
-                } else if !is_strict && this_val.is_nullish() {
-                    JsVal::Object(self.global_obj)
-                } else if !is_strict && !matches!(this_val, JsVal::Object(_)) {
-                    JsVal::Object(self.box_primitive(this_val))
-                } else {
-                    this_val
-                };
                 if derived && ast.implicit {
                     // The implicit derived constructor forwards the original
                     // argument list, without calling the array iterator.
@@ -8247,6 +8262,72 @@ impl JsRuntime {
         }
     }
 
+    // Same dispatcher for interpreted and compiled non-spread calls.
+    fn invoke_simple(&mut self, id: ObjId, receiver: JsVal, vals: &[JsVal], call_pos: u32) -> Result<JsVal, JsVal> {
+        debug_assert!(vals.len() <= 8);
+        self.set_frame_pos(call_pos);
+        if let ObjectKind::Function(JsFunction::Native { func, name }) =
+            &self.heap[id.0].kind
+        {
+            let func = *func;
+            let name = *name;
+            // Lowercase native methods/getters cannot be
+            // constructors; invoking them directly avoids
+            // the generic frame bookkeeping while keeping
+            // the call-depth guard for GC and reentrancy.
+            if name
+                .as_bytes()
+                .first()
+                .is_some_and(|b| !b.is_ascii_uppercase())
+            {
+                let saved_realm = self.realms.current;
+                let saved_caller = self.realms.caller;
+                let target_realm = self.heap[id.0].realm;
+                self.realms.caller = saved_realm;
+                if saved_realm != target_realm {
+                    self.switch_realm(target_realm);
+                }
+                self.call_depth += 1;
+                let result = func(self, receiver, vals);
+                self.call_depth -= 1;
+                if self.realms.current != saved_realm {
+                    self.switch_realm(saved_realm);
+                }
+                self.realms.caller = saved_caller;
+                self.reset_canvas_buffers();
+                if self.doc.pending_reactions() {
+                    crate::components::flush(self);
+                }
+                return result;
+            }
+        }
+        if let ObjectKind::Function(JsFunction::User { ast, .. }) =
+            &self.heap[id.0].kind
+            && ast.constructor.is_none()
+            && !ast.is_async
+            && !ast.is_generator
+            && let Some(code) = &ast.fast_num
+        {
+            let mut nums = [0f64; 8];
+            let mut all_num = true;
+            for (i, value) in vals.iter().enumerate() {
+                if let JsVal::Number(n) = value {
+                    nums[i] = *n;
+                } else {
+                    all_num = false;
+                    break;
+                }
+            }
+            if all_num
+                && let Some(value) =
+                    crate::fastnum::eval_numbers(code, &nums[..vals.len()])
+            {
+                return Ok(JsVal::Number(value));
+            }
+        }
+        self.call_function(id, receiver, vals)
+    }
+
     pub fn eval_expr(
         &mut self,
         expr: &JsExpr,
@@ -8407,73 +8488,25 @@ impl JsRuntime {
                         if let JsVal::Object(id) = target
                             && self.is_callable(id)
                         {
-                            let count = args.len();
-                            let mut vals: [JsVal; 8] = std::array::from_fn(|_| JsVal::Undefined);
-                            for (i, a) in args.iter().enumerate() {
-                                let ArrayElem::Single(e) = a else { unreachable!() };
-                                vals[i] = self.eval_expr(e, env, this_val)?;
-                            }
-                            self.set_frame_pos(call_pos);
-                            if let ObjectKind::Function(JsFunction::Native { func, name }) =
-                                &self.heap[id.0].kind
-                            {
-                                let func = *func;
-                                let name = *name;
-                                // Lowercase native methods/getters cannot be
-                                // constructors; invoking them directly avoids
-                                // the generic frame bookkeeping while keeping
-                                // the call-depth guard for GC and reentrancy.
-                                if name
-                                    .as_bytes()
-                                    .first()
-                                    .is_some_and(|b| !b.is_ascii_uppercase())
-                                {
-                                    let saved_realm = self.realms.current;
-                                    let saved_caller = self.realms.caller;
-                                    let target_realm = self.heap[id.0].realm;
-                                    self.realms.caller = saved_realm;
-                                    if saved_realm != target_realm {
-                                        self.switch_realm(target_realm);
+                            // Most callbacks have zero, one or two arguments.
+                            // Only construct and drop the values in this call.
+                            let short: &[JsVal] = match &args[..] {
+                                [] => &[],
+                                [ArrayElem::Single(a)] => &[self.eval_expr(a, env, this_val)?],
+                                [ArrayElem::Single(a), ArrayElem::Single(b)] => &[
+                                    self.eval_expr(a, env, this_val)?,
+                                    self.eval_expr(b, env, this_val)?,
+                                ],
+                                _ => {
+                                    let mut vals = [const { JsVal::Undefined }; 8];
+                                    for (i, a) in args.iter().enumerate() {
+                                        let ArrayElem::Single(e) = a else { unreachable!() };
+                                        vals[i] = self.eval_expr(e, env, this_val)?;
                                     }
-                                    self.call_depth += 1;
-                                    let result = func(self, receiver, &vals[..count]);
-                                    self.call_depth -= 1;
-                                    if self.realms.current != saved_realm {
-                                        self.switch_realm(saved_realm);
-                                    }
-                                    self.realms.caller = saved_caller;
-                                    self.reset_canvas_buffers();
-                                    if self.doc.pending_reactions() {
-                                        crate::components::flush(self);
-                                    }
-                                    return result;
+                                    return self.invoke_simple(id, receiver, &vals[..args.len()], call_pos);
                                 }
-                            }
-                            if let ObjectKind::Function(JsFunction::User { ast, .. }) =
-                                &self.heap[id.0].kind
-                                && ast.constructor.is_none()
-                                && !ast.is_async
-                                && !ast.is_generator
-                                && let Some(code) = &ast.fast_num
-                            {
-                                let mut nums = [0f64; 8];
-                                let mut all_num = true;
-                                for (i, value) in vals[..count].iter().enumerate() {
-                                    if let JsVal::Number(n) = value {
-                                        nums[i] = *n;
-                                    } else {
-                                        all_num = false;
-                                        break;
-                                    }
-                                }
-                                if all_num
-                                    && let Some(value) =
-                                        crate::fastnum::eval_numbers(code, &nums[..count])
-                                {
-                                    return Ok(JsVal::Number(value));
-                                }
-                            }
-                            return self.call_function(id, receiver, &vals[..count]);
+                            };
+                            return self.invoke_simple(id, receiver, short, call_pos);
                         }
                         for a in args {
                             if let ArrayElem::Single(e) = a { self.eval_expr(e, env, this_val)?; }

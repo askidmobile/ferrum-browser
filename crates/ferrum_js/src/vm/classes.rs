@@ -542,6 +542,7 @@ impl JsRuntime {
                 has_declarations: false,
                 simple_params,
                 fast_num: None,
+                quick: Default::default(),
                 hoist_plan: std::sync::OnceLock::new(),
                 coroutine_code: std::sync::OnceLock::new(),
             });
@@ -663,6 +664,7 @@ impl JsRuntime {
                 has_declarations: false,
                 simple_params: true,
                 fast_num: None,
+                quick: Default::default(),
                 hoist_plan: std::sync::OnceLock::new(),
                 coroutine_code: std::sync::OnceLock::new(),
             })

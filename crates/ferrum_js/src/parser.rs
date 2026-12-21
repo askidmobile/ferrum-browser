@@ -226,6 +226,7 @@ pub(crate) fn dynamic_function(
             has_declarations,
             simple_params,
             fast_num,
+            quick: Default::default(),
             hoist_plan: std::sync::OnceLock::new(),
             coroutine_code: std::sync::OnceLock::new(),
         })
@@ -1547,6 +1548,7 @@ impl<'src> Parser<'src> {
             has_declarations,
             simple_params,
             fast_num,
+            quick: Default::default(),
             hoist_plan: std::sync::OnceLock::new(),
             coroutine_code: std::sync::OnceLock::new(),
         })
@@ -1721,6 +1723,7 @@ impl<'src> Parser<'src> {
             has_declarations,
             simple_params,
             fast_num,
+            quick: Default::default(),
             hoist_plan: std::sync::OnceLock::new(),
             coroutine_code: std::sync::OnceLock::new(),
         })))
@@ -2780,6 +2783,7 @@ impl<'src> Parser<'src> {
                     has_declarations,
                     simple_params,
                     fast_num,
+                    quick: Default::default(),
                     hoist_plan: std::sync::OnceLock::new(),
             coroutine_code: std::sync::OnceLock::new(),
                 }));
