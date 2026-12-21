@@ -210,6 +210,41 @@ mod tests {
     }
 
     #[test]
+    fn important_inline_revert_layer_resets_only_the_covered_components() {
+        let doc = parse_html(r#"<body>
+            <div id="partial" style="margin:20px;margin-left:revert-layer!important"></div>
+            <div id="whole" style="margin-left:20px;margin:revert-layer!important"></div>
+            <div id="sheet" style="margin:20px;margin-left:revert-layer!important"></div>
+            <div id="var" style="--m:10px 11px 12px 13px;margin:var(--m);margin-left:revert-layer!important"></div>
+            <div id="rtl" style="margin:20px;margin-inline-start:revert-layer!important;direction:rtl"></div>
+            <div id="font" style="font:20px serif;font-size:revert-layer!important;width:2em"></div>
+            <div id="border" style="border:4px solid red;border-left-color:revert-layer!important"></div>
+        </body>"#);
+        let sheet = parse_stylesheet(r#"
+            div { margin:1px 2px 3px 7px; font-size:12px; border-left-color:blue }
+            #sheet { margin-left:9px !important }
+        "#);
+        let styles = compute_styles(&doc, &[sheet], MediaViewport::default(), &InteractionState::default());
+        let style = |id| &styles[&doc.get_element_by_id(id).unwrap()];
+        for (id, expected) in [
+            ("partial", [20., 20., 20., 7.]),
+            ("whole", [1., 2., 3., 7.]),
+            ("sheet", [20., 20., 20., 9.]),
+            ("var", [10., 11., 12., 7.]),
+            ("rtl", [20., 2., 20., 20.]),
+        ] {
+            let s = style(id);
+            let sides = [&s.margin_top, &s.margin_right, &s.margin_bottom, &s.margin_left];
+            assert_eq!(sides.map(|v| v.resolve_or(300., -1.)), expected, "{id}");
+        }
+        assert_eq!(style("font").font_size, 12.);
+        assert_eq!(style("font").width.resolve_or(300., -1.), 24.);
+        assert_eq!(style("border").border_left_color, crate::CssColor::rgb(0, 0, 255));
+        assert_eq!(style("border").border_top_color, crate::CssColor::rgb(255, 0, 0));
+        assert_eq!(style("border").border_left_width, 4.);
+    }
+
+    #[test]
     fn nested_anonymous_reopened_and_conditional_layers() {
         assert_eq!(
             width(&[

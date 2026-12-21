@@ -2210,28 +2210,30 @@ fn compute_node<'a, 'b>(
     });
     let mut rollback_levels = Vec::new();
     if has_revert {
-        let mut inline_rollbacks = HashSet::new();
+        let mut inline_rollbacks = Vec::new();
         for m in &matched {
             if m.decl.important && m.pseudo_el.is_none()
                 && !m.decl.property.starts_with("--")
                 && style.custom_props.substitute(&m.decl.value).trim().eq_ignore_ascii_case("revert-layer")
             {
                 if m.key.2 == 1 {
-                    inline_rollbacks.insert(m.decl.property.as_str());
+                    // Apply the same property rollback at the end of the
+                    // normal inline level, before important sheet rules.
+                    // Both passes then use their regular snapshots, including
+                    // shorthand components, logical edges and CSSOM subsets.
+                    let mut normal = m.clone();
+                    normal.key.0 = m.normal_layer.0;
+                    normal.key.1 = 0;
+                    normal.key.3 = m.normal_layer.1;
+                    inline_rollbacks.push(normal);
                 } else {
                     rollback_levels.push(m.normal_layer);
                 }
             }
         }
-        // A raw style attribute can contain duplicates. Remove its own
-        // overridden normal values without dropping important sheet rules.
-        if !inline_rollbacks.is_empty() {
-            let all = inline_rollbacks.contains("all");
-            matched.retain(|m| {
-                m.key.2 == 0 || m.decl.important
-                    || (!inline_rollbacks.contains(m.decl.property.as_str())
-                        && (!all || crate::shorthand::excluded_from_all(&m.decl.property)))
-            });
+        if let Some(first) = inline_rollbacks.first() {
+            let end = matched.partition_point(|m| m.key.0 <= first.key.0);
+            matched.splice(end..end, inline_rollbacks);
         }
         rollback_levels.sort_unstable();
         rollback_levels.dedup();
