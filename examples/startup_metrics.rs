@@ -206,6 +206,35 @@ fn percentile(sorted: &[u64], percent: usize) -> String {
 }
 
 impl Report {
+    // Called once for each presentation. A compositor-only frame may
+    // change pixels without advancing any document telemetry counter.
+    fn presented(
+        &mut self,
+        pixels: &[u32],
+        stride: usize,
+        vp: Region,
+        text: Region,
+        marker: Option<Region>,
+        elapsed_us: u64,
+    ) {
+        let sample = Sample {
+            elapsed_us,
+            ..self.last
+        };
+        if self.content.is_none() && has_content(pixels, stride, vp) {
+            self.content = Some(sample);
+        }
+        if self.text.is_none() && text_candidate(pixels, stride, text) {
+            self.text = Some(sample);
+        }
+        if let Some(r) = marker
+            && self.marker.is_none()
+            && has_content(pixels, stride, r)
+        {
+            self.marker = Some(sample);
+        }
+    }
+
     fn observe(&mut self, tab: &ferrum_browser::tab::Tab, elapsed_us: u64) {
         let (js, style, layout, paint, _, _, seq, epoch) = tab.latest_stage_timings();
         let stamp = (tab.nav_generation, epoch);
@@ -380,10 +409,10 @@ fn measure(
             .ok_or("region outside viewport")
     };
     let text = roi(o.text)?;
-    let marker = roi(o.marker)?;
+    let marker = o.marker.map(|r| roi(Some(r))).transpose()?;
     let baseline = app.cur_tab().nav_generation;
     let mut report = Report::default();
-    let mut last_shown = None;
+    let mut document_shown = false;
     let start = Instant::now();
     navigate(app, o.url.clone());
     while start.elapsed() < o.duration {
@@ -397,25 +426,18 @@ fn measure(
             report.observe(tab, elapsed);
             let mut sample = report.last;
             sample.elapsed_us = elapsed;
-            if shown && report.previous[3] > 0 {
-                let stamp = (report.generation, report.previous[3]);
-                if last_shown != Some(stamp) {
-                    last_shown = Some(stamp);
-                    let src = &app.painter.pixels;
-                    let stride = app.painter.width as usize;
-                    if report.content.is_none() && has_content(src, stride, vp) {
-                        report.content = Some(sample)
-                    }
-                    if report.text.is_none() && text_candidate(src, stride, text) {
-                        report.text = Some(sample)
-                    }
-                    if o.marker.is_some()
-                        && report.marker.is_none()
-                        && has_content(src, stride, marker)
-                    {
-                        report.marker = Some(sample)
-                    }
-                }
+            if shown {
+                report.presented(
+                    &app.painter.pixels,
+                    app.painter.width as usize,
+                    vp,
+                    text,
+                    marker,
+                    elapsed,
+                );
+                document_shown |= report.previous[3] > 0 || report.content.is_some();
+            }
+            if shown && document_shown {
                 if tab.max_scroll_y() > 0. {
                     report.scrollable.get_or_insert(sample);
                 }
@@ -434,7 +456,7 @@ fn measure(
     {
         return Err("unexpected page title; sample rejected");
     }
-    if last_shown.is_none() {
+    if !document_shown {
         return Err("no document frame presented");
     }
     report.print(run, vp, start.elapsed().as_micros() as u64);
@@ -485,6 +507,36 @@ mod tests {
         for bad in ["1,2,3", "0,0,0,10", "-1,0,1,1", "0,1,2,3,4"] {
             assert!(Region::parse(bad).is_none());
         }
+    }
+
+    #[test]
+    fn compositor_pixels_advance_without_a_document_paint() {
+        let vp = Region {
+            x: 0,
+            y: 0,
+            w: 80,
+            h: 8,
+        };
+        let marker = Region { x: 40, w: 40, ..vp };
+        let mut report = Report::default();
+        let mut pixels = vec![0xffffff; 80 * 8];
+        report.presented(&pixels, 80, vp, vp, Some(marker), 10);
+        assert!(report.content.is_none() && report.marker.is_none());
+        for y in 0..8 {
+            pixels[y * 80 + 1..y * 80 + 9].fill(0);
+        }
+        report.presented(&pixels, 80, vp, vp, Some(marker), 20);
+        assert!(report.marker.is_none() && report.text.is_none());
+        for y in 0..8 {
+            for x in (42..78).step_by(3) {
+                pixels[y * 80 + x] = 0;
+            }
+        }
+        report.presented(&pixels, 80, vp, vp, Some(marker), 30);
+        assert_eq!(report.content.unwrap().elapsed_us, 20);
+        assert_eq!(report.text.unwrap().elapsed_us, 30);
+        assert_eq!(report.marker.unwrap().elapsed_us, 30);
+        assert_eq!(report.marker.unwrap().stages, [0; 4]);
     }
 
     #[test]
