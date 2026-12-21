@@ -152,19 +152,19 @@ fn decode_audio_data_uses_real_compressed_tracks() {
     let base = std::path::PathBuf::from(std::env::var_os("FERRUM_WPT_MEDIA").unwrap());
     let mut rt = page("https://audio.test/");
     eval(&mut rt, "var ac=new AudioContext({sampleRate:48000}), answer");
-    for file in ["movie_5.mp4", "movie_5.webm", "sound_5.mp3"] {
+    for (file, frames) in [("movie_5.mp4", 247432), ("movie_5.webm", 240216), ("sound_5.mp3", 244506)] {
         let data = std::fs::read(base.join(file)).unwrap();
         let id = rt.alloc_obj(None, ObjectKind::ArrayBuffer(data.into()));
         rt.set_global("src", JsVal::Object(id));
         eval(&mut rt, r#"
             answer=null;
             ac.decodeAudioData(src).then(b=>{
-                answer=[b.sampleRate,b.duration>4 && b.duration<6,
+                answer=[b.sampleRate,b.length,
                     b.getChannelData(0).some(v=>v!==0)].join();
             },e=>answer=e.name);
         "#);
         wait_decode(&mut rt, "answer!==null");
-        assert_eq!(eval(&mut rt, "answer"), "48000,true,true", "{file}");
+        assert_eq!(eval(&mut rt, "answer"), format!("48000,{frames},true"), "{file}");
     }
 }
 
