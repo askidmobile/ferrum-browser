@@ -44,6 +44,7 @@ impl CacheCharge {
             | Op::ReadMember(..)
             | Op::UpdateMember(..)
             | Op::Method(..)
+            | Op::LocalMember(..)
             | Op::Member(..) => std::mem::size_of::<Field>(),
             Op::Closure(plan) => plan.storage_bytes(),
             _ => 0,
@@ -318,8 +319,41 @@ fn schedule(ast: &Arc<FunctionAst>, rt: &JsRuntime) {
     }
 }
 
+// Only for plain calls with simple parameters and no home object. The
+// AST and compiled paths must agree on the leading statement's budget.
+pub(super) fn tiny_body(ast: &FunctionAst) -> bool {
+    if ast.has_declarations
+        || ast
+            .source
+            .as_ref()
+            .is_none_or(|s| s.needs_arguments || s.needs_target)
+    {
+        return false;
+    }
+    match ast.body.as_slice() {
+        [] | [JsStmt::Empty | JsStmt::Return(None) | JsStmt::Expr(_)] => true,
+        [JsStmt::Return(Some(expr))] => !ast.strict || !needs_tail_path(expr),
+        _ => false,
+    }
+}
+
+// Parentheses and the last operand of a comma expression must not hide
+// strict tail calls or cause an extra statement step.
+fn needs_tail_path(mut expr: &JsExpr) -> bool {
+    loop {
+        match expr {
+            JsExpr::Sequence(list) if !list.is_empty() => expr = list.last().unwrap(),
+            JsExpr::Binary(JsBinOp::And | JsBinOp::Or | JsBinOp::Nullish, _, right) => expr = right,
+            JsExpr::OptionalChain(chain) => return matches!(&**chain, JsExpr::Call(_)),
+            JsExpr::Call(_) | JsExpr::Ternary(..) | JsExpr::TaggedTemplate(_) => return true,
+            _ => return false,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Program {
+    pub(super) tiny: bool,
     _charge: CacheCharge,
     ops: Box<[Op]>,
     params: usize,
@@ -371,6 +405,7 @@ enum Op {
     Null,
     Undefined,
     Member(Box<Field>, u32),
+    LocalMember(Box<Field>, u8, u32, u32),
     Index(u32),
     TypeOf(u8),
     Unary(JsUnaryOp),
@@ -638,6 +673,16 @@ impl Program {
                     let obj = frame.pop().unwrap();
                     rt.set_frame_pos(*pos);
                     site.get(rt, &obj)?
+                }
+                Op::LocalMember(site, slot, name_pos, pos) => {
+                    // Same two steps and exception positions as Step, Load,
+                    // Member. No temporary copy of the receiver is needed.
+                    rt.check_budget()?;
+                    rt.check_budget()?;
+                    rt.set_frame_pos(*name_pos);
+                    Self::initialized(rt, *slot, tdz)?;
+                    rt.set_frame_pos(*pos);
+                    site.get(rt, &frame[*slot as usize])?
                 }
                 Op::Index(pos) => {
                     let key = frame.pop().unwrap();

@@ -220,9 +220,14 @@ impl Scene {
             return None;
         }
         if !foreground
-            && !tree.motion_regions_fit(scroll, z, &regions, &part.targets, |id| {
-                part.remap.contains_key(&id)
-            })
+            && !tree.motion_regions_fit_in(
+                Some(&js.doc),
+                scroll,
+                z,
+                &regions,
+                &part.targets,
+                |id| part.remap.contains_key(&id),
+            )
         {
             return None;
         }
@@ -368,10 +373,11 @@ impl Content {
         video: Option<Rect>,
         caret: bool,
         recent: bool,
+        wheel: Option<(Rect, f32, f32)>,
     ) -> Option<Self> {
         let mut tracks = Tracks::new();
         if video.is_none()
-            && let Some(layer) = pan::Pan::capture(tab, frame, caret, recent, &mut tracks)
+            && let Some(layer) = pan::Pan::capture(tab, frame, caret, recent, wheel, &mut tracks)
         {
             return Some(Self::Pan(layer));
         }
@@ -499,7 +505,9 @@ impl MotionPump {
         let recent = renderer
             .last_scroll_input
             .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-        let Some(scene) = Content::capture(&mut renderer.tab, frame, video, view.caret, recent)
+        let wheel = renderer.last_wheel_point.filter(|_| recent);
+        let Some(scene) =
+            Content::capture(&mut renderer.tab, frame, video, view.caret, recent, wheel)
         else {
             return;
         };
@@ -718,6 +726,10 @@ mod tests {
     use super::*;
 
     fn loader_frame() -> (Tab, Frame) {
+        loader_with_header("")
+    }
+
+    fn loader_with_header(extra: &str) -> (Tab, Frame) {
         let mut storage = BrowserStorage::in_memory();
         let url = Url::parse("about:blank").unwrap();
         let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 1516., 850.);
@@ -729,7 +741,8 @@ mod tests {
                         background:black; animation: spin 20s linear infinite }
               @keyframes spin { 0%,20% {transform: rotate(0deg)} to {transform:rotate(360deg)} }
             </style><body><div id=moving></div>"#
-                .to_string(),
+                .to_owned()
+                + extra,
             None,
             None,
             &mut storage,
@@ -753,11 +766,163 @@ mod tests {
     }
 
     #[test]
+    fn a_flow_animation_moves_with_queued_input_below_a_static_header() {
+        let (mut tab, frame) = loader_with_header(
+            "<header style='position:fixed;top:0;left:0;width:100%;height:56px;background:red;z-index:12' onwheel='return false'></header>",
+        );
+        let vp = Rect {
+            x: 0.,
+            y: 0.,
+            width: 1516.,
+            height: 850.,
+        };
+        let point = (vp, 320., 400.);
+        let Some(Content::Pan(mut pan)) =
+            Content::capture(&mut tab, &frame, None, false, true, Some(point))
+        else {
+            panic!("expected independent document and header")
+        };
+        let pipe = Pipe::new(View {
+            w: frame.w,
+            h: frame.h,
+            visible: true,
+            focused: true,
+            dark: false,
+            reduced_motion: false,
+            preserve_net_log: false,
+            lang: crate::i18n::Language::En,
+            caret: false,
+            panel: None,
+            gpu_video: false,
+        });
+        let mut fonts = FontSystem::new();
+        let t = Instant::now();
+        assert_eq!(pan.sample(&pipe, &mut fonts, t, true), Some(true));
+        let src = 590 * 1516 + 390;
+        let dst = 490 * 1516 + 390;
+        let corner = frame.pixels_slice()[src];
+        let white = frame.pixels_slice()[dst];
+        assert_ne!(corner, white);
+        pipe.lock().enqueue(Input::Wheel(
+            vp,
+            point.1,
+            point.2,
+            0.,
+            100.,
+            Modifiers::default(),
+        ));
+        pipe.interrupt.request_yield();
+        assert_eq!(
+            pan.sample(&pipe, &mut fonts, t + Duration::from_millis(30), false),
+            Some(true)
+        );
+        assert_eq!(pan.painter.pixels[dst], corner);
+        assert_eq!(pan.painter.pixels[src], white);
+        assert_eq!(
+            pan.sample(&pipe, &mut fonts, t + Duration::from_secs(6), false),
+            Some(true)
+        );
+        assert_eq!(pan.painter.pixels[dst], white);
+        assert_eq!(pan.painter.pixels[dst + 16 * 1516 + 16], corner);
+        assert_eq!(
+            &pan.painter.pixels[..1516 * 56],
+            &frame.pixels_slice()[..1516 * 56]
+        );
+        assert_eq!(tab.scroll_y, 0.);
+        assert_eq!(pipe.lock().input.len(), 1);
+    }
+
+    #[test]
+    fn fractional_edge_keeps_a_rotating_indicator_after_a_wheel_reversal() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 400., 400.);
+        let html = r#"<!doctype html><style>
+            body{margin:0;background:white}
+            main{height:1000px;background:#eaf1f9}
+            #spin{position:absolute;left:50px;top:1029px;width:36px;height:36px;border-radius:50%;border:5px solid transparent;border-top-color:#222;animation:spin 20s linear infinite}
+            @keyframes spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+            </style><header onwheel="return false" style="position:fixed;z-index:15;top:0;left:0;right:0;height:56px;background:rgba(220,225,230,0.96)"></header>
+            <div id=spin></div><main></main><div style="height:322.5px"></div>"#;
+        tab.install_html_document(url, html.to_owned(), None, None, &mut storage);
+        tab.set_smooth_wheel_enabled(true);
+        let mut fonts = FontSystem::new();
+        tab.tick(&mut storage);
+        tab.ensure_layout(&mut fonts);
+        tab.scroll_by(0., 2000.);
+        let vp = Rect {
+            x: 0.,
+            y: 0.,
+            width: 400.,
+            height: 400.,
+        };
+        let mut painter = Painter::new(400, 400);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        let frame = Frame::from_owned(400, 400, painter.pixels, 2);
+        let point = (vp, 150., 310.);
+        assert!(
+            tab.js.as_ref().unwrap().compositor_animations().is_some(),
+            "track"
+        );
+        assert!(Scene::capture(&tab, &frame, None).is_some(), "scene");
+        let Some(Content::Pan(mut pan)) =
+            Content::capture(&mut tab, &frame, None, false, true, Some(point))
+        else {
+            panic!("pan")
+        };
+        let pipe = Pipe::new(View {
+            w: 400,
+            h: 400,
+            visible: true,
+            focused: true,
+            dark: false,
+            reduced_motion: false,
+            preserve_net_log: false,
+            lang: crate::i18n::Language::En,
+            caret: false,
+            panel: None,
+            gpu_video: false,
+        });
+        pipe.lock().enqueue(Input::Wheel(
+            vp,
+            point.1,
+            point.2,
+            0.,
+            -100.,
+            Modifiers::default(),
+        ));
+        pipe.interrupt.request_yield();
+        let now = Instant::now();
+        assert_eq!(pan.sample(&pipe, &mut fonts, now, true), Some(true));
+        assert_eq!(pan.y(), tab.scroll_y - 100.);
+        let before = pan.painter.pixels.clone();
+        for i in 1..=16 {
+            assert_eq!(
+                pan.sample(
+                    &pipe,
+                    &mut fonts,
+                    now + Duration::from_millis(500 * i),
+                    false
+                ),
+                Some(true)
+            );
+        }
+        assert_ne!(
+            before
+                .iter()
+                .zip(&pan.painter.pixels)
+                .filter(|(a, b)| a != b)
+                .count(),
+            0
+        );
+    }
+
+    #[test]
     fn document_loader_survives_rejected_foreground() {
         let (mut tab, frame) = loader_frame();
         assert!(tab.max_scroll_y() > 0.);
         let Some(Content::Animation(mut scene)) =
-            Content::capture(&mut tab, &frame, None, false, true)
+            Content::capture(&mut tab, &frame, None, false, true, None)
         else {
             panic!("expected the ordinary animation layer")
         };
@@ -772,7 +937,7 @@ mod tests {
         for i in 0..11 {
             let start = Instant::now();
             for _ in 0..50 {
-                let layer = Content::capture(&mut tab, &frame, None, false, true);
+                let layer = Content::capture(&mut tab, &frame, None, false, true, None);
                 assert!(matches!(
                     std::hint::black_box(layer),
                     Some(Content::Animation(_))
@@ -826,6 +991,21 @@ mod tests {
     fn opaque_box_cannot_hide_missing_backdrop_from_validation() {
         let boxes = "<div id=under></div><div id=moving></div>";
         assert!(capture_boxes(boxes, "").is_none());
+        assert!(capture_boxes(boxes, "#under { background: transparent }").is_some());
+        assert!(
+            capture_boxes(
+                boxes,
+                "#under { background: transparent; border: 1px solid black }"
+            )
+            .is_none()
+        );
+        assert!(
+            capture_boxes(
+                "<img id=under><div id=moving></div>",
+                "#under { background: transparent }"
+            )
+            .is_none()
+        );
         assert!(capture_boxes(boxes, "#under {left:190px}").is_some());
         assert!(capture_boxes(boxes, "#under {height:0}").is_some());
     }

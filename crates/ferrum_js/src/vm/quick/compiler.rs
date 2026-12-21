@@ -80,6 +80,7 @@ pub(super) fn compile(ast: &FunctionAst) -> Build<Program> {
         })
         .map_err(|_| Reject::Capacity)?;
     Ok(Program {
+        tiny: tiny_body(ast),
         _charge: charge,
         ops: b.ops.into_boxed_slice(),
         params: ast.params.len(),
@@ -156,8 +157,12 @@ impl<'a> Builder<'a> {
             }
             JsStmt::With(_) => return Err(Reject::DynamicScope),
             JsStmt::FuncDecl(_) | JsStmt::ClassDecl(_) => return Err(Reject::Closure),
-            JsStmt::For(f) if f.ic.hot.accelerated.load(Ordering::Relaxed) => return Err(Reject::Loop),
-            JsStmt::While(w) if w.hot.accelerated.load(Ordering::Relaxed) => return Err(Reject::Loop),
+            JsStmt::For(f) if f.ic.hot.accelerated.load(Ordering::Relaxed) => {
+                return Err(Reject::Loop);
+            }
+            JsStmt::While(w) if w.hot.accelerated.load(Ordering::Relaxed) => {
+                return Err(Reject::Loop);
+            }
             JsStmt::For(f) => {
                 if let Some(init) = &f.init {
                     self.vars(init, depth + 1, left)?;
@@ -230,10 +235,18 @@ impl<'a> Builder<'a> {
             JsStmt::Strict | JsStmt::Empty => {}
             JsStmt::Block(list) => self.block(list, depth)?,
             JsStmt::For(f) => {
-                self.counted(&f.label, f.init.as_ref(), f.cond.as_ref(), f.step.as_ref(),
-                    &f.body, depth)?;
+                self.counted(
+                    &f.label,
+                    f.init.as_ref(),
+                    f.cond.as_ref(),
+                    f.step.as_ref(),
+                    &f.body,
+                    depth,
+                )?;
             }
-            JsStmt::While(w) => self.counted(&w.label, None, Some(&w.cond), None, &w.body, depth)?,
+            JsStmt::While(w) => {
+                self.counted(&w.label, None, Some(&w.cond), None, &w.body, depth)?
+            }
             JsStmt::DoWhile(d) => self.do_while(d, depth)?,
             JsStmt::ForInOf(f) if f.is_of && !f.is_await => self.for_of(f, depth)?,
             JsStmt::Break(label) => self.transfer(label, false)?,
@@ -372,6 +385,12 @@ impl<'a> Builder<'a> {
                 Op::Call(call.args.len(), call.pos, hint, tail)
             }
             JsExpr::Member(m) if !m.optional && !classes::special(e) => {
+                if let JsExpr::Ident(name) = &m.object
+                    && name != "arguments"
+                    && let Some(slot) = self.local(name)
+                {
+                    return self.push(Op::LocalMember(Field::new(&m.prop), slot, name.pos, m.pos));
+                }
                 self.push(Op::Step)?;
                 self.expr(&m.object, depth)?;
                 Op::Member(Field::new(&m.prop), m.pos)

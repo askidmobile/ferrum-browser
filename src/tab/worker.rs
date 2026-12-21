@@ -2386,6 +2386,7 @@ struct Renderer {
     #[cfg(windows)]
     video_target: Option<(u64, Rect, Rect)>,
     last_scroll_input: Option<Instant>,
+    last_wheel_point: Option<(Rect, f32, f32)>,
     last_scroll_service: Option<Instant>,
     next_frame_seq: u64,
     last_committed_buf: Option<(usize, u64, u32, u32, u64)>,
@@ -2448,6 +2449,7 @@ impl Renderer {
             #[cfg(windows)]
             video_target: None,
             last_scroll_input: None,
+            last_wheel_point: None,
             last_scroll_service: None,
             next_frame_seq: 1,
             last_committed_buf: None,
@@ -2537,6 +2539,9 @@ impl Renderer {
         });
         let pre_scroll = (self.tab.scroll_x, self.tab.scroll_y);
         let resized = self.last.is_some_and(|prev| (prev.w, prev.h) != (view.w, view.h));
+        if resized || has_non_scroll_task {
+            self.last_wheel_point = None;
+        }
         let changed = self.last.is_none_or(|prev| {
             let mut a = prev;
             let mut b = view;
@@ -2631,6 +2636,8 @@ impl Renderer {
                     pointer = Some(Cursor { x, y, icon, hit });
                 }
                 Input::Wheel(rect, x, y, dx, dy, mods) => {
+                    self.last_wheel_point = (dx == 0. && !mods.ctrl && !mods.shift && !mods.alt)
+                        .then_some((rect, x, y));
                     // The compositor never consumes the queue. Apply the live
                     // wheel default once, with fresh targeting and cancellation.
                     // A second easing pass would rewind the presented preview.

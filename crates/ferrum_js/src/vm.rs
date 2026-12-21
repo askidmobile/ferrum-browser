@@ -6356,6 +6356,45 @@ impl JsRuntime {
         fn_obj: ObjId,
         this_val: JsVal,
         args: &[JsVal],
+        new_target: Option<ObjId>,
+        next: &mut Option<calls::Call>,
+    ) -> Result<JsVal, JsVal> {
+        // The caller already installed the stack frame and owns the tail
+        // trampoline. Avoid preparing an interpreter activation between
+        // consecutive compiled calls. Keep realm switches and boxing on
+        // the generic path, and retain a strong owner across nested calls.
+        let function = &self.heap[fn_obj.0];
+        if new_target.is_none() && !fn_obj.is_html_dda()
+            && function.realm == self.realms.current
+            && let ObjectKind::Function(JsFunction::User { ast, closure, extra }) = &function.kind
+            && ast.fast_num.is_none() && ast.quick.ready().is_some()
+            && !self.envs[closure.0].with_active
+            && (ast.strict || this_val.is_nullish() || matches!(this_val, JsVal::Object(_)))
+        {
+            let ast = Arc::clone(ast);
+            let code = ast.quick.ready().unwrap();
+            let this = if let Some(lexical) = extra.as_ref().and_then(|e| e.lexical_this.as_ref()) {
+                lexical.clone()
+            } else if !ast.strict && this_val.is_nullish() {
+                JsVal::Object(self.global_obj)
+            } else {
+                this_val
+            };
+            let tiny = code.tiny && extra.as_ref().is_none_or(|e| e.home.is_none());
+            if let Some(tracker) = &mut self.perf.functions {
+                tracker.route(DispatchPath::Bytecode);
+            }
+            return code.run(self, *closure, &this, args, tiny, next);
+        }
+        self.call_generic(fn_obj, this_val, args, new_target, next)
+    }
+
+    #[inline(never)]
+    fn call_generic(
+        &mut self,
+        fn_obj: ObjId,
+        this_val: JsVal,
+        args: &[JsVal],
         new_target:Option<ObjId>,
         next:&mut Option<calls::Call>,
     ) -> Result<JsVal, JsVal> {
@@ -6473,38 +6512,17 @@ impl JsRuntime {
                     Return(&'a JsExpr),
                     Stmt(&'a JsExpr),
                 }
-                // Look through parentheses and the last comma operand just
-                // as return_expr does. A wrapper alone must not add a
-                // statement step, or hide a strict tail call.
-                fn needs_tail_path(mut expr: &JsExpr) -> bool {
-                    loop {
-                        match expr {
-                            JsExpr::Sequence(list) if !list.is_empty() => expr = list.last().unwrap(),
-                            JsExpr::Binary(JsBinOp::And | JsBinOp::Or | JsBinOp::Nullish, _, right) => expr = right,
-                            JsExpr::OptionalChain(chain) => return matches!(&**chain, JsExpr::Call(_)),
-                            JsExpr::Call(_) | JsExpr::Ternary(..) | JsExpr::TaggedTemplate(_) => return true,
-                            _ => return false,
-                        }
-                    }
-                }
                 let tiny = if new_target.is_none()
                     && ast.constructor.is_none()
                     && !ast.is_async
                     && !ast.is_generator
                     && ast.simple_params
-                    && !ast.has_declarations
                     && home.is_none()
-                    && let Some(source) = &ast.source
-                    && !source.needs_arguments
-                    && !source.needs_target
+                    && quick::tiny_body(&ast)
                 {
                     match ast.body.as_slice() {
                         [] | [JsStmt::Return(None) | JsStmt::Empty] => return Ok(JsVal::Undefined),
-                        [JsStmt::Return(Some(expr))]
-                            if !(ast.strict && needs_tail_path(expr)) =>
-                        {
-                            Some(TinyBody::Return(expr))
-                        }
+                        [JsStmt::Return(Some(expr))] => Some(TinyBody::Return(expr)),
                         [JsStmt::Expr(expr)] => Some(TinyBody::Stmt(expr)),
                         _ => None,
                     }

@@ -84,21 +84,35 @@ impl Field {
     // Two stable shapes can alternate without evicting each other. The
     // normal property helpers still verify the key and current descriptor.
     #[inline]
-    fn cache(&self, rt: &JsRuntime, obj: &JsVal) -> &MemberIc {
+    fn cache(&self, shape: u32) -> (&MemberIc, u64) {
+        let hint = self.first.load();
+        if shape != 0 && hint != 0 && (hint >> 32) as u32 != shape {
+            (&self.second, self.second.load())
+        } else {
+            (&self.first, hint)
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, rt: &mut JsRuntime, obj: &JsVal) -> Result<JsVal, JsVal> {
+        // Keep the common own-data read outside the full primitive, DOM and
+        // prototype dispatcher. A slot hint never substitutes for checking
+        // the current key and descriptor, even for the same numeric shape.
         if let JsVal::Object(id) = obj
             && rt.ordinary_properties(*id)
         {
-            let shape = rt.heap[id.0].shape_id();
-            let cached = self.first.load();
-            if shape != 0 && cached != 0 && (cached >> 32) as u32 != shape {
-                return &self.second;
+            let object = &rt.heap[id.0];
+            let (cache, hint) = self.cache(object.shape_id());
+            if (hint >> 16) as u16 == rt.runtime_id
+                && let Some((name, slot)) = object.props.small_at(hint as u16 as usize)
+                && **name == *self.key
+                && !slot.accessor
+            {
+                return Ok(slot.value.clone());
             }
+            return rt.get_member_ic(obj, &self.key, cache);
         }
-        &self.first
-    }
-
-    pub(super) fn get(&self, rt: &mut JsRuntime, obj: &JsVal) -> Result<JsVal, JsVal> {
-        rt.get_member_ic(obj, &self.key, self.cache(rt, obj))
+        rt.get_member_ic(obj, &self.key, &self.first)
     }
 
     pub(super) fn put(
@@ -108,7 +122,13 @@ impl Field {
         v: JsVal,
         strict: bool,
     ) -> Result<(), JsVal> {
-        rt.set_member_ic(obj, &self.key, v, strict, self.cache(rt, obj))
+        let cache = match obj {
+            JsVal::Object(id) if rt.ordinary_properties(*id) => {
+                self.cache(rt.heap[id.0].shape_id()).0
+            }
+            _ => &self.first,
+        };
+        rt.set_member_ic(obj, &self.key, v, strict, cache)
     }
 }
 
