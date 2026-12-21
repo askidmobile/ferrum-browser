@@ -27,6 +27,14 @@ pub const fn tab_memory_limit_for_total_ram(total_ram_bytes: Option<u64>) -> u64
     }
 }
 
+/// Per-pass caps for the completed-download drain (`drain_net_rx`). The
+/// dynamic `net_budget_ms` slice starts only at first layout or media;
+/// these bounds also cover the pre-layout phase and pathological bursts,
+/// deferring the remainder to the next tick.
+const NET_DRAIN_MAX_MESSAGES: usize = 96;
+const NET_DRAIN_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+const NET_DRAIN_MAX_MS: u128 = 24;
+
 /// Returns the cached adaptive per-tab memory limit (in bytes) shared between
 /// the Windows AppContainer Job Object and the DevTools `Performance` meter.
 pub fn tab_memory_limit_bytes() -> u64 {
@@ -4473,6 +4481,14 @@ impl Tab {
         let mut action = TabAction::None;
         let tick_start = std::time::Instant::now();
         self.deferred_tick_work = false;
+        // While the document is still loading, JS drains run on a finite
+        // slice (see JsRuntime::page_loading) so paint and input keep
+        // getting serviced between portions.
+        let loading = self.is_loading();
+        if let Some(js) = &mut self.js {
+            js.page_loading = loading;
+            self.frames.with_children(js, |rt| rt.page_loading = loading);
+        }
         self.start_painted_media();
         let playing_media = self.has_playing_media();
         let image_anim_changed = self.advance_animated_images();
@@ -4597,6 +4613,13 @@ impl Tab {
         action: &mut TabAction,
     ) {
         // 1. Drain completed background network tasks (time-sliced once first layout or media is active)
+        // Hard per-pass caps keep a burst of completed downloads from
+        // monopolizing the tick before the first layout or media gives the
+        // loop its own budget. The remainder stays queued in the channel
+        // and a raised `deferred_tick_work` brings the next pass to it, so
+        // paint and input are serviced between portions.
+        let mut drained_messages = 0usize;
+        let mut drained_body_bytes = 0usize;
         while let Ok(msg) = self.rx.try_recv() {
             if ferrum_js::Interrupt::requested() {
                 break;
@@ -4604,6 +4627,8 @@ impl Tab {
             if msg.generation != self.fetch_generation {
                 continue;
             }
+            drained_messages += 1;
+            drained_body_bytes += msg.result.as_ref().map_or(0, |r| r.body.len());
             if matches!(msg.kind, NetResourceKind::Preload { .. }) {
                 self.pending_preload_requests = self.pending_preload_requests.saturating_sub(1);
             } else {
@@ -5230,6 +5255,17 @@ impl Tab {
             }
             if let Some(limit_ms) = net_budget_ms
                 && tick_start.elapsed().as_millis() >= limit_ms
+            {
+                self.deferred_tick_work = true;
+                break;
+            }
+            // A pre-layout burst has no net budget of its own yet; cap it
+            // by message count, body bytes and wall time so a huge batch
+            // of small completed files cannot stall the tick.
+            if drained_messages >= NET_DRAIN_MAX_MESSAGES
+                || drained_body_bytes >= NET_DRAIN_MAX_BODY_BYTES
+                || (net_budget_ms.is_none()
+                    && tick_start.elapsed().as_millis() >= NET_DRAIN_MAX_MS)
             {
                 self.deferred_tick_work = true;
                 break;
@@ -15454,5 +15490,53 @@ mod scroll_blit_tests {
         let pending = tab.font_set.resolve(js, &tab.styles, &sheets, vp, &url);
         assert!(pending.is_empty());
         assert!(!js.fonts.set_web_faces(HashMap::new()));
+    }
+
+    #[test]
+    fn a_download_burst_defers_the_remainder_to_the_next_pass() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(97, url.clone(), HttpClient::new(), &storage, 420.0, 320.0);
+        tab.install_html_document(url, "<!doctype html><body>".into(), None, None, &mut storage);
+        let message = |generation: u64| NetWorkerMsg {
+            req_id: 0,
+            started_at: std::time::Instant::now(),
+            generation,
+            kind: NetResourceKind::Favicon,
+            req_method: "GET".into(),
+            req_url: "https://test.example/favicon.ico".into(),
+            result: Err("offline".into()),
+            decoded: None,
+            favicon: None,
+            font: None,
+            stylesheet: None,
+            parsed_script: None,
+            from_preload: false,
+        };
+        for _ in 0..(NET_DRAIN_MAX_MESSAGES * 3) {
+            tab.tx.send(message(tab.fetch_generation)).unwrap();
+        }
+        tab.tick(&mut storage);
+        assert!(
+            tab.deferred_tick_work,
+            "a capped pass must defer the remainder"
+        );
+        let mut left = 0;
+        while tab.rx.try_recv().is_ok() {
+            left += 1;
+        }
+        assert!(
+            left >= NET_DRAIN_MAX_MESSAGES * 2,
+            "one pass consumes at most the cap, left {left}"
+        );
+        assert!(
+            left < NET_DRAIN_MAX_MESSAGES * 3,
+            "the pass must consume some messages, left {left}"
+        );
+        // Deferred work is delivered by the following passes.
+        for _ in 0..4 {
+            tab.tick(&mut storage);
+        }
+        assert!(tab.rx.try_recv().is_err(), "the remainder must be drained");
     }
 }
