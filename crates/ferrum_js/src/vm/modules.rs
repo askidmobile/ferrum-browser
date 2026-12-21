@@ -687,7 +687,7 @@ impl JsRuntime {
         let namespace = self.alloc_obj(None, ObjectKind::ModuleNamespace { deferred: None });
         let import = self.import_function(JsVal::Number(id as f64), &base);
         self.define_var(env, "import", import, VarKind::Const);
-        self.hoist_declarations(&program.body, env);
+        self.hoist_declarations(&program.body, env)?;
         if let Some(value) = data {
             self.define_var(env, "*default*", value, VarKind::Const);
         }

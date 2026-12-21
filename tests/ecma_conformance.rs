@@ -28,6 +28,95 @@ fn run(rt: &mut JsRuntime, src: &str) -> String {
 }
 
 #[test]
+fn test262_realms_share_values_but_not_intrinsics_or_global_bindings() {
+    assert_eq!(run(&mut runtime(), "typeof $262"), "undefined");
+    let mut rt = JsRuntime::new_conformance(
+        parse_html("<body>"),
+        Url::parse("https://test262.invalid/realms.js").unwrap(),
+        HttpClient::new(),
+    );
+    rt.install_test262_host();
+    assert_eq!(
+        run(&mut rt, r#"
+            const a = $262.createRealm(), b = a.createRealm();
+            const evaluate = a.evalScript;
+            const selfA = evaluate('let local = 6; var onlyInA = 7; globalThis');
+            const descriptor = Object.getOwnPropertyDescriptor(a.global, '$262');
+            [$262.global === globalThis, a === a.global.$262, b === b.global.$262,
+             selfA === a.global, a.global !== b.global, a.global.Object !== Object,
+             a.global.Array.prototype !== b.global.Array.prototype, a.global.onlyInA,
+             typeof onlyInA, b.evalScript('typeof local'), descriptor.enumerable,
+             descriptor.configurable, descriptor.writable].join()
+        "#),
+        "true,true,true,true,true,true,true,7,undefined,undefined,false,true,true"
+    );
+    rt.collect_garbage();
+    assert_eq!(
+        run(&mut rt, r#"
+            function errorFrom(src, ctor) {
+                try { evaluate(src) } catch(e) { return e.constructor === ctor; }
+            }
+            const buffer = new ArrayBuffer(8);
+            b.detachArrayBuffer(buffer);
+            [evaluate('local + onlyInA'), buffer.byteLength,
+             errorFrom('let local;', a.global.SyntaxError),
+             errorFrom('const =', a.global.SyntaxError),
+             errorFrom('throw new TypeError()', a.global.TypeError),
+             globalThis === $262.global].join()
+        "#),
+        "13,0,true,true,true,true"
+    );
+}
+
+#[test]
+fn test262_private_names_and_promise_prototypes_follow_the_defining_realm() {
+    let mut rt = runtime();
+    rt.install_test262_host();
+    assert_eq!(
+        run(&mut rt, r#"
+            const a = $262.createRealm().global, b = $262.createRealm().global;
+            const source = '(class { #value = 42; read(o){ return o.#value; } })';
+            const A = a.eval(source), B = b.Function('return ' + source)();
+            const x = new A(), y = new B();
+            let correctError = false;
+            try { x.read(y); } catch(e) {
+                correctError = e.constructor === a.TypeError && !(e instanceof b.TypeError);
+            }
+            const target = new b.Function();
+            target.prototype = null;
+            const p = Reflect.construct(Promise, [() => {}], target);
+            [x.read(x), y.read(y), correctError, Object.getPrototypeOf(p) === b.Promise.prototype].join()
+        "#),
+        "42,42,true,true"
+    );
+}
+
+#[test]
+fn script_functions_replace_configurable_global_descriptors_before_execution() {
+    let mut rt = runtime();
+    run(&mut rt, r#"
+        Object.defineProperty(globalThis, 'fn', {configurable: true, value: 0});
+        Object.defineProperty(globalThis, 'other', {
+            configurable: true, get(){ throw new Error('accessor must not run'); }
+        });
+        Object.defineProperty(globalThis, 'fixed', {value: 1});
+        Object.preventExtensions(globalThis);
+    "#);
+    assert!(rt.eval_script("function fixed(){}").is_err());
+    assert_eq!(
+        run(&mut rt, r#"
+            function fn(){ return 2 }
+            function other(){ return 3 }
+            ['fn','other'].map(name => {
+                const d = Object.getOwnPropertyDescriptor(globalThis, name);
+                return [d.value(), d.enumerable, d.writable, d.configurable].join()
+            }).join('|')
+        "#),
+        "2,true,true,false|3,true,true,false"
+    );
+}
+
+#[test]
 fn annexb_string_html_methods_and_attributes() {
     let mut rt = runtime();
     assert_eq!(

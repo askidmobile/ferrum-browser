@@ -2796,6 +2796,32 @@ pub(crate) fn create_mirror_realm(
     url: &Url,
     base_url: &Url,
 ) -> Option<RealmId> {
+    create_unframed_realm(rt, RealmDocument::Mirror(sub_doc), url, base_url)
+}
+
+enum RealmDocument {
+    Mirror(NodeId),
+    #[cfg(feature = "conformance")]
+    Test262,
+}
+
+/// Test cases run in a single heap so references can cross realm boundaries.
+/// They have no parent frame, no navigation, and retain the host's offline CSP.
+#[cfg(feature = "conformance")]
+pub(crate) fn create_test_realm(rt: &mut JsRuntime) -> Option<RealmId> {
+    if rt.realms.active_child_count >= MAX_ACTIVE_REALMS {
+        return None;
+    }
+    let url = rt.base_url.clone();
+    create_unframed_realm(rt, RealmDocument::Test262, &url, &url)
+}
+
+fn create_unframed_realm(
+    rt: &mut JsRuntime,
+    document: RealmDocument,
+    url: &Url,
+    base_url: &Url,
+) -> Option<RealmId> {
     if ferrum_platform::stack_is_low() {
         return None;
     }
@@ -2809,6 +2835,11 @@ pub(crate) fn create_mirror_realm(
         rt.realms.slots.push(None);
         id
     };
+    let (sub_doc, parent_realm, active, csp) = match document {
+        RealmDocument::Mirror(doc) => (doc, Some(0), false, None),
+        #[cfg(feature = "conformance")]
+        RealmDocument::Test262 => (create_blank_html_subdoc(rt, ""), None, true, rt.csp.clone()),
+    };
     let initial_vp = rt.viewport_size;
     let initial_doc_gen = rt.doc.tree_mutation_generation(sub_doc);
     let generation = rt.realms.next_generation;
@@ -2821,11 +2852,11 @@ pub(crate) fn create_mirror_realm(
             document_root: sub_doc,
             document_obj: ObjId::new(0),
             frame_node: None,
-            parent_realm: Some(0),
-            depth: 1,
+            parent_realm,
+            depth: u8::from(parent_realm.is_some()),
             generation,
-            active: false,
-            scripts_allowed: false,
+            active,
+            scripts_allowed: active,
             dcl_completed: true,
             load_completed: true,
             initial_doc_gen,
@@ -2861,7 +2892,7 @@ pub(crate) fn create_mirror_realm(
         saved: Some(Box::new(RealmIntrinsics::empty(
             base_url.clone(),
             initial_vp,
-            None,
+            csp,
         ))),
     });
     rt.realms.by_doc.insert(sub_doc, new_id);
@@ -2889,6 +2920,9 @@ pub(crate) fn create_mirror_realm(
     }
     rt.realms.global_by_obj.insert(global_obj, new_id);
     rt.realms.location_by_obj.insert(location, new_id);
+    if active {
+        rt.realms.active_child_count += 1;
+    }
     rt.call_depth -= 1;
     rt.switch_realm(saved_realm);
     Some(new_id)

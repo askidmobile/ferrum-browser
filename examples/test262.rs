@@ -39,7 +39,9 @@ fn run(harness: &Harness, fixtures: &Fixtures, case: Case<'_>, steps: usize) -> 
         return match script {
             Err(e)
                 if expected == "SyntaxError"
+                    && !e.starts_with("RangeError:")
                     && !e.contains("depth limit")
+                    && !e.contains("nesting depth exceeded")
                     && !e.contains("stack") =>
             {
                 Ok(())
@@ -59,42 +61,16 @@ fn run(harness: &Harness, fixtures: &Fixtures, case: Case<'_>, steps: usize) -> 
         Rc::make_mut(&mut sources).insert(path.into(), source.as_bytes().to_vec());
     }
     rt.set_conformance_modules(sources);
-    let host = rt.alloc_plain_obj();
-    rt.set_native_method(host, "detachArrayBuffer", |rt, _, args| {
-        if let Some(&JsVal::Object(id)) = args.first()
-            && rt.detach_array_buffer(id)
-        {
-            return Ok(JsVal::Undefined);
-        }
-        Err(rt.throw_str("TypeError: expected transferable ArrayBuffer"))
-    });
+    rt.csp = Some(CspPolicy::parse(
+        "default-src 'none'; script-src 'unsafe-eval'; connect-src 'none'; form-action 'none'",
+    ));
+    let host = rt.install_test262_host();
     if source.contains("$262.agent")
         || path.starts_with("built-ins/Atomics/")
         || source.contains("CanBlockIsTrue")
     {
         rt.enable_test_agents(host, !source.contains("CanBlockIsFalse"));
     }
-    rt.set_global("$262", JsVal::Object(host));
-    // The harness may print diagnostics. Keep stdout reserved for the
-    // worker protocol and give each test its own bounded log.
-    rt.set_global_fn("print", |rt, _, args| {
-        if rt.console.len() < 256 {
-            let text = args
-                .iter()
-                .take(16)
-                .map(|v| rt.val_to_string(v).chars().take(512).collect::<String>())
-                .collect::<Vec<_>>()
-                .join(" ");
-            rt.console.push(ferrum_js::ConsoleEntry {
-                level: ferrum_js::LogLevel::Log,
-                text,
-            });
-        }
-        Ok(JsVal::Undefined)
-    });
-    rt.csp = Some(CspPolicy::parse(
-        "default-src 'none'; script-src 'unsafe-eval'; connect-src 'none'; form-action 'none'",
-    ));
     for name in includes.split(',').filter(|name| *name != "-") {
         let statements = harness
             .get(name)
@@ -282,4 +258,32 @@ fn main() -> io::Result<()> {
         line.clear();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_parse_never_uses_a_runtime_throw_as_a_pass() {
+        let parse = |source, module| {
+            run(
+                &Harness::new(),
+                &Fixtures::default(),
+                Case {
+                    includes: "-",
+                    phase: "parse",
+                    expected: "SyntaxError",
+                    source,
+                    module,
+                    path: "negative.js",
+                },
+                DEFAULT_STEPS,
+            )
+        };
+        assert!(parse("$DONOTEVALUATE(); function f(...r = []){} $DONE();", false).is_ok());
+        assert!(parse("export default ;", true).is_ok());
+        assert!(parse("throw new SyntaxError();", false).is_err());
+        assert!(parse("export default 1;", true).is_err());
+    }
 }

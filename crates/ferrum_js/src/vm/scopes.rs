@@ -472,7 +472,7 @@ impl JsRuntime {
         }
     }
 
-    fn create_global_function_binding(
+    pub(super) fn create_global_function_binding(
         &mut self,
         name: &str,
         value: JsVal,

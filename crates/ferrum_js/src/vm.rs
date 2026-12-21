@@ -29,6 +29,8 @@ mod binary;
 pub(crate) mod numbers;
 #[cfg(feature="conformance")]
 mod test_agents;
+#[cfg(feature="conformance")]
+mod test262;
 pub(crate) mod atomics;
 mod buffers;
 pub(crate) mod bigints;
@@ -3624,7 +3626,10 @@ impl JsRuntime {
         if !strict {
             self.mark_annex_b_functions(stmts, false, None);
         }
-        self.hoist_declarations(stmts, global_env);
+        if let Err(error) = self.hoist_declarations(stmts, global_env) {
+            self.envs[global_env.0].strict = previous;
+            return Err(error);
+        }
         let pushed_top = if let Some(orig) = origin {
             self.active_calls.push(CallFrame {
                 fn_obj: None,
@@ -5024,13 +5029,13 @@ impl JsRuntime {
         Ok(())
     }
 
-    fn hoist_declarations(&mut self, stmts: &[JsStmt], env: EnvId) {
+    fn hoist_declarations(&mut self, stmts: &[JsStmt], env: EnvId) -> Result<(), JsVal> {
         self.lexical_declarations(stmts,env);
-        self.declare_list(stmts,env,true);
+        self.declare_list(stmts,env,true)
     }
-    fn hoist_for_call(&mut self, ast: &FunctionAst, env: EnvId) {
+    fn hoist_for_call(&mut self, ast: &FunctionAst, env: EnvId) -> Result<(), JsVal> {
         if !ast.has_declarations {
-            return;
+            return Ok(());
         }
         if let Some(plan) = ast.hoist_plan.get_or_init(|| collect_hoist_plan(ast)) {
             let bindings = &mut self.envs[env.0].bindings;
@@ -5082,10 +5087,11 @@ impl JsRuntime {
             if !ast.strict {
                 self.mark_annex_b_functions(&ast.body, false, Some(ast));
             }
-            self.hoist_declarations(&ast.body, env);
+            self.hoist_declarations(&ast.body, env)?;
         }
+        Ok(())
     }
-    fn declare_list(&mut self, stmts: &[JsStmt], env: EnvId, direct: bool) {
+    fn declare_list(&mut self, stmts: &[JsStmt], env: EnvId, direct: bool) -> Result<(), JsVal> {
         // Iterative worklist prevents stack overflows on 10,000-deep `if / else if` chains.
         let mut stack: Vec<(&JsStmt, bool)> = Vec::with_capacity(stmts.len());
         for st in stmts.iter().rev() {
@@ -5102,7 +5108,13 @@ impl JsRuntime {
                             {
                                 self.name_function(id, "default", MethodKind::Method);
                             }
-                            self.define_var(env, name, fn_val, VarKind::Var);
+                            // A Script must replace a configurable property
+                            // with a writable, enumerable, permanent binding.
+                            if env == self.global_env {
+                                self.create_global_function_binding(name, fn_val, false)?;
+                            } else {
+                                self.define_var(env, name, fn_val, VarKind::Var);
+                            }
                         } else if self.annex_b_is_eligible(ast) {
                             self.hoist_annex_b_binding(env, name);
                         }
@@ -5176,6 +5188,7 @@ impl JsRuntime {
                 _ => {}
             }
         }
+        Ok(())
     }
 
     fn hoist_var_pattern(&mut self, pat: &BindingPattern, env: EnvId) {
@@ -6492,7 +6505,7 @@ impl JsRuntime {
                     // Closures from a default expression must not resolve
                     // to a later var declaration in the function body.
                     let body=self.alloc_env(Some(call_env),true);
-                    self.hoist_for_call(&ast, body);
+                    self.hoist_for_call(&ast, body)?;
                     let [params,vars]=self.envs.get_disjoint_mut([call_env.0,body.0]).unwrap();
                     for (key,entry) in params.bindings.iter(){
                         if let Some(slot)=vars.bindings.get_mut(key) && matches!(slot.val,JsVal::Undefined){
@@ -6501,7 +6514,7 @@ impl JsRuntime {
                     }
                     body
                 }else{
-                    self.hoist_for_call(&ast, call_env);
+                    self.hoist_for_call(&ast, call_env)?;
                     call_env
                 };
                 if ast.is_generator || ast.is_async {
