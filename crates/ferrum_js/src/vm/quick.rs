@@ -424,6 +424,7 @@ enum Op {
     IterClose,
     TryPush(usize),
     TryPop,
+    GrantGrace,
 }
 
 /// One exception table entry. `start..end` is the protected op range;
@@ -1088,6 +1089,10 @@ impl Program {
                 tracked.pop();
                 Step::Continue
             }
+            Op::GrantGrace => {
+                rt.grant_catch_grace();
+                Step::Continue
+            }
             Op::Callee(slot, name, pos) => {
                 rt.set_frame_pos(*pos);
                 frame.push(JsVal::Undefined);
@@ -1255,6 +1260,12 @@ impl Program {
             outcome = iter.finish(rt, outcome);
         }
         tracked.truncate(pos);
+        // An exhausted budget throws before the handler's first statement;
+        // hand the handler one bounded budget so recovery code runs once,
+        // like the interpreter's catch entry (see grant_catch_grace).
+        if handler.err_slot.is_none() {
+            rt.grant_catch_grace();
+        }
         match (&outcome, handler.err_slot, handler.slot) {
             (Err(pending), Some(err_slot), _) => {
                 frame[err_slot as usize] = pending.clone();

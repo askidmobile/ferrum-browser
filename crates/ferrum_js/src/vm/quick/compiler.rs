@@ -704,6 +704,9 @@ impl<'a> Builder<'a> {
             }
         }
         if let Some(h) = fin {
+            // Both finally entries grant the bounded recovery budget, like
+            // the interpreter's entry into its finally block.
+            self.push(Op::GrantGrace)?;
             self.handlers[h].target = self.ops.len();
             self.block(&t.finally_block.as_deref().unwrap(), depth)?;
             self.push(Op::ThrowSlot(err_slot.unwrap()))?;
