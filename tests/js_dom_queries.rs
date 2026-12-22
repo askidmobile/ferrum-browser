@@ -137,6 +137,36 @@ fn ancestor_and_detached_trees_keep_the_first_tree_order_match() {
 }
 
 #[test]
+fn bulk_clear_retargets_remaining_duplicate_ids() {
+    let mut rt = page();
+    // Clearing a container with duplicate-id children must retarget the
+    // index once, keeping the next tree-order winner and empty results.
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+            const box = document.createElement('div');
+            document.body.appendChild(box);
+            box.innerHTML = '<i id=dup>1</i><i id=dup>2</i><i id=dup>3</i>';
+            const firstText = document.getElementById('dup').textContent;
+            box.innerHTML = '';
+            const empty = document.getElementById('dup') === null;
+            box.innerHTML = '<i id=dup>9</i>';
+            const refilled = document.getElementById('dup').textContent;
+            box.innerHTML = '<i id=dup>a</i><i id=dup>b</i>';
+            const winnerA = document.getElementById('dup').textContent;
+            box.firstChild.remove();
+            const winnerB = document.getElementById('dup').textContent;
+            box.remove();
+            const gone = document.getElementById('dup') === null;
+            [firstText, empty, refilled, winnerA, winnerB, gone].join('|')
+            "#
+        ),
+        "1|true|9|a|b|true"
+    );
+}
+
+#[test]
 fn dynamic_matching_rechecks_state_without_a_tree_mutation() {
     let mut rt = page();
     let check = rt.doc.get_element_by_id("check").unwrap();

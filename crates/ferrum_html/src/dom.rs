@@ -698,6 +698,12 @@ pub struct Document {
     /// document outgrows the caps below; lookups then fall back to a walk.
     id_index: Option<HashMap<String, IdEntry>>,
     id_index_bytes: usize,
+    /// Keys whose indexed first element left the tree during a bulk removal
+    /// (`clear_children`); retargeted by one document walk when it ends.
+    id_index_retarget_pending: Vec<String>,
+    /// Nesting depth of the bulk-removal section. While it is positive the
+    /// table holds stale winners and lookups use the walk fallback.
+    id_index_bulk_depth: usize,
     pub mutations: crate::mutation::Observers,
     pub doc_meta: HashMap<NodeId, DocNodeMeta>,
     pub cdata_nodes: std::collections::HashSet<NodeId>,
@@ -744,6 +750,8 @@ impl Document {
             id_generation: 1,
             id_index: Some(HashMap::new()),
             id_index_bytes: 0,
+            id_index_retarget_pending: Vec::new(),
+            id_index_bulk_depth: 0,
             mutations: Default::default(),
             doc_meta: HashMap::new(),
             cdata_nodes: Default::default(),
@@ -1206,9 +1214,11 @@ impl Document {
 
     pub fn clear_children(&mut self, parent: NodeId) {
         self.mutations.begin_children(parent);
+        self.id_index_bulk_begin();
         while let Some(child) = self.nodes.get(parent.0).and_then(|n| n.first_child) {
             self.detach(child);
         }
+        self.id_index_bulk_end();
         self.end_children(parent);
     }
 
@@ -1366,8 +1376,12 @@ impl Document {
         }
         // The persistent index maps an id to its first element in tree order;
         // entries only ever reference elements connected under the document
-        // root, so a hit never needs revalidation.
-        if let Some(table) = &self.id_index {
+        // root, so a hit never needs revalidation. During a bulk removal the
+        // winners are stale and the ordinary walk stays authoritative.
+        if self.id_index_bulk_depth == 0
+            && self.id_index_retarget_pending.is_empty()
+            && let Some(table) = &self.id_index
+        {
             return table.get(target_id).map(|entry| entry.first);
         }
         for id in self.descendant_ids(self.root()) {
@@ -1580,12 +1594,36 @@ impl Document {
                 entry.count = count;
             }
         }
+        // Inside a bulk removal the winners are recomputed once at the end;
+        // until then lookups use the walk fallback.
+        if self.id_index_bulk_depth > 0 {
+            for key in retarget {
+                if self.id_index.as_ref().is_some_and(|table| table.contains_key(&key)) {
+                    self.id_index_retarget_pending.push(key);
+                }
+            }
+            return;
+        }
         let retarget: Vec<String> = retarget
             .into_iter()
             .filter(|key| self.id_index.as_ref().is_some_and(|table| table.contains_key(key)))
             .collect();
         if !retarget.is_empty() {
             self.id_index_recompute(retarget);
+        }
+    }
+
+    /// Opens a bulk-removal section: duplicate-id winners are retargeted by
+    /// one document walk at the end instead of a rescan per removed element.
+    fn id_index_bulk_begin(&mut self) {
+        self.id_index_bulk_depth += 1;
+    }
+
+    fn id_index_bulk_end(&mut self) {
+        self.id_index_bulk_depth = self.id_index_bulk_depth.saturating_sub(1);
+        if self.id_index_bulk_depth == 0 && !self.id_index_retarget_pending.is_empty() {
+            let pending = std::mem::take(&mut self.id_index_retarget_pending);
+            self.id_index_recompute(pending);
         }
     }
 
