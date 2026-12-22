@@ -8152,9 +8152,11 @@ impl Tab {
                 // pending under a bounded loading budget; deliver this
                 // script's event only after they finish, as the previous
                 // unbounded checkpoints did.
-                while js.has_drainable_microtask_checkpoint()
-                    && !ferrum_js::Interrupt::requested()
-                {
+                // One bounded checkpoint slice, like the previous cap of
+                // 4096 jobs: finish ordinary chains before the event, but
+                // always return to the host scheduler instead of draining
+                // self-replenishing chains synchronously.
+                if js.has_drainable_microtask_checkpoint() {
                     js.drain_microtasks();
                 }
                 if !ferrum_js::Interrupt::requested() {
@@ -8175,9 +8177,11 @@ impl Tab {
                 let _ = js.eval_external_script(parsed, muted);
                 js.pop_current_script(saved_cs);
                 js.clear_write_cursor(nid);
-                while js.has_drainable_microtask_checkpoint()
-                    && !ferrum_js::Interrupt::requested()
-                {
+                // One bounded checkpoint slice, like the previous cap of
+                // 4096 jobs: finish ordinary chains before the event, but
+                // always return to the host scheduler instead of draining
+                // self-replenishing chains synchronously.
+                if js.has_drainable_microtask_checkpoint() {
                     js.drain_microtasks();
                 }
                 if !ferrum_js::Interrupt::requested() {
