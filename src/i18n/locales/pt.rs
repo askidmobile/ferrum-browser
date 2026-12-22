@@ -325,4 +325,23 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     demo_row_wasm: "Decodificador WebAssembly 1.0 e VM de pilha",
     demo_card_canvas: "4. Canvas 2D interativo",
     demo_canvas_label: "Contexto HTML5 Canvas 2D — Rust puro",
+
+    // --- About page (`about:ferrum`) & Help page (`about:help`) ---
+    about_title: "Sobre o Ferrum",
+    about_tagline: "Um navegador web completo e um motor modular, escritos do zero em Rust puro, sem dependências externas.",
+    about_version: "Versão",
+    about_website: "Site",
+    about_source_code: "Código-fonte",
+    about_license: "Licença",
+    help_title: "Ajuda",
+    help_lead: "Encontrou um bug ou tem uma ideia? Descreva o problema e o formulário de nova issue será aberto no GitHub.",
+    help_section_report: "Relatar um problema",
+    help_issue_title_label: "Título",
+    help_issue_title_placeholder: "Em resumo: o que aconteceu?",
+    help_issue_body_label: "Descrição",
+    help_issue_submit: "Abrir o formulário de issue no GitHub",
+    help_issue_account_note: "A publicação exige uma conta do GitHub. Você pode editar os campos antes de enviar.",
+    help_section_links: "Links úteis",
+    help_link_issues: "Todas as issues no GitHub",
+    help_issue_template: "### O que aconteceu?\n\n\n### Diagnóstico\n- Ferrum Browser {version}\n- {os}\n- Idioma da interface: {lang}\n",
 };

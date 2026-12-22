@@ -3567,7 +3567,7 @@ fn toolbar_controls_and_menus_remain_accessible_at_small_window_sizes() {
             end = r.right();
         }
         assert!(cl.omnibox_rect.width >= 200.);
-        assert_eq!(cl.context_menu_rows.len(), 9);
+        assert_eq!(cl.context_menu_rows.len(), 11);
         for (r, _) in &cl.context_menu_rows {
             assert!(
                 r.y >= cl.menu_btn.bottom() && r.bottom() <= 360. && r.right() <= width as f32,
@@ -3585,9 +3585,9 @@ fn run_named<'a>(page: &'a Page, label: &str) -> &'a ferrum_layout::TextRun {
         b.text_runs
             .iter()
             .find(|run| run.text == text)
-            .or_else(|| b.children.iter().find_map(|c| find(c, text)))
+            .or_else(|| b.children().iter().find_map(|c| find(c, text)))
     }
-    find(&page.app.cur_tab().layout.as_ref().unwrap().root, label)
+    find(page.app.cur_tab().layout.as_ref().unwrap().root(), label)
         .unwrap_or_else(|| panic!("no text run {label}"))
 }
 

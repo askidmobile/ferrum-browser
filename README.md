@@ -94,8 +94,9 @@ The browser shell and 11 library crates live in this repository. On Windows, Fer
 - Multi-tab UI with tab overflow and recently closed tab restore (`Ctrl+Shift+T`).
 - Omnibox with URL/search autofill, security/TLS/cache/cookie popover, bookmarks bar, history, downloads manager (`about:downloads`), find-in-page, zoom 50–300%, dark and light themes.
 - Open **DevTools** with `F12` or `Ctrl+Shift+I`. Inspect DOM nodes and computed CSS in Elements, run JavaScript in Console and compare request status, cache use, sizes and durations in Network.
+- **About and Help**: the start page footer shows the build version, [askid.tech](https://askid.tech) and the [GitHub repository](https://github.com/askidmobile/ferrum-browser). Open **About** (`about:ferrum`) and **Help** (`about:help`, `F1`) from the main menu; Help opens a prefilled GitHub issue form that carries the version, platform and interface language.
 - **Multilingual UI (36 languages)**: automatic OS language detection on first launch (falling back to English when unsupported), live language switching from Preferences (`Ctrl+,` -> Language) persisted in `browser_data/settings.tsv`, full RTL layout & Arabic contextual shaping, Thai/CJK/Georgian/Cyrillic/Greek/Latin system font fallback chains, and live updates to HTTP `Accept-Language`, `navigator.language(s)` and `Intl` defaults.
-- Built-in pages: `about:home`, `about:demo`, `about:webgl`, `about:wasm`, `about:bookmarks`, `about:history`, `about:downloads`, `about:cache`, `about:settings`, and `view-source:`.
+- Built-in pages: `about:home`, `about:demo`, `about:webgl`, `about:wasm`, `about:bookmarks`, `about:history`, `about:downloads`, `about:cache`, `about:settings`, `about:ferrum`, `about:help`, and `view-source:`.
 
 ## Architecture
 
@@ -122,8 +123,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full dependency graph a
 - **Test262.** The [20-section report](docs/BENCHMARKS.md) recorded 65,484 passes across 65,951 modes (99.29%) for revision `e4a5a93b…`. The report covers a selected set. A mode is one execution of a test, such as strict or non-strict.
 - **Focused JavaScript regression run.** Across [18 selected suites](docs/JS_ASM_ARM_PLAN.md), 10,288 of 10,292 modes passed. The four remaining failures involve lone UTF-16 surrogates in `RegExp.source`. This sample overlaps the earlier report.
 - **Web Platform Tests.** The [WPT report](docs/BENCHMARKS.md) lists 15 pinned suites and known failures. The runner selects IndexedDB by default. Use `--suite` to select another group.
-- **Performance.** The [JavaScript benchmark](examples/js_bench.rs) times nine pre-parsed workloads, including ASCII indexing and string assembly. Measure parsing, JSON, regular expressions and page loading separately.
-- [Measurement methods and ARM64 work](docs/JS_ASM_ARM_PLAN.md) · [Network and security](docs/NETWORKING_AND_SECURITY.md) · [JavaScript, Wasm and WebGL](docs/JS_WASM_WEBGL.md) · [Rendering and layout](docs/RENDERING_AND_LAYOUT.md)
+- **Performance.** The [JavaScript benchmark](examples/js_bench.rs) times 51 pre-parsed workloads across nine classes, from numeric loops to a mixed page-like workload; the [Chrome baseline](docs/JS_PERF_BASELINE.md) records the current numbers. Measure parsing, JSON, regular expressions and page loading separately.
+- [Measurement methods and ARM64 work](docs/JS_ASM_ARM_PLAN.md) · [JS baseline](docs/JS_PERF_BASELINE.md) · [JS engine v2 plan](docs/JS_ENGINE_V2_PLAN.md) · [Network and security](docs/NETWORKING_AND_SECURITY.md) · [JavaScript, Wasm and WebGL](docs/JS_WASM_WEBGL.md) · [Rendering and layout](docs/RENDERING_AND_LAYOUT.md)
 
 ## Quick start (Windows x64)
 

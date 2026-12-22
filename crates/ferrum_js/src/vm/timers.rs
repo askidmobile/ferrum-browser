@@ -4,6 +4,11 @@ use super::*;
 use std::collections::BTreeMap;
 
 const CAPACITY: usize = 16_384;
+/// Slice length for a visible page that is still loading. The host tick
+/// repeats every 12 ms while loading, so drains of the same length hand
+/// the frame and input back between portions instead of monopolizing the
+/// thread until the whole queue is empty.
+const LOADING_FRAME_BUDGET_MS: f64 = 12.;
 
 #[derive(Clone)]
 pub struct TimerTask {
@@ -104,7 +109,7 @@ impl JsRuntime {
     fn run_scheduled(&mut self, cb: ObjId, args: &[JsVal], label: &str) {
         // An animation frame can materialize an entire component tree in
         // one callback. Preserve a finite limit on all scheduled scripts.
-        self.step_budget = self.task_budget();
+        self.install_budget(self.task_budget());
         let this = if label == "Timer" {
             JsVal::Object(self.global_obj)
         } else {
@@ -127,18 +132,27 @@ impl JsRuntime {
         }
     }
     // Leave time for rendering and input on a visible frame. Keep the
-    // throughput-oriented drain for background workers and page startup
-    // without frame demand. No JS callback is interrupted by this budget.
+    // throughput-oriented drain for background workers. A loading page
+    // still gets a finite slice so paint and input are serviced between
+    // portions even without rAF, animation or media demand yet. No JS
+    // callback is interrupted by this budget.
     pub(super) fn frame_deadline(&self, start: f64) -> f64 {
         let base = if self.page_visible
-            && (!self.raf_queue.is_empty()
+            && (self.page_loading
+                || !self.raf_queue.is_empty()
                 || self.animations.busy()
                 || self.suppress_idle
                 || self.has_playing_media())
         {
-            // A frame callback can be bracketed by the preceding turn's
-            // post-frame drain and the next turn's pre-frame dispatch.
-            start + 8.
+            let slice = if self.page_loading && self.raf_queue.is_empty() {
+                LOADING_FRAME_BUDGET_MS
+            } else {
+                // A frame callback can be bracketed by the preceding
+                // turn's post-frame drain and the next turn's pre-frame
+                // dispatch.
+                8.
+            };
+            start + slice
         } else {
             f64::INFINITY
         };
@@ -147,12 +161,17 @@ impl JsRuntime {
 
     pub(crate) fn frame_budget_ms(&self) -> f64 {
         let base = if self.page_visible
-            && (!self.raf_queue.is_empty()
+            && (self.page_loading
+                || !self.raf_queue.is_empty()
                 || self.animations.busy()
                 || self.suppress_idle
                 || self.has_playing_media())
         {
-            8.0
+            if self.page_loading && self.raf_queue.is_empty() {
+                LOADING_FRAME_BUDGET_MS
+            } else {
+                8.0
+            }
         } else {
             f64::INFINITY
         };
@@ -631,4 +650,42 @@ pub(super) fn pump_ready_tasks(rt: &mut JsRuntime, start: f64, frame_deadline: f
         }
     }
     ran
+}
+
+#[cfg(test)]
+mod loading_budget_tests {
+    use super::*;
+    use ferrum_html::parse_html;
+
+    fn runtime() -> JsRuntime {
+        JsRuntime::new(
+            parse_html("<body>"),
+            Url::parse("https://test.example/").unwrap(),
+            HttpClient::new(),
+        )
+    }
+
+    #[test]
+    fn a_loading_visible_page_gets_a_finite_frame_budget() {
+        let mut rt = runtime();
+        rt.page_visible = true;
+        assert!(rt.frame_budget_ms().is_infinite());
+        assert_eq!(rt.frame_deadline(100.), f64::INFINITY);
+        rt.page_loading = true;
+        assert_eq!(rt.frame_budget_ms(), LOADING_FRAME_BUDGET_MS);
+        assert_eq!(rt.frame_deadline(100.), 100. + LOADING_FRAME_BUDGET_MS);
+        // With rAF demand the interactive 8 ms slice stays in force.
+        let id = rt.task_id().unwrap();
+        let JsVal::Object(f) = rt.eval_script("function f(){}; f").unwrap() else {
+            panic!("a callable was expected");
+        };
+        rt.raf_queue.insert(id, f);
+        rt.scheduling.raf_realms.insert(id, 0);
+        assert_eq!(rt.frame_budget_ms(), 8.0);
+        assert_eq!(rt.frame_deadline(100.), 108.);
+        // An invisible page never gets a budget from loading alone.
+        rt.page_visible = false;
+        assert!(rt.frame_budget_ms().is_infinite());
+        assert_eq!(rt.frame_deadline(100.), f64::INFINITY);
+    }
 }

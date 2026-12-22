@@ -485,6 +485,12 @@ fn build_with_cache(ctx: LayoutContext<'_>, text_cache: Option<&mut TextLayoutCa
 }
 
 impl LayoutTree {
+    /// Read-only view of the laid-out root node. Structural edits stay
+    /// crate-private so every tree change reaches `invalidate_placements`.
+    pub fn root(&self) -> &LayoutNode {
+        &self.root
+    }
+
     /// A new wheel impulse may move this surface without a hit test only if
     /// there is a single scroll root and all fixed layers are independently
     /// replayable foreground groups. Never split an effects group.
@@ -932,6 +938,9 @@ impl LayoutTree {
     /// Apply paint-only style updates (e.g. `:hover` color/background/underline/opacity)
     /// directly onto the existing `LayoutTree` without running layout.
     pub fn update_paint_styles(&mut self, changed: &HashMap<NodeId, ComputedStyle>) {
+        // The traversal writes into the node tree, which would invalidate the
+        // shared-reference provenance of the cached placement node pointers.
+        self.invalidate_placement_nodes();
         if changed.is_empty() {
             return;
         }
@@ -1926,6 +1935,9 @@ impl LayoutTree {
     /// Hit testing, sticky positioning and the paint pass share this tree.
     /// Returns `true` if any box bounds changed (e.g. via `transform`).
     pub fn update_layers(&mut self, layers: &HashMap<NodeId, ComputedStyle>) -> bool {
+        // The traversal writes into the node tree, which would invalidate the
+        // shared-reference provenance of the cached placement node pointers.
+        self.invalidate_placement_nodes();
         if layers.is_empty() {
             return false;
         }

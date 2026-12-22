@@ -44,8 +44,26 @@ p {margin:0 0 16px;color:var(--muted);font:400 14px/20px var(--font-ui)}
   color:var(--on-primary);background:var(--primary);font:600 14px/20px var(--font-ui);
   cursor:pointer
 }
-#edit-preferences:hover {background:#bd1037}
-#edit-preferences:focus-visible {box-shadow:0 0 0 4px var(--focus-ring)}
+#edit-preferences:hover,.form button:hover {background:#bd1037}
+#edit-preferences:focus-visible,.form button:focus-visible {box-shadow:0 0 0 4px var(--focus-ring)}
+/* Issue form on `about:help`. */
+.form {padding:20px}
+.form label {display:block;margin:0 0 6px;color:var(--text);font:500 15px/22px var(--font-ui)}
+.form input,.form textarea {
+  display:block;width:100%;margin:0 0 18px;padding:10px 14px;
+  background:var(--bg);color:var(--text);border:1px solid var(--edge);border-radius:10px;
+  font:400 15px/22px var(--font-ui)
+}
+.form textarea {min-height:232px;font:400 13px/20px var(--font-mono)}
+.form input:focus,.form textarea:focus {border-color:var(--focus);box-shadow:0 0 0 3px var(--focus-ring);outline:none}
+.form input::placeholder {color:var(--muted)}
+.form .actions {display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.form .actions span {color:var(--muted);font:400 14px/20px var(--font-ui)}
+.form button {
+  padding:0 18px;height:40px;border:0;border-radius:9px;
+  color:var(--on-primary);background:var(--primary);font:600 14px/20px var(--font-ui);
+  cursor:pointer
+}
 .mono {font:400 14px/20px var(--font-mono);color:var(--muted)}
 kbd {
   display:inline-block;white-space:nowrap;font:500 13px/18px var(--font-mono);

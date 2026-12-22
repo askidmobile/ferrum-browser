@@ -325,4 +325,23 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     demo_row_wasm: "WebAssembly 1.0 dekoderi va stek-VM",
     demo_card_canvas: "4. Interaktiv Canvas 2D",
     demo_canvas_label: "HTML5 Canvas 2D konteksti — Sof Rust",
+
+    // --- About page (`about:ferrum`) & Help page (`about:help`) ---
+    about_title: "Ferrum haqida",
+    about_tagline: "Tashqi kutubxonalarsiz, sof Rust tilida noldan yozilgan toʻliq funksiyali veb-brauzer va modulli dvigatel.",
+    about_version: "Versiya",
+    about_website: "Veb-sayt",
+    about_source_code: "Manba kodi",
+    about_license: "Litsenziya",
+    help_title: "Yordam",
+    help_lead: "Xatolik topdingizmi yoki gʻoyangiz bormi? Muammoni tasvirlang — GitHub-da yangi masala shakli ochiladi.",
+    help_section_report: "Muammo haqida xabar berish",
+    help_issue_title_label: "Sarlavha",
+    help_issue_title_placeholder: "Qisqacha: nima boʻldi?",
+    help_issue_body_label: "Tavsif",
+    help_issue_submit: "GitHub-dagi masala shaklini ochish",
+    help_issue_account_note: "Nashr etish uchun GitHub hisobi kerak. Yuborishdan oldin maydonlarni tahrirlashingiz mumkin.",
+    help_section_links: "Foydali havolalar",
+    help_link_issues: "GitHub-dagi barcha masalalar",
+    help_issue_template: "### Nima boʻldi?\n\n\n### Diagnostika\n- Ferrum Browser {version}\n- {os}\n- Interfeys tili: {lang}\n",
 };

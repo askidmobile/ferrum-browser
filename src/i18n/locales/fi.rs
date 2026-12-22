@@ -325,4 +325,23 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     demo_row_wasm: "WebAssembly 1.0 -purkaja ja pinopohjainen VM",
     demo_card_canvas: "4. Interaktiivinen Canvas 2D",
     demo_canvas_label: "HTML5 Canvas 2D -konteksti — Puhdas Rust",
+
+    // --- About page (`about:ferrum`) & Help page (`about:help`) ---
+    about_title: "Tietoja Ferrumista",
+    about_tagline: "Täysiverinen selain ja modulaarinen moottori, kirjoitettu alusta alkaen puhtaalla Rustilla ilman ulkoisia riippuvuuksia.",
+    about_version: "Versio",
+    about_website: "Verkkosivusto",
+    about_source_code: "Lähdekoodi",
+    about_license: "Lisenssi",
+    help_title: "Ohje",
+    help_lead: "Löysitkö virheen tai sinulla on idea? Kuvaile ongelma, niin GitHub avautuu uuden ilmoituksen lomakkeeseen.",
+    help_section_report: "Ilmoita ongelmasta",
+    help_issue_title_label: "Otsikko",
+    help_issue_title_placeholder: "Lyhyesti: mitä tapahtui?",
+    help_issue_body_label: "Kuvaus",
+    help_issue_submit: "Avaa ilmoituslomake GitHubissa",
+    help_issue_account_note: "Julkaiseminen vaatii GitHub-tilin. Voit muokata kenttiä ennen lähettämistä.",
+    help_section_links: "Hyödylliset linkit",
+    help_link_issues: "Kaikki ilmoitukset GitHubissa",
+    help_issue_template: "### Mitä tapahtui?\n\n\n### Diagnostiikka\n- Ferrum Browser {version}\n- {os}\n- Käyttöliittymän kieli: {lang}\n",
 };
