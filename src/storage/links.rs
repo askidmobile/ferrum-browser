@@ -35,6 +35,8 @@ pub(crate) fn destination(input: &str) -> Option<Url> {
                     | "about:webgl"
                     | "about:wasm"
                     | "about:demo"
+                    | "about:ferrum"
+                    | "about:help"
             ) =>
         {
             Some(u)

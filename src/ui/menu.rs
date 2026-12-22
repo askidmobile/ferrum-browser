@@ -83,6 +83,9 @@ impl ContextMenu {
                 add(s.settings, "Ctrl+,", false, Act::Show(Page::Preferences));
                 add(s.site_data, "", false, Act::Library("about:cache"));
                 add(s.devtools, "F12", false, Act::DeveloperTools);
+                // Appended last: submenus return to Main by index.
+                add(s.help_title, "F1", false, Act::Library("about:help"));
+                add(s.about_title, "", false, Act::Library("about:ferrum"));
             }
             Page::Preferences => {
                 add(s.menu_main, "", false, Act::Show(Page::Main));
@@ -417,5 +420,40 @@ pub(super) fn paint(
         let thumb_h = (track_h * (shown_body / total_body)).clamp(20., track_h);
         let thumb_y = track_top + frac * (track_h - thumb_h);
         painter.fill_rounded_rect(x + w - 8., thumb_y, 4., thumb_h, [2.; 4], pal.border);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::BrowserStorage;
+
+    #[test]
+    fn main_menu_ends_with_help_and_about_after_the_indexed_entries() {
+        let profile = BrowserStorage::in_memory();
+        let menu = ContextMenu::browser(MenuPage::Main, &profile, 1., None);
+        // Submenus return to the Zoom (5) and Settings (6) rows by index.
+        assert_eq!(
+            menu.items[5].1,
+            ContextMenuAction::Browser(BrowserCommand::Show(MenuPage::Zoom))
+        );
+        assert_eq!(
+            menu.items[6].1,
+            ContextMenuAction::Browser(BrowserCommand::Show(MenuPage::Preferences))
+        );
+        assert_eq!(
+            menu.items[9].1,
+            ContextMenuAction::Browser(BrowserCommand::Library("about:help"))
+        );
+        assert_eq!(
+            menu.items[10].1,
+            ContextMenuAction::Browser(BrowserCommand::Library("about:ferrum"))
+        );
+        assert_eq!(menu.items[9].0, Language::En.strings().help_title);
+        assert_eq!(menu.items[10].0, Language::En.strings().about_title);
+        assert_eq!(menu.hints[9], ("F1".to_owned(), false));
+        assert_eq!(menu.hints[10], (String::new(), false));
+        assert_eq!(menu.items.len(), 11);
+        assert_eq!(menu.hints.len(), menu.items.len());
     }
 }

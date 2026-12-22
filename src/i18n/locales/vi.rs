@@ -325,4 +325,23 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     demo_row_wasm: "Bộ giải mã và máy ảo ngăn xếp WebAssembly 1.0",
     demo_card_canvas: "4. Canvas 2D tương tác",
     demo_canvas_label: "Ngữ cảnh HTML5 Canvas 2D — Thuần Rust",
+
+    // --- About page (`about:ferrum`) & Help page (`about:help`) ---
+    about_title: "Giới thiệu về Ferrum",
+    about_tagline: "Trình duyệt web đầy đủ tính năng và động cơ theo mô-đun, được viết từ đầu bằng Rust thuần, không có thư viện bên ngoài.",
+    about_version: "Phiên bản",
+    about_website: "Trang web",
+    about_source_code: "Mã nguồn",
+    about_license: "Giấy phép",
+    help_title: "Trợ giúp",
+    help_lead: "Bạn tìm thấy lỗi hoặc có ý tưởng? Hãy mô tả vấn đề, biểu mẫu vấn đề mới trên GitHub sẽ mở ra.",
+    help_section_report: "Báo cáo vấn đề",
+    help_issue_title_label: "Tiêu đề",
+    help_issue_title_placeholder: "Ngắn gọn: đã xảy ra chuyện gì?",
+    help_issue_body_label: "Mô tả",
+    help_issue_submit: "Mở biểu mẫu vấn đề trên GitHub",
+    help_issue_account_note: "Để đăng cần có tài khoản GitHub. Bạn có thể chỉnh sửa các trường trước khi gửi.",
+    help_section_links: "Liên kết hữu ích",
+    help_link_issues: "Tất cả vấn đề trên GitHub",
+    help_issue_template: "### Đã xảy ra chuyện gì?\n\n\n### Thông tin chẩn đoán\n- Ferrum Browser {version}\n- {os}\n- Ngôn ngữ giao diện: {lang}\n",
 };

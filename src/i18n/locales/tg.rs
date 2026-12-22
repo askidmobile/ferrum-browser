@@ -325,4 +325,23 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     demo_row_wasm: "Рамзкушо ва стек-VM-и WebAssembly 1.0",
     demo_card_canvas: "4. Canvas 2D-и интерактивӣ",
     demo_canvas_label: "Муҳити HTML5 Canvas 2D — Rust-и холис",
+
+    // --- About page (`about:ferrum`) & Help page (`about:help`) ---
+    about_title: "Дар бораи Ferrum",
+    about_tagline: "Браузери пурраи веб ва муҳаррики модулӣ, аз сифр дар Rust-и пок навишташуда, бе китобхонаҳои берунӣ.",
+    about_version: "Версия",
+    about_website: "Веб-сайт",
+    about_source_code: "Коди манбаъ",
+    about_license: "Иҷозатнома",
+    help_title: "Кумак",
+    help_lead: "Хато ёфтед ё идея доред? Мушкилиро тавсиф кунед — дар GitHub шакли масалаи нав кушода мешавад.",
+    help_section_report: "Гузориш дар бораи мушкилӣ",
+    help_issue_title_label: "Сарлавҳа",
+    help_issue_title_placeholder: "Мухтасар: чӣ рух дод?",
+    help_issue_body_label: "Тавсиф",
+    help_issue_submit: "Кушодани шакли масала дар GitHub",
+    help_issue_account_note: "Барои нашр кардан ҳисоби GitHub лозим аст. Пеш аз фиристодан майдонҳоро тағйир диҳед.",
+    help_section_links: "Пайвандҳои муфид",
+    help_link_issues: "Ҳамаи масалаҳо дар GitHub",
+    help_issue_template: "### Чӣ рух дод?\n\n\n### Диагностика\n- Ferrum Browser {version}\n- {os}\n- Забони интерфейс: {lang}\n",
 };

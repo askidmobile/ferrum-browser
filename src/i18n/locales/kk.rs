@@ -325,4 +325,23 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     demo_row_wasm: "WebAssembly 1.0 декодері және стек-VM",
     demo_card_canvas: "4. Интерактивті Canvas 2D",
     demo_canvas_label: "HTML5 Canvas 2D контексті — Таза Rust",
+
+    // --- About page (`about:ferrum`) & Help page (`about:help`) ---
+    about_title: "Ferrum туралы",
+    about_tagline: "Сыртқы тәуелділіктерсіз, таза Rust тілінде нөлден жазылған толыққанды веб-браузер мен модульдік қозғалтқыш.",
+    about_version: "Нұсқа",
+    about_website: "Веб-сайт",
+    about_source_code: "Бастапқы код",
+    about_license: "Лицензия",
+    help_title: "Көмек",
+    help_lead: "Қате таптыңыз ба немесе идеяңыз бар ма? Мәселені сипаттаңыз — GitHub-да жаңа мәселе формасы ашылады.",
+    help_section_report: "Мәселені хабарлау",
+    help_issue_title_label: "Тақырып",
+    help_issue_title_placeholder: "Қысқаша: не болды?",
+    help_issue_body_label: "Сипаттама",
+    help_issue_submit: "GitHub-дағы мәселе формасын ашу",
+    help_issue_account_note: "Жариялау үшін GitHub аккаунты қажет. Жібермес бұрын өрістерді өңдей аласыз.",
+    help_section_links: "Пайдалы сілтемелер",
+    help_link_issues: "GitHub-дағы барлық мәселелер",
+    help_issue_template: "### Не болды?\n\n\n### Диагностика\n- Ferrum Browser {version}\n- {os}\n- Интерфейс тілі: {lang}\n",
 };

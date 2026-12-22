@@ -168,7 +168,7 @@ impl BrowserApp {
             ))
             || (mods.alt && matches!(key, Key::Left | Key::Right | Key::Home))
             || (mods.alt && key == Key::Char('f'))
-            || matches!(key, Key::F5 | Key::F10 | Key::F12)
+            || matches!(key, Key::F1 | Key::F5 | Key::F10 | Key::F12)
         {
             self.exit_fullscreen(window);
         }

@@ -94,8 +94,9 @@ The browser shell and 11 library crates live in this repository. On Windows, Fer
 - Multi-tab UI with tab overflow and recently closed tab restore (`Ctrl+Shift+T`).
 - Omnibox with URL/search autofill, security/TLS/cache/cookie popover, bookmarks bar, history, downloads manager (`about:downloads`), find-in-page, zoom 50–300%, dark and light themes.
 - Open **DevTools** with `F12` or `Ctrl+Shift+I`. Inspect DOM nodes and computed CSS in Elements, run JavaScript in Console and compare request status, cache use, sizes and durations in Network.
+- **About and Help**: the start page footer shows the build version, [askid.tech](https://askid.tech) and the [GitHub repository](https://github.com/askidmobile/ferrum-browser). Open **About** (`about:ferrum`) and **Help** (`about:help`, `F1`) from the main menu; Help opens a prefilled GitHub issue form that carries the version, platform and interface language.
 - **Multilingual UI (36 languages)**: automatic OS language detection on first launch (falling back to English when unsupported), live language switching from Preferences (`Ctrl+,` -> Language) persisted in `browser_data/settings.tsv`, full RTL layout & Arabic contextual shaping, Thai/CJK/Georgian/Cyrillic/Greek/Latin system font fallback chains, and live updates to HTTP `Accept-Language`, `navigator.language(s)` and `Intl` defaults.
-- Built-in pages: `about:home`, `about:demo`, `about:webgl`, `about:wasm`, `about:bookmarks`, `about:history`, `about:downloads`, `about:cache`, `about:settings`, and `view-source:`.
+- Built-in pages: `about:home`, `about:demo`, `about:webgl`, `about:wasm`, `about:bookmarks`, `about:history`, `about:downloads`, `about:cache`, `about:settings`, `about:ferrum`, `about:help`, and `view-source:`.
 
 ## Architecture
 

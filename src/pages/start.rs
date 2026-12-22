@@ -172,6 +172,18 @@ fn tools(lang: Language) -> String {
     .collect()
 }
 
+/// Footer of the start page: build version, author's website and repository.
+/// Like the rest of the page it stays inert until the user clicks a link.
+fn footer() -> String {
+    format!(
+        r#"<a href="about:ferrum">Ferrum Browser {version}</a><a href="{website}" rel="noreferrer">{website_label}</a><a href="{repository}" rel="noreferrer">GitHub</a>"#,
+        version = super::VERSION,
+        website = escape_html(super::WEBSITE_URL),
+        website_label = escape_html(&super::host_label(super::WEBSITE_URL)),
+        repository = escape_html(super::REPOSITORY_URL),
+    )
+}
+
 pub(super) fn home(storage: &BrowserStorage, dark: bool) -> String {
     let lang = storage.settings.language;
     let s = lang.strings();
@@ -196,13 +208,14 @@ pub(super) fn home(storage: &BrowserStorage, dark: bool) -> String {
     <h1><img class="logo" src="{logo}" alt="Ferrum" width="340" height="78"></h1>
     {form}
     <div class="shortcuts">{items}</div>
-    </main></body></html>"#,
+    </main><footer>{footer}</footer></body></html>"#,
         lang_code = lang.code(),
         dir = lang.dir(),
         title = escape_html(s.new_tab),
         nav_aria = escape_html(s.start_quick_actions_aria),
         css = include_str!("start.css"),
         tools = tools(lang),
-        items = shortcuts(storage, lang)
+        items = shortcuts(storage, lang),
+        footer = footer()
     )
 }

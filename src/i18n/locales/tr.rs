@@ -325,4 +325,23 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     demo_row_wasm: "WebAssembly 1.0 kod çözücü ve yığın VM",
     demo_card_canvas: "4. Etkileşimli Canvas 2D",
     demo_canvas_label: "HTML5 Canvas 2D Bağlamı — Saf Rust",
+
+    // --- About page (`about:ferrum`) & Help page (`about:help`) ---
+    about_title: "Ferrum Hakkında",
+    about_tagline: "Saf Rust ile sıfırdan yazılmış, dış bağımlılığı olmayan tam donanımlı bir web tarayıcısı ve modüler motor.",
+    about_version: "Sürüm",
+    about_website: "Web sitesi",
+    about_source_code: "Kaynak kodu",
+    about_license: "Lisans",
+    help_title: "Yardım",
+    help_lead: "Bir hata mı buldunuz ya da bir fikriniz mi var? Sorunu açıklayın; GitHub'daki yeni sorun formu açılır.",
+    help_section_report: "Sorun bildir",
+    help_issue_title_label: "Başlık",
+    help_issue_title_placeholder: "Kısaca: ne oldu?",
+    help_issue_body_label: "Açıklama",
+    help_issue_submit: "GitHub'daki sorun formunu aç",
+    help_issue_account_note: "Yayımlamak için bir GitHub hesabı gereklidir. Göndermeden önce alanları düzenleyebilirsiniz.",
+    help_section_links: "Faydalı bağlantılar",
+    help_link_issues: "GitHub'daki tüm sorunlar",
+    help_issue_template: "### Ne oldu?\n\n\n### Tanılama\n- Ferrum Browser {version}\n- {os}\n- Arayüz dili: {lang}\n",
 };

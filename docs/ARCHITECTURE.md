@@ -69,7 +69,7 @@
 
 1. **Навигация (`Navigation`)**:
    - Ввод пользователя в омнибоксе преобразуется через `ferrum_net::Url::from_user_input`:
-     - Внутренние схемы (`about:home`, `about:demo`, `about:webgl`, `about:wasm`, `about:bookmarks`, `about:history`, `about:settings`, `view-source:...`) генерируются мгновенно в памяти.
+     - Внутренние схемы (`about:home`, `about:demo`, `about:webgl`, `about:wasm`, `about:bookmarks`, `about:history`, `about:settings`, `about:ferrum`, `about:help`, `view-source:...`) генерируются мгновенно в памяти.
      - Домены (`example.com`) разворачиваются в `https://example.com/`.
      - Поисковые запросы (`rust webgl tutorial`) направляются в поисковую систему (`https://html.duckduckgo.com/html/?q=...`).
 2. **Сетевая загрузка (`Resource Fetching`)**:

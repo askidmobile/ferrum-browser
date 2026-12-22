@@ -819,6 +819,26 @@ define_strings! {
     demo_row_wasm,
     demo_card_canvas,
     demo_canvas_label,
+
+    // --- About page (`about:ferrum`) & Help page (`about:help`) ---
+    about_title,
+    about_tagline,
+    about_version,
+    about_website,
+    about_source_code,
+    about_license,
+    help_title,
+    help_lead,
+    help_section_report,
+    help_issue_title_label,
+    help_issue_title_placeholder,
+    help_issue_body_label,
+    help_issue_submit,
+    help_issue_account_note,
+    help_section_links,
+    help_link_issues,
+    /// Template `{version}`, `{os}`, `{lang}`: default text of the issue description.
+    help_issue_template,
 }
 
 impl Strings {
@@ -952,6 +972,19 @@ impl Strings {
     /// Formats the live hung/busy thread alert banner (`"Main thread busy: {time}…"`).
     pub fn perf_stalled_banner_label(&self, time: &str) -> String {
         fmt1(self.perf_stalled_banner, "{time}", time)
+    }
+
+    /// Formats the default issue description on `about:help`.
+    pub fn help_issue_body(&self, version: &str, platform: &str, lang: &str) -> String {
+        fmt3(
+            self.help_issue_template,
+            "{version}",
+            version,
+            "{os}",
+            platform,
+            "{lang}",
+            lang,
+        )
     }
 }
 
@@ -1112,7 +1145,11 @@ mod tests {
         ("tab_loading_view_source", &["{url}"]),
         ("wasm_metrics_fractal", &["{size}", "{iters}", "{dt}", "{cx}", "{cy}"]),
         ("wasm_metrics_fib", &["{res}", "{dt}"]),
+        ("help_issue_template", &["{version}", "{os}", "{lang}"]),
     ];
+
+    /// The only multiline fields: line feeds are part of their text.
+    const MULTILINE_FIELDS: &[&str] = &["startup_window_error", "help_issue_template"];
 
     /// Validates that every field in `s` is non-empty, free of stray control characters,
     /// and preserves all required `{placeholder}` tokens.
@@ -1129,7 +1166,7 @@ mod tests {
             for ch in value.chars() {
                 if ch.is_control() {
                     assert!(
-                        name == "startup_window_error" && ch == '\n',
+                        ch == '\n' && MULTILINE_FIELDS.contains(&name),
                         "language {:?} ({}): unexpected control char {ch:?} in `{name}`",
                         lang,
                         lang.code()
@@ -1385,6 +1422,25 @@ mod tests {
         assert_eq!(
             Language::En.strings().search_placeholder("Google", false),
             "Search Google"
+        );
+
+        // Every catalog keeps the diagnostics lines of the issue template.
+        for &lang in &Language::ALL {
+            let body = lang.strings().help_issue_body("1.2.3", "Test OS", "xx");
+            for line in [
+                "Ferrum Browser 1.2.3",
+                "Test OS",
+                "xx",
+                "\n### ",
+                "\n- Ferrum Browser",
+            ] {
+                assert!(body.contains(line), "{}: {body:?}", lang.code());
+            }
+            assert!(body.ends_with('\n') && !body.contains('{'), "{}: {body:?}", lang.code());
+        }
+        assert_eq!(
+            Language::Ru.strings().help_issue_body("0.3.0", "Windows x64", "ru"),
+            "### Что произошло?\n\n\n### Диагностика\n- Ferrum Browser 0.3.0\n- Windows x64\n- Язык интерфейса: ru\n"
         );
 
         // Byte & duration formatters respect units and decimal separator.

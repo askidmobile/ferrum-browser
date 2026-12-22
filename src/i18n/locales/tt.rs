@@ -325,4 +325,23 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     demo_row_wasm: "WebAssembly 1.0 декодеры һәм стек-ВМ",
     demo_card_canvas: "4. Интерактив Canvas 2D",
     demo_canvas_label: "HTML5 Canvas 2D контексты — Саф Rust",
+
+    // --- About page (`about:ferrum`) & Help page (`about:help`) ---
+    about_title: "Ferrum турында",
+    about_tagline: "Тышкы бәйләнешләрсез, саф Rust телендә нульдән язылган тулы күләмле веб-браузер һәм модульле двигатель.",
+    about_version: "Версия",
+    about_website: "Веб-сайт",
+    about_source_code: "Чыганак код",
+    about_license: "Лицензия",
+    help_title: "Ярдәм",
+    help_lead: "Хаталык таптыгызмы яки тәкъдимегез бармы? Мәсьәләне тасвирлагыз — GitHub-та яңа мәсьәлә формасы ачылачак.",
+    help_section_report: "Мәсьәлә турында хәбәр итү",
+    help_issue_title_label: "Исем",
+    help_issue_title_placeholder: "Кыскача: нәрсә булды?",
+    help_issue_body_label: "Тасвирлама",
+    help_issue_submit: "GitHub-тагы мәсьәлә формасын ачу",
+    help_issue_account_note: "Урнаштыру өчен GitHub аккаунты кирәк. Җибәрүдән алда кырларны үзгәртеп була.",
+    help_section_links: "Файдалы сылтамалар",
+    help_link_issues: "GitHub-тагы барлык мәсьәләләр",
+    help_issue_template: "### Нәрсә булды?\n\n\n### Диагностика\n- Ferrum Browser {version}\n- {os}\n- Интерфейс теле: {lang}\n",
 };

@@ -325,4 +325,23 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     demo_row_wasm: "فاكّ ترميز WebAssembly 1.0 والآلة الافتراضية المكدسية",
     demo_card_canvas: "4. لوحة Canvas 2D التفاعلية",
     demo_canvas_label: "سياق HTML5 Canvas 2D — Rust خالص",
+
+    // --- About page (`about:ferrum`) & Help page (`about:help`) ---
+    about_title: "عن Ferrum",
+    about_tagline: "متصفح ويب متكامل ومحرّك معياري مكتوبان من الصفر بلغة Rust الخالصة، دون أي مكتبات خارجية.",
+    about_version: "الإصدار",
+    about_website: "الموقع",
+    about_source_code: "الكود المصدري",
+    about_license: "الترخيص",
+    help_title: "المساعدة",
+    help_lead: "وجدت خطأً أو لديك فكرة؟ صف المشكلة وسيُفتح نموذج المشكلة على GitHub.",
+    help_section_report: "الإبلاغ عن مشكلة",
+    help_issue_title_label: "العنوان",
+    help_issue_title_placeholder: "باختصار: ما الذي حدث؟",
+    help_issue_body_label: "الوصف",
+    help_issue_submit: "فتح نموذج المشكلة على GitHub",
+    help_issue_account_note: "يتطلب النشر حسابًا على GitHub. يمكنك تعديل الحقول قبل الإرسال.",
+    help_section_links: "روابط مفيدة",
+    help_link_issues: "كل المشكلات على GitHub",
+    help_issue_template: "### ما الذي حدث؟\n\n\n### معلومات التشخيص\n- Ferrum Browser {version}\n- {os}\n- لغة الواجهة: {lang}\n",
 };

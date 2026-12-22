@@ -7,6 +7,27 @@ use crate::i18n::{Language, format_download_size};
 use crate::storage::BrowserStorage;
 use ferrum_net::{base64, HttpClient};
 
+/// Version of this build, shown on the start page and `about:ferrum`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Author's website (`homepage` in `Cargo.toml`).
+pub const WEBSITE_URL: &str = env!("CARGO_PKG_HOMEPAGE");
+
+/// Source repository (`repository` in `Cargo.toml`); `about:help` opens its issue form.
+pub const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
+
+/// Short identifier of the project license; kept in step with `LICENSE` by a test.
+pub const LICENSE_ID: &str = "MITNC-1.0";
+
+/// Address without scheme, `www.` and trailing slash, as shown in link text.
+fn host_label(url: &str) -> String {
+    url.trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("www.")
+        .trim_end_matches('/')
+        .to_owned()
+}
+
 pub fn generate_internal_page(
     url_str: &str,
     path: &str,
@@ -30,7 +51,7 @@ pub fn generate_internal_page(
             format!("{} — Ferrum", s.demo_title),
             page_demo(dark_mode, lang),
         ),
-        "bookmarks" | "history" | "downloads" | "cache" | "settings" => {
+        "bookmarks" | "history" | "downloads" | "cache" | "settings" | "ferrum" | "help" => {
             library::view(&page, storage, http, dark_mode)
         }
         "invalid-url" => (
@@ -1387,6 +1408,117 @@ mod design_tests {
         let dark = generate_internal_page("about:downloads", "downloads", &storage, &http, true).1;
         assert!(dark.contains("body class=\"dark\""));
         assert!(dark.contains("#101114"));
+    }
+
+    #[test]
+    fn start_page_footer_links_version_site_and_repository() {
+        let storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let (_, light) = generate_internal_page("about:home", "home", &storage, &http, false);
+        let footer = light
+            .split_once("<footer>")
+            .and_then(|(_, rest)| rest.split_once("</footer>"))
+            .map(|(inner, _)| inner)
+            .expect("start page footer");
+        let expected = format!(
+            r#"<a href="about:ferrum">Ferrum Browser {version}</a><a href="{website}" rel="noreferrer">{host}</a><a href="{repository}" rel="noreferrer">GitHub</a>"#,
+            version = VERSION,
+            website = WEBSITE_URL,
+            host = host_label(WEBSITE_URL),
+            repository = REPOSITORY_URL,
+        );
+        assert_eq!(footer, expected);
+        assert_eq!(light.matches("<footer>").count(), 1);
+        assert!(light.ends_with("</footer></body></html>"));
+        // Links only: opening the page still loads nothing from the network.
+        assert!(!light.contains("<script src") && !light.contains("<link "));
+
+        // The footer reports the same build the network stack announces.
+        assert_eq!(VERSION, ferrum_net::http::FERRUM_VERSION);
+        assert_eq!(host_label("https://www.example.com/"), "example.com");
+        assert!(host_label(WEBSITE_URL).contains('.'));
+        assert!(REPOSITORY_URL.starts_with("https://"));
+    }
+
+    #[test]
+    fn about_and_help_pages_list_project_links_in_every_direction() {
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let (title, about) =
+            generate_internal_page("about:ferrum", "ferrum", &storage, &http, false);
+        assert_eq!(title, "About Ferrum");
+        assert!(about.contains("<h1>About Ferrum</h1>"));
+        assert!(about.contains(&format!(
+            r#"<strong dir="ltr">{VERSION}</strong>"#
+        )));
+        assert!(about.contains(&format!(
+            r#"<a class="row link" href="{WEBSITE_URL}" rel="noreferrer"><span>Website</span><strong><span dir="ltr">{}</span> ›</strong></a>"#,
+            host_label(WEBSITE_URL)
+        )));
+        assert!(about.contains(&format!(
+            r#"<a class="row link" href="{REPOSITORY_URL}" rel="noreferrer"><span>Source code</span><strong>GitHub ›</strong></a>"#
+        )));
+        assert!(about.contains(&format!(
+            r#"<a class="row link" href="{REPOSITORY_URL}/blob/HEAD/LICENSE" rel="noreferrer"><span>License</span><strong><span dir="ltr">{LICENSE_ID}</span> ›</strong></a>"#
+        )));
+        assert!(about.contains(r#"<a class="row link" href="about:help"><span>Help</span>"#));
+        // Shown to users, so it has to be the identifier the license file declares.
+        assert!(include_str!("../LICENSE").contains(LICENSE_ID));
+        // Both pages stand beside the library sections: no section is highlighted.
+        fn nav(html: &str) -> &str {
+            html.split_once("<nav ")
+                .and_then(|(_, rest)| rest.split_once("</nav>"))
+                .map(|(nav, _)| nav)
+                .unwrap_or_default()
+        }
+        assert!(!nav(&about).contains("aria-current"));
+
+        let (title, help) = generate_internal_page("about:help", "help", &storage, &http, false);
+        assert_eq!(title, "Help");
+        assert!(help.contains(&format!(
+            r#"<form action="{REPOSITORY_URL}/issues/new" method="get" rel="noreferrer">"#
+        )));
+        assert!(help.contains(r#"<input id="issue-title" name="title" type="text""#));
+        let template = Language::En
+            .strings()
+            .help_issue_body(VERSION, &library::platform(), "en");
+        assert!(help.contains(&format!(
+            r#"<textarea id="issue-body" name="body" rows="12">{}</textarea>"#,
+            escape_html(&template)
+        )));
+        assert!(help.contains(&format!(
+            r#"<a class="row link" href="{REPOSITORY_URL}/issues" rel="noreferrer"><span>All issues on GitHub</span>"#
+        )));
+        assert!(help.contains(
+            r#"<a class="row link" href="about:ferrum"><span>About Ferrum</span>"#
+        ));
+        assert!(!nav(&help).contains("aria-current"));
+        // A plain form: nothing leaves the browser until it is submitted on GitHub.
+        assert!(!help.contains("<script"));
+        // Control: a library page does highlight its own section.
+        let (_, settings) =
+            generate_internal_page("about:settings", "settings", &storage, &http, false);
+        assert!(nav(&settings).contains("aria-current=\"page\""));
+
+        storage.settings.language = Language::Ru;
+        let (title, ru_help) = generate_internal_page("about:help", "help", &storage, &http, true);
+        assert_eq!(title, "Справка");
+        assert!(ru_help.contains(r#"<html lang="ru" dir="ltr">"#));
+        assert!(ru_help.contains("body class=\"dark\""));
+        assert!(ru_help.contains("<h1>Справка</h1>"));
+        assert!(ru_help.contains("- Язык интерфейса: ru"));
+        assert!(!ru_help.contains("<script"));
+
+        storage.settings.language = Language::Ar;
+        let (title, ar_about) =
+            generate_internal_page("about:ferrum", "ferrum", &storage, &http, false);
+        assert_eq!(title, Language::Ar.strings().about_title);
+        assert!(ar_about.contains(r#"<html lang="ar" dir="rtl">"#));
+        // The chevron flips with the direction; the address itself does not.
+        assert!(ar_about.contains(&format!(
+            r#"<strong><span dir="ltr">{}</span> ‹</strong>"#,
+            host_label(WEBSITE_URL)
+        )));
     }
 
     #[test]
