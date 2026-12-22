@@ -498,7 +498,7 @@ pub struct PromiseData {
 #[derive(Clone)]
 pub struct ErrorData {
     pub label: &'static str,
-    pub trace: Rc<str>,
+    pub(crate) trace: Rc<crate::errors::Trace>,
     pub dom: Option<Rc<DomError>>,
 }
 
