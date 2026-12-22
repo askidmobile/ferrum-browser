@@ -3585,9 +3585,9 @@ fn run_named<'a>(page: &'a Page, label: &str) -> &'a ferrum_layout::TextRun {
         b.text_runs
             .iter()
             .find(|run| run.text == text)
-            .or_else(|| b.children.iter().find_map(|c| find(c, text)))
+            .or_else(|| b.children().iter().find_map(|c| find(c, text)))
     }
-    find(&page.app.cur_tab().layout.as_ref().unwrap().root, label)
+    find(page.app.cur_tab().layout.as_ref().unwrap().root(), label)
         .unwrap_or_else(|| panic!("no text run {label}"))
 }
 

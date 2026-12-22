@@ -177,7 +177,11 @@ pub struct LayoutNode {
     pub pseudo_origin: Option<PseudoOrigin>,
     pub style: ComputedStyle,
     pub dims: Dimensions,
-    pub children: Vec<LayoutNode>,
+    /// Laid-out children. Crate-private: structural edits reallocate this
+    /// buffer, which would invalidate the `PlacementCache` node pointers of
+    /// the owning `LayoutTree`; layout code pairs every such edit with
+    /// `invalidate_placements`. External readers use [`LayoutNode::children`].
+    pub(crate) children: Vec<LayoutNode>,
     pub text_runs: Vec<TextRun>,
     pub list_marker: Option<(f32, f32, String)>,
     pub is_fixed: bool,
@@ -197,6 +201,19 @@ pub struct LayoutNode {
 }
 
 impl LayoutNode {
+    /// Read-only view of the laid-out children (see the field docs).
+    pub fn children(&self) -> &[LayoutNode] {
+        &self.children
+    }
+
+    /// Appends a child. Only usable on detached trees: outside the crate no
+    /// `&mut` to a plan-connected node is reachable (the root and the
+    /// children field are crate-private), and in-crate layout code pairs
+    /// structural edits with `invalidate_placements`.
+    pub fn add_child(&mut self, child: LayoutNode) {
+        self.children.push(child);
+    }
+
     pub fn new(dom_node: Option<NodeId>, style: ComputedStyle) -> Self {
         let is_fixed = style.position == ferrum_css::Position::Fixed;
         Self {
@@ -366,7 +383,10 @@ pub struct SearchMatch {
 
 #[derive(Debug, Clone)]
 pub struct LayoutTree {
-    pub root: LayoutNode,
+    /// Crate-private: the root is an inline field, so moving the tree moves
+    /// it; direct structural edits from outside would invalidate the
+    /// `PlacementCache` node pointers without the paired re-plan.
+    pub(crate) root: LayoutNode,
     pub(crate) plan: Vec<crate::stacking::Step>,
     pub(crate) static_nodes: Vec<crate::stacking::StaticNode>,
     pub(crate) dom_to_index: HashMap<NodeId, usize>,

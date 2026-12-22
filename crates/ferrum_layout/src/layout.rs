@@ -485,6 +485,12 @@ fn build_with_cache(ctx: LayoutContext<'_>, text_cache: Option<&mut TextLayoutCa
 }
 
 impl LayoutTree {
+    /// Read-only view of the laid-out root node. Structural edits stay
+    /// crate-private so every tree change reaches `invalidate_placements`.
+    pub fn root(&self) -> &LayoutNode {
+        &self.root
+    }
+
     /// A new wheel impulse may move this surface without a hit test only if
     /// there is a single scroll root and all fixed layers are independently
     /// replayable foreground groups. Never split an effects group.

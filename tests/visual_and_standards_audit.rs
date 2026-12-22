@@ -251,14 +251,14 @@ fn run_ya_and_alice_probe() {
                         return Some(bb);
                     }
                 }
-                for c in &ln.children {
+                for c in ln.children() {
                     if let Some(bb) = find_text_input(doc, c) {
                         return Some(bb);
                     }
                 }
                 None
             }
-            let bb = find_text_input(doc, &lt.root)
+            let bb = find_text_input(doc, lt.root())
                 .unwrap_or_else(|| panic!("{name} must have a visible text input/textarea"));
             let vp = ferrum_layout::Rect { x: 0.0, y: 112.0, width: 1268.0, height: 728.0 };
             let hit = tab
