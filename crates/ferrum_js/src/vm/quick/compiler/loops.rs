@@ -5,6 +5,8 @@ use super::*;
 pub(super) struct Loop<'a> {
     label: Option<&'a str>,
     iterator: bool,
+    handler_depth: usize,
+    finally_depth: usize,
     breaks: Vec<usize>,
     continues: Vec<usize>,
 }
@@ -14,6 +16,8 @@ impl<'a> Builder<'a> {
         self.loops.push(Loop {
             label: label.as_deref(),
             iterator,
+            handler_depth: self.handler_depth,
+            finally_depth: self.finally_depth,
             breaks: Vec::new(),
             continues: Vec::new(),
         });
@@ -36,12 +40,21 @@ impl<'a> Builder<'a> {
             .iter()
             .rposition(|scope| label.is_none() || label.as_deref() == scope.label)
             .ok_or(Reject::Loop)?;
+        // A break or continue crossing a try/finally boundary must run the
+        // handler first; the unit compiler does not model that.
+        if self.finally_depth > self.loops[index].finally_depth {
+            return Err(Reject::Statement);
+        }
         // A continue preserves the target's iterator. Every loop crossed
         // on the way out must still perform IteratorClose inside out.
         for i in (index + usize::from(resume)..self.loops.len()).rev() {
             if self.loops[i].iterator {
                 self.push(Op::IterClose)?;
             }
+        }
+        // Handlers of crossed try/catch blocks stay off the exception path.
+        for _ in self.loops[index].handler_depth..self.handler_depth {
+            self.push(Op::TryPop)?;
         }
         let target = &mut self.loops[index];
         if resume {

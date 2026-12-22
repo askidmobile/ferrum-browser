@@ -39,6 +39,70 @@ fn execute(source: &str, script: &str, compiled: bool) -> (String, usize) {
 }
 
 #[test]
+fn try_catch_finally_and_computed_callees_match_the_interpreter() {
+    for (definition, call, expected) in [
+        // A catch with a binding; the throw skips the rest of the body.
+        (
+            "function subject(){try{throw 'boom';return 'no'}catch(e){return 'c'+e}}",
+            "[subject(), subject()].join()",
+            "cboom,cboom",
+        ),
+        // finally on the normal path and on the throw path (via rethrow).
+        (
+            "var log='';function subject(x){try{try{if(x)throw 'e';log+='t'}finally{log+='f'}}catch(e){return log+'c'+e}return log+'n'}",
+            "[subject(0),subject(1),log].join()",
+            "tfn,tffce,tff",
+        ),
+        // A throw from the catch body runs the enclosing finally first.
+        (
+            "var log='';function subject(){try{try{throw 1}catch(e){log+='c';throw 2}}finally{log+='f'}}",
+            "var out='';try{subject()}catch(e){out='x'+e+log}out",
+            "x2cf",
+        ),
+        // An error inside finally replaces the pending one, as in the AST.
+        (
+            "function subject(){try{throw 1}finally{throw 2}}",
+            "var r='';try{subject()}catch(e){r=String(e)}r",
+            "2",
+        ),
+        // for-of inside try with a break crossing the handler.
+        (
+            "function subject(a){let s='';try{for(const x of a){s+=x;if(x===2)break}}catch(e){s+='x'}return s}",
+            "[subject([1,2,3]),subject([1])].join()",
+            "12,1",
+        ),
+        // continue crossing the handler inside a loop.
+        (
+            "function subject(){let s=0;for(let i=0;i<5;i++){try{if(i%2)continue;s+=i}catch(e){s+=100}}return s}",
+            "[subject()]",
+            "6",
+        ),
+        // Computed callee: receiver, arguments and result order.
+        (
+            "var seen=[];function subject(work,at){return work[at](7)}",
+            "var ops=[function(a){seen.push('a'+a);return this.length},function(a){seen.push('b');return a*2}];             [subject(ops,0),subject(ops,1),seen.join()].join()",
+            "2,14,a7,b",
+        ),
+        // A non-callable through the computed path keeps the AST message.
+        (
+            "function subject(o){try{o[0]()}catch(e){return e.message}}",
+            "[subject({0:1})]",
+            "<expr> is not a function",
+        ),
+        // var declarations inside try bodies hoist to the function scope.
+        (
+            "function subject(){try{var v=5}catch(e){}return v}",
+            "[subject()]",
+            "5",
+        ),
+    ] {
+        let reference = execute(definition, call, false);
+        assert_eq!(reference.0, expected, "{definition}");
+        assert_eq!(execute(definition, call, true), reference, "{definition}");
+    }
+}
+
+#[test]
 fn compiled_results_effects_and_step_counts_match() {
     for (definition, call, expected) in [
         (

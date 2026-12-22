@@ -55,12 +55,14 @@ impl CacheCharge {
         ast: &FunctionAst,
         ops: &[Op],
         constants: &[(u8, JsString)],
+        handlers: &[Handler],
     ) -> Result<Self, Reject> {
         let source = ast.source.as_ref().ok_or(Reject::Limit)?;
         let bytes = std::mem::size_of::<Program>()
             + std::mem::size_of_val(ops)
             + ops.iter().map(Self::payload_bytes).sum::<usize>()
             + std::mem::size_of_val(constants)
+            + std::mem::size_of_val(handlers)
             + 2 * (source.end.saturating_sub(source.start) as usize);
         CACHE_BYTES
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
@@ -359,6 +361,7 @@ pub(super) struct Program {
     params: usize,
     locals: usize,
     constants: Box<[(u8, JsString)]>,
+    handlers: Box<[Handler]>,
 }
 
 impl Drop for Program {
@@ -391,12 +394,14 @@ enum Op {
     Return,
     ReturnUndefined,
     Throw,
+    ThrowSlot(u8),
     EmptyValue,
     Logical(JsBinOp, usize),
     Object,
     Outer(Outer, u32),
     Callee(Option<u8>, Outer, u32),
     Method(Box<Field>, u32),
+    MethodDynamic(u32),
     Call(usize, u32, JsString, bool),
     This,
     Number(f64),
@@ -417,6 +422,40 @@ enum Op {
     IterOpen,
     IterNext(usize),
     IterClose,
+    TryPush(usize),
+    TryPop,
+}
+
+/// One exception table entry. `start..end` is the protected op range;
+/// `target` is the entry op of the catch body or of the duplicated finally
+/// rethrow path. Catch handlers push the pending error on the operand stack
+/// (their target starts with `Op::Store`); finally handlers stash it in the
+/// hidden slot their rethrow copy ends with (`Op::ThrowSlot`).
+#[derive(Debug)]
+struct Handler {
+    start: usize,
+    end: usize,
+    target: usize,
+    slot: Option<u8>,
+    err_slot: Option<u8>,
+}
+
+/// Runtime bookkeeping for one entered try block.
+#[derive(Clone, Copy)]
+struct Tracked {
+    handler: usize,
+    frame: usize,
+    refs: usize,
+    iters: usize,
+    tdz: u64,
+}
+
+enum Step {
+    Value(JsVal),
+    Continue,
+    Jump(usize),
+    Return(JsVal),
+    Tail(calls::Call),
 }
 
 impl Program {
@@ -465,7 +504,77 @@ impl Program {
         result
     }
 
+    fn execute_tracked(
+        &self,
+        rt: &mut JsRuntime,
+        closure: EnvId,
+        this: &JsVal,
+        frame: &mut Vec<JsVal>,
+        tiny: bool,
+        next: &mut Option<calls::Call>,
+        iterators: &mut Vec<iteration::Record>,
+    ) -> Result<JsVal, JsVal> {
+        // Tiny bodies skip the leading statement charge in the AST tier.
+        debug_assert!(!tiny || matches!(self.ops.first(), Some(Op::Step)));
+        let mut pc = usize::from(tiny);
+        let mut tdz = 0u64;
+        let mut references: Vec<super::assignment::NameRef> = Vec::new();
+        let mut tracked: Vec<Tracked> = Vec::new();
+        while let Some(op) = self.ops.get(pc) {
+            pc += 1;
+            let step = self.step_op(
+                rt, closure, this, frame, &mut references, iterators, &mut tracked, &mut tdz, op,
+            );
+            match step {
+                Ok(Step::Value(v)) => frame.push(v),
+                Ok(Step::Continue) => {}
+                Ok(Step::Jump(target)) => pc = target,
+                Ok(Step::Return(v)) => return Ok(v),
+                Ok(Step::Tail(call)) => {
+                    *next = Some(call);
+                    return Ok(JsVal::Undefined);
+                }
+                Err(err) => {
+                    match self.unwind(
+                        rt,
+                        err.clone(),
+                        pc - 1,
+                        frame,
+                        &mut references,
+                        iterators,
+                        &mut tracked,
+                        &mut tdz,
+                    )? {
+                        Some(target) => pc = target,
+                        None => return Err(err),
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(frame.len(), self.locals);
+        Ok(JsVal::Undefined)
+    }
+
     fn execute(
+        &self,
+        rt: &mut JsRuntime,
+        closure: EnvId,
+        this: &JsVal,
+        frame: &mut Vec<JsVal>,
+        tiny: bool,
+        next: &mut Option<calls::Call>,
+        iterators: &mut Vec<iteration::Record>,
+    ) -> Result<JsVal, JsVal> {
+        if self.handlers.is_empty() {
+            self.execute_straight(rt, closure, this, frame, tiny, next, iterators)
+        } else {
+            self.execute_tracked(rt, closure, this, frame, tiny, next, iterators)
+        }
+    }
+
+    /// The dispatch loop for try-free functions: the original direct
+    /// control flow, unchanged, so per-op cost is untouched.
+    fn execute_straight(
         &self,
         rt: &mut JsRuntime,
         closure: EnvId,
@@ -643,6 +752,12 @@ impl Program {
                     }
                     site.get(rt, obj)?
                 }
+                Op::MethodDynamic(pos) => {
+                    let key = frame.pop().unwrap();
+                    rt.set_frame_pos(*pos);
+                    let obj = frame.last().unwrap();
+                    rt.get_computed(obj, key)?
+                }
                 Op::Call(count, pos, hint, tail) => {
                     let start = frame.len() - count;
                     let JsVal::Object(id) = frame[start - 1] else {
@@ -746,5 +861,349 @@ impl Program {
         }
         debug_assert_eq!(frame.len(), self.locals);
         Ok(JsVal::Undefined)
+    }
+
+    /// Executes one instruction. Errors surface as `Err` so `execute` can
+    /// route them through the exception table before propagating. Inlined so
+    /// the dispatch loop keeps the original per-op code shape.
+    #[inline(always)]
+    fn step_op(
+        &self,
+        rt: &mut JsRuntime,
+        closure: EnvId,
+        this: &JsVal,
+        frame: &mut Vec<JsVal>,
+        references: &mut Vec<super::assignment::NameRef>,
+        iterators: &mut Vec<iteration::Record>,
+        tracked: &mut Vec<Tracked>,
+        tdz: &mut u64,
+        op: &Op,
+    ) -> Result<Step, JsVal> {
+        Ok(match op {
+            Op::Step => {
+                rt.check_budget()?;
+                Step::Continue
+            }
+            Op::ReturnUndefined => return Ok(Step::Return(JsVal::Undefined)),
+            Op::Return => return Ok(Step::Return(frame.pop().unwrap())),
+            Op::Throw => return Err(frame.pop().unwrap()),
+            Op::ThrowSlot(slot) => return Err(frame[*slot as usize].clone()),
+            Op::EmptyValue => Step::Value(JsVal::Undefined),
+            Op::Enter(mask) => {
+                *tdz |= mask;
+                Step::Continue
+            }
+            Op::Pop => {
+                frame.pop();
+                Step::Continue
+            }
+            Op::Set(i) => {
+                self.writable(rt, *i, *tdz)?;
+                frame[*i as usize] = frame.last().unwrap().clone();
+                Step::Continue
+            }
+            Op::Read(i) => {
+                Self::initialized(rt, *i, *tdz)?;
+                Step::Value(frame[*i as usize].clone())
+            }
+            Op::Update(i, delta, prefix) => {
+                Self::initialized(rt, *i, *tdz)?;
+                let (prev, value) = rt.increment(&frame[*i as usize], *delta)?;
+                self.writable(rt, *i, *tdz)?;
+                frame[*i as usize] = value.clone();
+                Step::Value(if *prefix { value } else { prev })
+            }
+            Op::Store(i) => {
+                *tdz &= !(1u64 << *i);
+                frame[*i as usize] = frame.pop().unwrap();
+                Step::Continue
+            }
+            Op::Mark(pos) => {
+                rt.set_frame_pos(*pos);
+                Step::Continue
+            }
+            Op::Closure(plan) => Step::Value(plan.create(rt, closure, this, frame, *tdz, self)?),
+            Op::Array(count) => {
+                let values = frame.split_off(frame.len() - count);
+                Step::Value(JsVal::Object(rt.alloc_array(values)))
+            }
+            Op::Define(key) => {
+                let v = frame.pop().unwrap();
+                let Some(JsVal::Object(obj)) = frame.last() else {
+                    unreachable!()
+                };
+                rt.set_prop_raw(*obj, key, v);
+                Step::Continue
+            }
+            Op::ReadMember(site) => Step::Value(site.get(rt, frame.last().unwrap())?),
+            Op::SaveMember(site, strict) => {
+                let rhs = frame.pop().unwrap();
+                let obj = frame.pop().unwrap();
+                site.put(rt, &obj, rhs.clone(), *strict)?;
+                Step::Value(rhs)
+            }
+            Op::UpdateMember(site, delta, prefix, strict) => {
+                let obj = frame.pop().unwrap();
+                let v = site.get(rt, &obj)?;
+                let (old, new) = rt.increment(&v, *delta)?;
+                site.put(rt, &obj, new.clone(), *strict)?;
+                Step::Value(if *prefix { new } else { old })
+            }
+            Op::Resolve(name, strict, read) => {
+                let reference = rt.resolve_name_ref(closure, name)?;
+                if *read {
+                    frame.push(reference.read(rt, name, *strict)?);
+                }
+                references.push(reference);
+                Step::Continue
+            }
+            Op::WriteOuter(name, strict) => {
+                let v = frame.last().unwrap().clone();
+                references.pop().unwrap().write(rt, name, v, *strict)?;
+                Step::Continue
+            }
+            Op::UpdateOuter(name, delta, prefix, strict) => {
+                let reference = rt.resolve_name_ref(closure, name)?;
+                let old = reference.read(rt, name, *strict)?;
+                let (old, new) = rt.increment(&old, *delta)?;
+                reference.write(rt, name, new.clone(), *strict)?;
+                Step::Value(if *prefix { new } else { old })
+            }
+            Op::SaveIndex(strict) => {
+                let rhs = frame.pop().unwrap();
+                let key = frame.pop().unwrap();
+                let obj = frame.pop().unwrap();
+                let key = rt.reference_key(&obj, key, true)?;
+                rt.write_property(&obj, &key, rhs.clone(), true, *strict)?;
+                Step::Value(rhs)
+            }
+            Op::Logical(op, end) => {
+                let left = frame.last().unwrap();
+                let done = match op {
+                    JsBinOp::And => !left.to_bool(),
+                    JsBinOp::Or => left.to_bool(),
+                    _ => !left.is_nullish(),
+                };
+                if done {
+                    Step::Jump(*end)
+                } else {
+                    frame.pop();
+                    Step::Continue
+                }
+            }
+            Op::Branch(target) => {
+                if !frame.pop().unwrap().to_bool() {
+                    Step::Jump(*target)
+                } else {
+                    Step::Continue
+                }
+            }
+            Op::Jump(target) => Step::Jump(*target),
+            Op::IterOpen => {
+                let value = frame.pop().unwrap();
+                iterators.push(iteration::Record::get(rt, &value)?);
+                Step::Continue
+            }
+            Op::IterNext(end) => {
+                let item = match iterators.last_mut().unwrap().step(rt, true)? {
+                    Some(item) => item,
+                    None => {
+                        iterators.pop();
+                        return Ok(Step::Jump(*end));
+                    }
+                };
+                Step::Value(item)
+            }
+            Op::IterClose => {
+                iterators.pop().unwrap().finish(rt, Ok(()))?;
+                Step::Continue
+            }
+            Op::TryPush(handler) => {
+                tracked.push(Tracked {
+                    handler: *handler,
+                    frame: frame.len(),
+                    refs: references.len(),
+                    iters: iterators.len(),
+                    tdz: *tdz,
+                });
+                Step::Continue
+            }
+            Op::TryPop => {
+                tracked.pop();
+                Step::Continue
+            }
+            Op::Callee(slot, name, pos) => {
+                rt.set_frame_pos(*pos);
+                frame.push(JsVal::Undefined);
+                Step::Value(match slot {
+                    Some(i) => {
+                        Self::initialized(rt, *i, *tdz)?;
+                        frame[*i as usize].clone()
+                    }
+                    None => name.load(rt, closure)?,
+                })
+            }
+            Op::Method(site, pos) => {
+                let obj = frame.last().unwrap();
+                rt.set_frame_pos(*pos);
+                if obj.is_nullish() {
+                    return Err(rt.nullish_property_error(
+                        obj,
+                        &JsVal::Str(site.key.clone()),
+                        false,
+                    ));
+                }
+                Step::Value(site.get(rt, obj)?)
+            }
+            Op::MethodDynamic(pos) => {
+                let key = frame.pop().unwrap();
+                rt.set_frame_pos(*pos);
+                let obj = frame.last().unwrap();
+                Step::Value(rt.get_computed(obj, key)?)
+            }
+            Op::Call(count, pos, hint, tail) => {
+                let start = frame.len() - count;
+                let JsVal::Object(id) = frame[start - 1] else {
+                    rt.set_frame_pos(*pos);
+                    return Err(rt.throw_str(format!("TypeError: {hint} is not a function")));
+                };
+                if !rt.is_callable(id) {
+                    rt.set_frame_pos(*pos);
+                    return Err(rt.throw_str(format!("TypeError: {hint} is not a function")));
+                }
+                let receiver = std::mem::replace(&mut frame[start - 2], JsVal::Undefined);
+                if *tail {
+                    rt.set_frame_pos(*pos);
+                    let mut args = rt.free_args.pop().unwrap_or_default();
+                    args.extend(frame.drain(start..));
+                    Step::Tail(calls::Call {
+                        function: id,
+                        receiver,
+                        args,
+                    })
+                } else {
+                    let result = rt.invoke_simple(id, receiver, &frame[start..], *pos)?;
+                    frame.truncate(start - 2);
+                    Step::Value(result)
+                }
+            }
+            Op::Member(site, pos) => {
+                let obj = frame.pop().unwrap();
+                rt.set_frame_pos(*pos);
+                Step::Value(site.get(rt, &obj)?)
+            }
+            Op::LocalMember(site, slot, name_pos, pos) => {
+                // Same two steps and exception positions as Step, Load,
+                // Member. No temporary copy of the receiver is needed.
+                rt.check_budget()?;
+                rt.check_budget()?;
+                rt.set_frame_pos(*name_pos);
+                Self::initialized(rt, *slot, *tdz)?;
+                rt.set_frame_pos(*pos);
+                Step::Value(site.get(rt, &frame[*slot as usize])?)
+            }
+            Op::Index(pos) => {
+                let key = frame.pop().unwrap();
+                let obj = frame.pop().unwrap();
+                rt.set_frame_pos(*pos);
+                Step::Value(rt.get_computed(&obj, key)?)
+            }
+            Op::Unary(op) => {
+                let v = frame.pop().unwrap();
+                Step::Value(match op {
+                    JsUnaryOp::Not => JsVal::Bool(!v.to_bool()),
+                    JsUnaryOp::Typeof => JsVal::str(v.typeof_str(&rt.heap)),
+                    JsUnaryOp::Void => JsVal::Undefined,
+                    _ => rt.numeric_unary(*op, &v)?,
+                })
+            }
+            Op::BinaryLocal(op, slot, pos) => {
+                rt.check_budget()?;
+                rt.set_frame_pos(*pos);
+                Self::initialized(rt, *slot, *tdz)?;
+                let right = frame[*slot as usize].clone();
+                Step::Value(rt.eval_bin_op(*op, frame.pop().unwrap(), right)?)
+            }
+            Op::BinaryNumber(op, n) => {
+                rt.check_budget()?;
+                Step::Value(rt.eval_bin_op(*op, frame.pop().unwrap(), JsVal::Number(*n))?)
+            }
+            Op::Binary(op) => {
+                let r = frame.pop().unwrap();
+                let l = frame.pop().unwrap();
+                Step::Value(rt.eval_bin_op(*op, l, r)?)
+            }
+            _ => {
+                rt.check_budget()?;
+                match op {
+                    Op::Load(i, pos) => {
+                        rt.set_frame_pos(*pos);
+                        Self::initialized(rt, *i, *tdz)?;
+                        Step::Value(frame[*i as usize].clone())
+                    }
+                    Op::Outer(name, pos) => {
+                        rt.set_frame_pos(*pos);
+                        Step::Value(name.load(rt, closure)?)
+                    }
+                    Op::TypeOf(i) => {
+                        Self::initialized(rt, *i, *tdz)?;
+                        Step::Value(JsVal::str(frame[*i as usize].typeof_str(&rt.heap)))
+                    }
+                    Op::This => Step::Value(rt.resolve_this(this)?),
+                    Op::Number(n) => Step::Value(JsVal::Number(*n)),
+                    Op::Bool(b) => Step::Value(JsVal::Bool(*b)),
+                    Op::Str(s) => Step::Value(JsVal::Str(s.clone())),
+                    Op::Null => Step::Value(JsVal::Null),
+                    Op::Object => Step::Value(JsVal::Object(rt.alloc_plain_obj())),
+                    Op::Undefined => Step::Value(JsVal::Undefined),
+                    _ => unreachable!(),
+                }
+            }
+        })
+    }
+
+    /// Routes an exception thrown by the op at `at` to the innermost covering
+    /// handler. Crossed iterators close with the original error preserved;
+    /// the matched handler is popped so the catch or finally body itself runs
+    /// unprotected. `Ok(None)` propagates: `run` then closes the remaining
+    /// iterators of this invocation.
+    fn unwind(
+        &self,
+        rt: &mut JsRuntime,
+        err: JsVal,
+        at: usize,
+        frame: &mut Vec<JsVal>,
+        references: &mut Vec<super::assignment::NameRef>,
+        iterators: &mut Vec<iteration::Record>,
+        tracked: &mut Vec<Tracked>,
+        tdz: &mut u64,
+    ) -> Result<Option<usize>, JsVal> {
+        let Some(pos) = tracked.iter().rposition(|t| {
+            let h = &self.handlers[t.handler];
+            h.start <= at && at < h.end
+        }) else {
+            return Ok(None);
+        };
+        let entry = tracked[pos];
+        let handler = &self.handlers[entry.handler];
+        frame.truncate(entry.frame);
+        references.truncate(entry.refs);
+        *tdz = entry.tdz;
+        // The original thrown completion wins over any error a closing
+        // iterator's return method throws, as in the interpreter.
+        let mut outcome: Result<JsVal, JsVal> = Err(err);
+        while iterators.len() > entry.iters {
+            let mut iter = iterators.pop().unwrap();
+            outcome = iter.finish(rt, outcome);
+        }
+        tracked.truncate(pos);
+        match (&outcome, handler.err_slot, handler.slot) {
+            (Err(pending), Some(err_slot), _) => {
+                frame[err_slot as usize] = pending.clone();
+            }
+            (Err(pending), None, Some(_)) => frame.push(pending.clone()),
+            _ => {}
+        }
+        Ok(Some(handler.target))
     }
 }

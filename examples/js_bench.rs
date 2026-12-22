@@ -1,15 +1,98 @@
 //! Repeatable, allocation-sensitive JS workloads on an isolated document.
 //! Run with cargo run --locked --release --example js_bench.
 use ferrum_html::parse_html;
-use ferrum_js::{JsRuntime, JsVal, parser::parse_script};
+use ferrum_js::{
+    JsRuntime, JsVal,
+    parser::parse_script,
+    vm::{FallbackReason, FunctionProfile},
+};
 use ferrum_net::{HttpClient, Url};
 use std::{hint::black_box, time::Instant};
 
+fn mode() -> &'static str {
+    if std::env::args().any(|a| a == "--profile") {
+        "--profile"
+    } else if std::env::args().any(|a| a == "--workloads") {
+        "--workloads"
+    } else {
+        ""
+    }
+}
+
+fn isolated_rt() -> JsRuntime {
+    JsRuntime::new(
+        parse_html("<!doctype html>"),
+        Url::parse("about:blank").unwrap(),
+        HttpClient::new(),
+    )
+}
+
+/// One profiling session over a fixed program: after a warmup pass (which
+/// lets the background compiler publish bytecode) report where the remaining
+/// wall time went — interpreter tiers with fallback reasons, bytecode,
+/// builtins and the numeric VM.
+fn profile_session(label: &str, setup: &str, source: &str) {
+    let mut rt = isolated_rt();
+    rt.eval_script(setup).unwrap();
+    let program = parse_script(source).unwrap();
+    for _ in 0..40 {
+        let _ = rt.eval_parsed(&program, 30_000_000).unwrap();
+    }
+    rt.set_function_profiling(true);
+    rt.collect_garbage();
+    let start = Instant::now();
+    for _ in 0..40 {
+        let _ = rt.eval_parsed(&program, 30_000_000).unwrap();
+    }
+    let wall_ms = start.elapsed().as_millis();
+    let p = rt.take_function_profile();
+    rt.set_function_profiling(false);
+    println!(
+        "{label:26} wall={wall_ms:6}ms interp={:6}ms bytecode={:6}ms builtin={:6}ms numeric={:6}ms",
+        p.interpreter.self_ns / 1_000_000,
+        p.bytecode.self_ns / 1_000_000,
+        p.builtin.self_ns / 1_000_000,
+        p.numeric.self_ns / 1_000_000,
+    );
+    for (idx, cost) in p.fallback.iter().enumerate() {
+        if cost.self_ns > 0 {
+            println!(
+                "    fallback {:?} calls={} self_ms={}",
+                FallbackReason::ALL[idx],
+                cost.calls,
+                cost.self_ns / 1_000_000
+            );
+        }
+    }
+    let compiler = &p.compiler;
+    if compiler.published > 0 || compiler.rejected.iter().any(|n| *n > 0) {
+        println!(
+            "    compiler published={} rejected=[{}]",
+            compiler.published,
+            FallbackReason::ALL
+                .iter()
+                .zip(compiler.rejected.iter())
+                .filter(|(_, n)| **n > 0)
+                .map(|(r, n)| format!("{r:?}={n}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+    let _ = std::mem::size_of::<FunctionProfile>();
+}
+
 fn measure(label: &str, setup: &str, source: &str, expected: f64) {
-    if std::env::args().any(|a| a == "--workloads") {
-        // Only the fixed ASCII literals below are emitted (JSON Lines).
-        println!("[{label:?},{setup:?},{source:?},{expected}]");
-        return;
+    match mode() {
+        "--workloads" => {
+            // Only the fixed ASCII literals below are emitted (JSON Lines).
+            println!("[{label:?},{setup:?},{source:?},{expected}]");
+            return;
+        }
+        "--profile" => {
+            profile_session(label, setup, source);
+            return;
+        }
+        _ => {}
     }
     let batch = std::env::var("FERRUM_BENCH_BATCH")
         .ok()
@@ -147,5 +230,45 @@ fn main() {
         "var a=[];for(var i=0;i<128;i++)a.push(0);",
         "var n=0;for(var i=0;i<65536;i++){a[i&127]=i;n+=a[i&127];}n",
         2147450880.,
+    );
+    if mode() != "--profile" {
+        return;
+    }
+    // Small realistic shapes, profiled only: closures over shared state,
+    // branching loops, method calls on plain objects, and try/catch around
+    // throwing callees. These expose the constructs that still fall back to
+    // the AST interpreter after warmup.
+    profile_session(
+        "micro closure counters",
+        "function makeCounter(){let n=0;return function inc(step){n+=step;return n}}\
+         var c1=makeCounter(),c2=makeCounter();",
+        "var s=0;for(var i=0;i<20000;i++){s+=c1(1);s+=c2(2);}s",
+    );
+    profile_session(
+        "micro branching loop",
+        "function classify(n){let odd=0,even=0;\
+         for(let i=0;i<n;i++){if(i%3===0)continue;else if(i%5===0){even+=i;if(even>4000)break}odd+=i&1}\
+         return odd*2+even}",
+        "var t=0;for(var j=0;j<2000;j++)t+=classify(128);t",
+    );
+    profile_session(
+        "micro method calls",
+        "function Pt(x,y){this.x=x;this.y=y}\
+         Pt.prototype.add=function(o){return this.x+o.x+this.y+o.y};\
+         Pt.prototype.scale=function(k){this.x*=k;this.y*=k};\
+         var pts=[];for(let i=0;i<64;i++)pts.push(new Pt(i,i));",
+        "var s=0;for(var j=0;j<3000;j++){for(var i=0;i<64;i++)s+=pts[i].add(pts[(i+1)&63]);for(var i=0;i<64;i++)pts[i].scale(0.5)}s",
+    );
+    profile_session(
+        "micro try catch",
+        "function mayThrow(i){if(i%97===0)throw new Error('probe');return i}\
+         function guarded(i){try{return mayThrow(i)}catch(e){return 1}}",
+        "var s=0;for(var i=0;i<20000;i++)s+=guarded(i);s",
+    );
+    profile_session(
+        "micro nested arrows",
+        "function outer(k){return (a)=>(b)=>a+b+k}\
+         var f=[];for(let i=0;i<64;i++)f.push(outer(i)(10));",
+        "var s=0;for(var i=0;i<20000;i++)s+=f[i&63](i);s",
     );
 }
