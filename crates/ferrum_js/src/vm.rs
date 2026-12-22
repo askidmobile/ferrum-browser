@@ -60,7 +60,11 @@ pub const TASK_STEP_BUDGET: usize = 1_500_000_000;
 /// the interrupt ticket, so CPU-bound library work (e.g. proof-of-work solvers
 /// in anti-bot widgets) must not be aborted by the UI task cap.
 pub(crate) const WORKER_TASK_STEP_BUDGET: usize = (usize::MAX / 2) & !1023;
-const SCRIPT_STEP_BUDGET: usize = 60_000_000;
+/// One-time budget for the first catch or finally entered after a run
+/// exhausted its budget, so cleanup and fallback paths still execute.
+/// The grant is never renewed: once spent, every later budget request
+/// fails again, so endless recovery loops still terminate.
+const CATCH_GRACE_STEP_BUDGET: usize = TASK_STEP_BUDGET / 64;
 mod promise;
 pub(crate) mod wasm;
 mod chain;
@@ -230,6 +234,11 @@ pub struct JsRuntime {
     pub doc: Document,
     pub(crate) page_visible: bool,
     pub(crate) page_focused: bool,
+    /// Host-set flag: the document still has pending parser work, scripts,
+    /// images or subframe loads. While it stands, a visible page's drains
+    /// get a finite slice even without rAF, animation or media demand,
+    /// so paint and input are serviced between portions during load.
+    pub page_loading: bool,
     pub base_url: Url,
     pub document_base_url: Url,
     pub(crate) created_scripts: std::collections::HashSet<NodeId>,
@@ -385,6 +394,9 @@ pub struct JsRuntime {
     pub scripting_enabled: bool,
 
     pub step_budget: usize,
+    /// Set once the single catch-grace budget of the current run was
+    /// granted; re-armed whenever a fresh top-level budget is installed.
+    granted_catch_grace: bool,
     pub call_depth: usize,
     pub(crate) active_calls: Vec<CallFrame>,
     template_objects: FxHashMap<usize,(std::sync::Weak<TemplateParts>,ObjId)>,
@@ -815,6 +827,8 @@ impl JsRuntime {
             module_preparse_pool: None,
             scripting_enabled: true,
             step_budget: 1_500_000,
+            granted_catch_grace: false,
+            page_loading: false,
             call_depth: 0,
             active_calls: Vec::new(),
             template_objects: fx_hash_map(),
@@ -3561,7 +3575,7 @@ impl JsRuntime {
             }
         };
         if self.call_depth == 0 {
-            self.step_budget = SCRIPT_STEP_BUDGET.min(self.task_budget());
+            self.install_budget(self.task_budget());
         }
         let mut env = self.global_env;
         for scope in scopes {
@@ -3627,7 +3641,10 @@ impl JsRuntime {
         if let Some((line, column)) = position {
             self.bind_profile_source(&script.origin, line, column);
         }
-        self.eval_parsed_with_origin(&script.stmts, Some(script.origin), SCRIPT_STEP_BUDGET)
+        // A classic script runs for as long as any task would: a smaller
+        // budget only made the abort irreversible earlier, because the
+        // exhausted counter failed inside catch blocks as well.
+        self.eval_parsed_with_origin(&script.stmts, Some(script.origin), self.task_budget())
             .map_err(|thrown| {
                 let msg = self.format_console_val(&thrown, 0);
                 if !crate::interrupt::requested() {
@@ -3705,7 +3722,7 @@ impl JsRuntime {
     ) -> Result<JsVal, JsVal> {
         self.ident_cache.clear();
         if self.call_depth == 0 {
-            self.step_budget = budget;
+            self.install_budget(budget);
         }
         self.check_global_declarations(stmts)?;
         let global_env = self.global_env;
@@ -4283,9 +4300,30 @@ impl JsRuntime {
         }
     }
 
+    /// Install a fresh top-level budget and re-arm the one-time catch grace.
+    pub(crate) fn install_budget(&mut self, budget: usize) {
+        self.step_budget = budget;
+        self.granted_catch_grace = false;
+    }
+
+    /// A budget-exhaustion `RangeError` must still let cleanup run: the
+    /// first catch or finally entered afterwards receives one bounded
+    /// fresh budget. Interrupted scripts never get a grant, and the grant
+    /// is never renewed, so endless `try { infinite() } catch {}` loops
+    /// still terminate when the grace runs out.
+    pub(crate) fn grant_catch_grace(&mut self) {
+        if !self.granted_catch_grace
+            && self.step_budget == 0
+            && !crate::interrupt::requested()
+        {
+            self.granted_catch_grace = true;
+            self.step_budget = CATCH_GRACE_STEP_BUDGET;
+        }
+    }
+
     pub(crate) fn begin_task(&mut self) {
         if self.call_depth == 0 && !self.draining {
-            self.step_budget = self.task_budget();
+            self.install_budget(self.task_budget());
         }
     }
 
@@ -4331,6 +4369,17 @@ impl JsRuntime {
 
     pub fn has_pending_microtask_checkpoint(&self) -> bool {
         self.agent_checkpoint_pending()
+    }
+
+    /// Pending microtask work this runtime can still drain itself: its own
+    /// queue, mutations and linked same-origin children. Parent frames are
+    /// excluded — their reactions wait for the host checkpoint (see
+    /// `frames::call_parent`) and must neither block nor be drained here.
+    pub fn has_drainable_microtask_checkpoint(&self) -> bool {
+        self.checkpoint_pending
+            || !self.microtasks.is_empty()
+            || self.doc.mutations.busy()
+            || crate::frames::live::any_child_microtasks_pending(self)
     }
 
     fn checkpoint_inner(&mut self, limit: usize, allow_gc: bool) {
@@ -4426,11 +4475,17 @@ impl JsRuntime {
             {
                 break;
             }
+            // Install the counter without re-arming the catch grace: an
+            // idle drain (empty queue) must not clear a grant made inside
+            // a callback. Real jobs re-arm it below.
             self.step_budget = limit;
             match self.microtasks.pop_front() {
                 Some(Job::Promise(task)) => {
                     *jobs_left -= 1;
                     *ran_any = true;
+                    // Only a real job re-arms the catch grace: an idle
+                    // drain must not clear a grant made inside a callback.
+                    self.granted_catch_grace = false;
                     self.run_reaction(task);
                 }
                 Some(Job::Thenable {
@@ -4440,11 +4495,13 @@ impl JsRuntime {
                 }) => {
                     *jobs_left -= 1;
                     *ran_any = true;
+                    self.granted_catch_grace = false;
                     self.run_executor(promise, then, JsVal::Object(receiver));
                 }
                 Some(Job::Callback(callback)) => {
                     *jobs_left -= 1;
                     *ran_any = true;
+                    self.granted_catch_grace = false;
                     if let Err(e) = self.call_function(callback, JsVal::Undefined, &[]) {
                         self.report_job_exception(e);
                     }
@@ -4452,12 +4509,20 @@ impl JsRuntime {
                 Some(Job::Mutations) => {
                     *jobs_left -= 1;
                     *ran_any = true;
+                    self.granted_catch_grace = false;
                     crate::mutations::notify(self);
                 }
                 None => {
                     // A slotchange listener can enqueue promises or cause
                     // more distribution changes. Never recurse into a second
-                    // checkpoint while dispatching the current one.
+                    // checkpoint while dispatching the current one. The
+                    // listeners dispatch synchronously, so their catch
+                    // grace is re-armed before the call, like every other
+                    // dispatched job; without shadow trees nothing runs
+                    // here and an outstanding grant stays.
+                    if self.doc.has_shadow_trees() {
+                        self.granted_catch_grace = false;
+                    }
                     if self.doc.has_shadow_trees() && crate::components::shadow::notify(self) {
                         *jobs_left -= 1;
                         *ran_any = true;
@@ -7492,6 +7557,10 @@ impl JsRuntime {
 
         if let Err(err_val) = outcome {
             if let Some(cb) = catch_block {
+                // An exhausted step budget throws before the handler's
+                // first statement; hand the handler one bounded budget so
+                // recovery code runs once (see grant_catch_grace).
+                self.grant_catch_grace();
                 let catch_env = self.alloc_env(Some(env), false);
                 if finally_block.is_some() {
                     self.envs[catch_env.0].tail_calls = false;
@@ -7514,6 +7583,7 @@ impl JsRuntime {
         }
 
         if let Some(fb) = finally_block {
+            self.grant_catch_grace();
             let fin_env = self.alloc_env(Some(env), false);
             self.block_declarations(fb, fin_env);
             match self.exec_stmt_list(fb, fin_env, this_val.clone()) {
@@ -9976,4 +10046,90 @@ fn parse_js_int(s: &str, mut radix: i32) -> f64 {
     if digits.len()>1024{return sign*f64::INFINITY}
     if let Ok(n)=u64::from_str_radix(digits,radix){return sign*n as f64}
     sign * BigInt::parse_digits(digits,radix).map_or(f64::NAN,|n|n.number())
+}
+
+#[cfg(test)]
+mod budget_grace {
+    use super::*;
+    use ferrum_html::parse_html;
+
+    fn runtime() -> JsRuntime {
+        JsRuntime::new(
+            parse_html("<body>"),
+            Url::parse("https://test.example/").unwrap(),
+            HttpClient::new(),
+        )
+    }
+
+    #[test]
+    fn classic_scripts_and_handlers_use_the_task_budget() {
+        let mut rt = runtime();
+        rt.eval_script("").unwrap();
+        assert_eq!(rt.step_budget, TASK_STEP_BUDGET);
+        rt.compile_event_handler("return 1", &[]).unwrap();
+        assert!(
+            rt.step_budget > TASK_STEP_BUDGET - 1024,
+            "handlers must run on the task budget, got {}",
+            rt.step_budget
+        );
+    }
+
+    #[test]
+    fn a_catch_handler_still_runs_after_the_budget_is_exhausted() {
+        let mut rt = runtime();
+        rt.eval_script("function burn(){ for(;;){} }").unwrap();
+        rt.step_budget = 4_096;
+        let outcome = rt.eval_script(
+            "var seen=''; try { burn(); } catch (e) { seen = e.name; }",
+        );
+        assert!(outcome.is_ok(), "the catch handler must complete: {outcome:?}");
+        let seen = rt.get_prop(&JsVal::Object(rt.global_obj), "seen").unwrap();
+        assert_eq!(rt.val_to_string(&seen), "RangeError");
+    }
+
+    #[test]
+    fn the_grace_budget_is_granted_once_and_stops_endless_recovery() {
+        let mut rt = runtime();
+        rt.eval_script("function burn(){ for(;;){} }").unwrap();
+        rt.step_budget = 4_096;
+        let outcome = rt.eval_script(
+            "var spins=0; while (true) { try { burn(); } catch (e) { spins++; } }",
+        );
+        assert!(outcome.is_err(), "the recovery loop must terminate");
+        assert!(matches!(outcome, Err(ref e) if e.to_string().contains("budget")));
+        assert_eq!(rt.granted_catch_grace, true);
+        assert_eq!(rt.step_budget, 0);
+    }
+
+    #[test]
+    fn an_exhausted_budget_fails_again_without_a_handler() {
+        let mut rt = runtime();
+        rt.eval_script("function burn(){ for(;;){} }").unwrap();
+        rt.step_budget = 4_096;
+        let outcome = rt.eval_script("burn()");
+        assert!(matches!(outcome, Err(ref e) if e.contains("RangeError: Script execution budget exceeded")));
+        assert_eq!(rt.step_budget, 0);
+    }
+
+    #[test]
+    fn one_grant_serves_the_whole_unwinding_and_rearms_on_the_next_run() {
+        let mut rt = runtime();
+        rt.eval_script("function burn(){ for(;;){} }").unwrap();
+        rt.step_budget = 4_096;
+        let outcome = rt.eval_script(
+            "var runs=''; try { burn(); } catch (e) { runs += 'c'; } finally { runs += 'f'; }",
+        );
+        assert!(outcome.is_ok(), "catch and finally must complete: {outcome:?}");
+        let runs = rt.get_prop(&JsVal::Object(rt.global_obj), "runs").unwrap();
+        assert_eq!(
+            rt.val_to_string(&runs),
+            "cf",
+            "one bounded budget serves the catch and the finally"
+        );
+        assert_eq!(rt.granted_catch_grace, true);
+        // The next top-level run installs a fresh budget and re-arms it.
+        rt.eval_script("").unwrap();
+        assert_eq!(rt.granted_catch_grace, false);
+        assert_eq!(rt.step_budget, TASK_STEP_BUDGET);
+    }
 }

@@ -27,6 +27,14 @@ pub const fn tab_memory_limit_for_total_ram(total_ram_bytes: Option<u64>) -> u64
     }
 }
 
+/// Per-pass caps for the completed-download drain (`drain_net_rx`). The
+/// dynamic `net_budget_ms` slice starts only at first layout or media;
+/// these bounds also cover the pre-layout phase and pathological bursts,
+/// deferring the remainder to the next tick.
+const NET_DRAIN_MAX_MESSAGES: usize = 96;
+const NET_DRAIN_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+const NET_DRAIN_MAX_MS: u128 = 24;
+
 /// Returns the cached adaptive per-tab memory limit (in bytes) shared between
 /// the Windows AppContainer Job Object and the DevTools `Performance` meter.
 pub fn tab_memory_limit_bytes() -> u64 {
@@ -1002,6 +1010,9 @@ pub struct Tab {
     scripts_ready: HashMap<usize, ReadyScript>,
     next_script_seq: usize,
     dom_load_events_fired: bool,
+    /// readyState `complete` + loadEventStart announced; the window
+    /// `load` event itself may still wait for a settled checkpoint.
+    complete_state_announced: bool,
     next_dynamic_style_order: usize,
     font_set: fonts::FontSet,
     pub svg_cache: HashMap<ferrum_layout::SvgCacheKey, RgbaImage>,
@@ -1054,6 +1065,9 @@ pub struct Tab {
     pub needs_repaint: bool,
     pub(super) video_only_nodes: Vec<NodeId>,
     pub(super) deferred_tick_work: bool,
+    /// Ready `async` scripts deferred because the previous script's
+    /// bounded checkpoint still had Promise jobs pending.
+    pending_async_scripts: Vec<(NodeId, ReadyScript)>,
     gpu_video_overlay_enabled: bool,
     promoted_video_node: Option<NodeId>,
     paint_epoch: u64,
@@ -1370,6 +1384,7 @@ impl Tab {
         Self {
             id,
             frames: frames::Host::default(),
+            pending_async_scripts: Vec::new(),
             worker: None,
             page_visible: true,
             page_focused: true,
@@ -1443,6 +1458,7 @@ impl Tab {
             scripts_ready: HashMap::new(),
             next_script_seq: 1,
             dom_load_events_fired: false,
+            complete_state_announced: false,
             next_dynamic_style_order: 10_000,
             font_set: fonts::FontSet::default(),
             svg_cache: HashMap::new(),
@@ -2317,6 +2333,8 @@ impl Tab {
         let was_complete = self.window_load_fired;
         self.document_interactive = true;
         self.dom_load_events_fired = true;
+        self.complete_state_announced = true;
+        self.pending_async_scripts.clear();
         self.window_load_fired = true;
         self.frames.stop_loading(self.js.as_mut());
         if let Some(js) = &mut self.js {
@@ -3586,6 +3604,8 @@ impl Tab {
         self.scripts_ready.clear();
         self.next_script_seq = 1;
         self.dom_load_events_fired = false;
+        self.complete_state_announced = false;
+        self.pending_async_scripts.clear();
         self.interaction.focused = None;
         self.next_dynamic_style_order = 10_000;
         self.svg_cache.clear();
@@ -3984,6 +4004,10 @@ impl Tab {
         rt.frames.host_managed = true;
         rt.set_gpu_video_overlay(self.gpu_video_overlay_enabled);
         rt.initialize_visibility(self.page_visible,self.page_focused);
+        // A fresh document runtime starts before any network or script
+        // accounting exists; keep the loading slice active from its very
+        // first inline script until the next tick measures real progress.
+        rt.page_loading = true;
         if self.frames.context.is_none() && !self.frames.is_visual_mirror
             && self.popup_sandbox.is_none() && final_url.is_https()
         {
@@ -4323,7 +4347,7 @@ impl Tab {
                             }
                         }
                     }
-                } else if !has_blocking_ext {
+                } else if !has_blocking_ext && !rt.has_drainable_microtask_checkpoint() {
                     if rt.script_can_execute_in_current_doc(script_nid) {
                         let saved_cs = rt.push_current_script(Some(script_nid));
                         let _ = rt.eval_script(&inline_code);
@@ -4477,6 +4501,23 @@ impl Tab {
         let mut action = TabAction::None;
         let tick_start = std::time::Instant::now();
         self.deferred_tick_work = false;
+        // While the document is still loading, JS drains run on a finite
+        // slice (see JsRuntime::page_loading) so paint and input keep
+        // getting serviced between portions. Script initialization counts
+        // as loading too: the last network response can leave ordered,
+        // deferred or yielded-checkpoint work outstanding, and that
+        // checkpoint must not run unbounded before its next slice.
+        let loading = self.is_loading()
+            || !self.ordered_scripts.is_empty()
+            || !self.defer_scripts.is_empty()
+            || self
+                .js
+                .as_ref()
+                .is_some_and(JsRuntime::has_drainable_microtask_checkpoint);
+        if let Some(js) = &mut self.js {
+            js.page_loading = loading;
+            self.frames.with_children(js, |rt| rt.page_loading = loading);
+        }
         self.start_painted_media();
         let playing_media = self.has_playing_media();
         let image_anim_changed = self.advance_animated_images();
@@ -4601,6 +4642,13 @@ impl Tab {
         action: &mut TabAction,
     ) {
         // 1. Drain completed background network tasks (time-sliced once first layout or media is active)
+        // Hard per-pass caps keep a burst of completed downloads from
+        // monopolizing the tick before the first layout or media gives the
+        // loop its own budget. The remainder stays queued in the channel
+        // and a raised `deferred_tick_work` brings the next pass to it, so
+        // paint and input are serviced between portions.
+        let mut drained_messages = 0usize;
+        let mut drained_body_bytes = 0usize;
         while let Ok(msg) = self.rx.try_recv() {
             if ferrum_js::Interrupt::requested() {
                 break;
@@ -4608,6 +4656,8 @@ impl Tab {
             if msg.generation != self.fetch_generation {
                 continue;
             }
+            drained_messages += 1;
+            drained_body_bytes += msg.result.as_ref().map_or(0, |r| r.body.len());
             if matches!(msg.kind, NetResourceKind::Preload { .. }) {
                 self.pending_preload_requests = self.pending_preload_requests.saturating_sub(1);
             } else {
@@ -4973,6 +5023,15 @@ impl Tab {
                             self.scripts_ready.insert(seq, ready_script);
                             self.flush_ordered_scripts_budgeted(script_deadline);
                             self.spawn_pending_dynamic_scripts();
+                        } else if let Some(js) = &mut self.js
+                            && js.has_drainable_microtask_checkpoint()
+                        {
+                            // A ready async script must not overtake the
+                            // previous script's pending Promise jobs from a
+                            // bounded checkpoint; deliver it on a later
+                            // pass once the checkpoint settles.
+                            self.pending_async_scripts.push((script_nid, ready_script));
+                            self.deferred_tick_work = true;
                         } else if let Some(js) = &mut self.js {
                             Self::run_external_script(js, script_nid, ready_script);
                             let mut script_visual = false;
@@ -5238,6 +5297,17 @@ impl Tab {
                 self.deferred_tick_work = true;
                 break;
             }
+            // A pre-layout burst has no net budget of its own yet; cap it
+            // by message count, body bytes and wall time so a huge batch
+            // of small completed files cannot stall the tick.
+            if drained_messages >= NET_DRAIN_MAX_MESSAGES
+                || drained_body_bytes >= NET_DRAIN_MAX_BODY_BYTES
+                || (net_budget_ms.is_none()
+                    && tick_start.elapsed().as_millis() >= NET_DRAIN_MAX_MS)
+            {
+                self.deferred_tick_work = true;
+                break;
+            }
         }
     }
 
@@ -5252,6 +5322,34 @@ impl Tab {
     ) -> TabAction {
         if ferrum_js::Interrupt::requested() {
             return action;
+        }
+        // Deferred ready async scripts run once the checkpoint that
+        // deferred them settles; each entry rechecks, because an earlier
+        // script's bounded slice can leave new jobs pending, and the
+        // script deadline bounds the replay like the ordered queue.
+        let mut replayed = false;
+        while !self.pending_async_scripts.is_empty()
+            && !ferrum_js::Interrupt::requested()
+        {
+            if self
+                .js
+                .as_ref()
+                .is_some_and(JsRuntime::has_drainable_microtask_checkpoint)
+            {
+                self.deferred_tick_work = true;
+                break;
+            }
+            if replayed && script_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                self.deferred_tick_work = true;
+                break;
+            }
+            let Some(js) = &mut self.js else {
+                self.pending_async_scripts.clear();
+                break;
+            };
+            let (nid, ready) = self.pending_async_scripts.remove(0);
+            Self::run_external_script(js, nid, ready);
+            replayed = true;
         }
         if self.font_set.take_coalesced_flush(std::time::Instant::now()) {
             self.layout_deferrable = false;
@@ -5670,6 +5768,29 @@ impl Tab {
                     || !self.dynamic_ordered_scripts.is_empty()
                 {
                     self.flush_ordered_scripts_budgeted(Some(std::time::Instant::now()));
+                }
+                // Same bounded replay of ready async scripts deferred by a
+                // pending checkpoint, so scrolling cannot postpone them.
+                // A short slice retains the remainder for the next pass.
+                let replay_deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(4);
+                let mut replayed = false;
+                while !self.pending_async_scripts.is_empty()
+                    && !ferrum_js::Interrupt::requested()
+                    && !ferrum_js::Interrupt::yield_requested()
+                {
+                    if replayed && std::time::Instant::now() >= replay_deadline {
+                        self.deferred_tick_work = true;
+                        break;
+                    }
+                    let Some(js) = &mut self.js else { break };
+                    if js.has_drainable_microtask_checkpoint() {
+                        self.deferred_tick_work = true;
+                        break;
+                    }
+                    let (nid, ready) = self.pending_async_scripts.remove(0);
+                    Self::run_external_script(js, nid, ready);
+                    replayed = true;
                 }
             }
         }
@@ -8116,6 +8237,17 @@ impl Tab {
                 let _ = js.eval_external_script(parsed, muted);
                 js.pop_current_script(saved_cs);
                 js.clear_write_cursor(nid);
+                // The eval's checkpoint can yield with Promise jobs still
+                // pending under a bounded loading budget; deliver this
+                // script's event only after they finish, as the previous
+                // unbounded checkpoints did.
+                // One bounded checkpoint slice, like the previous cap of
+                // 4096 jobs: finish ordinary chains before the event, but
+                // always return to the host scheduler instead of draining
+                // self-replenishing chains synchronously.
+                if js.has_drainable_microtask_checkpoint() {
+                    js.drain_microtasks();
+                }
                 if !ferrum_js::Interrupt::requested() {
                     let _ = dispatch_dom_event(
                         js,
@@ -8134,6 +8266,13 @@ impl Tab {
                 let _ = js.eval_external_script(parsed, muted);
                 js.pop_current_script(saved_cs);
                 js.clear_write_cursor(nid);
+                // One bounded checkpoint slice, like the previous cap of
+                // 4096 jobs: finish ordinary chains before the event, but
+                // always return to the host scheduler instead of draining
+                // self-replenishing chains synchronously.
+                if js.has_drainable_microtask_checkpoint() {
+                    js.drain_microtasks();
+                }
                 if !ferrum_js::Interrupt::requested() {
                     let _ = dispatch_dom_event(
                         js,
@@ -8196,6 +8335,14 @@ impl Tab {
                     PendingScript::External { seq, .. } => self.scripts_ready.contains_key(seq),
                 };
                 if !ready {
+                    break;
+                }
+                // A bounded loading checkpoint can yield with Promise jobs
+                // still pending; the next script must not overtake them and
+                // observe partially updated state. Defer it to the next
+                // pass instead.
+                if js.has_drainable_microtask_checkpoint() {
+                    self.deferred_tick_work = true;
                     break;
                 }
                 if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
@@ -8285,7 +8432,19 @@ impl Tab {
         if ferrum_js::Interrupt::requested() {
             return;
         }
+        if !self.pending_async_scripts.is_empty() {
+            // Keep the tick cadence while a deferred async script waits.
+            self.deferred_tick_work = true;
+        }
         if self.ordered_scripts.is_empty() {
+            // Lifecycle transitions must observe the final script's settled
+            // state: a bounded loading checkpoint can yield with its
+            // Promise jobs pending, so give the next pass a chance to
+            // drain them before declaring readiness.
+            if js.has_drainable_microtask_checkpoint() {
+                self.deferred_tick_work = true;
+                return;
+            }
             if !self.document_interactive {
                 self.document_interactive = true;
                 js.set_ready_state("interactive");
@@ -8296,6 +8455,13 @@ impl Tab {
                     return;
                 }
                 if self.blocking_styles.iter().any(|&(_, id)| Self::blocks_scripts(js, id)) {
+                    break;
+                }
+                // Same bounded-checkpoint gate as the ordered queue: a
+                // deferred script must not start while Promise jobs of the
+                // previous one are still pending.
+                if js.has_drainable_microtask_checkpoint() {
+                    self.deferred_tick_work = true;
                     break;
                 }
                 if js.module_is_deferred(nid) {
@@ -8346,6 +8512,14 @@ impl Tab {
                     if !self.scripts_ready.contains_key(&seq) {
                         break;
                     }
+                    // Same bounded-checkpoint gate as the ordered and
+                    // deferred queues: a dynamically ordered script must
+                    // not start while the previous script's Promise jobs
+                    // are still pending.
+                    if js.has_drainable_microtask_checkpoint() {
+                        self.deferred_tick_work = true;
+                        return;
+                    }
                     if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                         self.deferred_tick_work = true;
                         break;
@@ -8389,6 +8563,13 @@ impl Tab {
             && js.written_scripts.is_empty()
             && !self.dom_load_events_fired
         {
+            // The final deferred script's bounded checkpoint slice can
+            // still leave its Promise jobs pending; deliver lifecycle
+            // events only after they finish, on a later pass.
+            if js.has_drainable_microtask_checkpoint() {
+                self.deferred_tick_work = true;
+                return;
+            }
             self.dom_load_events_fired = true;
             js.navigation_event("domContentLoadedEventStart");
             let doc_root = js.doc.root();
@@ -8412,12 +8593,31 @@ impl Tab {
             && !self.pending_link_events.iter().any(|(_, _, k)| k.is_none())
             && js.pending_scripts.is_empty()
             && js.written_scripts.is_empty()
+            && self.pending_async_scripts.is_empty()
             && self.dynamic_ordered_scripts.is_empty() && !js.modules_pending()
             && js.frames.waiting == 0 && js.pending_frame_count == 0
             && !js.has_pending_iframe_nav()
         {
+            // A DOMContentLoaded listener can enqueue a finite chain that
+            // exceeds the loading slice, and the complete-state
+            // readystatechange handler can do the same; announce complete
+            // and deliver the window `load` event only in settled passes.
+            if js.has_drainable_microtask_checkpoint() {
+                self.deferred_tick_work = true;
+                return;
+            }
+            if !self.complete_state_announced {
+                self.complete_state_announced = true;
+                js.set_ready_state("complete");
+                if js.has_drainable_microtask_checkpoint() {
+                    self.deferred_tick_work = true;
+                    return;
+                }
+            }
             self.window_load_fired = true;
-            js.set_ready_state("complete");
+            // loadEventStart measures the load event itself, so it is
+            // recorded immediately before dispatching it, after any
+            // deferred checkpoint passes.
             js.navigation_event("loadEventStart");
             self.frames.with_children(js, |js| {
                 let _ = dispatch_dom_event(
@@ -15458,5 +15658,53 @@ mod scroll_blit_tests {
         let pending = tab.font_set.resolve(js, &tab.styles, &sheets, vp, &url);
         assert!(pending.is_empty());
         assert!(!js.fonts.set_web_faces(HashMap::new()));
+    }
+
+    #[test]
+    fn a_download_burst_defers_the_remainder_to_the_next_pass() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(97, url.clone(), HttpClient::new(), &storage, 420.0, 320.0);
+        tab.install_html_document(url, "<!doctype html><body>".into(), None, None, &mut storage);
+        let message = |generation: u64| NetWorkerMsg {
+            req_id: 0,
+            started_at: std::time::Instant::now(),
+            generation,
+            kind: NetResourceKind::Favicon,
+            req_method: "GET".into(),
+            req_url: "https://test.example/favicon.ico".into(),
+            result: Err("offline".into()),
+            decoded: None,
+            favicon: None,
+            font: None,
+            stylesheet: None,
+            parsed_script: None,
+            from_preload: false,
+        };
+        for _ in 0..(NET_DRAIN_MAX_MESSAGES * 3) {
+            tab.tx.send(message(tab.fetch_generation)).unwrap();
+        }
+        tab.tick(&mut storage);
+        assert!(
+            tab.deferred_tick_work,
+            "a capped pass must defer the remainder"
+        );
+        let mut left = 0;
+        while tab.rx.try_recv().is_ok() {
+            left += 1;
+        }
+        assert!(
+            left >= NET_DRAIN_MAX_MESSAGES * 2,
+            "one pass consumes at most the cap, left {left}"
+        );
+        assert!(
+            left < NET_DRAIN_MAX_MESSAGES * 3,
+            "the pass must consume some messages, left {left}"
+        );
+        // Deferred work is delivered by the following passes.
+        for _ in 0..4 {
+            tab.tick(&mut storage);
+        }
+        assert!(tab.rx.try_recv().is_err(), "the remainder must be drained");
     }
 }
