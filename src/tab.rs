@@ -3988,6 +3988,10 @@ impl Tab {
         rt.frames.host_managed = true;
         rt.set_gpu_video_overlay(self.gpu_video_overlay_enabled);
         rt.initialize_visibility(self.page_visible,self.page_focused);
+        // A fresh document runtime starts before any network or script
+        // accounting exists; keep the loading slice active from its very
+        // first inline script until the next tick measures real progress.
+        rt.page_loading = true;
         if self.frames.context.is_none() && !self.frames.is_visual_mirror
             && self.popup_sandbox.is_none() && final_url.is_https()
         {

@@ -737,7 +737,7 @@ fn invoke(rt: &mut JsRuntime, obs_realm: u16, id: ObjId, callback: ObjId, inters
             rt.with_realm(obs_realm, |rt| {
                 let this = JsVal::Object(id);
                 let events = take(rt, id);
-                rt.step_budget = rt.task_budget();
+                rt.install_budget(rt.task_budget());
                 if let Err(err) = rt.call_function(callback, this.clone(), &[events, this]) {
                     let msg = rt.format_console_val(&err, 0);
                     rt.push_console_entry(ConsoleEntry {
@@ -897,7 +897,7 @@ pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bo
             if pass.skipped {
                 rt.view.observers.dirty = true;
                 let message = "ResizeObserver loop completed with undelivered notifications.";
-                rt.step_budget = rt.task_budget();
+                rt.install_budget(rt.task_budget());
                 let ev = crate::events::create_as(rt, "ErrorEvent", "error", true);
                 rt.set_prop_raw(ev, "message", JsVal::str(message));
                 rt.set_prop_raw(ev, "cancelable", JsVal::Bool(true));
