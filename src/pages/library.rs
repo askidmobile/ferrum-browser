@@ -44,7 +44,15 @@ pub(super) fn view(
     let content = match name {
         "settings" => preferences(storage, dark, lang),
         "cache" => cache(storage, http, lang),
+        "ferrum" => about(lang),
+        "help" => help(lang),
         _ => listing(name, storage, lang),
+    };
+    // About and Help sit beside the section row instead of inside it.
+    let title = match name {
+        "ferrum" => s.about_title,
+        "help" => s.help_title,
+        _ => title,
     };
     let theme = if dark { "dark" } else { "light" };
     let logo = short_logo_data_url(dark);
@@ -88,6 +96,132 @@ fn link(label: &str, slug: &str, action: &str, lang: Language) -> String {
         esc(label),
         esc(action)
     )
+}
+
+/// Row that opens an external site in this tab without a referrer.
+fn web_link(label: &str, url: &str, display: &str, ltr: bool, lang: Language) -> String {
+    let chevron = if lang.is_rtl() { '‹' } else { '›' };
+    let display = esc(display);
+    let display = if ltr {
+        format!(r#"<span dir="ltr">{display}</span>"#)
+    } else {
+        display
+    };
+    format!(
+        r#"<a class="row link" href="{}" rel="noreferrer"><span>{}</span><strong>{display} {chevron}</strong></a>"#,
+        esc(url),
+        esc(label)
+    )
+}
+
+/// `about:ferrum`: build version, project links and license.
+fn about(lang: Language) -> String {
+    let t = lang.strings();
+    let mut out = format!(
+        r#"<p class="lead">{}</p><section class="panel">"#,
+        esc(t.about_tagline)
+    );
+    out.push_str(&value(t.about_version, super::VERSION, true));
+    out.push_str(&web_link(
+        t.about_website,
+        super::WEBSITE_URL,
+        &super::host_label(super::WEBSITE_URL),
+        true,
+        lang,
+    ));
+    out.push_str(&web_link(
+        t.about_source_code,
+        super::REPOSITORY_URL,
+        "GitHub",
+        false,
+        lang,
+    ));
+    out.push_str(&web_link(
+        t.about_license,
+        &format!("{}/blob/HEAD/LICENSE", super::REPOSITORY_URL),
+        super::LICENSE_ID,
+        true,
+        lang,
+    ));
+    out.push_str(&link(t.help_title, "help", t.settings_action_open, lang));
+    out.push_str("</section>");
+    out
+}
+
+/// `about:help`. The form opens GitHub's blank issue form with the title and
+/// description already filled through GitHub's `title` and `body` query
+/// parameters. Nothing leaves the browser until the user submits it there.
+fn help(lang: Language) -> String {
+    let t = lang.strings();
+    let template = t.help_issue_body(super::VERSION, &platform(), lang.code());
+    let mut out = format!(
+        r#"<p class="lead">{lead}</p>
+    <h2>{report}</h2><section class="panel form">
+    <form action="{repo}/issues/new" method="get" rel="noreferrer">
+    <label for="issue-title">{title_label}</label>
+    <input id="issue-title" name="title" type="text" maxlength="256" placeholder="{placeholder}" autocomplete="off">
+    <label for="issue-body">{body_label}</label>
+    <textarea id="issue-body" name="body" rows="12">{template}</textarea>
+    <div class="actions"><button type="submit">{submit}</button><span>{note}</span></div>
+    </form></section>
+    <h2>{links}</h2><section class="panel">"#,
+        lead = esc(t.help_lead),
+        report = esc(t.help_section_report),
+        repo = esc(super::REPOSITORY_URL),
+        title_label = esc(t.help_issue_title_label),
+        placeholder = esc(t.help_issue_title_placeholder),
+        body_label = esc(t.help_issue_body_label),
+        template = esc(&template),
+        submit = esc(t.help_issue_submit),
+        note = esc(t.help_issue_account_note),
+        links = esc(t.help_section_links),
+    );
+    let open = t.settings_action_open;
+    out.push_str(&web_link(
+        t.help_link_issues,
+        &format!("{}/issues", super::REPOSITORY_URL),
+        open,
+        false,
+        lang,
+    ));
+    out.push_str(&web_link(
+        t.about_source_code,
+        super::REPOSITORY_URL,
+        "GitHub",
+        false,
+        lang,
+    ));
+    out.push_str(&web_link(
+        t.about_website,
+        super::WEBSITE_URL,
+        &super::host_label(super::WEBSITE_URL),
+        true,
+        lang,
+    ));
+    out.push_str(&link(t.about_title, "ferrum", open, lang));
+    out.push_str("</section>");
+    out
+}
+
+/// Platform line for the issue template, e.g. `Windows x64`.
+pub(super) fn platform() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "macOS".to_owned(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        }
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "ARM64",
+        "x86" => "x86",
+        other => other,
+    };
+    format!("{os} {arch}")
 }
 
 fn preferences(storage: &BrowserStorage, dark: bool, lang: Language) -> String {

@@ -3567,7 +3567,7 @@ fn toolbar_controls_and_menus_remain_accessible_at_small_window_sizes() {
             end = r.right();
         }
         assert!(cl.omnibox_rect.width >= 200.);
-        assert_eq!(cl.context_menu_rows.len(), 9);
+        assert_eq!(cl.context_menu_rows.len(), 11);
         for (r, _) in &cl.context_menu_rows {
             assert!(
                 r.y >= cl.menu_btn.bottom() && r.bottom() <= 360. && r.right() <= width as f32,

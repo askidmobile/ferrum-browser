@@ -325,4 +325,23 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     demo_row_wasm: "WebAssembly 1.0 解码器与栈虚拟机",
     demo_card_canvas: "4. 交互式 Canvas 2D",
     demo_canvas_label: "HTML5 Canvas 2D 上下文 — 纯 Rust 实现",
+
+    // --- About page (`about:ferrum`) & Help page (`about:help`) ---
+    about_title: "关于 Ferrum",
+    about_tagline: "使用纯 Rust 从零编写的完整网页浏览器和模块化引擎，不依赖任何外部库。",
+    about_version: "版本",
+    about_website: "网站",
+    about_source_code: "源代码",
+    about_license: "许可证",
+    help_title: "帮助",
+    help_lead: "发现了问题或有好的建议？描述问题后，将打开 GitHub 上的 Issue 表单。",
+    help_section_report: "报告问题",
+    help_issue_title_label: "标题",
+    help_issue_title_placeholder: "简要说明：发生了什么？",
+    help_issue_body_label: "描述",
+    help_issue_submit: "打开 GitHub 上的 Issue 表单",
+    help_issue_account_note: "发布需要 GitHub 账号。提交前可以修改各项内容。",
+    help_section_links: "实用链接",
+    help_link_issues: "GitHub 上的全部 Issue",
+    help_issue_template: "### 发生了什么？\n\n\n### 诊断信息\n- Ferrum Browser {version}\n- {os}\n- 界面语言：{lang}\n",
 };

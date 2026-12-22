@@ -4,6 +4,7 @@ version.workspace = true
 edition = "2024"
 description = "Full-fledged x64 web browser and modular browser engine written from scratch in pure Rust (HTML5, CSS3, ECMAScript 2026, WebGL 1/2, WebAssembly, zero external crates)"
 repository = "https://github.com/askidmobile/ferrum-browser"
+homepage = "https://askid.tech"
 readme = "README.md"
 license-file.workspace = true
 

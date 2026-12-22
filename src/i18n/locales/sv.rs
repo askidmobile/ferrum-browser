@@ -325,4 +325,23 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     demo_row_wasm: "WebAssembly 1.0-avkodare och stack-VM",
     demo_card_canvas: "4. Interaktiv Canvas 2D",
     demo_canvas_label: "HTML5 Canvas 2D-kontext — Ren Rust",
+
+    // --- About page (`about:ferrum`) & Help page (`about:help`) ---
+    about_title: "Om Ferrum",
+    about_tagline: "En fullfjädrad webbläsare och modulär motor, skriven från grunden i ren Rust, utan externa beroenden.",
+    about_version: "Version",
+    about_website: "Webbplats",
+    about_source_code: "Källkod",
+    about_license: "Licens",
+    help_title: "Hjälp",
+    help_lead: "Har du hittat ett fel eller har en idé? Beskriv problemet så öppnas ärendeformuläret på GitHub.",
+    help_section_report: "Rapportera ett problem",
+    help_issue_title_label: "Titel",
+    help_issue_title_placeholder: "Kort sagt: vad hände?",
+    help_issue_body_label: "Beskrivning",
+    help_issue_submit: "Öppna ärendeformuläret på GitHub",
+    help_issue_account_note: "Publicering kräver ett GitHub-konto. Du kan ändra fälten innan du skickar.",
+    help_section_links: "Användbara länkar",
+    help_link_issues: "Alla ärenden på GitHub",
+    help_issue_template: "### Vad hände?\n\n\n### Diagnostik\n- Ferrum Browser {version}\n- {os}\n- Gränssnittsspråk: {lang}\n",
 };

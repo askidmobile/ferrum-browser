@@ -84,6 +84,8 @@ mod tests {
             "about:bookmarks",
             "about:history",
             "about:settings",
+            "about:ferrum",
+            "about:help",
         ] {
             let mut app = BrowserApp::new_isolated(1024, 768, Some(page_url));
             app.tick(&mut win);
