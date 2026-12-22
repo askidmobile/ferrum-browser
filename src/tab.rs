@@ -5765,6 +5765,20 @@ impl Tab {
                 {
                     self.flush_ordered_scripts_budgeted(Some(std::time::Instant::now()));
                 }
+                // Same bounded replay of ready async scripts deferred by a
+                // pending checkpoint, so scrolling cannot postpone them.
+                while !self.pending_async_scripts.is_empty()
+                    && !ferrum_js::Interrupt::requested()
+                    && !ferrum_js::Interrupt::yield_requested()
+                {
+                    let Some(js) = &mut self.js else { break };
+                    if js.has_drainable_microtask_checkpoint() {
+                        self.deferred_tick_work = true;
+                        break;
+                    }
+                    let (nid, ready) = self.pending_async_scripts.remove(0);
+                    Self::run_external_script(js, nid, ready);
+                }
             }
         }
         if ferrum_js::Interrupt::requested() {
@@ -8582,13 +8596,16 @@ impl Tab {
             if !self.complete_state_announced {
                 self.complete_state_announced = true;
                 js.set_ready_state("complete");
-                js.navigation_event("loadEventStart");
                 if js.has_drainable_microtask_checkpoint() {
                     self.deferred_tick_work = true;
                     return;
                 }
             }
             self.window_load_fired = true;
+            // loadEventStart measures the load event itself, so it is
+            // recorded immediately before dispatching it, after any
+            // deferred checkpoint passes.
+            js.navigation_event("loadEventStart");
             self.frames.with_children(js, |js| {
                 let _ = dispatch_dom_event(
                     js,
