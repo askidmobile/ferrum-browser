@@ -71,7 +71,8 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        self.scope_stack.truncate(boundary);
+        // The scope stack describes the static structure at this point:
+        // alternative transfers from the same position need the same marks.
         let target = &mut self.loops[index];
         if resume {
             target.continues.push(self.ops.len());

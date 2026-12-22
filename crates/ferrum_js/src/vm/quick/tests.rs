@@ -120,6 +120,13 @@ fn try_catch_finally_and_computed_callees_match_the_interpreter() {
             "[subject(3)]",
             "33",
         ),
+        // Alternative breaks from one position: every break emits its own
+        // pops and iterator closes, so the outer loop completes both runs.
+        (
+            "function subject(){let n=0;for(const x of [7,8]){for(const y of [2]){if(y===1)break;break}n++}return n}",
+            "[subject()]",
+            "2",
+        ),
         // A labeled break out of two loops and a catch: the inner iterator
         // closes inside the outer try, whose catch sees the cleanup error.
         (
