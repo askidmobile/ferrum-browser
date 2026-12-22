@@ -66,7 +66,9 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn can_tail_call(&self) -> bool {
-        self.strict && !self.loops.iter().any(|scope| scope.iterator)
+        // A tail call inside a try body would leave before the invocation
+        // could throw, bypassing the catch handler entirely.
+        self.strict && self.handler_depth == 0 && !self.loops.iter().any(|scope| scope.iterator)
     }
 
     pub(super) fn counted(

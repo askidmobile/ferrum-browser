@@ -601,19 +601,23 @@ impl<'a> Builder<'a> {
         if has_finally {
             self.finally_depth += 1;
         }
-        // A catch binding lives only in its block: the slot's TDZ bit is set
-        // before the handler snapshot and cleared by the entry `Op::Store`.
+        // A catch binding lives only in its block: the slot is reserved
+        // without a name (so it cannot shadow outer scopes inside the try
+        // body), its TDZ bit is part of the handler snapshot, and the entry
+        // `Op::Store` clears it. The name is published only while the catch
+        // body compiles.
         let mut catch_scope_mark = usize::MAX;
         let mut catch_slot = None;
+        let mut catch_name: Option<(&'a str, u8)> = None;
         let mut after_catch = None;
         let cat = if t.catch_block.is_some() {
             match &t.catch_param {
                 Some(pat) => match &**pat {
                     BindingPattern::Ident(name) => {
-                        catch_scope_mark = self.names.len();
-                        let slot = self.declare(name, VarKind::Let)?;
+                        let slot = self.declare_hidden()?;
                         self.push(Op::Enter(1u64 << slot))?;
                         catch_slot = Some(slot);
+                        catch_name = Some((name, slot));
                         Some(self.open_handler(Some(slot), None)?)
                     }
                     _ => return Err(Reject::Binding),
@@ -630,20 +634,30 @@ impl<'a> Builder<'a> {
         }
         self.block(&t.try_block, depth)?;
         let body_end = self.ops.len();
-        if let Some(h) = cat {
+        // Normal completion of the body pops every handler entered for this
+        // try: the catch body runs unprotected through its own path, and the
+        // finally normal copy runs after both pops.
+        if cat.is_some() {
+            self.push(Op::TryPop)?;
+            if fin.is_some() {
+                self.push(Op::TryPop)?;
+                self.handler_depth -= 1;
+            }
+            self.handler_depth -= 1;
+        } else if let Some(h) = fin {
             self.handlers[h].end = body_end;
             self.push(Op::TryPop)?;
             self.handler_depth -= 1;
         }
-        // Normal completion of the body skips the catch body and the finally
-        // rethrow copy.
+        if cat.is_some() {
+            self.handlers[cat.unwrap()].end = body_end;
+        } else if let Some(h) = fin {
+            self.handlers[h].end = body_end;
+        }
+        // Normal completion skips the catch body and the finally rethrow
+        // copy.
         let skip = self.ops.len();
         self.push(Op::Jump(0))?;
-        if cat.is_none() {
-            if let Some(h) = fin {
-                self.handlers[h].end = body_end;
-            }
-        }
         let target = self.ops.len();
         if let Some(h) = cat {
             self.handlers[h].target = target;
@@ -652,17 +666,23 @@ impl<'a> Builder<'a> {
             self.push(Op::Store(slot))?;
         }
         if let Some(cb) = &t.catch_block {
+            if let Some((name, slot)) = &catch_name {
+                catch_scope_mark = self.names.len();
+                self.names.push((name, *slot));
+            }
             self.block(cb.as_slice(), depth)?;
             if catch_scope_mark != usize::MAX {
                 self.names.truncate(catch_scope_mark);
             }
         }
-        if let Some(h) = fin {
-            self.handlers[h].end = self.ops.len();
-            self.push(Op::TryPop)?;
-            self.handler_depth -= 1;
-            if cat.is_some() {
-                // After the catch, normal flow also skips the rethrow copy.
+        if cat.is_some() {
+            if let Some(h) = fin {
+                // The finally handler stays tracked while the catch body
+                // runs, so an error there still enters the rethrow path.
+                self.handlers[h].end = self.ops.len();
+                self.push(Op::TryPop)?;
+                self.handler_depth -= 1;
+                // After the catch, normal flow skips the rethrow copy.
                 after_catch = Some(self.ops.len());
                 self.push(Op::Jump(0))?;
             }

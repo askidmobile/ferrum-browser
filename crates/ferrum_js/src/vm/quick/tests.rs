@@ -95,6 +95,31 @@ fn try_catch_finally_and_computed_callees_match_the_interpreter() {
             "[subject()]",
             "5",
         ),
+        // The catch binding must not shadow an outer name inside the try
+        // body.
+        (
+            "function subject(e){try{return e}catch(e){return 'caught'}}",
+            "[subject(42)]",
+            "42",
+        ),
+        // A tail call inside a try body stays inside the handler.
+        (
+            "'use strict';function fail(){throw 'x'}             function subject(){try{return fail()}catch(e){return 'c'+e}}",
+            "[subject()]",
+            "cx",
+        ),
+        // IteratorClose errors from a return inside for-of reach the catch.
+        (
+            "function subject(it){try{for(const x of it)return x}catch(e){return 'c'+e}}",
+            "var it={[Symbol.iterator](){let n=0;return {next(){n+=1;return {value:n,done:n>2}},return(){throw 'cleanup'}}}};             [subject(it)]",
+            "ccleanup",
+        ),
+        // try/finally without catch inside a loop stays bounded and correct.
+        (
+            "function subject(n){let c=0;while(n-->0){try{c+=1}finally{c+=10}}return c}",
+            "[subject(3)]",
+            "33",
+        ),
     ] {
         let reference = execute(definition, call, false);
         assert_eq!(reference.0, expected, "{definition}");

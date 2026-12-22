@@ -529,7 +529,49 @@ impl Program {
                 Ok(Step::Value(v)) => frame.push(v),
                 Ok(Step::Continue) => {}
                 Ok(Step::Jump(target)) => pc = target,
-                Ok(Step::Return(v)) => return Ok(v),
+                Ok(Step::Return(v)) => {
+                    // IteratorClose for iterators exited by the return runs
+                    // before the return completes; a throwing `return()`
+                    // replaces the return and must reach the enclosing
+                    // catch handlers, like the interpreter's `it.finish`.
+                    let value = v;
+                    let mut cancelled = false;
+                    while !tracked.is_empty() {
+                        let floor = tracked.iter().map(|t| t.iters).min().unwrap();
+                        while iterators.len() > floor {
+                            let mut iter = iterators.pop().unwrap();
+                            match iter.finish(rt, Ok(())) {
+                                Ok(_) => {}
+                                Err(close_err) => {
+                                    match self.unwind(
+                                        rt,
+                                        close_err.clone(),
+                                        pc - 1,
+                                        frame,
+                                        &mut references,
+                                        iterators,
+                                        &mut tracked,
+                                        &mut tdz,
+                                    )? {
+                                        Some(target) => {
+                                            pc = target;
+                                            cancelled = true;
+                                        }
+                                        None => return Err(close_err),
+                                    }
+                                }
+                            }
+                            if cancelled {
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    if cancelled {
+                        continue;
+                    }
+                    return Ok(value);
+                }
                 Ok(Step::Tail(call)) => {
                     *next = Some(call);
                     return Ok(JsVal::Undefined);
