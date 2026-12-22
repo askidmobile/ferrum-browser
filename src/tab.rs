@@ -3936,6 +3936,10 @@ impl Tab {
         let mut rt = JsRuntime::new_document(doc, final_url.clone(), self.http.clone(),
             self.cross_origin_isolated && self.frames.context.is_none());
         rt.view.cascade.set_cpu_pressure_probe(ferrum_platform::system::cpu_saturated);
+        // Fetched ES modules pre-parse on the shared parser pool so the
+        // document thread receives ready programs (see vm::send_module_fetch).
+        let parse_pool = pool::TabPool::parser();
+        rt.set_module_preparse_pool(std::sync::Arc::new(move |job| parse_pool.spawn(job)));
         rt.defer_media_start(self.queue.holding());
         if self.queue.has_frame_loop {
             rt.use_post_frame_intersections();
