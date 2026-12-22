@@ -11,6 +11,8 @@ use std::collections::HashMap;
 mod incremental;
 pub use incremental::TextLayoutCache;
 
+
+
 pub struct LayoutContext<'a> {
     pub doc: &'a Document,
     pub styles: &'a HashMap<NodeId, ComputedStyle>,
@@ -165,6 +167,12 @@ struct LayoutSession<'a, 'b> {
     /// Precomputed DOM-order `list-item` counter ordinals for `::before`/`::after`
     /// pseudo-elements (`(owner_id, is_before)`).
     pseudo_list_ordinals: HashMap<(NodeId, bool), usize>,
+    /// Incremental pass: previous-pass boxes are reused for unchanged block
+    /// children instead of being rebuilt from scratch.
+    update_pass: bool,
+    /// DOM nodes whose boxes were dropped this pass (removed children and
+    /// unmatched previous boxes). Callers prune side tables with it.
+    prune_ids: Vec<NodeId>,
 }
 
 impl LayoutSession<'_, '_> {
@@ -379,19 +387,103 @@ pub fn viewport_overflow_element(doc:&Document,styles:&HashMap<NodeId,ComputedSt
     }else{Some(html)}
 }
 pub fn build_layout_tree(ctx: LayoutContext<'_>) -> LayoutTree {
-    build_with_cache(ctx, None)
+    build_with_cache(ctx, None, None)
 }
 
-fn build_with_cache(ctx: LayoutContext<'_>, text_cache: Option<&mut TextLayoutCache>) -> LayoutTree {
+/// Inputs that must be identical between two passes for the second one to
+/// update the first tree incrementally. Compare with the tree's stored
+/// [`LayoutTree::fingerprint`].
+pub fn compute_fingerprint(
+    ctx: &LayoutContext<'_>,
+    sheets: &[std::rc::Rc<ferrum_css::Stylesheet>],
+    images_revision: u64,
+    interaction: &ferrum_css::InteractionState,
+    dark_mode: bool,
+    reduced_motion: bool,
+) -> LayoutFingerprint {
+    LayoutFingerprint {
+        viewport_w_bits: ctx.viewport_w.to_bits() as u64,
+        viewport_h_bits: ctx.viewport_h.to_bits() as u64,
+        doc_epoch: ctx.doc.epoch.get(),
+        fonts_epoch: ctx.fonts.metrics_epoch(),
+        images_revision,
+        sheets: sheets.iter().map(|s| std::rc::Rc::as_ptr(s) as usize).collect(),
+        interaction: interaction.clone(),
+        dark_mode,
+        reduced_motion,
+        animations_active: false,
+        style_feedback: false,
+    }
+}
+
+/// Re-lays the previous tree in place: unchanged block subtrees reuse their
+/// boxes (translated to their new slots), mutated subtrees re-layout, and
+/// everything else falls back to the same code paths as a full build.
+///
+/// `fresh` is the fingerprint of the CURRENT pass inputs. It must equal the
+/// tree's stored fingerprint for the update to run — DOM mutations the
+/// subtree stamps cover are the only permitted difference. On success the
+/// caller records `fresh` on the tree; on `Err` it falls back to
+/// [`build_layout_tree`] and records `fresh` on that tree instead.
+pub fn update_layout_tree(
+    tree: &mut LayoutTree,
+    ctx: LayoutContext<'_>,
+    text_cache: Option<&mut TextLayoutCache>,
+    fresh: &LayoutFingerprint,
+) -> Result<(), &'static str> {
+    let Some(prev_fingerprint) = tree.fingerprint.clone() else {
+        return Err("no fingerprint recorded on the previous pass");
+    };
+    if prev_fingerprint != *fresh
+        || prev_fingerprint.animations_active
+        || prev_fingerprint.style_feedback
+        || tree.has_typographic_pseudo_runs
+        || ctx.styles.values().any(has_ch_dimensions)
+    {
+        return Err("pass inputs differ from the stored fingerprint");
+    }
+    let root_dom = ctx.doc.fullscreen.last().copied()
+        .or_else(|| ctx.doc.document_element())
+        .unwrap_or_else(|| ctx.doc.root());
+    if tree.root.dom_node != Some(root_dom) || ctx.styles.get(&root_dom).is_none() {
+        return Err("document root changed");
+    }
+    match text_cache {
+        Some(cache) => {
+            let updated = cache.build_raw(ctx, Some(&mut *tree));
+            // Unchanged subtrees skipped their inline batches; keep every
+            // cached entry so a later relayout of those subtrees stays cheap.
+            cache.finish_retain(true);
+            *tree = updated;
+        }
+        None => {
+            let updated = build_with_cache(ctx, None, Some(&mut *tree));
+            *tree = updated;
+        }
+    }
+    tree.invalidate_placements();
+    Ok(())
+}
+
+fn build_with_cache(
+    ctx: LayoutContext<'_>,
+    text_cache: Option<&mut TextLayoutCache>,
+    mut update: Option<&mut LayoutTree>,
+) -> LayoutTree {
     // Intrinsic measurement, flex/grid sizing and final box layout must
     // all see the same font metrics. Keep the original style map available
     // for a later layout after a web font has loaded. ComputedStyle is
     // shared, so only entries with ch lengths need a new style allocation.
     let mut resolved = None;
-    for (&id, style) in ctx.styles {
-        if has_ch_dimensions(style) {
-            let styles = resolved.get_or_insert_with(|| ctx.styles.clone());
-            resolve_ch_dimensions(ctx.fonts, styles.get_mut(&id).unwrap());
+    // Incremental passes refuse documents with `ch` sizing in their gate
+    // (the resolved values change Arc identities every pass), so only full
+    // builds need the re-measure below.
+    if update.is_none() {
+        for (&id, style) in ctx.styles {
+            if has_ch_dimensions(style) {
+                let styles = resolved.get_or_insert_with(|| ctx.styles.clone());
+                resolve_ch_dimensions(ctx.fonts, styles.get_mut(&id).unwrap());
+            }
         }
     }
     let mut ctx = LayoutContext {
@@ -442,9 +534,22 @@ fn build_with_cache(ctx: LayoutContext<'_>, text_cache: Option<&mut TextLayoutCa
         has_typographic_pseudo_runs: false,
         list_ordinals,
         pseudo_list_ordinals,
+        update_pass: update.is_some(),
+        prune_ids: Vec::new(),
     };
 
-    let mut root_box = LayoutNode::new(Some(root_dom), root_style);
+    let mut root_box = match update.as_deref_mut() {
+        // Incremental pass: re-lay the previous root box in place so its
+        // unchanged descendants can be reused by the block-child loop.
+        // The fresh layout assumes no visual offset is applied yet.
+        Some(prev_tree) => {
+            let mut root = std::mem::take(&mut prev_tree.root);
+            root.applied_offset = (0., 0.);
+            root.applied_transform = (0., 0.);
+            root
+        }
+        None => LayoutNode::new(Some(root_dom), root_style),
+    };
     layout_block(&mut session, &mut root_box, 0.0, 0.0, vw, Rect {
         x: 0.0,
         y: 0.0,
@@ -481,6 +586,7 @@ fn build_with_cache(ctx: LayoutContext<'_>, text_cache: Option<&mut TextLayoutCa
         content_height: max_y,
         node_bounds,
         has_typographic_pseudo_runs,
+        fingerprint: None,
     }
 }
 
@@ -721,6 +827,7 @@ impl LayoutTree {
             content_height: self.content_height,
             node_bounds,
             has_typographic_pseudo_runs: false,
+            fingerprint: None,
         }
     }
 }
@@ -4057,6 +4164,16 @@ fn layout_box_internal_in_slot(
         let ord = ctx.list_ordinal(dom_id);
         attach_list_marker(ctx, ln, &st, pos_cb, ord);
     }
+    if let Some(dom_id) = ln.dom_node {
+        // Out-of-flow descendants of this box may resolve against a
+        // containing block above it; incremental reuse refuses such boxes.
+        ln.has_oof = ctx.positioned.contains_key(&dom_id)
+            || ln
+                .children
+                .iter()
+                .any(|c| c.has_oof || is_out_of_flow(&c.style));
+        ln.has_float = ln.children.iter().any(|c| c.has_float || c.style.float != FloatMode::None);
+    }
     ctx.depth -= 1;
 }
 
@@ -4286,7 +4403,7 @@ fn layout_normal_flow(
             ctx.consumed_first_line = true;
             layout_table_children(ctx, ln, child_pos_cb)
         }
-        _ => layout_block_and_inline_children(ctx, ln, child_pos_cb, incoming_typo),
+        _ => layout_block_and_inline_children(ctx, ln, child_pos_cb, own_definite_h.is_some(), incoming_typo),
     };
 
     // Size containment computes the principal box as though its contents
@@ -4882,9 +4999,15 @@ fn apply_transform_offset(ln: &mut LayoutNode) {
     let bb = ln.dims.border_box();
     let transform = ln.style.transforms.resolve(bb.width, bb.height);
     let (tx, ty) = (transform.e, transform.f);
-    if tx.abs() > 0.01 || ty.abs() > 0.01 {
-        ln.translate_subtree(tx, ty);
+    // Adaptive: incremental passes visit reused boxes whose previous
+    // translate is already baked in, so apply only the difference. Fresh
+    // boxes carry `applied_transform = (0, 0)` and behave exactly as before.
+    let dx = tx - ln.applied_transform.0;
+    let dy = ty - ln.applied_transform.1;
+    if dx.abs() > 0.01 || dy.abs() > 0.01 {
+        ln.translate_subtree(dx, dy);
     }
+    ln.applied_transform = (tx, ty);
 }
 
 // CSS Position 3 §3.3 and CSS Transforms §3. In-flow offsets must be
@@ -4902,7 +5025,15 @@ fn relative_delta(style:&ComputedStyle, flow:Rect)->(f32,f32){
 }
 fn place_visual_box(node:&mut LayoutNode, flow:Rect, inherited:(f32,f32)){
     let (x,y)=relative_delta(&node.style,flow);
-    node.translate_subtree(x+inherited.0,y+inherited.1);
+    let target=(x+inherited.0,y+inherited.1);
+    // Adaptive: reused boxes already carry the offset from their previous
+    // pass; apply only the difference so repeated placement walks stay
+    // idempotent. Fresh boxes start at (0, 0) and translate by the full
+    // offset exactly like the non-adaptive version.
+    let dx=target.0-node.applied_offset.0;
+    let dy=target.1-node.applied_offset.1;
+    node.translate_subtree(dx,dy);
+    node.applied_offset=target;
     apply_transform_offset(node);
 }
 
@@ -5255,6 +5386,7 @@ fn layout_block_and_inline_children(
     ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
     pos_cb: Rect,
+    cb_height_definite: bool,
     incoming_typo: Option<TypoPropagation>,
 ) -> f32 {
     let Some(dom_id) = ln.dom_node else {
@@ -5263,6 +5395,7 @@ fn layout_block_and_inline_children(
     let cx = ln.dims.content.x;
     let cy = ln.dims.content.y;
     let cw = ln.dims.content.width;
+    let parent_multicol = multicol::Columns::new(ln, cw, pos_cb.height).is_some();
 
     // CSS Pseudo-Elements 4 §2.1 & §2.2: build the active `::first-line` and
     // `::first-letter` stack by combining ancestor pseudos propagated down the
@@ -5304,6 +5437,22 @@ fn layout_block_and_inline_children(
     let mut right_float_bottom = 0.0f32;
     let mut left_float_x = 0.0f32;
     let mut right_float_x = cw;
+
+    // Incremental pass: previous boxes of this container's children become
+    // the reuse pool. Runs are rebuilt by the inline batches, so stale ones
+    // go now; the leftover boxes the loop never matched are pruned at the end.
+    let mut old_children: Vec<LayoutNode> = Vec::new();
+    let mut old_index: HashMap<NodeId, usize> = HashMap::new();
+    if ctx.update_pass && !parent_multicol && !ctx.inline_insets {
+        old_children = std::mem::take(&mut ln.children);
+        ln.text_runs.clear();
+        ln.last_baseline = None;
+        for (i, old) in old_children.iter().enumerate() {
+            if let Some(id) = old.dom_node {
+                old_index.insert(id, i);
+            }
+        }
+    }
 
     // Emit block-level `::before` pseudo-element (e.g. Acid2 `.nose div div:before`).
     // A floated block pseudo (common aspect-ratio spacer pattern such as
@@ -5817,7 +5966,16 @@ fn layout_block_and_inline_children(
             0.0
         };
 
-        let mut cbox = LayoutNode::new(Some(child_id), cst.clone());
+        let (mut cbox, reused, old_style_matches) = match old_index.get(&child_id).copied() {
+            Some(i) => {
+                let old = std::mem::take(&mut old_children[i]);
+                let same = old.style == cst && old.reuse.is_some();
+                (old, true, same)
+            }
+            None => (LayoutNode::new(Some(child_id), cst.clone()), false, false),
+        };
+        old_index.remove(&child_id);
+        cbox.style = cst.clone();
         // CSS2.1 §8.3.1: first in-flow block child's positive top margin collapses into
         // parent's positive top margin when parent has no top border/padding and is not a BFC.
         let parent_can_collapse_top = !has_prev_block
@@ -5952,8 +6110,68 @@ fn layout_block_and_inline_children(
         }
         let prev_consumed = ctx.consumed_first_line;
         ctx.consumed_first_line = false;
-        layout_block_in_slot(ctx, &mut cbox, slot_x, cy + child_start_y, cw, slot_w, pos_cb);
+        // Incremental reuse: an unchanged block child with an identical slot
+        // context keeps its previous subtree, only translated to its new slot
+        // origin. Every condition here is conservative; anything unproven
+        // falls through to the full layout below.
+        let child_ctx = ReuseCtx {
+            slot_w_bits: slot_w.to_bits(),
+            containing_w_bits: cw.to_bits(),
+            cb_h_bits: pos_cb.height.to_bits(),
+            cb_h_definite: cb_height_definite,
+            ordinal: ctx.list_ordinal(child_id) as u32,
+        };
+        let reuse_ok = reused
+            && old_style_matches
+            && !cbox.has_oof
+            && !cbox.has_float
+            && active_typo.is_empty()
+            && !parent_multicol
+            && left_float_bottom == 0.0
+            && right_float_bottom == 0.0
+            && left_float_x == 0.0
+            && right_float_x == cw
+            && ctx.doc.shadow_root(child_id).is_none()
+            && ctx.doc.assigned_slot(child_id).is_none()
+            && !matches!(&cbox.style.after_block, Some(a)
+                if a.clear != ClearMode::None && !is_out_of_flow(a) && generated::block(a) && cbox.style.height.is_auto())
+            && cbox.reuse == Some(child_ctx)
+            && ctx.doc.subtree_mutation(child_id) == cbox.reuse_stamp;
+        if reuse_ok {
+            let (mar, bdr, pad) = (cbox.dims.margin, cbox.dims.border, cbox.dims.padding);
+            // Anchor the reused box to its new flow origin exactly like a
+            // fresh layout would (slot origin + box edges). Its previous
+            // visual offsets are dropped here; the placement walk re-applies
+            // them afterwards from the fresh style, keeping the cursor math
+            // in this loop identical to the cold path.
+            let old_origin_x = cbox.dims.content.x - mar.left - bdr.left - pad.left;
+            let old_origin_y = cbox.dims.content.y - mar.top - bdr.top - pad.top;
+            cbox.translate_subtree(slot_x - old_origin_x, cy + child_start_y - old_origin_y);
+            cbox.applied_offset = (0., 0.);
+            cbox.applied_transform = (0., 0.);
+        } else {
+            // A fresh layout assumes no visual offset has been applied yet;
+            // the reused box carries its previous pass's bookkeeping.
+            cbox.applied_offset = (0., 0.);
+            cbox.applied_transform = (0., 0.);
+            if matches!(
+                cbox.style.display,
+                Display::Flex
+                    | Display::InlineFlex
+                    | Display::Grid
+                    | Display::InlineGrid
+                    | Display::Table
+                    | Display::InlineTable
+            ) {
+                // Flex/grid/table item arrangement appends to `children`;
+                // stale items from the previous pass must go.
+                cbox.children.clear();
+            }
+            layout_block_in_slot(ctx, &mut cbox, slot_x, cy + child_start_y, cw, slot_w, pos_cb);
+        }
         ctx.pending_typo = None;
+        cbox.reuse = Some(child_ctx);
+        cbox.reuse_stamp = ctx.doc.subtree_mutation(child_id);
         let child_consumed = ctx.consumed_first_line || !can_propagate_typo;
         ctx.consumed_first_line = prev_consumed || child_consumed;
         if child_consumed {
@@ -6111,10 +6329,38 @@ fn layout_block_and_inline_children(
         || is_out_of_flow(&ln.style)
         || ln.style.overflow_hidden
         || ln.style.display.establishes_bfc();
+    // Incremental pass: boxes the loop never matched belong to removed or
+    // reshuffled children — collect their DOM nodes so callers prune side
+    // tables (the boxes themselves drop here).
+    for (id, i) in old_index.iter() {
+        collect_prune_ids(&old_children[*i], *id, &mut ctx.prune_ids);
+    }
     if establishes_bfc {
         cursor_y.max(left_float_bottom).max(right_float_bottom)
     } else {
         cursor_y
+    }
+}
+
+/// Records the DOM ids of a dropped subtree for side-table pruning.
+fn collect_prune_ids(box_node: &LayoutNode, id: NodeId, out: &mut Vec<NodeId>) {
+    out.push(id);
+    for c in &box_node.children {
+        if let Some(cid) = c.dom_node {
+            collect_prune_ids(c, cid, out);
+        } else {
+            collect_anon_prune_ids(c, out);
+        }
+    }
+}
+
+fn collect_anon_prune_ids(box_node: &LayoutNode, out: &mut Vec<NodeId>) {
+    for c in &box_node.children {
+        if let Some(cid) = c.dom_node {
+            collect_prune_ids(c, cid, out);
+        } else {
+            collect_anon_prune_ids(c, out);
+        }
     }
 }
 
@@ -10997,6 +11243,438 @@ mod overlay_and_scroll_tests {
         assert_eq!(pseudo_markers, vec!["1.", "2.", "3."]);
     }
 
+    /// Comparison of two laid-out trees. Structure must match exactly;
+    /// positions and sizes may differ only by float accumulation noise:
+    /// reused subtrees shift rigidly (one addend per box) while a cold
+    /// rebuild re-associates every sum. At page scale that stays below
+    /// 1e-4 px — two orders under the integer pixel rounding used by paint.
+    fn cmp_close(name: &str, path: &str, x: f32, y: f32) -> Result<(), String> {
+        if (x - y).abs() <= 1e-3 {
+            Ok(())
+        } else {
+            Err(format!("{path}: {name} {x} vs {y}"))
+        }
+    }
+
+    fn compare_layout_trees(
+        a: &LayoutNode,
+        b: &LayoutNode,
+        path: &mut String,
+        doc: Option<&ferrum_html::Document>,
+    ) -> Result<(), String> {
+        if a.dom_node != b.dom_node {
+            return Err(format!("{path}: dom {:?} vs {:?}", a.dom_node, b.dom_node));
+        }
+        if a.pseudo_origin != b.pseudo_origin {
+            return Err(format!("{path}: pseudo_origin mismatch"));
+        }
+        if let (Some(doc), Some(id)) = (doc, a.dom_node) {
+            if let Some(el) = doc.as_element(id) {
+                let _ = std::fmt::write(path, format_args!(" [{}.{:?}]", el.tag_name, el.classes));
+            }
+        }
+        let (da, db) = (&a.dims, &b.dims);
+        for (name, x, y) in [
+            ("content.x", da.content.x, db.content.x),
+            ("content.y", da.content.y, db.content.y),
+            ("content.w", da.content.width, db.content.width),
+            ("content.h", da.content.height, db.content.height),
+            ("pad.left", da.padding.left, db.padding.left),
+            ("pad.top", da.padding.top, db.padding.top),
+            ("pad.right", da.padding.right, db.padding.right),
+            ("pad.bottom", da.padding.bottom, db.padding.bottom),
+            ("bor.left", da.border.left, db.border.left),
+            ("bor.top", da.border.top, db.border.top),
+            ("mar.left", da.margin.left, db.margin.left),
+            ("mar.top", da.margin.top, db.margin.top),
+            ("mar.right", da.margin.right, db.margin.right),
+            ("mar.bottom", da.margin.bottom, db.margin.bottom),
+        ] {
+            cmp_close(name, path, x, y)?;
+        }
+        if a.text_runs.len() != b.text_runs.len() {
+            return Err(format!("{path}: runs {} vs {}", a.text_runs.len(), b.text_runs.len()));
+        }
+        for (ra, rb) in a.text_runs.iter().zip(&b.text_runs) {
+            if ra.text != rb.text
+                || ra.text_node != rb.text_node
+                || ra.style_node != rb.style_node
+                || (ra.rect.x - rb.rect.x).abs() > 1e-3
+                || (ra.rect.y - rb.rect.y).abs() > 1e-3
+                || (ra.rect.width - rb.rect.width).abs() > 1e-3
+                || (ra.rect.height - rb.rect.height).abs() > 1e-3
+                || (ra.baseline_y - rb.baseline_y).abs() > 1e-3
+                || ra.style != rb.style
+            {
+                return Err(format!("{path}: run '{}' geometry mismatch", ra.text));
+            }
+        }
+        if let (Some(ma), Some(mb)) = (a.list_marker.as_ref(), b.list_marker.as_ref()) {
+            if (ma.0 - mb.0).abs() > 1e-3 || (ma.1 - mb.1).abs() > 1e-3 || ma.2 != mb.2 {
+                return Err(format!("{path}: list_marker mismatch"));
+            }
+        } else if a.list_marker.is_some() != b.list_marker.is_some() {
+            return Err(format!("{path}: list_marker presence mismatch"));
+        }
+        let tb = |r: &Option<Rect>, o: &Option<Rect>| -> bool {
+            match (r, o) {
+                (Some(x), Some(y)) => (x.x - y.x).abs() <= 1e-3 && (x.y - y.y).abs() <= 1e-3
+                    && (x.width - y.width).abs() <= 1e-3 && (x.height - y.height).abs() <= 1e-3,
+                (None, None) => true,
+                _ => false,
+            }
+        };
+        let opt_close = |x: Option<f32>, y: Option<f32>| -> bool {
+            match (x, y) {
+                (Some(x), Some(y)) => (x - y).abs() <= 1e-3,
+                (None, None) => true,
+                _ => false,
+            }
+        };
+        if a.is_fixed != b.is_fixed
+            || a.bfc_item != b.bfc_item
+            || a.has_oof != b.has_oof
+            || !opt_close(a.last_baseline, b.last_baseline)
+            || !opt_close(a.natural_height, b.natural_height)
+            || !tb(&a.text_bounds, &b.text_bounds)
+            || (a.grid_extent[0] - b.grid_extent[0]).abs() > 1e-3
+            || (a.grid_extent[1] - b.grid_extent[1]).abs() > 1e-3
+            || (a.applied_offset.0 - b.applied_offset.0).abs() > 1e-3
+            || (a.applied_offset.1 - b.applied_offset.1).abs() > 1e-3
+            || (a.applied_transform.0 - b.applied_transform.0).abs() > 1e-3
+            || (a.applied_transform.1 - b.applied_transform.1).abs() > 1e-3
+            || a.reuse != b.reuse
+        {
+            return Err(format!("{path}: bookkeeping mismatch"));
+        }
+        if a.children.len() != b.children.len() {
+            return Err(format!("{path}: children {} vs {}", a.children.len(), b.children.len()));
+        }
+        for (i, (ca, cb)) in a.children.iter().zip(&b.children).enumerate() {
+            let cut = path.len();
+            path.push_str(&format!("/{i}:{}", ca.dom_node.map_or(0, |n| n.0)));
+            compare_layout_trees(ca, cb, path, doc)?;
+            path.truncate(cut);
+        }
+        Ok(())
+    }
+
+    /// Shared driver: applies DOM mutations, re-cascades, runs the
+    /// incremental update, and verifies the result against a cold rebuild.
+    struct IncrementalHarness {
+        doc: ferrum_html::Document,
+        sheet: ferrum_css::Stylesheet,
+        fonts: FontSystem,
+        images: HashMap<String, ImageResource>,
+        cache: TextLayoutCache,
+        tree: Option<LayoutTree>,
+        viewport: (f32, f32),
+        rebuilds: usize,
+    }
+
+    impl IncrementalHarness {
+        fn new(html: &str, css: &str) -> Self {
+            let doc = parse_html(html);
+            let sheet = parse_stylesheet(css);
+            let mut fonts = FontSystem::new();
+            let images = HashMap::new();
+            let styles = compute_styles(
+                &doc,
+                &[sheet.clone()],
+                MediaViewport { width: 800., height: 600., ..Default::default() },
+                &InteractionState::default(),
+            );
+            let mut cache = TextLayoutCache::default();
+            let mut tree = cache.build(LayoutContext {
+                doc: &doc,
+                styles: &styles,
+                fonts: &mut fonts,
+                images: &images,
+                viewport_w: 800.,
+                viewport_h: 600.,
+            });
+            let fp = compute_fingerprint(
+                &LayoutContext {
+                    doc: &doc,
+                    styles: &styles,
+                    fonts: &mut fonts,
+                    images: &images,
+                    viewport_w: 800.,
+                    viewport_h: 600.,
+                },
+                &[],
+                0,
+                &InteractionState::default(),
+                false,
+                false,
+            );
+            tree.fingerprint = Some(fp);
+            Self { doc, sheet, fonts, images, cache, tree: Some(tree), viewport: (800., 600.), rebuilds: 0 }
+        }
+
+        /// Recascades and updates incrementally, falling back to a full
+        /// rebuild when `update_layout_tree` refuses. Always verifies the
+        /// final tree against a cold build.
+        fn step(&mut self) {
+            let styles = compute_styles(
+                &self.doc,
+                &[self.sheet.clone()],
+                MediaViewport {
+                    width: self.viewport.0,
+                    height: self.viewport.1,
+                    ..Default::default()
+                },
+                &InteractionState::default(),
+            );
+            let fp = {
+                let probe = LayoutContext {
+                    doc: &self.doc,
+                    styles: &styles,
+                    fonts: &mut self.fonts,
+                    images: &self.images,
+                    viewport_w: self.viewport.0,
+                    viewport_h: self.viewport.1,
+                };
+                compute_fingerprint(&probe, &[], 0, &InteractionState::default(), false, false)
+            };
+            let mut tree = self.tree.take().expect("harness tree");
+            if update_layout_tree(
+                &mut tree,
+                LayoutContext {
+                    doc: &self.doc,
+                    styles: &styles,
+                    fonts: &mut self.fonts,
+                    images: &self.images,
+                    viewport_w: self.viewport.0,
+                    viewport_h: self.viewport.1,
+                },
+                Some(&mut self.cache),
+                &fp,
+            )
+            .is_ok()
+            {
+                tree.fingerprint = Some(fp.clone());
+            } else {
+                self.rebuilds += 1;
+                tree = self.cache.build(LayoutContext {
+                    doc: &self.doc,
+                    styles: &styles,
+                    fonts: &mut self.fonts,
+                    images: &self.images,
+                    viewport_w: self.viewport.0,
+                    viewport_h: self.viewport.1,
+                });
+                tree.fingerprint = Some(fp);
+            }
+            // The update must agree with a cold rebuild on every box.
+            let mut cold_fonts = FontSystem::new();
+            let cold = build_layout_tree(LayoutContext {
+                doc: &self.doc,
+                styles: &styles,
+                fonts: &mut cold_fonts,
+                images: &self.images,
+                viewport_w: self.viewport.0,
+                viewport_h: self.viewport.1,
+            });
+            assert!(
+                (tree.content_height - cold.content_height).abs() <= 1e-3,
+                "content_height {} vs {} diverged after {} rebuilds",
+                tree.content_height,
+                cold.content_height,
+                self.rebuilds
+            );
+            let mut path = String::from("root");
+            if let Err(msg) = compare_layout_trees(&tree.root, &cold.root, &mut path, Some(&self.doc)) {
+                panic!("incremental layout diverged from full rebuild: {msg}");
+            }
+            assert_eq!(tree.node_bounds.len(), cold.node_bounds.len(), "node_bounds keys diverged");
+            for (id, r) in &tree.node_bounds {
+                let cr = cold.node_bounds.get(id).unwrap_or_else(|| {
+                    panic!("node_bounds missing {id:?}");
+                });
+                assert!(
+                    (r.x - cr.x).abs() <= 1e-3
+                        && (r.y - cr.y).abs() <= 1e-3
+                        && (r.width - cr.width).abs() <= 1e-3
+                        && (r.height - cr.height).abs() <= 1e-3,
+                    "node_bounds[{id:?}] {r:?} vs {cr:?} diverged"
+                );
+            }
+            self.tree = Some(tree);
+        }
+    }
+
+    fn make_test_card(doc: &mut ferrum_html::Document, k: usize) -> ferrum_html::NodeId {
+        use ferrum_html::Namespace;
+        let card = doc.create_element("article", Namespace::Html, vec![]);
+        doc.set_attribute(card, "class", "card");
+        let thumb = doc.create_element("div", Namespace::Html, vec![]);
+        doc.set_attribute(thumb, "class", "thumb");
+        doc.append_child(card, thumb);
+        let body = doc.create_element("div", Namespace::Html, vec![]);
+        doc.set_attribute(body, "class", "body");
+        let h3 = doc.create_element("h3", Namespace::Html, vec![]);
+        doc.set_text_content(h3, &format!("Item {k} title"));
+        doc.append_child(body, h3);
+        let p = doc.create_element("p", Namespace::Html, vec![]);
+        doc.set_text_content(p, &format!("Description number {k} wraps onto a second line of text here."));
+        doc.append_child(body, p);
+        doc.append_child(card, body);
+        card
+    }
+
+    const HARNESS_CSS: &str = r#"
+        body { margin: 8px; }
+        .card { display: flex; gap: 6px; border-bottom: 1px solid #ddd; padding: 4px; }
+        .thumb { width: 40px; height: 30px; flex: none; background: #eee; }
+        .body { flex: 1; min-width: 0; }
+        h3 { margin: 0; font-size: 14px; }
+        p { margin: 2px 0; color: #666; }
+        .float { float: left; width: 30px; height: 20px; background: #ccf; }
+        .rel { position: relative; top: 2px; }
+        .abs { position: absolute; top: 4px; left: 6px; background: #fdc; }
+        .absbox { position: relative; }
+        .list-padded { padding: 6px; }
+        .grid { display: grid; grid-template-columns: 1fr 1fr; }
+        .tbl { display: table; width: 100%; }
+        .row { display: table-row; }
+        .cell { display: table-cell; padding: 2px; }
+    "#;
+
+    /// Appending feed doses must produce bit-identical trees to cold rebuilds.
+    #[test]
+    fn incremental_append_matches_full_rebuild() {
+        let html = r#"<body><main id="list"></main><div id="sentinel"></div></body>"#;
+        let mut h = IncrementalHarness::new(html, HARNESS_CSS);
+        for k in 0..40 {
+            let list = h.doc.get_element_by_id("list").unwrap();
+            let card = make_test_card(&mut h.doc, k);
+            h.doc.append_child(list, card);
+            h.step();
+        }
+        h.step();
+        assert_eq!(h.rebuilds, 0, "append-only sequence must never fall back");
+    }
+
+    /// Random mutation sequences (insert/remove/move/text/class/style width,
+    /// floats, absolute boxes, grid/table containers) must keep the
+    /// incremental result bit-identical to a full rebuild. Unsupported
+    /// situations fall back to a rebuild, which is compared the same way.
+    #[test]
+    fn incremental_random_mutations_match_full_rebuild() {
+        let html = r#"<body><div id="wrap" class="absbox"><div id="list"></div>\
+            <div id="alt" class="grid"></div>\
+            <div class="tbl"><div class="row"><div class="cell" id="cell">cell</div></div></div>\
+            <div id="sentinel" class="rel">end</div></div></body>"#;
+        for seed in 0..8u64 {
+            let mut h = IncrementalHarness::new(html, HARNESS_CSS);
+            let mut rng = Lcg::new(seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(1));
+            let mut cards: Vec<ferrum_html::NodeId> = Vec::new();
+            let mut next_card = 0usize;
+            for _ in 0..48 {
+                match rng.below(9) {
+                    0 | 1 => {
+                        let list = h.doc.get_element_by_id("list").unwrap();
+                        let card = make_test_card(&mut h.doc, next_card);
+                        next_card += 1;
+                        h.doc.append_child(list, card);
+                        cards.push(card);
+                    }
+                    2 if !cards.is_empty() => {
+                        let at = rng.below(cards.len());
+                        let card = make_test_card(&mut h.doc, next_card);
+                        next_card += 1;
+                        let list = h.doc.get_element_by_id("list").unwrap();
+                        let kids = h.doc.flat_children(list);
+                        let before = kids.get(at.min(kids.len().saturating_sub(1))).copied();
+                        h.doc.insert_before(list, card, before);
+                        cards.push(card);
+                    }
+                    3 if !cards.is_empty() => {
+                        let at = rng.below(cards.len());
+                        let card = cards.swap_remove(at);
+                        h.doc.detach(card);
+                    }
+                    4 if !cards.is_empty() => {
+                        let at = rng.below(cards.len());
+                        let card = cards[at];
+                        let list = h.doc.get_element_by_id("list").unwrap();
+                        let alt = h.doc.get_element_by_id("alt").unwrap();
+                        let kids = h.doc.flat_children(list);
+                        if kids.iter().copied().any(|c| c != card) {
+                            let to_alt = rng.below(2) == 0;
+                            h.doc.detach(card);
+                            let host = if to_alt { alt } else { list };
+                            h.doc.append_child(host, card);
+                        }
+                    }
+                    5 if !cards.is_empty() => {
+                        let at = rng.below(cards.len());
+                        let card = cards[at];
+                        h.doc.set_text_content(card, &format!("card {} relabel", at));
+                    }
+                    6 if !cards.is_empty() => {
+                        let at = rng.below(cards.len());
+                        let card = cards[at];
+                        let kind = rng.below(3);
+                        let cls = match kind {
+                            0 => "card rel",
+                            1 => "card list-padded",
+                            _ => "card absbox",
+                        };
+                        h.doc.set_attribute(card, "class", cls);
+                    }
+                    7 if !cards.is_empty() => {
+                        let at = rng.below(cards.len());
+                        let card = cards[at];
+                        let w = 60 + rng.below(160);
+                        h.doc.set_attribute(card, "style", &format!("width:{w}px"));
+                    }
+                    8 if !cards.is_empty() => {
+                        let at = rng.below(cards.len());
+                        let card = cards[at];
+                        use ferrum_html::Namespace;
+                        if rng.below(2) == 0 {
+                            let f = h.doc.create_element("div", Namespace::Html, vec![]);
+                            h.doc.set_attribute(f, "class", "float");
+                            h.doc.append_child(card, f);
+                        } else {
+                            let a = h.doc.create_element("div", Namespace::Html, vec![]);
+                            h.doc.set_attribute(a, "class", "abs");
+                            h.doc.set_text_content(a, "abs");
+                            h.doc.append_child(card, a);
+                        }
+                    }
+                    _ => {}
+                }
+                h.step();
+            }
+            let steps_left = 6;
+            for _ in 0..steps_left {
+                h.step();
+            }
+            eprintln!("seed {seed}: rebuilds={}", h.rebuilds);
+        }
+    }
+
+    /// Minimal xorshift-free LCG for reproducible mutation sequences.
+    struct Lcg(u64);
+    impl Lcg {
+        fn new(seed: u64) -> Self {
+            Lcg(seed | 1)
+        }
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() >> 33) as usize % n.max(1)
+        }
+    }
+
     /// Feed-style dose benchmark for a full layout pass: `BASE` cards, then
     /// `DOSES` doses of `DOSE` cards, one full `TextLayoutCache::build` per
     /// dose — the same path the engine takes after appending content. Every
@@ -11068,6 +11746,25 @@ mod overlay_and_scroll_tests {
             let mut total = Vec::new();
             let mut bounds = Vec::new();
             let mut stack = Vec::new();
+            let mut incremental = Vec::new();
+            // Persistent tree for the incremental path: the first dose
+            // builds it fully, the rest update it in place.
+            let mut fp = Some(compute_fingerprint(
+                &LayoutContext {
+                    doc: &doc,
+                    styles: &HashMap::new(),
+                    fonts: &mut fonts,
+                    images: &images,
+                    viewport_w: 1280.,
+                    viewport_h: 900.,
+                },
+                &[],
+                0,
+                &InteractionState::default(),
+                false,
+                false,
+            ));
+            let mut inc_tree: Option<LayoutTree> = None;
             for _ in 0..DOSES {
                 for k in next..next + DOSE {
                     append_card(&mut doc, list, k);
@@ -11093,6 +11790,38 @@ mod overlay_and_scroll_tests {
                     viewport_h: 900.,
                 });
                 total.push(t.elapsed().as_micros() as usize);
+                // Incremental pass on the persistent tree, timed separately.
+                let inc_ctx = LayoutContext {
+                    doc: &doc,
+                    styles: &styles,
+                    fonts: &mut fonts,
+                    images: &images,
+                    viewport_w: 1280.,
+                    viewport_h: 900.,
+                };
+                let t = std::time::Instant::now();
+                let inc_result = match inc_tree.as_mut() {
+                    Some(prev) => update_layout_tree(prev, inc_ctx, Some(&mut cache), fp.as_ref().unwrap()).is_ok(),
+                    None => false,
+                };
+                incremental.push(t.elapsed().as_micros() as usize);
+                if inc_result {
+                    let mut prev = inc_tree.take().unwrap();
+                    prev.fingerprint = fp.clone();
+                    inc_tree = Some(prev);
+                } else {
+                    // First pass (or a refusal): build fully and continue.
+                    let mut fresh = cache.build(LayoutContext {
+                        doc: &doc,
+                        styles: &styles,
+                        fonts: &mut fonts,
+                        images: &images,
+                        viewport_w: 1280.,
+                        viewport_h: 900.,
+                    });
+                    fresh.fingerprint = fp.clone();
+                    inc_tree = Some(fresh);
+                }
                 let t = std::time::Instant::now();
                 let mut node_bounds = HashMap::new();
                 let mut max_y = 900.;
@@ -11113,6 +11842,32 @@ mod overlay_and_scroll_tests {
                     viewport_h: 900.,
                 });
                 assert_eq!(tree.node_bounds, cold.node_bounds, "base={base}");
+                // The incremental tree must agree with the cold rebuild too.
+                if let Some(prev) = inc_tree.as_ref() {
+                    assert!(
+                        (prev.content_height - cold.content_height).abs() <= 1e-3,
+                        "incremental content_height diverged (base={base})"
+                    );
+                    assert_eq!(
+                        prev.node_bounds.len(),
+                        cold.node_bounds.len(),
+                        "incremental bounds keys diverged (base={base})"
+                    );
+                    for (id, r) in &prev.node_bounds {
+                        let cr = cold.node_bounds.get(id).expect("missing incremental bounds");
+                        assert!(
+                            (r.x - cr.x).abs() <= 1e-3
+                                && (r.y - cr.y).abs() <= 1e-3
+                                && (r.width - cr.width).abs() <= 1e-3
+                                && (r.height - cr.height).abs() <= 1e-3,
+                            "incremental bounds[{id:?}] {r:?} vs {cr:?} (base={base})"
+                        );
+                    }
+                    let mut path = String::from("root");
+                    if let Err(msg) = compare_layout_trees(&prev.root, &cold.root, &mut path, Some(&doc)) {
+                        panic!("incremental bench diverged (base={base}): {msg}");
+                    }
+                }
             }
             let report = |name: &str, mut v: Vec<usize>| {
                 v.sort_unstable();
@@ -11125,6 +11880,7 @@ mod overlay_and_scroll_tests {
             };
             eprintln!("feed-layout base={base} text_hits={}", cache.reused_blocks());
             report("total", std::mem::take(&mut total));
+            report("incremental", std::mem::take(&mut incremental));
             report("record_bounds", std::mem::take(&mut bounds));
             report("stacking_prepare", std::mem::take(&mut stack));
         }

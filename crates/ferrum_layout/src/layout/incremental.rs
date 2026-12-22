@@ -34,6 +34,20 @@ pub struct TextLayoutCache {
 impl TextLayoutCache {
     /// Reuse is document-local and expires after one unreferenced layout.
     pub fn build(&mut self, ctx: LayoutContext<'_>) -> LayoutTree {
+        let tree = self.build_raw(ctx, None);
+        self.finish_retain(false);
+        tree
+    }
+
+    /// Pass core without the retain-on-use sweep. Incremental updates call
+    /// this and finish with [`TextLayoutCache::finish_retain`]: unchanged
+    /// subtrees skip their inline batches, so a plain retain would drop
+    /// their still-valid entries.
+    pub(crate) fn build_raw(
+        &mut self,
+        ctx: LayoutContext<'_>,
+        update: Option<&mut LayoutTree>,
+    ) -> LayoutTree {
         let epoch = ctx.fonts.metrics_epoch();
         if self.font_epoch != epoch {
             self.entries.clear();
@@ -41,7 +55,18 @@ impl TextLayoutCache {
             self.font_epoch = epoch;
         }
         self.hits = 0;
-        let tree = build_with_cache(ctx, Some(self));
+        build_with_cache(ctx, Some(self), update)
+    }
+
+    /// Drops entries no box referenced this pass. Incremental passes keep
+    /// everything (their next full layout prunes naturally).
+    pub(crate) fn finish_retain(&mut self, keep_all: bool) {
+        if keep_all {
+            for lines in self.entries.values_mut() {
+                lines.used = false;
+            }
+            return;
+        }
         self.entries.retain(|_, lines| {
             if std::mem::take(&mut lines.used) {
                 true
@@ -50,7 +75,6 @@ impl TextLayoutCache {
                 false
             }
         });
-        tree
     }
 
     /// Number of inline formatting operations skipped in the last pass.

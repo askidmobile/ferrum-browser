@@ -43,6 +43,9 @@ pub struct View {
     projected: std::cell::RefCell<Option<Projection>>,
     child_projected: std::cell::RefCell<HashMap<u16, Projection>>,
     pub styles: Rc<HashMap<NodeId, ComputedStyle>>,
+    /// The host tab's image-layout revision, synced each tick so forced
+    /// (script) relayouts and paint relayouts compare equal fingerprints.
+    pub images_layout_revision: u64,
     pub(crate) fallback_styles: HashMap<NodeId, ComputedStyle>,
     pub(crate) fallback_key: Option<(u64, Option<NodeId>)>,
     pub svg_sprites: Rc<ferrum_image::svg::SvgSprites>,
