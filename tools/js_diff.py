@@ -333,7 +333,10 @@ def main():
 
     args = parser.parse_args()
     if hasattr(args, "modes"):
-        args.modes = modes_table(args.modes if args.modes is not None else [*DEFAULT_MODES])
+        args.modes = modes_table(
+            args.modes if args.modes is not None
+            else [parse_mode(value) for value in DEFAULT_MODES]
+        )
     if args.command == "test262" and not args.archive.exists():
         parser.error(f"archive not found: {args.archive}")
     if args.command == "corpus" and not args.dir.is_dir():
