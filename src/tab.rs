@@ -1065,6 +1065,9 @@ pub struct Tab {
     pub needs_repaint: bool,
     pub(super) video_only_nodes: Vec<NodeId>,
     pub(super) deferred_tick_work: bool,
+    /// Ready `async` scripts deferred because the previous script's
+    /// bounded checkpoint still had Promise jobs pending.
+    pending_async_scripts: Vec<(NodeId, ReadyScript)>,
     gpu_video_overlay_enabled: bool,
     promoted_video_node: Option<NodeId>,
     paint_epoch: u64,
@@ -1381,6 +1384,7 @@ impl Tab {
         Self {
             id,
             frames: frames::Host::default(),
+            pending_async_scripts: Vec::new(),
             worker: None,
             page_visible: true,
             page_focused: true,
@@ -5013,6 +5017,15 @@ impl Tab {
                             self.scripts_ready.insert(seq, ready_script);
                             self.flush_ordered_scripts_budgeted(script_deadline);
                             self.spawn_pending_dynamic_scripts();
+                        } else if let Some(js) = &mut self.js
+                            && js.has_drainable_microtask_checkpoint()
+                        {
+                            // A ready async script must not overtake the
+                            // previous script's pending Promise jobs from a
+                            // bounded checkpoint; deliver it on a later
+                            // pass once the checkpoint settles.
+                            self.pending_async_scripts.push((script_nid, ready_script));
+                            self.deferred_tick_work = true;
                         } else if let Some(js) = &mut self.js {
                             Self::run_external_script(js, script_nid, ready_script);
                             let mut script_visual = false;
@@ -5303,6 +5316,22 @@ impl Tab {
     ) -> TabAction {
         if ferrum_js::Interrupt::requested() {
             return action;
+        }
+        // Deferred ready async scripts run once the checkpoint that
+        // deferred them settles (one bounded slice each, as usual).
+        if !self.pending_async_scripts.is_empty()
+            && self
+                .js
+                .as_ref()
+                .is_none_or(|js| !js.has_drainable_microtask_checkpoint())
+            && !ferrum_js::Interrupt::requested()
+        {
+            let pending = std::mem::take(&mut self.pending_async_scripts);
+            if let Some(js) = &mut self.js {
+                for (nid, ready) in pending {
+                    Self::run_external_script(js, nid, ready);
+                }
+            }
         }
         if self.font_set.take_coalesced_flush(std::time::Instant::now()) {
             self.layout_deferrable = false;
