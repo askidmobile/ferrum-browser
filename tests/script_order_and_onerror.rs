@@ -815,3 +815,60 @@ fn async_script_handlers_wait_for_inline_scripts_queued_on_stylesheets() {
     );
     server.join().unwrap();
 }
+
+/// Dynamically inserted unordered async scripts are not subject to the
+/// parser's script queue: their handlers run as soon as the script is
+/// ready, even while parser-inserted inline scripts (and a deferred
+/// parser-inserted async script) are still waiting on blocking style
+/// sheets. See the delivery gate in the async delivery path.
+#[test]
+fn dynamic_async_scripts_do_not_wait_for_style_gated_parser_scripts() {
+    let html = r#"<!doctype html><html><head>
+        <script>
+          window.__log = [];
+          const dynamic = document.createElement('script');
+          dynamic.src = '/dyn.js';
+          dynamic.onload = () => window.__log.push('dyn:' + (window.__stylesDone === undefined ? 'early' : 'late'));
+          document.head.appendChild(dynamic);
+        </script>
+        <link rel="stylesheet" href="/slow.css">
+        <script>window.__stylesDone = true;</script>
+        <script async src="/parser.js" onload="window.__log.push('parser')"></script>
+        </head><body></body></html>"#;
+
+    // 1 HTML + 1 dynamic script + 1 stylesheet + 1 async script + 1 favicon
+    let (base, server) = common::server(5, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html),
+            "/favicon.ico" => common::response("404 Not Found", "", ""),
+            "/dyn.js" => common::response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                "window.__dynRan = true;",
+            ),
+            "/slow.css" => {
+                thread::sleep(Duration::from_millis(400));
+                common::response("200 OK", "Content-Type: text/css\r\n", "body{color:#111}")
+            }
+            "/parser.js" => common::response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                "window.__parserRan = true;",
+            ),
+            other => panic!("unexpected request: {other}"),
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    page.wait_until("window.__log.join(',')", "dyn:early,parser", Duration::from_secs(6));
+    let js = page.app.cur_tab().js.as_ref().unwrap();
+    let errors: Vec<&str> = js
+        .console
+        .iter()
+        .filter(|entry| entry.level == ferrum_js::LogLevel::Error)
+        .map(|entry| entry.text.as_str())
+        .collect();
+    assert!(errors.is_empty(), "unexpected console errors: {errors:?}");
+    server.join().unwrap();
+}

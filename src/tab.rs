@@ -5382,15 +5382,25 @@ impl Tab {
             // ahead of them (inline scripts waiting on blocking style
             // sheets, blocking external scripts); the flush below this
             // drains the queue, so do not raise `deferred_tick_work` here.
-            // Dynamic entries skip this gate.
-            if self
+            // Dynamic entries skip this gate, so a blocked parser entry must
+            // not hold them back: pick the first entry this pass may run.
+            let blocked_parser_front = self
                 .pending_async_scripts
                 .first()
                 .is_some_and(|entry| entry.parser_inserted)
-                && !self.ordered_scripts.is_empty()
-            {
-                break;
-            }
+                && !self.ordered_scripts.is_empty();
+            let index = if blocked_parser_front {
+                match self
+                    .pending_async_scripts
+                    .iter()
+                    .position(|entry| !entry.parser_inserted)
+                {
+                    Some(i) => i,
+                    None => break,
+                }
+            } else {
+                0
+            };
             if replayed && script_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 self.deferred_tick_work = true;
                 break;
@@ -5399,7 +5409,7 @@ impl Tab {
                 self.pending_async_scripts.clear();
                 break;
             };
-            let entry = self.pending_async_scripts.remove(0);
+            let entry = self.pending_async_scripts.remove(index);
             Self::run_external_script(js, entry.nid, entry.ready);
             replayed = true;
         }
@@ -5842,16 +5852,26 @@ impl Tab {
                     }
                     // Parser-inserted entries execute only after the scripts
                     // queued ahead of them (see the delivery gate); dynamic
-                    // entries skip this gate.
-                    if self
+                    // entries skip this gate, so a blocked parser entry must
+                    // not hold them back.
+                    let blocked_parser_front = self
                         .pending_async_scripts
                         .first()
                         .is_some_and(|entry| entry.parser_inserted)
-                        && !self.ordered_scripts.is_empty()
-                    {
-                        break;
-                    }
-                    let entry = self.pending_async_scripts.remove(0);
+                        && !self.ordered_scripts.is_empty();
+                    let index = if blocked_parser_front {
+                        match self
+                            .pending_async_scripts
+                            .iter()
+                            .position(|entry| !entry.parser_inserted)
+                        {
+                            Some(i) => i,
+                            None => break,
+                        }
+                    } else {
+                        0
+                    };
+                    let entry = self.pending_async_scripts.remove(index);
                     Self::run_external_script(js, entry.nid, entry.ready);
                     replayed = true;
                 }
