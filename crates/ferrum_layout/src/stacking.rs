@@ -839,6 +839,15 @@ impl LayoutTree {
         cache.nodes.clear();
     }
 
+    /// Drops the cached node pointers while keeping the placed items. Called
+    /// by `&mut self` tree traversals: their writes into the node tree would
+    /// invalidate the shared-reference provenance of those pointers even when
+    /// geometry is unchanged. The next placement hit re-derives them with
+    /// fresh provenance without rebuilding the items.
+    pub(crate) fn invalidate_placement_nodes(&self) {
+        self.placement_cache.borrow_mut().nodes.clear();
+    }
+
     /// Computes or reuses cached `PlacedItem`s for `(x, y, scroll)` using a
     /// cache-friendly linear scan over `self.static_nodes` (zero recursive
     /// tree walk or heap allocation on scroll; 0ms hit when scroll is unchanged).
@@ -876,15 +885,23 @@ impl LayoutTree {
                 && scroll_matches(&cache.horizontal_entries, horizontal)
                 && scroll_matches(&cache.scroll_entries, scroll);
             if hit {
-                // Placement-cache hit: reuse the cached node references
-                // instead of walking the tree. Index 0 is the inline
-                // `LayoutTree::root`, never stored (its address moves with
-                // the tree); entries from index 1 point into heap `children`
-                // buffers that stay put until the next structural rebuild,
-                // which always invalidates this cache.
-                nodes.push(&self.root);
-                nodes.extend(cache.nodes.iter().skip(1).map(|p| unsafe { &**p }));
-                debug_assert_eq!(nodes.len(), n);
+                if cache.nodes.is_empty() {
+                    // A mutable traversal dropped the cached pointers (their
+                    // shared-reference provenance); re-derive them from the
+                    // geometry-invariant tree without rebuilding the items.
+                    collect_node_refs(&self.root, &mut nodes);
+                    cache.nodes = nodes.iter().map(|node| *node as *const LayoutNode).collect();
+                } else {
+                    // Placement-cache hit: reuse the cached node references
+                    // instead of walking the tree. Index 0 is the inline
+                    // `LayoutTree::root`, never stored (its address moves with
+                    // the tree); entries from index 1 point into heap
+                    // `children` buffers that stay put until the next
+                    // structural rebuild, which always invalidates this cache.
+                    nodes.push(&self.root);
+                    nodes.extend(cache.nodes.iter().skip(1).map(|p| unsafe { &**p }));
+                    debug_assert_eq!(nodes.len(), n);
+                }
             } else {
                 collect_node_refs(&self.root, &mut nodes);
                 let viewport = Rect {
