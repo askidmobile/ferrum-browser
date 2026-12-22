@@ -175,6 +175,16 @@ pub(crate) struct TraceSource {
     col: u32,
 }
 
+/// Snapshot copy of a captured text, bounded to the rendering limit with the
+/// same character mapping the formatter applies. Long `data:` script URLs
+/// are truncated before a string is allocated for the snapshot.
+fn bounded_text(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .take(max_chars)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// One captured call frame. Names, sources and positions are resolved at
 /// throw time; the text is only built when `.stack` is first read.
 #[derive(Clone)]
@@ -340,26 +350,28 @@ impl TraceBuilder {
                 if url.is_empty() {
                     JsString::from("<anonymous>")
                 } else {
-                    JsString::from(url)
+                    JsString::from(bounded_text(&url, 512))
                 }
             })
             .clone()
     }
 
     fn intern_url(&mut self, url: &str) -> JsString {
-        if self.interned_url.as_deref() == Some(url) {
+        let bounded = bounded_text(url, 512);
+        if self.interned_url.as_deref() == Some(&bounded[..]) {
             return self.interned_url.clone().unwrap();
         }
-        let shared = JsString::from(url);
+        let shared = JsString::from(bounded);
         self.interned_url = Some(shared.clone());
         shared
     }
 
     fn intern_name(&mut self, name: &str) -> JsString {
-        if self.interned_name.as_deref() == Some(name) {
+        let bounded = bounded_text(name, 128);
+        if self.interned_name.as_deref() == Some(&bounded[..]) {
             return self.interned_name.clone().unwrap();
         }
-        let shared = JsString::from(name);
+        let shared = JsString::from(bounded);
         self.interned_name = Some(shared.clone());
         shared
     }
@@ -449,15 +461,17 @@ fn capture_trace(rt: &JsRuntime, skip_until: Option<ObjId>) -> std::rc::Rc<Trace
                         .get("name")
                         .filter(|slot| !slot.accessor)
                         .and_then(|slot| match &slot.value {
-                            JsVal::Str(s) if !s.is_empty() => Some(s.clone()),
+                            JsVal::Str(s) if !s.is_empty() => Some(&**s),
                             _ => None,
                         });
-                    let fn_name = obj_name.or_else(|| {
-                        ast.name
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .map(|n| builder.intern_name(n))
-                    });
+                    let fn_name = obj_name
+                        .map(|n| builder.intern_name(n))
+                        .or_else(|| {
+                            ast.name
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .map(|n| builder.intern_name(n))
+                        });
                     let origin = frame
                         .origin
                         .as_deref()
@@ -495,7 +509,7 @@ fn capture_trace(rt: &JsRuntime, skip_until: Option<ObjId>) -> std::rc::Rc<Trace
                 }
                 ObjectKind::Function(JsFunction::WasmExport(w)) => {
                     builder.push(TraceEntry::Wasm {
-                        name: JsString::from(w.export_name.as_str()),
+                        name: JsString::from(bounded_text(&w.export_name, 128)),
                         index: w.index,
                     });
                     emitted += 1;
