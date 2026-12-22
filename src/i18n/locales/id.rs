@@ -325,4 +325,23 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     demo_row_wasm: "Dekoder dan stack VM WebAssembly 1.0",
     demo_card_canvas: "4. Canvas 2D Interaktif",
     demo_canvas_label: "Konteks HTML5 Canvas 2D — Rust Murni",
+
+    // --- About page (`about:ferrum`) & Help page (`about:help`) ---
+    about_title: "Tentang Ferrum",
+    about_tagline: "Peramban web lengkap dan mesin modular yang ditulis dari nol dalam Rust murni, tanpa dependensi eksternal.",
+    about_version: "Versi",
+    about_website: "Situs web",
+    about_source_code: "Kode sumber",
+    about_license: "Lisensi",
+    help_title: "Bantuan",
+    help_lead: "Menemukan bug atau punya ide? Jelaskan masalahnya dan formulir masalah akan terbuka di GitHub.",
+    help_section_report: "Laporkan masalah",
+    help_issue_title_label: "Judul",
+    help_issue_title_placeholder: "Singkat: apa yang terjadi?",
+    help_issue_body_label: "Deskripsi",
+    help_issue_submit: "Buka formulir masalah di GitHub",
+    help_issue_account_note: "Publikasi memerlukan akun GitHub. Anda dapat mengubah isian sebelum mengirim.",
+    help_section_links: "Tautan berguna",
+    help_link_issues: "Semua masalah di GitHub",
+    help_issue_template: "### Apa yang terjadi?\n\n\n### Diagnostik\n- Ferrum Browser {version}\n- {os}\n- Bahasa antarmuka: {lang}\n",
 };

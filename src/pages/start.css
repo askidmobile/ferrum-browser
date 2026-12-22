@@ -1,11 +1,12 @@
 * {box-sizing:border-box}
 html,body {margin:0;padding:0;font-family:var(--font-ui)}
-body {min-height:100vh;color:var(--text);background:var(--sky)}
+body {position:relative;min-height:100vh;color:var(--text);background:var(--sky)}
 .night {
   --sky:#101114; --text:#f5f6f8; --muted:#aeb3bd; --ink:#f5f6f8;
   --field:#1d1f24; --edge:#41444d; --hover:#2b2f36; --button:#de103e; --button-hover:#c40e36;
   --badge:#1d1f24; --edge2:#41444d; --focus:#ff526f; --focus-ring:rgba(255,82,111,.28);
   --shadow:rgba(0,0,0,.35);
+  --chip:rgba(29,31,36,.78);
   --font-ui:"Roboto","Segoe UI",Arial,sans-serif;
   --font-heading:"Montserrat","Roboto","Segoe UI",Arial,sans-serif;
   --font-mono:"JetBrains Mono",Consolas,"Courier New",monospace;
@@ -15,6 +16,7 @@ body {min-height:100vh;color:var(--text);background:var(--sky)}
   --field:#ffffff; --edge:#ccd0d8; --hover:#e5e7ec; --button:#de103e; --button-hover:#c40e36;
   --badge:#ffffff; --edge2:#ccd0d8; --focus:#ad0d34; --focus-ring:rgba(173,13,52,.20);
   --shadow:rgba(32,34,39,.12);
+  --chip:rgba(255,255,255,.78);
   --font-ui:"Roboto","Segoe UI",Arial,sans-serif;
   --font-heading:"Montserrat","Roboto","Segoe UI",Arial,sans-serif;
   --font-mono:"JetBrains Mono",Consolas,"Courier New",monospace;
@@ -33,9 +35,23 @@ nav a {
   padding:8px 10px;border-radius:8px;color:var(--muted)
 }
 nav a:hover {color:var(--text);background:var(--hover)}
-nav a,.shortcut,.go {transition:background-color 120ms ease,color 120ms ease}
+nav a,.shortcut,.go,footer a {transition:background-color 120ms ease,color 120ms ease}
 nav svg,.glass svg,.badge svg {display:block;flex-shrink:0}
-main {position:relative;z-index:1;max-width:720px;margin:0 auto;padding:22vh 22px 40px}
+main {position:relative;z-index:1;max-width:720px;margin:0 auto;padding:22vh 22px 88px}
+/* Pinned to the document end: bottom of the window while the content is short,
+   below the shortcuts once it grows taller than the window. The links sit on
+   the landscape, so each one carries a translucent chip of its own theme. */
+footer {
+  position:absolute;z-index:1;left:0;right:0;bottom:0;height:48px;
+  display:flex;align-items:center;justify-content:center;gap:6px;
+  color:var(--muted);font:400 13px/20px var(--font-ui)
+}
+footer a {
+  padding:4px 10px;border-radius:8px;color:var(--muted);white-space:nowrap;
+  background:var(--chip)
+}
+footer a:hover {color:var(--text);background:var(--hover)}
+footer a:focus-visible {outline:2px solid var(--focus);outline-offset:1px}
 h1 {margin:0 0 36px;text-align:center}
 .logo {display:block;width:340px;height:78px;margin:0 auto}
 form,.hint {
@@ -80,7 +96,7 @@ form:focus-within {border-color:var(--focus);box-shadow:0 0 0 3px var(--focus-ri
 .caption {font:500 14px/20px var(--font-ui);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 @media (max-height:630px) {
   .background {background-size:auto 58%}
-  main {padding-top:16vh}
+  main {padding-top:16vh;padding-bottom:56px}
   h1 {margin-bottom:22px}
   .shortcuts {margin-top:18px}
 }
@@ -112,7 +128,8 @@ form:focus-within {border-color:var(--focus);box-shadow:0 0 0 3px var(--focus-ri
   .background {background-size:auto 48%}
 }
 @media (max-height:360px) {
-  main {padding-top:46px}
+  main {padding-top:46px;padding-bottom:52px}
+  footer {height:40px}
   nav {top:5px}
   h1 {margin-bottom:10px}
   .logo {width:170px;height:39px}
@@ -125,5 +142,5 @@ form:focus-within {border-color:var(--focus);box-shadow:0 0 0 3px var(--focus-ri
 }
 
 @media (prefers-reduced-motion:reduce) {
-  nav a,.shortcut,.go {transition:none}
+  nav a,.shortcut,.go,footer a {transition:none}
 }

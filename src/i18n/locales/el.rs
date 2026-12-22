@@ -325,4 +325,23 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     demo_row_wasm: "Αποκωδικοποιητής WebAssembly 1.0 και VM στοίβας",
     demo_card_canvas: "4. Διαδραστικό Canvas 2D",
     demo_canvas_label: "Περιβάλλον HTML5 Canvas 2D — Καθαρό Rust",
+
+    // --- About page (`about:ferrum`) & Help page (`about:help`) ---
+    about_title: "Σχετικά με το Ferrum",
+    about_tagline: "Ένα πλήρες πρόγραμμα περιήγησης και αρθρωτή μηχανή, γραμμένα από την αρχή σε καθαρό Rust, χωρίς εξωτερικές εξαρτήσεις.",
+    about_version: "Έκδοση",
+    about_website: "Ιστότοπος",
+    about_source_code: "Πηγαίος κώδικας",
+    about_license: "Άδεια χρήσης",
+    help_title: "Βοήθεια",
+    help_lead: "Βρήκατε σφάλμα ή έχετε μια ιδέα; Περιγράψτε το πρόβλημα και θα ανοίξει η φόρμα νέου ζητήματος στο GitHub.",
+    help_section_report: "Αναφορά προβλήματος",
+    help_issue_title_label: "Τίτλος",
+    help_issue_title_placeholder: "Εν συντομία: τι συνέβη;",
+    help_issue_body_label: "Περιγραφή",
+    help_issue_submit: "Άνοιγμα φόρμας ζητήματος στο GitHub",
+    help_issue_account_note: "Για τη δημοσίευση απαιτείται λογαριασμός GitHub. Μπορείτε να επεξεργαστείτε τα πεδία πριν την υποβολή.",
+    help_section_links: "Χρήσιμοι σύνδεσμοι",
+    help_link_issues: "Όλα τα ζητήματα στο GitHub",
+    help_issue_template: "### Τι συνέβη;\n\n\n### Διαγνωστικά\n- Ferrum Browser {version}\n- {os}\n- Γλώσσα διεπαφής: {lang}\n",
 };

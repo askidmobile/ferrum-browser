@@ -1663,6 +1663,8 @@ impl BrowserApp {
             (s.downloads, "about:downloads"),
             (s.omnibox_cache, "about:cache"),
             (s.settings, "about:settings"),
+            (s.help_title, "about:help"),
+            (s.about_title, "about:ferrum"),
         ];
         for (t, u) in builtins {
             if u.contains(&q) || t.to_lowercase().contains(&q) {
@@ -3159,6 +3161,13 @@ impl BrowserApp {
             Key::F12 => {
                 self.toggle_devtools();
                 self.needs_redraw = true;
+                return;
+            }
+            Key::F1 if !repeat && !mods.ctrl && !mods.alt && !mods.shift => {
+                if let Ok(u) = Url::parse("about:help") {
+                    self.open_new_tab(u, true);
+                    window.set_title(&self.window_title());
+                }
                 return;
             }
             _ => {}
