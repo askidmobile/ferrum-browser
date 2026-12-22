@@ -56,6 +56,7 @@ impl JsRuntime {
         id: usize,
         mime: &str,
         bytes: &[u8],
+        pre_parsed: Option<Result<Module, String>>,
     ) -> Result<(), JsVal> {
         let kind = self.modules.entries[id].options.kind;
         if kind == ModuleType::JavaScript
@@ -90,7 +91,7 @@ impl JsRuntime {
             self.modules.entries[id].fetch_failed = true;
             return Err(self.throw_str("TypeError: expected a matching module MIME type"));
         }
-        self.parse_module(id, &String::from_utf8_lossy(bytes))
+        self.parse_module_pre(id, &String::from_utf8_lossy(bytes), pre_parsed)
     }
     pub(super) fn read_module_source(
         &mut self,

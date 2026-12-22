@@ -3,8 +3,12 @@
 //! scroll bounds, sticky constraints and hit testing see current geometry.
 use super::*;
 
-const MAX_BLOCKS: usize = 4096;
-const MAX_RUNS: usize = 16384;
+/// A feed-style document carries tens of thousands of text blocks; the cache
+/// must cover them all or every pass re-shapes the uncached tail. Worst-case
+/// memory is bounded by `MAX_BLOCKS * MAX_TEXT` characters plus runs, and the
+/// post-pass retain drops everything the document stopped using.
+const MAX_BLOCKS: usize = 32768;
+const MAX_RUNS: usize = 131072;
 const MAX_TEXT: usize = 2048;
 
 struct Lines {

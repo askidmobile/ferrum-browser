@@ -8950,7 +8950,6 @@ fn apply_text_transform<'a>(s: &'a str, tt: TextTransform) -> std::borrow::Cow<'
 mod overlay_and_scroll_tests {
     use super::*;
     use ferrum_html::parse_html;
-
     fn layout_for(html: &str, css: &str, w: f32, h: f32) -> (ferrum_html::Document, LayoutTree) {
         let doc = parse_html(html);
         let styles = compute_styles(
@@ -10984,5 +10983,138 @@ mod overlay_and_scroll_tests {
             .filter_map(|c| c.list_marker.as_ref().map(|m| m.2.as_str()))
             .collect();
         assert_eq!(pseudo_markers, vec!["1.", "2.", "3."]);
+    }
+
+    /// Feed-style dose benchmark for a full layout pass: `BASE` cards, then
+    /// `DOSES` doses of `DOSE` cards, one full `TextLayoutCache::build` per
+    /// dose — the same path the engine takes after appending content. Every
+    /// dose is verified against a cold `build_layout_tree`, and the tail
+    /// walks (`record_bounds`, `stacking::prepare`) are timed standalone on
+    /// the finished tree to show their share of the pass.
+    #[test]
+    #[ignore = "manual performance comparison, run in release mode"]
+    fn bench_feed_dose_layout() {
+        const DOSE: usize = 20;
+        const DOSES: usize = 16;
+        const CSS: &str = r#"
+            body { margin: 8px; }
+            .card { display: flex; gap: 12px; border-bottom: 1px solid #e5e5e5; }
+            .thumb { width: 96px; height: 64px; flex: none; }
+            .body { flex: 1; min-width: 0; }
+            h3 { margin: 0 0 6px; font-size: 16px; }
+            p { margin: 0; color: #666; }
+            .meta { margin-top: 6px; font-size: 12px; color: #999; }
+        "#;
+        fn push_card(html: &mut String, k: usize) {
+            html.push_str(&format!(
+                "<article class=card><div class=thumb></div><div class=body>\
+                 <h3>Item {k} title</h3><p>Description number {k} with some ordinary \
+                 words to wrap onto a second line of text.</p>\
+                 <div class=meta>author{k} \u{b7} {} views</div></div></article>",
+                k * 37
+            ));
+        }
+        fn append_card(doc: &mut Document, list: NodeId, k: usize) {
+            let card = doc.create_element("article", ferrum_html::Namespace::Html, vec![]);
+            doc.set_attribute(card, "class", "card");
+            let thumb = doc.create_element("div", ferrum_html::Namespace::Html, vec![]);
+            doc.set_attribute(thumb, "class", "thumb");
+            doc.append_child(card, thumb);
+            let body = doc.create_element("div", ferrum_html::Namespace::Html, vec![]);
+            doc.set_attribute(body, "class", "body");
+            let h3 = doc.create_element("h3", ferrum_html::Namespace::Html, vec![]);
+            doc.set_text_content(h3, &format!("Item {k} title"));
+            doc.append_child(body, h3);
+            let p = doc.create_element("p", ferrum_html::Namespace::Html, vec![]);
+            doc.set_text_content(
+                p,
+                &format!(
+                    "Description number {k} with some ordinary words to wrap \
+                     onto a second line of text."
+                ),
+            );
+            doc.append_child(body, p);
+            let meta = doc.create_element("div", ferrum_html::Namespace::Html, vec![]);
+            doc.set_attribute(meta, "class", "meta");
+            doc.set_text_content(meta, &format!("author{k} \u{b7} {} views", k * 37));
+            doc.append_child(body, meta);
+            doc.append_child(card, body);
+            doc.append_child(list, card);
+        }
+        let images = HashMap::new();
+        for &base in &[200usize, 1000, 2000usize] {
+            let mut html = String::from("<!doctype html><body><div id=list>");
+            for k in 0..base {
+                push_card(&mut html, k);
+            }
+            html.push_str("</div></body>");
+            let mut doc = parse_html(&html);
+            let list = doc.get_element_by_id("list").unwrap();
+            let mut fonts = FontSystem::new();
+            let mut cache = TextLayoutCache::default();
+            let mut next = base;
+            let mut total = Vec::new();
+            let mut bounds = Vec::new();
+            let mut stack = Vec::new();
+            for _ in 0..DOSES {
+                for k in next..next + DOSE {
+                    append_card(&mut doc, list, k);
+                }
+                next += DOSE;
+                let styles = compute_styles(
+                    &doc,
+                    &[parse_stylesheet(CSS)],
+                    MediaViewport {
+                        width: 1280.,
+                        height: 900.,
+                        ..Default::default()
+                    },
+                    &InteractionState::default(),
+                );
+                let t = std::time::Instant::now();
+                let mut tree = cache.build(LayoutContext {
+                    doc: &doc,
+                    styles: &styles,
+                    fonts: &mut fonts,
+                    images: &images,
+                    viewport_w: 1280.,
+                    viewport_h: 900.,
+                });
+                total.push(t.elapsed().as_micros() as usize);
+                let t = std::time::Instant::now();
+                let mut node_bounds = HashMap::new();
+                let mut max_y = 900.;
+                record_bounds(&mut tree.root, &mut node_bounds, &mut max_y, false, None);
+                bounds.push(t.elapsed().as_micros() as usize);
+                let t = std::time::Instant::now();
+                let dialogs = Vec::new();
+                let prepared = crate::stacking::prepare(&tree.root, &dialogs);
+                stack.push(t.elapsed().as_micros() as usize);
+                std::hint::black_box(prepared);
+                // The pass must agree with a cold build on every dose.
+                let cold = build_layout_tree(LayoutContext {
+                    doc: &doc,
+                    styles: &styles,
+                    fonts: &mut fonts,
+                    images: &images,
+                    viewport_w: 1280.,
+                    viewport_h: 900.,
+                });
+                assert_eq!(tree.node_bounds, cold.node_bounds, "base={base}");
+            }
+            let report = |name: &str, mut v: Vec<usize>| {
+                v.sort_unstable();
+                eprintln!(
+                    "feed-layout base={base} {name} med={}us p90={}us max={}us",
+                    v[v.len() / 2],
+                    v[v.len() * 9 / 10],
+                    v[v.len() - 1],
+                );
+            };
+            eprintln!("feed-layout base={base} text_hits={}", cache.reused_blocks());
+            report("total", std::mem::take(&mut total));
+            report("record_bounds", std::mem::take(&mut bounds));
+            report("stacking_prepare", std::mem::take(&mut stack));
+        }
     }
 }
