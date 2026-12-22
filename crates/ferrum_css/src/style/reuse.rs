@@ -3008,4 +3008,83 @@ mod tests {
             "card behind the inserted marker must gain the :has() match"
         );
     }
+
+    /// Same dose loop, but every dose also appends a stylesheet, so the
+    /// rule index rebuilds and the whole cascade recomputes each pass. The
+    /// per-dose delta shows the cost of the cold entry repopulation that
+    /// `StyleCache` avoids by keeping invalidated entries.
+    #[test]
+    #[ignore = "manual performance comparison, run in release mode"]
+    fn bench_dose_append_with_sheet_churn() {
+        const DOSE: usize = 20;
+        const DOSES: usize = 16;
+        const BASE_CSS: &str = r#"
+            .card { display: flex; gap: 12px; }
+            .card .meta { font-size: 12px; }
+            .card h3 { font-size: 16px; }
+        "#;
+        fn push_card(html: &mut String, k: usize) {
+            html.push_str(&format!(
+                "<article class=card><div class=body><h3>Item {k}</h3>\
+                 <div class=meta>author{k}</div></div></article>"
+            ));
+        }
+        fn append_card(doc: &mut Document, list: NodeId, k: usize) {
+            let card = doc.create_element("article", Namespace::Html, vec![]);
+            doc.set_attribute(card, "class", "card");
+            let body = doc.create_element("div", Namespace::Html, vec![]);
+            doc.append_child(card, body);
+            let h3 = doc.create_element("h3", Namespace::Html, vec![]);
+            doc.append_child(body, h3);
+            let meta = doc.create_element("div", Namespace::Html, vec![]);
+            doc.append_child(body, meta);
+            doc.append_child(list, card);
+        }
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        for &base in &[200usize, 1000] {
+            let mut html = String::from("<!doctype html><body><main><div id=list>");
+            for k in 0..base {
+                push_card(&mut html, k);
+            }
+            html.push_str("</div></main></body>");
+            let mut doc = parse_html(&html);
+            let list = doc.get_element_by_id("list").unwrap();
+            let mut cache = StyleCache::default();
+            let mut sheets: Vec<Rc<Stylesheet>> = vec![Rc::new(parse_stylesheet(BASE_CSS))];
+            cache.compute(&doc, &sheets, vp, &state);
+            let mut next = base;
+            let mut timings = Vec::new();
+            for dose in 0..DOSES {
+                for k in next..next + DOSE {
+                    append_card(&mut doc, list, k);
+                }
+                next += DOSE;
+                sheets.push(Rc::new(parse_stylesheet(&format!(
+                    ".dose{dose} .meta {{ color: rgb({dose}, 8, 8); }}"
+                ))));
+                let start = std::time::Instant::now();
+                let styles = cache.compute(&doc, &sheets, vp, &state);
+                timings.push(start.elapsed().as_micros() as usize);
+                let expected = compute_styles_from_root(
+                    &doc,
+                    doc.root(),
+                    sheets.iter().map(Rc::as_ref),
+                    vp,
+                    &state,
+                );
+                assert_eq!(styles.len(), expected.len());
+                for (id, st) in &styles {
+                    assert_eq!(st, &expected[id], "churn mismatch on {id:?}");
+                }
+            }
+            timings.sort_unstable();
+            eprintln!(
+                "sheet-churn base={base} doses={DOSES} med={}us p90={}us max={}us",
+                timings[DOSES / 2],
+                timings[DOSES * 9 / 10],
+                timings[DOSES - 1],
+            );
+        }
+    }
 }

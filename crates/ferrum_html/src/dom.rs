@@ -5,6 +5,10 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Source of unique [`Document::epoch`] identities.
+static NEXT_DOCUMENT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(test)]
 mod tests;
@@ -667,6 +671,9 @@ pub struct Document {
     pub media_surfaces: HashMap<NodeId, MediaSurface>,
     /// Current selected resource and its density, independent of the src attribute.
     pub image_sources: HashMap<NodeId, SelectedImage>,
+    /// Unique per `Document` instance. Cross-document caches key on it to
+    /// detect a swapped arena without comparing node identities.
+    pub epoch: u64,
     pub dirty_generation: u64,
     /// Generation counter incremented only on mutations that can affect a
     /// rendered document tree (excludes detached `alloc_node` and mutations on
@@ -720,6 +727,7 @@ impl Document {
             media_elements: Vec::new(),
             media_surfaces: HashMap::new(),
             image_sources: HashMap::new(),
+            epoch: NEXT_DOCUMENT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             dirty_generation: 1,
             visual_generation: 1,
             tree_mutations: HashMap::new(),
