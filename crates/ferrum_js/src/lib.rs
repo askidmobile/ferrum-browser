@@ -18,7 +18,7 @@ mod children;
 mod components;
 pub mod collections;
 mod date;
-mod errors;
+pub(crate) mod errors;
 mod encoding;
 mod element_maps;
 mod declarations;

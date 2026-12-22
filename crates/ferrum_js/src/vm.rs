@@ -367,6 +367,9 @@ pub struct JsRuntime {
     pub dom_mutated: bool,
     /// A connected canvas bitmap changed without changing CSS or box geometry.
     pub canvas_dirty: bool,
+    /// Embedder-provided parser pool for background module pre-parse jobs.
+    /// When unset, module sources parse on the document thread as before.
+    pub(crate) module_preparse_pool: Option<crate::vm::modules::ModuleParsePool>,
     pub focused_node: Option<NodeId>,
     pub focus_changed: bool,
     pub dark_mode: bool,
@@ -809,6 +812,7 @@ impl JsRuntime {
             languages: vec![String::from("en-US"), String::from("en")],
             navigator_languages_obj: None,
             csp: None,
+            module_preparse_pool: None,
             scripting_enabled: true,
             step_budget: 1_500_000,
             call_depth: 0,
@@ -1868,6 +1872,14 @@ impl JsRuntime {
                 self.set_hidden(loc_id, "@@opened_origin", JsVal::str(origin));
             }
         }
+    }
+
+    /// Installs an embedder-provided parser pool for background module
+    /// pre-parse. Fetched JavaScript modules larger than 4 KiB are parsed on
+    /// the pool and handed to the document thread already parsed; when unset,
+    /// module sources parse on the document thread as before.
+    pub fn set_module_preparse_pool(&mut self, pool: crate::vm::modules::ModuleParsePool) {
+        self.module_preparse_pool = Some(pool);
     }
 
     /// Updates the set of live host-managed named windows reachable in this

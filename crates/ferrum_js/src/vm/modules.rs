@@ -206,7 +206,88 @@ impl ImportMap {
     }
 }
 
-type Finished = (usize, Transfer, Result<HttpResponse, String>);
+type Finished = (
+    usize,
+    Transfer,
+    Result<HttpResponse, String>,
+    Option<Result<Module, String>>,
+);
+
+/// Embedder-provided parser pool for background module pre-parse jobs.
+pub(crate) type ModuleParsePool =
+    Arc<dyn Fn(Box<dyn FnOnce() + Send + 'static>) + Send + Sync>;
+
+// A parsed module crosses the pre-parse thread into the document thread.
+const _: () = {
+    fn assert_send<T: Send + 'static>() {}
+    let _ = assert_send::<Module>;
+};
+
+/// Parses a fetched JavaScript module source for background pre-parse. The
+/// raw parser message is formatted on the document thread, exactly like a
+/// local parse; BOM handling mirrors `parse_module_at`.
+fn pre_parse_module_source(body: &[u8], source_url: &str) -> Result<Module, String> {
+    let text = String::from_utf8_lossy(body);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    parser::parse_with_url(text, Some(source_url))
+}
+
+/// Delivers a fetched module to the document thread. Large JavaScript
+/// sources are pre-parsed on the embedder's parser pool (when installed) so
+/// parsing never blocks the document thread; every other kind, MIME and
+/// error path is handed over exactly as before.
+fn send_module_fetch(
+    tx: &mpsc::Sender<Finished>,
+    background: Option<&ModuleParsePool>,
+    id: usize,
+    info: Transfer,
+    response: Result<HttpResponse, String>,
+    kind: ModuleType,
+    waker: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    let Ok(r) = response else {
+        let _ = tx.send((id, info, response, None));
+        if let Some(wake) = waker {
+            wake();
+        }
+        return;
+    };
+    let mime = r.content_type().unwrap_or("");
+    // Skip pre-parse for sources the document thread would reject anyway
+    // (`MAX_SOURCE_BYTES`, checked there against the aggregate budget):
+    // parsing them would only occupy the shared parser pool.
+    let js_preparse = background.is_some()
+        && (200..300).contains(&r.status)
+        && kind == ModuleType::JavaScript
+        && r.body.len() < MAX_SOURCE_BYTES
+        && r.body.len() >= 4096
+        && javascript_mime(mime)
+        && !mime
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/wasm");
+    if !js_preparse {
+        let _ = tx.send((id, info, Ok(r), None));
+        if let Some(wake) = waker {
+            wake();
+        }
+        return;
+    }
+    let pool = background.expect("checked above");
+    let url = r.final_url.clone();
+    let tx = tx.clone();
+    let job = move || {
+        let url = url.to_string();
+        let parsed = pre_parse_module_source(&r.body, &url);
+        let _ = tx.send((id, info, Ok(r), Some(parsed)));
+        if let Some(wake) = waker {
+            wake();
+        }
+    };
+    pool(Box::new(job));
+}
 pub(super) struct ModuleMap {
     by_url: HashMap<(crate::realms::RealmId, String, ModuleType), usize>,
     #[cfg(feature = "conformance")]
@@ -650,6 +731,30 @@ impl JsRuntime {
     }
     fn parse_module(&mut self, id: usize, text: &str) -> Result<(), JsVal> {
         self.parse_module_at(id, text, (1, 1))
+    }
+
+    /// `parse_module` with an optional background-parsed program. Byte
+    /// accounting and BOM handling stay identical to the local path, and a
+    /// raw parser message is formatted here exactly like a local parse.
+    fn parse_module_pre(
+        &mut self,
+        id: usize,
+        text: &str,
+        pre_parsed: Option<Result<Module, String>>,
+    ) -> Result<(), JsVal> {
+        self.module_bytes(text.len())?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let (program, data) = match pre_parsed {
+            Some(Ok(program)) => (program, None),
+            Some(Err(msg)) => {
+                return Err(self.throw_str(crate::parser::format_compile_error(&msg).into_owned()));
+            }
+            None => self.read_module_source(id, text)?,
+        };
+        if let Some(origin) = &program.origin {
+            self.bind_profile_source(origin, 1, 1);
+        }
+        self.create_record(id, program, data, None)
     }
 
     fn parse_module_at(&mut self, id: usize, text: &str, position: (u32, u32)) -> Result<(), JsVal> {
@@ -1172,6 +1277,7 @@ impl JsRuntime {
             let entry = &self.modules.entries[id];
             let url = entry.base.clone();
             let opts = entry.options.clone();
+            let kind = opts.kind;
             let transfer_id = entry.transfer_id;
             let started = entry.queued_at;
             let origin = self.base_url.clone();
@@ -1179,6 +1285,7 @@ impl JsRuntime {
             let http = self.http_client.clone();
             let tx = self.modules.tx.clone();
             let waker = self.requests.net_waker.clone();
+            let background = self.module_preparse_pool.clone();
             let alive = Arc::downgrade(&self.modules.owner);
             let transfer = Transfer::with_id_and_kind(
                 transfer_id,
@@ -1206,17 +1313,14 @@ impl JsRuntime {
                 },
                 move |response| {
                     let info = transfer.finish(&response, started);
-                    let _ = tx.send((id, info, response));
-                    if let Some(wake) = &waker {
-                        wake();
-                    }
+                    send_module_fetch(&tx, background.as_ref(), id, info, response, kind, waker);
                 },
             );
         }
     }
     pub(super) fn tick_modules(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((id, info, result)) = self.modules.rx.try_recv() {
+        while let Ok((id, info, result, pre_parsed)) = self.modules.rx.try_recv() {
             changed = true;
             self.modules.in_flight.remove(&id);
             self.modules.active -= 1;
@@ -1246,7 +1350,7 @@ impl JsRuntime {
                         }
                         let mime = r.content_type().unwrap_or("").to_owned();
                         rt.modules.entries[id].base = r.final_url;
-                        rt.accept_module(id, &mime, &r.body)
+                        rt.accept_module(id, &mime, &r.body, pre_parsed)
                     });
                 if let Err(msg) = evaluated {
                     rt.modules.entries[id].error = Some(msg);
