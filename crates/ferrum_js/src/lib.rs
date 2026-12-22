@@ -64,6 +64,7 @@ pub mod lexer;
 pub mod parser;
 pub mod regexp;
 pub mod value;
+pub mod v2;
 pub mod vm;
 pub mod web_apis;
 mod xpath;

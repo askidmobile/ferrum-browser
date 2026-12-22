@@ -39,6 +39,145 @@ fn execute(source: &str, script: &str, compiled: bool) -> (String, usize) {
 }
 
 #[test]
+fn try_catch_finally_and_computed_callees_match_the_interpreter() {
+    for (definition, call, expected) in [
+        // A catch with a binding; the throw skips the rest of the body.
+        (
+            "function subject(){try{throw 'boom';return 'no'}catch(e){return 'c'+e}}",
+            "[subject(), subject()].join()",
+            "cboom,cboom",
+        ),
+        // finally on the normal path and on the throw path (via rethrow).
+        (
+            "var log='';function subject(x){try{try{if(x)throw 'e';log+='t'}finally{log+='f'}}catch(e){return log+'c'+e}return log+'n'}",
+            "[subject(0),subject(1),log].join()",
+            "tfn,tffce,tff",
+        ),
+        // A throw from the catch body runs the enclosing finally first.
+        (
+            "var log='';function subject(){try{try{throw 1}catch(e){log+='c';throw 2}}finally{log+='f'}}",
+            "var out='';try{subject()}catch(e){out='x'+e+log}out",
+            "x2cf",
+        ),
+        // An error inside finally replaces the pending one, as in the AST.
+        (
+            "function subject(){try{throw 1}finally{throw 2}}",
+            "var r='';try{subject()}catch(e){r=String(e)}r",
+            "2",
+        ),
+        // for-of inside try with a break crossing the handler.
+        (
+            "function subject(a){let s='';try{for(const x of a){s+=x;if(x===2)break}}catch(e){s+='x'}return s}",
+            "[subject([1,2,3]),subject([1])].join()",
+            "12,1",
+        ),
+        // continue crossing the handler inside a loop.
+        (
+            "function subject(){let s=0;for(let i=0;i<5;i++){try{if(i%2)continue;s+=i}catch(e){s+=100}}return s}",
+            "[subject()]",
+            "6",
+        ),
+        // Computed callee: receiver, arguments and result order.
+        (
+            "var seen=[];function subject(work,at){return work[at](7)}",
+            "var ops=[function(a){seen.push('a'+a);return this.length},function(a){seen.push('b');return a*2}];             [subject(ops,0),subject(ops,1),seen.join()].join()",
+            "2,14,a7,b",
+        ),
+        // A non-callable through the computed path keeps the AST message.
+        (
+            "function subject(o){try{o[0]()}catch(e){return e.message}}",
+            "[subject({0:1})]",
+            "<expr> is not a function",
+        ),
+        // var declarations inside try bodies hoist to the function scope.
+        (
+            "function subject(){try{var v=5}catch(e){}return v}",
+            "[subject()]",
+            "5",
+        ),
+        // The catch binding must not shadow an outer name inside the try
+        // body.
+        (
+            "function subject(e){try{return e}catch(e){return 'caught'}}",
+            "[subject(42)]",
+            "42",
+        ),
+        // A tail call inside a try body stays inside the handler.
+        (
+            "'use strict';function fail(){throw 'x'}             function subject(){try{return fail()}catch(e){return 'c'+e}}",
+            "[subject()]",
+            "cx",
+        ),
+        // IteratorClose errors from a return inside for-of reach the catch.
+        (
+            "function subject(it){try{for(const x of it)return x}catch(e){return 'c'+e}}",
+            "var it={[Symbol.iterator](){let n=0;return {next(){n+=1;return {value:n,done:n>2}},return(){throw 'cleanup'}}}};             [subject(it)]",
+            "ccleanup",
+        ),
+        // try/finally without catch inside a loop stays bounded and correct.
+        (
+            "function subject(n){let c=0;while(n-->0){try{c+=1}finally{c+=10}}return c}",
+            "[subject(3)]",
+            "33",
+        ),
+        // Alternative breaks from one position: every break emits its own
+        // pops and iterator closes, so the outer loop completes both runs.
+        (
+            "function subject(){let n=0;for(const x of [7,8]){for(const y of [2]){if(y===1)break;break}n++}return n}",
+            "[subject()]",
+            "2",
+        ),
+        // A labeled break out of two loops and a catch: the inner iterator
+        // closes inside the outer try, whose catch sees the cleanup error.
+        (
+            "function subject(it){outer:for(let i=0;i<1;i++){try{for(const x of it){break outer}}catch(e){return 'caught:'+e}}return 'ok'}",
+            "var it={[Symbol.iterator](){let n=0;return {next(){n+=1;return {value:n,done:n>2}},return(){throw 'clean'}}}};             [subject(it)]",
+            "caught:clean",
+        ),
+        // try/catch/finally: the catch binding slot and the handler depth
+        // stay balanced on both completion paths.
+        (
+            "function subject(){try{throw 1}catch(e){}finally{}}",
+            "[subject()]",
+            "",
+        ),
+        // The same shape in a loop: tracked entries must not accumulate and
+        // stale pops must not leak across iterations.
+        (
+            "function subject(n){let r='';let c=0;while(c<n){try{throw c}catch(e){r+=e}finally{c+=1}}return r+':'+c}",
+            "[subject(3)]",
+            "012:3",
+        ),
+        // A return inside a for-of nested between two catches: the inner
+        // catch is out of scope when the iterator closes, so the outer one
+        // sees the cleanup error.
+        (
+            "function subject(it){try{for(const x of it){try{return x}catch(e){return 'wrong'}}}catch(e){return 'outer'+e}}",
+            "var it={[Symbol.iterator](){let n=0;return {next(){n+=1;return {value:n,done:n>2}},return(){throw 'clean'}}}};             [subject(it)]",
+            "outerclean",
+        ),
+        // A break inside a for-of wrapped by a try: the close runs inside
+        // that try, so the cleanup error reaches its catch.
+        (
+            "function subject(it){try{for(const x of it){break}}catch(e){return 'caught:'+e}}",
+            "var it={[Symbol.iterator](){let n=0;return {next(){n+=1;return {value:n,done:n>2}},return(){throw 'clean'}}}};             [subject(it)]",
+            "caught:clean",
+        ),
+        // A break crossing a try inside the loop: the iterator close runs
+        // outside that catch, so the cleanup error escapes the function.
+        (
+            "function subject(it){for(const x of it){try{break}catch(e){return 'wrong'}}return 'ok'}",
+            "var it={[Symbol.iterator](){let n=0;return {next(){n+=1;return {value:n,done:n>2}},return(){throw 'clean'}}}};             try{subject(it)}catch(e){'thrown:'+e}",
+            "thrown:clean",
+        ),
+    ] {
+        let reference = execute(definition, call, false);
+        assert_eq!(reference.0, expected, "{definition}");
+        assert_eq!(execute(definition, call, true), reference, "{definition}");
+    }
+}
+
+#[test]
 fn compiled_results_effects_and_step_counts_match() {
     for (definition, call, expected) in [
         (

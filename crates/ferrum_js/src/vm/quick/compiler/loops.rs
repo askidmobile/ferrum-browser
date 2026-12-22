@@ -5,15 +5,24 @@ use super::*;
 pub(super) struct Loop<'a> {
     label: Option<&'a str>,
     iterator: bool,
+    /// Position of this loop's mark in the scope stack; everything above it
+    /// is crossed by a break or continue out of the loop.
+    scope_pos: usize,
+    finally_depth: usize,
     breaks: Vec<usize>,
     continues: Vec<usize>,
 }
 
 impl<'a> Builder<'a> {
     fn begin_loop(&mut self, label: &'a Option<String>, iterator: bool) {
+        let scope_pos = self.scope_stack.len();
+        let loop_index = self.loops.len();
+        self.scope_stack.push(ScopeMark::Loop(loop_index));
         self.loops.push(Loop {
             label: label.as_deref(),
             iterator,
+            scope_pos,
+            finally_depth: self.finally_depth,
             breaks: Vec::new(),
             continues: Vec::new(),
         });
@@ -22,6 +31,10 @@ impl<'a> Builder<'a> {
     fn end_loop(&mut self, again: usize) {
         let end = self.ops.len();
         let scope = self.loops.pop().unwrap();
+        // A transfer out of this loop already consumed its scope mark.
+        if matches!(self.scope_stack.last(), Some(ScopeMark::Loop(_))) {
+            self.scope_stack.pop();
+        }
         for at in scope.breaks {
             self.ops[at] = Op::Jump(end);
         }
@@ -36,13 +49,30 @@ impl<'a> Builder<'a> {
             .iter()
             .rposition(|scope| label.is_none() || label.as_deref() == scope.label)
             .ok_or(Reject::Loop)?;
-        // A continue preserves the target's iterator. Every loop crossed
-        // on the way out must still perform IteratorClose inside out.
-        for i in (index + usize::from(resume)..self.loops.len()).rev() {
-            if self.loops[i].iterator {
-                self.push(Op::IterClose)?;
+        // A break or continue crossing a try/finally boundary must run the
+        // handler first; the unit compiler does not model that.
+        if self.finally_depth > self.loops[index].finally_depth {
+            return Err(Reject::Statement);
+        }
+        // Exit the crossed scopes inside out: try handlers pop and loop
+        // iterators close in actual scope-exit order, so a throwing
+        // `return()` of a crossed iterator reaches the handlers that still
+        // wrap it, as in the interpreter. A continue leaves the target's own
+        // mark in place: its iterator stays open for remaining iterations.
+        let boundary = self.loops[index].scope_pos + usize::from(resume);
+        let crossed = self.scope_stack[boundary..].to_vec();
+        for mark in crossed.iter().rev() {
+            match mark {
+                ScopeMark::Try => self.push(Op::TryPop)?,
+                ScopeMark::Loop(i) => {
+                    if self.loops[*i].iterator {
+                        self.push(Op::IterClose)?;
+                    }
+                }
             }
         }
+        // The scope stack describes the static structure at this point:
+        // alternative transfers from the same position need the same marks.
         let target = &mut self.loops[index];
         if resume {
             target.continues.push(self.ops.len());
@@ -53,7 +83,9 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn can_tail_call(&self) -> bool {
-        self.strict && !self.loops.iter().any(|scope| scope.iterator)
+        // A tail call inside a try body would leave before the invocation
+        // could throw, bypassing the catch handler entirely.
+        self.strict && self.handler_depth == 0 && !self.loops.iter().any(|scope| scope.iterator)
     }
 
     pub(super) fn counted(

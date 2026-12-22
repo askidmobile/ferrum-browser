@@ -8,6 +8,14 @@ type Build<T = ()> = Result<T, Reject>;
 
 const MAX_DEPTH: usize = 24;
 
+/// One entered lexical scope on the exit-order stack: an exception handler
+/// or a loop whose iterator closes on exit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ScopeMark {
+    Try,
+    Loop(usize),
+}
+
 struct Builder<'a> {
     // The name stack models visibility during compilation only. Runtime slots
     // are never re-used for different declarations in the same function.
@@ -17,6 +25,17 @@ struct Builder<'a> {
     loops: Vec<loops::Loop<'a>>,
     ops: Vec<Op>,
     strict: bool,
+    /// Entered scopes in entry order; abrupt exits walk it inside out.
+    scope_stack: Vec<ScopeMark>,
+    /// Exception table entries; `Op::TryPush` references them by index.
+    handlers: Vec<Handler>,
+    /// Handlers active at the current program point (for `TryPop` counts on
+    /// abrupt completions).
+    handler_depth: usize,
+    /// Compiling inside a try that has `finally`: abrupt completions crossing
+    /// its boundary would have to run the handler, which the unit compiler
+    /// does not model, so such functions decline.
+    finally_depth: usize,
 }
 
 pub(super) fn eligible(ast: &FunctionAst) -> Build {
@@ -53,6 +72,10 @@ pub(super) fn compile(ast: &FunctionAst) -> Build<Program> {
         loops: Vec::new(),
         ops: Vec::new(),
         strict: ast.strict,
+        scope_stack: Vec::new(),
+        handlers: Vec::new(),
+        handler_depth: 0,
+        finally_depth: 0,
     };
     for param in &ast.params {
         let BindingPattern::Ident(name) = &param.pattern else {
@@ -72,7 +95,8 @@ pub(super) fn compile(ast: &FunctionAst) -> Build<Program> {
     ) {
         b.push(Op::ReturnUndefined)?;
     }
-    let charge = CacheCharge::reserve(ast, &b.ops, &b.constants)?;
+    debug_assert!(b.handlers.iter().all(|h| h.end != usize::MAX));
+    let charge = CacheCharge::reserve(ast, &b.ops, &b.constants, &b.handlers)?;
     CACHED_OPS
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
             let next = n + b.ops.len();
@@ -86,6 +110,7 @@ pub(super) fn compile(ast: &FunctionAst) -> Build<Program> {
         params: ast.params.len(),
         locals: b.slots,
         constants: b.constants.into_boxed_slice(),
+        handlers: b.handlers.into_boxed_slice(),
     })
 }
 
@@ -112,6 +137,35 @@ impl<'a> Builder<'a> {
             self.constants.push((slot, JsString::from(name)));
         }
         Ok(slot)
+    }
+
+    /// A slot for internal data (the pending finally error) with no name, so
+    /// identifier resolution never finds it.
+    fn declare_hidden(&mut self) -> Build<u8> {
+        if self.slots == MAX_NAMES {
+            return Err(Reject::Limit);
+        }
+        let slot = self.slots as u8;
+        self.slots += 1;
+        Ok(slot)
+    }
+
+    /// Opens an exception handler: pushes the runtime tracking op and starts
+    /// the protected range right after it.
+    fn open_handler(&mut self, slot: Option<u8>, err_slot: Option<u8>) -> Build<usize> {
+        let idx = self.handlers.len();
+        self.handlers.push(Handler {
+            start: 0,
+            end: usize::MAX,
+            target: 0,
+            slot,
+            err_slot,
+        });
+        self.push(Op::TryPush(idx))?;
+        self.handlers[idx].start = self.ops.len();
+        self.scope_stack.push(ScopeMark::Try);
+        self.handler_depth += 1;
+        Ok(idx)
     }
 
     fn push(&mut self, op: Op) -> Build {
@@ -183,6 +237,23 @@ impl<'a> Builder<'a> {
                 self.vars(&f.body, depth + 1, left)?;
             }
             JsStmt::ForInOf(_) => return Err(Reject::Loop),
+            // `var` declarations inside try bodies are function-scoped like
+            // any other hoisted declaration.
+            JsStmt::Try(t) => {
+                for s in &t.try_block {
+                    self.vars(s, depth + 1, left)?;
+                }
+                if let Some(c) = &t.catch_block {
+                    for s in c {
+                        self.vars(s, depth + 1, left)?;
+                    }
+                }
+                if let Some(f) = &t.finally_block {
+                    for s in f {
+                        self.vars(s, depth + 1, left)?;
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -286,6 +357,11 @@ impl<'a> Builder<'a> {
                 self.push(Op::Pop)?;
             }
             JsStmt::Return(Some(expr)) => {
+                // A return crossing a try/finally boundary must run the
+                // handler first; the unit compiler does not model that.
+                if self.finally_depth > 0 {
+                    return Err(Reject::Statement);
+                }
                 if let Some(plan) = Returned::plan(expr, &self.names) {
                     self.push(Op::Closure(plan))?;
                 } else {
@@ -293,11 +369,17 @@ impl<'a> Builder<'a> {
                 }
                 self.push(Op::Return)?;
             }
-            JsStmt::Return(None) => self.push(Op::ReturnUndefined)?,
+            JsStmt::Return(None) => {
+                if self.finally_depth > 0 {
+                    return Err(Reject::Statement);
+                }
+                self.push(Op::ReturnUndefined)?
+            }
             JsStmt::Throw(e) => {
                 self.expr(e, depth)?;
                 self.push(Op::Throw)?;
             }
+            JsStmt::Try(t) => self.try_stmt(t, depth)?,
             _ => return Err(Reject::Statement),
         }
         Ok(())
@@ -368,6 +450,19 @@ impl<'a> Builder<'a> {
                         self.expr(&m.object, depth)?;
                         self.push(Op::Method(Field::new(&m.prop), m.pos))?;
                         JsString::from(format!(".{}", m.prop))
+                    }
+                    // A computed callee (`work[i]()`): the object stays on the
+                    // stack as the receiver, exactly like `Op::Method`.
+                    JsExpr::Index {
+                        object,
+                        index,
+                        optional: false,
+                        ..
+                    } if !classes::special(&call.callee) => {
+                        self.expr(object, depth)?;
+                        self.expr(index, depth)?;
+                        self.push(Op::MethodDynamic(call.pos))?;
+                        JsString::from("<expr>")
                     }
                     JsExpr::Sequence(list) if list.len() >= 2 => {
                         self.push(Op::EmptyValue)?;
@@ -496,6 +591,136 @@ impl<'a> Builder<'a> {
             _ => return Err(Reject::Expression),
         };
         self.push(op)
+    }
+
+    /// `try/catch/finally` with an identifier (or absent) binding. The try
+    /// body and the catch body carry separate handlers, so a throw from the
+    /// catch body still runs `finally` before propagating. The finally body
+    /// is emitted twice: on the normal path, and on the rethrow path entered
+    /// through the exception table.
+    fn try_stmt(&mut self, t: &'a TryStmt, depth: usize) -> Build {
+        let has_finally = t.finally_block.is_some();
+        let err_slot = if has_finally {
+            Some(self.declare_hidden()?)
+        } else {
+            None
+        };
+        let fin = if has_finally {
+            Some(self.open_handler(None, err_slot)?)
+        } else {
+            None
+        };
+        if has_finally {
+            self.finally_depth += 1;
+        }
+        // A catch binding lives only in its block: the slot is reserved
+        // without a name (so it cannot shadow outer scopes inside the try
+        // body), its TDZ bit is part of the handler snapshot, and the entry
+        // `Op::Store` clears it. The name is published only while the catch
+        // body compiles.
+        let mut catch_scope_mark = usize::MAX;
+        let mut catch_slot = None;
+        let mut catch_name: Option<(&'a str, u8)> = None;
+        let mut after_catch = None;
+        let cat = if t.catch_block.is_some() {
+            match &t.catch_param {
+                Some(pat) => match &**pat {
+                    BindingPattern::Ident(name) => {
+                        let slot = self.declare_hidden()?;
+                        self.push(Op::Enter(1u64 << slot))?;
+                        catch_slot = Some(slot);
+                        catch_name = Some((name, slot));
+                        Some(self.open_handler(Some(slot), None)?)
+                    }
+                    _ => return Err(Reject::Binding),
+                },
+                None => Some(self.open_handler(None, None)?),
+            }
+        } else {
+            None
+        };
+
+        let start = self.ops.len();
+        for h in [cat, fin].into_iter().flatten() {
+            self.handlers[h].start = start;
+        }
+        self.block(&t.try_block, depth)?;
+        let body_end = self.ops.len();
+        // Normal completion of the body pops every handler entered for this
+        // try: the catch body runs unprotected through its own path, and the
+        // finally normal copy runs after both pops.
+        if cat.is_some() {
+            self.push(Op::TryPop)?;
+            self.scope_stack.pop();
+            if fin.is_some() {
+                self.push(Op::TryPop)?;
+                self.scope_stack.pop();
+                self.handler_depth -= 1;
+            }
+            self.handler_depth -= 1;
+        } else if let Some(h) = fin {
+            self.handlers[h].end = body_end;
+            self.push(Op::TryPop)?;
+            self.scope_stack.pop();
+            self.handler_depth -= 1;
+        }
+        if cat.is_some() {
+            self.handlers[cat.unwrap()].end = body_end;
+        } else if let Some(h) = fin {
+            self.handlers[h].end = body_end;
+        }
+        // Normal completion skips the catch body and the finally rethrow
+        // copy.
+        let skip = self.ops.len();
+        self.push(Op::Jump(0))?;
+        let target = self.ops.len();
+        if let Some(h) = cat {
+            self.handlers[h].target = target;
+        }
+        if let Some(slot) = catch_slot {
+            self.push(Op::Store(slot))?;
+        }
+        if let Some(cb) = &t.catch_block {
+            if let Some((name, slot)) = &catch_name {
+                catch_scope_mark = self.names.len();
+                self.names.push((name, *slot));
+            }
+            self.block(cb.as_slice(), depth)?;
+            if catch_scope_mark != usize::MAX {
+                self.names.truncate(catch_scope_mark);
+            }
+        }
+        if cat.is_some() {
+            if let Some(h) = fin {
+                // The finally handler keeps covering the catch body through
+                // its table range. Two exits lead here: the body's normal
+                // path already popped both handlers before the skip jump;
+                // the unwind path enters through the catch with the finally
+                // entry still tracked, so this pop belongs to it alone.
+                self.handlers[h].end = self.ops.len();
+                self.push(Op::TryPop)?;
+                after_catch = Some(self.ops.len());
+                self.push(Op::Jump(0))?;
+            }
+        }
+        if let Some(h) = fin {
+            // Both finally entries grant the bounded recovery budget, like
+            // the interpreter's entry into its finally block.
+            self.push(Op::GrantGrace)?;
+            self.handlers[h].target = self.ops.len();
+            self.block(&t.finally_block.as_deref().unwrap(), depth)?;
+            self.push(Op::ThrowSlot(err_slot.unwrap()))?;
+            let normal = self.ops.len();
+            self.ops[skip] = Op::Jump(normal);
+            if let Some(idx) = after_catch {
+                self.ops[idx] = Op::Jump(normal);
+            }
+            self.block(&t.finally_block.as_deref().unwrap(), depth)?;
+            self.finally_depth -= 1;
+        } else {
+            self.ops[skip] = Op::Jump(self.ops.len());
+        }
+        Ok(())
     }
 
     // Only fuse a known right operand of this exact expression. Peeking
