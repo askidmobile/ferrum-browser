@@ -720,6 +720,13 @@ pub(crate) struct PlacementCache {
     scroll_entries: Vec<(NodeId, u32)>,
     pub items: Vec<PlacedItem>,
     views: Vec<View>,
+    /// Cached node references in `static_nodes` order, mirroring the items
+    /// above. Index 0 (the inline `LayoutTree::root`) is stored as null: the
+    /// root moves with its `LayoutTree`, while every other node lives in a
+    /// heap `children` buffer that only structural changes (which always
+    /// invalidate this cache) can reallocate. Dereferenced only through a
+    /// shared borrow of the owning tree.
+    nodes: Vec<*const LayoutNode>,
 }
 
 impl Clone for PlacementCache {
@@ -728,9 +735,23 @@ impl Clone for PlacementCache {
     }
 }
 
+// SAFETY: the raw node pointers target `LayoutNode`s of the tree owned by
+// the same `LayoutTree` as this cache. Tree mutation happens only through
+// `&mut self` on the owning thread, and moving the tree moves its nodes, so
+// sending the cache alongside the tree keeps every pointer valid.
+unsafe impl Send for PlacementCache {}
+
 pub(crate) struct PlacedView<'a> {
     nodes: Vec<&'a LayoutNode>,
     items: std::cell::Ref<'a, [PlacedItem]>,
+}
+
+/// Pre-order node references mirroring `static_nodes` order.
+fn collect_node_refs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a LayoutNode>) {
+    out.push(node);
+    for child in &node.children {
+        collect_node_refs(child, out);
+    }
 }
 
 impl<'a> PlacedView<'a> {
@@ -796,13 +817,6 @@ fn intersect(a: Rect, b: Rect) -> Rect {
     }
 }
 
-fn collect_node_refs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a LayoutNode>) {
-    out.push(node);
-    for child in &node.children {
-        collect_node_refs(child, out);
-    }
-}
-
 fn scroll_matches(cached: &[(NodeId, u32)], scroll: Option<&HashMap<NodeId, f32>>) -> bool {
     match scroll {
         None => cached.is_empty(),
@@ -820,7 +834,9 @@ fn scroll_matches(cached: &[(NodeId, u32)], scroll: Option<&HashMap<NodeId, f32>
 
 impl LayoutTree {
     pub(crate) fn invalidate_placements(&self) {
-        self.placement_cache.borrow_mut().valid = false;
+        let mut cache = self.placement_cache.borrow_mut();
+        cache.valid = false;
+        cache.nodes.clear();
     }
 
     /// Computes or reuses cached `PlacedItem`s for `(x, y, scroll)` using a
@@ -849,8 +865,6 @@ impl LayoutTree {
         let horizontal = offsets.and_then(ElementScroll::horizontal);
         let n = self.static_nodes.len();
         let mut nodes = Vec::with_capacity(n);
-        collect_node_refs(&self.root, &mut nodes);
-
         let xb = x.to_bits();
         let yb = y.to_bits();
         {
@@ -861,7 +875,18 @@ impl LayoutTree {
                 && cache.scroll_y_bits == yb
                 && scroll_matches(&cache.horizontal_entries, horizontal)
                 && scroll_matches(&cache.scroll_entries, scroll);
-            if !hit {
+            if hit {
+                // Placement-cache hit: reuse the cached node references
+                // instead of walking the tree. Index 0 is the inline
+                // `LayoutTree::root`, never stored (its address moves with
+                // the tree); entries from index 1 point into heap `children`
+                // buffers that stay put until the next structural rebuild,
+                // which always invalidates this cache.
+                nodes.push(&self.root);
+                nodes.extend(cache.nodes.iter().skip(1).map(|p| unsafe { &**p }));
+                debug_assert_eq!(nodes.len(), n);
+            } else {
+                collect_node_refs(&self.root, &mut nodes);
                 let viewport = Rect {
                     x: 0.,
                     y: 0.,
@@ -1206,6 +1231,9 @@ impl LayoutTree {
                         .scroll_entries
                         .extend(map.iter().map(|(&id, &v)| (id, v.to_bits())));
                 }
+                // Keep the node references for placement-cache hits. Index 0
+                // stays null: the root is an inline field of `LayoutTree`.
+                cache.nodes = nodes.iter().map(|node| *node as *const LayoutNode).collect();
                 cache.valid = !extended;
             }
         }
@@ -2567,3 +2595,4 @@ mod tests {
         assert_eq!(rgb_at(&painter, px_x, px_y), (255, 0, 0));
     }
 }
+
