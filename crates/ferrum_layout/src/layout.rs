@@ -11038,6 +11038,7 @@ mod overlay_and_scroll_tests {
             doc.set_attribute(meta, "class", "meta");
             doc.set_text_content(meta, &format!("author{k} \u{b7} {} views", k * 37));
             doc.append_child(body, meta);
+            doc.append_child(card, body);
             doc.append_child(list, card);
         }
         let images = HashMap::new();
