@@ -14,56 +14,6 @@ const MAX_SNAPSHOT: usize = 2048;
 pub(crate) struct Cache {
     entries: HashMap<JsString, Entry>,
     clock: u64,
-    ids: IdIndex,
-}
-
-#[derive(Default)]
-struct IdIndex {
-    generation: u64,
-    reads: u8,
-    by_name: Option<HashMap<String, NodeId>>,
-}
-
-impl IdIndex {
-    fn lookup(&mut self, doc: &Document, name: &str) -> Option<NodeId> {
-        if name.is_empty() {
-            return None;
-        }
-        if self.generation != doc.id_generation {
-            self.generation = doc.id_generation;
-            self.reads = 0;
-            self.by_name = None;
-        }
-        // Avoid building an index for one-off lookups and mutation loops.
-        // Index the connected document in tree order, keeping the first
-        // occurrence of a duplicate. Oversized documents use the normal walk.
-        if self.reads < 4 && doc.nodes.len() >= 64 {
-            self.reads += 1;
-            if self.reads == 4 {
-                self.by_name = Self::build(doc);
-            }
-        }
-        match &self.by_name {
-            Some(table) => table.get(name).copied(),
-            None => doc.get_element_by_id(name),
-        }
-    }
-
-    fn build(doc: &Document) -> Option<HashMap<String, NodeId>> {
-        let mut table = HashMap::new();
-        let mut remaining = 256 * 1024usize;
-        for id in doc.descendant_ids(doc.root()) {
-            let Some(key) = doc.as_element(id).and_then(|e| e.id.as_ref()) else {
-                continue;
-            };
-            remaining = remaining.checked_sub(key.len())?;
-            if table.len() >= 16_384 {
-                return None;
-            }
-            table.entry(key.clone()).or_insert(id);
-        }
-        Some(table)
-    }
 }
 
 struct Entry {
@@ -133,8 +83,11 @@ impl Cache {
         self.entries.len()
     }
 
-    pub(crate) fn document_id(&mut self, doc: &Document, name: &str) -> Option<NodeId> {
-        self.ids.lookup(doc, name)
+    pub(crate) fn document_id(&self, doc: &Document, name: &str) -> Option<NodeId> {
+        // `Document` maintains a persistent id -> first-element index, so this
+        // is an O(1) lookup that also serves the `#id` querySelector fast path
+        // and the global identifier fallback.
+        doc.get_element_by_id(name)
     }
 
     fn entry<'a>(
@@ -241,9 +194,9 @@ fn run(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], method: Method) -> Resul
     };
     if matches!(method, Method::First)
         && root == rt.doc.root()
-        && let Some(name) = entry.query.simple_id()
+        && let Some(id_name) = entry.query.simple_id().map(str::to_owned)
     {
-        let found = rt.dom_queries.ids.lookup(&rt.doc, name);
+        let found = rt.dom_queries.document_id(&rt.doc, &id_name);
         return Ok(found.map_or(JsVal::Null, |id| wrap_dom_node(rt, id)));
     }
     // Do not expose navigation history through :visited and :link.
