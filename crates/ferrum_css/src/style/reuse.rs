@@ -499,12 +499,12 @@ impl StyleCache {
             viewport.dark_mode,
             viewport.reduced_motion,
         ));
-        if self.doc_epoch != doc.epoch {
+        if self.doc_epoch != doc.epoch.get() {
             // A different arena must never reuse cached entries.
             self.nodes = Elements::default();
-            self.doc_epoch = doc.epoch;
+            self.doc_epoch = doc.epoch.get();
         } else if !self.nodes.entries.is_empty() {
-            self.nodes.invalidate_all();
+            self.nodes.invalidate_all(&self.siblings);
         }
     }
 
@@ -563,11 +563,11 @@ impl StyleCache {
         let sheets: Vec<_> = std::iter::once(ua_stylesheet())
             .chain(author.iter().map(Rc::as_ref))
             .collect();
-        if self.doc_epoch != doc.epoch {
+        if self.doc_epoch != doc.epoch.get() {
             // A different arena must never reuse cached entries, even when the
             // stylesheet set happens to be identical.
             self.nodes = Elements::default();
-            self.doc_epoch = doc.epoch;
+            self.doc_epoch = doc.epoch.get();
         }
         if !self.covers(author, viewport) {
             self.reindex(doc, author, &sheets, viewport);
@@ -629,11 +629,11 @@ impl StyleCache {
         let sheets: Vec<_> = std::iter::once(ua_stylesheet())
             .chain(author.iter().map(Rc::as_ref))
             .collect();
-        if self.doc_epoch != doc.epoch {
+        if self.doc_epoch != doc.epoch.get() {
             // A different arena must never reuse cached entries, even when the
             // stylesheet set happens to be identical.
             self.nodes = Elements::default();
-            self.doc_epoch = doc.epoch;
+            self.doc_epoch = doc.epoch.get();
         }
         if !self.covers(author, viewport) {
             self.reindex(doc, author, &sheets, viewport);
@@ -645,7 +645,7 @@ impl StyleCache {
         let lanes = parallel::available_lanes(doc, self.cpu_busy);
         if self.index.relational.len() > MAX_RELATIONAL {
             self.nodes = Elements::default();
-            self.doc_epoch = doc.epoch;
+            self.doc_epoch = doc.epoch.get();
             self.dirty_containers.clear();
             return pass.run(doc.root(), None, lanes);
         }
@@ -661,10 +661,10 @@ impl StyleCache {
                 &self.siblings,
                 &styles,
             ) {
-                self.doc_epoch = doc.epoch;
+                self.doc_epoch = doc.epoch.get();
             } else {
                 self.nodes = Elements::default();
-                self.doc_epoch = doc.epoch;
+                self.doc_epoch = doc.epoch.get();
             }
             return styles;
         }
@@ -682,7 +682,7 @@ impl StyleCache {
             Some(&mut self.nodes)
         } else {
             self.nodes = Elements::default();
-            self.doc_epoch = doc.epoch;
+            self.doc_epoch = doc.epoch.get();
             None
         };
         pass.run(doc.root(), cache, lanes)
@@ -1143,6 +1143,10 @@ struct Entry {
     /// rules or resolve container units differently even with an unchanged
     /// child list.
     container_changed: bool,
+    /// The stylesheet set changed since this entry was last visited: its
+    /// cached result must recompute even when its own state is unchanged.
+    /// Reset by the next `prepare` visit.
+    sheet_changed: bool,
     never_reuse: bool,
     svg_descendants: Option<bool>,
     invalid: bool,
@@ -1166,6 +1170,7 @@ impl Entry {
             order_changed: true,
             order_shape: OrderShape::Other,
             container_changed: false,
+            sheet_changed: false,
             never_reuse: false,
             svg_descendants: None,
             invalid: true,
@@ -1227,14 +1232,20 @@ fn positional_inline_style(el: &ElementData) -> bool {
 impl Elements {
     /// The stylesheet set (or viewport) changed: cached cascade results can
     /// no longer be trusted anywhere, but the entries still describe this
-    /// same arena — state, child lists, sibling masks and relation bits stay
-    /// valid. Drop only the results and keep the bookkeeping.
-    fn invalidate_all(&mut self) {
+    /// same arena. Keep the cached styles so `prepare` can keep pruning
+    /// `display: none` subtrees (`skip_children` reads them) and hidden
+    /// descendants stay unmaterialized; the `sheet_changed` marker forces a
+    /// fresh computation of every kept entry on the next visit. Sibling
+    /// masks are reclassified against the rebuilt index so later mutations
+    /// invalidate the right neighbours.
+    fn invalidate_all(&mut self, siblings: &SiblingIndex) {
         for e in self.entries.values_mut() {
             e.invalid = true;
             e.own_changed = true;
             e.subtree_changed = true;
-            e.style = None;
+            e.sheet_changed = true;
+            e.sibling_mask = siblings.classify(&e.element);
+            e.sibling_trigger = e.sibling_mask;
         }
         self.invalid_count = self.entries.len();
     }
@@ -1509,10 +1520,12 @@ impl Elements {
                 e.children_populated = true;
             }
             e.seen = true;
-            e.own_changed = changed || (!shadow_affected && e.style.is_none());
+            e.own_changed =
+                changed || e.sheet_changed || (!shadow_affected && e.style.is_none());
             e.subtree_changed = e.own_changed || e.order_changed;
             e.later_changed = false;
             e.container_changed = false;
+            e.sheet_changed = false;
             e.never_reuse = shadow_affected;
             e.invalid = false;
             order.push(node);
@@ -3228,5 +3241,136 @@ mod tests {
         );
         assert_eq!(third[&c2].color, expected[&c2].color);
         assert_eq!(third[&c2].color, crate::CssColor::rgb(90, 3, 3));
+    }
+
+    /// A stylesheet change can introduce sibling selectors: retained entries
+    /// must be reclassified against the rebuilt index, or later mutations of
+    /// the left-hand sibling stop invalidating the right-hand one.
+    #[test]
+    fn sheet_change_reclassifies_sibling_masks() {
+        let mut doc = parse_html(
+            "<body><div id=a class=triggerlongclassname></div><div id=b></div></body>",
+        );
+        let mut cache = StyleCache::default();
+        let state = InteractionState::default();
+        let vp = MediaViewport::default();
+        let empty: [Rc<Stylesheet>; 0] = [];
+        check_exact(&mut cache, &doc, &empty, &state, vp);
+        let s1 = Rc::new(parse_stylesheet(
+            ".triggerlongclassname + #b { color: rgb(200, 1, 1); }",
+        ));
+        let sheets = [Rc::clone(&s1)];
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let a = doc.get_element_by_id("a").unwrap();
+        doc.remove_attribute(a, "class");
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let b = doc.get_element_by_id("b").unwrap();
+        assert_ne!(
+            cache.nodes.get(b).unwrap().color,
+            crate::CssColor::rgb(200, 1, 1),
+            "#b must lose the sibling match after the trigger class is removed"
+        );
+    }
+
+    /// Keeping cached styles through a stylesheet change preserves the
+    /// `display: none` pruning: a huge hidden subtree must stay
+    /// unmaterialized instead of pushing `prepare` past its element budget.
+    #[test]
+    fn sheet_change_keeps_hidden_subtree_pruning() {
+        let mut html = String::from("<!doctype html><body><datalist id=dl>");
+        for i in 0..70000 {
+            html.push_str(&format!("<option>o{i}</option>"));
+        }
+        html.push_str("</datalist><div id=vis class=card>visible</div></body>");
+        let mut doc = parse_html(&html);
+        let vis = doc.get_element_by_id("vis").unwrap();
+        let mut cache = StyleCache::default();
+        let state = InteractionState::default();
+        let vp = MediaViewport::default();
+        let s1 = Rc::new(parse_stylesheet(".card { color: rgb(10, 10, 10); }"));
+        let sheets = [Rc::clone(&s1)];
+        cache.compute(&doc, &sheets, vp, &state);
+        cache.nodes.entries.get_mut(&vis).unwrap().svg_descendants = Some(true);
+
+        let s2 = Rc::new(parse_stylesheet(".card { color: rgb(40, 8, 8); }"));
+        let sheets = [Rc::clone(&s2)];
+        let styles = cache.compute(&doc, &sheets, vp, &state);
+        // Cold reference via a fresh cache: same engine path, hidden subtree
+        // skipped instead of eagerly styling 70,000 options.
+        let mut fresh = StyleCache::default();
+        let expected = fresh.compute(&doc, &sheets, vp, &state);
+        assert_eq!(styles.len(), expected.len());
+        for (id, st) in &styles {
+            assert_eq!(st, &expected[id], "hidden-prune staleness on {id:?}");
+        }
+        assert!(
+            cache.nodes.entries.len() < 100,
+            "hidden subtree must stay pruned, got {} entries",
+            cache.nodes.entries.len()
+        );
+        assert_eq!(
+            cache.nodes.entries[&vis].svg_descendants,
+            Some(true),
+            "visible entry must survive the stylesheet change"
+        );
+        assert_eq!(
+            styles[&vis].color,
+            crate::CssColor::rgb(40, 8, 8),
+            "visible card must recompute to the new color"
+        );
+    }
+
+    /// A cloned document is an independent arena even with an identical
+    /// stylesheet set and an equal mutation generation: its cached entries
+    /// must come from its own tree, not the original's.
+    #[test]
+    fn cloned_document_keeps_entries_out_of_the_original_arena() {
+        let sheet = Rc::new(parse_stylesheet(
+            "section { color: rgb(10, 10, 10); } #a { color: rgb(200, 1, 1); }",
+        ));
+        let sheets = [Rc::clone(&sheet)];
+        let mut cache = StyleCache::default();
+        let state = InteractionState::default();
+        let vp = MediaViewport::default();
+        let doc1 = parse_html(
+            "<body><section id=a><span class=card>in a</span></section>\
+             <section id=b></section></body>",
+        );
+        let styles1 = cache.compute(&doc1, &sheets, vp, &state);
+        let a1 = doc1.get_element_by_id("a").unwrap();
+        let span = doc1.element_children(a1)[0];
+        assert_eq!(
+            styles1[&span].color,
+            crate::CssColor::rgb(200, 1, 1),
+            "span inherits #a's color in the original"
+        );
+
+        let mut doc2 = doc1.clone();
+        assert_ne!(
+            doc1.epoch.get(),
+            doc2.epoch.get(),
+            "clone must receive a fresh arena epoch"
+        );
+        // Diverge the clone: the span moves under #b, then rewind the mutation
+        // generation so only the arena epoch can tell the documents apart.
+        let a2 = doc2.get_element_by_id("a").unwrap();
+        let b2 = doc2.get_element_by_id("b").unwrap();
+        doc2.detach(span);
+        doc2.append_child(b2, span);
+        doc2.dirty_generation = cache.nodes.dom_generation;
+        let styles2 = cache.compute(&doc2, &sheets, vp, &state);
+        let expected = {
+            let mut fresh = StyleCache::default();
+            fresh.compute(&doc2, &sheets, vp, &state)
+        };
+        assert_eq!(styles2.len(), expected.len());
+        for (id, st) in &styles2 {
+            assert_eq!(st, &expected[id], "clone staleness on {id:?}");
+        }
+        assert_eq!(
+            styles2[&span].color,
+            expected[&span].color,
+            "span must follow the clone's own tree, not the original's"
+        );
     }
 }
