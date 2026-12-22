@@ -5024,12 +5024,20 @@ impl Tab {
                             self.flush_ordered_scripts_budgeted(script_deadline);
                             self.spawn_pending_dynamic_scripts();
                         } else if let Some(js) = &mut self.js
-                            && js.has_drainable_microtask_checkpoint()
+                            && (js.has_drainable_microtask_checkpoint()
+                                || !self.ordered_scripts.is_empty())
                         {
-                            // A ready async script must not overtake the
-                            // previous script's pending Promise jobs from a
-                            // bounded checkpoint; deliver it on a later
-                            // pass once the checkpoint settles.
+                            // A ready parser-inserted async script must not
+                            // overtake the previous script's pending Promise
+                            // jobs from a bounded checkpoint, nor the
+                            // parser-inserted scripts queued ahead of it.
+                            // WHATWG HTML "prepare the script element" blocks
+                            // the parser on inline scripts while "style sheets
+                            // that are blocking scripts" exist, so a compliant
+                            // parser only creates later async elements after
+                            // those inline scripts executed; the tokenizer here
+                            // runs ahead, so the delivery waits for the queue
+                            // to drain instead.
                             self.pending_async_scripts.push((script_nid, ready_script));
                             self.deferred_tick_work = true;
                         } else if let Some(js) = &mut self.js {
@@ -5337,6 +5345,13 @@ impl Tab {
                 .is_some_and(JsRuntime::has_drainable_microtask_checkpoint)
             {
                 self.deferred_tick_work = true;
+                break;
+            }
+            // Entries queued ahead of a deferred async script (inline
+            // scripts waiting on blocking style sheets, blocking external
+            // scripts) execute first; the flush below this drains the
+            // queue, so do not raise `deferred_tick_work` here.
+            if !self.ordered_scripts.is_empty() {
                 break;
             }
             if replayed && script_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
@@ -5786,6 +5801,11 @@ impl Tab {
                     let Some(js) = &mut self.js else { break };
                     if js.has_drainable_microtask_checkpoint() {
                         self.deferred_tick_work = true;
+                        break;
+                    }
+                    // Parser-inserted scripts queued ahead of a deferred
+                    // async script execute first (see the delivery gate).
+                    if !self.ordered_scripts.is_empty() {
                         break;
                     }
                     let (nid, ready) = self.pending_async_scripts.remove(0);
