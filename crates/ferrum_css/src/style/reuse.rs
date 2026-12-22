@@ -468,12 +468,46 @@ pub struct StyleCache {
     hover: HoverIndex,
     siblings: SiblingIndex,
     nodes: Elements,
+    /// `Document::epoch` of the arena `nodes` was built against. Cached
+    /// entries must never cross into another arena.
+    doc_epoch: u64,
     sizes: crate::container::Sizes,
     dirty_containers: HashSet<NodeId>,
     cpu_busy: Option<fn() -> bool>,
 }
 
 impl StyleCache {
+    /// Rebuilds the rule index for a changed stylesheet set or viewport.
+    /// Cached cascade results can no longer match anything, but entries that
+    /// were built against this same arena keep their state, child lists,
+    /// sibling masks and relation bits: they are invalidated wholesale
+    /// instead of dropped, so the next pass skips the cold repopulation walk.
+    fn reindex(
+        &mut self,
+        doc: &Document,
+        author: &[Rc<Stylesheet>],
+        sheets: &[&Stylesheet],
+        viewport: MediaViewport,
+    ) {
+        self.index = RuleIndex::build(sheets, viewport);
+        self.hover = HoverIndex::build(sheets, viewport);
+        self.siblings = SiblingIndex::build(sheets, viewport);
+        self.sheets = author.to_vec();
+        self.viewport = Some((
+            viewport.width,
+            viewport.height,
+            viewport.dark_mode,
+            viewport.reduced_motion,
+        ));
+        if self.doc_epoch != doc.epoch {
+            // A different arena must never reuse cached entries.
+            self.nodes = Elements::default();
+            self.doc_epoch = doc.epoch;
+        } else if !self.nodes.entries.is_empty() {
+            self.nodes.invalidate_all();
+        }
+    }
+
     /// The embedder can opt out of starting extra threads for a pass.
     /// The probe only runs on the owner of the cache.
     pub fn set_cpu_pressure_probe(&mut self, probe: fn() -> bool) {
@@ -529,19 +563,14 @@ impl StyleCache {
         let sheets: Vec<_> = std::iter::once(ua_stylesheet())
             .chain(author.iter().map(Rc::as_ref))
             .collect();
-        if !self.covers(author, viewport) {
-            let key = (
-                viewport.width,
-                viewport.height,
-                viewport.dark_mode,
-                viewport.reduced_motion,
-            );
-            self.index = RuleIndex::build(&sheets, viewport);
-            self.hover = HoverIndex::build(&sheets, viewport);
-            self.siblings = SiblingIndex::build(&sheets, viewport);
-            self.sheets = author.to_vec();
-            self.viewport = Some(key);
+        if self.doc_epoch != doc.epoch {
+            // A different arena must never reuse cached entries, even when the
+            // stylesheet set happens to be identical.
             self.nodes = Elements::default();
+            self.doc_epoch = doc.epoch;
+        }
+        if !self.covers(author, viewport) {
+            self.reindex(doc, author, &sheets, viewport);
         }
         compute_element_style_with_index(
             doc,
@@ -600,14 +629,14 @@ impl StyleCache {
         let sheets: Vec<_> = std::iter::once(ua_stylesheet())
             .chain(author.iter().map(Rc::as_ref))
             .collect();
-        let key = (viewport.width, viewport.height, viewport.dark_mode, viewport.reduced_motion);
-        if !self.covers(author, viewport) {
-            self.index = RuleIndex::build(&sheets, viewport);
-            self.hover = HoverIndex::build(&sheets, viewport);
-            self.siblings = SiblingIndex::build(&sheets, viewport);
-            self.sheets = author.to_vec();
-            self.viewport = Some(key);
+        if self.doc_epoch != doc.epoch {
+            // A different arena must never reuse cached entries, even when the
+            // stylesheet set happens to be identical.
             self.nodes = Elements::default();
+            self.doc_epoch = doc.epoch;
+        }
+        if !self.covers(author, viewport) {
+            self.reindex(doc, author, &sheets, viewport);
             self.dirty_containers.clear();
         }
         let pass = parallel::Pass {
@@ -616,6 +645,7 @@ impl StyleCache {
         let lanes = parallel::available_lanes(doc, self.cpu_busy);
         if self.index.relational.len() > MAX_RELATIONAL {
             self.nodes = Elements::default();
+            self.doc_epoch = doc.epoch;
             self.dirty_containers.clear();
             return pass.run(doc.root(), None, lanes);
         }
@@ -624,14 +654,17 @@ impl StyleCache {
         if self.nodes.entries.is_empty() {
             self.dirty_containers.clear();
             let styles = pass.run(doc.root(), None, lanes);
-            if !self.nodes.populate(
+            if self.nodes.populate(
                 doc,
                 interaction,
                 &self.index.relational,
                 &self.siblings,
                 &styles,
             ) {
+                self.doc_epoch = doc.epoch;
+            } else {
                 self.nodes = Elements::default();
+                self.doc_epoch = doc.epoch;
             }
             return styles;
         }
@@ -649,6 +682,7 @@ impl StyleCache {
             Some(&mut self.nodes)
         } else {
             self.nodes = Elements::default();
+            self.doc_epoch = doc.epoch;
             None
         };
         pass.run(doc.root(), cache, lanes)
@@ -1191,6 +1225,20 @@ fn positional_inline_style(el: &ElementData) -> bool {
 }
 
 impl Elements {
+    /// The stylesheet set (or viewport) changed: cached cascade results can
+    /// no longer be trusted anywhere, but the entries still describe this
+    /// same arena — state, child lists, sibling masks and relation bits stay
+    /// valid. Drop only the results and keep the bookkeeping.
+    fn invalidate_all(&mut self) {
+        for e in self.entries.values_mut() {
+            e.invalid = true;
+            e.own_changed = true;
+            e.subtree_changed = true;
+            e.style = None;
+        }
+        self.invalid_count = self.entries.len();
+    }
+
     pub(super) fn get(&self, id: NodeId) -> Option<&ComputedStyle> {
         let e = self.entries.get(&id)?;
         if e.invalid { None } else { e.style.as_ref() }
@@ -3086,5 +3134,99 @@ mod tests {
                 timings[DOSES - 1],
             );
         }
+    }
+
+    /// A changed stylesheet set invalidates every cached result but keeps the
+    /// per-element bookkeeping: the next pass skips the cold repopulation,
+    /// the results match a cold cascade, and a following no-op pass reuses.
+    #[test]
+    fn sheet_change_invalidates_results_but_keeps_entries() {
+        let s1 = Rc::new(parse_stylesheet(
+            ".card { color: rgb(10, 10, 10); } .meta { font-size: 12px; }",
+        ));
+        let sheets = [Rc::clone(&s1)];
+        let mut html = String::from("<!doctype html><body><main><div id=list class=list>");
+        for k in 0..4 {
+            html.push_str(&feed_card_html(k));
+        }
+        html.push_str("</div></main></body>");
+        let mut doc = parse_html(&html);
+        let mut cache = StyleCache::default();
+        let state = InteractionState::default();
+        let vp = MediaViewport::default();
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        assert!(cache.nodes.entries.len() > 5);
+        let cards = doc.element_children(doc.get_element_by_id("list").unwrap());
+        // `svg_descendants` is not rewritten by `prepare`: a surviving marker
+        // proves the entry was kept instead of repopulated.
+        cache.nodes.entries.get_mut(&cards[1]).unwrap().svg_descendants = Some(true);
+        // A stale sentinel in the cached style must not survive the change.
+        cache.nodes.entries.get_mut(&cards[0]).unwrap().style.as_mut().unwrap().color =
+            crate::CssColor::rgb(77, 88, 99);
+
+        let s2 = Rc::new(parse_stylesheet(
+            ".card { color: rgb(40, 8, 8); } .meta { letter-spacing: 2px; }",
+        ));
+        let sheets = [Rc::clone(&s2)];
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        assert_eq!(
+            cache.nodes.entries[&cards[1]].svg_descendants,
+            Some(true),
+            "sheet change must keep the entry instead of repopulating"
+        );
+        let expected = compute_styles_from_root(
+            &doc,
+            doc.root(),
+            sheets.iter().map(Rc::as_ref),
+            vp,
+            &state,
+        );
+        assert_eq!(
+            cache.nodes.entries[&cards[0]].style.as_ref().unwrap().color,
+            expected[&cards[0]].color,
+            "sheet change must drop the stale cached color"
+        );
+        // A no-op pass on the new sheet set reuses the fresh results.
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        assert!(!cache.nodes.entries[&cards[2]].invalid);
+    }
+
+    /// Cached entries are keyed by arena-local `NodeId`s: a second document
+    /// must never serve styles computed for the first, even under an
+    /// identical stylesheet set.
+    #[test]
+    fn style_cache_never_reuses_entries_across_documents() {
+        let sheet = Rc::new(parse_stylesheet(".card { color: rgb(10, 10, 10); }"));
+        let sheets = [Rc::clone(&sheet)];
+        let mut cache = StyleCache::default();
+        let state = InteractionState::default();
+        let vp = MediaViewport::default();
+        let doc1 = parse_html("<body><div class=card id=c>one</div></body>");
+        let first = cache.compute(&doc1, &sheets, vp, &state);
+        let c1 = doc1.get_element_by_id("c").unwrap();
+        assert_eq!(first[&c1].color, crate::CssColor::rgb(10, 10, 10));
+
+        let doc2 = parse_html("<body><div class=card id=c>two</div></body>");
+        let second = cache.compute(&doc2, &sheets, vp, &state);
+        let c2 = doc2.get_element_by_id("c").unwrap();
+        assert_eq!(second[&c2].color, first[&c1].color);
+        let expected =
+            compute_styles_from_root(&doc2, doc2.root(), sheets.iter().map(Rc::as_ref), vp, &state);
+        assert_eq!(second.len(), expected.len());
+        for (id, st) in &second {
+            assert_eq!(st, &expected[id], "cross-document staleness on {id:?}");
+        }
+        let s2 = Rc::new(parse_stylesheet(".card { color: rgb(90, 3, 3); }"));
+        let sheets2 = [Rc::clone(&s2)];
+        let third = cache.compute(&doc2, &sheets2, vp, &state);
+        let expected = compute_styles_from_root(
+            &doc2,
+            doc2.root(),
+            sheets2.iter().map(Rc::as_ref),
+            vp,
+            &state,
+        );
+        assert_eq!(third[&c2].color, expected[&c2].color);
+        assert_eq!(third[&c2].color, crate::CssColor::rgb(90, 3, 3));
     }
 }
