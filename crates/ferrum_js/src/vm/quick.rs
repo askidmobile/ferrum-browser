@@ -520,10 +520,14 @@ impl Program {
         let mut tdz = 0u64;
         let mut references: Vec<super::assignment::NameRef> = Vec::new();
         let mut tracked: Vec<Tracked> = Vec::new();
+        // Per-iterator handler depth at `Op::IterOpen` time: an iterator's
+        // close is protected by the handlers that wrapped its loop.
+        let mut iter_handlers: Vec<usize> = Vec::new();
         while let Some(op) = self.ops.get(pc) {
             pc += 1;
             let step = self.step_op(
-                rt, closure, this, frame, &mut references, iterators, &mut tracked, &mut tdz, op,
+                rt, closure, this, frame, &mut references, iterators, &mut iter_handlers,
+                &mut tracked, &mut tdz, op,
             );
             match step {
                 Ok(Step::Value(v)) => frame.push(v),
@@ -531,41 +535,44 @@ impl Program {
                 Ok(Step::Jump(target)) => pc = target,
                 Ok(Step::Return(v)) => {
                     // IteratorClose for iterators exited by the return runs
-                    // before the return completes; a throwing `return()`
-                    // replaces the return and must reach the enclosing
-                    // catch handlers, like the interpreter's `it.finish`.
+                    // before the return completes. Handlers entered inside a
+                    // loop body end with that body, so they retire before the
+                    // loop's iterator closes; a throwing `return()` then
+                    // reaches the handlers that actually wrap the loop, like
+                    // the interpreter's `it.finish`.
                     let value = v;
                     let mut cancelled = false;
-                    while !tracked.is_empty() {
-                        let floor = tracked.iter().map(|t| t.iters).min().unwrap();
-                        while iterators.len() > floor {
-                            let mut iter = iterators.pop().unwrap();
-                            match iter.finish(rt, Ok(())) {
-                                Ok(_) => {}
-                                Err(close_err) => {
-                                    match self.unwind(
-                                        rt,
-                                        close_err.clone(),
-                                        pc - 1,
-                                        frame,
-                                        &mut references,
-                                        iterators,
-                                        &mut tracked,
-                                        &mut tdz,
-                                    )? {
-                                        Some(target) => {
-                                            pc = target;
-                                            cancelled = true;
-                                        }
-                                        None => return Err(close_err),
+                    while let Some(&opened_at) = iter_handlers.last() {
+                        if tracked.len() > opened_at {
+                            tracked.truncate(opened_at);
+                        }
+                        let mut iter = iterators.pop().unwrap();
+                        iter_handlers.pop();
+                        match iter.finish(rt, Ok(())) {
+                            Ok(_) => {}
+                            Err(close_err) => {
+                                match self.unwind(
+                                    rt,
+                                    close_err.clone(),
+                                    pc - 1,
+                                    frame,
+                                    &mut references,
+                                    iterators,
+                                    &mut iter_handlers,
+                                    &mut tracked,
+                                    &mut tdz,
+                                )? {
+                                    Some(target) => {
+                                        pc = target;
+                                        cancelled = true;
                                     }
+                                    None => return Err(close_err),
                                 }
                             }
-                            if cancelled {
-                                break;
-                            }
                         }
-                        break;
+                        if cancelled {
+                            break;
+                        }
                     }
                     if cancelled {
                         continue;
@@ -584,6 +591,7 @@ impl Program {
                         frame,
                         &mut references,
                         iterators,
+                        &mut iter_handlers,
                         &mut tracked,
                         &mut tdz,
                     )? {
@@ -917,6 +925,7 @@ impl Program {
         frame: &mut Vec<JsVal>,
         references: &mut Vec<super::assignment::NameRef>,
         iterators: &mut Vec<iteration::Record>,
+        iter_handlers: &mut Vec<usize>,
         tracked: &mut Vec<Tracked>,
         tdz: &mut u64,
         op: &Op,
@@ -1044,6 +1053,7 @@ impl Program {
             Op::IterOpen => {
                 let value = frame.pop().unwrap();
                 iterators.push(iteration::Record::get(rt, &value)?);
+                iter_handlers.push(tracked.len());
                 Step::Continue
             }
             Op::IterNext(end) => {
@@ -1051,6 +1061,7 @@ impl Program {
                     Some(item) => item,
                     None => {
                         iterators.pop();
+                        iter_handlers.pop();
                         return Ok(Step::Jump(*end));
                     }
                 };
@@ -1058,6 +1069,7 @@ impl Program {
             }
             Op::IterClose => {
                 iterators.pop().unwrap().finish(rt, Ok(()))?;
+                iter_handlers.pop();
                 Step::Continue
             }
             Op::TryPush(handler) => {
@@ -1217,6 +1229,7 @@ impl Program {
         frame: &mut Vec<JsVal>,
         references: &mut Vec<super::assignment::NameRef>,
         iterators: &mut Vec<iteration::Record>,
+        iter_handlers: &mut Vec<usize>,
         tracked: &mut Vec<Tracked>,
         tdz: &mut u64,
     ) -> Result<Option<usize>, JsVal> {
@@ -1236,6 +1249,7 @@ impl Program {
         let mut outcome: Result<JsVal, JsVal> = Err(err);
         while iterators.len() > entry.iters {
             let mut iter = iterators.pop().unwrap();
+            iter_handlers.pop();
             outcome = iter.finish(rt, outcome);
         }
         tracked.truncate(pos);

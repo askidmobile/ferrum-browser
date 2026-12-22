@@ -677,12 +677,11 @@ impl<'a> Builder<'a> {
         }
         if cat.is_some() {
             if let Some(h) = fin {
-                // The finally handler stays tracked while the catch body
-                // runs, so an error there still enters the rethrow path.
+                // The finally handler keeps covering the catch body through
+                // its table range; both tracked entries were already popped
+                // on the body's normal path above, so no runtime pop happens
+                // here. After the catch, normal flow skips the rethrow copy.
                 self.handlers[h].end = self.ops.len();
-                self.push(Op::TryPop)?;
-                self.handler_depth -= 1;
-                // After the catch, normal flow skips the rethrow copy.
                 after_catch = Some(self.ops.len());
                 self.push(Op::Jump(0))?;
             }

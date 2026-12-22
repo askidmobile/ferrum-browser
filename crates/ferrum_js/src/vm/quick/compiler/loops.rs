@@ -45,16 +45,18 @@ impl<'a> Builder<'a> {
         if self.finally_depth > self.loops[index].finally_depth {
             return Err(Reject::Statement);
         }
+        // Handler pops come first: a crossed try/catch scope ends before the
+        // crossed loops close their iterators, so a throwing `return()` of a
+        // crossed iterator escapes them, as in the interpreter.
+        for _ in self.loops[index].handler_depth..self.handler_depth {
+            self.push(Op::TryPop)?;
+        }
         // A continue preserves the target's iterator. Every loop crossed
         // on the way out must still perform IteratorClose inside out.
         for i in (index + usize::from(resume)..self.loops.len()).rev() {
             if self.loops[i].iterator {
                 self.push(Op::IterClose)?;
             }
-        }
-        // Handlers of crossed try/catch blocks stay off the exception path.
-        for _ in self.loops[index].handler_depth..self.handler_depth {
-            self.push(Op::TryPop)?;
         }
         let target = &mut self.loops[index];
         if resume {

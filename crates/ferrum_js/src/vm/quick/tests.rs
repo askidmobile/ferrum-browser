@@ -120,6 +120,28 @@ fn try_catch_finally_and_computed_callees_match_the_interpreter() {
             "[subject(3)]",
             "33",
         ),
+        // try/catch/finally: the catch binding slot and the handler depth
+        // stay balanced on both completion paths.
+        (
+            "function subject(){try{throw 1}catch(e){}finally{}}",
+            "[subject()]",
+            "",
+        ),
+        // A return inside a for-of nested between two catches: the inner
+        // catch is out of scope when the iterator closes, so the outer one
+        // sees the cleanup error.
+        (
+            "function subject(it){try{for(const x of it){try{return x}catch(e){return 'wrong'}}}catch(e){return 'outer'+e}}",
+            "var it={[Symbol.iterator](){let n=0;return {next(){n+=1;return {value:n,done:n>2}},return(){throw 'clean'}}}};             [subject(it)]",
+            "outerclean",
+        ),
+        // A break crossing a try inside the loop: the iterator close runs
+        // outside that catch, so the cleanup error escapes the function.
+        (
+            "function subject(it){for(const x of it){try{break}catch(e){return 'wrong'}}return 'ok'}",
+            "var it={[Symbol.iterator](){let n=0;return {next(){n+=1;return {value:n,done:n>2}},return(){throw 'clean'}}}};             try{subject(it)}catch(e){'thrown:'+e}",
+            "thrown:clean",
+        ),
     ] {
         let reference = execute(definition, call, false);
         assert_eq!(reference.0, expected, "{definition}");
