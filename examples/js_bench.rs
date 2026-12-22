@@ -1,9 +1,36 @@
 //! Repeatable, allocation-sensitive JS workloads on an isolated document.
 //! Run with cargo run --locked --release --example js_bench.
 use ferrum_html::parse_html;
-use ferrum_js::{JsRuntime, JsVal, parser::parse_script};
+use ferrum_js::{
+    JsRuntime, JsVal, parser::parse_script,
+    value::{ObjectKind, PromiseState},
+};
 use ferrum_net::{HttpClient, Url};
 use std::{hint::black_box, time::Instant};
+
+// Async workloads return a pending promise. Both runners must observe the
+// completed result inside the timed window: this runner drains microtasks
+// and reads the fulfilled value; js_compare awaits each eval.
+fn settle(rt: &mut JsRuntime, label: &str, result: JsVal) -> JsVal {
+    let JsVal::Object(pid) = result else {
+        return result;
+    };
+    if !matches!(
+        rt.heap.get(pid.0).map(|cell| &cell.kind),
+        Some(ObjectKind::Promise(_))
+    ) {
+        return result;
+    }
+    rt.drain_microtasks();
+    match &rt.heap[pid.0].kind {
+        ObjectKind::Promise(data) => match &data.state {
+            PromiseState::Fulfilled(v) => v.clone(),
+            PromiseState::Rejected(v) => panic!("{label}: rejected with {v:?}"),
+            PromiseState::Pending => panic!("{label}: promise did not settle"),
+        },
+        _ => unreachable!(),
+    }
+}
 
 fn measure(label: &str, setup: &str, source: &str, expected: f64) {
     if std::env::args().any(|a| a == "--workloads") {
@@ -11,6 +38,7 @@ fn measure(label: &str, setup: &str, source: &str, expected: f64) {
         println!("[{label:?},{setup:?},{source:?},{expected}]");
         return;
     }
+    let heap_mode = std::env::args().any(|a| a == "--heap-stats");
     let batch = std::env::var("FERRUM_BENCH_BATCH")
         .ok()
         .and_then(|n| n.parse::<usize>().ok())
@@ -23,12 +51,41 @@ fn measure(label: &str, setup: &str, source: &str, expected: f64) {
     );
     rt.eval_script(setup).unwrap();
     let program = parse_script(source).unwrap();
+    if heap_mode {
+        // Allocation profile without core hooks: arena growth across
+        // back-to-back evals. This is a LOWER BOUND on allocations, not an
+        // exact count: slots recycled via the freelist and implicit
+        // collecting drains between jobs do not grow `heap.len()`. The
+        // sweep afterwards truncates the arena to the last live slot,
+        // which bounds the post-GC footprint from above. Property/array
+        // payload memory is outside the arena and is not counted here.
+        rt.collect_garbage();
+        let before = rt.heap.len();
+        let evals = 4;
+        for _ in 0..evals {
+            let result = rt.eval_parsed(&program, 30_000_000).unwrap();
+            let result = settle(&mut rt, label, result);
+            assert!(
+                matches!(result, JsVal::Number(n) if n == expected),
+                "{label} {result:?}"
+            );
+        }
+        let per_eval = (rt.heap.len() - before) / evals;
+        rt.collect_garbage();
+        println!(
+            "{label:18} arena_growth/eval={per_eval:6} slots_after_gc={:6} arena_bytes_after_gc={}",
+            rt.heap.len(),
+            rt.heap.len() * std::mem::size_of::<ferrum_js::value::JsObject>(),
+        );
+        return;
+    }
     let mut ms = Vec::new();
     for run in 0..11 {
         rt.collect_garbage();
         let start = Instant::now();
         for _ in 0..batch {
             let result = rt.eval_parsed(black_box(&program), 30_000_000).unwrap();
+            let result = settle(&mut rt, label, result);
             assert!(
                 matches!(result,JsVal::Number(n) if n==expected),
                 "{label} {result:?}"
@@ -47,6 +104,20 @@ fn measure(label: &str, setup: &str, source: &str, expected: f64) {
     );
 }
 fn main() {
+    if std::env::args().any(|a| a == "--heap-stats") {
+        // Object counts and arena bytes per workload; the value/property
+        // sizes below set the budgets for the v2 value and shapes work.
+        use ferrum_js::value::{JsObject, JsString, PropSlot, Slots};
+        println!(
+            "sizes: JsVal={} JsString={} JsObject={} PropSlot={} prop_entry={} slots={}",
+            std::mem::size_of::<JsVal>(),
+            std::mem::size_of::<JsString>(),
+            std::mem::size_of::<JsObject>(),
+            std::mem::size_of::<PropSlot>(),
+            std::mem::size_of::<(JsString, PropSlot)>(),
+            std::mem::size_of::<Slots<PropSlot>>(),
+        );
+    }
     // Simulate a timer draining a batch of dependent reads and updates.
     // The consumer must observe each new version, even on the second pass.
     measure(
@@ -147,5 +218,349 @@ fn main() {
         "var a=[];for(var i=0;i<128;i++)a.push(0);",
         "var n=0;for(var i=0;i<65536;i++){a[i&127]=i;n+=a[i&127];}n",
         2147450880.,
+    );
+
+    // --- objects: property access, shapes, methods, accessors, prototypes ---
+    measure(
+        "obj field mono",
+        concat!(
+            "function make(i){return {x:i,y:i+1,tag:'t'}};",
+            "var objs=[];for(var i=0;i<256;i++)objs.push(make(i));"
+        ),
+        "var s=0;for(var j=0;j<32768;j++)s+=objs[j&255].x;s",
+        4177920.,
+    );
+    measure(
+        "obj field poly2",
+        concat!(
+            "function makeA(i){return {x:i,pad:i+1}};",
+            "function makeB(i){return {p1:i+2,p2:i+3,x:i}};",
+            "var items=[];for(var i=0;i<512;i++)items.push(i&1?makeB(i):makeA(i));"
+        ),
+        "var s=0;for(var j=0;j<32768;j++)s+=items[j&511].x;s",
+        8372224.,
+    );
+    measure(
+        "obj field poly5",
+        concat!(
+            "function k0(i){return {x:i}};",
+            "function k1(i){return {a:i,x:i}};",
+            "function k2(i){return {b:i,c:i,x:i}};",
+            "function k3(i){return {x:i,d:i,e:i}};",
+            "function k4(i){return {f:i,g:i,x:i,h:i}};",
+            "var items=[];",
+            "for(var i=0;i<512;i++){var m=i%5;",
+            "items.push(m===0?k0(i):m===1?k1(i):m===2?k2(i):m===3?k3(i):k4(i))}"
+        ),
+        "var s=0;for(var j=0;j<32768;j++)s+=items[j&511].x;s",
+        8372224.,
+    );
+    measure(
+        "obj add fields",
+        "",
+        "var s=0;for(var j=0;j<16384;j++){var o={a:j,b:j+1};o.c=j+2;o.d=j+3;s+=o.d}s",
+        134258688.,
+    );
+    measure(
+        "method mono",
+        concat!(
+            "function P(v){this.v=v}",
+            "P.prototype.step=function(d){return this.v+d};",
+            "var objs=[];for(var i=0;i<256;i++)objs.push(new P(i));"
+        ),
+        "var s=0;for(var j=0;j<16384;j++)s+=objs[j&255].step(2);s",
+        2121728.,
+    );
+    measure(
+        "method mega",
+        concat!(
+            "function K0(v){this.v=v}K0.prototype.step=function(d){return this.v+d+0};",
+            "function K1(v){this.v=v}K1.prototype.step=function(d){return this.v+d+1};",
+            "function K2(v){this.v=v}K2.prototype.step=function(d){return this.v+d+2};",
+            "function K3(v){this.v=v}K3.prototype.step=function(d){return this.v+d+3};",
+            "function K4(v){this.v=v}K4.prototype.step=function(d){return this.v+d+4};",
+            "function K5(v){this.v=v}K5.prototype.step=function(d){return this.v+d+5};",
+            "function K6(v){this.v=v}K6.prototype.step=function(d){return this.v+d+6};",
+            "function K7(v){this.v=v}K7.prototype.step=function(d){return this.v+d+7};",
+            "var kinds=[K0,K1,K2,K3,K4,K5,K6,K7],items=[];",
+            "for(var i=0;i<512;i++){var C=kinds[i&7];items.push(new C(i))}"
+        ),
+        "var s=0;for(var j=0;j<16384;j++)s+=items[j&511].step(2);s",
+        4276224.,
+    );
+    measure(
+        "obj getters",
+        concat!(
+            "function G(v){this._v=v}",
+            "Object.defineProperty(G.prototype,'v',{get:function(){return this._v+1},",
+            "set:function(x){this._v=x-1}});"
+        ),
+        concat!(
+            "var s=0;for(var j=0;j<16384;j++){var o=new G(j);s+=o.v;",
+            "o.v=j+1;s+=o.v}s"
+        ),
+        268451840.,
+    );
+    measure(
+        "proto super",
+        concat!(
+            "class B{gain(){return 2}}",
+            "class D extends B{constructor(v){super();this.v=v}",
+            "gain(){return super.gain()+this.v}}",
+            "var items=[];for(var i=0;i<256;i++)items.push(new D(i));"
+        ),
+        "var s=0;for(var j=0;j<16384;j++)s+=items[j&255].gain();s",
+        2121728.,
+    );
+
+    // --- functions and calls ---
+    measure(
+        "call short fn",
+        "function add1(x){return x+1}",
+        "var s=0;for(var j=0;j<65536;j++)s+=add1(j&255);s",
+        8421376.,
+    );
+    measure(
+        "closures",
+        "function counter(base){var n=base;return function(){n+=1;return n}}",
+        "var s=0;for(var j=0;j<16384;j++){var c=counter(j);s+=c()+c()}s",
+        268468224.,
+    );
+    measure(
+        "recursion",
+        "function fib(n){return n<2?n:fib(n-1)+fib(n-2)}",
+        "fib(21)+fib(20)",
+        17711.,
+    );
+    measure(
+        "try catch hot",
+        "",
+        "var s=0;for(var j=0;j<65536;j++){try{s+=j&255}catch(e){s-=1}}s",
+        8355840.,
+    );
+    measure(
+        "throw catch",
+        "",
+        "var s=0;for(var j=0;j<8192;j++){try{if(j&1)throw j;s+=2}catch(e){s+=e}}s",
+        16785408.,
+    );
+
+    // --- strings ---
+    measure(
+        "str concat",
+        "",
+        "var s=0;for(var j=0;j<16384;j++){var t='a'+(j&1023)+'b'+(j&7);s+=t.length}s",
+        96928.,
+    );
+    measure(
+        "str charcode wide",
+        // Greek letters via escapes keep the emitted workload literal ASCII.
+        "var w='\\u03b1\\u03b2\\u03b3\\u03b4\\u03b5\\u03b6\\u03b7\\u03b8\\u03b9\\u03ba\\u03bb\\u03bc\\u03bd\\u03be\\u03bf\\u03c0';",
+        "var s=0;for(var j=0;j<524288;j++)s+=w.charCodeAt(j&15);s",
+        499384320.,
+    );
+    measure(
+        "str indexof",
+        "var text='abracadabra-sim-salam-'.repeat(32);",
+        concat!(
+            "var s=0;for(var j=0;j<4096;j++){var f=(j&255)*2;",
+            "s+=text.indexOf('salam',f)+text.indexOf('zork',f)}s"
+        ),
+        1081536.,
+    );
+    measure(
+        "str split join",
+        "var csv='id,kind,flags,meta,value';",
+        "var s=0;for(var j=0;j<8192;j++){var p=csv.split(',');s+=p.length+p.join('|').length}s",
+        237568.,
+    );
+    measure(
+        "num to str",
+        "",
+        concat!(
+            "var s=0;for(var j=0;j<16384;j++){var t=(j&4095).toString(16);",
+            "var u=''+(j&1023);s+=t.length+u.length}s"
+        ),
+        95840.,
+    );
+    measure(
+        "str to num",
+        "var nums=[];for(var i=0;i<256;i++)nums.push(''+(i*37));",
+        "var s=0;for(var j=0;j<16384;j++)s+=+nums[j&255];s",
+        77291520.,
+    );
+
+    // --- built-ins ---
+    measure(
+        "regexp exec",
+        concat!(
+            "var rex=/([a-z]+)(\\d+)/;",
+            "var inputs=[];for(var i=0;i<64;i++)inputs.push('item'+(i*13)+'tag');"
+        ),
+        concat!(
+            "var s=0;for(var j=0;j<4096;j++){var m=rex.exec(inputs[j&63]);",
+            "s+=m.index+m[1].length+m[2].length*3}s"
+        ),
+        51520.,
+    );
+    measure(
+        "json small objs",
+        r#"var ptpl='{"id":7,"name":"row","tags":["a","b"],"score":12}';"#,
+        concat!(
+            "var s=0;for(var j=0;j<2048;j++){var o=JSON.parse(ptpl);s+=o.id+o.tags.length;",
+            "var t=JSON.stringify(o);s+=t.length}s"
+        ),
+        118784.,
+    );
+    measure(
+        "map insert get",
+        "",
+        "var s=0;var m=new Map();for(var i=0;i<4096;i++)m.set(i,i*3);for(var i=0;i<4096;i++)s+=m.get(i);s",
+        25159680.,
+    );
+    measure(
+        "set add has",
+        "",
+        concat!(
+            "var s=0;var st=new Set();for(var i=0;i<4096;i++)st.add(i);",
+            "for(var i=0;i<4096;i++){if(st.has(i))s+=i}",
+            "for(var i=4096;i<8192;i++){if(!st.has(i))s+=1}s"
+        ),
+        8390656.,
+    );
+    measure(
+        "array filter",
+        "var arr=[];for(var i=0;i<8192;i++)arr.push(i&1023);",
+        concat!(
+            "var s=0;for(var r=0;r<4;r++){var f=arr.filter(function(x){return (x&7)===3});",
+            "for(var i=0;i<f.length;i++)s+=f[i]}s"
+        ),
+        2093056.,
+    );
+    measure(
+        "obj array sumfield",
+        "var rows=[];for(var i=0;i<2048;i++)rows.push({v:i&511,w:(i*3&7)+1});",
+        "var s=0;for(var r=0;r<16;r++)s+=rows.reduce(function(a,o){return a+o.v*o.w},0);s",
+        37748736.,
+    );
+    measure(
+        "date utc",
+        "",
+        concat!(
+            "var s=0;for(var j=0;j<4096;j++){",
+            "var d=new Date(1704067200000+j*3600000);",
+            "s+=d.getUTCDate()*100+d.getUTCHours()}s"
+        ),
+        6219040.,
+    );
+
+    // --- typed arrays ---
+    measure(
+        "i32 sum",
+        "var i32=new Int32Array(1048576);for(var i=0;i<1048576;i++)i32[i]=i&65535;",
+        "var s=0;for(var r=0;r<8;r++)for(var i=0;i<1048576;i++)s+=i32[i];s",
+        274873712640.,
+    );
+    measure(
+        "f64 sum",
+        "var f64=new Float64Array(1048576);for(var i=0;i<1048576;i++)f64[i]=(i&1023)*0.5;",
+        "var s=0;for(var r=0;r<8;r++)for(var i=0;i<1048576;i++)s+=f64[i];s",
+        2145386496.,
+    );
+    measure(
+        "ta mul",
+        concat!(
+            "var N=262144;var ta=new Int32Array(N),tb=new Int32Array(N),tout=new Int32Array(N);",
+            "for(var i=0;i<N;i++){ta[i]=i&1023;tb[i]=1023-(i&1023)}"
+        ),
+        concat!(
+            "var s=0;for(var r=0;r<4;r++)for(var i=0;i<N;i++)tout[i]=ta[i]*tb[i];",
+            "for(var i=0;i<N;i++)s+=tout[i];s"
+        ),
+        45678854144.,
+    );
+    measure(
+        "ta threshold",
+        concat!(
+            "var N=16384;var ta=new Float64Array(N),tout=new Float64Array(N);",
+            "for(var i=0;i<N;i++)ta[i]=((i*13)&4095)/8;"
+        ),
+        concat!(
+            "var s=0;for(var i=0;i<N;i++){",
+            "if(ta[i]>256){tout[i]=ta[i];s+=1}else tout[i]=0}s"
+        ),
+        8188.,
+    );
+
+    // --- hot-loop syntax ---
+    measure(
+        "forof array",
+        "var data=[];for(var i=0;i<4096;i++)data.push(i&1023);",
+        "var s=0;for(var r=0;r<8;r++)for(const x of data)s+=x;s",
+        16760832.,
+    );
+    measure(
+        "forof map",
+        "",
+        concat!(
+            "var s=0;var m=new Map();for(var i=0;i<2048;i++)m.set(i,i*2);",
+            "for(var r=0;r<8;r++)for(const [k,v] of m)s+=v-k;s"
+        ),
+        16769024.,
+    );
+    measure(
+        "destructure",
+        concat!(
+            "var pts=[],prs=[];",
+            "for(var i=0;i<256;i++){pts.push({x:i,y:i+2});prs.push([i,i+1])}"
+        ),
+        concat!(
+            "var s=0;for(var j=0;j<16384;j++){var {x,y}=pts[j&255];",
+            "var [a,b]=prs[j&255];s+=x+y+a+b}s"
+        ),
+        8404992.,
+    );
+    measure(
+        "spread",
+        concat!(
+            "function f3(a,b,c){return a+b*2+c*3}",
+            "var triples=[];for(var i=0;i<256;i++)triples.push([i,i+1,i+2]);"
+        ),
+        "var s=0;for(var j=0;j<16384;j++)s+=f3(...triples[j&255]);s",
+        12664832.,
+    );
+
+    // --- microtasks ---
+    // The chain awaits every step and resolves to the completed checksum,
+    // so both runners pay the continuations inside their timers.
+    measure(
+        "promise await",
+        concat!(
+            "async function step(i){await i;return i+1}",
+            "async function chain(n){var s=0;for(var i=0;i<n;i++){s+=await step(i)}return s}"
+        ),
+        "chain(4096)",
+        8390656.,
+    );
+
+    // --- mixed page-like workload ---
+    measure(
+        "page workload",
+        concat!(
+            "var cities=['paris','lima','oslo','kyiv','dubai','tokio','perth','cairo'];",
+            "var users=[];for(var i=0;i<64;i++)users.push('u'+i);"
+        ),
+        concat!(
+            "var records=[];",
+            "for(var j=0;j<3000;j++){records.push({id:j,user:users[j&63],",
+            "city:cities[j&7],score:(j*7)%100,active:j%3!==0})}",
+            "var groups=new Map();",
+            "for(var j=0;j<3000;j++){var rec=records[j];var g=groups.get(rec.city);",
+            "if(g){g[0]+=1;g[1]+=rec.score}else groups.set(rec.city,[1,rec.score])}",
+            "var s=records.length;",
+            "groups.forEach(function(g,city){",
+            "var line=city+':'+g[0]+'/'+g[1];s+=line.length});s"
+        ),
+        3117.,
     );
 }
