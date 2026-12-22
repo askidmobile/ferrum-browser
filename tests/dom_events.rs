@@ -172,3 +172,29 @@ fn legacy_event_initialization_and_prevent_default_handling() {
         "InvalidStateErrora:false"
     );
 }
+
+#[test]
+fn inline_attribute_handler_cache_survives_gc_and_attribute_changes() {
+    let mut rt = page();
+    // The compiled handler is cached per node/attribute generation; repeated
+    // dispatches reuse it, an attribute rewrite recompiles, and removal
+    // stops the handler. Garbage collection in between must keep the cached
+    // function and its scope chain alive.
+    eval(
+        &mut rt,
+        "b.setAttribute('onclick', \"log+='a'+(this===b)+typeof document;\")",
+    );
+    assert_eq!(
+        eval(&mut rt, "b.dispatchEvent(new Event('click')),log"),
+        "atrueobject"
+    );
+    rt.collect_garbage();
+    assert_eq!(
+        eval(&mut rt, "b.dispatchEvent(new Event('click')),log"),
+        "atrueobjectatrueobject"
+    );
+    eval(&mut rt, "b.setAttribute('onclick', \"log+='b';\")");
+    assert_eq!(eval(&mut rt, "b.dispatchEvent(new Event('click')),log"), "atrueobjectatrueobjectb");
+    eval(&mut rt, "b.removeAttribute('onclick');b.dispatchEvent(new Event('click'))");
+    assert_eq!(eval(&mut rt, "log"), "atrueobjectatrueobjectb");
+}
