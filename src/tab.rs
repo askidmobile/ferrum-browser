@@ -5320,20 +5320,25 @@ impl Tab {
             return action;
         }
         // Deferred ready async scripts run once the checkpoint that
-        // deferred them settles (one bounded slice each, as usual).
-        if !self.pending_async_scripts.is_empty()
-            && self
-                .js
-                .as_ref()
-                .is_none_or(|js| !js.has_drainable_microtask_checkpoint())
+        // deferred them settles; each entry rechecks, because an earlier
+        // script's bounded slice can leave new jobs pending.
+        while !self.pending_async_scripts.is_empty()
             && !ferrum_js::Interrupt::requested()
         {
-            let pending = std::mem::take(&mut self.pending_async_scripts);
-            if let Some(js) = &mut self.js {
-                for (nid, ready) in pending {
-                    Self::run_external_script(js, nid, ready);
-                }
+            if self
+                .js
+                .as_ref()
+                .is_some_and(JsRuntime::has_drainable_microtask_checkpoint)
+            {
+                self.deferred_tick_work = true;
+                break;
             }
+            let Some(js) = &mut self.js else {
+                self.pending_async_scripts.clear();
+                break;
+            };
+            let (nid, ready) = self.pending_async_scripts.remove(0);
+            Self::run_external_script(js, nid, ready);
         }
         if self.font_set.take_coalesced_flush(std::time::Instant::now()) {
             self.layout_deferrable = false;
@@ -8392,6 +8397,10 @@ impl Tab {
 
         if ferrum_js::Interrupt::requested() {
             return;
+        }
+        if !self.pending_async_scripts.is_empty() {
+            // Keep the tick cadence while a deferred async script waits.
+            self.deferred_tick_work = true;
         }
         if self.ordered_scripts.is_empty() {
             // Lifecycle transitions must observe the final script's settled
