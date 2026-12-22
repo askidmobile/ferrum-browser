@@ -8518,8 +8518,21 @@ impl Tab {
         if ferrum_js::Interrupt::requested() {
             return;
         }
-        if !self.pending_async_scripts.is_empty() {
-            // Keep the tick cadence while a deferred async script waits.
+        if !self.pending_async_scripts.is_empty()
+            && (self.ordered_scripts.is_empty()
+                || self
+                    .pending_async_scripts
+                    .iter()
+                    .any(|entry| !entry.parser_inserted))
+        {
+            // Keep the tick cadence while a deferred async script waits on
+            // runnable work: checkpoint-deferred dynamic entries settle
+            // through tick slices, and parser entries need one more pass
+            // once the ordered queue drains. Entries parked behind a
+            // non-empty ordered queue wait on a network resource (a
+            // blocking style sheet or an undelivered blocking script)
+            // whose completion message wakes the next pass — ticking
+            // against a stalled fetch would busy-loop the renderer.
             self.deferred_tick_work = true;
         }
         if self.ordered_scripts.is_empty() {
