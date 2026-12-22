@@ -5321,7 +5321,9 @@ impl Tab {
         }
         // Deferred ready async scripts run once the checkpoint that
         // deferred them settles; each entry rechecks, because an earlier
-        // script's bounded slice can leave new jobs pending.
+        // script's bounded slice can leave new jobs pending, and the
+        // script deadline bounds the replay like the ordered queue.
+        let mut replayed = false;
         while !self.pending_async_scripts.is_empty()
             && !ferrum_js::Interrupt::requested()
         {
@@ -5333,12 +5335,17 @@ impl Tab {
                 self.deferred_tick_work = true;
                 break;
             }
+            if replayed && script_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                self.deferred_tick_work = true;
+                break;
+            }
             let Some(js) = &mut self.js else {
                 self.pending_async_scripts.clear();
                 break;
             };
             let (nid, ready) = self.pending_async_scripts.remove(0);
             Self::run_external_script(js, nid, ready);
+            replayed = true;
         }
         if self.font_set.take_coalesced_flush(std::time::Instant::now()) {
             self.layout_deferrable = false;
