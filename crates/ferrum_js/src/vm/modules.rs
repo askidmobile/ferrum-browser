@@ -253,9 +253,13 @@ fn send_module_fetch(
         return;
     };
     let mime = r.content_type().unwrap_or("");
+    // Skip pre-parse for sources the document thread would reject anyway
+    // (`MAX_SOURCE_BYTES`, checked there against the aggregate budget):
+    // parsing them would only occupy the shared parser pool.
     let js_preparse = background.is_some()
         && (200..300).contains(&r.status)
         && kind == ModuleType::JavaScript
+        && r.body.len() < MAX_SOURCE_BYTES
         && r.body.len() >= 4096
         && javascript_mime(mime)
         && !mime
