@@ -1085,7 +1085,16 @@ fn phase(rt: &mut JsRuntime, id: ObjId, name: &str, ev: ObjId, capture: bool, at
                 .unwrap_or(0),
         )
     };
+    let mut ran_listener = false;
     for listener in callbacks.into_iter().filter(|l| l.capture == capture) {
+        // A bounded loading checkpoint can yield with the previous
+        // listener's Promise jobs pending; hand them one bounded slice
+        // before the next listener's eligibility checks and listener
+        // state changes, as the previous uncapped checkpoint did.
+        // Self-replenishing chains stay with the host scheduler.
+        if ran_listener && rt.has_drainable_microtask_checkpoint() {
+            rt.drain_microtasks();
+        }
         if handler.is_some_and(|s| s < listener.order) {
             property(rt, id, name, ev);
             handler = None;
@@ -1104,6 +1113,7 @@ fn phase(rt: &mut JsRuntime, id: ObjId, name: &str, ev: ObjId, capture: bool, at
             rt.events.passive.insert(ev);
         }
         call(rt, listener.callback, id, ev, false);
+        ran_listener = true;
         rt.events.passive.remove(&ev);
         if own(rt, ev, "_imm_stopped").to_bool() {
             break;
