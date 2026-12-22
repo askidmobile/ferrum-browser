@@ -195,7 +195,11 @@ impl V2Value for TagPayload {
             let (x, y) = (a as u32 as i32, b as u32 as i32);
             let p = x as i64 * y as i64;
             if p >= i32::MIN as i64 && p <= i32::MAX as i64 {
-                return Self::smi(p as i32);
+                // A zero product keeps the f64 sign: 0 * -1 is -0 in JS.
+                if p != 0 {
+                    return Self::smi(p as i32);
+                }
+                return Self::from_f64(x as f64 * y as f64, ctx);
             }
             return Self::from_f64(p as f64, ctx);
         }
@@ -348,6 +352,12 @@ mod tests {
             TagPayload::smi(2).lt(TagPayload::smi(3), &pool).as_bool(),
             Some(true)
         );
+
+        // JS signed zero: 0 * -1 is -0, matching the f64 baseline.
+        let z = TagPayload::smi(0).mul(TagPayload::smi(-1), &mut pool);
+        assert_eq!(z.as_f64(&pool).unwrap().to_bits(), 0x8000_0000_0000_0000);
+        let z = TagPayload::smi(-1).mul(TagPayload::smi(0), &mut pool);
+        assert_eq!(z.as_f64(&pool).unwrap().to_bits(), 0x8000_0000_0000_0000);
     }
 
     #[test]

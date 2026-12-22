@@ -138,7 +138,11 @@ impl V2Value for NanBox {
             let (x, y) = (a as u32 as i32, b as u32 as i32);
             let p = x as i64 * y as i64;
             if p >= i32::MIN as i64 && p <= i32::MAX as i64 {
-                return Self::smi(p as i32);
+                // A zero product keeps the f64 sign: 0 * -1 is -0 in JS.
+                if p != 0 {
+                    return Self::smi(p as i32);
+                }
+                return Self::from_f64(x as f64 * y as f64, ctx);
             }
             return Self::from_f64(p as f64, ctx);
         }
@@ -302,6 +306,14 @@ mod tests {
 
         let m = NanBox::smi(1 << 20).mul(NanBox::smi(1 << 12), &mut ());
         assert_eq!(m.as_f64(&()).unwrap(), 2f64.powi(32));
+
+        // JS signed zero: 0 * -1 is -0, matching the f64 baseline.
+        let z = NanBox::smi(0).mul(NanBox::smi(-1), &mut ());
+        assert_eq!(z.as_f64(&()).unwrap().to_bits(), 0x8000_0000_0000_0000);
+        let z = NanBox::smi(-1).mul(NanBox::smi(0), &mut ());
+        assert_eq!(z.as_f64(&()).unwrap().to_bits(), 0x8000_0000_0000_0000);
+        let z = NanBox::smi(0).mul(NanBox::smi(1), &mut ());
+        assert_eq!(z.as_f64(&()).unwrap().to_bits(), 0);
 
         assert_eq!(
             NanBox::smi(2).lt(NanBox::smi(3), &()).as_bool(),

@@ -515,7 +515,10 @@ fn conv_js_to_v2<V: V2Value>(vals: &[JsVal]) -> f64 {
     let per_pass = |heap: &mut HeapTable, ctx: &mut V::Ctx| {
         let mut sink = 0u64;
         for v in vals {
-            sink = sink.wrapping_add(js_to_v2::<V>(v, heap, ctx).digest());
+            // Barrier on the encoded value: without it LLVM folds the pure
+            // tag computation across iterations and the row undercounts.
+            let c = black_box(js_to_v2::<V>(v, heap, ctx));
+            sink = sink.wrapping_add(c.digest());
         }
         sink
     };
@@ -536,7 +539,8 @@ fn conv_v2_to_js<V: V2Value>(vals: &[JsVal]) -> f64 {
     let per_pass = || {
         let mut sink = 0u64;
         for c in &compact {
-            sink = sink.wrapping_add(ferrum_js::v2::v2_to_js::<V>(c.clone(), heap_ref, ctx_ref).digest());
+            let j = black_box(ferrum_js::v2::v2_to_js::<V>(c.clone(), heap_ref, ctx_ref));
+            sink = sink.wrapping_add(j.digest());
         }
         sink
     };
@@ -551,7 +555,7 @@ fn conv_f64_round<V: V2Value>() -> f64 {
         let mut sink = 0u64;
         for i in 0..N {
             let x = (i as f64) * 0.5 - 1000.0;
-            let v = V::from_f64(x, ctx);
+            let v = black_box(V::from_f64(x, ctx));
             let y = v.as_f64(ctx).expect("f64 round trip");
             sink = sink.wrapping_add(y.to_bits());
         }
@@ -566,7 +570,7 @@ fn conv_smi_round<V: V2Value>() -> f64 {
     let per_pass = || {
         let mut sink = 0u64;
         for i in 0..N {
-            let v = V::from_smi(((i as u32).wrapping_mul(2654435761)) as i32);
+            let v = black_box(V::from_smi(((i as u32).wrapping_mul(2654435761)) as i32));
             sink = sink.wrapping_add(v.as_smi().unwrap_or(0) as u64);
         }
         sink
