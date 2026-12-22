@@ -11,6 +11,8 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct StyleKey {
+    width: u16,
+    variations: ferrum_css::FontVariations,
     family: u16,
     size: u32,
     weight: u16,
@@ -35,6 +37,7 @@ pub(crate) struct Run<'a> {
 }
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct Face {
+    variations: ferrum_css::FontVariations,
     slot: u16,
     weight: u16,
     italic: bool,
@@ -54,7 +57,7 @@ struct Word {
 pub(super) struct Cache {
     families: FxMap<String, u16>,
     pub(super) primary_slots: FxMap<(u16, u16, bool), Option<(u16, u16, bool)>>,
-    glyphs: FxMap<(u16, u16, bool, char, char), Shape>,
+    glyphs: FxMap<(u16, u16, bool, u16, char, char), Shape>,
     words: FxMap<StyleKey, FxMap<Box<str>, Word>>,
     positions: usize,
     word_count: usize,
@@ -105,6 +108,7 @@ impl Cache {
 impl Shape {
     fn key(self, size: f32) -> GlyphCacheKey {
         GlyphCacheKey {
+            variations: self.face.variations,
             font_slot: self.face.slot,
             glyph_or_char: self.id,
             size_q4: (size.clamp(4., 256.) * 4.).round() as u16,
@@ -118,13 +122,19 @@ impl Shape {
 }
 impl FontSystem {
     fn choose_char_for(&mut self, ch: char, source_ch: char, run: Run<'_>) -> Shape {
-        if let Some((slot, weight, italic)) =
-            self.resolve_slot_for(run.family, run.weight, run.italic, Some(source_ch), Some(ch))
-        {
+        if let Some((slot, weight, italic)) = self.resolve_slot_for(
+            run.family,
+            run.weight,
+            run.italic,
+            run.features.width_key(),
+            Some(source_ch),
+            Some(ch),
+        ) {
             let gid = self.store.fonts[slot as usize].glyph_index(ch);
             if gid != 0 || ch == ' ' {
                 return Shape {
                     face: Face {
+                        variations: run.features.axes(),
                         slot,
                         weight,
                         italic,
@@ -136,6 +146,7 @@ impl FontSystem {
         if let Some((slot, gid)) = self.resolve_script_fallback(ch, run.weight) {
             return Shape {
                 face: Face {
+                    variations: Default::default(),
                     slot,
                     weight: 0,
                     italic: false,
@@ -148,6 +159,7 @@ impl FontSystem {
                 run.family,
                 run.weight,
                 run.italic,
+                run.features.width_key(),
                 Some(source_ch),
                 Some(source_ch),
             )
@@ -156,6 +168,7 @@ impl FontSystem {
             if gid != 0 {
                 return Shape {
                     face: Face {
+                        variations: run.features.axes(),
                         slot,
                         weight,
                         italic,
@@ -166,6 +179,7 @@ impl FontSystem {
         }
         Shape {
             face: Face {
+                variations: Default::default(),
                 slot: u16::MAX,
                 weight: 0,
                 italic: false,
@@ -186,8 +200,20 @@ impl FontSystem {
         if family == u16::MAX {
             return self.choose_char_for(ch, source_ch, run);
         }
-        let k = (family, run.weight, run.italic, ch, source_ch);
-        if let Some(&g) = self.shaping.glyphs.get(&k) {
+        let k = (
+            family,
+            run.weight,
+            run.italic,
+            run.features.width_key(),
+            ch,
+            source_ch,
+        );
+        if let Some(mut g) = self.shaping.glyphs.get(&k).copied() {
+            // CSS variation settings do not change cmap or font selection,
+            // but do change advances, kerning and the rasterized outline.
+            if g.face.weight != 0 {
+                g.face.variations = run.features.axes();
+            }
             return g;
         }
         let shape = self.choose_char_for(ch, source_ch, run);
@@ -229,7 +255,9 @@ impl FontSystem {
             }
             let face = shape.face;
             let font = &self.store.fonts[face.slot as usize];
-            if let Some(units) = font.advance_units(shape.id as u16, face.weight, face.italic) {
+            if let Some(units) =
+                font.advance_units(shape.id as u16, face.weight, face.italic, face.variations)
+            {
                 if self.shaping.advances.len() >= 32768 {
                     self.shaping.advances.clear();
                 }
@@ -247,8 +275,15 @@ impl FontSystem {
         {
             return v;
         }
-        let v =
-            self.store.fonts[f.slot as usize].positioning(k.1, k.2, script, f.weight, f.italic, skip);
+        let v = self.store.fonts[f.slot as usize].positioning_with_axes(
+            k.1,
+            k.2,
+            script,
+            f.weight,
+            f.italic,
+            f.variations,
+            skip,
+        );
         if skip == 0 {
             if self.shaping.pairs.len() >= 32768 {
                 self.shaping.pairs.clear();
@@ -259,6 +294,8 @@ impl FontSystem {
     }
     fn style_key(&mut self, run: Run<'_>) -> StyleKey {
         StyleKey {
+            width: run.features.width_key(),
+            variations: run.features.axes(),
             family: self.shaping.family(run.family),
             size: run.size.to_bits(),
             weight: run.weight,
@@ -1116,6 +1153,7 @@ mod tests {
             "ArabicWebTest",
             crate::text::WebFace {
                 slot,
+                widths: (1000, 1000),
                 weights: (1, 1000),
                 italic: false,
                 ranges: vec![(0x0600, 0x06FF)],

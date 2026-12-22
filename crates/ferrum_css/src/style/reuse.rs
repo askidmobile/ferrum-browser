@@ -220,6 +220,28 @@ struct SiblingIndex {
     all_subsequent: bool,
     next_lhs: Vec<Filter>,
     subsequent_lhs: Vec<Filter>,
+    /// Matches by index among preceding siblings (`:nth-child`, `:first-child`,
+    /// `:nth-of-type`): inserting or removing a preceding sibling shifts the
+    /// match of every later sibling.
+    nth_head: bool,
+    /// Matches by being the final child or a singleton (`:last-child`,
+    /// `:only-child`): a pure append only moves the honour from the previous
+    /// final child, and a truncate only crowns the new final child.
+    nth_tail_child: bool,
+    /// Matches by type among siblings (`:last-of-type`, `:only-of-type`,
+    /// `:nth-last-of-type`): the affected same-type sibling can sit anywhere
+    /// in the list, so any list change invalidates conservatively.
+    nth_tail_type: bool,
+    /// `:nth-last-child`: the end-relative index of every sibling shifts on
+    /// any list change, including a pure append or truncate.
+    nth_last_child: bool,
+    /// A declaration value (grid placement directly, or through a custom
+    /// property) resolves `sibling-index()` from the live sibling index.
+    decl_positional: bool,
+    /// A `:has()` argument contains a sibling combinator somewhere in its
+    /// nested chain: the anchor's match can then depend on its own previous
+    /// siblings, which the leading-combinator `crosses_siblings` check misses.
+    has_sibling_inside: bool,
 }
 
 impl SiblingIndex {
@@ -240,9 +262,9 @@ impl SiblingIndex {
                 }
                 for sel in &rule.selectors {
                     idx.visit_complex(sel, false);
-                    if idx.all_subsequent {
-                        return idx;
-                    }
+                }
+                for decl in &rule.declarations {
+                    idx.note_positional_declaration(&decl.property, &decl.value);
                 }
             }
         }
@@ -268,6 +290,107 @@ impl SiblingIndex {
         }
     }
 
+    /// Records which pseudo-classes make a match depend on sibling position.
+    /// `:has()` arguments are scanned too: an inner selector can constrain the
+    /// anchor's own position (`:has(> :is(.x:last-child > .y))`), which the
+    /// relational pass alone does not recheck.
+    fn note_positional_pseudo(&mut self, ps: &PseudoClass) {
+        match ps {
+            PseudoClass::FirstChild
+            | PseudoClass::NthChild(..)
+            | PseudoClass::FirstOfType
+            | PseudoClass::NthOfType(..) => self.nth_head = true,
+            PseudoClass::LastChild | PseudoClass::OnlyChild => self.nth_tail_child = true,
+            PseudoClass::LastOfType | PseudoClass::OnlyOfType => self.nth_tail_type = true,
+            PseudoClass::NthLastChild(..) => self.nth_last_child = true,
+            PseudoClass::NthLastOfType(..) => self.nth_tail_type = true,
+            PseudoClass::Not(list)
+            | PseudoClass::Is(list)
+            | PseudoClass::Where(list)
+            | PseudoClass::Host(list)
+            | PseudoClass::HostContext(list)
+            | PseudoClass::Slotted(list) => {
+                for sub in list {
+                    for part in &sub.parts {
+                        for inner in &part.pseudos {
+                            self.note_positional_pseudo(inner);
+                        }
+                    }
+                }
+            }
+            PseudoClass::Has(rel) => {
+                for r in rel.iter() {
+                    self.note_has_argument(&r.selector);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Scans a `:has()` argument: positional pseudo-classes feed the nth
+    /// flags, and a sibling combinator anywhere inside the nested chain marks
+    /// [`Self::has_sibling_inside`].
+    fn note_has_argument(&mut self, sel: &ComplexSelector) {
+        if sel
+            .combinators
+            .iter()
+            .any(|c| matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling))
+        {
+            self.has_sibling_inside = true;
+        }
+        for part in &sel.parts {
+            for ps in &part.pseudos {
+                self.note_positional_pseudo(ps);
+                match ps {
+                    PseudoClass::Not(list)
+                    | PseudoClass::Is(list)
+                    | PseudoClass::Where(list)
+                    | PseudoClass::Host(list)
+                    | PseudoClass::HostContext(list)
+                    | PseudoClass::Slotted(list) => {
+                        for sub in list {
+                            self.note_has_argument(sub);
+                        }
+                    }
+                    PseudoClass::Has(rel) => {
+                        for r in rel.iter() {
+                            self.note_has_argument(&r.selector);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// True when a declaration value can resolve `sibling-index()` / a live
+    /// sibling count. The engine applies it to grid placement directly and to
+    /// custom properties that feed grid placement through `var()`.
+    fn note_positional_declaration(&mut self, property: &str, value: &str) {
+        if self.decl_positional {
+            return;
+        }
+        let lower = value.to_ascii_lowercase();
+        let positional = lower.contains("sibling-index") || lower.contains("sibling-count");
+        if !positional {
+            return;
+        }
+        if property.starts_with("--")
+            || matches!(
+                property,
+                "grid-area"
+                    | "grid-row"
+                    | "grid-column"
+                    | "grid-row-start"
+                    | "grid-row-end"
+                    | "grid-column-start"
+                    | "grid-column-end"
+            )
+        {
+            self.decl_positional = true;
+        }
+    }
+
     fn visit_complex(&mut self, sel: &ComplexSelector, outer_sibling_after: bool) {
         for (i, part) in sel.parts.iter().enumerate() {
             let tail = if i < sel.combinators.len() {
@@ -281,6 +404,7 @@ impl SiblingIndex {
             );
             let nested_outer_sibling = outer_sibling_after || direct_sibling;
             for ps in &part.pseudos {
+                self.note_positional_pseudo(ps);
                 match ps {
                     PseudoClass::Not(list)
                     | PseudoClass::Is(list)
@@ -290,9 +414,6 @@ impl SiblingIndex {
                     | PseudoClass::Slotted(list) => {
                         for sub in list {
                             self.visit_complex(sub, nested_outer_sibling);
-                            if self.all_subsequent {
-                                return;
-                            }
                         }
                     }
                     _ => {}
@@ -894,8 +1015,10 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
             && old.line_height != new.line_height)
         || old.letter_spacing != new.letter_spacing
         || old.text_align != new.text_align
+        || old.legacy_center != new.legacy_center
         || old.direction_rtl != new.direction_rtl
         || old.underline != new.underline
+        || old.explicit_decoration_inherit != new.explicit_decoration_inherit
         || old.line_through != new.line_through
         || old.text_transform != new.text_transform
         || old.white_space != new.white_space
@@ -954,6 +1077,21 @@ struct State {
     flags: [bool; 14],
 }
 
+/// How a parent's element-children list changed since the previous pass.
+/// Append/truncate shapes let the cascade skip surviving siblings whose
+/// index, preceding set, and neighbours are provably unchanged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OrderShape {
+    /// List identical to the previous pass.
+    Same,
+    /// Previous list is a strict prefix: children only appended at the end.
+    Append { from: usize },
+    /// New list is a strict prefix of the old: children removed from the end.
+    Truncate { last_kept: usize },
+    /// Insert, removal, reorder, or first fill: treat conservatively.
+    Other,
+}
+
 struct Entry {
     state: State,
     element: ElementData,
@@ -966,6 +1104,11 @@ struct Entry {
     later_changed: bool,
     relations: RelationBits,
     order_changed: bool,
+    order_shape: OrderShape,
+    /// A measured container `(w, h)` changed: children may match `@container`
+    /// rules or resolve container units differently even with an unchanged
+    /// child list.
+    container_changed: bool,
     never_reuse: bool,
     svg_descendants: Option<bool>,
     invalid: bool,
@@ -987,6 +1130,8 @@ impl Entry {
             later_changed: false,
             relations: RelationBits::default(),
             order_changed: true,
+            order_shape: OrderShape::Other,
+            container_changed: false,
             never_reuse: false,
             svg_descendants: None,
             invalid: true,
@@ -1025,6 +1170,24 @@ fn has_styled_child(doc: &Document, node: NodeId, styles: &HashMap<NodeId, Compu
         cur = doc.nodes[id.0].next_sibling;
     }
     false
+}
+
+/// Inline `sibling-index()` / `sibling-count()` values resolve from the live
+/// sibling index even when the element's own attributes are unchanged, so such
+/// elements must recompute on every reuse pass.
+fn positional_inline_style(el: &ElementData) -> bool {
+    let positional = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("sibling-index") || lower.contains("sibling-count")
+    };
+    if el
+        .cssom_style
+        .as_ref()
+        .is_some_and(|style| style.iter().any(|(p, v, _)| positional(p) || positional(v)))
+    {
+        return true;
+    }
+    el.get_attr("style").is_some_and(positional)
 }
 
 impl Elements {
@@ -1075,6 +1238,7 @@ impl Elements {
             .collect();
         let mut count = 0usize;
         let mut visit = vec![root];
+        let mut scratch: Vec<NodeId> = Vec::new();
         while let Some(node) = visit.pop() {
             let Some(el) = doc.as_element(node) else {
                 continue;
@@ -1122,11 +1286,13 @@ impl Elements {
                 None
             };
             let skip_children = relational.is_empty() && svg_descendants == Some(false);
-            let children = if skip_children {
-                Vec::new()
-            } else {
-                doc.element_children(node)
-            };
+            if !skip_children {
+                scratch.clear();
+                scratch.extend(
+                    doc.child_ids(node)
+                        .filter(|&id| doc.as_element(id).is_some()),
+                );
+            }
             let relations = if relational.is_empty() {
                 RelationBits::default()
             } else {
@@ -1137,14 +1303,19 @@ impl Elements {
             entry.own_changed = false;
             entry.subtree_changed = false;
             entry.order_changed = false;
+            entry.order_shape = OrderShape::Same;
             entry.relations = relations;
             entry.never_reuse = shadow_affected;
             entry.svg_descendants = svg_descendants;
             entry.invalid = shadow_affected || style.is_none();
             entry.style = if shadow_affected { None } else { style };
-            visit.extend(children.iter().rev().copied());
-            entry.children = children;
-            entry.children_populated = !skip_children;
+            if skip_children {
+                entry.children_populated = false;
+            } else {
+                visit.extend(scratch.iter().rev().copied());
+                std::mem::swap(&mut entry.children, &mut scratch);
+                entry.children_populated = true;
+            }
             self.entries.insert(node, entry);
         }
         self.dom_generation = doc.dirty_generation;
@@ -1177,6 +1348,7 @@ impl Elements {
         let mut count = 0;
         let mut visit = vec![root];
         let mut order = Vec::new();
+        let mut scratch: Vec<NodeId> = Vec::new();
         while let Some(node) = visit.pop() {
             let Some(el) = doc.as_element(node) else {
                 continue;
@@ -1225,7 +1397,8 @@ impl Elements {
                     && e.element.attributes == el.attributes
                     && e.element.attr_ns == el.attr_ns
                     && e.element.cssom_style == el.cssom_style);
-            let changed = e.state != state || !element_same;
+            let changed =
+                e.state != state || !element_same || positional_inline_style(el);
             let prev_sibling_mask = e.sibling_mask;
             if !e.element.ptr_eq(el) {
                 e.element = el.clone();
@@ -1244,18 +1417,54 @@ impl Elements {
                 e.children.clear();
                 e.children_populated = false;
                 e.order_changed = false;
+                e.order_shape = OrderShape::Same;
             } else if self.dom_unchanged && e.children_populated {
                 e.order_changed = false;
+                e.order_shape = OrderShape::Same;
             } else {
-                let children = doc.element_children(node);
-                e.order_changed = !e.children_populated || e.children != children;
-                e.children = children;
+                scratch.clear();
+                scratch.extend(
+                    doc.child_ids(node)
+                        .filter(|&id| doc.as_element(id).is_some()),
+                );
+                // Compare against the cached list positionally: a pure append
+                // or truncate keeps every surviving sibling's index, preceding
+                // set, and neighbours unchanged.
+                let common = e
+                    .children
+                    .iter()
+                    .zip(scratch.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                e.order_changed = !e.children_populated
+                    || common != e.children.len()
+                    || scratch.len() != e.children.len();
+                e.order_shape = if !e.children_populated {
+                    OrderShape::Other
+                } else if scratch.len() > e.children.len() && common == e.children.len() {
+                    OrderShape::Append {
+                        from: e.children.len(),
+                    }
+                } else if scratch.len() < e.children.len()
+                    && common == scratch.len()
+                    && !scratch.is_empty()
+                {
+                    OrderShape::Truncate {
+                        last_kept: scratch.len() - 1,
+                    }
+                } else if e.order_changed {
+                    OrderShape::Other
+                } else {
+                    OrderShape::Same
+                };
+                std::mem::swap(&mut e.children, &mut scratch);
                 e.children_populated = true;
             }
             e.seen = true;
             e.own_changed = changed || (!shadow_affected && e.style.is_none());
             e.subtree_changed = e.own_changed || e.order_changed;
             e.later_changed = false;
+            e.container_changed = false;
             e.never_reuse = shadow_affected;
             e.invalid = false;
             order.push(node);
@@ -1267,6 +1476,8 @@ impl Elements {
         for &cid in dirty_containers {
             if let Some(entry) = self.entries.get_mut(&cid) {
                 entry.order_changed = true;
+                entry.order_shape = OrderShape::Other;
+                entry.container_changed = true;
                 entry.subtree_changed = true;
             } else if cid == doc.root()
                 && let Some(entry) = self.entries.get_mut(&root)
@@ -1281,6 +1492,8 @@ impl Elements {
                 while let Some(anc) = cur {
                     if let Some(entry) = self.entries.get_mut(&anc) {
                         entry.order_changed = true;
+                        entry.order_shape = OrderShape::Other;
+                        entry.container_changed = true;
                         entry.subtree_changed = true;
                         break;
                     }
@@ -1330,9 +1543,62 @@ impl Elements {
             propagated
         };
         update(self.entries.get_mut(&root).unwrap(), root, false);
+        // A child-list change only reaches surviving siblings when some active
+        // selector or declaration observes sibling identity (`+` / `~`), index
+        // among preceding siblings (`:nth-child`...), the sibling total
+        // (`:last-child`...), a type-relative tail (`:last-of-type`...), an
+        // end-relative index (`:nth-last-child`), `sibling-index()`, or a
+        // `:has()` argument with positional pseudos or sibling combinators in
+        // its nested chain. Remaining relational anchors re-evaluate from
+        // `subtree_changed` / `later_changed` above.
+        let sibling_sensitive = siblings.all_next
+            || siblings.all_subsequent
+            || !siblings.next_lhs.is_empty()
+            || !siblings.subsequent_lhs.is_empty();
+        let position_sensitive = sibling_sensitive
+            || siblings.nth_head
+            || siblings.nth_tail_child
+            || siblings.nth_tail_type
+            || siblings.nth_last_child
+            || siblings.decl_positional
+            || siblings.has_sibling_inside;
+        // These observers can be touched by any surviving sibling on any list
+        // change, so they give up the append/truncate fast paths entirely.
+        let shift_all = siblings.nth_tail_type
+            || siblings.nth_last_child
+            || siblings.decl_positional;
         for id in order {
             let e = &self.entries[&id];
-            let parent_invalid = e.invalid || e.order_changed;
+            let parent_invalid = e.invalid;
+            // Children at or after `from` are invalidated; `usize::MAX` keeps
+            // every surviving sibling cached.
+            let mut from = usize::MAX;
+            if e.container_changed {
+                from = 0;
+            } else if e.order_changed {
+                match e.order_shape {
+                    OrderShape::Append { from: start } => {
+                        from = if shift_all {
+                            0
+                        } else if siblings.nth_tail_child {
+                            start.saturating_sub(1)
+                        } else {
+                            start
+                        };
+                    }
+                    OrderShape::Truncate { last_kept } => {
+                        from = if shift_all {
+                            0
+                        } else if siblings.nth_tail_child {
+                            last_kept
+                        } else {
+                            usize::MAX
+                        };
+                    }
+                    _ if position_sensitive => from = 0,
+                    _ => {}
+                }
+            }
             let n = e.children.len();
             let mut next_invalid = false;
             let mut subsequent_invalid = false;
@@ -1341,7 +1607,8 @@ impl Elements {
                 let Some(k) = self.entries.get_mut(&child) else {
                     return false;
                 };
-                let incoming = parent_invalid || next_invalid || subsequent_invalid;
+                let incoming =
+                    parent_invalid || next_invalid || subsequent_invalid || i >= from;
                 let propagated = update(k, child, incoming);
                 next_invalid = false;
                 if propagated && !parent_invalid && !subsequent_invalid {
@@ -2234,5 +2501,511 @@ mod tests {
         assert_eq!(s5[&c1].color, crate::CssColor::rgb(10, 10, 10));
         assert_eq!(s5[&c2].color, crate::CssColor::rgb(10, 10, 10));
         assert_eq!(s5[&c3].color, crate::CssColor::rgb(10, 10, 10));
+    }
+
+    /// Feed-style dose benchmark: a list of `base` cards, then `DOSES` doses of
+    /// `DOSE` cards appended to the list, one cascade per dose. Mirrors the
+    /// `feed.html` scenario (`:nth-child(even)`, `:hover`, plus a sibling rule).
+    /// Every dose is verified against a cold full cascade so reuse stays exact.
+    #[test]
+    #[ignore = "manual performance comparison, run in release mode"]
+    fn bench_dose_append_cards() {
+        const DOSE: usize = 20;
+        const DOSES: usize = 24;
+        const CSS: &str = r#"
+            .card { display: flex; gap: 12px; }
+            .card .thumb { width: 96px; height: 64px; background: rgb(142, 197, 255); flex: none; }
+            .card:nth-child(even) .thumb { background: rgb(221, 238, 238); }
+            .card + .card { border-top: 1px solid rgb(238, 238, 238); }
+            .card h3 { margin: 0 0 6px; font-size: 16px; }
+            .card p { margin: 0; color: rgb(102, 102, 102); }
+            .card .meta { margin-top: 6px; font-size: 12px; color: rgb(153, 153, 153); }
+            .card:hover h3 { color: rgb(0, 102, 204); }
+        "#;
+        fn push_card(html: &mut String, k: usize) {
+            html.push_str(&format!(
+                "<article class=card><div class=thumb></div><div class=body>\
+                 <h3>Item {k} title</h3><p>Description number {k} with some ordinary words.</p>\
+                 <div class=meta>author{k} \u{b7} {} views</div></div></article>",
+                k * 37
+            ));
+        }
+        fn append_card(doc: &mut Document, list: NodeId, k: usize) {
+            let card = doc.create_element("article", Namespace::Html, vec![]);
+            doc.set_attribute(card, "class", "card");
+            let thumb = doc.create_element("div", Namespace::Html, vec![]);
+            doc.set_attribute(thumb, "class", "thumb");
+            doc.append_child(card, thumb);
+            let body = doc.create_element("div", Namespace::Html, vec![]);
+            doc.set_attribute(body, "class", "body");
+            let h3 = doc.create_element("h3", Namespace::Html, vec![]);
+            doc.set_text_content(h3, &format!("Item {k} title"));
+            doc.append_child(body, h3);
+            let p = doc.create_element("p", Namespace::Html, vec![]);
+            doc.set_text_content(
+                p,
+                &format!("Description number {k} with some ordinary words."),
+            );
+            doc.append_child(body, p);
+            let meta = doc.create_element("div", Namespace::Html, vec![]);
+            doc.set_attribute(meta, "class", "meta");
+            doc.set_text_content(meta, &format!("author{k} \u{b7} {} views", k * 37));
+            doc.append_child(body, meta);
+            doc.append_child(card, body);
+            doc.append_child(list, card);
+        }
+        let vp = MediaViewport::default();
+        let sheet = Rc::new(parse_stylesheet(CSS));
+        let sheets = [Rc::clone(&sheet)];
+        let state = InteractionState::default();
+        for &base in &[200usize, 1000, 3000] {
+            let mut html = String::from("<!doctype html><body><main id=feed><div id=list>");
+            for k in 0..base {
+                push_card(&mut html, k);
+            }
+            html.push_str("</div></main></body>");
+            let mut doc = parse_html(&html);
+            let list = doc.get_element_by_id("list").unwrap();
+            let mut cache = StyleCache::default();
+            // Cold pass fills the cache; after that each dose appends DOSE cards.
+            let cold = std::time::Instant::now();
+            let styles = cache.compute(&doc, &sheets, vp, &state);
+            let cold_ms = cold.elapsed().as_micros() as usize;
+            let expected_cold = compute_styles_from_root(
+                &doc,
+                doc.root(),
+                sheets.iter().map(Rc::as_ref),
+                vp,
+                &state,
+            );
+            assert_eq!(styles.len(), expected_cold.len());
+            let mut next = base;
+            let mut timings = Vec::new();
+            let mut invalids = Vec::new();
+            for _ in 0..DOSES {
+                for k in next..next + DOSE {
+                    append_card(&mut doc, list, k);
+                }
+                next += DOSE;
+                let start = std::time::Instant::now();
+                let styles = cache.compute(&doc, &sheets, vp, &state);
+                timings.push(start.elapsed().as_micros() as usize);
+                invalids.push(cache.nodes.invalid_count);
+                // Reuse must match a sequential full recomputation exactly.
+                let expected = compute_styles_from_root(
+                    &doc,
+                    doc.root(),
+                    sheets.iter().map(Rc::as_ref),
+                    vp,
+                    &state,
+                );
+                assert_eq!(styles.len(), expected.len(), "base={base}");
+                for (id, st) in &styles {
+                    assert_eq!(st, &expected[&id], "dose mismatch on {id:?} at base={base}");
+                }
+            }
+            timings.sort_unstable();
+            let total: usize = timings.iter().sum();
+            eprintln!(
+                "dose-append base={base} nodes={} cold={}us doses={} total={}us \
+                 med={}us p90={}us max={}us invalid[min={} max={}]",
+                styles.len(),
+                cold_ms,
+                DOSES,
+                total,
+                timings[DOSES / 2],
+                timings[DOSES * 9 / 10],
+                timings[DOSES - 1],
+                invalids.iter().min().unwrap(),
+                invalids.iter().max().unwrap(),
+            );
+        }
+    }
+
+    fn feed_card_html(k: usize) -> String {
+        format!(
+            "<article class=card id=c{k}><div class=thumb></div><div class=body>\
+             <h3>Item {k} title</h3><p>Description number {k}.</p>\
+             <div class=meta>author{k}</div></div></article>"
+        )
+    }
+
+    fn append_card(doc: &mut Document, list: NodeId, k: usize) {
+        let card = doc.create_element("article", Namespace::Html, vec![]);
+        doc.set_attribute(card, "class", "card");
+        let thumb = doc.create_element("div", Namespace::Html, vec![]);
+        doc.append_child(card, thumb);
+        let body = doc.create_element("div", Namespace::Html, vec![]);
+        doc.append_child(card, body);
+        let h3 = doc.create_element("h3", Namespace::Html, vec![]);
+        doc.set_text_content(h3, &format!("Item {k} title"));
+        doc.append_child(body, h3);
+        let p = doc.create_element("p", Namespace::Html, vec![]);
+        doc.set_text_content(p, &format!("Description number {k}."));
+        doc.append_child(body, p);
+        let meta = doc.create_element("div", Namespace::Html, vec![]);
+        doc.append_child(body, meta);
+        doc.append_child(list, card);
+    }
+
+    /// Full-map equality between the cached cascade and a cold full recompute.
+    fn check_exact(
+        cache: &mut StyleCache,
+        doc: &Document,
+        sheets: &[Rc<Stylesheet>],
+        interaction: &InteractionState,
+        vp: MediaViewport,
+    ) {
+        let cached = cache.compute(doc, sheets, vp, interaction);
+        let expected = compute_styles_from_root(
+            doc,
+            doc.root(),
+            sheets.iter().map(Rc::as_ref),
+            vp,
+            interaction,
+        );
+        assert_eq!(cached.len(), expected.len(), "style count diverged");
+        for (id, style) in &cached {
+            assert_eq!(style, &expected[id], "stale style for {id:?}");
+        }
+    }
+
+    fn seed_sentinel(cache: &mut StyleCache, nodes: &[NodeId], color: crate::CssColor) {
+        for &id in nodes {
+            let entry = cache.nodes.entries.get_mut(&id).unwrap();
+            let style = entry.style.as_mut().unwrap();
+            assert_ne!(style.color, color, "sentinel must differ from real color");
+            style.color = color;
+        }
+    }
+
+    /// Every shift from the task matrix — append at the end, insert into the
+    /// middle, removal, move, truncate, clear — must match a cold full cascade
+    /// under `.card:nth-child(2n)`, `.card + .card`, `.card:has(.flag)`,
+    /// `.list:empty::after`, and `:last-child`.
+    #[test]
+    fn dose_shifts_match_full_recompute_across_positional_selectors() {
+        let sheet = Rc::new(parse_stylesheet(
+            r#"
+            .card { display: flex; color: rgb(10, 10, 10); }
+            .card:nth-child(2n) .thumb { background: rgb(221, 238, 238); }
+            .card + .card { border-top: 1px solid rgb(1, 2, 3); }
+            .card:has(.flag) { color: rgb(200, 10, 10); }
+            .list:empty::after { content: "empty"; }
+            .card:last-child { color: rgb(90, 5, 5); }
+            "#,
+        ));
+        let sheets = [Rc::clone(&sheet)];
+        let mut html = String::from("<!doctype html><body><main><div id=list class=list>");
+        for k in 0..4 {
+            html.push_str(&feed_card_html(k));
+        }
+        html.push_str("</div></main></body>");
+        let mut doc = parse_html(&html);
+        let list = doc.get_element_by_id("list").unwrap();
+        let mut cache = StyleCache::default();
+        let mut state = InteractionState::default();
+        let vp = MediaViewport::default();
+        macro_rules! verify {
+            () => {
+                check_exact(&mut cache, &doc, &sheets, &state, vp)
+            };
+        }
+        verify!();
+        // Append at the end.
+        append_card(&mut doc, list, 100);
+        verify!();
+        // Insert a :has() card into the middle.
+        let cards = doc.element_children(list);
+        append_card(&mut doc, list, 101);
+        let tail = doc.element_children(list).pop().unwrap();
+        doc.detach(tail);
+        doc.insert_before(list, tail, Some(cards[2]));
+        let flag = doc.create_element("span", Namespace::Html, vec![]);
+        doc.set_attribute(flag, "class", "flag");
+        doc.append_child(tail, flag);
+        verify!();
+        // Remove from the middle.
+        let cards = doc.element_children(list);
+        doc.detach(cards[1]);
+        verify!();
+        // Move within the list.
+        let cards = doc.element_children(list);
+        doc.insert_before(list, cards[cards.len() - 1], Some(cards[0]));
+        verify!();
+        // Truncate the last card.
+        let last = doc.element_children(list).pop().unwrap();
+        doc.detach(last);
+        verify!();
+        // Empty the list entirely (:empty), then refill it.
+        doc.clear_children(list);
+        verify!();
+        for k in 200..203 {
+            append_card(&mut doc, list, k);
+        }
+        verify!();
+        // Surviving neighbourhood edits next to a hover state change.
+        state.hovered.insert(list);
+        append_card(&mut doc, list, 203);
+        verify!();
+    }
+
+    /// An append dose cannot change any survivor's index, preceding set, or
+    /// neighbours, so `+` and `:nth-child` rules must not restyle old cards:
+    /// sentinel-styled survivors are served straight from the cache.
+    #[test]
+    fn append_only_dose_reuses_survivors_with_sibling_and_nth_rules() {
+        let sheet = Rc::new(parse_stylesheet(
+            r#"
+            .card { display: flex; color: rgb(10, 10, 10); }
+            .card + .card { color: rgb(20, 10, 10); }
+            .card:nth-child(2n) .thumb { background: rgb(221, 238, 238); }
+            .card:hover h3 { color: rgb(0, 102, 204); }
+            "#,
+        ));
+        let sheets = [Rc::clone(&sheet)];
+        let mut html = String::from("<!doctype html><body><main><div id=list class=list>");
+        for k in 0..4 {
+            html.push_str(&feed_card_html(k));
+        }
+        html.push_str("</div></main></body>");
+        let mut doc = parse_html(&html);
+        let list = doc.get_element_by_id("list").unwrap();
+        let mut cache = StyleCache::default();
+        let mut state = InteractionState::default();
+        let vp = MediaViewport::default();
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let cards = doc.element_children(list);
+        let sentinel = crate::CssColor::rgb(77, 88, 99);
+        seed_sentinel(&mut cache, &cards, sentinel);
+        append_card(&mut doc, list, 10);
+        append_card(&mut doc, list, 11);
+        let styles = cache.compute(&doc, &sheets, vp, &state);
+        for &c in &cards {
+            assert_eq!(
+                styles[&c].color, sentinel,
+                "survivor {c:?} must stay cached across an append dose"
+            );
+        }
+        // Restore real colors, then verify the full map against a cold cascade.
+        let expected = compute_styles_from_root(
+            &doc,
+            doc.root(),
+            sheets.iter().map(Rc::as_ref),
+            vp,
+            &state,
+        );
+        for &c in &cards {
+            cache.nodes.entries.get_mut(&c).unwrap().style = Some(expected[&c].clone());
+        }
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        // A hover flag change still restyles exactly the hovered card.
+        state.hovered.insert(cards[1]);
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        assert!(!cache.nodes.entries[&cards[0]].invalid);
+        assert!(!cache.nodes.entries[&cards[3]].invalid);
+    }
+
+    /// With only `:last-child` observing the sibling total, a truncate
+    /// restyles exactly the new last sibling; earlier survivors stay cached.
+    #[test]
+    fn truncating_last_child_restyles_only_the_new_last_sibling() {
+        let sheet = Rc::new(parse_stylesheet(
+            r#"
+            .card { color: rgb(10, 10, 10); }
+            .card:last-child { color: rgb(90, 5, 5); }
+            "#,
+        ));
+        let sheets = [Rc::clone(&sheet)];
+        let mut html = String::from("<!doctype html><body><main><div id=list class=list>");
+        for k in 0..4 {
+            html.push_str(&feed_card_html(k));
+        }
+        html.push_str("</div></main></body>");
+        let mut doc = parse_html(&html);
+        let list = doc.get_element_by_id("list").unwrap();
+        let mut cache = StyleCache::default();
+        let state = InteractionState::default();
+        let vp = MediaViewport::default();
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let cards = doc.element_children(list);
+        let sentinel = crate::CssColor::rgb(77, 88, 99);
+        seed_sentinel(&mut cache, &cards[..2], sentinel);
+        doc.detach(cards[3]);
+        let styles = cache.compute(&doc, &sheets, vp, &state);
+        assert_eq!(styles[&cards[0]].color, sentinel);
+        assert_eq!(styles[&cards[1]].color, sentinel);
+        assert_eq!(
+            styles[&cards[2]].color,
+            crate::CssColor::rgb(90, 5, 5),
+            "new last sibling must recompute to the :last-child color"
+        );
+        let expected = compute_styles_from_root(
+            &doc,
+            doc.root(),
+            sheets.iter().map(Rc::as_ref),
+            vp,
+            &state,
+        );
+        for &c in &cards[..2] {
+            cache.nodes.entries.get_mut(&c).unwrap().style = Some(expected[&c].clone());
+        }
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+    }
+
+    /// Removing the last sibling shifts the end-relative index of every
+    /// survivor, so `:nth-last-child` must restyle the whole prefix.
+    #[test]
+    fn nth_last_truncate_restyles_all_surviving_siblings() {
+        let sheet = Rc::new(parse_stylesheet("i:nth-last-child(2) { color: rgb(200, 5, 5); }"));
+        let sheets = [Rc::clone(&sheet)];
+        let mut doc = parse_html("<ul id=list><i id=a></i><i id=b></i><i id=c></i></ul>");
+        let list = doc.get_element_by_id("list").unwrap();
+        let mut cache = StyleCache::default();
+        let state = InteractionState::default();
+        let vp = MediaViewport::default();
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let c = doc.get_element_by_id("c").unwrap();
+        doc.detach(c);
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let a = doc.get_element_by_id("a").unwrap();
+        assert_eq!(
+            cache.nodes.get(a).unwrap().color,
+            crate::CssColor::rgb(200, 5, 5),
+            "first sibling must pick up :nth-last-child(2) after truncation"
+        );
+    }
+
+    /// With mixed element types, the sibling honoured by `:last-of-type` is
+    /// not necessarily the final child, on append or on truncate.
+    #[test]
+    fn last_of_type_shifts_among_same_type_siblings_on_append_and_truncate() {
+        let sheet = Rc::new(parse_stylesheet("i:last-of-type { color: rgb(200, 5, 5); }"));
+        let sheets = [Rc::clone(&sheet)];
+        let state = InteractionState::default();
+        let vp = MediaViewport::default();
+        // Append after a later non-<i> sibling.
+        let mut doc = parse_html("<ul id=list><i id=a></i><span id=s></span></ul>");
+        let list = doc.get_element_by_id("list").unwrap();
+        let mut cache = StyleCache::default();
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let b = doc.create_element("i", Namespace::Html, vec![]);
+        doc.append_child(list, b);
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        // Truncate a later <i>: the earlier <i> gains the honour.
+        let mut doc = parse_html("<ul id=list><i id=x></i><span></span><i id=y></i></ul>");
+        let list = doc.get_element_by_id("list").unwrap();
+        let mut cache = StyleCache::default();
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let y = doc.get_element_by_id("y").unwrap();
+        doc.detach(y);
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let x = doc.get_element_by_id("x").unwrap();
+        assert_eq!(
+            cache.nodes.get(x).unwrap().color,
+            crate::CssColor::rgb(200, 5, 5),
+            "previous same-type sibling must become :last-of-type"
+        );
+    }
+
+    /// `sibling-index()` in declarations (direct, via custom property, and
+    /// inline) depends on the live index with no positional selector present.
+    #[test]
+    fn sibling_index_declarations_track_the_live_sibling_index() {
+        let state = InteractionState::default();
+        let vp = MediaViewport::default();
+        let build = |extra: &str, inline: bool| {
+            let sheet_src = if inline {
+                String::from("i { color: rgb(10, 5, 5); }")
+            } else {
+                format!("i {{ color: rgb(10, 5, 5); {extra} }}")
+            };
+            let mut html = String::from("<ul id=list><i id=a></i><i id=b></i></ul>");
+            if inline {
+                html = String::from(
+                    "<ul id=list>\
+                     <i id=a style=\"grid-row-start: sibling-index(); --row: sibling-index();\">\
+                     </i><i id=b style=\"grid-row-start: sibling-index(); --row: sibling-index();\">\
+                     </i></ul>",
+                );
+            }
+            let mut doc = parse_html(&html);
+            let list = doc.get_element_by_id("list").unwrap();
+            let mut cache = StyleCache::default();
+            let sheets = [Rc::new(parse_stylesheet(&sheet_src))];
+            check_exact(&mut cache, &doc, &sheets, &state, vp);
+            let mid = doc.create_element("i", Namespace::Html, vec![]);
+            let a = doc.get_element_by_id("a").unwrap();
+            doc.insert_before(list, mid, Some(a));
+            check_exact(&mut cache, &doc, &sheets, &state, vp);
+        };
+        build("grid-row-start: sibling-index();", false);
+        build("--row: sibling-index(); grid-row-start: var(--row);", false);
+        build(String::new().as_str(), true);
+    }
+
+    /// A `:has()` anchor can constrain its own sibling position through a
+    /// nested `:is()`; appending a sibling must retire the stale match.
+    #[test]
+    fn has_anchor_with_inner_positional_pseudo_revalidates_on_append() {
+        let sheet = Rc::new(parse_stylesheet(
+            ".card:has(> :is(.card:last-child > .child)) { color: rgb(200, 5, 5); }",
+        ));
+        let sheets = [Rc::clone(&sheet)];
+        let mut doc = parse_html(
+            "<div id=list>\
+             <div class=card id=c1><span class=child></span></div>\
+             <div class=card id=c2><span class=child></span></div></div>",
+        );
+        let list = doc.get_element_by_id("list").unwrap();
+        let mut cache = StyleCache::default();
+        let state = InteractionState::default();
+        let vp = MediaViewport::default();
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let card = doc.create_element("div", Namespace::Html, vec![]);
+        doc.set_attribute(card, "class", "card");
+        let child = doc.create_element("span", Namespace::Html, vec![]);
+        doc.set_attribute(child, "class", "child");
+        doc.append_child(card, child);
+        doc.append_child(list, card);
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let c2 = doc.get_element_by_id("c2").unwrap();
+        assert_ne!(
+            cache.nodes.get(c2).unwrap().color,
+            crate::CssColor::rgb(200, 5, 5),
+            "previous last card must lose the :has() match after the append"
+        );
+    }
+
+    /// A sibling combinator nested inside `:has()` can constrain the anchor
+    /// through its own previous siblings; inserting a marker before a cached
+    /// anchor must refresh its match even though the leading combinator of the
+    /// relative selector is `>`.
+    #[test]
+    fn has_argument_with_nested_sibling_combinator_revalidates_on_insert() {
+        let sheet = Rc::new(parse_stylesheet(
+            ".card:has(> :is(.marker + .card > .child)) { color: rgb(200, 5, 5); }",
+        ));
+        let sheets = [Rc::clone(&sheet)];
+        let mut doc = parse_html(
+            "<div id=list>\
+             <div class=card id=c1><span class=child></span></div>\
+             <div class=card id=c2><span class=child></span></div></div>",
+        );
+        let list = doc.get_element_by_id("list").unwrap();
+        let mut cache = StyleCache::default();
+        let state = InteractionState::default();
+        let vp = MediaViewport::default();
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        let marker = doc.create_element("div", Namespace::Html, vec![]);
+        doc.set_attribute(marker, "class", "marker");
+        let c2 = doc.get_element_by_id("c2").unwrap();
+        doc.insert_before(list, marker, Some(c2));
+        check_exact(&mut cache, &doc, &sheets, &state, vp);
+        assert_eq!(
+            cache.nodes.get(c2).unwrap().color,
+            crate::CssColor::rgb(200, 5, 5),
+            "card behind the inserted marker must gain the :has() match"
+        );
     }
 }

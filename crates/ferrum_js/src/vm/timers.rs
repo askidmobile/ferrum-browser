@@ -17,6 +17,8 @@ pub struct TimerTask {
 #[derive(Default)]
 pub(super) struct Scheduling {
     nesting: u8,
+    /// First regular scroll turn in which frame work displaced timers.
+    pub(super) timer_wait_since: Option<f64>,
     idle: BTreeMap<u32, (ObjId, f64, u16)>,
     raf_realms: HashMap<u32, u16>,
     deferred_for_paint: bool,

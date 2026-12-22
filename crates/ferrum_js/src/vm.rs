@@ -1033,6 +1033,7 @@ impl JsRuntime {
                 };
                 out.push(ferrum_render::text::WebFace {
                     slot: local_slot,
+                    widths: face.widths,
                     weights: face.weights,
                     italic: face.italic,
                     ranges: face.ranges.clone(),
@@ -3937,15 +3938,26 @@ impl JsRuntime {
                     return true;
                 }
             }
-            if !presentation_only && (self.now_ms() + 1.0 < frame_cap
-                || self.has_playing_media()
-                || self.channels.busy())
-                && !crate::interrupt::yield_requested()
-            {
-                let timer_deadline = (self.now_ms() + 1.5).min(frame_cap.max(self.now_ms() + 0.5));
-                dispatch!(crate::channels::tick(self, timer_deadline));
-                if self.now_ms() < timer_deadline && !crate::interrupt::yield_requested() {
-                    dispatch!(self.run_timers_bounded(now, timer_deadline, 1, false));
+            if !presentation_only && !crate::interrupt::yield_requested() {
+                // Repeatedly expensive rAF/observer callbacks must not
+                // indefinitely starve a lazy loader's continuation. Keep
+                // presentation-only frames free of these callbacks.
+                let start = self.now_ms();
+                let room = start + 1.0 < frame_cap || self.has_playing_media()
+                    || self.channels.busy();
+                let deadline = (start + 1.5).min(frame_cap.max(start + 0.5));
+                if room {
+                    dispatch!(crate::channels::tick(self, deadline));
+                }
+                if self.timers.is_empty() {
+                    self.scheduling.timer_wait_since = None;
+                } else if !crate::interrupt::yield_requested() {
+                    let since = self.scheduling.timer_wait_since.get_or_insert(start);
+                    let starved = start - *since >= 100.;
+                    if starved || (room && self.now_ms() < deadline) {
+                        self.scheduling.timer_wait_since = None;
+                        dispatch!(self.run_timers_bounded(now, deadline, 1, starved));
+                    }
                 }
             }
         }
