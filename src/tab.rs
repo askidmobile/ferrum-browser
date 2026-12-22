@@ -8438,6 +8438,14 @@ impl Tab {
                     if !self.scripts_ready.contains_key(&seq) {
                         break;
                     }
+                    // Same bounded-checkpoint gate as the ordered and
+                    // deferred queues: a dynamically ordered script must
+                    // not start while the previous script's Promise jobs
+                    // are still pending.
+                    if js.has_drainable_microtask_checkpoint() {
+                        self.deferred_tick_work = true;
+                        return;
+                    }
                     if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                         self.deferred_tick_work = true;
                         break;
