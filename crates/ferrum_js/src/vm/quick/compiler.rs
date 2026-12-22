@@ -8,6 +8,14 @@ type Build<T = ()> = Result<T, Reject>;
 
 const MAX_DEPTH: usize = 24;
 
+/// One entered lexical scope on the exit-order stack: an exception handler
+/// or a loop whose iterator closes on exit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ScopeMark {
+    Try,
+    Loop(usize),
+}
+
 struct Builder<'a> {
     // The name stack models visibility during compilation only. Runtime slots
     // are never re-used for different declarations in the same function.
@@ -17,6 +25,8 @@ struct Builder<'a> {
     loops: Vec<loops::Loop<'a>>,
     ops: Vec<Op>,
     strict: bool,
+    /// Entered scopes in entry order; abrupt exits walk it inside out.
+    scope_stack: Vec<ScopeMark>,
     /// Exception table entries; `Op::TryPush` references them by index.
     handlers: Vec<Handler>,
     /// Handlers active at the current program point (for `TryPop` counts on
@@ -62,6 +72,7 @@ pub(super) fn compile(ast: &FunctionAst) -> Build<Program> {
         loops: Vec::new(),
         ops: Vec::new(),
         strict: ast.strict,
+        scope_stack: Vec::new(),
         handlers: Vec::new(),
         handler_depth: 0,
         finally_depth: 0,
@@ -152,6 +163,7 @@ impl<'a> Builder<'a> {
         });
         self.push(Op::TryPush(idx))?;
         self.handlers[idx].start = self.ops.len();
+        self.scope_stack.push(ScopeMark::Try);
         self.handler_depth += 1;
         Ok(idx)
     }
@@ -639,14 +651,17 @@ impl<'a> Builder<'a> {
         // finally normal copy runs after both pops.
         if cat.is_some() {
             self.push(Op::TryPop)?;
+            self.scope_stack.pop();
             if fin.is_some() {
                 self.push(Op::TryPop)?;
+                self.scope_stack.pop();
                 self.handler_depth -= 1;
             }
             self.handler_depth -= 1;
         } else if let Some(h) = fin {
             self.handlers[h].end = body_end;
             self.push(Op::TryPop)?;
+            self.scope_stack.pop();
             self.handler_depth -= 1;
         }
         if cat.is_some() {

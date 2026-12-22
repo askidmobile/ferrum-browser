@@ -120,6 +120,13 @@ fn try_catch_finally_and_computed_callees_match_the_interpreter() {
             "[subject(3)]",
             "33",
         ),
+        // A labeled break out of two loops and a catch: the inner iterator
+        // closes inside the outer try, whose catch sees the cleanup error.
+        (
+            "function subject(it){outer:for(let i=0;i<1;i++){try{for(const x of it){break outer}}catch(e){return 'caught:'+e}}return 'ok'}",
+            "var it={[Symbol.iterator](){let n=0;return {next(){n+=1;return {value:n,done:n>2}},return(){throw 'clean'}}}};             [subject(it)]",
+            "caught:clean",
+        ),
         // try/catch/finally: the catch binding slot and the handler depth
         // stay balanced on both completion paths.
         (
