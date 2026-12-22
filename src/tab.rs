@@ -4337,7 +4337,7 @@ impl Tab {
                             }
                         }
                     }
-                } else if !has_blocking_ext {
+                } else if !has_blocking_ext && !rt.has_drainable_microtask_checkpoint() {
                     if rt.script_can_execute_in_current_doc(script_nid) {
                         let saved_cs = rt.push_current_script(Some(script_nid));
                         let _ = rt.eval_script(&inline_code);
