@@ -8475,6 +8475,13 @@ impl Tab {
             && js.written_scripts.is_empty()
             && !self.dom_load_events_fired
         {
+            // The final deferred script's bounded checkpoint slice can
+            // still leave its Promise jobs pending; deliver lifecycle
+            // events only after they finish, on a later pass.
+            if js.has_drainable_microtask_checkpoint() {
+                self.deferred_tick_work = true;
+                return;
+            }
             self.dom_load_events_fired = true;
             js.navigation_event("domContentLoadedEventStart");
             let doc_root = js.doc.root();
