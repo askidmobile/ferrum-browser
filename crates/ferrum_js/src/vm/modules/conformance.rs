@@ -22,7 +22,7 @@ impl JsRuntime {
         let result = if url.origin() == "https://test262.invalid"
             && let Some(bytes) = set.get(path.trim_start_matches('/'))
         {
-            self.accept_module(id, mime, bytes)
+            self.accept_module(id, mime, bytes, None)
         } else {
             let msg = format!("TypeError: missing offline fixture {path}");
             self.modules.entries[id].fetch_failed = true;
