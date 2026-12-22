@@ -2334,6 +2334,7 @@ impl Tab {
         self.document_interactive = true;
         self.dom_load_events_fired = true;
         self.complete_state_announced = true;
+        self.pending_async_scripts.clear();
         self.window_load_fired = true;
         self.frames.stop_loading(self.js.as_mut());
         if let Some(js) = &mut self.js {
@@ -3604,6 +3605,7 @@ impl Tab {
         self.next_script_seq = 1;
         self.dom_load_events_fired = false;
         self.complete_state_announced = false;
+        self.pending_async_scripts.clear();
         self.interaction.focused = None;
         self.next_dynamic_style_order = 10_000;
         self.svg_cache.clear();
@@ -8548,6 +8550,7 @@ impl Tab {
             && !self.pending_link_events.iter().any(|(_, _, k)| k.is_none())
             && js.pending_scripts.is_empty()
             && js.written_scripts.is_empty()
+            && self.pending_async_scripts.is_empty()
             && self.dynamic_ordered_scripts.is_empty() && !js.modules_pending()
             && js.frames.waiting == 0 && js.pending_frame_count == 0
             && !js.has_pending_iframe_nav()
