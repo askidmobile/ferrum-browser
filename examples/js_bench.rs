@@ -1,9 +1,36 @@
 //! Repeatable, allocation-sensitive JS workloads on an isolated document.
 //! Run with cargo run --locked --release --example js_bench.
 use ferrum_html::parse_html;
-use ferrum_js::{JsRuntime, JsVal, parser::parse_script};
+use ferrum_js::{
+    JsRuntime, JsVal, parser::parse_script,
+    value::{ObjectKind, PromiseState},
+};
 use ferrum_net::{HttpClient, Url};
 use std::{hint::black_box, time::Instant};
+
+// Async workloads return a pending promise. Both runners must observe the
+// completed result inside the timed window: this runner drains microtasks
+// and reads the fulfilled value; js_compare awaits each eval.
+fn settle(rt: &mut JsRuntime, label: &str, result: JsVal) -> JsVal {
+    let JsVal::Object(pid) = result else {
+        return result;
+    };
+    if !matches!(
+        rt.heap.get(pid.0).map(|cell| &cell.kind),
+        Some(ObjectKind::Promise(_))
+    ) {
+        return result;
+    }
+    rt.drain_microtasks();
+    match &rt.heap[pid.0].kind {
+        ObjectKind::Promise(data) => match &data.state {
+            PromiseState::Fulfilled(v) => v.clone(),
+            PromiseState::Rejected(v) => panic!("{label}: rejected with {v:?}"),
+            PromiseState::Pending => panic!("{label}: promise did not settle"),
+        },
+        _ => unreachable!(),
+    }
+}
 
 fn measure(label: &str, setup: &str, source: &str, expected: f64) {
     if std::env::args().any(|a| a == "--workloads") {
@@ -25,17 +52,19 @@ fn measure(label: &str, setup: &str, source: &str, expected: f64) {
     rt.eval_script(setup).unwrap();
     let program = parse_script(source).unwrap();
     if heap_mode {
-        // Allocation profile without core hooks: count new arena slots
-        // across back-to-back evals (nothing is reclaimed between them, so
-        // the freelist cannot hide allocations). The sweep afterwards
-        // truncates the arena to the last live slot, which bounds the
-        // post-GC footprint from above. Property/array payload memory is
-        // outside the arena and is not counted here.
+        // Allocation profile without core hooks: arena growth across
+        // back-to-back evals. This is a LOWER BOUND on allocations, not an
+        // exact count: slots recycled via the freelist and implicit
+        // collecting drains between jobs do not grow `heap.len()`. The
+        // sweep afterwards truncates the arena to the last live slot,
+        // which bounds the post-GC footprint from above. Property/array
+        // payload memory is outside the arena and is not counted here.
         rt.collect_garbage();
         let before = rt.heap.len();
         let evals = 4;
         for _ in 0..evals {
             let result = rt.eval_parsed(&program, 30_000_000).unwrap();
+            let result = settle(&mut rt, label, result);
             assert!(
                 matches!(result, JsVal::Number(n) if n == expected),
                 "{label} {result:?}"
@@ -44,7 +73,7 @@ fn measure(label: &str, setup: &str, source: &str, expected: f64) {
         let per_eval = (rt.heap.len() - before) / evals;
         rt.collect_garbage();
         println!(
-            "{label:18} new_slots/eval={per_eval:6} slots_after_gc={:6} arena_bytes_after_gc={}",
+            "{label:18} arena_growth/eval={per_eval:6} slots_after_gc={:6} arena_bytes_after_gc={}",
             rt.heap.len(),
             rt.heap.len() * std::mem::size_of::<ferrum_js::value::JsObject>(),
         );
@@ -56,6 +85,7 @@ fn measure(label: &str, setup: &str, source: &str, expected: f64) {
         let start = Instant::now();
         for _ in 0..batch {
             let result = rt.eval_parsed(black_box(&program), 30_000_000).unwrap();
+            let result = settle(&mut rt, label, result);
             assert!(
                 matches!(result,JsVal::Number(n) if n==expected),
                 "{label} {result:?}"
@@ -393,7 +423,7 @@ fn main() {
         "",
         concat!(
             "var s=0;var st=new Set();for(var i=0;i<4096;i++)st.add(i);",
-            "for(var i=0;i<4096;i++)s+=i;",
+            "for(var i=0;i<4096;i++){if(st.has(i))s+=i}",
             "for(var i=4096;i<8192;i++){if(!st.has(i))s+=1}s"
         ),
         8390656.,
@@ -501,14 +531,16 @@ fn main() {
     );
 
     // --- microtasks ---
+    // The chain awaits every step and resolves to the completed checksum,
+    // so both runners pay the continuations inside their timers.
     measure(
         "promise await",
         concat!(
             "async function step(i){await i;return i+1}",
-            "function chain(n){var s=0;for(var i=0;i<n;i++){s+=i;step(i)}return s}"
+            "async function chain(n){var s=0;for(var i=0;i<n;i++){s+=await step(i)}return s}"
         ),
         "chain(4096)",
-        8386560.,
+        8390656.,
     );
 
     // --- mixed page-like workload ---

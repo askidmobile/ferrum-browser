@@ -95,9 +95,12 @@ def run(command, **kwargs):
 
 def browser(path, workloads, batch):
     # Each workload runs in a clean Window, using the same global script
-    # and numeric result as Ferrum. Do not enable virtual time.
+    # and numeric result as Ferrum. Do not enable virtual time. Evals are
+    # awaited so async workloads settle inside the timed window, matching
+    # the microtask drain the Ferrum runner performs.
     data = json.dumps(workloads).replace("<", r"\u003c")
     page = """<!doctype html><meta charset="utf-8"><body><script>
+    (async () => {
     const rows = [];
     for (const [label, setup, source, expected] of WORKLOADS) {
         const doc = document.createElement("iframe");
@@ -108,7 +111,7 @@ def browser(path, workloads, batch):
         for (let t = 0; t < 11; t++) {
             const begin = performance.now();
             for (let i = 0; i < BATCH; i++) {
-                const value = execute(source);
+                const value = await execute(source);
                 if (value !== expected) throw new Error(label + " checksum " + value);
             }
             const dt = (performance.now() - begin) / BATCH;
@@ -118,6 +121,7 @@ def browser(path, workloads, batch):
         doc.remove();
     }
     document.body.textContent = JSON.stringify(rows);
+    })();
     </script>""".replace("BATCH", str(batch)).replace("WORKLOADS", data)
     with tempfile.TemporaryDirectory(prefix="ferrum-js-") as tmp:
         fixture = Path(tmp, "bench.html")
@@ -161,7 +165,16 @@ def main():
     for index in range(args.rounds):
         for name in order:
             rows = methods[name]()
-            if {k: v[1] for k, v in rows.items()} != expected:
+            if name == "before":
+                # A historical binary only shares the workloads that existed
+                # at its commit; validate the overlap and ignore the rest.
+                unknown = rows.keys() - expected.keys()
+                if unknown:
+                    raise RuntimeError(f"before: unknown workloads {sorted(unknown)}")
+                stale = [k for k, v in rows.items() if v[1] != expected[k]]
+                if stale:
+                    raise RuntimeError(f"before: checksums differ for {sorted(stale)}")
+            elif {k: v[1] for k, v in rows.items()} != expected:
                 raise RuntimeError(f"{name}: benchmark inputs or checksums differ")
             for label, (ms, _) in rows.items():
                 values[name][label].append(ms)
@@ -170,7 +183,8 @@ def main():
     print(f"Median milliseconds per execution, batch={args.batch}, rounds={args.rounds}")
     print("workload", *methods, "checksum", sep="\t")
     for label, checksum in expected.items():
-        print(label, *(f"{median(m[label]):.4f}" for m in values.values()), checksum, sep="\t")
+        cells = ["-" if not m[label] else f"{median(m[label]):.4f}" for m in values.values()]
+        print(label, *cells, checksum, sep="\t")
 
     # Geometric means of the Ferrum/Chrome ratio per workload group. A value
     # of 1.0 is parity; 26.0 means Ferrum takes 26 times as long.
