@@ -155,10 +155,7 @@ def command_test262(args):
     }
     if not results:
         results = {reference_name: reference}
-    for name in modes:
-        rows = reference if name == reference_name else results[name]
-        passed = sum(1 for status in rows.values() if status == "PASS")
-        print(f"[js_diff] {name}: pass {passed}/{len(rows)}")
+    print_summary(reference_name, reference, results)
     semantic, infra, missing = compare(
         reference, results, [name for name in modes if name != reference_name],
         "test262", args.max_report,
@@ -184,6 +181,38 @@ def run_corpus(name, assignments, args):
             result = f"runner exit {done.returncode}: {result or done.stderr.strip()}"
         outcomes[script.name] = (result, tuple(lines[1:]))
     return outcomes
+
+
+def parse_tsv_pair(value):
+    name, sign, path = value.partition("=")
+    if not sign or not name.strip():
+        raise argparse.ArgumentTypeError("--tsv must be NAME=PATH")
+    return name.strip(), Path(path)
+
+
+def print_summary(reference_name, reference, results):
+    for name in (reference_name, *results):
+        rows = reference if name == reference_name else results[name]
+        passed = sum(1 for status in rows.values() if status == "PASS")
+        print(f"[js_diff] {name}: pass {passed}/{len(rows)}")
+
+
+def command_compare(args):
+    """Compare already produced TSV reports against the reference mode."""
+    modes = modes_table(args.tsvs)
+    if args.reference not in modes:
+        parser_error(f"--reference {args.reference!r} is not among the reports")
+    reference = read_tsv(modes.pop(args.reference))
+    results = {name: read_tsv(path) for name, path in modes.items()}
+    print_summary(args.reference, reference, results)
+    semantic, infra, missing = compare(
+        reference, results, list(results), "tsv", args.max_report,
+    )
+    print(
+        f"[js_diff] tsv mismatches vs {args.reference}: "
+        f"semantic={len(semantic)} infra={len(infra)} missing={len(missing)}"
+    )
+    return 1 if (semantic or missing) else 0
 
 
 def command_corpus(args):
@@ -284,6 +313,15 @@ def main():
     add_common_arguments(test262)
     test262.set_defaults(func=command_test262)
 
+    comp = sub.add_parser("compare", help="compare already produced TSV reports")
+    comp.add_argument("--tsv", dest="tsvs", type=parse_tsv_pair, action="append",
+                      required=True, metavar="NAME=PATH", help="report, repeatable")
+    comp.add_argument("--reference", default="off",
+                      help="name of the AST reference mode (default: off)")
+    comp.add_argument("--max-report", type=int, default=50,
+                      help="print at most this many mismatches per kind")
+    comp.set_defaults(func=command_compare)
+
     corpus = sub.add_parser("corpus", help="compare a directory of .js scripts per mode")
     corpus.add_argument("dir", type=Path,
                         help="directory with scripts and optional .out files")
@@ -294,7 +332,8 @@ def main():
     corpus.set_defaults(func=command_corpus)
 
     args = parser.parse_args()
-    args.modes = modes_table(args.modes if args.modes is not None else [*DEFAULT_MODES])
+    if hasattr(args, "modes"):
+        args.modes = modes_table(args.modes if args.modes is not None else [*DEFAULT_MODES])
     if args.command == "test262" and not args.archive.exists():
         parser.error(f"archive not found: {args.archive}")
     if args.command == "corpus" and not args.dir.is_dir():
