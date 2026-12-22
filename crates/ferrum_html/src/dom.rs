@@ -5,6 +5,29 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Source of unique [`Document::epoch`] identities.
+static NEXT_DOCUMENT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Unique per live `Document` arena. Cloning a document allocates a fresh
+/// identity, so cross-document caches can never merge independent arenas,
+/// including the derived `Clone` of `Document`.
+#[derive(Debug)]
+pub struct ArenaEpoch(u64);
+
+impl ArenaEpoch {
+    #[inline]
+    pub fn get(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Clone for ArenaEpoch {
+    fn clone(&self) -> Self {
+        ArenaEpoch(NEXT_DOCUMENT_EPOCH.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 #[cfg(test)]
 mod tests;
@@ -680,6 +703,8 @@ pub struct Document {
     pub media_surfaces: HashMap<NodeId, MediaSurface>,
     /// Current selected resource and its density, independent of the src attribute.
     pub image_sources: HashMap<NodeId, SelectedImage>,
+    /// Unique per live `Document` arena; see [`ArenaEpoch`].
+    pub epoch: ArenaEpoch,
     pub dirty_generation: u64,
     /// Generation counter incremented only on mutations that can affect a
     /// rendered document tree (excludes detached `alloc_node` and mutations on
@@ -744,6 +769,7 @@ impl Document {
             media_elements: Vec::new(),
             media_surfaces: HashMap::new(),
             image_sources: HashMap::new(),
+            epoch: ArenaEpoch(NEXT_DOCUMENT_EPOCH.fetch_add(1, Ordering::Relaxed)),
             dirty_generation: 1,
             visual_generation: 1,
             tree_mutations: HashMap::new(),
@@ -761,6 +787,11 @@ impl Document {
     }
 
     #[inline]
+    /// Assigns a fresh arena identity.
+    pub fn reepoch(&mut self) {
+        self.epoch = ArenaEpoch(NEXT_DOCUMENT_EPOCH.fetch_add(1, Ordering::Relaxed));
+    }
+
     pub fn root(&self) -> NodeId {
         NodeId(0)
     }
