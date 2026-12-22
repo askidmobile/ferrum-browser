@@ -4483,8 +4483,17 @@ impl Tab {
         self.deferred_tick_work = false;
         // While the document is still loading, JS drains run on a finite
         // slice (see JsRuntime::page_loading) so paint and input keep
-        // getting serviced between portions.
-        let loading = self.is_loading();
+        // getting serviced between portions. Script initialization counts
+        // as loading too: the last network response can leave ordered,
+        // deferred or yielded-checkpoint work outstanding, and that
+        // checkpoint must not run unbounded before its next slice.
+        let loading = self.is_loading()
+            || !self.ordered_scripts.is_empty()
+            || !self.defer_scripts.is_empty()
+            || self
+                .js
+                .as_ref()
+                .is_some_and(JsRuntime::has_drainable_microtask_checkpoint);
         if let Some(js) = &mut self.js {
             js.page_loading = loading;
             self.frames.with_children(js, |rt| rt.page_loading = loading);
