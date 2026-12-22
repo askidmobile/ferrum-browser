@@ -99,6 +99,8 @@ fn median_ms(rt: &mut JsRuntime, setup: &str, source: &str, batch: usize) -> f64
 #[test]
 #[ignore = "benchmark: cargo test --release -p ferrum_js --test js_error_stack -- --ignored --nocapture"]
 fn bench_error_creation_costs() {
+    // The error is constructed inside lvl(0) so the snapshot is captured at
+    // the advertised stack depth, not at the trial frame.
     let scenarios: [(&str, &str, &str, usize); 4] = [
         (
             "shallow new Error",
@@ -109,8 +111,8 @@ fn bench_error_creation_costs() {
         (
             "throw+catch depth 12",
             concat!(
-                "function lvl(n,err){if(n===0)throw err;lvl(n-1,err)}",
-                "function trial(){try{lvl(12,new Error('deep'))}catch(e){return e}}"
+                "function lvl(n){if(n===0)throw new Error('deep');lvl(n-1)}",
+                "function trial(){try{lvl(12)}catch(e){return e}}"
             ),
             r#"var sink;for(var i=0;i<20000;i++){sink=trial();}"#,
             3,
@@ -118,8 +120,8 @@ fn bench_error_creation_costs() {
         (
             "throw+catch depth 32",
             concat!(
-                "function lvl(n,err){if(n===0)throw err;lvl(n-1,err)}",
-                "function trial(){try{lvl(32,new Error('deep'))}catch(e){return e}}"
+                "function lvl(n){if(n===0)throw new Error('deep');lvl(n-1)}",
+                "function trial(){try{lvl(32)}catch(e){return e}}"
             ),
             r#"var sink;for(var i=0;i<10000;i++){sink=trial();}"#,
             3,
@@ -127,8 +129,8 @@ fn bench_error_creation_costs() {
         (
             "throw+catch with stack read",
             concat!(
-                "function lvl(n,err){if(n===0)throw err;lvl(n-1,err)}",
-                "function trial(){try{lvl(12,new Error('deep'))}catch(e){return e.stack.length}}"
+                "function lvl(n){if(n===0)throw new Error('deep');lvl(n-1)}",
+                "function trial(){try{lvl(12)}catch(e){return e.stack.length}}"
             ),
             r#"var sink;for(var i=0;i<20000;i++){sink=trial();}"#,
             3,
