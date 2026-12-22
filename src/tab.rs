@@ -5767,10 +5767,18 @@ impl Tab {
                 }
                 // Same bounded replay of ready async scripts deferred by a
                 // pending checkpoint, so scrolling cannot postpone them.
+                // A short slice retains the remainder for the next pass.
+                let replay_deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(4);
+                let mut replayed = false;
                 while !self.pending_async_scripts.is_empty()
                     && !ferrum_js::Interrupt::requested()
                     && !ferrum_js::Interrupt::yield_requested()
                 {
+                    if replayed && std::time::Instant::now() >= replay_deadline {
+                        self.deferred_tick_work = true;
+                        break;
+                    }
                     let Some(js) = &mut self.js else { break };
                     if js.has_drainable_microtask_checkpoint() {
                         self.deferred_tick_work = true;
@@ -5778,6 +5786,7 @@ impl Tab {
                     }
                     let (nid, ready) = self.pending_async_scripts.remove(0);
                     Self::run_external_script(js, nid, ready);
+                    replayed = true;
                 }
             }
         }
