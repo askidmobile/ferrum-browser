@@ -1010,6 +1010,9 @@ pub struct Tab {
     scripts_ready: HashMap<usize, ReadyScript>,
     next_script_seq: usize,
     dom_load_events_fired: bool,
+    /// readyState `complete` + loadEventStart announced; the window
+    /// `load` event itself may still wait for a settled checkpoint.
+    complete_state_announced: bool,
     next_dynamic_style_order: usize,
     font_set: fonts::FontSet,
     pub svg_cache: HashMap<ferrum_layout::SvgCacheKey, RgbaImage>,
@@ -1451,6 +1454,7 @@ impl Tab {
             scripts_ready: HashMap::new(),
             next_script_seq: 1,
             dom_load_events_fired: false,
+            complete_state_announced: false,
             next_dynamic_style_order: 10_000,
             font_set: fonts::FontSet::default(),
             svg_cache: HashMap::new(),
@@ -2325,6 +2329,7 @@ impl Tab {
         let was_complete = self.window_load_fired;
         self.document_interactive = true;
         self.dom_load_events_fired = true;
+        self.complete_state_announced = true;
         self.window_load_fired = true;
         self.frames.stop_loading(self.js.as_mut());
         if let Some(js) = &mut self.js {
@@ -3594,6 +3599,7 @@ impl Tab {
         self.scripts_ready.clear();
         self.next_script_seq = 1;
         self.dom_load_events_fired = false;
+        self.complete_state_announced = false;
         self.interaction.focused = None;
         self.next_dynamic_style_order = 10_000;
         self.svg_cache.clear();
@@ -8509,9 +8515,24 @@ impl Tab {
             && js.frames.waiting == 0 && js.pending_frame_count == 0
             && !js.has_pending_iframe_nav()
         {
+            // A DOMContentLoaded listener can enqueue a finite chain that
+            // exceeds the loading slice, and the complete-state
+            // readystatechange handler can do the same; announce complete
+            // and deliver the window `load` event only in settled passes.
+            if js.has_drainable_microtask_checkpoint() {
+                self.deferred_tick_work = true;
+                return;
+            }
+            if !self.complete_state_announced {
+                self.complete_state_announced = true;
+                js.set_ready_state("complete");
+                js.navigation_event("loadEventStart");
+                if js.has_drainable_microtask_checkpoint() {
+                    self.deferred_tick_work = true;
+                    return;
+                }
+            }
             self.window_load_fired = true;
-            js.set_ready_state("complete");
-            js.navigation_event("loadEventStart");
             self.frames.with_children(js, |js| {
                 let _ = dispatch_dom_event(
                     js,
