@@ -46,7 +46,7 @@ impl Fragment {
         if let Some(id) = node.dom_node {
             self.targets.contains(&id) || self.ancestors.contains(&id)
         } else {
-            node.pseudo_origin.is_none() && node.children.iter().any(|child| self.needed(child))
+            node.pseudo_origin.is_none() && node.children().iter().any(|child| self.needed(child))
         }
     }
 
@@ -109,13 +109,12 @@ impl Fragment {
         let mut out = LayoutNode::new(id, node.style.clone());
         out.dims = node.dims.clone();
         out.is_fixed = node.is_fixed;
-        for child in &node.children {
+        for child in node.children() {
             // Skip unrelated generated decoration on an ancestor. It can
             // have no real DOM target below it. Inside the moving subtree
             // keep the already positioned decoration as a static box.
             if moving || self.needed(child) {
-                out.children
-                    .push(self.branch(doc, child, id.unwrap_or(parent), moving)?);
+                out.add_child(self.branch(doc, child, id.unwrap_or(parent), moving)?);
             }
         }
         Some(out)
@@ -215,7 +214,7 @@ impl Scene {
         if foreground && !tree.independent_root_plane(scroll, z, &part.targets) {
             return None;
         }
-        let root = part.branch(&js.doc, &tree.root, part.doc.root(), false)?;
+        let root = part.branch(&js.doc, tree.root(), part.doc.root(), false)?;
         if part.targets.iter().any(|id| !part.remap.contains_key(id)) {
             return None;
         }
