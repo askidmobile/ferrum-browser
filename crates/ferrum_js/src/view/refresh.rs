@@ -249,7 +249,7 @@ impl View {
         self.fallback_styles.clear();
         self.fallback_key = None;
         self.boxes.clear();
-        let extent = visit(self, doc, &tree.root, fonts);
+        let extent = visit(self, doc, tree.root(), fonts);
         self.content_size = (extent.right, tree.content_height);
         // A CSSOM read can force layout before the next paint. Remove stale
         // offsets immediately when the scrollport resized or stopped clipping.
@@ -352,7 +352,7 @@ impl JsRuntime {
         self.view.child_projected.borrow_mut().remove(&realm);
         let mut tmp_boxes = HashMap::new();
         let extent = self.with_realm(realm, |rt| {
-            visit_into(&mut tmp_boxes, &mirror_doc, &tree.root, &mut rt.fonts)
+            visit_into(&mut tmp_boxes, &mirror_doc, tree.root(), &mut rt.fonts)
         });
         let content_size = (extent.right, tree.content_height);
         let mut new_nodes = Vec::with_capacity(mirror_to_live.len());

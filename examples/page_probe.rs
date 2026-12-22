@@ -136,7 +136,7 @@ fn report_boxes(tab: &ferrum_browser::tab::Tab, selectors: &[String]) {
         let ids = ferrum_css::query_selector_all(doc, doc.root(), selector).expect("invalid CSS selector");
         requested.extend(ids.into_iter().take(16));
     }
-    let mut todo = vec![(&layout.root, None, 0usize, 0usize)];
+    let mut todo = vec![(layout.root(), None, 0usize, 0usize)];
     let mut printed = 0;
     while let Some((node, owner, depth, remaining)) = todo.pop() {
         let matched = node.dom_node.is_some_and(|id| requested.contains(&id));
@@ -176,7 +176,7 @@ fn report_boxes(tab: &ferrum_browser::tab::Tab, selectors: &[String]) {
             if printed>=384 {break;}
         }
         let next_depth = if matched { 4 } else { remaining.saturating_sub(1) };
-        for child in node.children.iter().rev() {
+        for child in node.children().iter().rev() {
             todo.push((child,node.dom_node.map(|n| n.0),depth+1,next_depth));
         }
     }

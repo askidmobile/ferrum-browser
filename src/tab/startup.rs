@@ -127,7 +127,7 @@ impl Tab {
 }
 
 fn has_visible_text(tree: &LayoutTree, scroll_y: f32) -> bool {
-    let mut nodes = vec![&tree.root];
+    let mut nodes = vec![tree.root()];
     while let Some(node) = nodes.pop() {
         if node.style.opacity <= 0. {
             continue;
@@ -144,7 +144,7 @@ fn has_visible_text(tree: &LayoutTree, scroll_y: f32) -> bool {
         }) {
             return true;
         }
-        nodes.extend(node.children.iter().rev());
+        nodes.extend(node.children().iter().rev());
     }
     false
 }
