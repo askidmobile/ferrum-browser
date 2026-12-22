@@ -791,10 +791,12 @@ fn async_script_handlers_wait_for_inline_scripts_queued_on_stylesheets() {
     let mut page = TestPage::open(&format!("{base}/"));
     // The polled expression must tolerate the document still being blocked
     // on the style sheet (`__log` does not exist yet), without logging
-    // uncaught errors that would pollute the console assertion below.
+    // uncaught errors that would pollute the console assertion below. The
+    // two requests complete on separate connections and worker threads, so
+    // their handler order is not deterministic: compare sorted entries.
     page.wait_until(
-        "String(window.__log) === 'undefined' ? '' : window.__log.join(',')",
-        "emit:load,emit:error",
+        "String(window.__log) === 'undefined' ? '' : window.__log.slice().sort().join(',')",
+        "emit:error,emit:load",
         Duration::from_secs(6),
     );
     // The handlers must have observed the inline-created `window.bus`,
