@@ -1068,8 +1068,10 @@ impl Program {
                 Step::Value(item)
             }
             Op::IterClose => {
-                iterators.pop().unwrap().finish(rt, Ok(()))?;
+                // The metadata pops before the fallible finish: an error from
+                // the iterator's `return()` must not leave stale entries.
                 iter_handlers.pop();
+                iterators.pop().unwrap().finish(rt, Ok(()))?;
                 Step::Continue
             }
             Op::TryPush(handler) => {

@@ -127,6 +127,13 @@ fn try_catch_finally_and_computed_callees_match_the_interpreter() {
             "[subject()]",
             "",
         ),
+        // The same shape in a loop: tracked entries must not accumulate and
+        // stale pops must not leak across iterations.
+        (
+            "function subject(n){let r='';let c=0;while(c<n){try{throw c}catch(e){r+=e}finally{c+=1}}return r+':'+c}",
+            "[subject(3)]",
+            "012:3",
+        ),
         // A return inside a for-of nested between two catches: the inner
         // catch is out of scope when the iterator closes, so the outer one
         // sees the cleanup error.
@@ -134,6 +141,13 @@ fn try_catch_finally_and_computed_callees_match_the_interpreter() {
             "function subject(it){try{for(const x of it){try{return x}catch(e){return 'wrong'}}}catch(e){return 'outer'+e}}",
             "var it={[Symbol.iterator](){let n=0;return {next(){n+=1;return {value:n,done:n>2}},return(){throw 'clean'}}}};             [subject(it)]",
             "outerclean",
+        ),
+        // A break inside a for-of wrapped by a try: the close runs inside
+        // that try, so the cleanup error reaches its catch.
+        (
+            "function subject(it){try{for(const x of it){break}}catch(e){return 'caught:'+e}}",
+            "var it={[Symbol.iterator](){let n=0;return {next(){n+=1;return {value:n,done:n>2}},return(){throw 'clean'}}}};             [subject(it)]",
+            "caught:clean",
         ),
         // A break crossing a try inside the loop: the iterator close runs
         // outside that catch, so the cleanup error escapes the function.
