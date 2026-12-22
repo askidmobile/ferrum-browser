@@ -1405,6 +1405,14 @@ impl Document {
             }
             cur = parent;
         }
+        // The candidate being an ancestor of the indexed element precedes it.
+        let mut cur = first;
+        while let Some(parent) = self.nodes.get(cur.0).and_then(|node| node.parent) {
+            if parent == candidate {
+                return true;
+            }
+            cur = parent;
+        }
         let cand_parent = self.nodes.get(candidate.0).and_then(|node| node.parent);
         if self.nodes.get(first.0).and_then(|node| node.parent) == cand_parent {
             // Siblings: `append_child` places the candidate after all of them.

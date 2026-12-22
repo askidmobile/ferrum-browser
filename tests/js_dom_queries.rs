@@ -109,6 +109,34 @@ fn snapshots_keep_old_nodes_but_do_not_share_js_objects_or_roots() {
 }
 
 #[test]
+fn ancestor_and_detached_trees_keep_the_first_tree_order_match() {
+    let mut rt = page();
+    // An ancestor claiming an id already held by its descendant becomes the
+    // first match; disconnecting the winner restores the next element.
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+            const host = document.createElement('div');
+            host.innerHTML = '<span id=dup></span>';
+            document.body.appendChild(host);
+            const span = host.firstChild;
+            const inside = document.getElementById('dup') === span;
+            host.id = 'dup';
+            const withHost = document.getElementById('dup') === host &&
+                document.querySelector('#dup') === host && dup === host;
+            host.remove();
+            const detached = document.getElementById('dup') === null;
+            document.body.appendChild(host);
+            const back = document.getElementById('dup') === host;
+            [inside, withHost, detached, back].join('|')
+            "#
+        ),
+        "true|true|true|true"
+    );
+}
+
+#[test]
 fn dynamic_matching_rechecks_state_without_a_tree_mutation() {
     let mut rt = page();
     let check = rt.doc.get_element_by_id("check").unwrap();
