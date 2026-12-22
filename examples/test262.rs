@@ -185,6 +185,14 @@ fn main() -> io::Result<()> {
         eprintln!("Unable to limit test worker memory: {e}");
         std::process::exit(78);
     }
+    // Differential runners select the quick tier per process; an unknown
+    // spelling must abort instead of silently benchmarking `auto`.
+    if let Ok(value) = std::env::var("FERRUM_QUICK_MODE")
+        && ferrum_js::vm::QuickMode::parse(&value).is_none()
+    {
+        eprintln!("Unknown FERRUM_QUICK_MODE value '{value}' (expected auto, off or force)");
+        std::process::exit(78);
+    }
     let steps = std::env::args()
         .nth(1)
         .map(|s| {
@@ -256,6 +264,13 @@ fn main() -> io::Result<()> {
             out.flush()?;
         }
         line.clear();
+    }
+    // The summary goes to stderr: stdout only carries per-case records.
+    if ferrum_js::vm::coverage_enabled() {
+        eprintln!(
+            "{}",
+            ferrum_js::vm::format_coverage(&ferrum_js::vm::take_coverage())
+        );
     }
     Ok(())
 }

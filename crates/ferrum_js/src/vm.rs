@@ -70,7 +70,9 @@ pub(crate) mod wasm;
 mod chain;
 mod calls;
 pub(crate) mod quick;
+pub use quick::coverage::{QuickCoverage, coverage_enabled, format_coverage, take_coverage};
 pub use quick::profile::{CompileProfile, FallbackReason, FunctionCost, FunctionProfile};
+pub use quick::{QuickMode, quick_mode};
 use quick::profile::Path as DispatchPath;
 mod reclaim;
 pub(crate) mod array;
@@ -3747,11 +3749,16 @@ impl JsRuntime {
         } else {
             false
         };
-        let res = self.exec_stmt_list(stmts, global_env, JsVal::Object(self.global_obj))
-            .map(|flow| match flow {
-                StmtFlow::Normal(v) | StmtFlow::Return(v) => v,
-                _ => JsVal::Undefined,
-            });
+        let res = {
+            // Top-level script code belongs to the AST tier unless a called
+            // function pushes its own tier above it.
+            let _tier = quick::coverage::TierGuard::interpreted();
+            self.exec_stmt_list(stmts, global_env, JsVal::Object(self.global_obj))
+                .map(|flow| match flow {
+                    StmtFlow::Normal(v) | StmtFlow::Return(v) => v,
+                    _ => JsVal::Undefined,
+                })
+        };
         if pushed_top {
             self.active_calls.pop();
         }
@@ -6495,6 +6502,7 @@ impl JsRuntime {
                 this_val
             };
             let tiny = code.tiny && extra.as_ref().is_none_or(|e| e.home.is_none());
+            quick::coverage::note_call_bytecode();
             if let Some(tracker) = &mut self.perf.functions {
                 tracker.route(DispatchPath::Bytecode);
             }
@@ -6663,6 +6671,7 @@ impl JsRuntime {
                 // lookup. An ordinary method may use its actual receiver.
                 let candidate = new_target.is_none() && !self.envs[closure.0].with_active;
                 if candidate && let Some(program) = ast.quick.ready() {
+                    quick::coverage::note_call_bytecode();
                     if let Some(tracker) = &mut self.perf.functions {
                         tracker.route(DispatchPath::Bytecode);
                     }
@@ -6674,6 +6683,17 @@ impl JsRuntime {
                 if candidate {
                     quick::Site::request(&ast, self, &mut probe);
                 }
+                quick::coverage::note_call_interpreted(|| {
+                    if new_target.is_some() {
+                        FallbackReason::Constructor
+                    } else if !candidate {
+                        FallbackReason::DynamicScope
+                    } else {
+                        ast.quick.reason()
+                    }
+                });
+                // Everything below this point charges steps on the AST tier.
+                let _tier = quick::coverage::TierGuard::interpreted();
                 if let Some(tracker) = &mut self.perf.functions {
                     let reason = if new_target.is_some() {
                         FallbackReason::Constructor
@@ -6873,6 +6893,9 @@ impl JsRuntime {
     #[inline]
     fn check_budget(&mut self) -> Result<(), JsVal> {
         if self.step_budget & 1023 == 0 {
+            // Coverage sampling rides the already-expensive slow path, so
+            // the per-step fast path stays untouched.
+            quick::coverage::sample_charge();
             if ferrum_platform::stack_is_low() {
                 return Err(self.throw_str("RangeError: Maximum call stack size exceeded"));
             }

@@ -3,6 +3,10 @@ use ferrum_html::parse_html;
 mod access;
 mod loops;
 
+// The tier mode and the coverage switches are process-wide, so every test
+// that reads or writes them serializes on this lock.
+pub(super) static MODE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn runtime() -> JsRuntime {
     JsRuntime::new(
         parse_html("<body>"),
@@ -271,6 +275,7 @@ fn unsupported_scopes_and_syntax_remain_interpreted() {
 
 #[test]
 fn compiler_publishes_code_only_for_hot_functions() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = runtime();
     rt.eval_script("function subject(o){return o.x}").unwrap();
     let ast = definition(&mut rt);
@@ -538,6 +543,7 @@ fn strict_tail_calls_preserve_receiver_and_constant_native_depth() {
 
 #[test]
 fn syntax_rejections_are_distinct_from_temporary_failures() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = runtime();
     rt.eval_script("function subject(n){while(n>1)n--;return n}")
         .unwrap();
@@ -596,6 +602,7 @@ fn profile_resets_and_separates_native_and_compiled_calls() {
 
 #[test]
 fn expensive_nontrivial_calls_move_the_next_attempt_forward() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = runtime();
     rt.eval_script("function subject(a){let n=a;return n+1}")
         .unwrap();
@@ -688,4 +695,149 @@ fn fused_binary_operands_preserve_order_tdz_and_budget() {
         assert_eq!(expected.0, result);
         assert_eq!(execute(definition, script, true), expected);
     }
+}
+
+#[test]
+fn force_mode_lifts_the_operation_budget_and_off_never_publishes() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_mode_for_test(QuickMode::Auto);
+    let oversized = format!("function subject(){{let s=0;{}return s}}", "s+=1;".repeat(300));
+    let mut rt = runtime();
+    rt.eval_script(&oversized).unwrap();
+    let ast = definition(&mut rt);
+    assert_eq!(compile(&ast).unwrap_err(), Reject::Limit, "{oversized}");
+
+    // Force compiles the same body and publishes on the first request.
+    set_mode_for_test(QuickMode::Force);
+    let program = compile(&ast).expect("force compiles beyond MAX_OPS");
+    assert!(program.ops.len() > MAX_OPS);
+    assert!(ast.quick.code.get().is_none());
+    Site::request(&ast, &rt, &mut None);
+    assert!(ast.quick.code.get().is_some());
+    let value = rt.eval_script("subject()").unwrap();
+    // The compiled result agrees with the interpreter run of the same body.
+    let mut interpreted = runtime();
+    interpreted.eval_script(&oversized).unwrap();
+    let expected = interpreted.eval_script("subject()").unwrap();
+    assert_eq!(interpreted.val_to_string(&expected), "300");
+    assert_eq!(rt.val_to_string(&value), "300");
+
+    // Semantic declines stay terminal in force mode.
+    let mut scope = runtime();
+    scope.eval_script("function subject(a){return arguments[0]}").unwrap();
+    let subject = definition(&mut scope);
+    Site::request(&subject, &scope, &mut None);
+    assert!(subject.quick.code.get().is_none());
+    assert_eq!(subject.quick.reason(), Reject::DynamicScope);
+
+    // Off never schedules, never publishes and keeps the site cold.
+    set_mode_for_test(QuickMode::Off);
+    let mut off = runtime();
+    off.eval_script("function subject(a){return a+1}").unwrap();
+    let cold = definition(&mut off);
+    for _ in 0..(RETRY * 2) {
+        Site::request(&cold, &off, &mut None);
+    }
+    assert!(cold.quick.code.get().is_none());
+    assert_eq!(cold.quick.reason(), Reject::Cold);
+    set_mode_for_test(QuickMode::Auto);
+}
+
+#[test]
+fn force_mode_retransient_pressure_publishes_after_the_cadence() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_mode_for_test(QuickMode::Force);
+    let mut rt = runtime();
+    rt.eval_script("function subject(a){return a+1}").unwrap();
+    let ast = definition(&mut rt);
+    // Simulated past pressure: the retry cadence holds back the next
+    // attempt until the counter reaches RETRY, then one attempt publishes.
+    ast.quick.declined(Reject::Capacity);
+    for _ in 1..RETRY {
+        Site::request(&ast, &rt, &mut None);
+    }
+    assert!(ast.quick.code.get().is_none());
+    Site::request(&ast, &rt, &mut None);
+    assert!(ast.quick.code.get().is_some());
+    set_mode_for_test(QuickMode::Auto);
+}
+
+#[test]
+fn coverage_counters_separate_calls_steps_and_reasons() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    coverage::set_enabled(true);
+    let _ = coverage::take_coverage();
+
+    // Pure AST: a top-level loop with a property read charges steps without
+    // any user call (arithmetic loops would take the numeric VM instead).
+    let mut ast_only = runtime();
+    ast_only
+        .eval_script("var o={a:1},t=0;for(let j=0;j<6000;j++)t+=o.a;t")
+        .unwrap();
+    let snapshot = coverage::take_coverage();
+    assert!(
+        snapshot.steps_ast > 0,
+        "{}",
+        format_coverage(&snapshot)
+    );
+
+    // Bytecode: a manually compiled subject accounts for every call. The
+    // if/else in the body keeps the loop off the numeric register VM.
+    // Parallel tests share the process-wide counters, so the assertions
+    // below hold as lower bounds for our own contribution.
+    let _ = coverage::take_coverage();
+    let mut rt = runtime();
+    rt.eval_script("function subject(a){let s=0;for(let i=0;i<64;i++){if(i>60)s+=2;else s+=a}return s}")
+        .unwrap();
+    let ast = definition(&mut rt);
+    ast.quick.calls.store(WARMUP, Ordering::Relaxed);
+    ast.quick
+        .code
+        .set(Box::new(compile(&ast).unwrap()))
+        .unwrap();
+    rt.eval_script("var t=0;for(let j=0;j<300;j++)t+=subject(2);t").unwrap();
+    let snapshot = coverage::take_coverage();
+    assert!(
+        snapshot.calls_bytecode >= 300,
+        "{}",
+        format_coverage(&snapshot)
+    );
+    assert!(
+        snapshot.steps_bytecode > 0,
+        "{}",
+        format_coverage(&snapshot)
+    );
+
+    // Interpreted dispatches carry their reason: constructors can never
+    // enter the tier.
+    let _ = coverage::take_coverage();
+    let mut ctor = runtime();
+    ctor.eval_script("function subject(v){this.v=v} new subject(1);new subject(2)").unwrap();
+    let snapshot = coverage::take_coverage();
+    assert!(
+        snapshot.interpreted_by_reason[Reject::Constructor as usize] >= 2,
+        "{}",
+        format_coverage(&snapshot)
+    );
+    assert!(
+        snapshot.calls_interpreted >= 2,
+        "{}",
+        format_coverage(&snapshot)
+    );
+
+    // Compilation declines are counted by reason.
+    let _ = coverage::take_coverage();
+    let mut looped = runtime();
+    looped.eval_script("function subject(n){while(n>1)n--;return n}").unwrap();
+    assert_eq!(compile(&definition(&mut looped)).unwrap_err(), Reject::Loop);
+    definition(&mut looped).quick.declined(Reject::Loop);
+    let snapshot = coverage::take_coverage();
+    assert!(
+        snapshot.rejected_by_reason[Reject::Loop as usize] >= 1,
+        "{}",
+        format_coverage(&snapshot)
+    );
+
+    let _ = coverage::take_coverage();
+    coverage::set_enabled(false);
 }

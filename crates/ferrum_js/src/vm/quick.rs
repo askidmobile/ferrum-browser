@@ -8,6 +8,7 @@ use std::sync::{
     mpsc,
 };
 
+pub(crate) mod coverage;
 mod access;
 mod compiler;
 use access::{Field, Outer, Returned};
@@ -15,6 +16,75 @@ pub(super) mod pool;
 pub(super) mod profile;
 use compiler::{compile, eligible};
 use profile::FallbackReason as Reject;
+
+/// Execution mode of the quick bytecode tier, selected by FERRUM_QUICK_MODE.
+/// `auto` (the default) keeps today's warmup-driven behaviour bit for bit,
+/// `off` disables the tier so every user function runs in the AST
+/// interpreter, and `force` compiles every compiler-eligible function on its
+/// first call with the per-function operation budget lifted (the process-wide
+/// cache memory limits still apply; functions the compiler declines for
+/// semantic reasons - suspensions, `with`, `eval`, debug hooks and the like -
+/// remain interpreted).
+///
+/// The switch governs only this tier. A future execution path (e.g. the v2
+/// register bytecode) joins the differential bench through its own switch
+/// and composes with `Off` here, so `Off` stays the pure AST reference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum QuickMode {
+    #[default]
+    Auto,
+    Off,
+    Force,
+}
+
+impl QuickMode {
+    /// Only the documented spellings are accepted; runners reject unknown
+    /// values loudly instead of silently falling back to `auto`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "off" => Some(Self::Off),
+            "force" => Some(Self::Force),
+            _ => None,
+        }
+    }
+
+    fn from_env() -> Self {
+        std::env::var("FERRUM_QUICK_MODE")
+            .ok()
+            .and_then(|value| Self::parse(&value))
+            .unwrap_or(Self::Auto)
+    }
+}
+
+// 0 means "not read from the environment yet"; otherwise QuickMode as u8 + 1.
+static MODE: AtomicU8 = AtomicU8::new(0);
+
+/// The effective tier mode for this process. Workers inherit it: the value is
+/// read from the environment once and shared by every runtime in the process.
+pub fn quick_mode() -> QuickMode {
+    match MODE.load(Ordering::Acquire) {
+        0 => {
+            let selected = QuickMode::from_env();
+            MODE.store(selected as u8 + 1, Ordering::Release);
+            selected
+        }
+        1 => QuickMode::Auto,
+        2 => QuickMode::Off,
+        _ => QuickMode::Force,
+    }
+}
+
+fn mode() -> QuickMode {
+    quick_mode()
+}
+
+/// Overrides the environment selection for tests. Mode-dependent unit tests
+/// serialize on the test lock because the mode is process-wide.
+#[cfg(test)]
+pub(crate) fn set_mode_for_test(selected: QuickMode) {
+    MODE.store(selected as u8 + 1, Ordering::Release);
+}
 
 #[cfg(test)]
 mod tests;
@@ -115,6 +185,7 @@ impl Site {
 
     fn declined(&self, reason: Reject) {
         self.reason.store(reason as u8, Ordering::Relaxed);
+        coverage::note_rejected(reason);
         // Retrying a syntax error on each invocation would saturate the
         // compiler. Only transient resource pressure gets another chance.
         if matches!(
@@ -138,15 +209,53 @@ impl Site {
         rt: &JsRuntime,
         probe: &mut Option<Probe<'a>>,
     ) {
-        let calls = ast.quick.calls.load(Ordering::Acquire);
-        if calls < WARMUP
-            || (calls < RETRY
-                && matches!(
-                    ast.quick.reason(),
-                    Reject::QueueFull | Reject::Capacity | Reject::Unavailable
-                ))
-        {
-            Self::warmup(ast, rt, probe);
+        match mode() {
+            QuickMode::Off => {}
+            QuickMode::Force => Self::force_compile(ast),
+            QuickMode::Auto => {
+                let calls = ast.quick.calls.load(Ordering::Acquire);
+                if calls < WARMUP
+                    || (calls < RETRY
+                        && matches!(
+                            ast.quick.reason(),
+                            Reject::QueueFull | Reject::Capacity | Reject::Unavailable
+                        ))
+                {
+                    Self::warmup(ast, rt, probe);
+                }
+            }
+        }
+    }
+
+    /// Force mode compiles synchronously on the calling thread, so every
+    /// eligible function runs bytecode from its second call and the tier
+    /// stays deterministic for differential runs. Panics are routed to
+    /// `Unavailable` exactly like the background pool does.
+    #[cold]
+    fn force_compile(ast: &Arc<FunctionAst>) {
+        let site = &ast.quick;
+        if site.code.get().is_some() {
+            return;
+        }
+        match site.reason() {
+            Reject::Cold | Reject::Pending => {}
+            // Transient resource pressure is retried on the same cadence as
+            // auto warmup: `declined` restarts the counter after each miss.
+            Reject::QueueFull | Reject::Capacity | Reject::Unavailable => {
+                if site.calls.fetch_add(1, Ordering::Relaxed) + 1 < RETRY {
+                    return;
+                }
+            }
+            // A deterministic rejection cannot succeed on a retry.
+            _ => return,
+        }
+        let lowered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile(ast)))
+            .unwrap_or(Err(Reject::Unavailable));
+        match lowered {
+            Ok(program) => {
+                let _ = site.code.set(Box::new(program));
+            }
+            Err(reason) => site.declined(reason),
         }
     }
 
@@ -486,6 +595,9 @@ impl Program {
         tiny: bool,
         next: &mut Option<calls::Call>,
     ) -> Result<JsVal, JsVal> {
+        // Step charges made by this invocation, including those of nested
+        // non-user dispatches, belong to the bytecode tier.
+        let _tier = coverage::TierGuard::bytecode();
         // Match the normal call's GC boundary. Getters and coercions can
         // reenter the VM, so each invocation owns its scratch storage.
         let mut frame = rt
