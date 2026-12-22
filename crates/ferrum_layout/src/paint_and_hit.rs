@@ -1986,6 +1986,72 @@ pub fn find_scrollable_container_at(
 }
 
 impl LayoutTree {
+    /// Test a vertical range of possible wheel hits on a previously
+    /// validated root plane. Ignore occlusion and clips deliberately:
+    /// every box that could become the top hit has to be safe. Fixed
+    /// boxes remain at their viewport position throughout the gesture.
+    pub fn root_wheel_band(
+        &self,
+        page: (f32, f32),
+        zoom: f32,
+        cursor: (f32, f32),
+        distance: f32,
+        mut permits: impl FnMut(NodeId) -> bool,
+    ) -> bool {
+        let z = zoom.max(0.1);
+        let placed = self.placements(page.0 / z, page.1 / z, None);
+        let (x, y) = (cursor.0 / z, cursor.1 / z);
+        for (idx, sn) in self.static_nodes.iter().enumerate() {
+            let node = placed.node(idx);
+            let item = placed.item(idx);
+            let radius = if item.fixed { 0. } else { distance / z };
+            let intersects = |mut r: Rect, dx: f32, dy: f32| {
+                r.x -= dx;
+                r.y -= dy;
+                let bounds = mapped(r, item.world);
+                !(bounds.right() < x - 1.
+                    || bounds.x > x + 1.
+                    || bounds.bottom() < y - radius - 1.
+                    || bounds.y > y + radius + 1.)
+            };
+            let mut hit = false;
+            if let Some(id) = node
+                .dom_node
+                .or_else(|| node.pseudo_origin.map(PseudoOrigin::owner))
+                && intersects(sn.border_box, item.x_scroll, item.y_scroll)
+            {
+                if !permits(id) {
+                    return false;
+                }
+                hit = true;
+            }
+            for run in &node.text_runs {
+                if run.style_node != NodeId(0)
+                    && intersects(
+                        run.rect,
+                        item.x_scroll + item.local_x,
+                        item.y_scroll + item.local_y,
+                    )
+                {
+                    if !permits(run.style_node) {
+                        return false;
+                    }
+                    hit = true;
+                }
+            }
+            // Both directions have to reach the document. An inner
+            // scrollport can accept the opposite direction at its edge.
+            if hit
+                && [-1., 1.]
+                    .into_iter()
+                    .any(|dy| self.wheel_targets_from_index(&placed, idx, z, (0., dy))[1].is_some())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn wheel_targets_from_index(
         &self,
         placed: &PlacedView<'_>,
