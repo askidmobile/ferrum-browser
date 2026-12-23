@@ -543,6 +543,10 @@ impl<'a> Builder<'a> {
             Some(JsStmt::VarDecl { kind, decls }) if !kind.resource() => {
                 // Loop-scoped `let`/`const` (per-iteration copies are
                 // unobservable here because closures reject compilation).
+                // Two passes: every binding is declared (and TDZ-marked)
+                // BEFORE any initializer runs, so `for (let a=b, b=2;;)`
+                // resolves `b` to the new TDZ binding, not to an outer one.
+                let mut pending: Vec<(u8, Option<&'a JsExpr>, bool)> = Vec::new();
                 for (pat, init) in decls {
                     let BindingPattern::Ident(name) = pat else {
                         return Err(Reject::Pattern);
@@ -556,19 +560,26 @@ impl<'a> Builder<'a> {
                         Some(r) if kind == DeclKind::Var => r,
                         _ => self.declare(name, kind)?,
                     };
-                    if let Some(value) = init {
-                        let slot = self.expr(value)?;
-                        if kind != DeclKind::Var {
-                            self.emit(NO_POS, Inst::new1(Op::TdzClear, reg));
+                    pending.push((reg, init.as_ref(), kind != DeclKind::Var));
+                }
+                for (reg, init, lexical) in pending {
+                    match init {
+                        Some(value) => {
+                            let slot = self.expr(value)?;
+                            if lexical {
+                                self.emit(NO_POS, Inst::new1(Op::TdzClear, reg));
+                            }
+                            self.emit(NO_POS, Inst::new2(Op::Move, reg, slot));
                         }
-                        self.emit(NO_POS, Inst::new2(Op::Move, reg, slot));
-                    } else if kind != DeclKind::Var {
-                        // `for (let i;;)` — the binding initializes to
-                        // undefined right at the loop head.
-                        let slot = self.temp()?;
-                        self.emit(NO_POS, Inst::new1(Op::LoadUndef, slot));
-                        self.emit(NO_POS, Inst::new1(Op::TdzClear, reg));
-                        self.emit(NO_POS, Inst::new2(Op::Move, reg, slot));
+                        None if lexical => {
+                            // `for (let i;;)` — the binding initializes to
+                            // undefined right at the loop head.
+                            let slot = self.temp()?;
+                            self.emit(NO_POS, Inst::new1(Op::LoadUndef, slot));
+                            self.emit(NO_POS, Inst::new1(Op::TdzClear, reg));
+                            self.emit(NO_POS, Inst::new2(Op::Move, reg, slot));
+                        }
+                        None => {}
                     }
                 }
             }
@@ -896,8 +907,18 @@ impl<'a> Builder<'a> {
                     // Outer/global name through the bridge.
                     let i = self.str_idx(name)?;
                     if op == JsAssignOp::Assign {
+                        // Resolve the reference BEFORE the RHS: an
+                        // unresolvable strict assignment must throw only
+                        // after the value has been evaluated
+                        // (`eval_assign_expr` keeps a NameRef for it too).
+                        self.emit(name.pos, Inst::new_w(Op::NameRef, slot, i));
                         let v = self.expr(value)?;
-                        self.emit(name.pos, Inst::new_w(Op::NameSet, slot, i).with_b(v).with_strict(self.strict));
+                        self.emit(
+                            name.pos,
+                            Inst::new_w(Op::NameSetPop, slot, i)
+                                .with_b(v)
+                                .with_strict(self.strict),
+                        );
                         self.next_reg = slot + 1;
                         return Ok(());
                     }
@@ -939,13 +960,15 @@ impl<'a> Builder<'a> {
                     return Ok(());
                 }
                 let bin = op.arithmetic().ok_or(Reject::Logical)?;
-                // `old` must not collide with the object register (slot+1):
-                // GetProp overwrites it before SetProp reads the receiver.
-                let old = slot + 2;
+                // Allocate the saved value and RHS from the real cursor: the
+                // receiver sits wherever `expr` placed it (not necessarily
+                // `slot + 1`), and fixed offsets would clobber it.
+                let old = self.next_reg;
                 self.emit(m.pos, Inst::new_w(Op::GetProp, old, key).with_b(obj));
                 self.use_reg(old);
-                self.expr_at(value, slot + 3)?;
-                self.emit(NO_POS, arith_inst(bin, old, old, slot + 3));
+                let rhs = self.next_reg;
+                self.expr_at(value, rhs)?;
+                self.emit(NO_POS, arith_inst(bin, old, old, rhs));
                 self.emit(pos, Inst::new_w(Op::SetProp, slot, key).with_b(obj).with_c(old).with_strict(self.strict));
                 self.next_reg = slot + 1;
             }
@@ -967,13 +990,15 @@ impl<'a> Builder<'a> {
                     return Ok(());
                 }
                 let bin = op.arithmetic().ok_or(Reject::Logical)?;
-                // `old` (slot+3) must not collide with idx (slot+2): GetElem
-                // overwrites it before SetElem reads the key.
-                let old = slot + 3;
+                // Same cursor rule as the member form: `old` and the RHS
+                // allocate above the actual object/index registers so
+                // GetElem cannot clobber the key before SetElem reads it.
+                let old = self.next_reg;
                 self.emit(*pos, Inst::new3(Op::GetElem, old, obj, idx));
                 self.use_reg(old);
-                self.expr_at(value, slot + 4)?;
-                self.emit(NO_POS, arith_inst(bin, old, old, slot + 4));
+                let rhs = self.next_reg;
+                self.expr_at(value, rhs)?;
+                self.emit(NO_POS, arith_inst(bin, old, old, rhs));
                 self.emit(*pos, Inst::new4(Op::SetElem, slot, obj, idx, old).with_strict(self.strict));
                 self.next_reg = slot + 1;
             }

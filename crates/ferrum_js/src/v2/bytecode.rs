@@ -118,6 +118,13 @@ pub enum Op {
     /// Charged conditional back edge (do-while): `check_budget`, then
     /// `if truthy(regs[a]) { pc = w }`.
     JmpBackIf = 45,
+    /// Resolve the external/global name in `w` into a write reference and
+    /// push it onto the frame reference stack (before the RHS of a plain
+    /// assignment, mirroring `eval_assign_expr`).
+    NameRef = 46,
+    /// Pop the reference pushed by `NameRef` and write `regs[b]` to it;
+    /// `regs[a]` receives the stored value. Strict flag in `g` bit 0.
+    NameSetPop = 47,
 }
 
 /// Compiled v2 function: immutable code plus GC-independent constant pools.
@@ -471,7 +478,9 @@ pub(crate) fn op_from_u8(v: u8) -> Op {
         42 => Op::TdzClear,
         43 => Op::CheckConst,
         44 => Op::Throw,
-        _ => Op::JmpBackIf,
+        45 => Op::JmpBackIf,
+        46 => Op::NameRef,
+        _ => Op::NameSetPop,
     }
 }
 

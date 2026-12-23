@@ -13,7 +13,7 @@ pub(crate) use iteration::Cursor as AsyncCursor;
 mod disposal;
 pub use disposal::State as ResourceState;
 mod arguments;
-mod assignment;
+pub(crate) mod assignment;
 pub use iteration::IteratorState;
 mod classes;
 mod descriptor;

@@ -50,6 +50,10 @@ pub(crate) struct V2Frame {
     pub consts: Vec<V2Val>,
     /// TDZ bitmap over registers (empty when `num_lexical == 0`).
     pub tdz: Vec<u64>,
+    /// External-name write references resolved before the RHS of a plain
+    /// assignment (`NameRef` / `NameSetPop` pairs). Lives within one
+    /// statement; no collection point can observe it (`call_depth >= 1`).
+    pub refs: Vec<crate::vm::assignment::NameRef>,
     /// Realm state saved on entry (mirrors `invoke`'s switch bookkeeping).
     pub saved_realm: u16,
     pub saved_caller: u16,
@@ -66,6 +70,7 @@ impl V2Frame {
             regs: Vec::new(),
             consts: Vec::new(),
             tdz: Vec::new(),
+            refs: Vec::new(),
             saved_realm: 0,
             saved_caller: 0,
         }
@@ -83,6 +88,7 @@ impl V2Frame {
         self.regs.clear();
         self.consts.clear();
         self.tdz.clear();
+        self.refs.clear();
     }
 }
 
@@ -198,7 +204,11 @@ fn truthy(heap: &HeapTable, v: V2Val) -> bool {
     if let Some(h) = v.as_heap_ref() {
         return heap.is_truthy(h);
     }
-    // Objects (and the [[IsHTMLDDA]] document.all wrapper) are truthy.
+    // Objects are truthy except the [[IsHTMLDDA]] document.all wrapper
+    // (`JsVal::to_bool` gives it the same treatment).
+    if let Some((_, dda)) = v.as_object() {
+        return !dda;
+    }
     true
 }
 
@@ -945,6 +955,37 @@ fn step(
                     name
                 )));
             }
+            Ok(Flow::Continue)
+        }
+        Op::NameRef => {
+            let name = frames[fi].code.strs[inst.w() as usize].clone();
+            let pos = frames[fi].code.pos_for(frames[fi].pc - 1);
+            let closure = frames[fi].closure;
+            rt.set_frame_pos(pos);
+            let reference = rt.resolve_name_ref(closure, &name)?;
+            frames[fi].refs.push(reference);
+            Ok(Flow::Continue)
+        }
+        Op::NameSetPop => {
+            let name = frames[fi].code.strs[inst.w() as usize].clone();
+            let value = reg!(inst.b());
+            let pos = frames[fi].code.pos_for(frames[fi].pc - 1);
+            let strict = inst.flag_g();
+            let value_js = {
+                let heap = &rt.v2.heap;
+                to_js(heap, value)
+            };
+            rt.set_frame_pos(pos);
+            // The reference was resolved before the RHS ran: an unresolvable
+            // strict assignment throws after evaluating the value, exactly
+            // like `eval_assign_expr`.
+            let reference = frames[fi]
+                .refs
+                .pop()
+                .expect("NameSetPop without a matching NameRef");
+            reference.write(rt, &name, value_js, strict)?;
+            let v = reg!(inst.b());
+            reg!(inst.a()) = v;
             Ok(Flow::Continue)
         }
         Op::Throw => unreachable!("throw compiles in the control-flow PR"),
