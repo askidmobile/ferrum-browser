@@ -1008,6 +1008,7 @@ impl JsRuntime {
                     },
                     Some(&mut self.view.text_layout),
                     &fp,
+                    Some(self.view.styles.as_ref()),
                 )
                 .is_ok()
             };

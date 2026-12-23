@@ -639,6 +639,15 @@ impl PartialEq for ComputedStyle {
         std::sync::Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
     }
 }
+impl ComputedStyle {
+    /// True when both handles share the same cascade snapshot: unchanged
+    /// entries keep their Arc across passes, so this is an exact O(1)
+    /// "computed style did not change" test (recomputed equal values have
+    /// distinct Arcs and report `false` — conservative for reuse checks).
+    pub fn same_data(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 impl std::ops::Deref for ComputedStyle {
     type Target = StyleData;
     fn deref(&self) -> &Self::Target { &self.0 }

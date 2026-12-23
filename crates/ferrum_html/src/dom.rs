@@ -963,19 +963,32 @@ impl Document {
             }
         }
         // Stamp the mutated node and every ancestor so incremental layout can
-        // test "did anything in this subtree change" in O(1) per node.
-        let mut ancestor = Some(node);
+        // test "did anything in this subtree change" in O(1) per node. The
+        // flat parent chain stops at a shadow-root fragment; continue through
+        // the shadow host so light-tree wrappers above the host see the
+        // mutation too (mirrors the tree-mutation counter walk above).
+        let mut cur = Some(node);
         let mut steps = 0usize;
-        while let Some(id) = ancestor {
-            if let Some(n) = self.nodes.get_mut(id.0) {
-                n.subtree_mutation = stamp;
-            } else {
-                break;
+        loop {
+            let mut chain_root = cur;
+            while let Some(id) = cur {
+                if let Some(n) = self.nodes.get_mut(id.0) {
+                    n.subtree_mutation = stamp;
+                } else {
+                    break;
+                }
+                steps += 1;
+                if steps > 512 {
+                    return touches_doc;
+                }
+                cur = self.nodes[id.0].parent;
+                if cur.is_some() {
+                    chain_root = cur;
+                }
             }
-            ancestor = self.nodes[id.0].parent;
-            steps += 1;
-            if steps > 512 {
-                break;
+            match chain_root.and_then(|root| self.shadow(root).map(|s| s.host)) {
+                Some(host) => cur = Some(host),
+                None => break,
             }
         }
         touches_doc

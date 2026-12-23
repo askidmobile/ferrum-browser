@@ -6,7 +6,7 @@ use ferrum_css::*;
 use ferrum_html::{Document, NodeId, NodeKind};
 use ferrum_image::ImageResource;
 use ferrum_render::FontSystem;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 mod incremental;
 pub use incremental::TextLayoutCache;
@@ -173,6 +173,13 @@ struct LayoutSession<'a, 'b> {
     /// DOM nodes whose boxes were dropped this pass (removed children and
     /// unmatched previous boxes). Callers prune side tables with it.
     prune_ids: Vec<NodeId>,
+    /// Nodes whose computed style changed since the previous pass, lifted to
+    /// their ancestors: wholesale subtree reuse refuses these roots because
+    /// DOM stamps cannot see cascade-only changes.
+    style_dirty_roots: HashSet<NodeId>,
+    /// True when no previous style map was supplied: nothing is provably
+    /// unchanged, so every wholesale subtree reuse is refused.
+    style_dirty_all: bool,
 }
 
 impl LayoutSession<'_, '_> {
@@ -387,7 +394,7 @@ pub fn viewport_overflow_element(doc:&Document,styles:&HashMap<NodeId,ComputedSt
     }else{Some(html)}
 }
 pub fn build_layout_tree(ctx: LayoutContext<'_>) -> LayoutTree {
-    build_with_cache(ctx, None, None)
+    build_with_cache(ctx, None, None, HashSet::new(), true)
 }
 
 /// Inputs that must be identical between two passes for the second one to
@@ -430,6 +437,7 @@ pub fn update_layout_tree(
     ctx: LayoutContext<'_>,
     text_cache: Option<&mut TextLayoutCache>,
     fresh: &LayoutFingerprint,
+    prev_styles: Option<&HashMap<NodeId, ComputedStyle>>,
 ) -> Result<(), &'static str> {
     let Some(prev_fingerprint) = tree.fingerprint.clone() else {
         return Err("no fingerprint recorded on the previous pass");
@@ -439,6 +447,12 @@ pub fn update_layout_tree(
         || prev_fingerprint.style_feedback
         || tree.has_typographic_pseudo_runs
         || ctx.styles.values().any(has_ch_dimensions)
+        // Relative inline ancestors drive `inline_insets`, which reused
+        // inline batches cannot re-derive; such pages stay on the full path.
+        || ctx
+            .styles
+            .values()
+            .any(|st| st.position == Position::Relative && st.display == Display::Inline)
     {
         return Err("pass inputs differ from the stored fingerprint");
     }
@@ -448,16 +462,29 @@ pub fn update_layout_tree(
     if tree.root.dom_node != Some(root_dom) || ctx.styles.get(&root_dom).is_none() {
         return Err("document root changed");
     }
+    // Without a previous style map nothing can be proven unchanged: refuse
+    // every wholesale subtree reuse (the caller falls back to slots-level
+    // relayout, which re-lays fresh boxes through the same checks).
+    let style_dirty_all = prev_styles.is_none();
+    let style_dirty_roots = prev_styles.map_or(HashSet::new(), |prev| {
+        style_changed_subtree_roots(prev, ctx.styles, ctx.doc)
+    });
     match text_cache {
         Some(cache) => {
-            let updated = cache.build_raw(ctx, Some(&mut *tree));
+            let updated = cache.build_raw_with_roots(
+                ctx,
+                Some(&mut *tree),
+                style_dirty_roots,
+                style_dirty_all,
+            );
             // Unchanged subtrees skipped their inline batches; keep every
             // cached entry so a later relayout of those subtrees stays cheap.
             cache.finish_retain(true);
             *tree = updated;
         }
         None => {
-            let updated = build_with_cache(ctx, None, Some(&mut *tree));
+            let updated =
+                build_with_cache(ctx, None, Some(&mut *tree), style_dirty_roots, style_dirty_all);
             *tree = updated;
         }
     }
@@ -465,10 +492,43 @@ pub fn update_layout_tree(
     Ok(())
 }
 
+/// Roots of subtrees containing nodes whose computed style changed since
+/// `prev` (compared by shared snapshot identity). A wholesale-reused subtree
+/// must not contain any of them: cascade changes outside a mutated subtree
+/// (descendant combinators like `.a + main #box`) are invisible to DOM
+/// stamps. Marking every ancestor of every changed node makes the reuse
+/// check O(1) per child.
+fn style_changed_subtree_roots(
+    prev: &HashMap<NodeId, ComputedStyle>,
+    fresh: &HashMap<NodeId, ComputedStyle>,
+    doc: &Document,
+) -> HashSet<NodeId> {
+    let mut roots: HashSet<NodeId> = HashSet::new();
+    for (&id, new_st) in fresh {
+        let changed = match prev.get(&id) {
+            Some(p) => !p.same_data(new_st),
+            None => true,
+        };
+        if !changed {
+            continue;
+        }
+        let mut cur = Some(id);
+        while let Some(a) = cur {
+            if !roots.insert(a) {
+                break;
+            }
+            cur = doc.nodes.get(a.0).and_then(|n| n.parent);
+        }
+    }
+    roots
+}
+
 fn build_with_cache(
     ctx: LayoutContext<'_>,
     text_cache: Option<&mut TextLayoutCache>,
     mut update: Option<&mut LayoutTree>,
+    style_dirty_roots: HashSet<NodeId>,
+    style_dirty_all: bool,
 ) -> LayoutTree {
     // Intrinsic measurement, flex/grid sizing and final box layout must
     // all see the same font metrics. Keep the original style map available
@@ -536,16 +596,39 @@ fn build_with_cache(
         pseudo_list_ordinals,
         update_pass: update.is_some(),
         prune_ids: Vec::new(),
+        style_dirty_roots,
+        style_dirty_all,
     };
 
     let mut root_box = match update.as_deref_mut() {
         // Incremental pass: re-lay the previous root box in place so its
         // unchanged descendants can be reused by the block-child loop.
-        // The fresh layout assumes no visual offset is applied yet.
+        // The fresh layout assumes no visual offset is applied yet. The
+        // root's own style can change without touching any DOM stamp (for
+        // example an inline width edit), so adopt the fresh cascade value.
         Some(prev_tree) => {
             let mut root = std::mem::take(&mut prev_tree.root);
             root.applied_offset = (0., 0.);
             root.applied_transform = (0., 0.);
+            if root.dom_node == Some(root_dom) {
+                root.style = root_style.clone();
+                root.is_fixed = root_style.position == ferrum_css::Position::Fixed;
+                if matches!(
+                    root_style.display,
+                    Display::Flex
+                        | Display::InlineFlex
+                        | Display::Grid
+                        | Display::InlineGrid
+                        | Display::Table
+                        | Display::InlineTable
+                ) {
+                    // Item arrangement appends to `children`; stale items from
+                    // the previous pass must go (mirrors the block-child
+                    // pickup cleanup in the child loop).
+                    root.children.clear();
+                    root.text_runs.clear();
+                }
+            }
             root
         }
         None => LayoutNode::new(Some(root_dom), root_style),
@@ -5443,13 +5526,21 @@ fn layout_block_and_inline_children(
     // go now; the leftover boxes the loop never matched are pruned at the end.
     let mut old_children: Vec<LayoutNode> = Vec::new();
     let mut old_index: HashMap<NodeId, usize> = HashMap::new();
-    if ctx.update_pass && !parent_multicol && !ctx.inline_insets {
-        old_children = std::mem::take(&mut ln.children);
-        ln.text_runs.clear();
-        ln.last_baseline = None;
-        for (i, old) in old_children.iter().enumerate() {
-            if let Some(id) = old.dom_node {
-                old_index.insert(id, i);
+    if ctx.update_pass && !ctx.inline_insets {
+        if parent_multicol {
+            // Column fragmentation appends to `children` while the reuse
+            // pool is bypassed; retained contents would duplicate.
+            ln.children.clear();
+            ln.text_runs.clear();
+            ln.last_baseline = None;
+        } else {
+            old_children = std::mem::take(&mut ln.children);
+            ln.text_runs.clear();
+            ln.last_baseline = None;
+            for (i, old) in old_children.iter().enumerate() {
+                if let Some(id) = old.dom_node {
+                    old_index.insert(id, i);
+                }
             }
         }
     }
@@ -6135,6 +6226,8 @@ fn layout_block_and_inline_children(
             && ctx.doc.assigned_slot(child_id).is_none()
             && !matches!(&cbox.style.after_block, Some(a)
                 if a.clear != ClearMode::None && !is_out_of_flow(a) && generated::block(a) && cbox.style.height.is_auto())
+            && !ctx.style_dirty_all
+            && !ctx.style_dirty_roots.contains(&child_id)
             && cbox.reuse == Some(child_ctx)
             && ctx.doc.subtree_mutation(child_id) == cbox.reuse_stamp;
         if reuse_ok {
@@ -6151,7 +6244,10 @@ fn layout_block_and_inline_children(
             cbox.applied_transform = (0., 0.);
         } else {
             // A fresh layout assumes no visual offset has been applied yet;
-            // the reused box carries its previous pass's bookkeeping.
+            // the reused box carries its previous pass's bookkeeping. Markers
+            // are re-attached only for current list items, so the stale one
+            // (the element may have left the list) goes now.
+            cbox.list_marker = None;
             cbox.applied_offset = (0., 0.);
             cbox.applied_transform = (0., 0.);
             if matches!(
@@ -11370,6 +11466,7 @@ mod overlay_and_scroll_tests {
         tree: Option<LayoutTree>,
         viewport: (f32, f32),
         rebuilds: usize,
+        prev_styles: Option<HashMap<NodeId, ComputedStyle>>,
     }
 
     impl IncrementalHarness {
@@ -11409,7 +11506,17 @@ mod overlay_and_scroll_tests {
                 false,
             );
             tree.fingerprint = Some(fp);
-            Self { doc, sheet, fonts, images, cache, tree: Some(tree), viewport: (800., 600.), rebuilds: 0 }
+            Self {
+            doc,
+            sheet,
+            fonts,
+            images,
+            cache,
+            tree: Some(tree),
+            viewport: (800., 600.),
+            rebuilds: 0,
+            prev_styles: None,
+        }
         }
 
         /// Recascades and updates incrementally, falling back to a full
@@ -11450,6 +11557,7 @@ mod overlay_and_scroll_tests {
                 },
                 Some(&mut self.cache),
                 &fp,
+                self.prev_styles.as_ref(),
             )
             .is_ok()
             {
@@ -11501,6 +11609,7 @@ mod overlay_and_scroll_tests {
                 );
             }
             self.tree = Some(tree);
+            self.prev_styles = Some(styles);
         }
     }
 
@@ -11657,6 +11766,108 @@ mod overlay_and_scroll_tests {
         }
     }
 
+    /// Sibling-selector cascade: restyling a descendant through a preceding
+    /// sibling's class (no DOM stamps inside the styled subtree) must not be
+    /// masked by wholesale subtree reuse (Codex P1 scenario).
+    #[test]
+    fn incremental_sibling_selector_restyle_matches_rebuild() {
+        let css = r#"
+            body { margin: 8px; }
+            #box { height: 20px; background: #eee; }
+            .active + main #box { height: 80px; background: #fcc; }
+            main { padding: 4px; }
+        "#;
+        let html = r#"<body><div id="trigger"></div><main id="main"><div id="box">text</div></main><footer>f</footer></body>"#;
+        let mut h = IncrementalHarness::new(html, css);
+        {
+            let trigger = h.doc.get_element_by_id("trigger").unwrap();
+            h.doc.set_attribute(trigger, "class", "active");
+        }
+        h.step();
+        {
+            let trigger = h.doc.get_element_by_id("trigger").unwrap();
+            h.doc.set_attribute(trigger, "class", "");
+        }
+        h.step();
+        {
+            let trigger = h.doc.get_element_by_id("trigger").unwrap();
+            h.doc.set_attribute(trigger, "class", "active");
+        }
+        // A later append must still see the restyled box.
+        let list = h.doc.get_element_by_id("main").unwrap();
+        let card = make_test_card(&mut h.doc, 1);
+        h.doc.append_child(list, card);
+        h.step();
+    }
+
+    /// Root inline style, multicolumn contents, and list marker removal:
+    /// unsupported-formatting and stale-state paths must match a rebuild.
+    #[test]
+    fn incremental_root_multicol_and_marker_match_rebuild() {
+        let css = r#"
+            body { margin: 6px; }
+            main { column-count: 2; }
+            li { margin: 2px 0; }
+        "#;
+        let html = r#"<body><main id="cols"><p>first column text</p><p>second column text</p></main>            <ol id="the-list"><li id="item">one</li><li id="item2">two</li></ol></body>"#;
+        let mut h = IncrementalHarness::new(html, css);
+        // Multicolumn text change.
+        {
+            let cols = h.doc.get_element_by_id("cols").unwrap();
+            let kids = h.doc.flat_children(cols);
+            if let Some(&first) = kids.first() {
+                h.doc.set_text_content(first, "rewritten column text");
+            }
+        }
+        h.step();
+        // Root-level inline style change (width on html via style attribute).
+        {
+            let root_el = h.doc.document_element().unwrap();
+            h.doc.set_attribute(root_el, "style", "width:300px");
+        }
+        h.step();
+        // List marker removal: switch the item off the list.
+        {
+            let item = h.doc.get_element_by_id("item").unwrap();
+            h.doc.set_attribute(item, "style", "list-style-type:none;display:block");
+        }
+        h.step();
+        {
+            let item2 = h.doc.get_element_by_id("item2").unwrap();
+            h.doc.set_attribute(item2, "class", "not-a-list-item-anymore");
+        }
+        h.step();
+    }
+
+    /// Relative-positioned inline ancestors with atomic inline children:
+    /// appending an unrelated sibling must not shift the inline-block
+    /// (Codex inline-insets scenario). Such pages fall back to the full
+    /// rebuild path; the result must still match a cold rebuild.
+    #[test]
+    fn incremental_relative_inline_ancestor_matches_rebuild() {
+        let css = r#"
+            body { margin: 8px; }
+            .rel-span { position: relative; top: 10px; }
+            .block { padding: 4px; }
+        "#;
+        let html = r#"<body><div class="block" id="holder">            <span class="rel-span"><span id="inner" style="display:inline-block;width:10px;height:10px"></span>text</span>            </div><div id="tail">tail</div></body>"#;
+        let mut h = IncrementalHarness::new(html, css);
+        {
+            let tail = h.doc.get_element_by_id("tail").unwrap();
+            let sib = h.doc.create_element("div", ferrum_html::Namespace::Html, vec![]);
+            h.doc.set_text_content(sib, "appended sibling");
+            h.doc.append_child(tail, sib);
+        }
+        h.step();
+        {
+            let holder = h.doc.get_element_by_id("holder").unwrap();
+            let sib = h.doc.create_element("div", ferrum_html::Namespace::Html, vec![]);
+            h.doc.set_text_content(sib, "second appended sibling");
+            h.doc.append_child(holder, sib);
+        }
+        h.step();
+    }
+
     /// Minimal xorshift-free LCG for reproducible mutation sequences.
     struct Lcg(u64);
     impl Lcg {
@@ -11749,7 +11960,7 @@ mod overlay_and_scroll_tests {
             let mut incremental = Vec::new();
             // Persistent tree for the incremental path: the first dose
             // builds it fully, the rest update it in place.
-            let mut fp = Some(compute_fingerprint(
+            let fp = Some(compute_fingerprint(
                 &LayoutContext {
                     doc: &doc,
                     styles: &HashMap::new(),
@@ -11765,6 +11976,7 @@ mod overlay_and_scroll_tests {
                 false,
             ));
             let mut inc_tree: Option<LayoutTree> = None;
+            let mut prev_styles: Option<HashMap<NodeId, ComputedStyle>> = None;
             for _ in 0..DOSES {
                 for k in next..next + DOSE {
                     append_card(&mut doc, list, k);
@@ -11790,6 +12002,7 @@ mod overlay_and_scroll_tests {
                     viewport_h: 900.,
                 });
                 total.push(t.elapsed().as_micros() as usize);
+                let dose_prev_styles = prev_styles.take();
                 // Incremental pass on the persistent tree, timed separately.
                 let inc_ctx = LayoutContext {
                     doc: &doc,
@@ -11801,10 +12014,18 @@ mod overlay_and_scroll_tests {
                 };
                 let t = std::time::Instant::now();
                 let inc_result = match inc_tree.as_mut() {
-                    Some(prev) => update_layout_tree(prev, inc_ctx, Some(&mut cache), fp.as_ref().unwrap()).is_ok(),
+                    Some(prev_tree) => update_layout_tree(
+                        prev_tree,
+                        inc_ctx,
+                        Some(&mut cache),
+                        fp.as_ref().unwrap(),
+                        dose_prev_styles.as_ref(),
+                    )
+                    .is_ok(),
                     None => false,
                 };
                 incremental.push(t.elapsed().as_micros() as usize);
+                prev_styles = Some(styles.clone());
                 if inc_result {
                     let mut prev = inc_tree.take().unwrap();
                     prev.fingerprint = fp.clone();

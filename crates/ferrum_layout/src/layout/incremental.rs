@@ -2,6 +2,7 @@
 //! The containing flow still places each block, so following siblings,
 //! scroll bounds, sticky constraints and hit testing see current geometry.
 use super::*;
+use std::collections::HashSet;
 
 /// A feed-style document carries tens of thousands of text blocks; the cache
 /// must cover them all or every pass re-shapes the uncached tail. Worst-case
@@ -34,7 +35,7 @@ pub struct TextLayoutCache {
 impl TextLayoutCache {
     /// Reuse is document-local and expires after one unreferenced layout.
     pub fn build(&mut self, ctx: LayoutContext<'_>) -> LayoutTree {
-        let tree = self.build_raw(ctx, None);
+        let tree = self.build_raw_with_roots(ctx, None, HashSet::new(), true);
         self.finish_retain(false);
         tree
     }
@@ -43,10 +44,12 @@ impl TextLayoutCache {
     /// this and finish with [`TextLayoutCache::finish_retain`]: unchanged
     /// subtrees skip their inline batches, so a plain retain would drop
     /// their still-valid entries.
-    pub(crate) fn build_raw(
+    pub(crate) fn build_raw_with_roots(
         &mut self,
         ctx: LayoutContext<'_>,
         update: Option<&mut LayoutTree>,
+        style_dirty_roots: HashSet<NodeId>,
+        style_dirty_all: bool,
     ) -> LayoutTree {
         let epoch = ctx.fonts.metrics_epoch();
         if self.font_epoch != epoch {
@@ -55,7 +58,7 @@ impl TextLayoutCache {
             self.font_epoch = epoch;
         }
         self.hits = 0;
-        build_with_cache(ctx, Some(self), update)
+        build_with_cache(ctx, Some(self), update, style_dirty_roots, style_dirty_all)
     }
 
     /// Drops entries no box referenced this pass. Incremental passes keep

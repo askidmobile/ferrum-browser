@@ -611,6 +611,7 @@ impl Tab {
                     js.view.invalidate();
                     js.images.insert(raw_src.clone(), image.clone());
                     self.images_layout_revision = self.images_layout_revision.wrapping_add(1);
+                    js.view.images_layout_revision = self.images_layout_revision;
                     self.images.insert(raw_src, image);
                     self.needs_style_and_layout = true;
                     self.needs_repaint = true;
@@ -868,6 +869,9 @@ impl Tab {
                 self.images_layout_revision = self.images_layout_revision.wrapping_add(1);
                 self.images.insert(alias.clone(), image.clone());
                 if let Some(js) = &mut self.js {
+                    // Sync before load handlers (or any geometry read) can
+                    // run: incremental layout fingerprints the script side.
+                    js.view.images_layout_revision = self.images_layout_revision;
                     if needs_layout {
                         js.view.invalidate();
                     }
@@ -884,6 +888,10 @@ impl Tab {
             let new_bytes = image.decoded_byte_len();
             self.images_layout_revision =
                 self.images_layout_revision.wrapping_add(1);
+            if let Some(js) = &mut self.js {
+                // Sync before load handlers (or any geometry read) can run.
+                js.view.images_layout_revision = self.images_layout_revision;
+            }
             if let Some(old) = self.images.insert(raw_src.clone(), image.clone()) {
                 self.image_queue.bytes = self
                     .image_queue

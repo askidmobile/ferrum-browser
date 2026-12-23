@@ -1179,6 +1179,7 @@ fn layout_fingerprint(
 fn try_incremental_layout(
     js: &mut JsRuntime,
     layout: &mut Option<Rc<LayoutTree>>,
+    prev_styles: &Rc<HashMap<NodeId, ComputedStyle>>,
     styles: &Rc<HashMap<NodeId, ComputedStyle>>,
     images: &HashMap<String, ImageResource>,
     interaction: &InteractionState,
@@ -1206,6 +1207,7 @@ fn try_incremental_layout(
             },
             Some(&mut js.view.text_layout),
             &fp,
+            Some(prev_styles.as_ref()),
         )
         .is_ok()
     };
@@ -7722,6 +7724,7 @@ impl Tab {
             &js.doc, &combined_sheets, css_vp, &self.interaction,
         );
         js.view.sources.interaction.clone_from(&self.interaction);
+        let prev_styles = self.styles.clone();
         self.styles = if measured.is_some() {
             Rc::clone(&js.view.styles)
         } else {
@@ -8135,7 +8138,7 @@ impl Tab {
             Some(t) => t,
             None => {
                 if let Some(updated) = try_incremental_layout(
-                    js, &mut self.layout, &self.styles, &self.images,
+                    js, &mut self.layout, &prev_styles, &self.styles, &self.images,
                     &self.interaction, &combined_sheets, css_vp,
                 ) {
                     updated
