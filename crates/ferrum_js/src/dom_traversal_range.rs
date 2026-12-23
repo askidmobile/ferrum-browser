@@ -1412,6 +1412,7 @@ fn range_clone_or_extract(
                     if let NodeKind::Text(dst) = &mut rt.doc.nodes[fp.0].kind {
                         *dst = utf16_slice(&t, 0, original_start_off);
                     }
+                    rt.doc.mark_tree_mutated(fp);
                 }
             }
             NodeKind::Comment(c) => {
@@ -1475,6 +1476,7 @@ fn range_clone_or_extract(
                     if let NodeKind::Text(dst) = &mut rt.doc.nodes[lp.0].kind {
                         *dst = utf16_slice(&t, original_end_off, usize::MAX);
                     }
+                    rt.doc.mark_tree_mutated(lp);
                 }
             }
             NodeKind::Comment(c) => {

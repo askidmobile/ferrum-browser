@@ -64,6 +64,7 @@ pub(super) fn append(
         } else {
             PseudoOrigin::After(owner)
         });
+        pbox.has_list_item = pseudo.display.is_list_item();
         let (pad, bdr, mut mar) = resolve_edges(pseudo, width);
         let h_pb = pad.horizontal() + bdr.horizontal();
         let edges = h_pb + mar.horizontal();
@@ -286,6 +287,7 @@ pub(super) fn layout_block_pseudo_with_typo(
             PseudoOrigin::After(owner)
         }
     });
+    pbox.has_list_item = pseudo.display.is_list_item();
     layout_box_internal(ctx, &mut pbox, origin_x, origin_y, containing_w, pos_cb, shrink_to_fit);
     if !text.is_empty() && pbox.text_runs.is_empty() {
         let mut atoms = Vec::new();
@@ -433,6 +435,7 @@ pub(super) fn flex_box_in_area(
         )
     };
     let mut node = LayoutNode::new(None, style);
+    node.has_list_item = node.style.display.is_list_item();
     node.pseudo_origin = match item {
         FlexChild::Pseudo { owner, before } => (*owner).or(parent.dom_node).map(|id| {
             if *before {
