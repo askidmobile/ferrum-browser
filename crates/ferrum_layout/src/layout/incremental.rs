@@ -2,6 +2,7 @@
 //! The containing flow still places each block, so following siblings,
 //! scroll bounds, sticky constraints and hit testing see current geometry.
 use super::*;
+use std::collections::HashSet;
 
 /// A feed-style document carries tens of thousands of text blocks; the cache
 /// must cover them all or every pass re-shapes the uncached tail. Worst-case
@@ -34,6 +35,22 @@ pub struct TextLayoutCache {
 impl TextLayoutCache {
     /// Reuse is document-local and expires after one unreferenced layout.
     pub fn build(&mut self, ctx: LayoutContext<'_>) -> LayoutTree {
+        let tree = self.build_raw_with_roots(ctx, None, HashSet::new(), true);
+        self.finish_retain(false);
+        tree
+    }
+
+    /// Pass core without the retain-on-use sweep. Incremental updates call
+    /// this and finish with [`TextLayoutCache::finish_retain`]: unchanged
+    /// subtrees skip their inline batches, so a plain retain would drop
+    /// their still-valid entries.
+    pub(crate) fn build_raw_with_roots(
+        &mut self,
+        ctx: LayoutContext<'_>,
+        update: Option<&mut LayoutTree>,
+        style_dirty_roots: HashSet<NodeId>,
+        style_dirty_all: bool,
+    ) -> LayoutTree {
         let epoch = ctx.fonts.metrics_epoch();
         if self.font_epoch != epoch {
             self.entries.clear();
@@ -41,7 +58,30 @@ impl TextLayoutCache {
             self.font_epoch = epoch;
         }
         self.hits = 0;
-        let tree = build_with_cache(ctx, Some(self));
+        build_with_cache(ctx, Some(self), update, style_dirty_roots, style_dirty_all)
+    }
+
+    /// Removes entries for DOM nodes dropped this pass. Incremental passes
+    /// keep live entries (their boxes may not have re-run their batches),
+    /// but removed nodes' text and runs must not accumulate toward the
+    /// cache limits.
+    pub fn remove_entries(&mut self, ids: &[NodeId]) {
+        for id in ids {
+            if let Some(lines) = self.entries.remove(id) {
+                self.run_count -= lines.runs.len();
+            }
+        }
+    }
+
+    /// Drops entries no box referenced this pass. Incremental passes keep
+    /// everything (their next full layout prunes naturally).
+    pub(crate) fn finish_retain(&mut self, keep_all: bool) {
+        if keep_all {
+            for lines in self.entries.values_mut() {
+                lines.used = false;
+            }
+            return;
+        }
         self.entries.retain(|_, lines| {
             if std::mem::take(&mut lines.used) {
                 true
@@ -50,7 +90,6 @@ impl TextLayoutCache {
                 false
             }
         });
-        tree
     }
 
     /// Number of inline formatting operations skipped in the last pass.

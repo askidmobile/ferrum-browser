@@ -200,6 +200,7 @@ mod tests {
             NetResourceKind::ExternalScript {
                 order_id: Some(1),
                 script_nid: NodeId(2),
+                parser_inserted: true,
             },
         ));
         assert_eq!(q.next().unwrap().0, 101);

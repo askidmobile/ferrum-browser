@@ -655,6 +655,13 @@ pub(super) fn layout_anonymous_table_run(
     let model = Model::collect_from_children(ctx, parent_id, run);
     let height = layout_table_model(ctx, &mut table, parent_id, model, Rect { height: 0., ..pos_cb });
     table.dims.content.height = height;
+    // Rows/sections carry their own flags; the anonymous wrapper must not
+    // hide them from incremental reuse checks.
+    table.has_oof = table
+        .children
+        .iter()
+        .any(|c| c.has_oof || is_out_of_flow(&c.style));
+    table.has_list_item = table.children.iter().any(|c| c.has_list_item);
     table.dom_node = None;
     table
 }
@@ -784,6 +791,15 @@ fn layout_table_model(
                     };
                     node.dims.content.height =
                         layout_inline_run_group(ctx, &mut node, nodes, origin.x + x, y, width, pos);
+                    // The anonymous inline cell lays its content directly;
+                    // propagate reuse guards or the row would mark the table
+                    // reuse-safe while a descendant resolves against an
+                    // external containing block.
+                    node.has_oof = node
+                        .children
+                        .iter()
+                        .any(|c| c.has_oof || is_out_of_flow(&c.style));
+                    node.has_list_item = node.children.iter().any(|c| c.has_list_item);
                     node.dom_node = None;
                     node
                 }
@@ -796,6 +812,12 @@ fn layout_table_model(
             }
             tr.children.push(node);
         }
+        // Incremental reuse: rows are fresh boxes, so the out-of-flow flags
+        // of their cells must propagate or the table (and its ancestors)
+        // would be treated as reuse-safe while a cell holds an absolutely
+        // positioned descendant against an external containing block.
+        tr.has_oof = tr.children.iter().any(|c| c.has_oof || is_out_of_flow(&c.style));
+        tr.has_list_item = tr.children.iter().any(|c| c.has_list_item);
         rows.push(tr);
     }
     // Solve each lower bound at its last row. Prefix sums avoid traversing
@@ -845,6 +867,8 @@ fn layout_table_model(
             }
             let section = ln.children.last_mut().unwrap();
             section.dims.content.height = tr.dims.content.bottom() - section.dims.content.y;
+            section.has_oof |= tr.has_oof;
+            section.has_list_item |= tr.has_list_item;
             section.children.push(tr);
         } else {
             ln.children.push(tr);
