@@ -19,6 +19,7 @@ impl<'a> Plan<'a> {
             inspected: 0,
             completion: Completion::Empty,
             append: None,
+            method_guards: Vec::new(),
             template: None,
             inputs: None,
         }
@@ -85,7 +86,9 @@ struct TryCtx {
 struct Receiver {
     index_reg: Reg,
     objs: Vec<ObjId>,
-    fields: Vec<(String, usize)>,
+    // Branches of one polymorphic call share the same element order, so a
+    // field snapshot is read by every branch with the same index register.
+    fields: std::rc::Rc<std::cell::RefCell<Vec<(String, usize)>>>,
 }
 
 struct InlineLocal {
@@ -505,15 +508,22 @@ impl<'a> Compiler<'_, 'a> {
             _ => return None,
         };
         let n = self.sequence_for(id)?;
+        let mut clear = false;
         if let Some(inputs) = &mut self.plan.inputs
             && let JsExpr::Ident(name) = object
         {
-            if n == inputs.names.len() {
-                inputs.names.push(name.as_str());
-            } else if inputs.names.get(n).copied() != Some(name.as_str()) {
-                // Two different names currently denote the same object.
-                self.plan.inputs = None;
+            match inputs.names.iter_mut().find(|(seq, _)| *seq == n) {
+                Some((_, existing)) => {
+                    if *existing != name.as_str() {
+                        // Two different names currently denote the same object.
+                        clear = true;
+                    }
+                }
+                None => inputs.names.push((n, name.as_str())),
             }
+        }
+        if clear {
+            self.plan.inputs = None;
         }
         Some(n)
     }
@@ -876,13 +886,13 @@ impl<'a> Compiler<'_, 'a> {
                 self.binary(*op, a, b)
             }
             JsExpr::Call(call) if !call.optional => {
-                self.plan.inputs = None;
                 let args = &call.args;
                 if let JsExpr::Member(m) = &call.callee
                     && !m.optional
                     && m.prop == "charCodeAt"
                     && let [ArrayElem::Single(index)] = &**args
                 {
+                    self.plan.inputs = None;
                     self.intrinsic(self.rt.string_proto, &m.prop, strings::char_code_at)?;
                     return self.character_code(&m.object, index, d);
                 }
@@ -891,6 +901,7 @@ impl<'a> Compiler<'_, 'a> {
                 {
                     return self.method_call(m, args, d);
                 }
+                self.plan.inputs = None;
                 let JsExpr::Ident(name) = &call.callee else {
                     return None;
                 };
@@ -1042,6 +1053,13 @@ impl<'a> Compiler<'_, 'a> {
                             self.emit(Op::CheckIndex(seq, key))?;
                             val
                         };
+                        // A method call compiled inside the value may have
+                        // frozen this receiver array as a read-only snapshot.
+                        if let Some(id) = self.plan.arrays[seq].id
+                            && self.frozen.contains(&id)
+                        {
+                            return None;
+                        }
                         if let Elements::Typed(_, _, _, slot) = self.plan.arrays[seq].elements {
                             self.plan.buffer_written[slot] = true;
                         }
@@ -1360,6 +1378,7 @@ impl<'a> Compiler<'_, 'a> {
             return None;
         };
         if o.sparse_len() != 0
+            || o.has_holes()
             || o.props.len() >= 64
             || o.props.keys().any(|k| array::index(k).is_some())
         {
@@ -1370,33 +1389,13 @@ impl<'a> Compiler<'_, 'a> {
             return None;
         }
         let mut objs = Vec::with_capacity(n);
-        let mut shape = None;
-        let mut proto = None;
         for v in a.iter() {
             let JsVal::Object(oid) = *v else {
                 return None;
             };
             let obj = &self.rt.heap[oid.0];
-            if !matches!(obj.kind, ObjectKind::Ordinary) {
+            if !matches!(obj.kind, ObjectKind::Ordinary) || obj.shape_id() == 0 {
                 return None;
-            }
-            let sh = obj.shape_id();
-            if sh == 0 {
-                return None;
-            }
-            if let Some(s) = shape {
-                if s != sh {
-                    return None;
-                }
-            } else {
-                shape = Some(sh);
-            }
-            if let Some(p) = proto {
-                if p != obj.proto {
-                    return None;
-                }
-            } else {
-                proto = Some(obj.proto);
             }
             objs.push(oid);
         }
@@ -1406,24 +1405,85 @@ impl<'a> Compiler<'_, 'a> {
         }
         Some(objs)
     }
-    fn same_method(&self, objs: &[ObjId], prop: &str) -> Option<ObjId> {
-        let first = *objs.first()?;
-        if !self.rt.heap[first.0].props.contains_key(prop) {
-            // `receiver_objects` proved every element has the same shape and
-            // prototype; with no own property the inherited lookup is shared.
-            return lookup_method_user(&self.rt, first, prop);
-        }
-        // Same shape/prototype does not imply identical own method values.
-        let mut found = None;
+    fn method_branches(&self, objs: &[ObjId], prop: &str) -> Option<(Vec<Branch>, Vec<f64>)> {
+        let mut branches: Vec<Branch> = Vec::new();
+        let mut classes = Vec::with_capacity(objs.len());
         for &oid in objs {
-            let fnid = lookup_method_user(&self.rt, oid, prop)?;
-            match found {
-                None => found = Some(fnid),
-                Some(f) if f != fnid => return None,
-                _ => {}
+            let obj = &self.rt.heap[oid.0];
+            let shape = obj.shape_id();
+            if shape == 0 {
+                return None;
             }
+            let proto = obj.proto;
+            let fnid = lookup_method_user(&self.rt, oid, prop)?;
+            let class = match branches
+                .iter()
+                .position(|b| b.fnid == fnid && b.proto == proto && b.shape == shape)
+            {
+                Some(i) => i,
+                None => {
+                    if branches.len() == 8 {
+                        return None;
+                    }
+                    branches.push(Branch { fnid, proto, shape });
+                    branches.len() - 1
+                }
+            };
+            classes.push(class as f64);
         }
-        found
+        Some((branches, classes))
+    }
+    fn trim_trailing_jump(&mut self) {
+        let len = self.plan.code.len();
+        if len == 0 {
+            return;
+        }
+        if let Op::Jump(target) = self.plan.code[len - 1]
+            && target == len
+            && !self.plan.code[..len - 1].iter().any(|op| match *op {
+                Op::Jump(t) | Op::JumpIfFalse(_, t) => t == len - 1,
+                _ => false,
+            })
+        {
+            self.plan.code.to_mut().pop();
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn emit_switch(
+        &mut self,
+        branches: &[Branch],
+        lo: usize,
+        hi: usize,
+        cls: Reg,
+        objs: &[ObjId],
+        key: Reg,
+        args: &[Reg],
+        fields: std::rc::Rc<std::cell::RefCell<Vec<(String, usize)>>>,
+        ret: Reg,
+        ends: &mut Vec<usize>,
+        d: usize,
+    ) -> Option<()> {
+        if hi - lo == 1 {
+            let receiver = Receiver {
+                index_reg: key,
+                objs: objs.to_vec(),
+                fields,
+            };
+            self.inline_call_with_ret(branches[lo].fnid, args, Some(receiver), d + 1, Some(ret))?;
+            self.trim_trailing_jump();
+            if lo + 1 != branches.len() {
+                let j = self.emit_jump()?;
+                ends.push(j);
+            }
+            return Some(());
+        }
+        let mid = (lo + hi) / 2;
+        let mid_reg = self.const_reg(mid as f64)?;
+        let cond = self.binary(JsBinOp::Lt, cls, mid_reg)?;
+        let jf = self.emit_jump_if_false(cond)?;
+        self.emit_switch(branches, lo, mid, cls, objs, key, args, fields.clone(), ret, ends, d)?;
+        self.patch_jump(jf)?;
+        self.emit_switch(branches, mid, hi, cls, objs, key, args, fields, ret, ends, d)
     }
     fn method_call(&mut self, m: &'a MemberExpr, args: &'a [ArrayElem], d: usize) -> Option<Reg> {
         if !self.frames.is_empty() {
@@ -1454,7 +1514,7 @@ impl<'a> Compiler<'_, 'a> {
             return None;
         }
         let key = self.number(index, d + 1)?;
-        let fnid = self.same_method(&objs, &m.prop)?;
+        let (branches, classes) = self.method_branches(&objs, &m.prop)?;
         let guard_seq = self.plan.arrays.len();
         self.plan.arrays.push(Sequence {
             id: None,
@@ -1464,6 +1524,19 @@ impl<'a> Compiler<'_, 'a> {
             growable: false,
         });
         self.emit(Op::CheckIndex(guard_seq, key))?;
+        let class_seq = if branches.len() > 1 {
+            let seq = self.plan.arrays.len();
+            self.plan.arrays.push(Sequence {
+                id: None,
+                elements: Elements::Properties(classes),
+                length: objs.len(),
+                writable: false,
+                growable: false,
+            });
+            Some(seq)
+        } else {
+            None
+        };
         if args.len() > 8 || !args.iter().all(|a| matches!(a, ArrayElem::Single(_))) {
             return None;
         }
@@ -1475,31 +1548,64 @@ impl<'a> Compiler<'_, 'a> {
             regs.push(self.number(e, d + 1)?);
         }
         self.frozen.push(array_id);
-        self.plan.inputs = None;
-        let receiver = Receiver {
-            index_reg: key,
-            objs,
-            fields: Vec::new(),
+        let fields = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let result = if branches.len() == 1 {
+            let receiver = Receiver {
+                index_reg: key,
+                objs: objs.clone(),
+                fields: fields.clone(),
+            };
+            let result = self.inline_call(branches[0].fnid, &regs, Some(receiver), d + 1)?;
+            self.trim_trailing_jump();
+            result
+        } else {
+            let cls = self.read(class_seq?, key)?;
+            let shared = self.reg(0.0)?;
+            let mut ends = Vec::new();
+            self.emit_switch(
+                &branches,
+                0,
+                branches.len(),
+                cls,
+                &objs,
+                key,
+                &regs,
+                fields.clone(),
+                shared,
+                &mut ends,
+                d,
+            )?;
+            let end = self.here();
+            for at in ends {
+                self.patch_jump_to(at, end)?;
+            }
+            shared
         };
-        self.inline_call(fnid, &regs, Some(receiver), d + 1)
+        self.plan.method_guards.push(MethodGuard {
+            base: base.name.to_string(),
+            method: m.prop.clone(),
+            len: objs.len(),
+            branches,
+            guard_seq,
+            class_seq,
+            fields: fields.borrow().clone(),
+        });
+        Some(result)
     }
     fn this_field(&mut self, prop: &str) -> Option<Reg> {
-        let found = {
+        let (index_reg, objs, fields) = {
             let f = self.frames.last()?;
             let r = f.receiver.as_ref()?;
-            r.fields
-                .iter()
-                .find(|(n, _)| n == prop)
-                .map(|(_, seq)| (*seq, r.index_reg))
+            (r.index_reg, r.objs.clone(), r.fields.clone())
         };
-        if let Some((seq, index_reg)) = found {
+        let found = fields
+            .borrow()
+            .iter()
+            .find(|(n, _)| n == prop)
+            .map(|(_, seq)| *seq);
+        if let Some(seq) = found {
             return self.read(seq, index_reg);
         }
-        let (index_reg, objs) = {
-            let f = self.frames.last()?;
-            let r = f.receiver.as_ref()?;
-            (r.index_reg, r.objs.clone())
-        };
         if objs.len() > 8192
             || self.plan.inspected.checked_add(objs.len())? > 8192
         {
@@ -1529,11 +1635,7 @@ impl<'a> Compiler<'_, 'a> {
             writable: false,
             growable: false,
         });
-        let f = self.frames.last_mut()?;
-        f.receiver
-            .as_mut()?
-            .fields
-            .push((prop.to_string(), seq));
+        fields.borrow_mut().push((prop.to_string(), seq));
         self.read(seq, index_reg)
     }
     fn closure_visible(&self, closure: EnvId) -> bool {
@@ -1552,6 +1654,16 @@ impl<'a> Compiler<'_, 'a> {
         args: &[Reg],
         receiver: Option<Receiver>,
         d: usize,
+    ) -> Option<Reg> {
+        self.inline_call_with_ret(fnid, args, receiver, d, None)
+    }
+    fn inline_call_with_ret(
+        &mut self,
+        fnid: ObjId,
+        args: &[Reg],
+        receiver: Option<Receiver>,
+        d: usize,
+        ret: Option<Reg>,
     ) -> Option<Reg> {
         if self.frames.len() >= 8 {
             return None;
@@ -1621,7 +1733,10 @@ impl<'a> Compiler<'_, 'a> {
                 initialized: !lexical,
             });
         }
-        let ret_reg = self.reg(0.0)?;
+        let ret_reg = match ret {
+            Some(r) => r,
+            None => self.reg(0.0)?,
+        };
         self.frames.push(InlineFrame {
             closure,
             locals,
@@ -1944,10 +2059,33 @@ impl<'a> Compiler<'_, 'a> {
                 let Some(e) = opt else {
                     return None;
                 };
-                let value = self.inline_number(e, d + 1)?;
+                self.enter(d + 1)?;
                 let ret = self.frames.last()?.ret_reg;
-                if value != ret {
-                    self.emit(Op::Copy(value, ret))?;
+                if let JsExpr::Binary(op, l, r) = e
+                    && matches!(
+                        op,
+                        JsBinOp::Add
+                            | JsBinOp::Sub
+                            | JsBinOp::Div
+                            | JsBinOp::Mul
+                            | JsBinOp::Rem
+                            | JsBinOp::Pow
+                            | JsBinOp::Shl
+                            | JsBinOp::Shr
+                            | JsBinOp::UShr
+                            | JsBinOp::BitAnd
+                            | JsBinOp::BitOr
+                            | JsBinOp::BitXor
+                    )
+                {
+                    let a = self.inline_number(l, d + 2)?;
+                    let b = self.inline_number(r, d + 2)?;
+                    self.emit(Op::Arithmetic(*op, a, b, ret))?;
+                } else {
+                    let value = self.inline_number(e, d + 1)?;
+                    if value != ret {
+                        self.emit(Op::Copy(value, ret))?;
+                    }
                 }
                 let j = self.emit_jump()?;
                 let f = self.frames.last_mut()?;
