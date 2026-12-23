@@ -147,6 +147,22 @@ pub fn report_startup_error(message: &str) {
     eprintln!("{message}");
 }
 
+/// Logical JS call-depth cap shared by the AST dispatch (`invoke`) and the
+/// v2 flat-frame stack, so runaway recursion fails identically on both
+/// execution paths. Windows tolerates deep native stacks; other targets
+/// keep a small explicit bound.
+#[inline]
+pub fn js_call_depth_cap() -> usize {
+    #[cfg(windows)]
+    {
+        2048
+    }
+    #[cfg(not(windows))]
+    {
+        96
+    }
+}
+
 /// Reserve enough space to report an exception and unwind the interpreter.
 /// Native frame sizes vary with optimization level and with the script.
 #[inline]

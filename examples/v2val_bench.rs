@@ -20,7 +20,7 @@
 //! Run: cargo run --locked --release --example v2val_bench
 
 use ferrum_js::value::{JsString, ObjId};
-use ferrum_js::v2::interp::Inst;
+use ferrum_js::v2::bench_interp::Inst;
 use ferrum_js::v2::{js_to_v2, run, HeapTable, InterpState, NanBox, Program, TagPayload, V2Value};
 use ferrum_js::JsVal;
 use std::hint::black_box;
@@ -275,7 +275,7 @@ impl Which {
 }
 
 // ---------------------------------------------------------------------------
-// Counted interpreter: an exact mirror of `v2::interp::run` that additionally
+// Counted interpreter: an exact mirror of `v2::bench_interp::run` that additionally
 // counts executed instructions, used to express results as ns/op. The
 // checksum assertion against the timed run catches any divergence between
 // the two implementations.

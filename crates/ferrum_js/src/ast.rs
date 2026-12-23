@@ -10,12 +10,19 @@ use std::sync::Arc;
 /// Lock-free monomorphic inline cache slot embedded in `JsExpr::Member`.
 /// Packed layout: `(shape_id: u32) << 32 | (runtime_id: u16) << 16 | (slot_idx: u16)`.
 /// `0` means uncached / miss. Safe to read/write across cloned/shared ASTs.
-pub struct MemberIc(AtomicU64, AtomicU64, AtomicU32);
+/// The fourth word mirrors the first as an alternate field entry so two
+/// stable shapes can alternate at one site without evicting each other.
+pub struct MemberIc(AtomicU64, AtomicU64, AtomicU32, AtomicU64);
 
 impl MemberIc {
     #[inline]
     pub const fn new() -> Self {
-        Self(AtomicU64::new(0), AtomicU64::new(0), AtomicU32::new(0))
+        Self(
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU32::new(0),
+            AtomicU64::new(0),
+        )
     }
 
     #[inline]
@@ -28,6 +35,18 @@ impl MemberIc {
         let packed =
             ((shape_id as u64) << 32) | ((runtime_id as u64) << 16) | (slot_idx as u64);
         self.0.store(packed, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn load_alt(&self) -> u64 {
+        self.3.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn store_alt(&self, shape_id: u32, runtime_id: u16, slot_idx: u16) {
+        let packed =
+            ((shape_id as u64) << 32) | ((runtime_id as u64) << 16) | (slot_idx as u64);
+        self.3.store(packed, Ordering::Relaxed);
     }
 
     #[inline]
@@ -540,6 +559,10 @@ pub struct FunctionAst {
     /// Cached lowered coroutine bytecode for `async` and generator functions.
     pub(crate) coroutine_code:
         std::sync::OnceLock<Result<crate::vm::coroutine::CompiledCoroutine, ()>>,
+    /// Cached v2 register bytecode (plan §2.3): `Err` holds the rejection
+    /// reason byte. Compiled only when the engine runs with v2 enabled.
+    pub(crate) v2:
+        std::sync::OnceLock<Result<std::sync::Arc<crate::v2::bytecode::V2Function>, u8>>,
 }
 
 impl FunctionAst {

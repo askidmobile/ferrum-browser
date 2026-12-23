@@ -13,7 +13,7 @@ pub(crate) use iteration::Cursor as AsyncCursor;
 mod disposal;
 pub use disposal::State as ResourceState;
 mod arguments;
-mod assignment;
+pub(crate) mod assignment;
 pub use iteration::IteratorState;
 mod classes;
 mod descriptor;
@@ -43,6 +43,8 @@ mod timers;
 mod checkpoints;
 pub(crate) mod keyed;
 pub(crate) mod weak;
+mod shape;
+use shape::{Shape, MAX_SHAPES};
 pub use timers::TimerTask;
 pub use json::json_parse_str;
 pub(crate) use json::background as async_json;
@@ -65,6 +67,19 @@ pub(crate) const WORKER_TASK_STEP_BUDGET: usize = (usize::MAX / 2) & !1023;
 /// The grant is never renewed: once spent, every later budget request
 /// fails again, so endless recovery loops still terminate.
 const CATCH_GRACE_STEP_BUDGET: usize = TASK_STEP_BUDGET / 64;
+
+/// v2 execution-path switch (plan §2.3, stage 1 item 5): `FERRUM_V2=on`
+/// lazily compiles and runs eligible user functions on the register
+/// bytecode interpreter; any other value keeps the default AST paths. The
+/// flag reads once per runtime and is overridable from tests/differential
+/// tooling through [`JsRuntime::set_v2_mode`].
+fn v2_mode_from_env() -> bool {
+    matches!(
+        std::env::var("FERRUM_V2").as_deref(),
+        Ok("on") | Ok("1") | Ok("true")
+    )
+}
+
 mod promise;
 pub(crate) mod wasm;
 mod chain;
@@ -401,13 +416,20 @@ pub struct JsRuntime {
     granted_catch_grace: bool,
     pub call_depth: usize,
     pub(crate) active_calls: Vec<CallFrame>,
+    /// v2 bytecode engine state (plan §2.3): descriptor table, live frames
+    /// and coverage counters. Frames double as GC roots (see the mark phase).
+    pub(crate) v2: crate::v2::exec::V2State,
+    /// Execution-path switch: `FERRUM_V2=on` routes eligible user functions
+    /// through the v2 bytecode interpreter; the default keeps every call on
+    /// the existing paths.
+    pub(crate) v2_mode: bool,
     template_objects: FxHashMap<usize,(std::sync::Weak<TemplateParts>,ObjId)>,
     converting: Vec<ObjId>,
     joining: Vec<ObjId>,
     free_objs: Vec<usize>,
     free_envs: Vec<usize>,
     // Empty buffers only. Scripts and closures never retain borrowed arguments.
-    free_args: Vec<Vec<JsVal>>,
+    pub(crate) free_args: Vec<Vec<JsVal>>,
     // Lexical scopes created under a call may be recycled immediately
     // once it returns, except for scopes referenced by closures, modules
     // and suspended execution contexts.
@@ -415,9 +437,13 @@ pub struct JsRuntime {
     retained_scopes: Vec<bool>,
     allocs_since_gc: usize,
     runtime_id: u16,
-    shape_transitions: FxHashMap<(u32, JsString), u32>,
+    /// All published shapes indexed by shape id; slot 0 is an unused
+    /// placeholder and slot 1 is [`ROOT_SHAPE`]. Entries are immutable.
+    shapes: Vec<Shape>,
     literal_cache: object_literal::Cache,
     next_shape_id: u32,
+    /// Total created transitions, bounded by `MAX_SHAPES`.
+    shape_count: u32,
     gc_obj_marked: Vec<bool>,
     gc_env_marked: Vec<bool>,
     gc_edges: Vec<u8>,
@@ -833,6 +859,8 @@ impl JsRuntime {
             page_loading: false,
             call_depth: 0,
             active_calls: Vec::new(),
+            v2: crate::v2::exec::V2State::default(),
+            v2_mode: v2_mode_from_env(),
             template_objects: fx_hash_map(),
             converting: Vec::new(),
             joining: Vec::new(),
@@ -843,9 +871,10 @@ impl JsRuntime {
             retained_scopes: Vec::new(),
             allocs_since_gc: 0,
             runtime_id: alloc_runtime_id(),
-            shape_transitions: fx_hash_map(),
+            shapes: vec![Shape::root(), Shape::root()],
             literal_cache: object_literal::Cache::default(),
             next_shape_id: 2,
+            shape_count: 0,
             gc_obj_marked: Vec::new(),
             gc_env_marked: Vec::new(),
             gc_edges: Vec::new(),
@@ -2106,22 +2135,48 @@ impl JsRuntime {
         true
     }
 
+    /// Resolves the shape produced by appending `key` to `from`. Equivalent
+    /// key chains share one shape, so the published layout (key -> slot) is
+    /// created once and reused by every object taking the transition.
     #[inline]
     pub(crate) fn transition_shape(&mut self, from: u32, key: &str) -> u32 {
-        if from == 0 || self.shape_transitions.len() >= 65_536 {
+        if from == 0 || self.shape_count >= MAX_SHAPES {
             return 0;
         }
-        let k = (from, JsString::from(key));
-        if let Some(&next) = self.shape_transitions.get(&k) {
+        let Some(parent) = self.shapes.get(from as usize) else {
+            return 0;
+        };
+        if let Some(&next) = parent.transitions.get(key) {
             return next;
         }
         let next = self.next_shape_id;
         if next == u32::MAX {
             return 0;
         }
+        let slot = parent.size;
+        let mut layout = parent.layout.clone();
+        let name = JsString::from(key);
+        layout.insert(name.clone(), slot);
         self.next_shape_id += 1;
-        self.shape_transitions.insert(k, next);
+        self.shape_count += 1;
+        self.shapes.push(Shape {
+            parent: from,
+            key: name,
+            size: slot + 1,
+            layout,
+            transitions: fx_hash_map(),
+        });
+        if let Some(parent) = self.shapes.get_mut(from as usize) {
+            parent.transitions.insert(JsString::from(key), next);
+        }
         next
+    }
+
+    /// Slot index `key` occupies in every object of `shape`. The caller still
+    /// verifies the stored key at the returned index before trusting the slot.
+    #[inline]
+    pub(crate) fn shape_slot(&self, shape: u32, key: &str) -> Option<u32> {
+        self.shapes.get(shape as usize)?.layout.get(key).copied()
     }
 
     pub(crate) fn trace_dom_nodes(&self, kind: &ObjectKind, mut visit: impl FnMut(NodeId)) {
@@ -2159,6 +2214,19 @@ impl JsRuntime {
     /// reclaiming dead closures, temporary arrays, TypedArrays, and frames into reusable slot freelists.
     pub fn collect_garbage(&mut self) {
         self.collect_garbage_mode(false);
+    }
+
+    /// Override the `FERRUM_V2` execution-path switch for this runtime
+    /// (differential testing and the coverage harness).
+    pub(crate) fn set_v2_mode(&mut self, on: bool) {
+        self.v2_mode = on;
+    }
+
+    /// Snapshot of the v2 coverage counters (calls, flat calls, bridge
+    /// calls, per-reason rejections) — used by the coverage example and the
+    /// differential tooling.
+    pub fn v2_coverage(&self) -> crate::v2::exec::V2Coverage {
+        self.v2.coverage()
     }
 
     fn collect_garbage_mode(&mut self, automatic: bool) {
@@ -2271,6 +2339,31 @@ impl JsRuntime {
         for frame in &self.active_calls {
             if let Some(fn_id) = frame.fn_obj {
                 mark_obj(fn_id, &mut obj_marked, &mut obj_work);
+            }
+        }
+        // v2 interpreter frames are roots: register files, string-const
+        // caches and `this` hold V2Val words — object arena indices join
+        // the object worklist, heap-table descriptors are marked so the v2
+        // sweep below keeps them. The frames are empty unless a v2
+        // activation is parked here (tests, or future re-entrant paths).
+        {
+            use crate::v2::value::V2Value;
+            for frame in &self.v2.frames {
+                mark_obj(frame.fn_obj, &mut obj_marked, &mut obj_work);
+                mark_env(frame.closure, &mut env_marked, &mut env_work);
+                for value in frame
+                    .regs
+                    .iter()
+                    .chain(&frame.consts)
+                    .chain(std::iter::once(&frame.this))
+                {
+                    if let Some((idx, _)) = value.as_object() {
+                        mark_obj(ObjId::new(idx), &mut obj_marked, &mut obj_work);
+                    }
+                    if let Some(d) = value.as_heap_ref() {
+                        self.v2.heap.mark(d);
+                    }
+                }
             }
         }
         mark_env(self.global_env, &mut env_marked, &mut env_work);
@@ -2945,6 +3038,10 @@ impl JsRuntime {
         Self::shrink_arena(&mut self.retained_scopes, 4096);
         Self::shrink_arena(&mut self.free_envs, 4096);
 
+        // v2 descriptor table: everything a live v2 frame marked survives;
+        // unreachable strings/symbols/bigints free their slots for reuse.
+        self.v2.sweep_heap();
+
         obj_marked.truncate(new_heap_len);
         Self::shrink_scratch(&mut obj_marked, new_heap_len, 4096);
         env_marked.truncate(new_env_len);
@@ -3028,17 +3125,39 @@ impl JsRuntime {
         if self.heap[obj.0].dom_proto {
             self.dom_version = self.dom_version.wrapping_add(1);
         }
-        let o = &mut self.heap[obj.0];
-        if let Some(slot) = o.props.get_mut(key) {
+        // Shaped stores resolve both overwrite and append through the layout
+        // table; the stored key is verified before any slot is touched.
+        let shape = self.heap[obj.0].shape_id();
+        if shape != 0 {
+            match self.shape_slot(shape, key) {
+                Some(idx) => {
+                    let o = &mut self.heap[obj.0];
+                    if let Some((k, slot)) = o.props.small_at_mut(idx as usize)
+                        && &**k == key
+                        && !slot.accessor
+                    {
+                        slot.value = val;
+                        return;
+                    }
+                    // Accessor slot or layout mismatch: put() below handles
+                    // them exactly like the original get_mut-then-put flow.
+                }
+                None => {
+                    let o = &self.heap[obj.0];
+                    if !o.deferred_prototype && o.deferred_keys == 0 {
+                        let next_shape = self.transition_shape(shape, key);
+                        self.heap[obj.0].put_unique_data_shaped(key, val, next_shape);
+                        return;
+                    }
+                }
+            }
+        } else if let Some(slot) = self.heap[obj.0].props.get_mut(key) {
+            // Unshaped stores keep the original scan-overwrite: falling
+            // through to put() would reset the existing descriptor.
             if !slot.accessor {
                 slot.value = val;
                 return;
             }
-        } else if o.shape_id() != 0 && !o.deferred_prototype && o.deferred_keys == 0 {
-            let shape = o.shape_id();
-            let next_shape = self.transition_shape(shape, key);
-            self.heap[obj.0].put_unique_data_shaped(key, val, next_shape);
-            return;
         }
         let o = &mut self.heap[obj.0];
         let mut slot = PropSlot::data(val);
@@ -3194,14 +3313,14 @@ impl JsRuntime {
         self.throw_str(msg)
     }
 
-    fn reference_key(&mut self, target:&JsVal, index:JsVal, write: bool) -> Result<JsString, JsVal> {
+    pub(crate) fn reference_key(&mut self, target:&JsVal, index:JsVal, write: bool) -> Result<JsString, JsVal> {
         if target.is_nullish() {
             return Err(self.nullish_property_error(target, &index, write));
         }
         self.property_key(index)
     }
 
-    fn get_computed(&mut self, target:&JsVal, index:JsVal) -> Result<JsVal, JsVal> {
+    pub(crate) fn get_computed(&mut self, target:&JsVal, index:JsVal) -> Result<JsVal, JsVal> {
         if let JsVal::Number(n) = index {
             let small=n as u32;
             if small as f64 == n && small != u32::MAX {
@@ -5709,19 +5828,75 @@ impl JsRuntime {
                         // A field often keeps its position across related
                         // shapes, including unshaped dictionaries. Treat the
                         // slot index only as a hint. Verify today's key and
-                        // descriptor before reading today's value.
-                        let cached = ic.load();
-                        if (cached >> 16) as u16 == self.runtime_id
-                            && let Some((k, slot)) = o.props.small_at(cached as u16 as usize)
+                        // descriptor before reading today's value. Two stable
+                        // shapes can alternate without evicting each other.
+                        let primary = ic.load();
+                        if (primary >> 16) as u16 == self.runtime_id
+                            && let Some((k, slot)) = o.props.small_at(primary as u16 as usize)
                             && &**k == key
                             && !slot.accessor
                         {
                             return Ok(slot.value.clone());
                         }
+                        let alt = ic.load_alt();
+                        if (alt >> 16) as u16 == self.runtime_id
+                            && let Some((k, slot)) = o.props.small_at(alt as u16 as usize)
+                            && &**k == key
+                            && !slot.accessor
+                        {
+                            return Ok(slot.value.clone());
+                        }
+                        // Shaped stores resolve the key through the shared
+                        // layout table (one hash probe) instead of a scan.
+                        let shape = o.props.shape();
+                        if shape != 0 {
+                            match self.shape_slot(shape, key) {
+                                Some(idx) => {
+                                    if let Some((k, slot)) = o.props.small_at(idx as usize)
+                                        && &**k == key
+                                        && !slot.accessor
+                                    {
+                                        if let Some(i) = u16::try_from(idx).ok() {
+                                            // Keep the primary entry for its
+                                            // shape; park a second shape in
+                                            // the alternate slot.
+                                            if primary != 0
+                                                && (primary >> 16) as u16 == self.runtime_id
+                                                && (primary >> 32) as u32 != shape
+                                            {
+                                                ic.store_alt(shape, self.runtime_id, i);
+                                            } else {
+                                                ic.store(shape, self.runtime_id, i);
+                                            }
+                                        }
+                                        return Ok(slot.value.clone());
+                                    }
+                                    // Accessors take the full dispatcher below;
+                                    // a layout mismatch falls back to the scan.
+                                }
+                                None => {
+                                    return match o.proto {
+                                        Some(proto) => {
+                                            self.lookup_proto_prop(proto, target.clone(), key)
+                                        }
+                                        None => Ok(JsVal::Undefined),
+                                    };
+                                }
+                            }
+                        }
                         if let Some((index, slot)) = o.props.get_with_index(key) {
                             if !slot.accessor {
                                 if let Some(i) = index.and_then(|i| u16::try_from(i).ok()) {
-                                    ic.store(o.shape_id(), self.runtime_id, i);
+                                    let shape = o.shape_id();
+                                    if primary != 0
+                                        && (primary >> 16) as u16 == self.runtime_id
+                                        && shape != 0
+                                        && (primary >> 32) as u32 != shape
+                                    {
+                                        ic.store_alt(shape, self.runtime_id, i);
+                                    } else {
+                                        ic.store(shape, self.runtime_id, i);
+                                    }
                                 }
                                 return Ok(slot.value.clone());
                             }
@@ -5740,7 +5915,7 @@ impl JsRuntime {
     }
 
     #[inline]
-    fn set_member_ic(
+    pub(crate) fn set_member_ic(
         &mut self,
         target: &JsVal,
         key: &str,
@@ -5756,14 +5931,14 @@ impl JsRuntime {
             if self.heap[oid.0].dom_proto {
                 self.dom_version = self.dom_version.wrapping_add(1);
             }
-            let o = &mut self.heap[oid.0];
-            let shape = o.shape_id();
+            let shape = self.heap[oid.0].shape_id();
             if shape != 0 {
                 let cached = ic.load();
                 if (cached >> 32) as u32 == shape
                     && ((cached >> 16) as u16) == self.runtime_id
                 {
                     let idx = (cached & 0xFFFF) as usize;
+                    let o = &mut self.heap[oid.0];
                     if let Some((k, slot)) = o.props.small_at_mut(idx)
                         && &**k == key
                         && !slot.accessor
@@ -5773,8 +5948,11 @@ impl JsRuntime {
                         return Ok(());
                     }
                 }
-                if let Some(idx) = o.props.small_index(key)
-                    && let Some((_, slot)) = o.props.small_at_mut(idx)
+                // The layout table resolves the key without scanning; the
+                // stored key and current descriptor are still verified.
+                if let Some(idx) = self.shape_slot(shape, key)
+                    && let Some((k, slot)) = self.heap[oid.0].props.small_at_mut(idx as usize)
+                    && &**k == key
                     && !slot.accessor
                     && slot.writable
                 {
@@ -5801,10 +5979,24 @@ impl JsRuntime {
         let mut cur = Some(start);
         for _ in 0..256 {
             let Some(oid) = cur else { break };
-            if self.heap[oid.0].props.contains_key(key) {
+            let o = &self.heap[oid.0];
+            let shape = o.shape_id();
+            let has = if shape != 0 {
+                match self.shape_slot(shape, key) {
+                    Some(idx) => {
+                        o.props
+                            .small_at(idx as usize)
+                            .is_some_and(|(k, _)| &**k == key)
+                    }
+                    None => false,
+                }
+            } else {
+                o.props.contains_key(key)
+            };
+            if has {
                 return true;
             }
-            cur = self.heap[oid.0].proto;
+            cur = o.proto;
         }
         false
     }
@@ -5843,6 +6035,42 @@ impl JsRuntime {
                 // bypasses all exotic host/DOM/exotic kind checks.
                 if self.ordinary_properties(obj_id) {
                     let o = &self.heap[obj_id.0];
+                    // Shaped stores resolve the key through the shared layout
+                    // table instead of scanning key strings; the stored key at
+                    // the returned index is still verified before use.
+                    let shape = o.props.shape();
+                    if shape != 0 {
+                        match self.shape_slot(shape, key) {
+                            Some(idx) => {
+                                if let Some((k, slot)) = o.props.small_at(idx as usize)
+                                    && &**k == key
+                                {
+                                    if !slot.accessor {
+                                        return Ok(slot.value.clone());
+                                    }
+                                    if let Some(getter) = slot.getter() {
+                                        if key == "caller"
+                                            && self.no_legacy_caller(receiver, getter)
+                                        {
+                                            return Ok(JsVal::Undefined);
+                                        }
+                                        return self.call_getter(getter, receiver.clone());
+                                    }
+                                    return Ok(JsVal::Undefined);
+                                }
+                                // Layout mismatch (should not happen): fall
+                                // back to the scan below instead of guessing.
+                            }
+                            None => {
+                                return match o.proto {
+                                    Some(proto) => {
+                                        self.lookup_proto_prop(proto, receiver.clone(), key)
+                                    }
+                                    None => Ok(JsVal::Undefined),
+                                };
+                            }
+                        }
+                    }
                     if let Some(slot) = o.props.get(key) {
                         if !slot.accessor {
                             return Ok(slot.value.clone());
@@ -6086,7 +6314,23 @@ impl JsRuntime {
                 && let Some(v) = self.mapped_value(oid,key) {
                 return Ok(v);
             }
-            if let Some(slot) = self.heap[oid.0].props.get(key) {
+            // Shaped links resolve the key through the layout table; a miss
+            // is final for this link without scanning key strings. Unshaped
+            // kinds (arrays, boxed strings, storage) keep the linear scan.
+            let ho = &self.heap[oid.0];
+            let shape = ho.shape_id();
+            let hit = if shape != 0 {
+                match self.shape_slot(shape, key) {
+                    Some(idx) => match ho.props.small_at(idx as usize) {
+                        Some((k, slot)) if &**k == key => Some(slot),
+                        _ => ho.props.get(key),
+                    },
+                    None => None,
+                }
+            } else {
+                ho.props.get(key)
+            };
+            if let Some(slot) = hit {
                 if let Some(getter) = slot.getter() {
                     if key=="caller" && self.no_legacy_caller(&receiver,getter){return Ok(JsVal::Undefined)}
                     return self.call_getter(getter, receiver);
@@ -6095,7 +6339,9 @@ impl JsRuntime {
             }
             // Some own properties are synthesized from indexed storage.
             // Inheritance observes the same slots as own-property queries.
-            if matches!(self.heap[oid.0].kind,ObjectKind::Array(_)|ObjectKind::Boxed(JsVal::Str(_))|ObjectKind::Storage{..})
+            // (Shaped links are plain objects and never hit this case.)
+            if shape == 0
+                && matches!(self.heap[oid.0].kind,ObjectKind::Array(_)|ObjectKind::Boxed(JsVal::Str(_))|ObjectKind::Storage{..})
                 && let Some(slot)=self.own_slot(oid,key){return Ok(slot.value);}
             depth += 1;
             if depth > 256 {
@@ -6110,7 +6356,7 @@ impl JsRuntime {
         self.write_property(target,key,val,true,false)
     }
 
-    fn write_property(&mut self,target:&JsVal,key:&str,val:JsVal,walk_chain:bool,strict:bool)->Result<(),JsVal>{
+    pub(crate) fn write_property(&mut self,target:&JsVal,key:&str,val:JsVal,walk_chain:bool,strict:bool)->Result<(),JsVal>{
         let JsVal::Object(obj_id) = *target else {
             if target.is_nullish() {
                 let kind = if matches!(target, JsVal::Null) { "null" } else { "undefined" };
@@ -6193,7 +6439,20 @@ impl JsRuntime {
             if strict{return Err(self.throw_str("TypeError: property is read-only"))}
             return Ok(());
         }
-        if let Some(setter) = self.heap[obj_id.0].props.get(key).and_then(PropSlot::setter) {
+        // Shaped stores resolve the setter slot through the layout table.
+        let shape = self.heap[obj_id.0].shape_id();
+        let setter = if shape != 0 {
+            match self.shape_slot(shape, key) {
+                Some(idx) => match self.heap[obj_id.0].props.small_at(idx as usize) {
+                    Some((k, slot)) if &**k == key => slot.setter(),
+                    _ => self.heap[obj_id.0].props.get(key).and_then(PropSlot::setter),
+                },
+                None => None,
+            }
+        } else {
+            self.heap[obj_id.0].props.get(key).and_then(PropSlot::setter)
+        };
+        if let Some(setter) = setter {
             self.call_function(setter, target.clone(), &[val])?;
             return Ok(());
         }
@@ -6399,7 +6658,7 @@ impl JsRuntime {
         // Nested component renderers can reach hundreds of ordinary JS
         // calls. The native watermark remains authoritative for large
         // interpreter frames; the logical cap also bounds tiny calls.
-        let max_depth = if cfg!(windows) { 2048 } else { 96 };
+        let max_depth = ferrum_platform::js_call_depth_cap();
         if self.call_depth >= max_depth || ferrum_platform::stack_is_low() {
             return Err(self.throw_str("RangeError: Maximum call stack size exceeded"));
         }
@@ -6485,6 +6744,18 @@ impl JsRuntime {
         // consecutive compiled calls. Keep realm switches and boxing on
         // the generic path, and retain a strong owner across nested calls.
         let function = &self.heap[fn_obj.0];
+        // With v2 enabled, functions the v2 compiler accepts route through
+        // the generic path (v2 hook) even when quick code exists; rejected
+        // ones keep the quick fast path below.
+        if self.v2_mode
+            && new_target.is_none()
+            && let ObjectKind::Function(JsFunction::User { ast, .. }) = &function.kind
+        {
+            let v2_ok = crate::v2::exec::compiled(ast).is_ok();
+            if v2_ok {
+                return self.call_generic(fn_obj, this_val, args, new_target, next);
+            }
+        }
         if new_target.is_none() && !fn_obj.is_html_dda()
             && function.realm == self.realms.current
             && let ObjectKind::Function(JsFunction::User { ast, closure, extra }) = &function.kind
@@ -6666,6 +6937,24 @@ impl JsRuntime {
                 } else {
                     this_val
                 };
+                // v2 register bytecode (FERRUM_V2=on): compile eligible
+                // functions on first call and execute them on the flat-frame
+                // interpreter. Everything the compiler rejects keeps the
+                // path below untouched, whole.
+                if self.v2_mode
+                    && new_target.is_none()
+                    && !self.envs[closure.0].with_active
+                    && let Some(result) = crate::v2::exec::try_call(
+                        self,
+                        fn_obj,
+                        &ast,
+                        closure,
+                        effective_this.clone(),
+                        args,
+                    )
+                {
+                    return result;
+                }
                 // The compiler rejects super, private names and dynamic
                 // lookup. An ordinary method may use its actual receiver.
                 let candidate = new_target.is_none() && !self.envs[closure.0].with_active;
@@ -6889,7 +7178,7 @@ impl JsRuntime {
     }
 
     #[inline]
-    fn check_budget(&mut self) -> Result<(), JsVal> {
+    pub(crate) fn check_budget(&mut self) -> Result<(), JsVal> {
         if self.step_budget & 1023 == 0 {
             // Coverage sampling rides the already-expensive slow path, so
             // the per-step fast path stays untouched.
@@ -8532,7 +8821,7 @@ impl JsRuntime {
     }
 
     // Same dispatcher for interpreted and compiled non-spread calls.
-    fn invoke_simple(&mut self, id: ObjId, receiver: JsVal, vals: &[JsVal], call_pos: u32) -> Result<JsVal, JsVal> {
+    pub(crate) fn invoke_simple(&mut self, id: ObjId, receiver: JsVal, vals: &[JsVal], call_pos: u32) -> Result<JsVal, JsVal> {
         debug_assert!(vals.len() <= 8);
         self.set_frame_pos(call_pos);
         if let ObjectKind::Function(JsFunction::Native { func, name }) =
@@ -8970,7 +9259,7 @@ impl JsRuntime {
         Ok(primitive.to_number())
     }
 
-    fn eval_bin_op(&mut self, op: JsBinOp, l: JsVal, r: JsVal) -> Result<JsVal, JsVal> {
+    pub(crate) fn eval_bin_op(&mut self, op: JsBinOp, l: JsVal, r: JsVal) -> Result<JsVal, JsVal> {
         Ok(match op {
             JsBinOp::Add | JsBinOp::Sub | JsBinOp::Mul | JsBinOp::Div | JsBinOp::Rem
             | JsBinOp::Pow | JsBinOp::BitAnd | JsBinOp::BitOr | JsBinOp::BitXor
@@ -8999,7 +9288,7 @@ impl JsRuntime {
         })
     }
 
-    fn recycle_args(&mut self,mut args:Vec<JsVal>) {
+    pub(crate) fn recycle_args(&mut self,mut args:Vec<JsVal>) {
         if (1..=32).contains(&args.capacity()) && self.free_args.len()<48 {
             args.clear();
             self.free_args.push(args);
@@ -10152,5 +10441,92 @@ mod budget_grace {
         rt.eval_script("").unwrap();
         assert_eq!(rt.granted_catch_grace, false);
         assert_eq!(rt.step_budget, TASK_STEP_BUDGET);
+    }
+}
+
+#[cfg(test)]
+mod shape_layout {
+    use super::*;
+    use ferrum_html::parse_html;
+
+    fn runtime() -> JsRuntime {
+        JsRuntime::new(
+            parse_html("<body>"),
+            Url::parse("https://test.example/").unwrap(),
+            HttpClient::new(),
+        )
+    }
+
+    #[test]
+    fn transitions_publish_chain_and_layout() {
+        let mut rt = runtime();
+        let mut shape = shape::ROOT_SHAPE;
+        for (i, key) in ["a", "b", "c"].iter().enumerate() {
+            let next = rt.transition_shape(shape, key);
+            assert_ne!(next, 0, "transition must publish a shape");
+            let child = &rt.shapes[next as usize];
+            assert_eq!(child.parent, shape, "parent links the chain");
+            assert_eq!(&*child.key, *key, "the chain key is recorded");
+            assert_eq!(child.size, i as u32 + 1);
+            for (j, earlier) in ["a", "b", "c"][..=i].iter().enumerate() {
+                assert_eq!(child.layout.get(*earlier), Some(&(j as u32)));
+            }
+            shape = next;
+        }
+    }
+
+    #[test]
+    fn equivalent_key_chains_share_one_shape() {
+        let mut rt = runtime();
+        let walk = |rt: &mut JsRuntime, keys: &[&str]| {
+            let mut s = shape::ROOT_SHAPE;
+            for key in keys {
+                s = rt.transition_shape(s, key);
+                assert_ne!(s, 0);
+            }
+            s
+        };
+        let first = walk(&mut rt, &["x", "y"]);
+        let second = walk(&mut rt, &["x", "y"]);
+        assert_eq!(first, second, "identical chains collapse into one shape");
+        let reversed = walk(&mut rt, &["y", "x"]);
+        assert_ne!(first, reversed, "order matters: layouts differ");
+        assert_ne!(
+            rt.shapes[first as usize].layout.get("x"),
+            rt.shapes[reversed as usize].layout.get("x")
+        );
+    }
+
+    #[test]
+    fn object_key_sequence_matches_shape_layout() {
+        let mut rt = runtime();
+        rt.eval_script("var o = {p: 1}; o.q = 2; o.r = 3; delete o.p; o.s = 4;")
+            .unwrap();
+        let id = rt
+            .get_prop(&JsVal::Object(rt.global_obj), "o")
+            .unwrap();
+        let JsVal::Object(oid) = id else {
+            panic!("o must be an object");
+        };
+        let o = &rt.heap[oid.0];
+        // delete unshapes the store: the swap-removed sequence no longer
+        // matches any published layout.
+        assert_eq!(o.shape_id(), 0);
+        rt.eval_script("var f = {m: 1, n: 2};").unwrap();
+        let id = rt.get_prop(&JsVal::Object(rt.global_obj), "f").unwrap();
+        let JsVal::Object(oid) = id else {
+            panic!("f must be an object");
+        };
+        let o = &rt.heap[oid.0];
+        let shape = o.shape_id();
+        assert_ne!(shape, 0, "literal keys follow the transition chain");
+        let last = rt.shapes[shape as usize].size as usize;
+        for (i, (k, _)) in o.props.iter().enumerate() {
+            assert_eq!(rt.shape_slot(shape, k), Some(i as u32));
+        }
+        // The terminal shape's chain entry is the last appended key.
+        assert_eq!(last, o.props.len());
+        assert_eq!(&*rt.shapes[shape as usize].key, "n");
+        assert_eq!(rt.shape_slot(shape, "n"), Some(1));
     }
 }
