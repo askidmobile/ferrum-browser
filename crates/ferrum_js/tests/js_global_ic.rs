@@ -139,6 +139,47 @@ fn try_catch_with_let_and_catch_parameter_scopes() {
 }
 
 #[test]
+fn global_property_cache_respects_direct_eval_bindings_in_closures() {
+    let mut rt = js_rt();
+    let out = eval(
+        &mut rt,
+        r#"
+        Object.defineProperty(globalThis, 'x', {
+            value: 1, writable: true, configurable: true
+        });
+        function make(b) {
+            if (b) eval('var x = 2');
+            return function(){ return x };
+        }
+        var a = make(true), b = make(false);
+        [b(), a(), b(), a()].join(',')
+        "#,
+    );
+    assert_eq!(out, "1,2,1,2");
+}
+
+#[test]
+fn catch_with_let_keeps_tail_calls_disabled_while_finally_pending() {
+    let mut rt = js_rt();
+    let out = eval(
+        &mut rt,
+        r#"
+        'use strict';
+        var log = [];
+        function g(){ log.push('g'); return 'r'; }
+        function f(){
+            try { throw 0; }
+            catch { let x = 1; return g(); }
+            finally { log.push('finally'); }
+        }
+        var res = f();
+        res + ':' + log.join(',')
+        "#,
+    );
+    assert_eq!(out, "r:g,finally");
+}
+
+#[test]
 fn separate_realm_keeps_its_own_global_property() {
     let mut rt = js_rt();
     let out = eval(

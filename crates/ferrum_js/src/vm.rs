@@ -5008,12 +5008,16 @@ impl JsRuntime {
     }
 
     #[inline]
-    fn prop_cache_env_ok(&self, env: EnvId, hops: u8) -> bool {
+    fn prop_cache_env_ok(&self, env: EnvId, hops: u8, name: &str) -> bool {
         let mut cur = Some(env);
         for _ in 0..hops {
             let Some(id) = cur else { return false };
             let scope = &self.envs[id.0];
-            if scope.with_object || scope.with_active {
+            if scope.with_object
+                || scope.with_active
+                || scope.bindings.contains_key(name)
+                || self.modules.alias(id, name)
+            {
                 return false;
             }
             cur = scope.parent;
@@ -5094,8 +5098,7 @@ impl JsRuntime {
                 IdentCacheEntry::Prop(cached_name, slot, hops) => {
                     if &**cached_name == name
                         && !self.realms.has_children()
-                        && self.prop_cache_env_ok(env, *hops)
-                        && !self.envs[self.global_env.0].bindings.contains_key(name)
+                        && self.prop_cache_env_ok(env, *hops, name)
                         && let Some((k, entry)) =
                             self.heap[self.global_obj.0].props.small_at(*slot as usize)
                         && &**k == name
@@ -5233,8 +5236,7 @@ impl JsRuntime {
                 Some(IdentCacheEntry::Prop(cached_name, slot, hops)) => {
                     if &**cached_name == name
                         && !self.realms.has_children()
-                        && self.prop_cache_env_ok(env, *hops)
-                        && !self.envs[self.global_env.0].bindings.contains_key(name)
+                        && self.prop_cache_env_ok(env, *hops, name)
                         && let Some((k, _)) =
                             self.heap[self.global_obj.0].props.small_at(*slot as usize)
                         && &**k == name
@@ -8137,6 +8139,9 @@ impl JsRuntime {
                 outcome = catch_scope.and_then(|base_scope| {
                     if cb.iter().any(Self::stmt_needs_block_scope) {
                         let inner = self.alloc_env(Some(base_scope), false);
+                        if finally_block.is_some() {
+                            self.envs[inner.0].tail_calls = false;
+                        }
                         self.block_declarations(cb, inner);
                         self.exec_stmt_list(cb, inner, this_val.clone())
                     } else {
