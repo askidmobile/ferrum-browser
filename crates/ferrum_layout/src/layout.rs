@@ -624,6 +624,9 @@ fn build_with_cache(
             if root.dom_node == Some(root_dom) {
                 root.style = root_style.clone();
                 root.is_fixed = root_style.position == ferrum_css::Position::Fixed;
+                // Markers re-attach only for current list items; a root that
+                // left the list keeps its stale number otherwise.
+                root.list_marker = None;
                 let replaced_like = root_replaced_like;
                 if replaced_like {
                     // Replaced roots resolve intrinsic dimensions and return
