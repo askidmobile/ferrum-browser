@@ -54,7 +54,15 @@ core::arch::global_asm!(
     "mov rbx, rcx",                   // rbx = ctx
     "mov rsi, qword ptr [rbx + 0]",   // rsi = code_base
     "mov r12, rsi",                   // r12 = pc = code_base
-    "mov r14, qword ptr [rbx + 8]",   // r14 = regs
+    "mov eax, dword ptr [rbx + 104]", // ctx.resume_pc
+    "test eax, eax",
+    "jz .L_vm_start",
+    "lea r12, [rsi + rax*8]",         // resume mid-function after a budget chunk
+    ".L_vm_start:",
+    "mov r14, qword ptr [rbx + 8]",   // r14 = regs (frame 0 base)
+    "mov eax, dword ptr [rbx + 100]", // ctx.frame_depth
+    "shl rax, 10",                    // depth * 128 * 8 bytes
+    "add r14, rax",                   // r14 = current frame register base
     "mov rdi, qword ptr [rbx + 16]",  // rdi = seqs
     "mov r15, qword ptr [rbx + 48]",  // r15 = budget_iters
     "lea r13, [rip + .L_vm_jt]",      // r13 = jump table base
@@ -882,8 +890,97 @@ core::arch::global_asm!(
     "mov dword ptr [rbx + 44], 3",
     "jmp .L_vm_epilogue",
 
+    // ---- 48: OP_CALL (dst, arg_base, argc, callee_id=0) ----
+    // Pushes a 16-byte frame record, charges `call_cost` budget units, copies
+    // arguments into the callee register window (+1024 bytes) and restarts at
+    // pc 0 of the same function. Depth/budget failures exit with status 4/1.
+    ".p2align 4",
+    ".L_op_call:",
+    "cmp dword ptr [r12 + 4], 0",
+    "jne .L_vm_deopt",
+    "mov eax, dword ptr [rbx + 100]",      // depth
+    "cmp eax, dword ptr [rbx + 96]",       // frame_limit
+    "jae .L_vm_overflow",
+    "mov ecx, dword ptr [rbx + 108]",      // call_cost
+    "cmp r15, rcx",
+    "jb .L_vm_budget",
+    "sub r15, rcx",
+    // frames[depth] = {return_pc: pc+1, dst, 0, 0}
+    "mov r8, qword ptr [rbx + 88]",
+    "mov r9d, eax",
+    "shl r9, 4",
+    "add r8, r9",
+    "mov rdx, r12",
+    "sub rdx, rsi",
+    "shr rdx, 3",
+    "inc edx",
+    "mov dword ptr [r8 + 0], edx",
+    "movzx ecx, byte ptr [r12 + 1]",
+    "mov dword ptr [r8 + 4], ecx",
+    "mov dword ptr [r8 + 8], 0",
+    "mov dword ptr [r8 + 12], 0",
+    "inc eax",
+    "mov dword ptr [rbx + 100], eax",      // frame_depth += 1
+    "movzx r10d, byte ptr [r12 + 2]",      // arg_base
+    "movzx r11d, byte ptr [r12 + 3]",      // argc
+    "cmp r11d, 1",
+    "jne .L_call_copy_many",
+    "mov rax, qword ptr [r14 + r10*8]",
+    "mov qword ptr [r14 + 1024], rax",
+    "add r14, 1024",
+    "jmp .L_call_enter",
+    ".L_call_copy_many:",
+    "lea r9, [r14 + r10*8]",
+    "add r14, 1024",
+    "xor ecx, ecx",
+    ".L_call_copy_loop:",
+    "cmp ecx, r11d",
+    "jae .L_call_enter",
+    "mov rax, qword ptr [r9 + rcx*8]",
+    "mov qword ptr [r14 + rcx*8], rax",
+    "inc ecx",
+    "jmp .L_call_copy_loop",
+    ".L_call_enter:",
+    "mov r12, rsi",
+    "movzx eax, byte ptr [r12]",
+    "movsxd rax, dword ptr [r13 + rax*4]",
+    "add rax, r13",
+    "jmp rax",
+
+    // ---- 49: OP_RET (return regs[a] to caller or finish at depth 0) ----
+    ".p2align 4",
+    ".L_op_ret:",
+    "movzx edx, byte ptr [r12 + 2]",
+    "movsd xmm0, qword ptr [r14 + rdx*8]",
+    "mov eax, dword ptr [rbx + 100]",
+    "test eax, eax",
+    "jz .L_ret_root",
+    "dec eax",
+    "mov dword ptr [rbx + 100], eax",
+    "mov r9, qword ptr [rbx + 88]",
+    "mov r8d, eax",
+    "shl r8, 4",
+    "add r9, r8",
+    "mov ecx, dword ptr [r9 + 4]",         // dst in caller
+    "mov r8d, dword ptr [r9 + 0]",         // return_pc
+    "sub r14, 1024",
+    "movsd qword ptr [r14 + rcx*8], xmm0",
+    "lea r12, [rsi + r8*8]",
+    "movzx eax, byte ptr [r12]",
+    "movsxd rax, dword ptr [r13 + rax*4]",
+    "add rax, r13",
+    "jmp rax",
+    ".L_ret_root:",
+    "movsd qword ptr [rbx + 64], xmm0",
+    "mov dword ptr [rbx + 44], 3",
+    "jmp .L_vm_epilogue",
+
     ".L_vm_budget:",
     "mov dword ptr [rbx + 44], 1",
+    "jmp .L_vm_epilogue",
+
+    ".L_vm_overflow:",
+    "mov dword ptr [rbx + 44], 4",
     "jmp .L_vm_epilogue",
 
     ".L_vm_deopt:",
@@ -900,6 +997,12 @@ core::arch::global_asm!(
     "movsd xmm0, qword ptr [r14 + rdx*8]",
     "movsd qword ptr [rbx + 64], xmm0",
     ".L_vm_ret:",
+    // Persist current pc and remaining budget for chunked resume/accounting.
+    "mov rax, r12",
+    "sub rax, rsi",
+    "shr rax, 3",
+    "mov dword ptr [rbx + 104], eax",
+    "mov qword ptr [rbx + 112], r15",
     "add rsp, 40",
     "pop r15",
     "pop r14",
@@ -956,6 +1059,22 @@ core::arch::global_asm!(
     ".long .L_op_commit_stores - .L_vm_jt",
     ".long .L_op_backedge - .L_vm_jt",
     ".long .L_op_return - .L_vm_jt",
+    // 36..47: reserved range (unimplemented -> deopt)
+    ".long .L_vm_deopt - .L_vm_jt",
+    ".long .L_vm_deopt - .L_vm_jt",
+    ".long .L_vm_deopt - .L_vm_jt",
+    ".long .L_vm_deopt - .L_vm_jt",
+    ".long .L_vm_deopt - .L_vm_jt",
+    ".long .L_vm_deopt - .L_vm_jt",
+    ".long .L_vm_deopt - .L_vm_jt",
+    ".long .L_vm_deopt - .L_vm_jt",
+    ".long .L_vm_deopt - .L_vm_jt",
+    ".long .L_vm_deopt - .L_vm_jt",
+    ".long .L_vm_deopt - .L_vm_jt",
+    ".long .L_vm_deopt - .L_vm_jt",
+    // 48: OP_CALL, 49: OP_RET
+    ".long .L_op_call - .L_vm_jt",
+    ".long .L_op_ret - .L_vm_jt",
 );
 
 unsafe extern "C" {

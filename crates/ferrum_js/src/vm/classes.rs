@@ -546,6 +546,7 @@ impl JsRuntime {
                 hoist_plan: std::sync::OnceLock::new(),
                 coroutine_code: std::sync::OnceLock::new(),
                 v2: std::sync::OnceLock::new(),
+                numeric_fn: Default::default(),
             });
             let JsVal::Object(f) = self.instantiate_user_fn(ast, scope, None, Some(home)) else {
                 unreachable!()
@@ -669,6 +670,7 @@ impl JsRuntime {
                 hoist_plan: std::sync::OnceLock::new(),
                 coroutine_code: std::sync::OnceLock::new(),
                 v2: std::sync::OnceLock::new(),
+                numeric_fn: Default::default(),
             })
         });
         let ctor_val = self.instantiate_user_fn(ast, scope, None, Some(proto));

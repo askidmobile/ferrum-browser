@@ -591,6 +591,8 @@ pub struct FunctionAst {
     /// reason byte. Compiled only when the engine runs with v2 enabled.
     pub(crate) v2:
         std::sync::OnceLock<Result<std::sync::Arc<crate::v2::bytecode::V2Function>, u8>>,
+    /// Cached numeric-function plan (OP_CALL/OP_RET VM) and warmup counter.
+    pub(crate) numeric_fn: crate::vm::numeric_fn::Site,
 }
 
 impl FunctionAst {
