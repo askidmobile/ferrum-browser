@@ -1008,7 +1008,7 @@ impl JsRuntime {
                     viewport_h: vp.height,
                 },
                 &fp,
-                prev_styles.as_ref(),
+                prev_styles.as_deref(),
             );
             let updated = match plan {
                 Ok(plan) => {
