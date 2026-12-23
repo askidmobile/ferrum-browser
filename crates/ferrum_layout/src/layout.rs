@@ -470,7 +470,12 @@ pub fn plan_update(
         // Floats interact through physical positions accumulated across
         // siblings; reused descendant heights keep rounding from their
         // previous slots, which can flip exact float-boundary comparisons.
-        || ctx.styles.values().any(|st| st.float != FloatMode::None)
+        // Pseudo-element floats are checked on the pseudo styles.
+        || ctx.styles.values().any(|st| {
+            st.float != FloatMode::None
+                || st.before_block.as_deref().is_some_and(|b| b.float != FloatMode::None)
+                || st.after_block.as_deref().is_some_and(|b| b.float != FloatMode::None)
+        })
     {
         return Err("pass inputs differ from the stored fingerprint");
     }
