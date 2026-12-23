@@ -231,6 +231,10 @@ pub struct LayoutNode {
     /// with ancestor float state through physical positions, so incremental
     /// reuse refuses such subtrees.
     pub(crate) has_float: bool,
+    /// The subtree contains `display: list-item` descendants: their markers
+    /// depend on list ordinals of siblings outside the subtree, which reuse
+    /// cannot re-derive.
+    pub(crate) has_list_item: bool,
 }
 
 impl LayoutNode {
@@ -269,6 +273,7 @@ impl LayoutNode {
             applied_transform: (0., 0.),
             has_oof: false,
             has_float: false,
+            has_list_item: false,
         }
     }
 

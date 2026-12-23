@@ -4251,11 +4251,21 @@ fn layout_box_internal_in_slot(
         // Out-of-flow descendants of this box may resolve against a
         // containing block above it; incremental reuse refuses such boxes.
         ln.has_oof = ctx.positioned.contains_key(&dom_id)
+            // Positioned ::before/::after attach during the positioned
+            // placement walk, not via ctx.positioned here — flag them so
+            // their subtree is not wholesale-reused.
+            || ln.style.before_block.as_deref().is_some_and(is_out_of_flow)
+            || ln.style.after_block.as_deref().is_some_and(is_out_of_flow)
             || ln
                 .children
                 .iter()
                 .any(|c| c.has_oof || is_out_of_flow(&c.style));
-        ln.has_float = ln.children.iter().any(|c| c.has_float || c.style.float != FloatMode::None);
+        ln.has_float = ln
+            .children
+            .iter()
+            .any(|c| c.has_float || c.style.float != FloatMode::None);
+        ln.has_list_item = ln.style.display.is_list_item()
+            || ln.children.iter().any(|c| c.has_list_item);
     }
     ctx.depth -= 1;
 }
@@ -6067,6 +6077,7 @@ fn layout_block_and_inline_children(
         };
         old_index.remove(&child_id);
         cbox.style = cst.clone();
+        cbox.is_fixed = cst.position == ferrum_css::Position::Fixed;
         // CSS2.1 §8.3.1: first in-flow block child's positive top margin collapses into
         // parent's positive top margin when parent has no top border/padding and is not a BFC.
         let parent_can_collapse_top = !has_prev_block
@@ -6216,6 +6227,7 @@ fn layout_block_and_inline_children(
             && old_style_matches
             && !cbox.has_oof
             && !cbox.has_float
+            && !cbox.has_list_item
             && active_typo.is_empty()
             && !parent_multicol
             && left_float_bottom == 0.0
@@ -6260,8 +6272,13 @@ fn layout_block_and_inline_children(
                     | Display::InlineTable
             ) {
                 // Flex/grid/table item arrangement appends to `children`;
-                // stale items from the previous pass must go.
+                // stale items and direct-text runs from the previous pass
+                // must go (new anonymous text items would duplicate them).
                 cbox.children.clear();
+                cbox.text_runs.clear();
+                cbox.last_baseline = None;
+                // The grid may return early without re-assigning extents.
+                cbox.grid_extent = [0., 0.];
             }
             layout_block_in_slot(ctx, &mut cbox, slot_x, cy + child_start_y, cw, slot_w, pos_cb);
         }
