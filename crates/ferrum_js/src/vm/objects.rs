@@ -64,7 +64,23 @@ impl JsRuntime {
                 ..PropSlot::data(JsVal::Undefined)
             });
         }
-        if let Some(slot) = o.props.get(k) {
+        // Shaped stores resolve the key through the layout table; the stored
+        // key is verified before the slot is trusted.
+        let hit = {
+            let shape = o.shape_id();
+            if shape != 0 {
+                match self.shape_slot(shape, k) {
+                    Some(idx) => match o.props.small_at(idx as usize) {
+                        Some((key, slot)) if &**key == k => Some(slot),
+                        _ => o.props.get(k),
+                    },
+                    None => None,
+                }
+            } else {
+                o.props.get(k)
+            }
+        };
+        if let Some(slot) = hit {
             let mut slot=slot.clone();
             if matches!(o.kind,ObjectKind::Arguments{..})
                 && let Some(v)=self.mapped_value(id,k) {

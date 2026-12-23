@@ -745,3 +745,130 @@ fn interrupted_external_script_does_not_fire_onload() {
 
     server.join().unwrap();
 }
+
+/// WHATWG HTML "prepare the script element" blocks the parser on
+/// parser-inserted inline scripts while the document has style sheets that
+/// are blocking scripts, so a compliant parser creates later async elements
+/// only after those inline scripts executed. The tokenizer runs ahead of
+/// execution here, so a ready async script's delivery - including the
+/// `load`/`error` events fired for it - must wait until the queued
+/// parser-inserted scripts ran and the blocking style sheets settled.
+#[test]
+fn async_script_handlers_wait_for_inline_scripts_queued_on_stylesheets() {
+    let html = r#"<!doctype html><html><head>
+        <link rel="stylesheet" href="/slow.css">
+        <script>window.__log = [];</script>
+        <script>window.bus = { emit(e) { window.__log.push('emit:' + e); } };</script>
+        <script async src="/fast.js" onload="window.bus.emit('load')"></script>
+        <script async src="/broken.js" onerror="window.bus.emit('error')"></script>
+        </head><body></body></html>"#;
+
+    // 1 HTML + 1 stylesheet + 2 async scripts + 1 favicon = 5 requests
+    let (base, server) = common::server(5, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html),
+            "/favicon.ico" => common::response("404 Not Found", "", ""),
+            "/slow.css" => {
+                // Keep "style sheets that are blocking scripts" set long
+                // enough for the async scripts to be fetched and delivered
+                // first, as on a real page with slow styles.
+                thread::sleep(Duration::from_millis(400));
+                common::response("200 OK", "Content-Type: text/css\r\n", "body{color:#111}")
+            }
+            "/fast.js" => common::response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                "window.__fastRan = true;",
+            ),
+            "/broken.js" => {
+                common::response("404 Not Found", "Content-Type: text/plain\r\n", "missing")
+            }
+            other => panic!("unexpected request: {other}"),
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    // The polled expression must tolerate the document still being blocked
+    // on the style sheet (`__log` does not exist yet), without logging
+    // uncaught errors that would pollute the console assertion below. The
+    // two requests complete on separate connections and worker threads, so
+    // their handler order is not deterministic: compare sorted entries.
+    page.wait_until(
+        "String(window.__log) === 'undefined' ? '' : window.__log.slice().sort().join(',')",
+        "emit:error,emit:load",
+        Duration::from_secs(6),
+    );
+    // The handlers must have observed the inline-created `window.bus`,
+    // and the failures must not have surfaced uncaught TypeErrors.
+    assert_eq!(page.eval("String(window.__fastRan)"), "true");
+    let js = page.app.cur_tab().js.as_ref().unwrap();
+    let errors: Vec<&str> = js
+        .console
+        .iter()
+        .filter(|entry| entry.level == ferrum_js::LogLevel::Error)
+        .map(|entry| entry.text.as_str())
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "async handlers must not run before inline scripts defined `bus`: {errors:?}"
+    );
+    server.join().unwrap();
+}
+
+/// Dynamically inserted unordered async scripts are not subject to the
+/// parser's script queue: their handlers run as soon as the script is
+/// ready, even while parser-inserted inline scripts (and a deferred
+/// parser-inserted async script) are still waiting on blocking style
+/// sheets. See the delivery gate in the async delivery path.
+#[test]
+fn dynamic_async_scripts_do_not_wait_for_style_gated_parser_scripts() {
+    let html = r#"<!doctype html><html><head>
+        <script>
+          window.__log = [];
+          const dynamic = document.createElement('script');
+          dynamic.src = '/dyn.js';
+          dynamic.onload = () => window.__log.push('dyn:' + (window.__stylesDone === undefined ? 'early' : 'late'));
+          document.head.appendChild(dynamic);
+        </script>
+        <link rel="stylesheet" href="/slow.css">
+        <script>window.__stylesDone = true;</script>
+        <script async src="/parser.js" onload="window.__log.push('parser')"></script>
+        </head><body></body></html>"#;
+
+    // 1 HTML + 1 dynamic script + 1 stylesheet + 1 async script + 1 favicon
+    let (base, server) = common::server(5, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html),
+            "/favicon.ico" => common::response("404 Not Found", "", ""),
+            "/dyn.js" => common::response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                "window.__dynRan = true;",
+            ),
+            "/slow.css" => {
+                thread::sleep(Duration::from_millis(400));
+                common::response("200 OK", "Content-Type: text/css\r\n", "body{color:#111}")
+            }
+            "/parser.js" => common::response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                "window.__parserRan = true;",
+            ),
+            other => panic!("unexpected request: {other}"),
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    page.wait_until("window.__log.join(',')", "dyn:early,parser", Duration::from_secs(6));
+    let js = page.app.cur_tab().js.as_ref().unwrap();
+    let errors: Vec<&str> = js
+        .console
+        .iter()
+        .filter(|entry| entry.level == ferrum_js::LogLevel::Error)
+        .map(|entry| entry.text.as_str())
+        .collect();
+    assert!(errors.is_empty(), "unexpected console errors: {errors:?}");
+    server.join().unwrap();
+}

@@ -311,6 +311,15 @@ enum ReadyScript {
     Failed(Option<String>),
 }
 
+/// A ready unordered `async` script whose delivery was deferred. Only
+/// parser-inserted elements follow the parser's script queue before
+/// executing; dynamic ones wait solely for microtask checkpoints.
+struct DeferredAsyncScript {
+    nid: NodeId,
+    ready: ReadyScript,
+    parser_inserted: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PreloadAs {
     Style,
@@ -513,6 +522,10 @@ enum NetResourceKind {
     ExternalScript {
         order_id: Option<usize>,
         script_nid: NodeId,
+        /// True when the tokenizer (or `document.write` during parsing)
+        /// inserted the element, so it follows the parser's script queue.
+        /// Dynamically inserted unordered scripts execute as soon as ready.
+        parser_inserted: bool,
     },
     Preload {
         key: PreloadKey,
@@ -1066,8 +1079,10 @@ pub struct Tab {
     pub(super) video_only_nodes: Vec<NodeId>,
     pub(super) deferred_tick_work: bool,
     /// Ready `async` scripts deferred because the previous script's
-    /// bounded checkpoint still had Promise jobs pending.
-    pending_async_scripts: Vec<(NodeId, ReadyScript)>,
+    /// bounded checkpoint still had Promise jobs pending, or — for
+    /// parser-inserted elements — because earlier parser-inserted
+    /// scripts were still queued ahead of them.
+    pending_async_scripts: Vec<DeferredAsyncScript>,
     gpu_video_overlay_enabled: bool,
     promoted_video_node: Option<NodeId>,
     paint_epoch: u64,
@@ -4302,6 +4317,7 @@ impl Tab {
                                     NetResourceKind::ExternalScript {
                                         order_id: None,
                                         script_nid,
+                                        parser_inserted: true,
                                     },
                                 );
                             } else if is_defer {
@@ -4313,6 +4329,7 @@ impl Tab {
                                     NetResourceKind::ExternalScript {
                                         order_id: Some(seq),
                                         script_nid,
+                                        parser_inserted: true,
                                     },
                                 );
                             } else {
@@ -4328,6 +4345,7 @@ impl Tab {
                                     NetResourceKind::ExternalScript {
                                         order_id: Some(seq),
                                         script_nid,
+                                        parser_inserted: true,
                                     },
                                 );
                             }
@@ -4371,6 +4389,7 @@ impl Tab {
                                         NetResourceKind::ExternalScript {
                                             order_id: Some(seq),
                                             script_nid: node,
+                                            parser_inserted: true,
                                         },
                                     );
                                 }
@@ -4972,7 +4991,14 @@ impl Tab {
                         }
                     }
                 }
-                (NetResourceKind::ExternalScript { order_id, script_nid }, script_res) => {
+                (
+                    NetResourceKind::ExternalScript {
+                        order_id,
+                        script_nid,
+                        parser_inserted,
+                    },
+                    script_res,
+                ) => {
                     let pre_parsed = msg.parsed_script;
                     let ready_script = match script_res {
                         Ok(resp) => {
@@ -5024,13 +5050,26 @@ impl Tab {
                             self.flush_ordered_scripts_budgeted(script_deadline);
                             self.spawn_pending_dynamic_scripts();
                         } else if let Some(js) = &mut self.js
-                            && js.has_drainable_microtask_checkpoint()
+                            && (js.has_drainable_microtask_checkpoint()
+                                || (parser_inserted && !self.ordered_scripts.is_empty()))
                         {
-                            // A ready async script must not overtake the
-                            // previous script's pending Promise jobs from a
-                            // bounded checkpoint; deliver it on a later
-                            // pass once the checkpoint settles.
-                            self.pending_async_scripts.push((script_nid, ready_script));
+                            // A ready parser-inserted async script must not
+                            // overtake the previous script's pending Promise
+                            // jobs from a bounded checkpoint, nor the
+                            // parser-inserted scripts queued ahead of it.
+                            // WHATWG HTML "prepare the script element" blocks
+                            // the parser on inline scripts while "style sheets
+                            // that are blocking scripts" exist, so a compliant
+                            // parser only creates later async elements after
+                            // those inline scripts executed; the tokenizer here
+                            // runs ahead, so the delivery waits for the queue
+                            // to drain instead. Dynamically inserted unordered
+                            // scripts only observe the checkpoint gate.
+                            self.pending_async_scripts.push(DeferredAsyncScript {
+                                nid: script_nid,
+                                ready: ready_script,
+                                parser_inserted,
+                            });
                             self.deferred_tick_work = true;
                         } else if let Some(js) = &mut self.js {
                             Self::run_external_script(js, script_nid, ready_script);
@@ -5339,6 +5378,29 @@ impl Tab {
                 self.deferred_tick_work = true;
                 break;
             }
+            // Parser-inserted entries execute only after the scripts queued
+            // ahead of them (inline scripts waiting on blocking style
+            // sheets, blocking external scripts); the flush below this
+            // drains the queue, so do not raise `deferred_tick_work` here.
+            // Dynamic entries skip this gate, so a blocked parser entry must
+            // not hold them back: pick the first entry this pass may run.
+            let blocked_parser_front = self
+                .pending_async_scripts
+                .first()
+                .is_some_and(|entry| entry.parser_inserted)
+                && !self.ordered_scripts.is_empty();
+            let index = if blocked_parser_front {
+                match self
+                    .pending_async_scripts
+                    .iter()
+                    .position(|entry| !entry.parser_inserted)
+                {
+                    Some(i) => i,
+                    None => break,
+                }
+            } else {
+                0
+            };
             if replayed && script_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 self.deferred_tick_work = true;
                 break;
@@ -5347,8 +5409,8 @@ impl Tab {
                 self.pending_async_scripts.clear();
                 break;
             };
-            let (nid, ready) = self.pending_async_scripts.remove(0);
-            Self::run_external_script(js, nid, ready);
+            let entry = self.pending_async_scripts.remove(index);
+            Self::run_external_script(js, entry.nid, entry.ready);
             replayed = true;
         }
         if self.font_set.take_coalesced_flush(std::time::Instant::now()) {
@@ -5788,8 +5850,29 @@ impl Tab {
                         self.deferred_tick_work = true;
                         break;
                     }
-                    let (nid, ready) = self.pending_async_scripts.remove(0);
-                    Self::run_external_script(js, nid, ready);
+                    // Parser-inserted entries execute only after the scripts
+                    // queued ahead of them (see the delivery gate); dynamic
+                    // entries skip this gate, so a blocked parser entry must
+                    // not hold them back.
+                    let blocked_parser_front = self
+                        .pending_async_scripts
+                        .first()
+                        .is_some_and(|entry| entry.parser_inserted)
+                        && !self.ordered_scripts.is_empty();
+                    let index = if blocked_parser_front {
+                        match self
+                            .pending_async_scripts
+                            .iter()
+                            .position(|entry| !entry.parser_inserted)
+                        {
+                            Some(i) => i,
+                            None => break,
+                        }
+                    } else {
+                        0
+                    };
+                    let entry = self.pending_async_scripts.remove(index);
+                    Self::run_external_script(js, entry.nid, entry.ready);
                     replayed = true;
                 }
             }
@@ -8171,6 +8254,7 @@ impl Tab {
                         NetResourceKind::ExternalScript {
                             order_id: Some(seq),
                             script_nid: node,
+                            parser_inserted: true,
                         },
                     );
                 }
@@ -8210,6 +8294,7 @@ impl Tab {
                 NetResourceKind::ExternalScript {
                     order_id,
                     script_nid: pending.node,
+                    parser_inserted: false,
                 },
             );
         }
@@ -8404,6 +8489,7 @@ impl Tab {
                                     NetResourceKind::ExternalScript {
                                         order_id: Some(seq),
                                         script_nid: node,
+                                        parser_inserted: true,
                                     },
                                 ));
                             }
@@ -8432,8 +8518,21 @@ impl Tab {
         if ferrum_js::Interrupt::requested() {
             return;
         }
-        if !self.pending_async_scripts.is_empty() {
-            // Keep the tick cadence while a deferred async script waits.
+        if !self.pending_async_scripts.is_empty()
+            && (self.ordered_scripts.is_empty()
+                || self
+                    .pending_async_scripts
+                    .iter()
+                    .any(|entry| !entry.parser_inserted))
+        {
+            // Keep the tick cadence while a deferred async script waits on
+            // runnable work: checkpoint-deferred dynamic entries settle
+            // through tick slices, and parser entries need one more pass
+            // once the ordered queue drains. Entries parked behind a
+            // non-empty ordered queue wait on a network resource (a
+            // blocking style sheet or an undelivered blocking script)
+            // whose completion message wakes the next pass — ticking
+            // against a stalled fetch would busy-loop the renderer.
             self.deferred_tick_work = true;
         }
         if self.ordered_scripts.is_empty() {
