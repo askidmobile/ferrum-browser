@@ -171,7 +171,18 @@ impl PseudoOrigin {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Slot context a block box was laid out under. Incremental layout reuses
+/// the previous box only when every field matches the new slot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ReuseCtx {
+    pub slot_w_bits: u32,
+    pub containing_w_bits: u32,
+    pub cb_h_bits: u32,
+    pub cb_h_definite: bool,
+    pub ordinal: u32,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct LayoutNode {
     pub dom_node: Option<NodeId>,
     pub pseudo_origin: Option<PseudoOrigin>,
@@ -198,6 +209,32 @@ pub struct LayoutNode {
     /// Flex and grid items establish a block formatting context even when
     /// their computed `overflow` is visible (CSS Flexbox §4 / Grid §6).
     pub(crate) bfc_item: bool,
+    /// Incremental layout: slot context of the last layout of this box plus
+    /// the DOM subtree stamp seen at that time. `None` for boxes that were
+    /// laid out outside the reuse-eligible block-child path (flex/grid/table
+    /// items, anonymous and pseudo boxes keep `None` only when laid out in
+    /// contexts this crate does not consider reusable).
+    pub(crate) reuse: Option<ReuseCtx>,
+    pub(crate) reuse_stamp: u64,
+    /// (relative + inherited inline) visual offset applied by
+    /// `place_visual_box`. Placement walks subtract it before applying a new
+    /// offset so repeated passes over reused subtrees stay idempotent.
+    pub(crate) applied_offset: (f32, f32),
+    /// Transform translate already applied by `apply_transform_offset`.
+    pub(crate) applied_transform: (f32, f32),
+    /// The subtree contains out-of-flow descendants placed against a
+    /// containing block that may live outside the subtree. Incremental
+    /// layout refuses to wholesale-reuse such boxes (their absolute/fixed
+    /// descendants must be re-placed after structural changes).
+    pub(crate) has_oof: bool,
+    /// The subtree contains floated descendants. Their placement interacts
+    /// with ancestor float state through physical positions, so incremental
+    /// reuse refuses such subtrees.
+    pub(crate) has_float: bool,
+    /// The subtree contains `display: list-item` descendants: their markers
+    /// depend on list ordinals of siblings outside the subtree, which reuse
+    /// cannot re-derive.
+    pub(crate) has_list_item: bool,
 }
 
 impl LayoutNode {
@@ -230,6 +267,13 @@ impl LayoutNode {
             natural_height: None,
             grid_extent: [0.; 2],
             bfc_item: false,
+            reuse: None,
+            reuse_stamp: 0,
+            applied_offset: (0., 0.),
+            applied_transform: (0., 0.),
+            has_oof: false,
+            has_float: false,
+            has_list_item: false,
         }
     }
 
@@ -381,6 +425,31 @@ pub struct SearchMatch {
     pub is_fixed: bool,
 }
 
+/// Inputs of the last layout pass of a tree. An incremental update runs
+/// only when every input matches the stored fingerprint; any difference
+/// forces a full rebuild (conservative by design).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutFingerprint {
+    pub viewport_w_bits: u64,
+    pub viewport_h_bits: u64,
+    pub doc_epoch: u64,
+    pub fonts_epoch: u64,
+    pub images_revision: u64,
+    pub media_generation: u64,
+    /// `Rc::as_ptr` values of the author stylesheet set, in document order.
+    pub sheets: Vec<usize>,
+    pub interaction: ferrum_css::InteractionState,
+    /// Media state feeds the cascade without touching the DOM (no subtree
+    /// stamps), so any flip forces a full rebuild.
+    pub dark_mode: bool,
+    pub reduced_motion: bool,
+    /// Sampled CSS/JS animations can change styles between passes.
+    pub animations_active: bool,
+    /// Container queries or `ch` sizing feed layout results back into the
+    /// cascade, which plain stamp checks cannot observe.
+    pub style_feedback: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct LayoutTree {
     /// Crate-private: the root is an inline field, so moving the tree moves
@@ -397,6 +466,12 @@ pub struct LayoutTree {
     pub content_height: f32,
     pub node_bounds: HashMap<NodeId, Rect>,
     pub(crate) has_typographic_pseudo_runs: bool,
+    /// Inputs of the most recent pass (build or update). `None` when the
+    /// caller did not record them; incremental updates then refuse to run.
+    pub fingerprint: Option<LayoutFingerprint>,
+    /// DOM nodes whose boxes were dropped during the most recent
+    /// incremental update (removed children). Empty after a full build.
+    pub pruned_dom_ids: Vec<NodeId>,
 }
 
 impl LayoutTree {

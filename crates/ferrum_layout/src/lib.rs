@@ -23,12 +23,15 @@ pub mod layout;
 pub mod paint_and_hit;
 
 pub use box_model::{
+    LayoutFingerprint,
+
     Dimensions, EdgeSizes, ElementScroll, LayoutNode, LayoutTree, PseudoOrigin, Rect, ScrollAxes,
     ScrollExtent, SearchMatch, TextRun,
 };
 pub use layout::{
-    build_layout_tree, is_paint_only_change, is_paint_or_layer_only_change, InnerScrollBlitSpec,
-    LayoutContext, ScrollBlitFixedPlan,
+    apply_update, build_layout_tree, compute_fingerprint, is_paint_only_change,
+    is_paint_or_layer_only_change, plan_update, update_layout_tree, InnerScrollBlitSpec,
+    LayoutContext, ScrollBlitFixedPlan, UpdatePlan,
 };
 pub use paint_and_hit::{
     find_scrollable_container_at, hit_test_webpage, hit_test_webpage_scrolled,

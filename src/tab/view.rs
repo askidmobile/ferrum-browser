@@ -12,6 +12,10 @@ pub(super) fn publish(
 ) {
     js.view
         .capture(&js.doc, &mut js.node_bounds, tree, Rc::clone(styles), &mut js.fonts);
+    // Remember the map this tree was built with: script-side incremental
+    // reflows diff their cascade against it (style-only flushes may have
+    // refreshed `view.styles` past the tree in between).
+    js.view.layout_styles = Rc::downgrade(styles);
     for (map, horizontal) in [(offsets_x, true), (offsets, false)] {
         map.retain(|&id, value| {
             let (x, y) = js.view.scroll_limits(id);

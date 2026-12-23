@@ -964,12 +964,112 @@ impl JsRuntime {
             },
         );
         let mut styles = Rc::new(styles);
+        // Fingerprint of this pass's inputs, shared by the incremental
+        // attempt below and the full rebuild fallback.
+        let mut fp = {
+            let probe = LayoutContext {
+                doc: &self.doc,
+                styles: &styles,
+                fonts: &mut self.fonts,
+                images: &self.images,
+                viewport_w: vp.width,
+                viewport_h: vp.height,
+            };
+            ferrum_layout::compute_fingerprint(
+                &probe,
+                &sheets,
+                self.view.images_layout_revision,
+                &self.view.sources.interaction,
+                vp.dark_mode,
+                vp.reduced_motion,
+            )
+        };
+        fp.animations_active = self.any_node_has_active_animation(&styles);
+        fp.style_feedback = self.view.cascade.has_sizes()
+            || styles
+                .values()
+                .any(|s| s.container_type != ferrum_css::ContainerType::Normal);
+        // Try the incremental relayout of the script-side tree first. A
+        // geometry read must observe every previous write: the update runs
+        // before the answer is served, guided by DOM subtree stamps.
+        let mut incremental: Option<Rc<LayoutTree>> = None;
+        if let Some(mut rc) = self.view.layout.take() {
+            // Plan while the tree is still shared: an ineligible pass must
+            // not pay for the `Rc::make_mut` deep clone.
+            let prev_styles = self.view.layout_styles.upgrade();
+            let plan = ferrum_layout::plan_update(
+                &rc,
+                &LayoutContext {
+                    doc: &self.doc,
+                    styles: &styles,
+                    fonts: &mut self.fonts,
+                    images: &self.images,
+                    viewport_w: vp.width,
+                    viewport_h: vp.height,
+                },
+                &fp,
+                prev_styles.as_deref(),
+            );
+            let updated = match plan {
+                Ok(plan) => {
+                    let tree = Rc::make_mut(&mut rc);
+                    ferrum_layout::apply_update(
+                        tree,
+                        LayoutContext {
+                            doc: &self.doc,
+                            styles: &styles,
+                            fonts: &mut self.fonts,
+                            images: &self.images,
+                            viewport_w: vp.width,
+                            viewport_h: vp.height,
+                        },
+                        Some(&mut self.view.text_layout),
+                        plan,
+                    );
+                    // Dropped subtrees' text-cache entries must go.
+                    self.view
+                        .text_layout
+                        .remove_entries(&tree.pruned_dom_ids);
+                    true
+                }
+                Err(_) => false,
+            };
+            if updated {
+                if let Some(t) = Rc::get_mut(&mut rc) {
+                    t.fingerprint = Some(fp.clone());
+                }
+                incremental = Some(rc);
+            } else {
+                self.view.layout = Some(rc);
+            }
+        }
+        if let Some(tree) = incremental {
+            self.view.layout_styles = Rc::downgrade(&styles);
+            self.view.capture(
+                &self.doc,
+                &mut self.node_bounds,
+                &tree,
+                styles,
+                &mut self.fonts,
+            );
+            self.realms.invalidate_all_layouts();
+            self.view.layout = Some(tree);
+            self.view.prepared = true;
+            self.view.layout_cost += started.elapsed();
+            return;
+        }
         let style_count = styles.len();
-        let tree = self.with_perf_stage(
+        let mut tree = self.with_perf_stage(
             crate::PerfStage::Layout,
             |_| format!("Forced layout ({style_count} styled)"),
             |rt| rt.layout_with_containers(&mut styles, &sheets, vp, None),
         );
+        if tree.fingerprint.is_none()
+            && let Some(t) = Rc::get_mut(&mut tree)
+        {
+            t.fingerprint = Some(fp);
+        }
+        self.view.layout_styles = Rc::downgrade(&styles);
         self.view.capture(
             &self.doc,
             &mut self.node_bounds,

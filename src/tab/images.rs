@@ -610,6 +610,8 @@ impl Tab {
                     let animated = image.is_animated();
                     js.view.invalidate();
                     js.images.insert(raw_src.clone(), image.clone());
+                    self.images_layout_revision = self.images_layout_revision.wrapping_add(1);
+                    js.view.images_layout_revision = self.images_layout_revision;
                     self.images.insert(raw_src, image);
                     self.needs_style_and_layout = true;
                     self.needs_repaint = true;
@@ -864,8 +866,12 @@ impl Tab {
         let aliases_for_damage = aliases.clone();
         for alias in aliases {
             if let Some(image) = image.as_ref() {
+                self.images_layout_revision = self.images_layout_revision.wrapping_add(1);
                 self.images.insert(alias.clone(), image.clone());
                 if let Some(js) = &mut self.js {
+                    // Sync before load handlers (or any geometry read) can
+                    // run: incremental layout fingerprints the script side.
+                    js.view.images_layout_revision = self.images_layout_revision;
                     if needs_layout {
                         js.view.invalidate();
                     }
@@ -880,6 +886,19 @@ impl Tab {
         }
         if let Some(image) = image {
             let new_bytes = image.decoded_byte_len();
+            self.images_layout_revision =
+                self.images_layout_revision.wrapping_add(1);
+            if let Some(js) = &mut self.js {
+                // Sync before load handlers (or any geometry read) can run.
+                // Merge both counters first (the script side may be ahead),
+                // then advance past both: a decode after a selection-forced
+                // layout must move the fingerprint off the published value.
+                let merged = self
+                    .images_layout_revision
+                    .max(js.view.images_layout_revision);
+                self.images_layout_revision = merged.wrapping_add(1);
+                js.view.images_layout_revision = self.images_layout_revision;
+            }
             if let Some(old) = self.images.insert(raw_src.clone(), image.clone()) {
                 self.image_queue.bytes = self
                     .image_queue
