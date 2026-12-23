@@ -5,7 +5,7 @@
 //! nothing and default runs stay bit for bit.
 use super::profile::FallbackReason;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 const REASONS: usize = FallbackReason::ALL.len();
 /// Charges represented by one slow-path sample: `check_budget` runs its
@@ -19,7 +19,11 @@ const TIER_CAP: u64 = (u64::BITS / TIER_BITS - 1) as u64;
 const TIER_BC: u64 = 1;
 const TIER_AST: u64 = 2;
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Tri-state latch for FERRUM_QUICK_COVERAGE: 0 = not read yet, 1 = known
+/// disabled, 2 = known enabled. The known states keep the per-event fast
+/// path down to a single relaxed load; without the latch every disabled
+/// event would pay an environment lookup.
+static ENABLED: AtomicU8 = AtomicU8::new(0);
 static CALLS_BYTECODE: AtomicU64 = AtomicU64::new(0);
 static CALLS_INTERPRETED: AtomicU64 = AtomicU64::new(0);
 static STEPS_BYTECODE: AtomicU64 = AtomicU64::new(0);
@@ -46,12 +50,15 @@ fn env_enabled() -> bool {
 /// Reads FERRUM_QUICK_COVERAGE once; the steady state is a single relaxed
 /// load, so disabled runs pay nothing per event.
 pub(crate) fn enabled() -> bool {
-    if ENABLED.load(Ordering::Relaxed) {
-        return true;
+    match ENABLED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = env_enabled();
+            ENABLED.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
     }
-    let on = env_enabled();
-    ENABLED.store(on, Ordering::Relaxed);
-    on
 }
 
 /// Public check for embedders deciding whether to print a summary.
@@ -63,22 +70,7 @@ pub fn coverage_enabled() -> bool {
 /// workloads may call this; embedders use FERRUM_QUICK_COVERAGE.
 #[cfg(test)]
 pub(crate) fn set_enabled(on: bool) {
-    ENABLED.store(on, Ordering::Relaxed);
-}
-
-pub(crate) fn note_call_bytecode() {
-    if enabled() {
-        CALLS_BYTECODE.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// The reason is computed lazily so disabled dispatches stay untouched.
-pub(crate) fn note_call_interpreted(reason: impl FnOnce() -> FallbackReason) {
-    if enabled() {
-        CALLS_INTERPRETED.fetch_add(1, Ordering::Relaxed);
-        let reason = reason();
-        INTERPRETED[reason as usize].fetch_add(1, Ordering::Relaxed);
-    }
+    ENABLED.store(if on { 2 } else { 1 }, Ordering::Relaxed);
 }
 
 pub(crate) fn note_rejected(reason: FallbackReason) {
@@ -87,10 +79,35 @@ pub(crate) fn note_rejected(reason: FallbackReason) {
     }
 }
 
+/// Counts one bytecode dispatch and opens its tier in a single enabled
+/// check: the dispatch loop costs one predictable branch when coverage is
+/// off. Every `Program::run` invocation is exactly one bytecode call.
+#[inline]
+pub(crate) fn enter_bytecode_call() -> TierGuard {
+    if !enabled() {
+        return TierGuard::idle();
+    }
+    CALLS_BYTECODE.fetch_add(1, Ordering::Relaxed);
+    TierGuard::push(TIER_BC)
+}
+
+/// Same single check for interpreted user dispatches; the dispatch reason
+/// is computed only when coverage is on.
+#[inline]
+pub(crate) fn enter_interpreted_call(reason: impl FnOnce() -> FallbackReason) -> TierGuard {
+    if !enabled() {
+        return TierGuard::idle();
+    }
+    CALLS_INTERPRETED.fetch_add(1, Ordering::Relaxed);
+    let reason = reason();
+    INTERPRETED[reason as usize].fetch_add(1, Ordering::Relaxed);
+    TierGuard::push(TIER_AST)
+}
+
 /// One budget slow-path hit stands for `SAMPLE` step charges of whichever
 /// tier was innermost at that instant.
 pub(crate) fn sample_charge() {
-    if !ENABLED.load(Ordering::Relaxed) {
+    if ENABLED.load(Ordering::Relaxed) != 2 {
         return;
     }
     let bucket = match TIER.with(|stack| stack.get() & TIER_MASK) {
@@ -110,21 +127,19 @@ pub(crate) struct TierGuard {
 }
 
 impl TierGuard {
-    fn push(tier: u64) -> Self {
-        if !enabled() {
-            return Self {
-                pushed: false,
-                saved: 0,
-            };
+    fn idle() -> Self {
+        Self {
+            pushed: false,
+            saved: 0,
         }
+    }
+
+    fn push(tier: u64) -> Self {
         TIER.with(|stack| {
             let current = stack.get();
             let depth = ((u64::BITS - current.leading_zeros()) / TIER_BITS) as u64;
             if depth >= TIER_CAP {
-                return Self {
-                    pushed: false,
-                    saved: 0,
-                };
+                return Self::idle();
             }
             stack.set(current << TIER_BITS | tier);
             Self {
@@ -134,11 +149,11 @@ impl TierGuard {
         })
     }
 
-    pub(crate) fn bytecode() -> Self {
-        Self::push(TIER_BC)
-    }
-
+    /// Marks plain script execution (not a counted call).
     pub(crate) fn interpreted() -> Self {
+        if !enabled() {
+            return Self::idle();
+        }
         Self::push(TIER_AST)
     }
 }
@@ -268,9 +283,9 @@ mod tests {
         let snapshot = || TIER.with(|stack| stack.get());
         assert_eq!(snapshot(), 0);
         {
-            let _bc = TierGuard::bytecode();
+            let _bc = TierGuard::push(TIER_BC);
             {
-                let _ast = TierGuard::interpreted();
+                let _ast = TierGuard::push(TIER_AST);
                 assert_eq!(snapshot() & TIER_MASK, TIER_AST);
             }
             assert_eq!(snapshot() & TIER_MASK, TIER_BC);

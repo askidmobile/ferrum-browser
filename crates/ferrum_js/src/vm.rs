@@ -6502,7 +6502,6 @@ impl JsRuntime {
                 this_val
             };
             let tiny = code.tiny && extra.as_ref().is_none_or(|e| e.home.is_none());
-            quick::coverage::note_call_bytecode();
             if let Some(tracker) = &mut self.perf.functions {
                 tracker.route(DispatchPath::Bytecode);
             }
@@ -6671,7 +6670,6 @@ impl JsRuntime {
                 // lookup. An ordinary method may use its actual receiver.
                 let candidate = new_target.is_none() && !self.envs[closure.0].with_active;
                 if candidate && let Some(program) = ast.quick.ready() {
-                    quick::coverage::note_call_bytecode();
                     if let Some(tracker) = &mut self.perf.functions {
                         tracker.route(DispatchPath::Bytecode);
                     }
@@ -6683,7 +6681,9 @@ impl JsRuntime {
                 if candidate {
                     quick::Site::request(&ast, self, &mut probe);
                 }
-                quick::coverage::note_call_interpreted(|| {
+                // One enabled-check for the coverage counters and the AST
+                // tier: everything below charges steps on the interpreter.
+                let _tier = quick::coverage::enter_interpreted_call(|| {
                     if new_target.is_some() {
                         FallbackReason::Constructor
                     } else if !candidate {
@@ -6692,8 +6692,6 @@ impl JsRuntime {
                         ast.quick.reason()
                     }
                 });
-                // Everything below this point charges steps on the AST tier.
-                let _tier = quick::coverage::TierGuard::interpreted();
                 if let Some(tracker) = &mut self.perf.functions {
                     let reason = if new_target.is_some() {
                         FallbackReason::Constructor

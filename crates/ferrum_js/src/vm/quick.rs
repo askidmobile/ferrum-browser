@@ -595,9 +595,10 @@ impl Program {
         tiny: bool,
         next: &mut Option<calls::Call>,
     ) -> Result<JsVal, JsVal> {
-        // Step charges made by this invocation, including those of nested
-        // non-user dispatches, belong to the bytecode tier.
-        let _tier = coverage::TierGuard::bytecode();
+        // One enabled-check counts the dispatch and marks its tier: step
+        // charges of this invocation, including those of nested non-user
+        // dispatches, belong to the bytecode tier.
+        let _tier = coverage::enter_bytecode_call();
         // Match the normal call's GC boundary. Getters and coercions can
         // reenter the VM, so each invocation owns its scratch storage.
         let mut frame = rt
