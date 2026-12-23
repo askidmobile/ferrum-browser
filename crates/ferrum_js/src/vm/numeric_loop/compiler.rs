@@ -92,6 +92,7 @@ struct InlineLocal {
     name: String,
     current: Option<Reg>,
     writable: bool,
+    initialized: bool,
 }
 
 struct InlineFrame {
@@ -207,15 +208,15 @@ fn single_throw(s: &JsStmt) -> Option<&JsExpr> {
 
 fn collect_local_decls(
     list: &[JsStmt],
-    out: &mut Vec<(String, bool)>,
+    out: &mut Vec<(String, bool, bool)>,
     nested: bool,
 ) -> Option<()> {
     for st in list {
         match st {
             JsStmt::VarDecl { kind, decls } => {
-                let writable = match kind {
-                    VarKind::Var => true,
-                    VarKind::Let | VarKind::Const if !nested => *kind != VarKind::Const,
+                let (writable, lexical) = match kind {
+                    VarKind::Var => (true, false),
+                    VarKind::Let | VarKind::Const if !nested => (*kind != VarKind::Const, true),
                     VarKind::Let | VarKind::Const => return None,
                     VarKind::Using | VarKind::AwaitUsing => return None,
                 };
@@ -223,10 +224,10 @@ fn collect_local_decls(
                     let BindingPattern::Ident(name) = pat else {
                         return None;
                     };
-                    if out.iter().any(|(n, _)| n == name.as_str()) {
+                    if out.iter().any(|(n, _, _)| n == name.as_str()) {
                         return None;
                     }
-                    out.push((name.clone(), writable));
+                    out.push((name.clone(), writable, lexical));
                 }
             }
             JsStmt::Block(list) => collect_local_decls(list, out, true)?,
@@ -1145,8 +1146,12 @@ impl<'a> Compiler<'_, 'a> {
                 if stmt_has_throw(&t.try_block) {
                     self.compile_try_catch(t, d + 1)?;
                 } else {
+                    self.plan.completion = Completion::Empty;
                     for st in &t.try_block {
                         self.statement(st, d + 1)?;
+                    }
+                    if matches!(self.plan.completion, Completion::Empty) {
+                        self.plan.completion = Completion::Undefined;
                     }
                 }
             }
@@ -1169,6 +1174,7 @@ impl<'a> Compiler<'_, 'a> {
         };
         self.enter(d)?;
         self.plan.inputs = None;
+        let store_base = self.plan.stores.len();
         let nscalars = self.plan.scalars.len();
         let entry_scalars: Vec<Reg> = self.plan.scalars.iter().map(|s| s.current).collect();
         let exc_reg = self.reg(0.0)?;
@@ -1178,6 +1184,7 @@ impl<'a> Compiler<'_, 'a> {
             merges.push(self.reg(init)?);
         }
         let comp_merge = self.reg(0.0)?;
+        self.plan.completion = Completion::Empty;
         self.try_ctx.push(TryCtx {
             exc_reg,
             entry_scalars: entry_scalars.clone(),
@@ -1195,6 +1202,9 @@ impl<'a> Compiler<'_, 'a> {
         })();
         let ctx = self.try_ctx.pop()?;
         try_result?;
+        if self.plan.stores.len() != store_base {
+            return None;
+        }
         let try_dead = ctx.dead;
         let try_scalars: Vec<Reg> = self.plan.scalars.iter().map(|s| s.current).collect();
         for i in nscalars..try_scalars.len() {
@@ -1233,6 +1243,7 @@ impl<'a> Compiler<'_, 'a> {
         if let Some(name) = &catch_name {
             self.catch_params.push((name.clone(), exc_reg));
         }
+        self.plan.completion = Completion::Empty;
         let catch_result = (|| -> Option<()> {
             for st in catch_block {
                 self.statement(st, d + 1)?;
@@ -1243,8 +1254,12 @@ impl<'a> Compiler<'_, 'a> {
             self.catch_params.pop();
         }
         catch_result?;
+        if self.plan.stores.len() != store_base {
+            return None;
+        }
         let catch_scalars: Vec<Reg> = self.plan.scalars.iter().map(|s| s.current).collect();
-        for i in try_scalars.len()..catch_scalars.len() {
+        let try_len = try_scalars.len();
+        for i in try_len..catch_scalars.len() {
             let init = self.plan.regs[self.plan.scalars[i].entry as usize];
             merges.push(self.reg(init)?);
         }
@@ -1260,8 +1275,26 @@ impl<'a> Compiler<'_, 'a> {
                 self.emit(Op::Copy(catch_scalars[i], merges[i]))?;
             }
         }
+        // Scalars first seen in catch were not known when the successful try
+        // path emitted its copies; refresh their merges from the entry
+        // register on that path so later statements never see a stale value.
+        let refresh = try_jump.is_some() && catch_scalars.len() > try_len;
+        let skip_refresh = if refresh { Some(self.emit_jump()?) } else { None };
+        let refresh_target = self.here();
+        if refresh {
+            for i in try_len..catch_scalars.len() {
+                let src = self.plan.scalars[i].entry;
+                if src != merges[i] {
+                    self.emit(Op::Copy(src, merges[i]))?;
+                }
+            }
+        }
         let end_target = self.here();
         if let Some(j) = try_jump {
+            let target = if refresh { refresh_target } else { end_target };
+            self.patch_jump_to(j, target)?;
+        }
+        if let Some(j) = skip_refresh {
             self.patch_jump_to(j, end_target)?;
         }
         for i in 0..self.plan.scalars.len() {
@@ -1367,10 +1400,23 @@ impl<'a> Compiler<'_, 'a> {
         Some(objs)
     }
     fn same_method(&self, objs: &[ObjId], prop: &str) -> Option<ObjId> {
-        // `receiver_objects` proved every element has the same shape and
-        // prototype, so the lookup result is identical for all of them.
         let first = *objs.first()?;
-        lookup_method_user(&self.rt, first, prop)
+        if !self.rt.heap[first.0].props.contains_key(prop) {
+            // `receiver_objects` proved every element has the same shape and
+            // prototype; with no own property the inherited lookup is shared.
+            return lookup_method_user(&self.rt, first, prop);
+        }
+        // Same shape/prototype does not imply identical own method values.
+        let mut found = None;
+        for &oid in objs {
+            let fnid = lookup_method_user(&self.rt, oid, prop)?;
+            match found {
+                None => found = Some(fnid),
+                Some(f) if f != fnid => return None,
+                _ => {}
+            }
+        }
+        found
     }
     fn method_call(&mut self, m: &'a MemberExpr, args: &'a [ArrayElem], d: usize) -> Option<Reg> {
         if !self.frames.is_empty() {
@@ -1402,6 +1448,15 @@ impl<'a> Compiler<'_, 'a> {
         }
         let key = self.number(index, d + 1)?;
         let fnid = self.same_method(&objs, &m.prop)?;
+        let guard_seq = self.plan.arrays.len();
+        self.plan.arrays.push(Sequence {
+            id: None,
+            elements: Elements::Properties(vec![0.0; objs.len()]),
+            length: objs.len(),
+            writable: false,
+            growable: false,
+        });
+        self.emit(Op::CheckIndex(guard_seq, key))?;
         if args.len() > 8 || !args.iter().all(|a| matches!(a, ArrayElem::Single(_))) {
             return None;
         }
@@ -1542,11 +1597,12 @@ impl<'a> Compiler<'_, 'a> {
                 name: name.clone(),
                 current: Some(args[i]),
                 writable: true,
+                initialized: true,
             });
         }
         let mut decls = Vec::new();
         collect_local_decls(&ast.body, &mut decls, false)?;
-        for (name, writable) in decls {
+        for (name, writable, lexical) in decls {
             if names.iter().any(|n| n == &name) {
                 return None;
             }
@@ -1555,6 +1611,7 @@ impl<'a> Compiler<'_, 'a> {
                 name,
                 current: None,
                 writable,
+                initialized: !lexical,
             });
         }
         let ret_reg = self.reg(0.0)?;
@@ -1661,6 +1718,9 @@ impl<'a> Compiler<'_, 'a> {
                 if args.len() > 8 || !args.iter().all(|a| matches!(a, ArrayElem::Single(_))) {
                     return None;
                 }
+                if self.local_pos(name).is_some() {
+                    return None;
+                }
                 let base = self.frames.last()?.closure;
                 let fnid = resolve_fn_object(&*self.rt, base, name)?;
                 let mut regs = Vec::with_capacity(args.len());
@@ -1722,7 +1782,8 @@ impl<'a> Compiler<'_, 'a> {
                 };
                 let pos = self.local_pos(name)?;
                 let original = self.local_reg(name)?;
-                if !self.frames.last()?.locals.get(pos)?.writable {
+                let l = self.frames.last()?.locals.get(pos)?;
+                if !l.writable || !l.initialized {
                     return None;
                 }
                 let by = self.const_reg(*delta)?;
@@ -1741,7 +1802,8 @@ impl<'a> Compiler<'_, 'a> {
                     return None;
                 };
                 let pos = self.local_pos(name)?;
-                if !self.frames.last()?.locals.get(pos)?.writable {
+                let l = self.frames.last()?.locals.get(pos)?;
+                if !l.writable || !l.initialized {
                     return None;
                 }
                 let original = if op.is_some() {
@@ -1904,6 +1966,9 @@ impl<'a> Compiler<'_, 'a> {
                             return None;
                         }
                         l.current = Some(value);
+                        l.initialized = true;
+                    } else {
+                        self.frames.last_mut()?.locals.get_mut(pos)?.initialized = true;
                     }
                 }
                 Some(())

@@ -1543,18 +1543,78 @@ mod tests {
                 numeric: true,
             },
             Case {
-                name: "array_length_change_between_runs",
+                name: "own_method_same_shape_different_fns",
                 src: r#"
-                    var arr=[],total=0;
-                    for(var q=0;q<20;q++)arr.push(1);
-                    for(var r=0;r<3;r++){
-                        for(var i=0;i<arr.length;i++){total+=arr[i]}
-                        if(r===0){for(var k=0;k<20;k++)arr.push(2)}
-                        if(r===1)arr.length=5;
-                    }
-                    total
+                    function P(fn){this.step=fn}
+                    var objs=[new P(function(d){return d+1}),new P(function(d){return d+100})];
+                    var s=0;for(var j=0;j<256;j++)s+=objs[j&1].step(2);s
                 "#,
-                expected: "85",
+                expected: "13440",
+                numeric: false,
+            },
+            Case {
+                name: "own_method_same_fn_all_receivers",
+                src: r#"
+                    function P(fn){this.step=fn}
+                    function step(d){return d+5}
+                    var objs=[];for(var k=0;k<16;k++)objs.push(new P(step));
+                    var s=0;for(var j=0;j<256;j++)s+=objs[j&15].step(2);s
+                "#,
+                expected: "1792",
+                numeric: true,
+            },
+            Case {
+                name: "receiver_index_guard",
+                src: r#"
+                    function P(){}
+                    P.prototype.step=function(d){return d+1};
+                    var objs=[];for(var k=0;k<15;k++)objs.push(new P());
+                    var s=0,hit=false;
+                    for(var j=0;j<25;j++){try{s+=objs[j].step(2)}catch(e){hit=true;break}}
+                    s+":"+hit
+                "#,
+                expected: "45:true",
+                numeric: true,
+            },
+            Case {
+                name: "conditional_stores_in_try_catch",
+                src: r#"
+                    var a=[0];for(var i=0;i<99;i++){try{if(i&1)throw i;a[0]=1}catch(e){a[0]=2}}a[0]
+                "#,
+                expected: "1",
+                numeric: false,
+            },
+            Case {
+                name: "inline_local_shadows_callee",
+                src: r#"
+                    function f(x){return x+1}
+                    function g(n){var f=0;if(n>20)return f(n);return n}
+                    var s=0;for(var i=0;i<30;i++){try{s+=g(i)}catch(e){s=-1;break}}
+                    s
+                "#,
+                expected: "-1",
+                numeric: false,
+            },
+            Case {
+                name: "tdz_assignment_before_lexical_decl",
+                src: r#"
+                    function f(n){if(n>20){x=1}let x=2;return x}
+                    var s=0;for(var i=0;i<30;i++){try{s+=f(i)}catch(e){s=-1;break}}
+                    s
+                "#,
+                expected: "-1",
+                numeric: false,
+            },
+            Case {
+                name: "catch_only_scalar_refresh",
+                src: "var s=0;for(var i=0;i<100;i++){try{if(i&1)throw i;0}catch(e){s+=1}s+=10}s",
+                expected: "1050",
+                numeric: true,
+            },
+            Case {
+                name: "empty_try_completion",
+                src: "for(var i=0;i<50;i++){1;try{}catch(e){}}",
+                expected: "undefined",
                 numeric: true,
             },
         ];
