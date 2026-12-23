@@ -1377,9 +1377,15 @@ fn present(rt: &mut JsRuntime, id: NodeId, now: f64) -> bool {
         || (has_controls && ((surface.time - time).abs() >= 0.05 || !events.is_empty()))
         || repaint
     {
+        let dims_changed = existed
+            && (surface.width != pic.map_or(0, |p| p.width)
+                || surface.height != pic.map_or(0, |p| p.height));
         let rgba = if next_gpu_overlay {
             None
         } else if has_rgba {
+            if !existed || dims_changed {
+                rt.doc.media_generation = rt.doc.media_generation.wrapping_add(1);
+            }
             pic.map(|p| p.rgba.clone())
         } else if let Some(p) = pic {
             if e.cached_rgba_serial != p.serial {
@@ -1391,11 +1397,11 @@ fn present(rt: &mut JsRuntime, id: NodeId, now: f64) -> bool {
             }
             e.cached_rgba.clone()
         } else {
+            if !existed || dims_changed {
+                rt.doc.media_generation = rt.doc.media_generation.wrapping_add(1);
+            }
             None
         };
-        let dims_changed = existed
-            && (surface.width != pic.map_or(0, |p| p.width)
-                || surface.height != pic.map_or(0, |p| p.height));
         *surface = MediaSurface {
             width: pic.map_or(0, |p| p.width),
             height: pic.map_or(0, |p| p.height),
