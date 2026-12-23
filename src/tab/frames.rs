@@ -5079,6 +5079,12 @@ fn sync_mirror_media_recursive(js: &JsRuntime, child: &mut Child) -> bool {
             size_changed = true;
             changed = true;
         }
+        // Mirror surfaces change intrinsic geometry without DOM stamps in
+        // the mirror document; its incremental fingerprint tracks this.
+        if changed {
+            mirror_js.doc.media_generation =
+                mirror_js.doc.media_generation.wrapping_add(1);
+        }
         if size_changed {
             child.tab.needs_style_and_layout = true;
         }
