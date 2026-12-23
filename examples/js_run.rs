@@ -62,4 +62,11 @@ fn main() {
     for entry in &rt.console {
         println!("log {}", entry.text);
     }
+    // The coverage summary goes to stderr: stdout is the compared protocol.
+    if ferrum_js::vm::coverage_enabled() {
+        eprintln!(
+            "{}",
+            ferrum_js::vm::format_coverage(&ferrum_js::vm::take_coverage())
+        );
+    }
 }

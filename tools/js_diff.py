@@ -177,6 +177,15 @@ def run_corpus(name, assignments, args):
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             env=worker_env(assignments, args.coverage),
         )
+        # Exit 78 is the worker's deliberate rejection of a bad mode
+        # configuration: fatal, never an infrastructure outcome.
+        if done.returncode == 78:
+            raise SystemExit(
+                f"worker rejected mode {name!r} configuration: {done.stderr.strip()}"
+            )
+        # Opt-in worker diagnostics (FERRUM_QUICK_COVERAGE summaries).
+        if args.coverage and done.returncode == 0 and done.stderr:
+            sys.stderr.write(done.stderr)
         lines = done.stdout.splitlines()
         result = lines[0] if lines else ""
         if done.returncode != 0:
