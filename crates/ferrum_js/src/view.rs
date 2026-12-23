@@ -43,6 +43,10 @@ pub struct View {
     projected: std::cell::RefCell<Option<Projection>>,
     child_projected: std::cell::RefCell<HashMap<u16, Projection>>,
     pub styles: Rc<HashMap<NodeId, ComputedStyle>>,
+    /// The style map the retained `layout` tree was built with. Script-only
+    /// style flushes refresh `styles` without a relayout, so incremental
+    /// updates must diff against THIS map to see those changes.
+    pub layout_styles: Rc<HashMap<NodeId, ComputedStyle>>,
     /// The host tab's image-layout revision, synced each tick so forced
     /// (script) relayouts and paint relayouts compare equal fingerprints.
     pub images_layout_revision: u64,

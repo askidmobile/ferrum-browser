@@ -577,6 +577,14 @@ fn build_with_cache(
     let viewport_overflow = viewport_overflow_element(ctx.doc,ctx.styles).unwrap_or(root_dom);
     let (list_ordinals, pseudo_list_ordinals) =
         collect_list_item_ordinals(ctx.doc, ctx.styles, root_dom);
+    let root_replaced_like = root_style.content_url.is_some()
+        || ctx.doc.as_element(root_dom).is_some_and(|e| {
+            matches!(
+                e.tag_name.as_str(),
+                "img" | "svg" | "canvas" | "video" | "audio" | "input" | "textarea"
+                    | "select" | "button" | "fieldset" | "object" | "br"
+            )
+        });
     let mut session = LayoutSession {
         text_cache,
         viewport_overflow,
@@ -616,7 +624,15 @@ fn build_with_cache(
             if root.dom_node == Some(root_dom) {
                 root.style = root_style.clone();
                 root.is_fixed = root_style.position == ferrum_css::Position::Fixed;
-                if matches!(
+                let replaced_like = root_replaced_like;
+                if replaced_like {
+                    // Replaced roots resolve intrinsic dimensions and return
+                    // before any child cleanup.
+                    root.children.clear();
+                    root.text_runs.clear();
+                    root.last_baseline = None;
+                    root.grid_extent = [0., 0.];
+                } else if matches!(
                     root_style.display,
                     Display::Flex
                         | Display::InlineFlex
@@ -627,9 +643,12 @@ fn build_with_cache(
                 ) {
                     // Item arrangement appends to `children`; stale items from
                     // the previous pass must go (mirrors the block-child
-                    // pickup cleanup in the child loop).
+                    // pickup cleanup in the child loop). The grid may return
+                    // early without re-assigning extents.
                     root.children.clear();
                     root.text_runs.clear();
+                    root.last_baseline = None;
+                    root.grid_extent = [0., 0.];
                 }
             }
             root
@@ -4268,6 +4287,16 @@ fn layout_box_internal_in_slot(
             .iter()
             .any(|c| c.has_float || c.style.float != FloatMode::None);
         ln.has_list_item = ln.style.display.is_list_item()
+            || ln
+                .style
+                .before_block
+                .as_deref()
+                .is_some_and(|b| b.display.is_list_item())
+            || ln
+                .style
+                .after_block
+                .as_deref()
+                .is_some_and(|b| b.display.is_list_item())
             || ln.children.iter().any(|c| c.has_list_item);
     }
     ctx.depth -= 1;

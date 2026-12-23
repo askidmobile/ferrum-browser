@@ -1008,7 +1008,7 @@ impl JsRuntime {
                     },
                     Some(&mut self.view.text_layout),
                     &fp,
-                    Some(self.view.styles.as_ref()),
+                    Some(self.view.layout_styles.as_ref()),
                 )
                 .is_ok()
             };
@@ -1029,6 +1029,7 @@ impl JsRuntime {
                 styles,
                 &mut self.fonts,
             );
+            self.view.layout_styles = Rc::clone(&styles);
             self.realms.invalidate_all_layouts();
             self.view.layout = Some(tree);
             self.view.prepared = true;
@@ -1053,6 +1054,7 @@ impl JsRuntime {
             styles,
             &mut self.fonts,
         );
+        self.view.layout_styles = Rc::clone(&styles);
         self.realms.invalidate_all_layouts();
         self.view.layout = Some(tree);
         self.view.prepared = true;
