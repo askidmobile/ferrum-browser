@@ -284,6 +284,93 @@ fn declined_regions_stay_in_ast() {
 }
 
 #[test]
+fn numeric_second_attempt_beats_osr_and_osr_takes_over_later() {
+    // Phase 0: `helper` uses `arguments`, so the numeric VM declines the
+    // loop and 150 AST iterations stay below the OSR warmup.
+    // Phase 1: `helper` becomes inlinable; the numeric hook fires on the
+    // 12th iteration and completes the loop before OSR reaches 200 hits.
+    // Phase 2: `helper` becomes non-inlinable again; the remaining hits
+    // cross 200 and the loop switches to the compiled OSR continuation.
+    let source = r#"
+        var phase = typeof phase === 'number' ? phase + 1 : 0;
+        var trace = typeof trace === 'string' ? trace : '';
+        function helper(x) { return arguments.length + x }
+        function loop_run() {
+            var s = 0;
+            for (var i = 0; i < 150; i++) {
+                s += helper(i);
+            }
+            return s;
+        }
+        if (phase === 1) helper = function(x) { return x + 1000 };
+        var r = loop_run();
+        trace += (trace ? ',' : '') + r;
+    "#;
+    let (off, _) = run(source, QuickMode::Off, 3);
+    assert_eq!(off, "11325,161175,11325");
+
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_mode_for_test(QuickMode::Auto);
+    let mut rt = runtime();
+    let program = parse_script(source).unwrap();
+    let mut trace = Vec::new();
+    for step in 0..3 {
+        let value = rt.eval_parsed(&program, 30_000_000).unwrap();
+        trace.push(rt.val_to_string(&value));
+        if step == 2 {
+            assert!(has_compiled(&program), "OSR should compile in phase 2");
+        } else {
+            assert!(
+                !has_compiled(&program),
+                "numeric VM must preempt OSR in phase {step}"
+            );
+        }
+    }
+    assert_eq!(trace, ["11325", "11325,161175", "11325,161175,11325"]);
+    set_mode_for_test(QuickMode::Auto);
+}
+
+#[test]
+fn numeric_inline_hot_loop_keeps_osr_unpublished() {
+    let (value, compiled) = check(
+        "function add2(x){return x+2}\
+         var s=0;for(var j=0;j<300;j++)s+=add2(j&255);s",
+        1,
+    );
+    assert_eq!(value, "34186");
+    assert!(!compiled, "numeric VM should take the loop before OSR warmup");
+}
+
+#[test]
+fn try_catch_inside_region_when_osr_runs() {
+    // `noop` reads `arguments`, so the numeric VM declines the loop and the
+    // merged try/catch runs inside the OSR region. The first 200 iterations
+    // use the AST try-environment path, the rest the compiled continuation.
+    let dead = "function noop(x){return arguments.length+x}\
+        var s=0;for(var i=0;i<500;i++){\
+        try{if(i%7===0)throw i;noop(0);s+=1}catch(e){s+=e}}s";
+    let value = check_osr(dead, 1);
+    assert_eq!(value, "18320");
+
+    // Live completion: the completion-tracking Builder path also carries
+    // try/catch and its catch binding across the tier switch.
+    let live = "function noop(x){return arguments.length+x}\
+        var s=0;for(var i=0;i<500;i++){\
+        try{if(i%7===0)throw i;noop(0);s+=1}catch(e){s+=e}\
+        }";
+    let (value, compiled) = check(live, 1);
+    assert!(compiled, "live try/catch loop should compile");
+    assert_eq!(value, "18320");
+
+    // Catch binding shadowing an outer variable must survive the switch.
+    let shadow = "function noop(x){return arguments.length+x}\
+        var e=7,s=0;for(var i=0;i<500;i++){\
+        try{if(i%7===0)throw i;noop(0);s+=1}catch(e){s+=e}}s+':'+e";
+    let value = check_osr(shadow, 1);
+    assert_eq!(value, "18320:7");
+}
+
+#[test]
 fn eval_budget_still_reports_errors() {
     let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     set_mode_for_test(QuickMode::Auto);
