@@ -996,6 +996,7 @@ impl JsRuntime {
         if let Some(mut rc) = self.view.layout.take() {
             // Plan while the tree is still shared: an ineligible pass must
             // not pay for the `Rc::make_mut` deep clone.
+            let prev_styles = self.view.layout_styles.upgrade();
             let plan = ferrum_layout::plan_update(
                 &rc,
                 &LayoutContext {
@@ -1007,7 +1008,7 @@ impl JsRuntime {
                     viewport_h: vp.height,
                 },
                 &fp,
-                Some(self.view.layout_styles.as_ref()),
+                prev_styles.as_ref(),
             );
             let updated = match plan {
                 Ok(plan) => {
@@ -1039,7 +1040,7 @@ impl JsRuntime {
             }
         }
         if let Some(tree) = incremental {
-            self.view.layout_styles = Rc::clone(&styles);
+            self.view.layout_styles = Rc::downgrade(&styles);
             self.view.capture(
                 &self.doc,
                 &mut self.node_bounds,
@@ -1064,7 +1065,7 @@ impl JsRuntime {
         {
             t.fingerprint = Some(fp);
         }
-        self.view.layout_styles = Rc::clone(&styles);
+        self.view.layout_styles = Rc::downgrade(&styles);
         self.view.capture(
             &self.doc,
             &mut self.node_bounds,

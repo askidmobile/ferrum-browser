@@ -655,6 +655,13 @@ pub(super) fn layout_anonymous_table_run(
     let model = Model::collect_from_children(ctx, parent_id, run);
     let height = layout_table_model(ctx, &mut table, parent_id, model, Rect { height: 0., ..pos_cb });
     table.dims.content.height = height;
+    // Rows/sections carry their own flags; the anonymous wrapper must not
+    // hide them from incremental reuse checks.
+    table.has_oof = table
+        .children
+        .iter()
+        .any(|c| c.has_oof || is_out_of_flow(&c.style));
+    table.has_list_item = table.children.iter().any(|c| c.has_list_item);
     table.dom_node = None;
     table
 }
