@@ -27,7 +27,7 @@ impl JsRuntime {
         }
     }
 
-    pub(super) fn increment(&mut self, v: &JsVal, delta: f64) -> Result<(JsVal, JsVal), JsVal> {
+    pub(crate) fn increment(&mut self, v: &JsVal, delta: f64) -> Result<(JsVal, JsVal), JsVal> {
         let old = self.numeric_value(v)?;
         let next = match &old {
             JsVal::BigInt(n) => JsVal::BigInt(
@@ -38,7 +38,7 @@ impl JsRuntime {
         };
         Ok((old, next))
     }
-    pub(super) fn numeric_unary(&mut self, op: JsUnaryOp, v: &JsVal) -> ResultVal {
+    pub(crate) fn numeric_unary(&mut self, op: JsUnaryOp, v: &JsVal) -> ResultVal {
         if op == JsUnaryOp::Plus {
             return Ok(JsVal::Number(self.number_checked(v)?));
         }

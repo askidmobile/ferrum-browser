@@ -8,6 +8,19 @@ type Build<T = ()> = Result<T, Reject>;
 
 const MAX_DEPTH: usize = 24;
 
+/// Force mode lifts the per-function operation budget. The publish-time
+/// global cache bound stays the real ceiling: a larger unit could never be
+/// cached, so declining it at `push` is only an earlier, cheaper failure.
+const FORCE_MAX_OPS: usize = MAX_CACHED_OPS;
+
+/// The per-function operation budget; `FERRUM_QUICK_MODE=force` lifts it.
+pub(super) fn operation_limit() -> usize {
+    match mode() {
+        QuickMode::Force => FORCE_MAX_OPS,
+        _ => MAX_OPS,
+    }
+}
+
 /// One entered lexical scope on the exit-order stack: an exception handler
 /// or a loop whose iterator closes on exit.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,6 +38,8 @@ struct Builder<'a> {
     loops: Vec<loops::Loop<'a>>,
     ops: Vec<Op>,
     strict: bool,
+    /// Per-function operation budget; force mode lifts it.
+    limit: usize,
     /// Entered scopes in entry order; abrupt exits walk it inside out.
     scope_stack: Vec<ScopeMark>,
     /// Exception table entries; `Op::TryPush` references them by index.
@@ -49,7 +64,7 @@ pub(super) fn eligible(ast: &FunctionAst) -> Build {
         return Err(Reject::Parameters);
     }
     if ast.params.len() > MAX_NAMES
-        || ast.body.len() > MAX_OPS
+        || ast.body.len() > operation_limit()
         || ast
             .source
             .as_ref()
@@ -72,6 +87,7 @@ pub(super) fn compile(ast: &FunctionAst) -> Build<Program> {
         loops: Vec::new(),
         ops: Vec::new(),
         strict: ast.strict,
+        limit: operation_limit(),
         scope_stack: Vec::new(),
         handlers: Vec::new(),
         handler_depth: 0,
@@ -84,7 +100,7 @@ pub(super) fn compile(ast: &FunctionAst) -> Build<Program> {
         b.declare(name, VarKind::Var)?;
     }
     // Function-scoped variables are visible even before a nested declaration.
-    let mut left = MAX_OPS;
+    let mut left = b.limit;
     for stmt in &ast.body {
         b.vars(stmt, 0, &mut left)?;
     }
@@ -169,7 +185,7 @@ impl<'a> Builder<'a> {
     }
 
     fn push(&mut self, op: Op) -> Build {
-        if self.ops.len() >= MAX_OPS {
+        if self.ops.len() >= self.limit {
             return Err(Reject::Limit);
         }
         self.ops.push(op);

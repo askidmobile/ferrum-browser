@@ -559,6 +559,10 @@ pub struct FunctionAst {
     /// Cached lowered coroutine bytecode for `async` and generator functions.
     pub(crate) coroutine_code:
         std::sync::OnceLock<Result<crate::vm::coroutine::CompiledCoroutine, ()>>,
+    /// Cached v2 register bytecode (plan §2.3): `Err` holds the rejection
+    /// reason byte. Compiled only when the engine runs with v2 enabled.
+    pub(crate) v2:
+        std::sync::OnceLock<Result<std::sync::Arc<crate::v2::bytecode::V2Function>, u8>>,
 }
 
 impl FunctionAst {

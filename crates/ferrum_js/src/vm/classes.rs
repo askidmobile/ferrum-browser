@@ -545,6 +545,7 @@ impl JsRuntime {
                 quick: Default::default(),
                 hoist_plan: std::sync::OnceLock::new(),
                 coroutine_code: std::sync::OnceLock::new(),
+                v2: std::sync::OnceLock::new(),
             });
             let JsVal::Object(f) = self.instantiate_user_fn(ast, scope, None, Some(home)) else {
                 unreachable!()
@@ -667,6 +668,7 @@ impl JsRuntime {
                 quick: Default::default(),
                 hoist_plan: std::sync::OnceLock::new(),
                 coroutine_code: std::sync::OnceLock::new(),
+                v2: std::sync::OnceLock::new(),
             })
         });
         let ctor_val = self.instantiate_user_fn(ast, scope, None, Some(proto));
@@ -706,7 +708,7 @@ impl JsRuntime {
         Ok(value)
     }
 
-    pub(super) fn resolve_this(&mut self, value: &JsVal) -> Result<JsVal, JsVal> {
+    pub(crate) fn resolve_this(&mut self, value: &JsVal) -> Result<JsVal, JsVal> {
         if let JsVal::Object(id) = value
             && let ObjectKind::DerivedThis(d) = &self.heap[id.0].kind
         {

@@ -124,6 +124,11 @@ def batch(cases, worker, cwd, headers):
                                   stderr=subprocess.PIPE, timeout=timeout)
             if done.returncode == 78:
                 raise SystemExit(done.stderr.decode("utf-8", "replace"))
+            # Opt-in worker diagnostics (FERRUM_QUICK_COVERAGE summaries) and
+            # any other stderr notes must reach the user even on success.
+            if done.stderr and done.returncode == 0:
+                sys.stderr.buffer.write(done.stderr)
+                sys.stderr.flush()
             failure = f"worker exit {done.returncode}"
         except subprocess.TimeoutExpired:
             failure = "worker timeout"

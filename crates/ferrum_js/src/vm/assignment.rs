@@ -12,7 +12,7 @@ pub(super) enum Destination<'a> {
 
 // Keep the reference selected before the RHS, including imports, with objects
 // and unresolved names. Only cache sites outside dynamically extended scopes.
-pub(super) struct NameRef {
+pub(crate) struct NameRef {
     env: EnvId,
     target: IdentAssign,
     key: Option<usize>,
@@ -26,7 +26,7 @@ impl NameRef {
         }
     }
 
-    pub(super) fn read(&self, rt: &mut JsRuntime, name: &str, strict: bool) -> Result<JsVal, JsVal> {
+    pub(crate) fn read(&self, rt: &mut JsRuntime, name: &str, strict: bool) -> Result<JsVal, JsVal> {
         match self.target {
             IdentAssign::With(id) => {
                 if rt.has_property(id, name)? {
@@ -44,7 +44,7 @@ impl NameRef {
         }
     }
 
-    pub(super) fn write(
+    pub(crate) fn write(
         self,
         rt: &mut JsRuntime,
         name: &str,
@@ -64,7 +64,7 @@ impl JsRuntime {
         Ok(NameRef { env, target: self.resolve_ident_assign(env, name, key)?, key })
     }
 
-    pub(super) fn resolve_name_ref(
+    pub(crate) fn resolve_name_ref(
         &mut self, env: EnvId, name: &str,
     ) -> Result<NameRef, JsVal> {
         Ok(NameRef { env, target: self.resolve_ident_assign(env, name, None)?, key: None })

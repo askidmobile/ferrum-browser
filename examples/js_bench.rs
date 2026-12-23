@@ -65,6 +65,10 @@ fn profile_session(label: &str, setup: &str, source: &str) {
     }
     rt.set_function_profiling(true);
     rt.collect_garbage();
+    // Coverage covers the measured passes only: warmup already published
+    // whatever the tier was going to compile.
+    let coverage_on = ferrum_js::vm::coverage_enabled();
+    let _ = ferrum_js::vm::take_coverage();
     let start = Instant::now();
     for _ in 0..40 {
         let _ = rt.eval_parsed(&program, 30_000_000).unwrap();
@@ -72,6 +76,10 @@ fn profile_session(label: &str, setup: &str, source: &str) {
     let wall_ms = start.elapsed().as_millis();
     let p = rt.take_function_profile();
     rt.set_function_profiling(false);
+    if coverage_on {
+        let coverage = ferrum_js::vm::format_coverage(&ferrum_js::vm::take_coverage());
+        println!("{label:26} {}", coverage.replace('\n', "\n  "));
+    }
     println!(
         "{label:26} wall={wall_ms:6}ms interp={:6}ms bytecode={:6}ms builtin={:6}ms numeric={:6}ms",
         p.interpreter.self_ns / 1_000_000,
@@ -185,6 +193,15 @@ fn measure(label: &str, setup: &str, source: &str, expected: f64) {
     );
 }
 fn main() {
+    if let Ok(value) = std::env::var("FERRUM_QUICK_MODE")
+        && ferrum_js::vm::QuickMode::parse(&value).is_none()
+    {
+        eprintln!("Unknown FERRUM_QUICK_MODE value '{value}' (expected auto, off or force)");
+        std::process::exit(78);
+    }
+    if !std::env::args().any(|a| a == "--workloads") {
+        println!("quick mode: {:?}", ferrum_js::vm::quick_mode());
+    }
     if std::env::args().any(|a| a == "--heap-stats") {
         // Object counts and arena bytes per workload; the value/property
         // sizes below set the budgets for the v2 value and shapes work.
