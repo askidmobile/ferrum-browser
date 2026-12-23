@@ -547,6 +547,22 @@ fn tdz_is_set(f: &V2Frame, reg: u8) -> bool {
 
 const TDZ_ERROR: &str = "ReferenceError: binding is not initialized";
 
+/// The const-write TypeError for `UpdLocal`, with the binding's name.
+fn self_const_error(
+    rt: &mut crate::vm::JsRuntime,
+    frames: &[V2Frame],
+    fi: usize,
+    name_idx: usize,
+) -> JsVal {
+    let name = frames[fi]
+        .code
+        .strs
+        .get(name_idx)
+        .cloned()
+        .unwrap_or_else(|| JsString::from(""));
+    rt.throw_str(format!("TypeError: Assignment to constant '{}'", name))
+}
+
 /// Execute one instruction. Reads registers before writing destinations so
 /// in-place ops stay correct.
 fn step(
@@ -784,6 +800,12 @@ fn step(
                     // lossless.
                     None => V2Val::from_f64(v as f64 + delta as f64, &mut ()),
                 };
+                // Const enforcement runs AFTER the conversion, so observable
+                // `valueOf` side effects still happen before the TypeError
+                // (matching `eval_update_expr` and the quick tier).
+                if frames[fi].code.is_const_reg(reg_i) {
+                    return Err(self_const_error(rt, frames, fi, inst.w() as usize));
+                }
                 reg!(reg_i) = new;
                 reg!(inst.a()) = if prefix { new } else { old };
                 return Ok(Flow::Continue);
@@ -794,6 +816,9 @@ fn step(
             };
             let (old_v, new_v) = rt.increment(&old_js, delta as f64)?;
             let new = to_v2(&mut rt.v2.heap, &new_v);
+            if frames[fi].code.is_const_reg(reg_i) {
+                return Err(self_const_error(rt, frames, fi, inst.w() as usize));
+            }
             reg!(reg_i) = new;
             let result = if prefix { new } else { to_v2(&mut rt.v2.heap, &old_v) };
             reg!(inst.a()) = result;

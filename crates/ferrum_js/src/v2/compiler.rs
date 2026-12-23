@@ -261,6 +261,17 @@ impl<'a> Builder<'a> {
     }
 
     fn declare(&mut self, name: &'a str, kind: DeclKind) -> Build<u8> {
+        if kind != DeclKind::Var {
+            // Lexical registers must never come from the recycled temp
+            // range: loop conditions re-evaluate every iteration and their
+            // temporaries occupy (and overwrite) recycled slots, so a
+            // lexical binding placed there would take a TDZ mark and then
+            // be written by condition operands (`continue` skips its
+            // initialization, leaving the mark set). Fresh registers above
+            // the high-water mark stay out of every re-evaluated path.
+            self.next_reg = self.next_reg.max(self.regs_used);
+            self.temps_base = self.temps_base.max(self.next_reg);
+        }
         let reg = self.temp()?;
         self.names.push((name, reg));
         // Declarations made mid-body (nested `let`/`const`) must lift the
@@ -478,6 +489,14 @@ impl<'a> Builder<'a> {
             JsStmt::Break(label) => self.transfer(label.as_deref(), false)?,
             JsStmt::Continue(label) => self.transfer(label.as_deref(), true)?,
             JsStmt::Return(Some(e)) => {
+                // Strict tail calls must not grow the stack: the AST tier
+                // routes them through the invocation trampoline, and the v2
+                // frame stack has no tail-call handling yet (next PR), so a
+                // call-shaped strict return declines compilation instead of
+                // trading observable RangeError behavior for recursion.
+                if self.strict && tail_call_shape(e) {
+                    return Err(Reject::Call);
+                }
                 let slot = self.expr(e)?;
                 self.emit(NO_POS, Inst::new1(Op::Ret, slot));
             }
@@ -1008,13 +1027,14 @@ impl<'a> Builder<'a> {
     }
 
     fn store_local(&mut self, reg: u8, value: u8, name: &str) -> Build<()> {
+        // Move first on purpose: writing into a still-uninitialized lexical
+        // binding throws the TDZ ReferenceError, which must win over the
+        // const-write TypeError (`Move` performs that check).
+        self.emit(NO_POS, Inst::new2(Op::Move, reg, value));
         if self.is_const_reg(reg) {
             let i = self.str_idx(name)?;
             self.emit(NO_POS, Inst::new_w(Op::CheckConst, reg, i));
         }
-        // No TdzClear here: assigning to a still-uninitialized lexical
-        // binding must throw, and `Move` performs that check.
-        self.emit(NO_POS, Inst::new2(Op::Move, reg, value));
         Ok(())
     }
 
@@ -1046,13 +1066,13 @@ impl<'a> Builder<'a> {
                 }
                 match self.local(name) {
                     Some(reg) => {
-                        // `const x = 1; x++` throws at runtime like any
-                        // other assignment to a const binding.
-                        if self.is_const_reg(reg) {
-                            let i = self.str_idx(name)?;
-                            self.emit(NO_POS, Inst::new_w(Op::CheckConst, reg, i));
-                        }
-                        self.emit(name.pos, Inst::new3(Op::UpdLocal, slot, reg, flags));
+                        // Const enforcement happens inside `UpdLocal` AFTER
+                        // the numeric conversion (`increment`), so observable
+                        // `valueOf` side effects run before the TypeError —
+                        // matching `eval_update_expr`. The name travels in
+                        // `w` for the error message.
+                        let i = self.str_idx(name)?;
+                        self.emit(name.pos, Inst::new3_w(Op::UpdLocal, slot, reg, flags, i));
                     }
                     None => {
                         let i = self.str_idx(name)?;
@@ -1176,10 +1196,20 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// True when the expression sits in a strict tail position as a call
+/// (parenthesized sequences included). The AST/quick tiers route these
+/// through the tail trampoline; v2 declines until it grows one.
+fn tail_call_shape(e: &JsExpr) -> bool {
+    match e {
+        JsExpr::Call(_) | JsExpr::TaggedTemplate(_) => true,
+        JsExpr::Sequence(list) => list.last().is_some_and(tail_call_shape),
+        _ => false,
+    }
+}
+
 /// Arithmetic/comparison instruction for a `JsBinOp`, with the numeric fast
 /// paths for the hot five and everything else on the generic bridge op.
-fn arith_inst(op: JsBinOp, dst: u8, a: u8, b: u8) -> Inst {
-    match op {
+fn arith_inst(op: JsBinOp, dst: u8, a: u8, b: u8) -> Inst {    match op {
         JsBinOp::Add => Inst::new3(Op::Add, dst, a, b),
         JsBinOp::Sub => Inst::new3(Op::Sub, dst, a, b),
         JsBinOp::Mul => Inst::new3(Op::Mul, dst, a, b),

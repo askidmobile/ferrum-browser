@@ -157,6 +157,16 @@ fn assignments_updates_and_properties_match() {
         "var r={m:function(){return this.x},x:7};function f(o){return [1,o.m()].join()} f(r)",
         // Nine-argument bridge call goes through the general dispatcher.
         "function s(a,b,c,d,e,f,g,h,i){return a+b+c+d+e+f+g+h+(i||0)} s(1,2,3,4,5,6,7,8,9)",
+        // Const update: the numeric conversion (valueOf) runs before the
+        // TypeError.
+        "var n=0;var o={valueOf:function(){n++;return 1}};function g(ob){const x=ob;x++}try{g(o)}catch(e){}[n].join()",
+        // TDZ wins over the const-write error.
+        "function f(){x=2;const x=1} try{f()}catch(e){e instanceof ReferenceError}",
+        // Strict tail calls stay on the AST trampoline (v2 declines).
+        "function f(n){'use strict';if(n===0)return 0;return f(n-1)} f(10000)",
+        // Loop-lexical registers never collide with re-evaluated condition
+        // temporaries after `continue`.
+        "function f(n){var limit=0;while(n>limit){n--;if(n===1)continue;let x=0;}return n} f(2)",
     ] {
         run_both(src);
     }
