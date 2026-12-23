@@ -949,7 +949,9 @@ impl<'a> Compiler<'_, 'a> {
                     };
                     regs.push(self.number(e, d + 1)?);
                 }
-                self.inline_call(fnid, &regs, None, d + 1)
+                let result = self.inline_call(fnid, &regs, None, d + 1)?;
+                self.trim_trailing_jump();
+                Some(result)
             }
             JsExpr::Member(m) if !m.optional && m.prop == "length" => self.length(&m.object),
             JsExpr::Index {
@@ -1472,7 +1474,16 @@ impl<'a> Compiler<'_, 'a> {
                 _ => false,
             })
         {
-            self.plan.code.to_mut().pop();
+            let code = self.plan.code.to_mut();
+            code.pop();
+            let end = code.len();
+            for op in code.iter_mut() {
+                if let Op::Jump(t) | Op::JumpIfFalse(_, t) = op
+                    && *t == len
+                {
+                    *t = end;
+                }
+            }
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -1879,7 +1890,9 @@ impl<'a> Compiler<'_, 'a> {
                     };
                     regs.push(self.inline_number(e, d + 1)?);
                 }
-                self.inline_call(fnid, &regs, None, d + 1)
+                let result = self.inline_call(fnid, &regs, None, d + 1)?;
+                self.trim_trailing_jump();
+                Some(result)
             }
             JsExpr::Member(m) if !m.optional && matches!(m.object, JsExpr::This) => {
                 self.this_field(&m.prop)

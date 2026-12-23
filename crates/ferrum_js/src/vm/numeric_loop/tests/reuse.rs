@@ -261,3 +261,69 @@ fn store_into_method_receiver_is_rejected() {
     let p = parse_script("for(;i<64;i++)objs[i&15]=objs[i&15].step(2)").unwrap();
     assert!(prepared(&mut rt, &p).is_none());
 }
+
+#[test]
+fn fused_counting_loops_emit_new_opcodes_and_preserve_state() {
+    use crate::vm::numeric_vm::{
+        OP_ADD_ADD, OP_ADD_AND_IMM, OP_BACKEDGE, OP_CHECK_LOAD_SEQ, OP_LOOP_END_LE,
+        OP_LOOP_END_LT, OP_MOVE,
+    };
+
+    let mut rt = test_runtime();
+    let program = parse_script("for(var j=0;j<64;j++)s+=j&7").unwrap();
+    run(&mut rt, "var s=0,j=0");
+    let plan = prepared(&mut rt, &program).unwrap();
+    let lowered = plan.lower().unwrap();
+    let ops: Vec<u8> = lowered.code.iter().map(|i| i.op).collect();
+    assert!(ops.contains(&OP_LOOP_END_LT), "{ops:?}");
+    assert!(ops.contains(&OP_ADD_AND_IMM), "{ops:?}");
+    assert!(!ops.contains(&OP_BACKEDGE), "{ops:?}");
+    assert_eq!(ops.iter().filter(|&&o| o == OP_MOVE).count(), 0, "{ops:?}");
+    drop(plan);
+    let first = rt.eval_parsed(&program, 10000).unwrap();
+    assert_eq!(rt.val_to_string(&first), "224");
+    assert_eq!(run(&mut rt, "[j,s].join()"), "64,224");
+
+    let le = parse_script("for(var j=0;j<=8;j++)s+=j").unwrap();
+    run(&mut rt, "var s=0,j=0");
+    let plan = prepared(&mut rt, &le).unwrap();
+    let lowered = plan.lower().unwrap();
+    assert!(
+        lowered.code.iter().any(|i| i.op == OP_LOOP_END_LE),
+        "{:?}",
+        lowered.code.iter().map(|i| i.op).collect::<Vec<_>>()
+    );
+    drop(plan);
+    rt.eval_parsed(&le, 10000).unwrap();
+    assert_eq!(run(&mut rt, "[j,s].join()"), "9,36");
+
+    let mut rt = test_runtime();
+    run(
+        &mut rt,
+        "function P(v){this.v=v}P.prototype.step=function(d){return this.v+d};\
+         var objs=[];for(var i=0;i<8;i++)objs.push(new P(i));var s=0,j=0;",
+    );
+    let method = parse_script("for(var j=0;j<64;j++)s+=objs[j&7].step(2)").unwrap();
+    let plan = prepared(&mut rt, &method).unwrap();
+    let lowered = plan.lower().unwrap();
+    let ops: Vec<u8> = lowered.code.iter().map(|i| i.op).collect();
+    assert!(ops.contains(&OP_CHECK_LOAD_SEQ), "{ops:?}");
+    assert!(ops.contains(&OP_ADD_ADD), "{ops:?}");
+    assert!(ops.contains(&OP_LOOP_END_LT), "{ops:?}");
+    drop(plan);
+    let res = rt.eval_parsed(&method, 10000).unwrap();
+    assert_eq!(rt.val_to_string(&res), "352");
+    assert_eq!(run(&mut rt, "[j,s].join()"), "64,352");
+
+    let src = r#"
+        var s=0;
+        for(var j=0;j<100;j++){s+=j;if(j===37){s+=1}}
+        [s,j].join()
+    "#;
+    let (native, native_stats) = eval_with_mode(src, false);
+    let (portable, portable_stats) = eval_with_mode(src, true);
+    assert_eq!(native, "4951,100");
+    assert_eq!(portable, native);
+    assert_eq!(native_stats, portable_stats);
+    assert!(native_stats.2 > 0, "{native_stats:?}");
+}

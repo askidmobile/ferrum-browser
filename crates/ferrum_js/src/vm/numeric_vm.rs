@@ -352,6 +352,69 @@ pub unsafe fn exec_bytecode_portable(ctx: &mut VmExecCtx) {
                     pc = inst.imm as usize;
                     continue;
                 }
+                OP_LOOP_END_LT | OP_LOOP_END_LE => {
+                    let next = regs[dst] + regs[a];
+                    regs[dst] = next;
+                    ctx.iters_done += 1;
+                    budget -= 1;
+                    if budget == 0 {
+                        ctx.exit_status = EXIT_BUDGET;
+                        break;
+                    }
+                    let limit = regs[b];
+                    let cont = if inst.op == OP_LOOP_END_LT {
+                        next < limit
+                    } else {
+                        next <= limit
+                    };
+                    if cont {
+                        pc = inst.imm as usize;
+                        continue;
+                    }
+                    ctx.exit_status = EXIT_FINISHED;
+                    break;
+                }
+                OP_CHECK_LOAD_SEQ => {
+                    let guard = &*ctx.seqs.add(inst.imm as usize);
+                    if check_index(regs[b], guard.len).is_none() {
+                        ctx.exit_status = EXIT_DEOPT;
+                        break;
+                    }
+                    let s = &*ctx.seqs.add(a);
+                    let Some(idx) = check_index(regs[b], s.len) else {
+                        ctx.exit_status = EXIT_DEOPT;
+                        break;
+                    };
+                    let Some(val) = load_seq_elem(s, idx) else {
+                        ctx.exit_status = EXIT_DEOPT;
+                        break;
+                    };
+                    regs[dst] = val;
+                }
+                OP_BIT_AND_IMM => {
+                    let Some(x) = fast_to_i32(regs[a]) else {
+                        ctx.exit_status = EXIT_DEOPT;
+                        break;
+                    };
+                    regs[dst] = (x & inst.imm) as f64;
+                }
+                OP_ADD_ADD => {
+                    let c = inst.imm as usize;
+                    if c >= REGISTERS {
+                        ctx.exit_status = EXIT_DEOPT;
+                        break;
+                    }
+                    let t = regs[b] + regs[c];
+                    regs[dst] = regs[a] + t;
+                }
+                OP_ADD_AND_IMM => {
+                    let Some(x) = fast_to_i32(regs[b]) else {
+                        ctx.exit_status = EXIT_DEOPT;
+                        break;
+                    };
+                    let t = (x & inst.imm) as f64;
+                    regs[dst] = regs[a] + t;
+                }
                 OP_RETURN => {
                     ctx.completion_val = regs[a];
                     ctx.exit_status = EXIT_RETURN;
@@ -3040,5 +3103,252 @@ mod tests {
         assert_eq!(out_j1.iters_done, 2);
         assert_eq!(out_j1.regs[1], 15.0);
         assert_eq!(out_j1.regs[4], 15.0);
+    }
+
+    #[test]
+    fn loop_end_lt_le_native_and_portable_match_edge_semantics() {
+        let run = |label: &str, op: u8, init: [f64; 3], budget: u64| -> ExecOutcome {
+            let code = [
+                BcInst::new(OP_ADD, 4, 4, 0, 0),
+                BcInst::new(op, 0, 2, 1, 0),
+            ];
+            run_both_full(label, &code, &[], &init, &[], &[], budget, 0, -1.0)
+        };
+        let lt = run("lt sum 0..5", OP_LOOP_END_LT, [0.0, 5.0, 1.0], 100);
+        assert_eq!(lt.exit_status, EXIT_FINISHED);
+        assert_eq!(lt.iters_done, 5);
+        assert_eq!(lt.regs[0].to_bits(), 5.0f64.to_bits());
+        assert_eq!(lt.regs[4].to_bits(), 10.0f64.to_bits());
+        assert_eq!(lt.completion_val.to_bits(), 5.0f64.to_bits());
+
+        let le = run("le sum 0..=5", OP_LOOP_END_LE, [0.0, 5.0, 1.0], 100);
+        assert_eq!(le.exit_status, EXIT_FINISHED);
+        assert_eq!(le.iters_done, 6);
+        assert_eq!(le.regs[0].to_bits(), 6.0f64.to_bits());
+        assert_eq!(le.regs[4].to_bits(), 15.0f64.to_bits());
+        assert_eq!(le.completion_val.to_bits(), 6.0f64.to_bits());
+
+        let frac = run("lt fractional step", OP_LOOP_END_LT, [0.0, 3.0, 0.5], 100);
+        assert_eq!(frac.exit_status, EXIT_FINISHED);
+        assert_eq!(frac.iters_done, 6);
+        assert_eq!(frac.regs[0].to_bits(), 3.0f64.to_bits());
+        assert_eq!(frac.regs[4].to_bits(), 7.5f64.to_bits());
+
+        let neg = run("lt negative step budget", OP_LOOP_END_LT, [5.0, 10.0, -1.0], 4);
+        assert_eq!(neg.exit_status, EXIT_BUDGET);
+        assert_eq!(neg.iters_done, 4);
+        assert_eq!(neg.regs[0].to_bits(), 1.0f64.to_bits());
+        assert_eq!(neg.regs[4].to_bits(), 14.0f64.to_bits());
+
+        let nan_counter = run("lt nan counter", OP_LOOP_END_LT, [f64::NAN, 5.0, 1.0], 100);
+        assert_eq!(nan_counter.exit_status, EXIT_FINISHED);
+        assert_eq!(nan_counter.iters_done, 1);
+        assert!(nan_counter.regs[0].is_nan());
+        let nan_limit = run("le nan limit", OP_LOOP_END_LE, [0.0, f64::NAN, 1.0], 100);
+        assert_eq!(nan_limit.exit_status, EXIT_FINISHED);
+        assert_eq!(nan_limit.iters_done, 1);
+        assert_eq!(nan_limit.regs[0].to_bits(), 1.0f64.to_bits());
+
+        let overflow = run(
+            "lt overflow",
+            OP_LOOP_END_LT,
+            [f64::MAX, 5.0, f64::MAX],
+            100,
+        );
+        assert_eq!(overflow.exit_status, EXIT_FINISHED);
+        assert_eq!(overflow.iters_done, 1);
+        assert_eq!(overflow.regs[0].to_bits(), f64::INFINITY.to_bits());
+
+        let neg_zero = run("lt -0", OP_LOOP_END_LT, [-0.0, 0.0, -0.0], 100);
+        assert_eq!(neg_zero.exit_status, EXIT_FINISHED);
+        assert_eq!(neg_zero.iters_done, 1);
+        assert_eq!(neg_zero.regs[0].to_bits(), (-0.0f64).to_bits());
+
+        let budget = run("lt budget exit", OP_LOOP_END_LT, [0.0, 10.0, 1.0], 3);
+        assert_eq!(budget.exit_status, EXIT_BUDGET);
+        assert_eq!(budget.iters_done, 3);
+        assert_eq!(budget.regs[0].to_bits(), 3.0f64.to_bits());
+        assert_eq!(budget.regs[4].to_bits(), 3.0f64.to_bits());
+        assert_eq!(budget.completion_val.to_bits(), 3.0f64.to_bits());
+    }
+
+    #[test]
+    fn check_load_seq_native_and_portable_match_bounds_defined_and_types() {
+        let run = |label: &str,
+                   guard_len: usize,
+                   load: SeqInit,
+                   idx: f64|
+         -> ExecOutcome {
+            let guard = SeqInit::f64_slice(&vec![0.0; guard_len], None);
+            let seqs = [guard, load];
+            let code = [
+                BcInst::new(OP_CHECK_LOAD_SEQ, 5, 1, 0, 0),
+                BcInst::new(OP_DONE, 0, 0, 0, 0),
+            ];
+            let init = [idx, 0.0, 0.0, 0.0, 0.0, -7.0];
+            run_both_full(label, &code, &[], &init, &seqs, &[], 1, -1, -1.0)
+        };
+        for (idx, expected) in [(0.0f64, 10.0f64), (2.0, 30.0)] {
+            let out = run(
+                "check_load f64",
+                3,
+                SeqInit::f64_slice(&[10.0, 20.0, 30.0], None),
+                idx,
+            );
+            assert_eq!(out.exit_status, EXIT_FINISHED);
+            assert_eq!(out.regs[5].to_bits(), expected.to_bits());
+        }
+        for (label, idx) in [
+            ("guard bounds", 3.0),
+            ("negative", -1.0),
+            ("fractional", 1.5),
+            ("nan", f64::NAN),
+            ("inf", f64::INFINITY),
+        ] {
+            let out = run(
+                label,
+                3,
+                SeqInit::f64_slice(&[10.0, 20.0, 30.0], None),
+                idx,
+            );
+            assert_eq!(out.exit_status, EXIT_DEOPT, "{label}");
+            assert_eq!(out.regs[5].to_bits(), (-7.0f64).to_bits(), "{label}");
+        }
+        let short_guard = run(
+            "short guard",
+            2,
+            SeqInit::f64_slice(&[10.0, 20.0, 30.0], None),
+            2.0,
+        );
+        assert_eq!(short_guard.exit_status, EXIT_DEOPT);
+        assert_eq!(short_guard.regs[5].to_bits(), (-7.0f64).to_bits());
+        let short_load = run(
+            "short load",
+            4,
+            SeqInit::f64_slice(&[10.0, 20.0, 30.0], None),
+            3.0,
+        );
+        assert_eq!(short_load.exit_status, EXIT_DEOPT);
+        assert_eq!(short_load.regs[5].to_bits(), (-7.0f64).to_bits());
+
+        let holes = SeqInit::f64_slice(&[7.0, 8.0, 9.0, 10.0], Some(vec![0b0000_0101]));
+        for (idx, expected) in [
+            (0.0f64, Some(7.0f64)),
+            (1.0, None),
+            (2.0, Some(9.0)),
+            (3.0, None),
+        ] {
+            let out = run("defined bitmap", 4, holes.clone(), idx);
+            match expected {
+                Some(v) => {
+                    assert_eq!(out.exit_status, EXIT_FINISHED);
+                    assert_eq!(out.regs[5].to_bits(), v.to_bits());
+                }
+                None => {
+                    assert_eq!(out.exit_status, EXIT_DEOPT);
+                    assert_eq!(out.regs[5].to_bits(), (-7.0f64).to_bits());
+                }
+            }
+        }
+        let typed = run(
+            "typed u8",
+            4,
+            SeqInit::typed_bytes(SEQ_U8, 4, vec![1, 2, 3, 4]),
+            3.0,
+        );
+        assert_eq!(typed.exit_status, EXIT_FINISHED);
+        assert_eq!(typed.regs[5].to_bits(), 4.0f64.to_bits());
+    }
+
+    #[test]
+    fn superinstructions_match_native_portable_and_deopt_on_bad_bitwise_operand() {
+        let run_bit = |label: &str, x: f64| -> ExecOutcome {
+            let code = [
+                BcInst::new(OP_BIT_AND_IMM, 1, 0, 0, 0xff),
+                BcInst::new(OP_DONE, 0, 0, 0, 0),
+            ];
+            run_both_full(label, &code, &[], &[x, -7.0], &[], &[], 1, -1, -1.0)
+        };
+        for (label, x, expected) in [
+            ("bit imm 0x1ff", 0x1ff as f64, 255.0f64),
+            ("bit imm fractional", 1.9, 1.0),
+            ("bit imm negative", -1.0, 255.0),
+        ] {
+            let out = run_bit(label, x);
+            assert_eq!(out.exit_status, EXIT_FINISHED, "{label}");
+            assert_eq!(out.regs[1].to_bits(), expected.to_bits(), "{label}");
+        }
+        for (label, x) in [
+            ("bit imm nan", f64::NAN),
+            ("bit imm inf", f64::INFINITY),
+            ("bit imm sentinel", 9223372036854775808.0),
+        ] {
+            let out = run_bit(label, x);
+            assert_eq!(out.exit_status, EXIT_DEOPT, "{label}");
+            assert_eq!(out.regs[1].to_bits(), (-7.0f64).to_bits(), "{label}");
+        }
+
+        let add_add = [
+            BcInst::new(OP_ADD_ADD, 4, 0, 2, 3),
+            BcInst::new(OP_DONE, 0, 0, 0, 0),
+        ];
+        let out = run_both_full(
+            "add add",
+            &add_add,
+            &[],
+            &[1.0, -7.0, 2.5, 0.1],
+            &[],
+            &[],
+            1,
+            -1,
+            -1.0,
+        );
+        assert_eq!(out.exit_status, EXIT_FINISHED);
+        let expected = 1.0f64 + (2.5f64 + 0.1f64);
+        assert_eq!(out.regs[4].to_bits(), expected.to_bits());
+        let nan_out = run_both_full(
+            "add add nan",
+            &add_add,
+            &[],
+            &[1.0, -7.0, f64::NAN, 0.1],
+            &[],
+            &[],
+            1,
+            -1,
+            -1.0,
+        );
+        assert_eq!(nan_out.exit_status, EXIT_FINISHED);
+        assert!(nan_out.regs[4].is_nan());
+
+        let add_and = [
+            BcInst::new(OP_ADD_AND_IMM, 4, 0, 1, 3),
+            BcInst::new(OP_DONE, 0, 0, 0, 0),
+        ];
+        let ok = run_both_full(
+            "add and imm",
+            &add_and,
+            &[],
+            &[10.5, 3.9, 0.0, 0.0, -7.0],
+            &[],
+            &[],
+            1,
+            -1,
+            -1.0,
+        );
+        assert_eq!(ok.exit_status, EXIT_FINISHED);
+        assert_eq!(ok.regs[4].to_bits(), 13.5f64.to_bits());
+        let bad = run_both_full(
+            "add and imm deopt",
+            &add_and,
+            &[],
+            &[10.5, f64::NAN, 0.0, 0.0, -7.0],
+            &[],
+            &[],
+            1,
+            -1,
+            -1.0,
+        );
+        assert_eq!(bad.exit_status, EXIT_DEOPT);
+        assert_eq!(bad.regs[4].to_bits(), (-7.0f64).to_bits());
     }
 }

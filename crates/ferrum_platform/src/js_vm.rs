@@ -62,9 +62,33 @@ pub const OP_FORWARD_F64: u8 = 32;
 pub const OP_COMMIT_STORES: u8 = 33;
 pub const OP_BACKEDGE: u8 = 34;
 pub const OP_RETURN: u8 = 35;
+/// `OP_LOOP_END_LT dst, step, limit, target`: fused counted loop tail.
+/// Adds `regs[step]` to the counter in `regs[dst]` (IEEE-754), increments
+/// `iters_done`, charges one budget unit (exiting `EXIT_BUDGET` at zero) and
+/// jumps to `target` when the updated counter is `< regs[limit]`; otherwise
+/// finishes with `EXIT_FINISHED` (NaN compares false).
+pub const OP_LOOP_END_LT: u8 = 36;
+/// Same as `OP_LOOP_END_LT` with `<=` instead of `<`.
+pub const OP_LOOP_END_LE: u8 = 37;
+/// `OP_CHECK_LOAD_SEQ dst, seq, index_reg, guard_seq`: fused
+/// `OP_CHECK_INDEX guard_seq, index_reg` + `OP_LOAD_SEQ seq, index_reg`.
+/// Validates `index_reg` against `guard_seq.len`, then loads from `seq` with
+/// its own bounds/defined checks into `dst`; any failure exits `EXIT_DEOPT`
+/// without writing `dst`.
+pub const OP_CHECK_LOAD_SEQ: u8 = 38;
+/// `OP_BIT_AND_IMM dst, a, imm`: `dst = (ToInt32(regs[a]) & imm) as f64`
+/// with the same non-representable deopt as `OP_BIT_AND`.
+pub const OP_BIT_AND_IMM: u8 = 39;
+/// `OP_ADD_ADD dst, a, b, c`: `dst = regs[a] + (regs[b] + regs[c])` with the
+/// intermediate rounded before the outer addition; `c` is stored in `imm`.
+pub const OP_ADD_ADD: u8 = 40;
+/// `OP_ADD_AND_IMM dst, a, b, imm`: `dst = regs[a] + (ToInt32(regs[b]) & imm)`
+/// with the same deopt as `OP_BIT_AND_IMM`.
+pub const OP_ADD_AND_IMM: u8 = 41;
 
 // Call protocol opcodes (range 48..=55 is reserved for numeric function
-// frames; 36..=47 are left free for other extensions).
+// frames; 36..=41 are counted-loop/checked-load/immediate extensions, 42..=47
+// stay free).
 /// `OP_CALL dst, arg_base, argc, callee_id`: copy `argc` arguments from
 /// `regs[arg_base..]` into a new frame window, push a call frame and continue
 /// at pc 0 of the callee. `callee_id` 0 means the current function (direct

@@ -176,6 +176,85 @@ struct Lowered {
     reduction: Option<reduction::Reduction>,
 }
 
+/// A counted `for` loop tail fused into `OP_LOOP_END_LT/LE`:
+/// `counter = counter + step; iters++; if (counter <[/=] limit) goto body`.
+struct LoopFuse {
+    scalar: usize,
+    lt: bool,
+    entry: Reg,
+    step: Reg,
+    limit: Reg,
+    step_idx: usize,
+    old_current: Reg,
+}
+
+fn op_reads(op: Op, reg: Reg) -> bool {
+    match op {
+        Op::Arithmetic(_, l, r, _) => l == reg || r == reg,
+        Op::Unary(_, a, _) | Op::Copy(a, _) | Op::Read(_, a, _) | Op::Forward(_, a, _, _) => {
+            a == reg
+        }
+        Op::CheckIndex(_, i) => i == reg,
+        Op::Test(v) | Op::SideExit(v) | Op::JumpIfFalse(v, _) => v == reg,
+        Op::Jump(_) => false,
+    }
+}
+
+fn op_writes(op: Op, reg: Reg) -> bool {
+    match op {
+        Op::Arithmetic(_, _, _, d)
+        | Op::Unary(_, _, d)
+        | Op::Copy(_, d)
+        | Op::Read(_, _, d)
+        | Op::Forward(_, _, d, _) => d == reg,
+        Op::CheckIndex(_, _) | Op::Test(_) | Op::SideExit(_) | Op::Jump(_) | Op::JumpIfFalse(_, _) => {
+            false
+        }
+    }
+}
+
+/// Operations that may return `None`/exit `EXIT_DEOPT` halfway through an
+/// iteration. Coalescing into a scalar entry register is only safe when no
+/// such operation runs after the write, so a deopt never exposes uncommitted
+/// iteration state in the entry register.
+fn op_may_deopt(op: Op) -> bool {
+    match op {
+        Op::Read(..) | Op::Forward(..) | Op::CheckIndex(..) | Op::SideExit(..) => true,
+        Op::Arithmetic(op, ..) => matches!(
+            op,
+            JsBinOp::BitAnd | JsBinOp::BitOr | JsBinOp::BitXor | JsBinOp::Shl | JsBinOp::Shr | JsBinOp::UShr
+        ),
+        Op::Unary(JsUnaryOp::BitNot, ..) => true,
+        _ => false,
+    }
+}
+
+fn retargetable(op: JsBinOp) -> bool {
+    matches!(
+        op,
+        JsBinOp::Add
+            | JsBinOp::Sub
+            | JsBinOp::Mul
+            | JsBinOp::Div
+            | JsBinOp::Rem
+            | JsBinOp::Pow
+            | JsBinOp::BitAnd
+            | JsBinOp::BitOr
+            | JsBinOp::BitXor
+            | JsBinOp::Shl
+            | JsBinOp::Shr
+            | JsBinOp::UShr
+            | JsBinOp::Eq
+            | JsBinOp::StrictEq
+            | JsBinOp::Ne
+            | JsBinOp::StrictNe
+            | JsBinOp::Lt
+            | JsBinOp::Le
+            | JsBinOp::Gt
+            | JsBinOp::Ge
+    )
+}
+
 #[inline]
 fn truth(v: f64) -> bool {
     v != 0. && !v.is_nan()
@@ -429,16 +508,248 @@ impl Plan<'_> {
     }
     fn lower(&self) -> Option<Lowered> {
         use super::numeric_vm::*;
-        // Lower SSA `Op` stream into flat 8-byte `BcInst` bytecode.
-        let mut code: Vec<BcInst> = Vec::with_capacity(self.code.len() + self.scalars.len() + 4);
-        let mut starts: Vec<usize> = Vec::with_capacity(self.code.len() + 1);
-        let mut next_reg = self.count;
+        let n = self.code.len();
+        let allow = self.closures.is_empty() && self.append.is_none();
+        let mut loop_fuse: Option<LoopFuse> = None;
+        if allow && n >= 4 {
+            let first = self.code[0];
+            let second = self.code[1];
+            let last = self.code[n - 1];
+            if let (
+                Op::Arithmetic(cmp, l, r, cd),
+                Op::Test(t),
+                Op::Arithmetic(JsBinOp::Add, sl, sr, sd),
+            ) = (first, second, last)
+                && matches!(cmp, JsBinOp::Lt | JsBinOp::Le)
+                && t == cd
+                && l != r
+                && sl == l
+                && let Some(si) = self
+                    .scalars
+                    .iter()
+                    .position(|s| s.writable && s.entry == l && s.current == sd)
+                && !self.scalars.iter().any(|s| s.entry == sd)
+                && !self.code.iter().any(|op| op_writes(*op, l))
+                && !matches!(
+                    self.completion,
+                    Completion::Number(cn) if cn == l || cn == sd
+                )
+            {
+                loop_fuse = Some(LoopFuse {
+                    scalar: si,
+                    lt: cmp == JsBinOp::Lt,
+                    entry: l,
+                    step: sr,
+                    limit: r,
+                    step_idx: n - 1,
+                    old_current: sd,
+                });
+            }
+        }
+
+        let mut map: [Reg; REGISTERS] = std::array::from_fn(|i| i as Reg);
+        let mut scalar_eff: Vec<Reg> = self.scalars.iter().map(|s| s.current).collect();
+        if let Some(f) = &loop_fuse {
+            scalar_eff[f.scalar] = f.entry;
+            map[f.old_current as usize] = f.entry;
+        }
+        if allow {
+            for (si, s) in self.scalars.iter().enumerate() {
+                if loop_fuse.as_ref().is_some_and(|f| f.scalar == si) || s.current == s.entry {
+                    continue;
+                }
+                let r = s.current;
+                let e = s.entry;
+                if map[r as usize] != r
+                    || self.scalars.iter().filter(|o| o.current == r).count() != 1
+                {
+                    continue;
+                }
+                let mut def = None;
+                let mut dup = false;
+                for (i, op) in self.code.iter().enumerate() {
+                    if op_writes(*op, r) {
+                        if def.is_some() {
+                            dup = true;
+                        }
+                        def = Some(i);
+                    }
+                }
+                if dup {
+                    continue;
+                }
+                let Some(k) = def else { continue };
+                let Op::Arithmetic(bop, l, rr, d) = self.code[k] else {
+                    continue;
+                };
+                if d != r || l == r || rr == r || !retargetable(bop) {
+                    continue;
+                }
+                if self.code[..k]
+                    .iter()
+                    .any(|op| op_reads(*op, r) || op_writes(*op, r))
+                {
+                    continue;
+                }
+                if self.code[k + 1..]
+                    .iter()
+                    .any(|op| op_reads(*op, e) || op_writes(*op, e) || op_may_deopt(*op))
+                {
+                    continue;
+                }
+                if matches!(self.completion, Completion::Number(cn) if cn == e)
+                    || self.stores.iter().any(|st| st.index == e || st.value == e)
+                {
+                    continue;
+                }
+                map[r as usize] = e;
+                scalar_eff[si] = e;
+            }
+        }
+        let m = |r: Reg| map[r as usize];
+
+        let mut targeted = vec![false; n + 1];
         for op in self.code.iter() {
-            starts.push(code.len());
             match *op {
-                Op::Test(v) => code.push(BcInst::new(OP_TEST_EXIT, 0, v, 0, 0)),
-                Op::SideExit(v) => code.push(BcInst::new(OP_SIDE_EXIT, 0, v, 0, 0)),
-                Op::Copy(a, d) => code.push(BcInst::new(OP_MOVE, d, a, 0, 0)),
+                Op::Jump(target) | Op::JumpIfFalse(_, target) if target <= n => {
+                    targeted[target] = true;
+                }
+                _ => {}
+            }
+        }
+
+        let const_i32 = |reg: Reg| -> Option<i32> {
+            let (v, _) = self.const_regs.iter().find(|(_, r)| *r == reg)?;
+            if v.is_finite() && *v >= i32::MIN as f64 && *v <= i32::MAX as f64 {
+                Some(*v as i64 as i32)
+            } else {
+                None
+            }
+        };
+        let used_elsewhere = |reg: Reg, skip_a: usize, skip_b: Option<usize>| -> bool {
+            for (j, op) in self.code.iter().enumerate() {
+                if j == skip_a || Some(j) == skip_b {
+                    continue;
+                }
+                if op_reads(*op, reg) || op_writes(*op, reg) {
+                    return true;
+                }
+            }
+            if matches!(self.completion, Completion::Number(cn) if m(cn) == reg) {
+                return true;
+            }
+            if self
+                .stores
+                .iter()
+                .any(|st| m(st.index) == reg || m(st.value) == reg)
+            {
+                return true;
+            }
+            scalar_eff.iter().any(|&r| r == reg)
+        };
+
+        // Lower the SSA `Op` stream into flat 8-byte `BcInst` bytecode.
+        let mut code: Vec<BcInst> = Vec::with_capacity(n + self.scalars.len() + 4);
+        let mut starts: Vec<usize> = vec![0; n + 1];
+        let mut next_reg = self.count;
+        let mut body_start = 0usize;
+        let mut i = 0usize;
+        while i < n {
+            starts[i] = code.len();
+            if i == 2 && loop_fuse.is_some() {
+                body_start = code.len();
+            }
+            if let Some(f) = &loop_fuse
+                && i == f.step_idx
+            {
+                i += 1;
+                continue;
+            }
+            let op = self.code[i];
+            if allow
+                && i + 1 < n
+                && !targeted[i + 1]
+                && !loop_fuse.as_ref().is_some_and(|f| f.step_idx == i + 1)
+            {
+                let next = self.code[i + 1];
+                if let (Op::Arithmetic(JsBinOp::BitAnd, bl, br, bd), Op::Arithmetic(JsBinOp::Add, al, ar, ad)) =
+                    (op, next)
+                    && m(ar) == bd
+                    && m(bd) == bd
+                    && m(al) != bd
+                    && !used_elsewhere(bd, i, Some(i + 1))
+                    && let Some((var, ci)) = if let Some(ci) = const_i32(bl) {
+                        Some((br, ci))
+                    } else if let Some(ci) = const_i32(br) {
+                        Some((bl, ci))
+                    } else {
+                        None
+                    }
+                {
+                    code.push(BcInst::new(OP_ADD_AND_IMM, m(ad), m(al), m(var), ci));
+                    starts[i + 1] = code.len();
+                    i += 2;
+                    continue;
+                }
+                if let (Op::Arithmetic(JsBinOp::Add, l1, r1, d1), Op::Arithmetic(JsBinOp::Add, l2, r2, d2)) =
+                    (op, next)
+                    && m(r2) == m(d1)
+                    && m(d1) == d1
+                    && m(l2) != d1
+                    && m(l1) != d1
+                    && m(r1) != d1
+                    && !used_elsewhere(d1, i, Some(i + 1))
+                {
+                    code.push(BcInst::new(
+                        OP_ADD_ADD,
+                        m(d2),
+                        m(l2),
+                        m(l1),
+                        i32::from(m(r1)),
+                    ));
+                    starts[i + 1] = code.len();
+                    i += 2;
+                    continue;
+                }
+            }
+            if allow
+                && let Op::Arithmetic(JsBinOp::BitAnd, bl, br, bd) = op
+                && let Some((var, ci)) = if let Some(ci) = const_i32(bl) {
+                    Some((br, ci))
+                } else if let Some(ci) = const_i32(br) {
+                    Some((bl, ci))
+                } else {
+                    None
+                }
+            {
+                code.push(BcInst::new(OP_BIT_AND_IMM, m(bd), m(var), 0, ci));
+                i += 1;
+                continue;
+            }
+            if allow
+                && i + 1 < n
+                && !targeted[i + 1]
+                && let Op::CheckIndex(guard, ki) = op
+                && let Op::Read(seq, ri, rd) = self.code[i + 1]
+                && ki == ri
+                && guard <= u8::MAX as usize
+                && seq <= u8::MAX as usize
+            {
+                code.push(BcInst::new(
+                    OP_CHECK_LOAD_SEQ,
+                    m(rd),
+                    seq as u8,
+                    m(ki),
+                    guard as i32,
+                ));
+                starts[i + 1] = code.len();
+                i += 2;
+                continue;
+            }
+            match op {
+                Op::Test(v) => code.push(BcInst::new(OP_TEST_EXIT, 0, m(v), 0, 0)),
+                Op::SideExit(v) => code.push(BcInst::new(OP_SIDE_EXIT, 0, m(v), 0, 0)),
+                Op::Copy(a, d) => code.push(BcInst::new(OP_MOVE, m(d), m(a), 0, 0)),
                 Op::Unary(uop, a, d) => {
                     let opc = match uop {
                         JsUnaryOp::Minus => OP_NEG,
@@ -446,29 +757,29 @@ impl Plan<'_> {
                         JsUnaryOp::Not => OP_NOT,
                         _ => return None,
                     };
-                    code.push(BcInst::new(opc, d, a, 0, 0));
+                    code.push(BcInst::new(opc, m(d), m(a), 0, 0));
                 }
                 Op::Arithmetic(bop, l, r, d) => {
                     use JsBinOp::*;
                     match bop {
                         And => {
-                            code.push(BcInst::new(OP_MOVE, d, l, 0, 0));
+                            code.push(BcInst::new(OP_MOVE, m(d), m(l), 0, 0));
                             let j = code.len();
-                            code.push(BcInst::new(OP_JUMP_IF_FALSE, 0, l, 0, 0));
-                            code.push(BcInst::new(OP_MOVE, d, r, 0, 0));
+                            code.push(BcInst::new(OP_JUMP_IF_FALSE, 0, m(l), 0, 0));
+                            code.push(BcInst::new(OP_MOVE, m(d), m(r), 0, 0));
                             code[j].imm = code.len() as i32;
                         }
                         Or => {
                             if next_reg >= REGISTERS {
                                 return None;
                             }
-                            let tmp = next_reg as u8;
+                            let tmp = next_reg as Reg;
                             next_reg += 1;
-                            code.push(BcInst::new(OP_MOVE, d, l, 0, 0));
-                            code.push(BcInst::new(OP_NOT, tmp, l, 0, 0));
+                            code.push(BcInst::new(OP_MOVE, m(d), m(l), 0, 0));
+                            code.push(BcInst::new(OP_NOT, tmp, m(l), 0, 0));
                             let j = code.len();
                             code.push(BcInst::new(OP_JUMP_IF_FALSE, 0, tmp, 0, 0));
-                            code.push(BcInst::new(OP_MOVE, d, r, 0, 0));
+                            code.push(BcInst::new(OP_MOVE, m(d), m(r), 0, 0));
                             code[j].imm = code.len() as i32;
                         }
                         _ => {
@@ -493,32 +804,37 @@ impl Plan<'_> {
                                 Ne | StrictNe => OP_NE,
                                 _ => return None,
                             };
-                            code.push(BcInst::new(opc, d, l, r, 0));
+                            code.push(BcInst::new(opc, m(d), m(l), m(r), 0));
                         }
                     }
                 }
-                Op::CheckIndex(arr, i) => code.push(BcInst::new(OP_CHECK_INDEX, 0, arr as u8, i, 0)),
-                Op::Jump(target) => code.push(BcInst::new(OP_JUMP, 0, 0, 0, target as i32)),
-                Op::JumpIfFalse(v, target) => {
-                    code.push(BcInst::new(OP_JUMP_IF_FALSE, 0, v, 0, target as i32))
+                Op::CheckIndex(arr, idx) => {
+                    code.push(BcInst::new(OP_CHECK_INDEX, 0, arr as u8, m(idx), 0))
                 }
-                Op::Read(arr, i, d) => code.push(BcInst::new(OP_LOAD_SEQ, d, arr as u8, i, 0)),
-                Op::Forward(arr, i, d, mask) => {
+                Op::Jump(_) => code.push(BcInst::new(OP_JUMP, 0, 0, 0, 0)),
+                Op::JumpIfFalse(v, _) => {
+                    code.push(BcInst::new(OP_JUMP_IF_FALSE, 0, m(v), 0, 0))
+                }
+                Op::Read(arr, idx, d) => {
+                    code.push(BcInst::new(OP_LOAD_SEQ, m(d), arr as u8, m(idx), 0))
+                }
+                Op::Forward(arr, idx, d, mask) => {
                     if !matches!(self.arrays[arr].elements, Elements::Dense(_)) {
                         return None;
                     }
                     code.push(BcInst::new(
                         OP_FORWARD_F64,
-                        d,
+                        m(d),
                         arr as u8,
-                        i,
+                        m(idx),
                         mask as i32,
                     ));
                 }
             }
+            i += 1;
         }
+        starts[n] = code.len();
 
-        starts.push(code.len());
         for (idx, op) in self.code.iter().enumerate() {
             let target = match *op {
                 Op::Jump(target) | Op::JumpIfFalse(_, target) => target,
@@ -538,8 +854,8 @@ impl Plan<'_> {
             .iter()
             .map(|s| DeferredStore {
                 seq: s.sequence as u32,
-                idx_reg: s.index,
-                val_reg: s.value,
+                idx_reg: m(s.index),
+                val_reg: m(s.value),
                 _pad: 0,
             })
             .collect();
@@ -549,25 +865,30 @@ impl Plan<'_> {
 
         let completion_reg: i32 = match self.completion {
             Completion::Number(n) => {
-                if self.scalars.iter().any(|s| s.entry == n) {
+                let n = m(n);
+                let copied = self
+                    .scalars
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| s.entry == n && scalar_eff[i] != s.entry);
+                if copied {
                     if next_reg >= REGISTERS {
                         return None;
                     }
-                    let comp = next_reg as u8;
+                    let comp = next_reg as Reg;
                     code.push(BcInst::new(OP_MOVE, comp, n, 0, 0));
                     comp as i32
                 } else {
-                    // The epilogue only rewrites scalar entry registers, so a
-                    // fresh expression register still holds the last value.
                     n as i32
                 }
             }
             Completion::Empty | Completion::Undefined => -1,
         };
 
-        for scalar in &self.scalars {
-            if scalar.entry != scalar.current {
-                code.push(BcInst::new(OP_MOVE, scalar.entry, scalar.current, 0, 0));
+        for (i, s) in self.scalars.iter().enumerate() {
+            let cur = m(scalar_eff[i]);
+            if s.entry != cur {
+                code.push(BcInst::new(OP_MOVE, s.entry, cur, 0, 0));
             }
         }
         for closure in &self.closures {
@@ -581,9 +902,25 @@ impl Plan<'_> {
                 ));
             }
         }
-        code.push(BcInst::new(OP_BACKEDGE, 0, 0, 0, 0));
+        if let Some(f) = &loop_fuse {
+            let opc = if f.lt { OP_LOOP_END_LT } else { OP_LOOP_END_LE };
+            code.push(BcInst::new(
+                opc,
+                f.entry,
+                m(f.step),
+                m(f.limit),
+                i32::try_from(body_start).ok()?,
+            ));
+        } else {
+            code.push(BcInst::new(OP_BACKEDGE, 0, 0, 0, 0));
+        }
 
-        Some(Lowered { code, stores, completion_reg, reduction: reduction::Reduction::detect(self) })
+        Some(Lowered {
+            code,
+            stores,
+            completion_reg,
+            reduction: reduction::Reduction::detect(self),
+        })
     }
 
     fn try_run_bytecode(
