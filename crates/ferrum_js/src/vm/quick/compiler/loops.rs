@@ -102,6 +102,12 @@ impl<'a> Builder<'a> {
         if test.is_some_and(|e| arithmetic(e, depth)) && arithmetic_body(body, depth) {
             return Err(Reject::Loop);
         }
+        // A closure table loop nested inside the body is handled by the
+        // numeric VM as one nested plan; leave the whole function to the AST
+        // interpreter so the outer loop can warm into that plan.
+        if has_nested_index_call_for(body, depth) {
+            return Err(Reject::Loop);
+        }
         // Each visit to a block reuses its slots. A captured lexical
         // binding needs a separate environment per iteration instead.
         if for_parts_may_capture(test, step, body)
@@ -208,6 +214,100 @@ fn arithmetic_body(s: &JsStmt, depth: usize) -> bool {
             .iter()
             .all(|(_, value)| value.as_ref().is_none_or(|e| arithmetic(e, depth + 1))),
         JsStmt::Expr(e) => arithmetic(e, depth + 1),
+        _ => false,
+    }
+}
+
+fn has_nested_index_call_for(s: &JsStmt, depth: usize) -> bool {
+    if depth >= MAX_DEPTH {
+        return false;
+    }
+    match s {
+        JsStmt::Block(list) => list.iter().any(|s| has_nested_index_call_for(s, depth + 1)),
+        JsStmt::If(i) => {
+            has_nested_index_call_for(&i.then_branch, depth + 1)
+                || i.else_branch
+                    .as_ref()
+                    .is_some_and(|e| has_nested_index_call_for(e, depth + 1))
+        }
+        JsStmt::For(f) => {
+            contains_index_call_stmt(&f.body, depth + 1)
+                || has_nested_index_call_for(&f.body, depth + 1)
+        }
+        JsStmt::Try(t) => {
+            t.try_block.iter().any(|s| has_nested_index_call_for(s, depth + 1))
+                || t.catch_block
+                    .as_ref()
+                    .is_some_and(|l| l.iter().any(|s| has_nested_index_call_for(s, depth + 1)))
+                || t.finally_block
+                    .as_ref()
+                    .is_some_and(|l| l.iter().any(|s| has_nested_index_call_for(s, depth + 1)))
+        }
+        _ => false,
+    }
+}
+
+fn contains_index_call_stmt(s: &JsStmt, depth: usize) -> bool {
+    if depth >= MAX_DEPTH {
+        return false;
+    }
+    match s {
+        JsStmt::Block(list) => list.iter().any(|s| contains_index_call_stmt(s, depth + 1)),
+        JsStmt::Expr(e) | JsStmt::Throw(e) | JsStmt::Return(Some(e)) => contains_index_call_expr(e, depth + 1),
+        JsStmt::If(i) => {
+            contains_index_call_expr(&i.cond, depth + 1)
+                || contains_index_call_stmt(&i.then_branch, depth + 1)
+                || i.else_branch
+                    .as_ref()
+                    .is_some_and(|e| contains_index_call_stmt(e, depth + 1))
+        }
+        JsStmt::VarDecl { decls, .. } => decls.iter().any(|(_, v)| {
+            v.as_ref().is_some_and(|e| contains_index_call_expr(e, depth + 1))
+        }),
+        JsStmt::For(f) => {
+            f.init.as_ref().is_some_and(|s| contains_index_call_stmt(s, depth + 1))
+                || f.cond.as_ref().is_some_and(|e| contains_index_call_expr(e, depth + 1))
+                || f.step.as_ref().is_some_and(|e| contains_index_call_expr(e, depth + 1))
+                || contains_index_call_stmt(&f.body, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn contains_index_call_expr(e: &JsExpr, depth: usize) -> bool {
+    if depth >= MAX_DEPTH {
+        return false;
+    }
+    match e {
+        JsExpr::Call(c) => {
+            matches!(c.callee, JsExpr::Index { .. })
+                || contains_index_call_expr(&c.callee, depth + 1)
+                || c.args.iter().any(|a| match a {
+                    ArrayElem::Single(e) | ArrayElem::Spread(e) => contains_index_call_expr(e, depth + 1),
+                    ArrayElem::Hole => false,
+                })
+        }
+        JsExpr::Binary(_, l, r) => {
+            contains_index_call_expr(l, depth + 1) || contains_index_call_expr(r, depth + 1)
+        }
+        JsExpr::Unary(_, v) | JsExpr::Update { target: v, .. } => {
+            contains_index_call_expr(v, depth + 1)
+        }
+        JsExpr::Assign { target, value, .. } => {
+            contains_index_call_expr(target, depth + 1)
+                || contains_index_call_expr(value, depth + 1)
+        }
+        JsExpr::Member(m) => contains_index_call_expr(&m.object, depth + 1),
+        JsExpr::Index { object, index, .. } => {
+            contains_index_call_expr(object, depth + 1)
+                || contains_index_call_expr(index, depth + 1)
+        }
+        JsExpr::Ternary(c, a, b) => {
+            contains_index_call_expr(c, depth + 1)
+                || contains_index_call_expr(a, depth + 1)
+                || contains_index_call_expr(b, depth + 1)
+        }
+        JsExpr::Sequence(items) => items.iter().any(|e| contains_index_call_expr(e, depth + 1)),
         _ => false,
     }
 }

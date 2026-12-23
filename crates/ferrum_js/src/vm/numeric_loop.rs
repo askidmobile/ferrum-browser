@@ -33,7 +33,7 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Op {
     Arithmetic(JsBinOp, Reg, Reg, Reg),
     Unary(JsUnaryOp, Reg, Reg),
@@ -45,6 +45,46 @@ enum Op {
     SideExit(Reg),
     Jump(usize),
     JumpIfFalse(Reg, usize),
+    /// Commit every pending store right now (used by nested loops whose
+    /// outer writes must be visible to the inner loop).
+    CommitStores,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::vm::numeric_loop) enum FieldKind {
+    Number,
+    Bool,
+}
+
+/// Flat snapshot of one own data property across a deduplicated object
+/// table. The trailing `values` slot is a scratch dump slot so mid-plan
+/// commits can safely ignore store entries that are not active yet.
+pub(in crate::vm::numeric_loop) struct FieldTable {
+    pub(in crate::vm::numeric_loop) prop: String,
+    /// `Some(object)` where the property is present as an own data field.
+    pub(in crate::vm::numeric_loop) objects: Vec<Option<ObjId>>,
+    /// `objects.len()` readable values followed by one dump slot.
+    pub(in crate::vm::numeric_loop) values: Vec<f64>,
+    pub(in crate::vm::numeric_loop) kinds: Vec<FieldKind>,
+    pub(in crate::vm::numeric_loop) written: bool,
+}
+
+impl FieldTable {
+    pub(in crate::vm::numeric_loop) fn new(prop: String) -> Self {
+        Self {
+            prop,
+            objects: Vec::new(),
+            values: vec![0.0],
+            kinds: Vec::new(),
+            written: false,
+        }
+    }
+    pub(in crate::vm::numeric_loop) fn push(&mut self, value: f64, kind: FieldKind, object: Option<ObjId>) {
+        let at = self.objects.len();
+        self.values.insert(at, value);
+        self.objects.push(object);
+        self.kinds.push(kind);
+    }
 }
 struct Scalar<'a> {
     name: &'a str,
@@ -57,6 +97,7 @@ struct Scalar<'a> {
 enum Elements {
     Dense(ObjId),
     Properties(Vec<f64>),
+    FieldTable(FieldTable),
     Ascii(JsString),
     Utf16(Box<[u16]>),
     Typed(TypedKind, Storage, usize, usize),
@@ -164,6 +205,9 @@ struct Plan<'a> {
     append: Option<Append<'a>>,
     method_guards: Vec<MethodGuard>,
     closures: Vec<VirtualClosure<'a>>,
+    /// DR-1 closure-table metadata captured from compilation (used by the
+    /// template cache; runtime execution reads only `arrays`/`stores`).
+    table: Option<compiler::TableMeta>,
     // All references into the live heap and environment stay in this plan.
     template: Option<&'a Template>,
     inputs: Option<compiler::Inputs<'a>>,
@@ -196,7 +240,7 @@ fn op_reads(op: Op, reg: Reg) -> bool {
         }
         Op::CheckIndex(_, i) => i == reg,
         Op::Test(v) | Op::SideExit(v) | Op::JumpIfFalse(v, _) => v == reg,
-        Op::Jump(_) => false,
+        Op::Jump(_) | Op::CommitStores => false,
     }
 }
 
@@ -207,9 +251,12 @@ fn op_writes(op: Op, reg: Reg) -> bool {
         | Op::Copy(_, d)
         | Op::Read(_, _, d)
         | Op::Forward(_, _, d, _) => d == reg,
-        Op::CheckIndex(_, _) | Op::Test(_) | Op::SideExit(_) | Op::Jump(_) | Op::JumpIfFalse(_, _) => {
-            false
-        }
+        Op::CheckIndex(_, _)
+        | Op::Test(_)
+        | Op::SideExit(_)
+        | Op::Jump(_)
+        | Op::JumpIfFalse(_, _)
+        | Op::CommitStores => false,
     }
 }
 
@@ -225,7 +272,25 @@ fn op_may_deopt(op: Op) -> bool {
             JsBinOp::BitAnd | JsBinOp::BitOr | JsBinOp::BitXor | JsBinOp::Shl | JsBinOp::Shr | JsBinOp::UShr
         ),
         Op::Unary(JsUnaryOp::BitNot, ..) => true,
+        // A commit never fails; when it follows a write it is a safe point.
         _ => false,
+    }
+}
+
+fn commit_plan_stores(
+    rt: &mut JsRuntime,
+    bufs: &mut [BorrowedBuf<'_>],
+    arrays: &mut [Sequence],
+    stores: &[Store],
+    regs: &[f64],
+) {
+    for s in stores {
+        arrays[s.sequence].save(
+            rt,
+            bufs,
+            regs[s.index as usize] as usize,
+            regs[s.value as usize],
+        );
     }
 }
 
@@ -287,6 +352,7 @@ impl Sequence {
         let i = self.index(n)?;
         match &self.elements {
             Elements::Properties(data) => Some(data[i]),
+            Elements::FieldTable(table) => Some(table.values[i]),
             Elements::Ascii(text) => Some(f64::from(text.as_bytes()[i])),
             Elements::Utf16(units) => Some(f64::from(units[i])),
             Elements::Dense(id) => {
@@ -305,9 +371,10 @@ impl Sequence {
         }
     }
     #[inline]
-    fn save(&self, rt: &mut JsRuntime, bufs: &mut [BorrowedBuf<'_>], i: usize, n: f64) {
-        match &self.elements {
+    fn save(&mut self, rt: &mut JsRuntime, bufs: &mut [BorrowedBuf<'_>], i: usize, n: f64) {
+        match &mut self.elements {
             Elements::Dense(id) => {
+                let id = *id;
                 let obj = &mut rt.heap[id.0];
                 let (old_len, new_len) = {
                     let ObjectKind::Array(a) = &mut obj.kind else {
@@ -341,7 +408,17 @@ impl Sequence {
                 }
             }
             Elements::Typed(kind, _, offset, slot) => {
-                kind.write_elem(bufs[*slot].as_mut_slice(), *offset, i, n)
+                let kind = *kind;
+                let offset = *offset;
+                let slot = *slot;
+                kind.write_elem(bufs[slot].as_mut_slice(), offset, i, n)
+            }
+            Elements::FieldTable(table) => {
+                if let Some(slot) = table.values.get_mut(i) {
+                    *slot = n;
+                } else {
+                    table.values[table.objects.len()] = n;
+                }
             }
             Elements::Properties(_) | Elements::Ascii(_) | Elements::Utf16(_) => unreachable!(),
         }
@@ -403,7 +480,7 @@ impl Plan<'_> {
                 }
                 Some(kind.read_elem(&value, 0, 0))
             }
-            Elements::Properties(_) | Elements::Ascii(_) | Elements::Utf16(_) => None,
+            Elements::Properties(_) | Elements::FieldTable(_) | Elements::Ascii(_) | Elements::Utf16(_) => None,
         }
     }
     // None -> deoptimize. Some(false) -> the test finished the loop.
@@ -418,12 +495,13 @@ impl Plan<'_> {
         while pc < self.code.len() {
             let op = self.code[pc];
             pc += 1;
-            let r = &mut self.regs;
             match op {
                 Op::Arithmetic(op, l, b, d) => {
+                    let r = &mut self.regs;
                     r[d as usize] = eval(op, r[l as usize], r[b as usize])
                 }
                 Op::Unary(op, a, d) => {
+                    let r = &mut self.regs;
                     let a = r[a as usize];
                     r[d as usize] = match op {
                         JsUnaryOp::Minus => -a,
@@ -432,16 +510,17 @@ impl Plan<'_> {
                         _ => unreachable!(),
                     }
                 }
-                Op::Copy(a, d) => r[d as usize] = r[a as usize],
+                Op::Copy(a, d) => self.regs[d as usize] = self.regs[a as usize],
                 Op::Read(array, i, d) => {
-                    r[d as usize] = self.arrays[array].load(rt, bufs, r[i as usize])?
+                    let v = self.arrays[array].load(rt, bufs, self.regs[i as usize])?;
+                    self.regs[d as usize] = v;
                 }
                 Op::Forward(array, i, d, mask) => {
-                    let index = r[i as usize];
+                    let index = self.regs[i as usize];
                     self.regs[d as usize] = self.forwarded(rt, bufs, array, index, mask)?;
                 }
                 Op::CheckIndex(array, i) => {
-                    let n = r[i as usize];
+                    let n = self.regs[i as usize];
                     if self.arrays[array].growable {
                         if !(n >= 0. && n.is_finite() && n.fract() == 0. && n <= 1_000_000.) {
                             return None;
@@ -451,21 +530,28 @@ impl Plan<'_> {
                     }
                 }
                 Op::Test(v) => {
-                    if !truth(r[v as usize]) {
+                    if !truth(self.regs[v as usize]) {
                         return Some(false);
                     }
                 }
                 Op::SideExit(v) => {
-                    if truth(r[v as usize]) {
+                    if truth(self.regs[v as usize]) {
                         return None;
                     }
                 }
                 Op::Jump(target) => pc = target,
                 Op::JumpIfFalse(v, target) => {
-                    if !truth(r[v as usize]) {
+                    if !truth(self.regs[v as usize]) {
                         pc = target;
                     }
                 }
+                Op::CommitStores => commit_plan_stores(
+                    rt,
+                    bufs,
+                    &mut self.arrays,
+                    &self.stores,
+                    &self.regs[..],
+                ),
             }
         }
         let r = &mut self.regs;
@@ -481,14 +567,7 @@ impl Plan<'_> {
             }
             output.suffix.push(integer_bits(r[output.unit as usize]) as u16);
         }
-        for s in self.stores.iter() {
-            self.arrays[s.sequence].save(
-                rt,
-                bufs,
-                r[s.index as usize] as usize,
-                r[s.value as usize],
-            );
-        }
+        commit_plan_stores(rt, bufs, &mut self.arrays, &self.stores, &r[..]);
         match self.completion {
             Completion::Empty => {}
             Completion::Undefined => *last = JsVal::Undefined,
@@ -818,6 +897,7 @@ impl Plan<'_> {
                 Op::Read(arr, idx, d) => {
                     code.push(BcInst::new(OP_LOAD_SEQ, m(d), arr as u8, m(idx), 0))
                 }
+                Op::CommitStores => code.push(BcInst::new(OP_COMMIT_STORES, 0, 0, 0, 0)),
                 Op::Forward(arr, idx, d, mask) => {
                     if !matches!(self.arrays[arr].elements, Elements::Dense(_)) {
                         return None;
@@ -945,7 +1025,7 @@ impl Plan<'_> {
         }
         for (idx, arr) in self.arrays.iter().enumerate() {
             match &arr.elements {
-                Elements::Properties(_) => seq_kinds.push(SEQ_F64),
+                Elements::Properties(_) | Elements::FieldTable(_) => seq_kinds.push(SEQ_F64),
                 Elements::Ascii(_) | Elements::Utf16(_) if array_written[idx] => return None,
                 Elements::Ascii(_) => seq_kinds.push(SEQ_U8),
                 Elements::Utf16(_) => seq_kinds.push(SEQ_U16),
@@ -1013,6 +1093,7 @@ impl Plan<'_> {
             let kind = seq_kinds[idx];
             let (ptr, defined) = match &arr.elements {
                 Elements::Properties(data) => (data.as_ptr() as *mut u8, 0usize),
+                Elements::FieldTable(table) => (table.values.as_ptr() as *mut u8, 0usize),
                 // Read-only. The plan retains every string until all chunks
                 // have completed, and only Op::Read can refer to these slots.
                 Elements::Ascii(text) => (text.as_ptr().cast_mut(), 0usize),
@@ -1211,6 +1292,26 @@ impl Plan<'_> {
                     .value = JsVal::Number(n);
             }
         }
+        for array in &self.arrays {
+            let Elements::FieldTable(table) = &array.elements else {
+                continue;
+            };
+            if !table.written {
+                continue;
+            }
+            let mut at = 0usize;
+            while at < table.objects.len() {
+                let Some(oid) = table.objects[at] else {
+                    at += 1;
+                    continue;
+                };
+                let value = JsVal::Number(table.values[at]);
+                if let Some(slot) = rt.heap[oid.0].props.get_mut(table.prop.as_str()) {
+                    slot.value = value;
+                }
+                at += 1;
+            }
+        }
         for closure in &self.closures {
             if closure.lexical {
                 continue;
@@ -1372,6 +1473,7 @@ mod tests {
     use super::*;
     mod reuse;
     mod closures;
+    mod dependent;
     use ferrum_html::parse_html;
     use ferrum_net::{HttpClient, Url};
 
