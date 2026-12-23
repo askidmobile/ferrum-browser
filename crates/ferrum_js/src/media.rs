@@ -1380,26 +1380,22 @@ fn present(rt: &mut JsRuntime, id: NodeId, now: f64) -> bool {
         let dims_changed = existed
             && (surface.width != pic.map_or(0, |p| p.width)
                 || surface.height != pic.map_or(0, |p| p.height));
+        // Any first frame or resolution change advances the generation —
+        // including the GPU-overlay branch, which skips the RGBA paths.
+        if !existed || dims_changed {
+            rt.doc.media_generation = rt.doc.media_generation.wrapping_add(1);
+        }
         let rgba = if next_gpu_overlay {
             None
         } else if has_rgba {
-            if !existed || dims_changed {
-                rt.doc.media_generation = rt.doc.media_generation.wrapping_add(1);
-            }
             pic.map(|p| p.rgba.clone())
         } else if let Some(p) = pic {
             if e.cached_rgba_serial != p.serial {
                 e.cached_rgba = p.to_rgba();
                 e.cached_rgba_serial = p.serial;
             }
-            if !existed || dims_changed {
-                rt.doc.media_generation = rt.doc.media_generation.wrapping_add(1);
-            }
             e.cached_rgba.clone()
         } else {
-            if !existed || dims_changed {
-                rt.doc.media_generation = rt.doc.media_generation.wrapping_add(1);
-            }
             None
         };
         *surface = MediaSurface {

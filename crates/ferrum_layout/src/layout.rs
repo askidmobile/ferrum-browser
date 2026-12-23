@@ -6566,9 +6566,13 @@ fn layout_block_and_inline_children(
     }
 }
 
-/// Records the DOM ids of a dropped subtree for side-table pruning.
+/// Records the DOM ids and cached TEXT-node ids of a dropped subtree for
+/// side-table pruning: `TextLayoutCache` entries are keyed by text-node id.
 fn collect_prune_ids(box_node: &LayoutNode, id: NodeId, out: &mut Vec<NodeId>) {
     out.push(id);
+    for r in &box_node.text_runs {
+        out.push(r.text_node);
+    }
     for c in &box_node.children {
         if let Some(cid) = c.dom_node {
             collect_prune_ids(c, cid, out);
@@ -6579,6 +6583,9 @@ fn collect_prune_ids(box_node: &LayoutNode, id: NodeId, out: &mut Vec<NodeId>) {
 }
 
 fn collect_anon_prune_ids(box_node: &LayoutNode, out: &mut Vec<NodeId>) {
+    for r in &box_node.text_runs {
+        out.push(r.text_node);
+    }
     for c in &box_node.children {
         if let Some(cid) = c.dom_node {
             collect_prune_ids(c, cid, out);

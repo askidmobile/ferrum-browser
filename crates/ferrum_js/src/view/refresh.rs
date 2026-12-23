@@ -1026,6 +1026,10 @@ impl JsRuntime {
                         Some(&mut self.view.text_layout),
                         plan,
                     );
+                    // Dropped subtrees' text-cache entries must go.
+                    self.view
+                        .text_layout
+                        .remove_entries(&tree.pruned_dom_ids);
                     true
                 }
                 Err(_) => false,

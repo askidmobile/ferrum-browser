@@ -1229,6 +1229,9 @@ fn try_incremental_layout(
             Some(&mut js.view.text_layout),
             plan,
         );
+        // Dropped subtrees' text-cache entries must go: cache keys are
+        // text-node ids, and dead entries accumulate toward the limits.
+        js.view.text_layout.remove_entries(&tree.pruned_dom_ids);
         true
     };
     if updated {
