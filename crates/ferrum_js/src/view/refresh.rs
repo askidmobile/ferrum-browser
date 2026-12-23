@@ -994,23 +994,40 @@ impl JsRuntime {
         // before the answer is served, guided by DOM subtree stamps.
         let mut incremental: Option<Rc<LayoutTree>> = None;
         if let Some(mut rc) = self.view.layout.take() {
-            let updated = {
-                let tree = Rc::make_mut(&mut rc);
-                ferrum_layout::update_layout_tree(
-                    tree,
-                    LayoutContext {
-                        doc: &self.doc,
-                        styles: &styles,
-                        fonts: &mut self.fonts,
-                        images: &self.images,
-                        viewport_w: vp.width,
-                        viewport_h: vp.height,
-                    },
-                    Some(&mut self.view.text_layout),
-                    &fp,
-                    Some(self.view.layout_styles.as_ref()),
-                )
-                .is_ok()
+            // Plan while the tree is still shared: an ineligible pass must
+            // not pay for the `Rc::make_mut` deep clone.
+            let plan = ferrum_layout::plan_update(
+                &rc,
+                &LayoutContext {
+                    doc: &self.doc,
+                    styles: &styles,
+                    fonts: &mut self.fonts,
+                    images: &self.images,
+                    viewport_w: vp.width,
+                    viewport_h: vp.height,
+                },
+                &fp,
+                Some(self.view.layout_styles.as_ref()),
+            );
+            let updated = match plan {
+                Ok(plan) => {
+                    let tree = Rc::make_mut(&mut rc);
+                    ferrum_layout::apply_update(
+                        tree,
+                        LayoutContext {
+                            doc: &self.doc,
+                            styles: &styles,
+                            fonts: &mut self.fonts,
+                            images: &self.images,
+                            viewport_w: vp.width,
+                            viewport_h: vp.height,
+                        },
+                        Some(&mut self.view.text_layout),
+                        plan,
+                    );
+                    true
+                }
+                Err(_) => false,
             };
             if updated {
                 if let Some(t) = Rc::get_mut(&mut rc) {

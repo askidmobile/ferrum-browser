@@ -432,13 +432,24 @@ pub fn compute_fingerprint(
 /// subtree stamps cover are the only permitted difference. On success the
 /// caller records `fresh` on the tree; on `Err` it falls back to
 /// [`build_layout_tree`] and records `fresh` on that tree instead.
-pub fn update_layout_tree(
-    tree: &mut LayoutTree,
-    ctx: LayoutContext<'_>,
-    text_cache: Option<&mut TextLayoutCache>,
+/// Eligibility and per-pass inputs of an incremental update, computed
+/// without touching the tree. Callers can run this while the retained
+/// tree is still shared (`Rc`) and only pay for `Rc::make_mut` once the
+/// update is known to proceed.
+pub struct UpdatePlan {
+    style_dirty_roots: HashSet<NodeId>,
+    style_dirty_all: bool,
+}
+
+/// Cheap eligibility check for an incremental update. Returns `Err` when
+/// the pass inputs differ from the stored fingerprint or the document is
+/// in a state this crate refuses to update incrementally.
+pub fn plan_update(
+    tree: &LayoutTree,
+    ctx: &LayoutContext<'_>,
     fresh: &LayoutFingerprint,
     prev_styles: Option<&HashMap<NodeId, ComputedStyle>>,
-) -> Result<(), &'static str> {
+) -> Result<UpdatePlan, &'static str> {
     let Some(prev_fingerprint) = tree.fingerprint.clone() else {
         return Err("no fingerprint recorded on the previous pass");
     };
@@ -476,13 +487,26 @@ pub fn update_layout_tree(
     let style_dirty_roots = prev_styles.map_or(HashSet::new(), |prev| {
         style_changed_subtree_roots(prev, ctx.styles, ctx.doc)
     });
+    Ok(UpdatePlan {
+        style_dirty_roots,
+        style_dirty_all,
+    })
+}
+
+/// Applies a previously planned incremental update to the tree in place.
+pub fn apply_update(
+    tree: &mut LayoutTree,
+    ctx: LayoutContext<'_>,
+    text_cache: Option<&mut TextLayoutCache>,
+    plan: UpdatePlan,
+) {
     match text_cache {
         Some(cache) => {
             let updated = cache.build_raw_with_roots(
                 ctx,
                 Some(&mut *tree),
-                style_dirty_roots,
-                style_dirty_all,
+                plan.style_dirty_roots,
+                plan.style_dirty_all,
             );
             // Unchanged subtrees skipped their inline batches; keep every
             // cached entry so a later relayout of those subtrees stays cheap.
@@ -490,12 +514,28 @@ pub fn update_layout_tree(
             *tree = updated;
         }
         None => {
-            let updated =
-                build_with_cache(ctx, None, Some(&mut *tree), style_dirty_roots, style_dirty_all);
+            let updated = build_with_cache(
+                ctx,
+                None,
+                Some(&mut *tree),
+                plan.style_dirty_roots,
+                plan.style_dirty_all,
+            );
             *tree = updated;
         }
     }
     tree.invalidate_placements();
+}
+
+pub fn update_layout_tree(
+    tree: &mut LayoutTree,
+    ctx: LayoutContext<'_>,
+    text_cache: Option<&mut TextLayoutCache>,
+    fresh: &LayoutFingerprint,
+    prev_styles: Option<&HashMap<NodeId, ComputedStyle>>,
+) -> Result<(), &'static str> {
+    let plan = plan_update(tree, &ctx, fresh, prev_styles)?;
+    apply_update(tree, ctx, text_cache, plan);
     Ok(())
 }
 

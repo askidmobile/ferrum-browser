@@ -1193,9 +1193,30 @@ fn try_incremental_layout(
     // place instead of deep-cloning.
     js.view.layout = None;
     let fp = layout_fingerprint(js, styles, images, interaction, sheets, css_vp);
+    // Plan while the tree is still shared: an ineligible pass must not pay
+    // for the `Rc::make_mut` deep clone.
+    let plan = match ferrum_layout::plan_update(
+        &rc,
+        &LayoutContext {
+            doc: &js.doc,
+            styles,
+            fonts: &mut js.fonts,
+            images,
+            viewport_w: css_vp.width,
+            viewport_h: css_vp.height,
+        },
+        &fp,
+        Some(prev_styles.as_ref()),
+    ) {
+        Ok(p) => p,
+        Err(_) => {
+            *layout = Some(rc);
+            return None;
+        }
+    };
     let updated = {
         let tree = Rc::make_mut(&mut rc);
-        ferrum_layout::update_layout_tree(
+        ferrum_layout::apply_update(
             tree,
             LayoutContext {
                 doc: &js.doc,
@@ -1206,10 +1227,9 @@ fn try_incremental_layout(
                 viewport_h: css_vp.height,
             },
             Some(&mut js.view.text_layout),
-            &fp,
-            Some(prev_styles.as_ref()),
-        )
-        .is_ok()
+            plan,
+        );
+        true
     };
     if updated {
         if let Some(t) = Rc::get_mut(&mut rc) {

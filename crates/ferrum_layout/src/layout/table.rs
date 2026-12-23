@@ -801,6 +801,7 @@ fn layout_table_model(
         // would be treated as reuse-safe while a cell holds an absolutely
         // positioned descendant against an external containing block.
         tr.has_oof = tr.children.iter().any(|c| c.has_oof || is_out_of_flow(&c.style));
+        tr.has_list_item = tr.children.iter().any(|c| c.has_list_item);
         rows.push(tr);
     }
     // Solve each lower bound at its last row. Prefix sums avoid traversing
@@ -851,6 +852,7 @@ fn layout_table_model(
             let section = ln.children.last_mut().unwrap();
             section.dims.content.height = tr.dims.content.bottom() - section.dims.content.y;
             section.has_oof |= tr.has_oof;
+            section.has_list_item |= tr.has_list_item;
             section.children.push(tr);
         } else {
             ln.children.push(tr);
