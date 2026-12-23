@@ -79,6 +79,11 @@ def worker_env(assignments, coverage):
 
 def run_test262(name, assignments, args):
     tsv = args.out_dir / f"{name}.tsv"
+    # A fatal runner error (bad archive, bad spelling) can exit before the
+    # report is opened; a leftover file from an earlier run would then pass
+    # the comparison with stale outcomes.
+    if tsv.exists():
+        tsv.unlink()
     command = [
         sys.executable, "-B", "-X", "utf8", str(REPO / "tools" / "test262.py"),
         str(args.archive), "--worker", str(args.worker.resolve()),
@@ -96,6 +101,11 @@ def run_test262(name, assignments, args):
     done = subprocess.run(command, env=worker_env(assignments, args.coverage))
     if done.returncode not in (0, 1):
         raise SystemExit(f"test262.py failed in mode {name} with code {done.returncode}")
+    if not tsv.exists():
+        raise SystemExit(
+            f"test262.py in mode {name} produced no report (exit {done.returncode}); "
+            "a comparison would use stale outcomes"
+        )
     return read_tsv(tsv)
 
 

@@ -44,6 +44,7 @@ fn execute(source: &str, script: &str, compiled: bool) -> (String, usize) {
 
 #[test]
 fn try_catch_finally_and_computed_callees_match_the_interpreter() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (definition, call, expected) in [
         // A catch with a binding; the throw skips the rest of the body.
         (
@@ -183,6 +184,7 @@ fn try_catch_finally_and_computed_callees_match_the_interpreter() {
 
 #[test]
 fn compiled_results_effects_and_step_counts_match() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (definition, call, expected) in [
         (
             "function subject(a,b){var c=a+b,d=c>0?c:a;return c+d+b+a}",
@@ -255,6 +257,7 @@ fn compiled_results_effects_and_step_counts_match() {
 
 #[test]
 fn unsupported_scopes_and_syntax_remain_interpreted() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for source in [
         "function subject(a=2){return a}",
         "function subject(a){return eval('a')}",
@@ -303,6 +306,7 @@ fn compiler_publishes_code_only_for_hot_functions() {
 
 #[test]
 fn per_call_temporaries_survive_reentry_but_not_gc() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = runtime();
     rt.eval_script(
         r#"
@@ -340,6 +344,7 @@ fn per_call_temporaries_survive_reentry_but_not_gc() {
 
 #[test]
 fn compiled_function_stops_at_the_same_budget_as_the_interpreter() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = runtime();
     rt.eval_script("function subject(a,b){var x=a+b;return x>1?x+b+a:0}")
         .unwrap();
@@ -366,6 +371,7 @@ fn compiled_function_stops_at_the_same_budget_as_the_interpreter() {
 
 #[test]
 fn large_free_list_reuses_recent_bindings_with_a_bounded_capacity() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = runtime();
     rt.call_depth = 1;
     let ids = (0..RETAINED_ENV_SLOTS + 20)
@@ -392,6 +398,7 @@ fn large_free_list_reuses_recent_bindings_with_a_bounded_capacity() {
 
 #[test]
 fn block_control_tdz_and_assignment_effects_match() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (decl, script, expected) in [
         (
             "function subject(a,b){ if(a){const b = 8; if(a===1)return b; else return a+b} return b }",
@@ -517,6 +524,7 @@ fn block_control_tdz_and_assignment_effects_match() {
 
 #[test]
 fn strict_tail_calls_preserve_receiver_and_constant_native_depth() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = runtime();
     rt.eval_script(
         r#"
@@ -565,6 +573,7 @@ fn syntax_rejections_are_distinct_from_temporary_failures() {
 
 #[test]
 fn profile_resets_and_separates_native_and_compiled_calls() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = runtime();
     rt.eval_script("function subject(a){let b=Math.abs(a);return b>0?b:0}")
         .unwrap();
@@ -619,6 +628,7 @@ fn expensive_nontrivial_calls_move_the_next_attempt_forward() {
 
 #[test]
 fn compiled_branches_match_at_every_interruptible_step() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for body in [
         "let n=a; if(a>2 && (n+=2)) { const x=n; return x>4 ? -x : 0; }",
         "let v; { const a=2;v=a; } v ||= 1; v++; return v + (a && v);",
@@ -654,6 +664,7 @@ fn compiled_branches_match_at_every_interruptible_step() {
 
 #[test]
 fn super_and_special_bindings_fall_back_before_any_effect() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for source in [
         "const o={m(){return super.value}}; var subject=o.m",
         "function subject(){return arguments[0]}",
@@ -669,6 +680,7 @@ fn super_and_special_bindings_fall_back_before_any_effect() {
 
 #[test]
 fn fused_binary_operands_preserve_order_tdz_and_budget() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (definition, script, result) in [
         (
             "function subject(x,y){return (x ? 4 : 3) + y + 1}",
