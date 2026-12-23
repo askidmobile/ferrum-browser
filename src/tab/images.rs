@@ -890,11 +890,13 @@ impl Tab {
                 self.images_layout_revision.wrapping_add(1);
             if let Some(js) = &mut self.js {
                 // Sync before load handlers (or any geometry read) can run.
-                // The script side may be ahead (selection bumped its own
-                // counter): converge with max, never erase.
-                self.images_layout_revision = self
+                // Merge both counters first (the script side may be ahead),
+                // then advance past both: a decode after a selection-forced
+                // layout must move the fingerprint off the published value.
+                let merged = self
                     .images_layout_revision
                     .max(js.view.images_layout_revision);
+                self.images_layout_revision = merged.wrapping_add(1);
                 js.view.images_layout_revision = self.images_layout_revision;
             }
             if let Some(old) = self.images.insert(raw_src.clone(), image.clone()) {

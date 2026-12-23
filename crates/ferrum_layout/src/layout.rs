@@ -6397,6 +6397,14 @@ fn layout_block_and_inline_children(
                 // Flex/grid/table item arrangement appends to `children`;
                 // stale items and direct-text runs from the previous pass
                 // must go (new anonymous text items would duplicate them).
+                // Collect their cache ids first: the dropped children cannot
+                // report their own runs, and finish_retain keeps the rest.
+                for old in cbox.children.iter() {
+                    collect_anon_prune_ids(old, &mut ctx.prune_ids);
+                    for r in &old.text_runs {
+                        ctx.prune_ids.push(r.text_node);
+                    }
+                }
                 cbox.children.clear();
                 cbox.text_runs.clear();
                 cbox.last_baseline = None;
