@@ -7711,6 +7711,12 @@ impl Tab {
         let Some(js) = &mut self.js else {
             return;
         };
+        // Image selection (srcset/picture) bumps the script-side counter
+        // without passing through the tab: converge both counters so a
+        // selection increment survives this synchronization.
+        self.images_layout_revision = self
+            .images_layout_revision
+            .max(js.view.images_layout_revision);
         js.view.images_layout_revision = self.images_layout_revision;
 
         let style_t0 = std::time::Instant::now();
