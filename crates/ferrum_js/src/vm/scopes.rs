@@ -829,6 +829,7 @@ impl JsRuntime {
                 origin: Some(eval_origin),
                 pos: 0,
                 is_constructor: false,
+                positioned: true,
             });
             let result = self.exec_stmt_list(&stmts, env, this);
             self.active_calls.pop();

@@ -107,8 +107,20 @@ impl Trace {
     fn capture(&mut self, rt: &JsRuntime, now: f64) -> Option<()> {
         let mut parent = None;
         for call in &rt.active_calls {
-            let Some(origin) = &call.origin else { continue };
-            let mut root = origin.as_ref();
+            let origin = match &call.origin {
+                Some(origin) => origin.as_ref(),
+                None => {
+                    let Some(id) = call.fn_obj else { continue };
+                    let ObjectKind::Function(JsFunction::User { ast, .. }) =
+                        &rt.heap[id.0].kind
+                    else {
+                        continue;
+                    };
+                    let Some(source) = &ast.source else { continue };
+                    &source.origin
+                }
+            };
+            let mut root = origin;
             while let Some(outer) = &root.url_parent {
                 root = outer;
             }
