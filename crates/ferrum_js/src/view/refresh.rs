@@ -1022,6 +1022,7 @@ impl JsRuntime {
             }
         }
         if let Some(tree) = incremental {
+            self.view.layout_styles = Rc::clone(&styles);
             self.view.capture(
                 &self.doc,
                 &mut self.node_bounds,
@@ -1029,7 +1030,6 @@ impl JsRuntime {
                 styles,
                 &mut self.fonts,
             );
-            self.view.layout_styles = Rc::clone(&styles);
             self.realms.invalidate_all_layouts();
             self.view.layout = Some(tree);
             self.view.prepared = true;
@@ -1047,6 +1047,7 @@ impl JsRuntime {
         {
             t.fingerprint = Some(fp);
         }
+        self.view.layout_styles = Rc::clone(&styles);
         self.view.capture(
             &self.doc,
             &mut self.node_bounds,
@@ -1054,7 +1055,6 @@ impl JsRuntime {
             styles,
             &mut self.fonts,
         );
-        self.view.layout_styles = Rc::clone(&styles);
         self.realms.invalidate_all_layouts();
         self.view.layout = Some(tree);
         self.view.prepared = true;
