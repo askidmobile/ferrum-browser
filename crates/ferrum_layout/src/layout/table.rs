@@ -799,6 +799,7 @@ fn layout_table_model(
                         .children
                         .iter()
                         .any(|c| c.has_oof || is_out_of_flow(&c.style));
+                    node.has_list_item = node.children.iter().any(|c| c.has_list_item);
                     node.dom_node = None;
                     node
                 }
