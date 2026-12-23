@@ -830,7 +830,9 @@ impl JsRuntime {
                 pos: 0,
                 is_constructor: false,
             });
+            let previous_live = std::mem::replace(&mut self.completion_live, true);
             let result = self.exec_stmt_list(&stmts, env, this);
+            self.completion_live = previous_live;
             self.active_calls.pop();
             self.call_depth -= 1;
             Ok(match result? {

@@ -163,6 +163,11 @@ pub struct LoopHot {
     runtime_id: AtomicU16,
     pub(crate) template: std::sync::OnceLock<Box<crate::vm::numeric_loop::Template>>,
     pub(crate) accelerated: std::sync::atomic::AtomicBool,
+    /// Hot-loop OSR tiering (prototype C): AST iterations seen, permanent
+    /// decline marker and the published compiled loop continuation.
+    pub(crate) osr_hits: std::sync::atomic::AtomicU32,
+    pub(crate) osr_declined: std::sync::atomic::AtomicBool,
+    pub(crate) osr_code: std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl LoopHot {
@@ -172,6 +177,9 @@ impl LoopHot {
             runtime_id: AtomicU16::new(0),
             template: std::sync::OnceLock::new(),
             accelerated: std::sync::atomic::AtomicBool::new(false),
+            osr_hits: std::sync::atomic::AtomicU32::new(0),
+            osr_declined: std::sync::atomic::AtomicBool::new(false),
+            osr_code: std::sync::OnceLock::new(),
         }
     }
 

@@ -14,6 +14,7 @@ mod compiler;
 use access::{Field, Outer, Returned};
 pub(super) mod pool;
 pub(super) mod profile;
+pub(crate) mod osr;
 use compiler::{compile, eligible};
 use profile::FallbackReason as Reject;
 
@@ -117,6 +118,11 @@ impl CacheCharge {
             | Op::LocalMember(..)
             | Op::Member(..) => std::mem::size_of::<Field>(),
             Op::Closure(plan) => plan.storage_bytes(),
+            Op::OsrOuter(..)
+            | Op::OsrCallee(..)
+            | Op::OsrResolve(..)
+            | Op::OsrWriteOuter(..)
+            | Op::OsrUpdate(..) => std::mem::size_of::<osr::OsrName>(),
             _ => 0,
         }
     }
@@ -508,6 +514,11 @@ enum Op {
     Logical(JsBinOp, usize),
     Object,
     Outer(Outer, u32),
+    OsrOuter(Arc<osr::OsrName>, u32),
+    OsrCallee(Arc<osr::OsrName>, u32),
+    OsrResolve(Arc<osr::OsrName>, bool, bool),
+    OsrWriteOuter(Arc<osr::OsrName>, bool),
+    OsrUpdate(Arc<osr::OsrName>, f64, bool, bool),
     Callee(Option<u8>, Outer, u32),
     Method(Box<Field>, u32),
     MethodDynamic(u32),
@@ -832,9 +843,28 @@ impl Program {
                     references.push(reference);
                     continue;
                 }
+                Op::OsrResolve(name, _strict, read) => {
+                    let reference = name.resolve(rt, closure)?;
+                    if *read {
+                        frame.push(name.read(rt, closure)?);
+                    }
+                    references.push(reference);
+                    continue;
+                }
                 Op::WriteOuter(name, strict) => {
                     let v = frame.last().unwrap().clone();
                     references.pop().unwrap().write(rt, name, v, *strict)?;
+                    continue;
+                }
+                Op::OsrWriteOuter(name, strict) => {
+                    let v = frame.last().unwrap().clone();
+                    references.pop().unwrap().write_fast(
+                        rt,
+                        name.name_str(),
+                        v,
+                        *strict,
+                        name.key(),
+                    )?;
                     continue;
                 }
                 Op::UpdateOuter(name, delta, prefix, strict) => {
@@ -842,6 +872,19 @@ impl Program {
                     let old = reference.read(rt, name, *strict)?;
                     let (old, new) = rt.increment(&old, *delta)?;
                     reference.write(rt, name, new.clone(), *strict)?;
+                    if *prefix { new } else { old }
+                }
+                Op::OsrUpdate(name, delta, prefix, strict) => {
+                    let reference = name.resolve(rt, closure)?;
+                    let old = name.read(rt, closure)?;
+                    let (old, new) = rt.increment(&old, *delta)?;
+                    reference.write_fast(
+                        rt,
+                        name.name_str(),
+                        new.clone(),
+                        *strict,
+                        name.key(),
+                    )?;
                     if *prefix { new } else { old }
                 }
                 Op::SaveIndex(strict) => {
@@ -903,6 +946,11 @@ impl Program {
                         }
                         None => name.load(rt, closure)?,
                     }
+                }
+                Op::OsrCallee(name, pos) => {
+                    rt.set_frame_pos(*pos);
+                    frame.push(JsVal::Undefined);
+                    name.read(rt, closure)?
                 }
                 Op::Method(site, pos) => {
                     let obj = frame.last().unwrap();
@@ -1005,6 +1053,10 @@ impl Program {
                         Op::Outer(name, pos) => {
                             rt.set_frame_pos(*pos);
                             name.load(rt, closure)?
+                        }
+                        Op::OsrOuter(name, pos) => {
+                            rt.set_frame_pos(*pos);
+                            name.read(rt, closure)?
                         }
                         Op::TypeOf(i) => {
                             Self::initialized(rt, *i, tdz)?;
@@ -1122,9 +1174,28 @@ impl Program {
                 references.push(reference);
                 Step::Continue
             }
+            Op::OsrResolve(name, _strict, read) => {
+                let reference = name.resolve(rt, closure)?;
+                if *read {
+                    frame.push(name.read(rt, closure)?);
+                }
+                references.push(reference);
+                Step::Continue
+            }
             Op::WriteOuter(name, strict) => {
                 let v = frame.last().unwrap().clone();
                 references.pop().unwrap().write(rt, name, v, *strict)?;
+                Step::Continue
+            }
+            Op::OsrWriteOuter(name, strict) => {
+                let v = frame.last().unwrap().clone();
+                references.pop().unwrap().write_fast(
+                    rt,
+                    name.name_str(),
+                    v,
+                    *strict,
+                    name.key(),
+                )?;
                 Step::Continue
             }
             Op::UpdateOuter(name, delta, prefix, strict) => {
@@ -1132,6 +1203,19 @@ impl Program {
                 let old = reference.read(rt, name, *strict)?;
                 let (old, new) = rt.increment(&old, *delta)?;
                 reference.write(rt, name, new.clone(), *strict)?;
+                Step::Value(if *prefix { new } else { old })
+            }
+            Op::OsrUpdate(name, delta, prefix, strict) => {
+                let reference = name.resolve(rt, closure)?;
+                let old = name.read(rt, closure)?;
+                let (old, new) = rt.increment(&old, *delta)?;
+                reference.write_fast(
+                    rt,
+                    name.name_str(),
+                    new.clone(),
+                    *strict,
+                    name.key(),
+                )?;
                 Step::Value(if *prefix { new } else { old })
             }
             Op::SaveIndex(strict) => {
@@ -1216,6 +1300,11 @@ impl Program {
                     }
                     None => name.load(rt, closure)?,
                 })
+            }
+            Op::OsrCallee(name, pos) => {
+                rt.set_frame_pos(*pos);
+                frame.push(JsVal::Undefined);
+                Step::Value(name.read(rt, closure)?)
             }
             Op::Method(site, pos) => {
                 let obj = frame.last().unwrap();
@@ -1318,6 +1407,10 @@ impl Program {
                     Op::Outer(name, pos) => {
                         rt.set_frame_pos(*pos);
                         Step::Value(name.load(rt, closure)?)
+                    }
+                    Op::OsrOuter(name, pos) => {
+                        rt.set_frame_pos(*pos);
+                        Step::Value(name.read(rt, closure)?)
                     }
                     Op::TypeOf(i) => {
                         Self::initialized(rt, *i, *tdz)?;

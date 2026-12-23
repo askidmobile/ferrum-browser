@@ -51,6 +51,9 @@ struct Builder<'a> {
     /// its boundary would have to run the handler, which the unit compiler
     /// does not model, so such functions decline.
     finally_depth: usize,
+    /// Synthetic OSR continuation: outer name sites carry a stable cache key
+    /// for the runtime identifier cache instead of a plain string.
+    osr_context: bool,
 }
 
 pub(super) fn eligible(ast: &FunctionAst) -> Build {
@@ -92,6 +95,7 @@ pub(super) fn compile(ast: &FunctionAst) -> Build<Program> {
         handlers: Vec::new(),
         handler_depth: 0,
         finally_depth: 0,
+        osr_context: ast.source.as_ref().is_some_and(|s| s.origin.text.is_empty()),
     };
     for param in &ast.params {
         let BindingPattern::Ident(name) = &param.pattern else {
@@ -414,6 +418,9 @@ impl<'a> Builder<'a> {
             JsExpr::Ident(name) if name == "arguments" => return Err(Reject::DynamicScope),
             JsExpr::Ident(name) => match self.local(name) {
                 Some(i) => Op::Load(i, name.pos),
+                None if self.osr_context => {
+                    Op::OsrOuter(Arc::new(osr::OsrName::new(name.as_str())), name.pos)
+                }
                 None => Op::Outer(Outer::new(name), name.pos),
             },
             JsExpr::This => Op::This,
@@ -459,7 +466,18 @@ impl<'a> Builder<'a> {
                             return Err(Reject::DynamicScope);
                         }
                         let key = JsString::from(name.as_str());
-                        self.push(Op::Callee(self.local(name), Outer::new(name), name.pos))?;
+                        match self.local(name) {
+                            Some(slot) => {
+                                self.push(Op::Callee(Some(slot), Outer::new(name), name.pos))?
+                            }
+                            None if self.osr_context => self.push(Op::OsrCallee(
+                                Arc::new(osr::OsrName::new(name.as_str())),
+                                name.pos,
+                            ))?,
+                            None => {
+                                self.push(Op::Callee(None, Outer::new(name), name.pos))?
+                            }
+                        }
                         key
                     }
                     JsExpr::Member(m) if !m.optional && !classes::special(&call.callee) => {
@@ -586,6 +604,12 @@ impl<'a> Builder<'a> {
                         self.push(Op::Mark(name.pos))?;
                         match self.local(name) {
                             Some(i) => Op::Update(i, *delta, *prefix),
+                            None if self.osr_context => Op::OsrUpdate(
+                                Arc::new(osr::OsrName::new(name.as_str())),
+                                *delta,
+                                *prefix,
+                                self.strict,
+                            ),
                             None => Op::UpdateOuter(
                                 JsString::from(name.as_str()),
                                 *delta,
@@ -815,16 +839,29 @@ impl<'a> Builder<'a> {
                 return Err(Reject::DynamicScope);
             }
             let key = JsString::from(name.as_str());
-            self.push(Op::Resolve(
-                key.clone(),
-                self.strict,
-                op != JsAssignOp::Assign,
-            ))?;
+            let site = self
+                .osr_context
+                .then(|| Arc::new(osr::OsrName::new(name.as_str())));
+            self.push(match &site {
+                Some(site) => Op::OsrResolve(
+                    site.clone(),
+                    self.strict,
+                    op != JsAssignOp::Assign,
+                ),
+                None => Op::Resolve(
+                    key.clone(),
+                    self.strict,
+                    op != JsAssignOp::Assign,
+                ),
+            })?;
             self.expr(value, depth)?;
             if op != JsAssignOp::Assign {
                 self.push(Op::Binary(op.arithmetic().ok_or(Reject::Binding)?))?;
             }
-            return self.push(Op::WriteOuter(key, self.strict));
+            return self.push(match site {
+                Some(site) => Op::OsrWriteOuter(site, self.strict),
+                None => Op::WriteOuter(key, self.strict),
+            });
         };
         if op == JsAssignOp::Assign {
             if matches!(

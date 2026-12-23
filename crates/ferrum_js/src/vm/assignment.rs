@@ -18,7 +18,57 @@ pub(crate) struct NameRef {
     key: Option<usize>,
 }
 
+impl JsRuntime {
+    /// Cached resolution for a stable OSR bytecode site: the key is the
+    /// address of the site stored in the compiled `Program`, so the existing
+    /// per-runtime identifier cache validates binding and property.
+    pub(crate) fn osr_name_ref(
+        &mut self,
+        env: EnvId,
+        name: &str,
+        key: usize,
+    ) -> Result<NameRef, JsVal> {
+        Ok(NameRef {
+            env,
+            target: self.resolve_ident_assign(env, name, Some(key))?,
+            key: Some(key),
+        })
+    }
+
+    pub(crate) fn osr_assign_cached(
+        &mut self,
+        env: EnvId,
+        name: &str,
+        value: JsVal,
+        strict: bool,
+        key: usize,
+    ) -> Result<(), JsVal> {
+        self.assign_resolved_cached(env, name, value, strict, Some(key))
+    }
+}
+
 impl NameRef {
+    /// Write through the resolved base. Ordinary global bindings take the
+    /// cached slot path; everything else keeps the generic write.
+    pub(crate) fn write_fast(
+        self,
+        rt: &mut JsRuntime,
+        name: &str,
+        value: JsVal,
+        strict: bool,
+        key: usize,
+    ) -> Result<(), JsVal> {
+        let global_binding = matches!(
+            &self.target,
+            IdentAssign::Binding { env, .. } if *env == rt.global_env
+        );
+        if global_binding {
+            rt.osr_assign_cached(self.env, name, value, strict, key)
+        } else {
+            self.write(rt, name, value, strict)
+        }
+    }
+
     pub(super) fn local(&self) -> Option<EnvId> {
         match self.target {
             IdentAssign::Binding { env, .. } => Some(env),

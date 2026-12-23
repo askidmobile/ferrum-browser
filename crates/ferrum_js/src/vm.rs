@@ -411,6 +411,11 @@ pub struct JsRuntime {
     pub scripting_enabled: bool,
 
     pub step_budget: usize,
+    /// Whether the completion value of the statement currently executing can
+    /// still be observed by script/eval evaluation. Set by `exec_sequence`
+    /// and the script/eval/function entry points; used by hot-loop OSR to
+    /// skip completion tracking when the loop's value is discarded.
+    pub(crate) completion_live: bool,
     /// Set once the single catch-grace budget of the current run was
     /// granted; re-armed whenever a fresh top-level budget is installed.
     granted_catch_grace: bool,
@@ -855,6 +860,7 @@ impl JsRuntime {
             module_preparse_pool: None,
             scripting_enabled: true,
             step_budget: 1_500_000,
+            completion_live: false,
             granted_catch_grace: false,
             page_loading: false,
             call_depth: 0,
@@ -3705,7 +3711,9 @@ impl JsRuntime {
                 Err(_) => return None,
             }
         }
+        let previous_live = std::mem::replace(&mut self.completion_live, true);
         let res = self.exec_stmt_list(&stmts, env, JsVal::Object(self.global_obj));
+        self.completion_live = previous_live;
         match res {
             Ok(StmtFlow::Normal(v) | StmtFlow::Return(v)) => Some(v),
             Ok(_) => None,
@@ -3872,11 +3880,14 @@ impl JsRuntime {
             // Top-level script code belongs to the AST tier unless a called
             // function pushes its own tier above it.
             let _tier = quick::coverage::TierGuard::interpreted();
-            self.exec_stmt_list(stmts, global_env, JsVal::Object(self.global_obj))
+            let previous_live = std::mem::replace(&mut self.completion_live, true);
+            let result = self.exec_stmt_list(stmts, global_env, JsVal::Object(self.global_obj))
                 .map(|flow| match flow {
                     StmtFlow::Normal(v) | StmtFlow::Return(v) => v,
                     _ => JsVal::Undefined,
-                })
+                });
+            self.completion_live = previous_live;
+            result
         };
         if pushed_top {
             self.active_calls.pop();
@@ -4903,7 +4914,7 @@ impl JsRuntime {
         self.lookup_receiver_impl(env,name,&mut None,false,None)
     }
     #[inline]
-    fn lookup_ident_cached(&mut self, key: usize, env: EnvId, name: &IdentExpr) -> Result<JsVal, JsVal> {
+    pub(crate) fn lookup_ident_cached(&mut self, key: usize, env: EnvId, name: &IdentExpr) -> Result<JsVal, JsVal> {
         let scope = &self.envs[env.0];
         let local = name.slot.load(Ordering::Relaxed);
         if local != u32::MAX && !scope.with_active
@@ -7135,7 +7146,10 @@ impl JsRuntime {
                     return coroutine::start(self, &ast, Some(fn_obj), call_env, effective_this);
                 }
                 self.envs[call_env.0].tail_calls=is_strict && !derived;
-                match self.exec_stmt_list(&ast.body, call_env, effective_this.clone())? {
+                let previous_live = std::mem::replace(&mut self.completion_live, false);
+                let body_result = self.exec_stmt_list(&ast.body, call_env, effective_this.clone());
+                self.completion_live = previous_live;
+                match body_result? {
                     StmtFlow::Tail(call)=>{
                         *next=Some(call);
                         Ok(JsVal::Undefined)
@@ -7174,10 +7188,40 @@ impl JsRuntime {
         disposal::close(self,env,result)
     }
 
+    /// Statements whose normal or abrupt completion always overrides (or
+    /// discards) the previous completion value of the enclosing sequence.
+    fn stmt_kills_completion(stmt: &JsStmt) -> bool {
+        matches!(
+            stmt,
+            JsStmt::Expr(_)
+                | JsStmt::If(_)
+                | JsStmt::While(_)
+                | JsStmt::For(_)
+                | JsStmt::DoWhile(_)
+                | JsStmt::ForInOf(_)
+                | JsStmt::Switch(_)
+                | JsStmt::Try(_)
+                | JsStmt::Return(_)
+                | JsStmt::Throw(_)
+        )
+    }
+
     fn exec_sequence(&mut self,stmts:&[JsStmt],env:EnvId,this_val:&JsVal)->Result<StmtFlow,JsVal>{
         let mut last=None;
-        for st in stmts {
-            match self.exec_stmt(st, env, this_val)? {
+        let sequence_live = self.completion_live;
+        let last_preserving = if sequence_live {
+            stmts.iter().rposition(|s| !Self::stmt_kills_completion(s))
+        } else {
+            None
+        };
+        for (i, st) in stmts.iter().enumerate() {
+            let dead_after = i + 1 < stmts.len()
+                && last_preserving.is_none_or(|at| at <= i);
+            let live = sequence_live && !dead_after;
+            self.completion_live = live;
+            let flow = self.exec_stmt(st, env, this_val);
+            self.completion_live = sequence_live;
+            match flow? {
                 StmtFlow::Normal(v) => last=Some(v),
                 StmtFlow::Empty=>{},
                 other => return Ok(other.updated(last)),
@@ -7571,6 +7615,7 @@ impl JsRuntime {
             body,
             ic,
         } = for_stmt;
+        let completion_live = self.completion_live;
         let init_lexical = init.as_ref().is_some_and(Self::stmt_needs_block_scope);
         let mut scope = if init_lexical {
             self.alloc_env(Some(env), false)
@@ -7634,6 +7679,17 @@ impl JsRuntime {
                     && let Some(c) = cond
                     && self.numeric_loop(scope, c, body, step.as_ref(), this_val, &ic.hot, &mut last, &mut warm)?
                 {
+                    break;
+                }
+                if quick::osr::run_osr(
+                    &ic.hot,
+                    quick::osr::Shape::For(for_stmt),
+                    self,
+                    scope,
+                    this_val,
+                    &mut last,
+                    completion_live,
+                )? {
                     break;
                 }
                 if fired
@@ -7986,6 +8042,7 @@ impl JsRuntime {
             }
             JsStmt::While(w) => {
                 let mut last = JsVal::Undefined;
+                let completion_live = self.completion_live;
                 let mut warm = if w.hot.is_hot(self.runtime_id) {
                     numeric_loop::warm_start(true)
                 } else {
@@ -7995,6 +8052,17 @@ impl JsRuntime {
                     if numeric_loop::hot(&mut warm)
                         && self.numeric_loop(env, &w.cond, &w.body, None, this_val, &w.hot, &mut last, &mut warm)?
                     {
+                        break;
+                    }
+                    if quick::osr::run_osr(
+                        &w.hot,
+                        quick::osr::Shape::While(w),
+                        self,
+                        env,
+                        this_val,
+                        &mut last,
+                        completion_live,
+                    )? {
                         break;
                     }
                     if !self.eval_expr(&w.cond, env, this_val)?.to_bool() {
