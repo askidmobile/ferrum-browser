@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn local_reads_follow_getters_and_keep_the_budget_and_receiver() {
+    let _lock = super::MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (source, body) in [
         (
             "function subject(x){return x.count+x.count}",
@@ -45,6 +46,7 @@ fn local_reads_follow_getters_and_keep_the_budget_and_receiver() {
 
 #[test]
 fn cache_accounts_for_boxed_fields_and_shared_cell_tables() {
+    let _lock = super::MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = runtime();
     rt.eval_script("function subject(o){let x=o.x;return [()=>x,()=>++x]}")
         .unwrap();
@@ -66,6 +68,7 @@ fn cache_accounts_for_boxed_fields_and_shared_cell_tables() {
 
 #[test]
 fn fields_and_captures_observe_current_values_and_descriptors() {
+    let _lock = super::MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (src, call, expected) in [
         (
             "function subject(o, v){o.x+=v;return o.x++;}",
@@ -135,6 +138,7 @@ fn fields_and_captures_observe_current_values_and_descriptors() {
 
 #[test]
 fn terminal_return_retains_only_selected_cells_after_gc() {
+    let _lock = super::MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = runtime();
     rt.eval_script("function subject(n){let scratch=[1,2,3];let sum=n;return [x=>sum+=x,()=>sum]}")
         .unwrap();
@@ -161,6 +165,7 @@ fn terminal_return_retains_only_selected_cells_after_gc() {
 
 #[test]
 fn return_with_dynamic_capture_stays_interpreted() {
+    let _lock = super::MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for source in [
         r#"function subject(x){return ()=>eval("x")}"#,
         "function subject(x){return ()=>arguments[0]}",

@@ -85,7 +85,9 @@ pub(crate) mod wasm;
 mod chain;
 mod calls;
 pub(crate) mod quick;
+pub use quick::coverage::{QuickCoverage, coverage_enabled, format_coverage, take_coverage};
 pub use quick::profile::{CompileProfile, FallbackReason, FunctionCost, FunctionProfile};
+pub use quick::{QuickMode, quick_mode};
 use quick::profile::Path as DispatchPath;
 mod reclaim;
 pub(crate) mod array;
@@ -3866,11 +3868,16 @@ impl JsRuntime {
         } else {
             false
         };
-        let res = self.exec_stmt_list(stmts, global_env, JsVal::Object(self.global_obj))
-            .map(|flow| match flow {
-                StmtFlow::Normal(v) | StmtFlow::Return(v) => v,
-                _ => JsVal::Undefined,
-            });
+        let res = {
+            // Top-level script code belongs to the AST tier unless a called
+            // function pushes its own tier above it.
+            let _tier = quick::coverage::TierGuard::interpreted();
+            self.exec_stmt_list(stmts, global_env, JsVal::Object(self.global_obj))
+                .map(|flow| match flow {
+                    StmtFlow::Normal(v) | StmtFlow::Return(v) => v,
+                    _ => JsVal::Undefined,
+                })
+        };
         if pushed_top {
             self.active_calls.pop();
         }
@@ -4449,6 +4456,15 @@ impl JsRuntime {
     pub fn drain_microtasks(&mut self) {
         let limit = self.task_budget();
         self.checkpoint_inner(limit, false);
+    }
+
+    /// Are microtask jobs, mutation records or child-frame microtasks still
+    /// pending? Embedder drains that must settle a script to idle use this
+    /// between bounded `drain_microtasks` checkpoints.
+    pub fn has_pending_jobs(&self) -> bool {
+        !self.microtasks.is_empty()
+            || self.doc.mutations.busy()
+            || crate::frames::live::any_child_microtasks_pending(self)
     }
 
     /// Drains pending microtasks at a verified top-level boundary where no
@@ -6963,6 +6979,17 @@ impl JsRuntime {
                 if candidate {
                     quick::Site::request(&ast, self, &mut probe);
                 }
+                // One enabled-check for the coverage counters and the AST
+                // tier: everything below charges steps on the interpreter.
+                let _tier = quick::coverage::enter_interpreted_call(|| {
+                    if new_target.is_some() {
+                        FallbackReason::Constructor
+                    } else if !candidate {
+                        FallbackReason::DynamicScope
+                    } else {
+                        ast.quick.reason()
+                    }
+                });
                 if let Some(tracker) = &mut self.perf.functions {
                     let reason = if new_target.is_some() {
                         FallbackReason::Constructor
@@ -7162,6 +7189,9 @@ impl JsRuntime {
     #[inline]
     pub(crate) fn check_budget(&mut self) -> Result<(), JsVal> {
         if self.step_budget & 1023 == 0 {
+            // Coverage sampling rides the already-expensive slow path, so
+            // the per-step fast path stays untouched.
+            quick::coverage::sample_charge();
             if ferrum_platform::stack_is_low() {
                 return Err(self.throw_str("RangeError: Maximum call stack size exceeded"));
             }

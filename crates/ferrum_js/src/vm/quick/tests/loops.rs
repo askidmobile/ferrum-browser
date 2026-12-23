@@ -8,6 +8,7 @@ fn check(definition: &str, call: &str, expected: &str) {
 
 #[test]
 fn loop_heads_scope_and_branch_targets() {
+    let _lock = super::MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (definition, call, expected) in [
         (
             "function subject(n){let s=0;for(let i=0;i<n;i++){if(i===1)continue;if(i===5)break;s+=i}return s}",
@@ -113,6 +114,7 @@ const ITER: &str = r#"
 
 #[test]
 fn abrupt_completion_closes_only_exited_iterators_inside_out() {
+    let _lock = super::MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (body, call, expected) in [
         (
             "for(const x of a){break}",
@@ -172,6 +174,7 @@ fn abrupt_completion_closes_only_exited_iterators_inside_out() {
 
 #[test]
 fn loop_back_edges_cannot_escape_fuel_limits() {
+    let _lock = super::MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for body in [
         "for(;;){}",
         "while(true){if(false)break}",
@@ -194,6 +197,7 @@ fn loop_back_edges_cannot_escape_fuel_limits() {
 
 #[test]
 fn straight_line_reductions_keep_the_numeric_tier() {
+    let _lock = super::MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = runtime();
     rt.eval_script("function subject(a){let s=0;for(let i=0;i<a.length;i++)s+=a[i];return s}")
         .unwrap();
@@ -206,6 +210,7 @@ fn straight_line_reductions_keep_the_numeric_tier() {
 
 #[test]
 fn inlined_numeric_helpers_keep_a_proven_register_loop() {
+    let _lock = super::MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = runtime();
     // The numeric compiler resolves data bindings, not arbitrary global
     // object properties. Supply the call target through a formal parameter.
@@ -231,6 +236,7 @@ fn inlined_numeric_helpers_keep_a_proven_register_loop() {
 
 #[test]
 fn captured_bindings_keep_a_distinct_environment_for_each_iteration() {
+    let _lock = super::MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (loop_, expected) in [
         ("for(let n=0;n<3;n++) f.push(()=>n)", "0,1,2"),
         ("for(let n of values) f.push(()=>n)", "3,5,7"),
