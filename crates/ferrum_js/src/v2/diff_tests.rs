@@ -172,6 +172,11 @@ fn assignments_updates_and_properties_match() {
         // Mid-execution descriptor sweeps keep long string building correct
         // (the sweep must not drop reachable intermediates).
         "var s='';for(var i=0;i<200;i++){s+='xy'} [s.length, s.charCodeAt(199)].join()",
+        // Lone surrogates survive the string-literal pool unchanged.
+        "function f(){var s=\"\\uD800\";return s.charCodeAt(0)} f()",
+        "function f(){return \"\\uD800\" === \"\\uFFFD\"} f()",
+        // Derived-constructor `this` resolves to the instance on each load.
+        "class A{};class B extends A{constructor(){super();this.f=()=>this}} var b=new B(); b.f()===b",
     ] {
         run_both(src);
     }

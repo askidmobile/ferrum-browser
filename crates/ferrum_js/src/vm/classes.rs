@@ -708,7 +708,7 @@ impl JsRuntime {
         Ok(value)
     }
 
-    pub(super) fn resolve_this(&mut self, value: &JsVal) -> Result<JsVal, JsVal> {
+    pub(crate) fn resolve_this(&mut self, value: &JsVal) -> Result<JsVal, JsVal> {
         if let JsVal::Object(id) = value
             && let ObjectKind::DerivedThis(d) = &self.heap[id.0].kind
         {

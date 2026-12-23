@@ -454,15 +454,21 @@ fn leave_frame(rt: &mut crate::vm::JsRuntime, f: &V2Frame) {
     rt.realms.caller = f.saved_caller;
 }
 
-/// Run one v2 activation to completion (the entry frame). Errors unwind the
-/// whole v2 frame stack, restoring realm state and active-call mirrors; the
-/// entry frame's `CallFrame` belongs to the invoking machinery and stays.
+/// Run one v2 activation to completion (the entry frame). The frame stack
+/// lives in `rt.v2.frames` at all times — bridge calls can re-enter v2 with
+/// their own activations, and mid-execution descriptor sweeps must see the
+/// whole stack. Errors unwind to this activation's base, restoring realm
+/// state and active-call mirrors; the entry frame's `CallFrame` belongs to
+/// the invoking machinery and stays.
 fn run_top(rt: &mut crate::vm::JsRuntime, entry: V2Frame) -> Result<JsVal, JsVal> {
-    let mut frames = vec![entry];
-    let result = run_loop(rt, &mut frames);
-    while let Some(f) = frames.pop() {
+    let base = rt.v2.frames.len();
+    rt.v2.frames.push(entry);
+    let result = run_loop(rt, base);
+    // Defensive unwind: `run_loop` already drains to `base` on errors.
+    while rt.v2.frames.len() > base {
+        let f = rt.v2.frames.pop().expect("frame");
         leave_frame(rt, &f);
-        if !frames.is_empty() {
+        if rt.v2.frames.len() > base {
             rt.active_calls.pop();
         }
         recycle_frame(rt, f);
@@ -476,43 +482,44 @@ enum Flow {
     Return(V2Val),
 }
 
-fn run_loop(rt: &mut crate::vm::JsRuntime, frames: &mut Vec<V2Frame>) -> Result<JsVal, JsVal> {
+fn run_loop(rt: &mut crate::vm::JsRuntime, base: usize) -> Result<JsVal, JsVal> {
     loop {
-        let fi = frames.len() - 1;
+        let fi = rt.v2.frames.len() - 1;
         let inst = {
-            let f = &frames[fi];
+            let f = &rt.v2.frames[fi];
             f.code.code.get(f.pc as usize).copied().unwrap_or_else(|| panic!("v2 pc out of bounds: {}", f.pc))
         };
-        frames[fi].pc += 1;
-        match step(rt, frames, inst) {
+        rt.v2.frames[fi].pc += 1;
+        match step(rt, inst) {
             Ok(Flow::Continue) => {}
             Ok(Flow::Return(v)) => {
-                let f = frames.pop().expect("frame under Ret");
+                let f = rt.v2.frames.pop().expect("frame under Ret");
                 leave_frame(rt, &f);
-                if frames.is_empty() {
+                if rt.v2.frames.len() == base {
                     recycle_frame(rt, f);
                     return Ok(to_js(&rt.v2.heap, v));
                 }
                 rt.active_calls.pop();
                 recycle_frame(rt, f);
                 // The call instruction sits at the caller's `pc - 1`.
-                let cf = frames.last_mut().expect("caller frame");
+                let cf = rt.v2.frames.last_mut().expect("caller frame");
                 let call = cf.code.code[(cf.pc - 1) as usize];
                 debug_assert_eq!(call.op(), Op::Call as u8);
                 cf.regs[call.a() as usize] = v;
             }
             Err(err) => {
                 // Set each unwound frame's position for the error stack
-                // before dropping its active-call mirror.
-                while !frames.is_empty() {
+                // before dropping its active-call mirror, down to this
+                // activation's base (the entry frame included).
+                while rt.v2.frames.len() > base {
                     {
-                        let f = frames.last().unwrap();
+                        let f = rt.v2.frames.last().unwrap();
                         let pos = f.code.pos_for(f.pc.wrapping_sub(1));
                         rt.set_frame_pos(pos);
                     }
-                    let f = frames.pop().expect("frame");
+                    let f = rt.v2.frames.pop().expect("frame");
                     leave_frame(rt, &f);
-                    if !frames.is_empty() {
+                    if rt.v2.frames.len() > base {
                         rt.active_calls.pop();
                     }
                     recycle_frame(rt, f);
@@ -556,9 +563,9 @@ const DESCRIPTOR_SWEEP_THRESHOLD: usize = 16 * 1024;
 /// Mark every descriptor reachable from live v2 frames and sweep the rest.
 /// Safe at any execution point: the only `V2Val` words outside `HeapTable`
 /// live in the frames, and `HeapTable::sweep` touches nothing else.
-fn sweep_unreachable_descriptors(rt: &mut crate::vm::JsRuntime, frames: &Vec<V2Frame>) {
+fn sweep_unreachable_descriptors(rt: &mut crate::vm::JsRuntime) {
     use crate::v2::value::V2Value;
-    for f in frames.iter() {
+    for f in rt.v2.frames.iter() {
         for v in f.regs.iter().chain(&f.consts).chain(std::iter::once(&f.this)) {
             if let Some(d) = v.as_heap_ref() {
                 rt.v2.heap.mark(d);
@@ -570,20 +577,19 @@ fn sweep_unreachable_descriptors(rt: &mut crate::vm::JsRuntime, frames: &Vec<V2F
 
 /// Cheap check on charged loop back edges: only walks frames when enough
 /// fresh descriptors accumulated since the last sweep.
-fn maybe_sweep_descriptors(rt: &mut crate::vm::JsRuntime, frames: &Vec<V2Frame>) {
+fn maybe_sweep_descriptors(rt: &mut crate::vm::JsRuntime) {
     if rt.v2.heap.allocations_since_sweep() > DESCRIPTOR_SWEEP_THRESHOLD {
-        sweep_unreachable_descriptors(rt, frames);
+        sweep_unreachable_descriptors(rt);
     }
 }
 
 /// The const-write TypeError for `UpdLocal`, with the binding's name.
 fn self_const_error(
     rt: &mut crate::vm::JsRuntime,
-    frames: &[V2Frame],
     fi: usize,
     name_idx: usize,
 ) -> JsVal {
-    let name = frames[fi]
+    let name = rt.v2.frames[fi]
         .code
         .strs
         .get(name_idx)
@@ -596,14 +602,13 @@ fn self_const_error(
 /// in-place ops stay correct.
 fn step(
     rt: &mut crate::vm::JsRuntime,
-    frames: &mut Vec<V2Frame>,
     inst: Inst,
 ) -> Result<Flow, JsVal> {
     let op = op_from_u8(inst.op());
-    let fi = frames.len() - 1;
+    let fi = rt.v2.frames.len() - 1;
     macro_rules! reg {
         ($i:expr) => {
-            frames[fi].regs[$i as usize]
+            rt.v2.frames[fi].regs[$i as usize]
         };
     }
     match op {
@@ -616,21 +621,21 @@ fn step(
             Ok(Flow::Continue)
         }
         Op::LoadNum => {
-            let n = frames[fi].code.nums[inst.w() as usize];
+            let n = rt.v2.frames[fi].code.nums[inst.w() as usize];
             reg!(inst.a()) = V2Val::from_f64(n, &mut ());
             Ok(Flow::Continue)
         }
         Op::LoadStr => {
             let idx = inst.w() as usize;
-            let cached = frames[fi].consts[idx];
+            let cached = rt.v2.frames[fi].consts[idx];
             if !cached.is_undefined() {
                 reg!(inst.a()) = cached;
                 return Ok(Flow::Continue);
             }
-            let s = frames[fi].code.strs[idx].clone();
+            let s = rt.v2.frames[fi].code.strs[idx].clone();
             let desc = rt.v2.heap.intern_str(&s);
             let v = V2Val::heap_ref(desc);
-            frames[fi].consts[idx] = v;
+            rt.v2.frames[fi].consts[idx] = v;
             reg!(inst.a()) = v;
             Ok(Flow::Continue)
         }
@@ -648,8 +653,8 @@ fn step(
         }
         Op::Move => {
             let (dst, src) = (inst.a(), inst.b());
-            if frames[fi].code.needs_tdz()
-                && (tdz_is_set(&frames[fi], src) || tdz_is_set(&frames[fi], dst))
+            if rt.v2.frames[fi].code.needs_tdz()
+                && (tdz_is_set(&rt.v2.frames[fi], src) || tdz_is_set(&rt.v2.frames[fi], dst))
             {
                 return Err(rt.throw_str(TDZ_ERROR));
             }
@@ -720,7 +725,7 @@ fn step(
             Ok(Flow::Continue)
         }
         Op::Jmp => {
-            frames[fi].pc = inst.w() as u32;
+            rt.v2.frames[fi].pc = inst.w() as u32;
             Ok(Flow::Continue)
         }
         Op::JmpIfFalse | Op::JmpIfTrue => {
@@ -731,26 +736,26 @@ fn step(
             };
             let taken = if op == Op::JmpIfFalse { !t } else { t };
             if taken {
-                frames[fi].pc = inst.w() as u32;
+                rt.v2.frames[fi].pc = inst.w() as u32;
             }
             Ok(Flow::Continue)
         }
         Op::JmpBack => {
             rt.check_budget()?;
-            maybe_sweep_descriptors(rt, frames);
-            frames[fi].pc = inst.w() as u32;
+            maybe_sweep_descriptors(rt);
+            rt.v2.frames[fi].pc = inst.w() as u32;
             Ok(Flow::Continue)
         }
         Op::JmpBackIf => {
             rt.check_budget()?;
-            maybe_sweep_descriptors(rt, frames);
+            maybe_sweep_descriptors(rt);
             let v = reg!(inst.a());
             let t = {
                 let heap = &rt.v2.heap;
                 truthy(heap, v)
             };
             if t {
-                frames[fi].pc = inst.w() as u32;
+                rt.v2.frames[fi].pc = inst.w() as u32;
             }
             Ok(Flow::Continue)
         }
@@ -758,11 +763,11 @@ fn step(
             let v = reg!(inst.a());
             Ok(Flow::Return(v))
         }
-        Op::Call => call(rt, frames, inst),
+        Op::Call => call(rt, inst),
         Op::GetProp => {
             let obj = reg!(inst.b());
-            let key = frames[fi].code.strs[inst.w() as usize].clone();
-            let pos = frames[fi].code.pos_for(frames[fi].pc - 1);
+            let key = rt.v2.frames[fi].code.strs[inst.w() as usize].clone();
+            let pos = rt.v2.frames[fi].code.pos_for(rt.v2.frames[fi].pc - 1);
             let obj_js = {
                 let heap = &rt.v2.heap;
                 to_js(heap, obj)
@@ -774,8 +779,8 @@ fn step(
         }
         Op::SetProp => {
             let (obj, value) = (reg!(inst.b()), reg!(inst.c()));
-            let key = frames[fi].code.strs[inst.w() as usize].clone();
-            let pos = frames[fi].code.pos_for(frames[fi].pc - 1);
+            let key = rt.v2.frames[fi].code.strs[inst.w() as usize].clone();
+            let pos = rt.v2.frames[fi].code.pos_for(rt.v2.frames[fi].pc - 1);
             let strict = inst.flag_g();
             let (obj_js, value_js) = {
                 let heap = &rt.v2.heap;
@@ -789,7 +794,7 @@ fn step(
         }
         Op::GetElem => {
             let (obj, idx) = (reg!(inst.b()), reg!(inst.c()));
-            let pos = frames[fi].code.pos_for(frames[fi].pc - 1);
+            let pos = rt.v2.frames[fi].code.pos_for(rt.v2.frames[fi].pc - 1);
             let (obj_js, idx_js) = {
                 let heap = &rt.v2.heap;
                 (to_js(heap, obj), to_js(heap, idx))
@@ -801,7 +806,7 @@ fn step(
         }
         Op::SetElem => {
             let (obj, idx, value) = (reg!(inst.b()), reg!(inst.c()), reg!(inst.d()));
-            let pos = frames[fi].code.pos_for(frames[fi].pc - 1);
+            let pos = rt.v2.frames[fi].code.pos_for(rt.v2.frames[fi].pc - 1);
             let strict = inst.flag_g();
             let (obj_js, idx_js, value_js) = {
                 let heap = &rt.v2.heap;
@@ -816,7 +821,7 @@ fn step(
         }
         Op::UpdLocal => {
             let reg_i = inst.b();
-            if frames[fi].code.needs_tdz() && tdz_is_set(&frames[fi], reg_i) {
+            if rt.v2.frames[fi].code.needs_tdz() && tdz_is_set(&rt.v2.frames[fi], reg_i) {
                 return Err(rt.throw_str(TDZ_ERROR));
             }
             let old = reg!(reg_i);
@@ -834,8 +839,8 @@ fn step(
                 // Const enforcement runs AFTER the conversion, so observable
                 // `valueOf` side effects still happen before the TypeError
                 // (matching `eval_update_expr` and the quick tier).
-                if frames[fi].code.is_const_reg(reg_i) {
-                    return Err(self_const_error(rt, frames, fi, inst.w() as usize));
+                if rt.v2.frames[fi].code.is_const_reg(reg_i) {
+                    return Err(self_const_error(rt, fi, inst.w() as usize));
                 }
                 reg!(reg_i) = new;
                 reg!(inst.a()) = if prefix { new } else { old };
@@ -847,8 +852,8 @@ fn step(
             };
             let (old_v, new_v) = rt.increment(&old_js, delta as f64)?;
             let new = to_v2(&mut rt.v2.heap, &new_v);
-            if frames[fi].code.is_const_reg(reg_i) {
-                return Err(self_const_error(rt, frames, fi, inst.w() as usize));
+            if rt.v2.frames[fi].code.is_const_reg(reg_i) {
+                return Err(self_const_error(rt, fi, inst.w() as usize));
             }
             reg!(reg_i) = new;
             let result = if prefix { new } else { to_v2(&mut rt.v2.heap, &old_v) };
@@ -857,8 +862,8 @@ fn step(
         }
         Op::UpdProp => {
             let obj = reg!(inst.b());
-            let key = frames[fi].code.strs[inst.w() as usize].clone();
-            let pos = frames[fi].code.pos_for(frames[fi].pc - 1);
+            let key = rt.v2.frames[fi].code.strs[inst.w() as usize].clone();
+            let pos = rt.v2.frames[fi].code.pos_for(rt.v2.frames[fi].pc - 1);
             let flags = inst.c();
             let strict = flags & 4 != 0;
             let obj_js = {
@@ -880,7 +885,7 @@ fn step(
         }
         Op::UpdElem => {
             let (obj, idx) = (reg!(inst.b()), reg!(inst.c()));
-            let pos = frames[fi].code.pos_for(frames[fi].pc - 1);
+            let pos = rt.v2.frames[fi].code.pos_for(rt.v2.frames[fi].pc - 1);
             let flags = inst.d();
             let strict = flags & 4 != 0;
             let (obj_js, idx_js) = {
@@ -907,14 +912,14 @@ fn step(
             Ok(Flow::Continue)
         }
         Op::UpdName => {
-            let name = frames[fi].code.strs[inst.w() as usize].clone();
-            let pos = frames[fi].code.pos_for(frames[fi].pc - 1);
+            let name = rt.v2.frames[fi].code.strs[inst.w() as usize].clone();
+            let pos = rt.v2.frames[fi].code.pos_for(rt.v2.frames[fi].pc - 1);
             let flags = inst.c();
             let prefix = flags & 1 != 0;
             let strict = flags & 4 != 0;
             let delta = if flags & 2 != 0 { -1.0 } else { 1.0 };
             rt.set_frame_pos(pos);
-            let closure = frames[fi].closure;
+            let closure = rt.v2.frames[fi].closure;
             let reference = rt.resolve_name_ref(closure, &name)?;
             let old = reference.read(rt, &name, strict)?;
             let (old_v, new_v) = rt.increment(&old, delta)?;
@@ -928,25 +933,25 @@ fn step(
             Ok(Flow::Continue)
         }
         Op::NameGet => {
-            let name = frames[fi].code.strs[inst.w() as usize].clone();
-            let pos = frames[fi].code.pos_for(frames[fi].pc - 1);
-            let closure = frames[fi].closure;
+            let name = rt.v2.frames[fi].code.strs[inst.w() as usize].clone();
+            let pos = rt.v2.frames[fi].code.pos_for(rt.v2.frames[fi].pc - 1);
+            let closure = rt.v2.frames[fi].closure;
             rt.set_frame_pos(pos);
             let out = rt.lookup_ident(closure, &name)?;
             reg!(inst.a()) = to_v2(&mut rt.v2.heap, &out);
             Ok(Flow::Continue)
         }
         Op::NameSet => {
-            let name = frames[fi].code.strs[inst.w() as usize].clone();
+            let name = rt.v2.frames[fi].code.strs[inst.w() as usize].clone();
             let value = reg!(inst.b());
-            let pos = frames[fi].code.pos_for(frames[fi].pc - 1);
+            let pos = rt.v2.frames[fi].code.pos_for(rt.v2.frames[fi].pc - 1);
             let strict = inst.flag_g();
             let value_js = {
                 let heap = &rt.v2.heap;
                 to_js(heap, value)
             };
             rt.set_frame_pos(pos);
-            let closure = frames[fi].closure;
+            let closure = rt.v2.frames[fi].closure;
             let reference = rt.resolve_name_ref(closure, &name)?;
             reference.write(rt, &name, value_js, strict)?;
             let v = reg!(inst.b());
@@ -960,7 +965,7 @@ fn step(
         }
         Op::Define => {
             let (obj, value) = (reg!(inst.a()), reg!(inst.b()));
-            let key = frames[fi].code.strs[inst.w() as usize].clone();
+            let key = rt.v2.frames[fi].code.strs[inst.w() as usize].clone();
             let Some((idx, dda)) = obj.as_object() else {
                 unreachable!("object literal receiver is always an object")
             };
@@ -974,10 +979,10 @@ fn step(
         Op::NewArr => {
             let base = inst.b() as usize;
             let argc = inst.c() as usize;
-            debug_assert!(base + argc <= frames[fi].regs.len());
+            debug_assert!(base + argc <= rt.v2.frames[fi].regs.len());
             let items: Vec<JsVal> = {
                 let heap = &rt.v2.heap;
-                frames[fi].regs[base..base + argc]
+                rt.v2.frames[fi].regs[base..base + argc]
                     .iter()
                     .map(|&v| to_js(heap, v))
                     .collect()
@@ -987,22 +992,31 @@ fn step(
             Ok(Flow::Continue)
         }
         Op::This => {
-            let t = frames[fi].this;
-            reg!(inst.a()) = t;
+            // Derived constructors park a `DerivedThis` wrapper in `this`
+            // until `super()` runs; `resolve_this` maps it to the real
+            // instance (or throws the required ReferenceError) on every
+            // load, matching the AST path.
+            let t = rt.v2.frames[fi].this;
+            let raw = {
+                let heap = &rt.v2.heap;
+                to_js(heap, t)
+            };
+            let resolved = rt.resolve_this(&raw)?;
+            reg!(inst.a()) = to_v2(&mut rt.v2.heap, &resolved);
             Ok(Flow::Continue)
         }
         Op::TdzMark => {
-            tdz_mark(&mut frames[fi], inst.a());
+            tdz_mark(&mut rt.v2.frames[fi], inst.a());
             Ok(Flow::Continue)
         }
         Op::TdzClear => {
-            tdz_clear(&mut frames[fi], inst.a());
+            tdz_clear(&mut rt.v2.frames[fi], inst.a());
             Ok(Flow::Continue)
         }
         Op::CheckConst => {
             let reg_i = inst.a();
-            if frames[fi].code.is_const_reg(reg_i) {
-                let name = frames[fi]
+            if rt.v2.frames[fi].code.is_const_reg(reg_i) {
+                let name = rt.v2.frames[fi]
                     .code
                     .strs
                     .get(inst.w() as usize)
@@ -1016,18 +1030,18 @@ fn step(
             Ok(Flow::Continue)
         }
         Op::NameRef => {
-            let name = frames[fi].code.strs[inst.w() as usize].clone();
-            let pos = frames[fi].code.pos_for(frames[fi].pc - 1);
-            let closure = frames[fi].closure;
+            let name = rt.v2.frames[fi].code.strs[inst.w() as usize].clone();
+            let pos = rt.v2.frames[fi].code.pos_for(rt.v2.frames[fi].pc - 1);
+            let closure = rt.v2.frames[fi].closure;
             rt.set_frame_pos(pos);
             let reference = rt.resolve_name_ref(closure, &name)?;
-            frames[fi].refs.push(reference);
+            rt.v2.frames[fi].refs.push(reference);
             Ok(Flow::Continue)
         }
         Op::NameSetPop => {
-            let name = frames[fi].code.strs[inst.w() as usize].clone();
+            let name = rt.v2.frames[fi].code.strs[inst.w() as usize].clone();
             let value = reg!(inst.b());
-            let pos = frames[fi].code.pos_for(frames[fi].pc - 1);
+            let pos = rt.v2.frames[fi].code.pos_for(rt.v2.frames[fi].pc - 1);
             let strict = inst.flag_g();
             let value_js = {
                 let heap = &rt.v2.heap;
@@ -1037,7 +1051,7 @@ fn step(
             // The reference was resolved before the RHS ran: an unresolvable
             // strict assignment throws after evaluating the value, exactly
             // like `eval_assign_expr`.
-            let reference = frames[fi]
+            let reference = rt.v2.frames[fi]
                 .refs
                 .pop()
                 .expect("NameSetPop without a matching NameRef");
@@ -1054,21 +1068,20 @@ fn step(
 /// goes through the runtime bridge (`invoke_simple`).
 fn call(
     rt: &mut crate::vm::JsRuntime,
-    frames: &mut Vec<V2Frame>,
     inst: Inst,
 ) -> Result<Flow, JsVal> {
     rt.check_budget()?;
-    let fi = frames.len() - 1;
+    let fi = rt.v2.frames.len() - 1;
     let argc = inst.d() as usize;
     let base = inst.e() as usize;
     let hint_idx = inst.x();
-    let callee = frames[fi].regs[inst.b() as usize];
-    let receiver = frames[fi].regs[inst.c() as usize];
-    let pos = frames[fi].code.pos_for(frames[fi].pc - 1);
+    let callee = rt.v2.frames[fi].regs[inst.b() as usize];
+    let receiver = rt.v2.frames[fi].regs[inst.c() as usize];
+    let pos = rt.v2.frames[fi].code.pos_for(rt.v2.frames[fi].pc - 1);
     let hint: String = if hint_idx == HINT_EXPR {
         "<expr>".to_string()
     } else {
-        frames[fi].code.strs[hint_idx as usize].to_string()
+        rt.v2.frames[fi].code.strs[hint_idx as usize].to_string()
     };
     let Some((idx, dda)) = callee.as_object() else {
         rt.set_frame_pos(pos);
@@ -1082,18 +1095,18 @@ fn call(
     // Flat frames replace `invoke` recursion for v2 callees; enforce the
     // same logical depth cap so runaway recursion fails identically.
     let max_depth = ferrum_platform::js_call_depth_cap();
-    if frames.len() + rt.call_depth >= max_depth {
+    if rt.v2.frames.len() + rt.call_depth >= max_depth {
         rt.set_frame_pos(pos);
         return Err(rt.throw_str("RangeError: Maximum call stack size exceeded"));
     }
-    debug_assert!(base + argc <= frames[fi].regs.len());
+    debug_assert!(base + argc <= rt.v2.frames[fi].regs.len());
     // One conversion feeds both the flat path and the bridge; the argument
     // vector comes from the runtime's pooled storage like quick's calls do.
     let mut args = rt.free_args.pop().unwrap_or_default();
     args.clear();
     {
         let heap = &rt.v2.heap;
-        args.extend(frames[fi].regs[base..base + argc].iter().map(|&v| to_js(heap, v)));
+        args.extend(rt.v2.frames[fi].regs[base..base + argc].iter().map(|&v| to_js(heap, v)));
     }
     // v2 → v2: push a frame when the callee is compiled (or compiles now)
     // and no dynamic scope intervenes. Clone the AST handle first so the
@@ -1161,7 +1174,7 @@ fn call(
                     pos: start,
                     is_constructor: false,
                 });
-                frames.push(frame);
+                rt.v2.frames.push(frame);
             }
             Err(reason) => {
                 rt.v2.rejects[reason as usize].fetch_add(1, Ordering::Relaxed);
@@ -1193,7 +1206,7 @@ fn call(
     match out {
         Ok(v) => {
             let fv = to_v2(&mut rt.v2.heap, &v);
-            frames[fi].regs[inst.a() as usize] = fv;
+            rt.v2.frames[fi].regs[inst.a() as usize] = fv;
             Ok(Flow::Continue)
         }
         Err(e) => Err(e),

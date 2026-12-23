@@ -61,6 +61,7 @@ pub fn compile(ast: &FunctionAst) -> Build<Arc<V2Function>> {
         num_idx: fx_hash_map(),
         strs: Vec::new(),
         str_idx: fx_hash_map(),
+        lit_idx: fx_hash_map(),
         src_map: Vec::new(),
         const_words: Vec::new(),
         loops: Vec::new(),
@@ -152,6 +153,8 @@ struct Builder<'a> {
     num_idx: FxHashMap<u64, u16>,
     strs: Vec<JsString>,
     str_idx: FxHashMap<Box<str>, u16>,
+    /// Hash → slot candidates for string literals (exact-content dedup).
+    lit_idx: FxHashMap<u64, Vec<u16>>,
     src_map: Vec<(u32, u32)>,
     const_words: Vec<u64>,
     loops: Vec<LoopCtx<'a>>,
@@ -225,6 +228,28 @@ impl<'a> Builder<'a> {
         let i = self.strs.len() as u16;
         self.strs.push(JsString::from(s));
         self.str_idx.insert(Box::from(s), i);
+        Ok(i)
+    }
+
+    /// String-literal pool entry from a `JsString`: stores the ORIGINAL
+    /// value (including ill-formed `Wide` storage with lone surrogates) and
+    /// dedupes by exact content hash, so `"\uD800"` never degrades to its
+    /// lossy UTF-8 view the way a `&str` key would.
+    fn str_idx_js(&mut self, s: &JsString) -> Build<u16> {
+        let hash = crate::v2::value::js_string_hash(s);
+        if let Some(candidates) = self.lit_idx.get(&hash) {
+            for &i in candidates {
+                if &self.strs[i as usize] == s {
+                    return Ok(i);
+                }
+            }
+        }
+        if self.strs.len() >= MAX_CONSTS {
+            return Err(Reject::Limit);
+        }
+        let i = self.strs.len() as u16;
+        self.strs.push(s.clone());
+        self.lit_idx.entry(hash).or_default().push(i);
         Ok(i)
     }
 
@@ -756,7 +781,7 @@ impl<'a> Builder<'a> {
                 }
             }
             JsExpr::Str(s) => {
-                let i = self.str_idx(s)?;
+                let i = self.str_idx_js(s)?;
                 self.emit(NO_POS, Inst::new_w(Op::LoadStr, slot, i));
             }
             JsExpr::Bool(b) => {
@@ -1133,6 +1158,9 @@ impl<'a> Builder<'a> {
                 // `slot + 1` when earlier sibling expressions raised it, so
                 // a hardcoded `slot + 2` could clobber it.
                 let callee = self.next_reg;
+                if callee >= MAX_REGISTERS {
+                    return Err(Reject::Limit);
+                }
                 self.emit(m.pos, Inst::new_w(Op::GetProp, callee, key).with_b(obj));
                 self.use_reg(callee);
                 let base = self.next_reg;
@@ -1150,6 +1178,9 @@ impl<'a> Builder<'a> {
                 let obj = self.expr(object)?;
                 let idx = self.expr(index)?;
                 let callee = self.next_reg;
+                if callee >= MAX_REGISTERS {
+                    return Err(Reject::Limit);
+                }
                 self.emit(*pos, Inst::new3(Op::GetElem, callee, obj, idx));
                 self.use_reg(callee);
                 let base = self.next_reg;
