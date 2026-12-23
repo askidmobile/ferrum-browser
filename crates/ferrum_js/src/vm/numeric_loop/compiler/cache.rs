@@ -1,5 +1,6 @@
 //! One immutable numeric template per loop site. The plan borrows its
 //! instructions and keeps all mutable state in the current invocation.
+use super::table::{ClosureArrayDesc, ClosureTableTemplate};
 use super::*;
 use std::sync::{OnceLock, atomic::AtomicUsize};
 
@@ -45,6 +46,7 @@ pub(crate) struct Template {
     code: Box<[Op]>,
     stores: Box<[Store]>,
     completion: Completion,
+    closure: Option<Box<ClosureTableTemplate>>,
     pub(in crate::vm::numeric_loop) lowered: OnceLock<Option<Lowered>>,
 }
 
@@ -129,7 +131,105 @@ fn validate_guard(rt: &JsRuntime, array_id: ObjId, g: &GuardTemplate) -> Option<
 }
 
 impl Template {
+    fn capture_table(plan: &Plan<'_>) -> Option<Self> {
+        let meta = plan.table.as_ref()?;
+        if !plan.closures.is_empty()
+            || plan.append.is_some()
+            || !plan.method_guards.is_empty()
+            || plan.inspected > 8192
+            || plan.arrays.len() > 8
+            || plan.scalars.len() > 24
+            || plan.code.len() > 96
+            || plan.stores.len() > MAX_STORES
+            || plan.scalars.iter().any(|s| s.name.len() > 128)
+        {
+            return None;
+        }
+        let mut arrays = Vec::with_capacity(plan.arrays.len());
+        for (i, a) in plan.arrays.iter().enumerate() {
+            match &a.elements {
+                Elements::Properties(data) => {
+                    let col = meta.columns.iter().position(|c| c.seq == i)?;
+                    if data.len() != meta.len {
+                        return None;
+                    }
+                    arrays.push(ClosureArrayDesc::Column {
+                        col,
+                        values: data.clone().into_boxed_slice(),
+                    });
+                }
+                Elements::FieldTable(t) => {
+                    if !meta
+                        .fields
+                        .iter()
+                        .any(|f| f.seq == i && f.prop == t.prop)
+                    {
+                        return None;
+                    }
+                    if t.objects
+                        .iter()
+                        .zip(&meta.objects)
+                        .any(|(o, id)| o.is_some_and(|x| x != *id))
+                    {
+                        return None;
+                    }
+                    arrays.push(ClosureArrayDesc::Field {
+                        prop: t.prop.clone().into_boxed_str(),
+                        present: t
+                            .objects
+                            .iter()
+                            .map(Option::is_some)
+                            .collect::<Vec<_>>()
+                            .into_boxed_slice(),
+                        kinds: t.kinds.clone().into_boxed_slice(),
+                        written: t.written,
+                    });
+                }
+                _ => return None,
+            }
+        }
+        if arrays.len() != meta.columns.len() + meta.fields.len() {
+            return None;
+        }
+        let mut initial = plan.regs[..plan.count].to_vec();
+        let slots = plan
+            .scalars
+            .iter()
+            .map(|s| {
+                initial[s.entry as usize] = 0.;
+                Slot {
+                    name: s.name.into(),
+                    entry: s.entry,
+                    current: s.current,
+                }
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        LIVE.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < MAX_SITES).then_some(n + 1)
+        })
+        .ok()?;
+        Some(Self {
+            slots,
+            arrays: Box::new([]),
+            guards: Box::new([]),
+            lengths: Box::new([]),
+            initial: initial.into_boxed_slice(),
+            code: plan.code.as_ref().into(),
+            stores: plan.stores.as_ref().into(),
+            completion: plan.completion,
+            closure: Some(Box::new(ClosureTableTemplate {
+                meta: meta.clone(),
+                arrays: arrays.into_boxed_slice(),
+            })),
+            lowered: OnceLock::new(),
+        })
+    }
+
     fn capture(plan: &Plan<'_>) -> Option<Self> {
+        if plan.table.is_some() {
+            return Self::capture_table(plan);
+        }
         let inputs = plan.inputs.as_ref()?;
         if !plan.closures.is_empty()
             || plan.append.is_some()
@@ -232,6 +332,7 @@ impl Template {
             code: plan.code.as_ref().into(),
             stores: plan.stores.as_ref().into(),
             completion: plan.completion,
+            closure: None,
             lowered: OnceLock::new(),
         })
     }
@@ -256,6 +357,10 @@ impl Template {
             frozen: Vec::new(),
             try_ctx: Vec::new(),
             catch_params: Vec::new(),
+            table: None,
+            loop_locals: Vec::new(),
+            inner_loops: Vec::new(),
+            inner_completion: None,
         };
         for s in &self.slots {
             let (env, &JsVal::Number(value), global, writable) = c.binding(&s.name)? else {
@@ -346,6 +451,39 @@ impl Template {
         for &(array, reg) in &self.lengths {
             c.plan.regs[reg as usize] = c.checked_length(array)? as f64;
         }
+        if let Some(ct) = &self.closure {
+            let (_, &JsVal::Object(arr_id), _, _) = c.binding(&ct.meta.array_name)? else {
+                return None;
+            };
+            if arr_id != ct.meta.array_id {
+                return None;
+            }
+            for (name, oid) in &ct.meta.direct_bindings {
+                let (_, &JsVal::Object(id), _, _) = c.binding(name)? else {
+                    return None;
+                };
+                if id != *oid {
+                    return None;
+                }
+            }
+            let (arrays, inspected) = c.bind_table_template(arr_id, ct)?;
+            c.plan.arrays = arrays;
+            c.plan.inspected = inspected;
+            let mut updates = Vec::with_capacity(ct.meta.initial_store_regs.len());
+            for (oid, prop, reg) in &ct.meta.initial_store_regs {
+                let slot = c.rt.heap[oid.0].props.get(prop.as_str())?;
+                if slot.accessor {
+                    return None;
+                }
+                let JsVal::Number(v) = slot.value else {
+                    return None;
+                };
+                updates.push((*reg, v));
+            }
+            for (reg, value) in updates {
+                c.plan.regs[reg as usize] = value;
+            }
+        }
         for store in &self.stores {
             let array = &c.plan.arrays[store.sequence];
             if !array.writable {
@@ -373,7 +511,7 @@ impl<'a> Plan<'a> {
             if let Some(p) = t.bind(rt, env) {
                 return Some(p);
             }
-            if !t.guards.is_empty() {
+            if !t.guards.is_empty() || t.closure.is_some() {
                 // A changed prototype, shape, method or length invalidates
                 // the compiled receiver dispatch; let the ordinary path run.
                 return None;

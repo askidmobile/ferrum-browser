@@ -3,7 +3,9 @@
 use super::*;
 mod cache;
 mod closure;
+mod table;
 pub(crate) use cache::{Inputs, Template};
+pub(super) use table::TableMeta;
 
 impl<'a> Plan<'a> {
     fn empty() -> Self {
@@ -22,6 +24,7 @@ impl<'a> Plan<'a> {
             append: None,
             method_guards: Vec::new(),
             closures: Vec::new(),
+            table: None,
             template: None,
             inputs: None,
         }
@@ -49,8 +52,13 @@ impl<'a> Plan<'a> {
             frozen: Vec::new(),
             try_ctx: Vec::new(),
             catch_params: Vec::new(),
+            table: None,
+            loop_locals: Vec::new(),
+            inner_loops: Vec::new(),
+            inner_completion: None,
         };
         c.prepare_closures(body)?;
+        c.prepare_closure_table(body)?;
         let suffix = c.append_target(body);
         let cond = c.test(test, 0)?;
         c.emit(Op::Test(cond))?;
@@ -63,6 +71,7 @@ impl<'a> Plan<'a> {
         if let Some(step) = step {
             c.expression(step, 0)?;
         }
+        p.table = c.finish_table()?;
         Some(p)
     }
 }
@@ -76,6 +85,10 @@ struct Compiler<'r, 'a> {
     frozen: Vec<ObjId>,
     try_ctx: Vec<TryCtx>,
     catch_params: Vec<(String, Reg)>,
+    table: Option<table::TableBuild>,
+    loop_locals: Vec<table::LoopLocal>,
+    inner_loops: Vec<table::InnerLoop>,
+    inner_completion: Option<Reg>,
 }
 
 struct TryCtx {
@@ -849,6 +862,9 @@ impl<'a> Compiler<'_, 'a> {
         match x {
             JsExpr::Number(n) => self.const_reg(*n),
             JsExpr::Ident(name) => {
+                if let Some(l) = self.loop_locals.iter().rev().find(|l| l.name == name.as_str()) {
+                    return Some(l.reg);
+                }
                 if let Some((_, reg)) = self.catch_params.iter().rev().find(|(n, _)| n == name.as_str()) {
                     return Some(*reg);
                 }
@@ -894,6 +910,9 @@ impl<'a> Compiler<'_, 'a> {
             }
             JsExpr::Call(call) if !call.optional => {
                 let args = &call.args;
+                if matches!(call.callee, JsExpr::Index { .. }) {
+                    return self.table_call(call, d);
+                }
                 if let JsExpr::Member(m) = &call.callee
                     && !m.optional
                     && m.prop == "charCodeAt"
@@ -954,6 +973,7 @@ impl<'a> Compiler<'_, 'a> {
                 Some(result)
             }
             JsExpr::Member(m) if !m.optional && m.prop == "length" => self.length(&m.object),
+            JsExpr::Member(m) if !m.optional => self.main_field_read(&m.object, &m.prop),
             JsExpr::Index {
                 object,
                 index,
@@ -1010,9 +1030,25 @@ impl<'a> Compiler<'_, 'a> {
                 delta,
                 prefix,
             } => {
+                if let JsExpr::Member(m) = &**target {
+                    if m.optional {
+                        return None;
+                    }
+                    return self.main_field_update(m, *delta, *prefix, d);
+                }
                 let JsExpr::Ident(name) = &**target else {
                     return None;
                 };
+                if let Some(l) = self.loop_locals.iter().rev().find(|l| l.name == name.as_str()) {
+                    let reg = l.reg;
+                    if !l.writable {
+                        return None;
+                    }
+                    let by = self.const_reg(*delta)?;
+                    let next = self.binary(JsBinOp::Add, reg, by)?;
+                    self.emit(Op::Copy(next, reg))?;
+                    return Some(if *prefix { next } else { reg });
+                }
                 if self.catch_params.iter().any(|(n, _)| n == name.as_str()) {
                     return None;
                 }
@@ -1031,7 +1067,30 @@ impl<'a> Compiler<'_, 'a> {
                     op => Some(op.arithmetic()?),
                 };
                 match &**target {
+                    JsExpr::Member(m) if !m.optional => {
+                        self.main_field_assign(m, op, value, d + 1)
+                    }
                     JsExpr::Ident(name) => {
+                        if let Some(l) = self.loop_locals.iter().rev().find(|l| l.name == name.as_str()) {
+                            let reg = l.reg;
+                            if !l.writable {
+                                return None;
+                            }
+                            let val = self.number(value, d + 1)?;
+                            let val = match op {
+                                Some(op) => {
+                                    self.emit(Op::Arithmetic(op, reg, val, reg))?;
+                                    reg
+                                }
+                                None => {
+                                    if val != reg {
+                                        self.emit(Op::Copy(val, reg))?;
+                                    }
+                                    val
+                                }
+                            };
+                            return Some(val);
+                        }
                         if self.catch_params.iter().any(|(n, _)| n == name.as_str()) {
                             return None;
                         }
@@ -1115,7 +1174,15 @@ impl<'a> Compiler<'_, 'a> {
                 }
             }
             JsStmt::Expr(x) => {
-                self.plan.completion = Completion::Number(self.expression(x, d + 1)?)
+                let value = self.expression(x, d + 1)?;
+                if let Some(target) = self.inner_completion {
+                    if value != target {
+                        self.emit(Op::Copy(value, target))?;
+                    }
+                    self.plan.completion = Completion::Number(target);
+                } else {
+                    self.plan.completion = Completion::Number(value);
+                }
             }
             JsStmt::VarDecl { kind, decls } => {
                 for (pat, init) in decls {
@@ -1209,6 +1276,7 @@ impl<'a> Compiler<'_, 'a> {
                     }
                 }
             }
+            JsStmt::For(f) => self.compile_nested_for(f, d + 1)?,
             _ => return None,
         }
         Some(())
