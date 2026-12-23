@@ -414,6 +414,7 @@ pub fn compute_fingerprint(
         doc_epoch: ctx.doc.epoch.get(),
         fonts_epoch: ctx.fonts.metrics_epoch(),
         images_revision,
+        media_generation: ctx.doc.media_generation,
         sheets: sheets.iter().map(|s| std::rc::Rc::as_ptr(s) as usize).collect(),
         interaction: interaction.clone(),
         dark_mode,
@@ -456,6 +457,7 @@ pub fn plan_update(
     if prev_fingerprint != *fresh
         || prev_fingerprint.animations_active
         || prev_fingerprint.style_feedback
+        || prev_fingerprint.media_generation != ctx.doc.media_generation
         || tree.has_typographic_pseudo_runs
         || ctx.styles.values().any(has_ch_dimensions)
         // Relative inline ancestors drive `inline_insets`, which reused
@@ -464,9 +466,6 @@ pub fn plan_update(
             .styles
             .values()
             .any(|st| st.position == Position::Relative && st.display == Display::Inline)
-        // Media surfaces (video frames/resolution) change intrinsic geometry
-        // without DOM mutations or stamps; such pages stay on the full path.
-        || !ctx.doc.media_surfaces.is_empty()
         // Floats interact through physical positions accumulated across
         // siblings; reused descendant heights keep rounding from their
         // previous slots, which can flip exact float-boundary comparisons.
@@ -634,6 +633,9 @@ fn build_with_cache(
                     | "select" | "button" | "fieldset" | "object" | "br"
             )
         });
+    let fullscreen_active = !ctx.doc.fullscreen.is_empty()
+        && ctx.doc.document_element() != Some(root_dom);
+    let modal_dialogs = ctx.doc.modal_dialogs.clone();
     let mut session = LayoutSession {
         text_cache,
         viewport_overflow,
@@ -722,10 +724,9 @@ fn build_with_cache(
     let mut node_bounds = HashMap::new();
     let mut max_y = vh;
     record_bounds(&mut root_box, &mut node_bounds, &mut max_y, false, None);
-    if !ctx.doc.fullscreen.is_empty() && ctx.doc.document_element() != Some(root_dom) {
+    if fullscreen_active {
         max_y = vh;
     }
-    let modal_dialogs = ctx.doc.modal_dialogs.clone();
     let crate::stacking::PreparedPlan {
         steps: plan,
         static_nodes,
@@ -745,6 +746,7 @@ fn build_with_cache(
         node_bounds,
         has_typographic_pseudo_runs,
         fingerprint: None,
+        pruned_dom_ids: std::mem::take(&mut session.prune_ids),
     }
 }
 
@@ -986,6 +988,7 @@ impl LayoutTree {
             node_bounds,
             has_typographic_pseudo_runs: false,
             fingerprint: None,
+            pruned_dom_ids: Vec::new(),
         }
     }
 }

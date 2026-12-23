@@ -719,6 +719,10 @@ pub struct Document {
     /// Per-tree-root mutation counters (excludes detached `alloc_node` calls and
     /// unrelated documents sharing this arena; used by DOM XPath iterators).
     tree_mutations: HashMap<NodeId, u64>,
+    /// Bumped whenever a media surface appears, changes its intrinsic
+    /// geometry, or disappears: none of that touches DOM mutation stamps,
+    /// so incremental layout fingerprints this counter separately.
+    pub media_generation: u64,
     /// Monotonic counter bumped by every [`Document::mark_node_mutated`]. Its
     /// value is written into the `subtree_mutation` stamps of the mutated node
     /// and all its ancestors, giving incremental layout an O(1) "did anything
@@ -784,6 +788,7 @@ impl Document {
             visual_generation: 1,
             tree_mutations: HashMap::new(),
             mutation_counter: 0,
+            media_generation: 0,
             id_generation: 1,
             id_index: Some(HashMap::new()),
             id_index_bytes: 0,

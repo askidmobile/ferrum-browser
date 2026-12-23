@@ -435,6 +435,7 @@ pub struct LayoutFingerprint {
     pub doc_epoch: u64,
     pub fonts_epoch: u64,
     pub images_revision: u64,
+    pub media_generation: u64,
     /// `Rc::as_ptr` values of the author stylesheet set, in document order.
     pub sheets: Vec<usize>,
     pub interaction: ferrum_css::InteractionState,
@@ -468,6 +469,9 @@ pub struct LayoutTree {
     /// Inputs of the most recent pass (build or update). `None` when the
     /// caller did not record them; incremental updates then refuse to run.
     pub fingerprint: Option<LayoutFingerprint>,
+    /// DOM nodes whose boxes were dropped during the most recent
+    /// incremental update (removed children). Empty after a full build.
+    pub pruned_dom_ids: Vec<NodeId>,
 }
 
 impl LayoutTree {

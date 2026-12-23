@@ -888,6 +888,7 @@ fn reset(rt: &mut JsRuntime, id: NodeId, cause: &'static str) {
     e.cached_rgba = None;
     e.generation = e.generation.wrapping_add(1);
     if rt.doc.media_surfaces.remove(&id).is_some() {
+        rt.doc.media_generation = rt.doc.media_generation.wrapping_add(1);
         rt.view.invalidate();
         rt.dom_mutated = true;
     }
@@ -1365,6 +1366,7 @@ fn present(rt: &mut JsRuntime, id: NodeId, now: f64) -> bool {
     let has_nv12 = pic.and_then(|p| p.nv12.as_ref()).is_some_and(|f| f.is_valid());
     let has_rgba = pic.is_some_and(|p| !p.rgba.is_empty());
     let next_gpu_overlay = want_gpu_nv12 && has_nv12 && !has_rgba;
+    let existed = rt.doc.media_surfaces.contains_key(&id);
     let surface = rt.doc.media_surfaces.entry(id).or_default();
     let time = seconds(e.position());
     let mut surface_updated = false;
@@ -1384,10 +1386,16 @@ fn present(rt: &mut JsRuntime, id: NodeId, now: f64) -> bool {
                 e.cached_rgba = p.to_rgba();
                 e.cached_rgba_serial = p.serial;
             }
+            if !existed || dims_changed {
+                rt.doc.media_generation = rt.doc.media_generation.wrapping_add(1);
+            }
             e.cached_rgba.clone()
         } else {
             None
         };
+        let dims_changed = existed
+            && (surface.width != pic.map_or(0, |p| p.width)
+                || surface.height != pic.map_or(0, |p| p.height));
         *surface = MediaSurface {
             width: pic.map_or(0, |p| p.width),
             height: pic.map_or(0, |p| p.height),

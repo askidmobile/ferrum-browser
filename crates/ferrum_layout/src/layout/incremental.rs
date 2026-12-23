@@ -61,6 +61,18 @@ impl TextLayoutCache {
         build_with_cache(ctx, Some(self), update, style_dirty_roots, style_dirty_all)
     }
 
+    /// Removes entries for DOM nodes dropped this pass. Incremental passes
+    /// keep live entries (their boxes may not have re-run their batches),
+    /// but removed nodes' text and runs must not accumulate toward the
+    /// cache limits.
+    pub(crate) fn remove_entries(&mut self, ids: &[NodeId]) {
+        for id in ids {
+            if let Some(lines) = self.entries.remove(id) {
+                self.run_count -= lines.runs.len();
+            }
+        }
+    }
+
     /// Drops entries no box referenced this pass. Incremental passes keep
     /// everything (their next full layout prunes naturally).
     pub(crate) fn finish_retain(&mut self, keep_all: bool) {
