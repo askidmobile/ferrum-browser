@@ -65,7 +65,7 @@ impl TextLayoutCache {
     /// keep live entries (their boxes may not have re-run their batches),
     /// but removed nodes' text and runs must not accumulate toward the
     /// cache limits.
-    pub(crate) fn remove_entries(&mut self, ids: &[NodeId]) {
+    pub fn remove_entries(&mut self, ids: &[NodeId]) {
         for id in ids {
             if let Some(lines) = self.entries.remove(id) {
                 self.run_count -= lines.runs.len();
