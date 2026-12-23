@@ -4458,6 +4458,15 @@ impl JsRuntime {
         self.checkpoint_inner(limit, false);
     }
 
+    /// Are microtask jobs, mutation records or child-frame microtasks still
+    /// pending? Embedder drains that must settle a script to idle use this
+    /// between bounded `drain_microtasks` checkpoints.
+    pub fn has_pending_jobs(&self) -> bool {
+        !self.microtasks.is_empty()
+            || self.doc.mutations.busy()
+            || crate::frames::live::any_child_microtasks_pending(self)
+    }
+
     /// Drains pending microtasks at a verified top-level boundary where no
     /// caller holds unrooted `ObjId`s on the Rust stack, allowing bounded
     /// mark-and-sweep GC between microtask jobs when allocations surge.

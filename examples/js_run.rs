@@ -43,9 +43,18 @@ fn main() {
         HttpClient::new(),
     );
     let result = rt.eval_parsed(&script, steps);
-    // Pending promise reactions settle synchronously; a script that only
-    // queues timers reports the completion value it already produced.
-    rt.drain_microtasks();
+    // Each drain checkpoint is bounded (4096 jobs), so scripts queuing more
+    // continuations need several rounds; keep draining until the queues are
+    // idle and report a script that never settles instead of silently
+    // comparing an unexecuted tail.
+    let mut rounds = 0;
+    while rt.has_pending_jobs() && rounds < 1024 {
+        rt.drain_microtasks();
+        rounds += 1;
+    }
+    if rt.has_pending_jobs() {
+        eprintln!("warning: {path}: microtasks did not settle after {rounds} drain rounds");
+    }
     match result {
         Ok(value) => println!("ok {}", rt.val_to_string(&value)),
         Err(e) => println!("throw {}", rt.format_console_val(&e, 0)),

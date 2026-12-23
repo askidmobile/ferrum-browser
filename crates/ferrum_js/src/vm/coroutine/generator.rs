@@ -361,6 +361,11 @@ fn drive_in_realm(
     mut request: bool,
     mut caller_has_frame: bool,
 ) -> Result<JsVal, JsVal> {
+    // Generators never enter the quick tier (`Coroutine`), but a compiled
+    // caller can resume one through the native `next` glue. Attribute the
+    // resumption's budget samples to the interpreted tier, overriding the
+    // caller's bytecode tier for this scope.
+    let _tier = crate::vm::quick::coverage::TierGuard::interpreted();
     let mut output = first;
     let mut budget = 100_000;
     loop {

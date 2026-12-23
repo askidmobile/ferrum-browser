@@ -110,7 +110,12 @@ def read_tsv(path):
 
 
 def compare(reference_rows, rows, modes, label, max_report):
-    """Diff every mode against the reference; returns semantic/infra/missing."""
+    """Diff every mode against the reference; returns semantic/infra/missing.
+
+    Each reference-versus-mode pair is classified independently: an
+    infrastructure failure in one mode must not mask a semantic regression
+    found in another mode for the same test.
+    """
     keys = set()
     for mode_rows in rows.values():
         keys |= set(mode_rows)
@@ -118,20 +123,17 @@ def compare(reference_rows, rows, modes, label, max_report):
     semantic, infra, missing = [], [], []
     for key in sorted(keys):
         reference = reference_rows.get(key)
-        outcomes = {name: rows[name].get(key) for name in modes}
-        if reference is None or any(status is None for status in outcomes.values()):
-            missing.append((key, {"reference": reference, **outcomes}))
-            continue
-        differing = {
-            name: status for name, status in outcomes.items() if status != reference
-        }
-        if not differing:
-            continue
-        entry = (key, {"reference": reference, **differing})
-        if any(INFRA.search(status) for status in differing.values()) or INFRA.search(reference):
-            infra.append(entry)
-        else:
-            semantic.append(entry)
+        for name in modes:
+            status = rows[name].get(key)
+            if reference is None or status is None:
+                missing.append((key, {"reference": reference, name: status}))
+                continue
+            if status == reference:
+                continue
+            if INFRA.search(status) or INFRA.search(reference):
+                infra.append((key, {"reference": reference, name: status}))
+            else:
+                semantic.append((key, {"reference": reference, name: status}))
     for entries, kind in ((semantic, "semantic"), (infra, "infra"), (missing, "missing")):
         for key, outcomes in entries[:max_report]:
             detail = " ".join(f"{name}={status}" for name, status in outcomes.items())
