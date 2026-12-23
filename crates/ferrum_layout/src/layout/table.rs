@@ -791,6 +791,14 @@ fn layout_table_model(
                     };
                     node.dims.content.height =
                         layout_inline_run_group(ctx, &mut node, nodes, origin.x + x, y, width, pos);
+                    // The anonymous inline cell lays its content directly;
+                    // propagate reuse guards or the row would mark the table
+                    // reuse-safe while a descendant resolves against an
+                    // external containing block.
+                    node.has_oof = node
+                        .children
+                        .iter()
+                        .any(|c| c.has_oof || is_out_of_flow(&c.style));
                     node.dom_node = None;
                     node
                 }
