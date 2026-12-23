@@ -142,3 +142,30 @@ fn bench_error_creation_costs() {
         println!("{label:28} median={ms:9.3}ms");
     }
 }
+
+#[test]
+fn stack_positions_are_current_at_error_creation() {
+    let mut rt = js_rt();
+    let out = eval(
+        &mut rt,
+        r#"
+function inner() {
+    const e = new Error('pos');
+    return e.stack;
+}
+function outer() {
+    const pad = 1;
+    return inner();
+}
+outer();
+"#,
+    );
+    assert!(
+        out.contains("at inner (https://stack.example/:3:"),
+        "inner frame must point at the `new Error` line:\n{out}"
+    );
+    assert!(
+        out.contains("at outer (https://stack.example/:8:"),
+        "outer frame must point at its current call line:\n{out}"
+    );
+}

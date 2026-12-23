@@ -394,12 +394,21 @@ fn drive_in_realm(
             let pushed_frame = if skip_push {
                 false
             } else if exec.func.is_some() || exec.origin.is_some() {
+                let positioned = exec.origin.is_some()
+                    || exec.func.is_some_and(|f| {
+                        matches!(
+                            &rt.heap[f.0].kind,
+                            ObjectKind::Function(JsFunction::User { ast, .. })
+                                if ast.source.is_some()
+                        )
+                    });
                 rt.active_calls.push(CallFrame {
                     fn_obj: exec.func,
                     label: None,
                     origin: exec.origin.clone(),
                     pos: exec.start_pos,
                     is_constructor: false,
+                    positioned,
                 });
                 true
             } else {

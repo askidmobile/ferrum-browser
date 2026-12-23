@@ -191,6 +191,9 @@ pub(crate) struct CallFrame {
     pub origin: Option<Arc<ScriptOrigin>>,
     pub pos: u32,
     pub is_constructor: bool,
+    // True when the frame has source positions (script/eval or a user
+    // function with a source span) and may receive set_frame_pos updates.
+    pub positioned: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -472,6 +475,10 @@ enum IdentCacheEntry {
     // Cached indices are validated against the slot's key on every use; a
     // delete/redefine that reorders slots simply misses and falls back.
     Global(JsString, u16, u16),
+    // Own data property of the realm global object resolved after the whole
+    // lexical chain missed. The slot key and descriptor are rechecked on
+    // every hit; `hops` is the number of scopes walked to the global object.
+    Prop(JsString, u16, u8),
 }
 
 enum IdentAssign {
@@ -3636,13 +3643,18 @@ impl JsRuntime {
 
     #[inline]
     pub(crate) fn set_frame_pos(&mut self, pos: u32) {
-        if pos != NO_POS
-            && let Some(frame) = self
-                .active_calls
-                .iter_mut()
-                .rev()
-                .find(|f| f.origin.is_some())
+        if pos == NO_POS {
+            return;
+        }
+        let calls = &mut self.active_calls;
+        if let Some(frame) = calls.last_mut()
+            && frame.positioned
         {
+            frame.pos = pos;
+            return;
+        }
+        let prior = calls.len().saturating_sub(1);
+        if let Some(frame) = calls[..prior].iter_mut().rev().find(|f| f.positioned) {
             frame.pos = pos;
         }
     }
@@ -3863,6 +3875,7 @@ impl JsRuntime {
                 origin: Some(orig),
                 pos: 0,
                 is_constructor: false,
+                positioned: true,
             });
             true
         } else {
@@ -4902,6 +4915,133 @@ impl JsRuntime {
     pub(crate) fn lookup_ident(&mut self, env: EnvId, name: &str) -> Result<JsVal, JsVal> {
         self.lookup_receiver_impl(env,name,&mut None,false,None)
     }
+
+    /// Whether a global-object property may be cached in `GlobalIc`/`Prop`.
+    /// Synthetic realm properties and named frame lookups must keep their
+    /// normal path; child realms use those.
+    #[inline]
+    fn global_prop_cacheable(&self, name: &str) -> bool {
+        matches!(self.heap[self.global_obj.0].kind, ObjectKind::Ordinary)
+            && !self.realms.has_children()
+            && name != classes::NEW_TARGET
+            && !matches!(
+                name,
+                "location"
+                    | "undefined"
+                    | "import"
+                    | "innerWidth"
+                    | "innerHeight"
+                    | "outerWidth"
+                    | "outerHeight"
+                    | "screenX"
+                    | "screenLeft"
+                    | "screenY"
+                    | "screenTop"
+                    | "scrollX"
+                    | "pageXOffset"
+                    | "scrollY"
+                    | "pageYOffset"
+            )
+            && !(!name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    #[inline]
+    pub(crate) fn global_ic_get(&self, ic: &GlobalIc, name: &str) -> Option<JsVal> {
+        let packed = ic.load();
+        if packed == 0
+            || (packed >> 48) as u16 != self.runtime_id
+            || ((packed >> 32) & 0xFFFF) as u16 != self.realms.current
+            || self.realms.has_children()
+            || !matches!(self.heap[self.global_obj.0].kind, ObjectKind::Ordinary)
+        {
+            return None;
+        }
+        let slot = ((packed & 0xFFFF) as usize).checked_sub(1)?;
+        let (key, entry) = self.heap[self.global_obj.0].props.small_at(slot)?;
+        if &**key == name && !entry.accessor {
+            Some(entry.value.clone())
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn global_ic_store(&mut self, ic: &GlobalIc, name: &str) {
+        if !self.global_prop_cacheable(name) {
+            return;
+        }
+        let props = &self.heap[self.global_obj.0].props;
+        let Some(idx) = props.small_index(name) else { return };
+        if idx >= u16::MAX as usize {
+            return;
+        }
+        let Some((key, entry)) = props.small_at(idx) else { return };
+        if &**key == name && !entry.accessor {
+            ic.store(self.runtime_id, self.realms.current, idx as u16);
+        }
+    }
+
+    /// Global fallback after every lexical scope on the chain has been checked
+    /// and missed (no `with`, module alias or TDZ hit).
+    pub(crate) fn lookup_ident_missed_env(
+        &mut self,
+        name: &str,
+        typeof_probe: bool,
+    ) -> Result<JsVal, JsVal> {
+        if name == "undefined" || name == classes::NEW_TARGET {
+            return Ok(JsVal::Undefined);
+        }
+        if name == "import" {
+            return Ok(self.classic_import());
+        }
+        let g = JsVal::Object(self.global_obj);
+        if self.has_prop_on_chain(self.global_obj, name) {
+            return self.get_prop(&g, name);
+        }
+        if let Some(nid) = self.dom_queries.document_id(&self.doc, name) {
+            return Ok(crate::web_apis::wrap_dom_node(self, nid));
+        }
+        if typeof_probe {
+            return Ok(JsVal::Undefined);
+        }
+        Err(self.throw_str(format!("ReferenceError: {name} is not defined")))
+    }
+
+    #[inline]
+    fn prop_cache_env_ok(&self, env: EnvId, hops: u8, name: &str) -> bool {
+        let mut cur = Some(env);
+        for _ in 0..hops {
+            let Some(id) = cur else { return false };
+            let scope = &self.envs[id.0];
+            if scope.with_object
+                || scope.with_active
+                || scope.bindings.contains_key(name)
+                || self.modules.alias(id, name)
+            {
+                return false;
+            }
+            cur = scope.parent;
+        }
+        true
+    }
+
+    /// Cache the own data property of the global object for an AST site.
+    #[inline]
+    fn ident_cache_global_prop(&mut self, key: usize, name: &str, hops: u8) {
+        if !self.global_prop_cacheable(name) {
+            return;
+        }
+        let props = &self.heap[self.global_obj.0].props;
+        let Some(idx) = props.small_index(name) else { return };
+        if idx >= u16::MAX as usize {
+            return;
+        }
+        let Some((slot_key, slot)) = props.small_at(idx) else { return };
+        if &**slot_key == name && !slot.accessor {
+            self.ident_cache
+                .insert(key, IdentCacheEntry::Prop(JsString::from(name), idx as u16, hops));
+        }
+    }
     #[inline]
     fn lookup_ident_cached(&mut self, key: usize, env: EnvId, name: &IdentExpr) -> Result<JsVal, JsVal> {
         let scope = &self.envs[env.0];
@@ -4953,6 +5093,18 @@ impl JsRuntime {
                         {
                             return Ok(entry.val.clone());
                         }
+                    }
+                }
+                IdentCacheEntry::Prop(cached_name, slot, hops) => {
+                    if &**cached_name == name
+                        && !self.realms.has_children()
+                        && self.prop_cache_env_ok(env, *hops, name)
+                        && let Some((k, entry)) =
+                            self.heap[self.global_obj.0].props.small_at(*slot as usize)
+                        && &**k == name
+                        && !entry.accessor
+                    {
+                        return Ok(entry.value.clone());
                     }
                 }
             }
@@ -5009,7 +5161,16 @@ impl JsRuntime {
         // Fallback to global object properties (`window.*`, DOM element IDs per HTML5 spec!)
         let g = JsVal::Object(self.global_obj);
         if self.has_prop_on_chain(self.global_obj, name) {
-            return self.get_prop(&g, name);
+            let result = self.get_prop(&g, name);
+            if result.is_ok()
+                && let Some(key) = cache_key
+                && !saw_with
+                && !self.envs[env.0].with_active
+                && hops <= u8::MAX as u16
+            {
+                self.ident_cache_global_prop(key, name, hops as u8);
+            }
+            return result;
         }
         if let Some(nid) = self.dom_queries.document_id(&self.doc, name) {
             return Ok(crate::web_apis::wrap_dom_node(self, nid));
@@ -5070,6 +5231,17 @@ impl JsRuntime {
                             hops: 0,
                             cached: true,
                         });
+                    }
+                }
+                Some(IdentCacheEntry::Prop(cached_name, slot, hops)) => {
+                    if &**cached_name == name
+                        && !self.realms.has_children()
+                        && self.prop_cache_env_ok(env, *hops, name)
+                        && let Some((k, _)) =
+                            self.heap[self.global_obj.0].props.small_at(*slot as usize)
+                        && &**k == name
+                    {
+                        return Ok(IdentAssign::Global);
                     }
                 }
                 _ => {}
@@ -5150,6 +5322,27 @@ impl JsRuntime {
                     return Err(self.throw_str("ReferenceError: binding is not initialized"));
                 }
                 if binding_env == self.global_env && !lexical {
+                    let cached_global = if name != "location"
+                        && !self.envs[env.0].with_active
+                        && let Some(key) = cache_key
+                    {
+                        match self.ident_cache.get(key) {
+                            Some(IdentCacheEntry::Global(cached_name, env_idx, prop_idx))
+                                if &**cached_name == name =>
+                            {
+                                Some((*env_idx, *prop_idx))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((env_idx, prop_idx)) = cached_global
+                        && let Some(result) =
+                            self.assign_global_cached(name, &val, strict, env_idx, prop_idx)
+                    {
+                        return result;
+                    }
                     let result = self.write_property(&JsVal::Object(self.global_obj), name, val, true, strict);
                     if result.is_ok()
                         && !cached
@@ -5206,7 +5399,13 @@ impl JsRuntime {
         env_idx: u16,
         prop_idx: u16,
     ) -> Option<Result<(), JsVal>> {
-        if env_idx == NO_CACHE_INDEX {
+        if env_idx == NO_CACHE_INDEX
+            || prop_idx == NO_CACHE_INDEX
+            || name == "location"
+            || name.starts_with("on")
+            || crate::events::is_event(self, self.global_obj)
+            || !matches!(self.heap[self.global_obj.0].kind, ObjectKind::Ordinary)
+        {
             return None;
         }
         let (lexical, readonly_silent, is_const) = {
@@ -6678,19 +6877,22 @@ impl JsRuntime {
         let first_scope=self.call_scopes.len();
         let mut next=None;
         let frame_for = |heap: &[JsObject], id: ObjId, is_ctor: bool| -> CallFrame {
-            let (origin, pos) = match &heap[id.0].kind {
+            // User frames derive their origin from the function's AST when a
+            // trace is captured; avoid an Arc clone on every call.
+            let (pos, positioned) = match &heap[id.0].kind {
                 ObjectKind::Function(JsFunction::User { ast, .. }) => match &ast.source {
-                    Some(src) => (Some(Arc::clone(&src.origin)), src.start),
-                    None => (None, 0),
+                    Some(src) => (src.start, true),
+                    None => (0, false),
                 },
-                _ => (None, 0),
+                _ => (0, false),
             };
             CallFrame {
                 fn_obj: Some(id),
                 label: None,
-                origin,
+                origin: None,
                 pos,
                 is_constructor: is_ctor,
+                positioned,
             }
         };
         let initial_frame = frame_for(&self.heap, fn_obj, new_target.is_some());
@@ -6919,7 +7121,7 @@ impl JsRuntime {
                     && !ast.is_generator
                     && ast.simple_params
                     && home.is_none()
-                    && quick::tiny_body(&ast)
+                    && ast.quick.tiny(&ast)
                 {
                     match ast.body.as_slice() {
                         [] | [JsStmt::Return(None) | JsStmt::Empty] => return Ok(JsVal::Undefined),
@@ -7869,10 +8071,25 @@ impl JsRuntime {
         env: EnvId,
         this_val: &JsVal,
     ) -> Result<StmtFlow, JsVal> {
-        let try_env = self.alloc_env(Some(env), false);
-        self.envs[try_env.0].tail_calls = false;
-        self.block_declarations(try_block, try_env);
-        let mut outcome = self.exec_stmt_list(try_block, try_env, this_val.clone());
+        let try_needs_env = try_block.iter().any(Self::stmt_needs_block_scope);
+        let mut outcome = if try_needs_env {
+            let try_env = self.alloc_env(Some(env), false);
+            self.envs[try_env.0].tail_calls = false;
+            self.block_declarations(try_block, try_env);
+            self.exec_stmt_list(try_block, try_env, this_val.clone())
+        } else {
+            // No lexical declarations: run in the surrounding scope, but keep
+            // returns from tail-calling past this try's handlers.
+            let tail = self.envs[env.0].tail_calls;
+            if tail {
+                self.envs[env.0].tail_calls = false;
+            }
+            let result = self.exec_sequence(try_block, env, this_val);
+            if tail {
+                self.envs[env.0].tail_calls = true;
+            }
+            result
+        };
 
         if let Err(err_val) = outcome {
             if let Some(cb) = catch_block {
@@ -7880,21 +8097,66 @@ impl JsRuntime {
                 // first statement; hand the handler one bounded budget so
                 // recovery code runs once (see grant_catch_grace).
                 self.grant_catch_grace();
-                let catch_env = self.alloc_env(Some(env), false);
-                if finally_block.is_some() {
-                    self.envs[catch_env.0].tail_calls = false;
-                }
-                let bound = if let Some(pat) = catch_param {
-                    self.envs[catch_env.0].catch_parameter = true;
-                    self.predeclare(pat, catch_env);
-                    self.bind_pattern(catch_env, pat, err_val, Some(VarKind::Let), this_val)
-                } else {
-                    Ok(())
+                let catch_scope = match catch_param {
+                    Some(pat) => {
+                        let catch_env = self.alloc_env(Some(env), false);
+                        if finally_block.is_some() {
+                            self.envs[catch_env.0].tail_calls = false;
+                        }
+                        self.envs[catch_env.0].catch_parameter = true;
+                        if let BindingPattern::Ident(name) = &**pat {
+                            // Simple identifier parameter: bind once instead
+                            // of predeclare (TDZ) followed by bind_pattern.
+                            self.envs[catch_env.0].bindings.insert_unique_shaped(
+                                JsString::from(name.as_str()),
+                                EnvEntry {
+                                    val: err_val,
+                                    is_const: false,
+                                    readonly_silent: false,
+                                    uninitialized: false,
+                                    lexical: true,
+                                    deletable: false,
+                                },
+                                0,
+                            );
+                            Ok(catch_env)
+                        } else {
+                            self.predeclare(pat, catch_env);
+                            match self.bind_pattern(
+                                catch_env,
+                                pat,
+                                err_val,
+                                Some(VarKind::Let),
+                                this_val,
+                            ) {
+                                Ok(()) => Ok(catch_env),
+                                Err(err) => Err(err),
+                            }
+                        }
+                    }
+                    None => Ok(env),
                 };
-                outcome = bound.and_then(|()| {
-                    let inner = self.alloc_env(Some(catch_env), false);
-                    self.block_declarations(cb, inner);
-                    self.exec_stmt_list(cb, inner, this_val.clone())
+                outcome = catch_scope.and_then(|base_scope| {
+                    if cb.iter().any(Self::stmt_needs_block_scope) {
+                        let inner = self.alloc_env(Some(base_scope), false);
+                        if finally_block.is_some() {
+                            self.envs[inner.0].tail_calls = false;
+                        }
+                        self.block_declarations(cb, inner);
+                        self.exec_stmt_list(cb, inner, this_val.clone())
+                    } else {
+                        let disable_tail = base_scope == env
+                            && finally_block.is_some()
+                            && self.envs[env.0].tail_calls;
+                        if disable_tail {
+                            self.envs[env.0].tail_calls = false;
+                        }
+                        let result = self.exec_sequence(cb, base_scope, this_val);
+                        if disable_tail {
+                            self.envs[env.0].tail_calls = true;
+                        }
+                        result
+                    }
                 });
             } else {
                 outcome = Err(err_val);
@@ -7903,9 +8165,14 @@ impl JsRuntime {
 
         if let Some(fb) = finally_block {
             self.grant_catch_grace();
-            let fin_env = self.alloc_env(Some(env), false);
-            self.block_declarations(fb, fin_env);
-            match self.exec_stmt_list(fb, fin_env, this_val.clone()) {
+            let result = if fb.iter().any(Self::stmt_needs_block_scope) {
+                let fin_env = self.alloc_env(Some(env), false);
+                self.block_declarations(fb, fin_env);
+                self.exec_stmt_list(fb, fin_env, this_val.clone())
+            } else {
+                self.exec_sequence(fb, env, this_val)
+            };
+            match result {
                 Ok(StmtFlow::Normal(_) | StmtFlow::Empty) => {}
                 override_flow => return override_flow.map(StmtFlow::statement),
             }
