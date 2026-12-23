@@ -65,6 +65,19 @@ pub(crate) const WORKER_TASK_STEP_BUDGET: usize = (usize::MAX / 2) & !1023;
 /// The grant is never renewed: once spent, every later budget request
 /// fails again, so endless recovery loops still terminate.
 const CATCH_GRACE_STEP_BUDGET: usize = TASK_STEP_BUDGET / 64;
+
+/// v2 execution-path switch (plan §2.3, stage 1 item 5): `FERRUM_V2=on`
+/// lazily compiles and runs eligible user functions on the register
+/// bytecode interpreter; any other value keeps the default AST paths. The
+/// flag reads once per runtime and is overridable from tests/differential
+/// tooling through [`JsRuntime::set_v2_mode`].
+fn v2_mode_from_env() -> bool {
+    matches!(
+        std::env::var("FERRUM_V2").as_deref(),
+        Ok("on") | Ok("1") | Ok("true")
+    )
+}
+
 mod promise;
 pub(crate) mod wasm;
 mod chain;
@@ -399,13 +412,20 @@ pub struct JsRuntime {
     granted_catch_grace: bool,
     pub call_depth: usize,
     pub(crate) active_calls: Vec<CallFrame>,
+    /// v2 bytecode engine state (plan §2.3): descriptor table, live frames
+    /// and coverage counters. Frames double as GC roots (see the mark phase).
+    pub(crate) v2: crate::v2::exec::V2State,
+    /// Execution-path switch: `FERRUM_V2=on` routes eligible user functions
+    /// through the v2 bytecode interpreter; the default keeps every call on
+    /// the existing paths.
+    pub(crate) v2_mode: bool,
     template_objects: FxHashMap<usize,(std::sync::Weak<TemplateParts>,ObjId)>,
     converting: Vec<ObjId>,
     joining: Vec<ObjId>,
     free_objs: Vec<usize>,
     free_envs: Vec<usize>,
     // Empty buffers only. Scripts and closures never retain borrowed arguments.
-    free_args: Vec<Vec<JsVal>>,
+    pub(crate) free_args: Vec<Vec<JsVal>>,
     // Lexical scopes created under a call may be recycled immediately
     // once it returns, except for scopes referenced by closures, modules
     // and suspended execution contexts.
@@ -831,6 +851,8 @@ impl JsRuntime {
             page_loading: false,
             call_depth: 0,
             active_calls: Vec::new(),
+            v2: crate::v2::exec::V2State::default(),
+            v2_mode: v2_mode_from_env(),
             template_objects: fx_hash_map(),
             converting: Vec::new(),
             joining: Vec::new(),
@@ -2159,6 +2181,19 @@ impl JsRuntime {
         self.collect_garbage_mode(false);
     }
 
+    /// Override the `FERRUM_V2` execution-path switch for this runtime
+    /// (differential testing and the coverage harness).
+    pub(crate) fn set_v2_mode(&mut self, on: bool) {
+        self.v2_mode = on;
+    }
+
+    /// Snapshot of the v2 coverage counters (calls, flat calls, bridge
+    /// calls, per-reason rejections) — used by the coverage example and the
+    /// differential tooling.
+    pub fn v2_coverage(&self) -> crate::v2::exec::V2Coverage {
+        self.v2.coverage()
+    }
+
     fn collect_garbage_mode(&mut self, automatic: bool) {
         if self.call_depth > 0 {
             return;
@@ -2269,6 +2304,31 @@ impl JsRuntime {
         for frame in &self.active_calls {
             if let Some(fn_id) = frame.fn_obj {
                 mark_obj(fn_id, &mut obj_marked, &mut obj_work);
+            }
+        }
+        // v2 interpreter frames are roots: register files, string-const
+        // caches and `this` hold V2Val words — object arena indices join
+        // the object worklist, heap-table descriptors are marked so the v2
+        // sweep below keeps them. The frames are empty unless a v2
+        // activation is parked here (tests, or future re-entrant paths).
+        {
+            use crate::v2::value::V2Value;
+            for frame in &self.v2.frames {
+                mark_obj(frame.fn_obj, &mut obj_marked, &mut obj_work);
+                mark_env(frame.closure, &mut env_marked, &mut env_work);
+                for value in frame
+                    .regs
+                    .iter()
+                    .chain(&frame.consts)
+                    .chain(std::iter::once(&frame.this))
+                {
+                    if let Some((idx, _)) = value.as_object() {
+                        mark_obj(ObjId::new(idx), &mut obj_marked, &mut obj_work);
+                    }
+                    if let Some(d) = value.as_heap_ref() {
+                        self.v2.heap.mark(d);
+                    }
+                }
             }
         }
         mark_env(self.global_env, &mut env_marked, &mut env_work);
@@ -2943,6 +3003,10 @@ impl JsRuntime {
         Self::shrink_arena(&mut self.retained_scopes, 4096);
         Self::shrink_arena(&mut self.free_envs, 4096);
 
+        // v2 descriptor table: everything a live v2 frame marked survives;
+        // unreachable strings/symbols/bigints free their slots for reuse.
+        self.v2.sweep_heap();
+
         obj_marked.truncate(new_heap_len);
         Self::shrink_scratch(&mut obj_marked, new_heap_len, 4096);
         env_marked.truncate(new_env_len);
@@ -3192,14 +3256,14 @@ impl JsRuntime {
         self.throw_str(msg)
     }
 
-    fn reference_key(&mut self, target:&JsVal, index:JsVal, write: bool) -> Result<JsString, JsVal> {
+    pub(crate) fn reference_key(&mut self, target:&JsVal, index:JsVal, write: bool) -> Result<JsString, JsVal> {
         if target.is_nullish() {
             return Err(self.nullish_property_error(target, &index, write));
         }
         self.property_key(index)
     }
 
-    fn get_computed(&mut self, target:&JsVal, index:JsVal) -> Result<JsVal, JsVal> {
+    pub(crate) fn get_computed(&mut self, target:&JsVal, index:JsVal) -> Result<JsVal, JsVal> {
         if let JsVal::Number(n) = index {
             let small=n as u32;
             if small as f64 == n && small != u32::MAX {
@@ -5733,7 +5797,7 @@ impl JsRuntime {
     }
 
     #[inline]
-    fn set_member_ic(
+    pub(crate) fn set_member_ic(
         &mut self,
         target: &JsVal,
         key: &str,
@@ -6103,7 +6167,7 @@ impl JsRuntime {
         self.write_property(target,key,val,true,false)
     }
 
-    fn write_property(&mut self,target:&JsVal,key:&str,val:JsVal,walk_chain:bool,strict:bool)->Result<(),JsVal>{
+    pub(crate) fn write_property(&mut self,target:&JsVal,key:&str,val:JsVal,walk_chain:bool,strict:bool)->Result<(),JsVal>{
         let JsVal::Object(obj_id) = *target else {
             if target.is_nullish() {
                 let kind = if matches!(target, JsVal::Null) { "null" } else { "undefined" };
@@ -6478,6 +6542,18 @@ impl JsRuntime {
         // consecutive compiled calls. Keep realm switches and boxing on
         // the generic path, and retain a strong owner across nested calls.
         let function = &self.heap[fn_obj.0];
+        // With v2 enabled, functions the v2 compiler accepts route through
+        // the generic path (v2 hook) even when quick code exists; rejected
+        // ones keep the quick fast path below.
+        if self.v2_mode
+            && new_target.is_none()
+            && let ObjectKind::Function(JsFunction::User { ast, .. }) = &function.kind
+        {
+            let v2_ok = crate::v2::exec::compiled(ast).is_ok();
+            if v2_ok {
+                return self.call_generic(fn_obj, this_val, args, new_target, next);
+            }
+        }
         if new_target.is_none() && !fn_obj.is_html_dda()
             && function.realm == self.realms.current
             && let ObjectKind::Function(JsFunction::User { ast, closure, extra }) = &function.kind
@@ -6659,6 +6735,24 @@ impl JsRuntime {
                 } else {
                     this_val
                 };
+                // v2 register bytecode (FERRUM_V2=on): compile eligible
+                // functions on first call and execute them on the flat-frame
+                // interpreter. Everything the compiler rejects keeps the
+                // path below untouched, whole.
+                if self.v2_mode
+                    && new_target.is_none()
+                    && !self.envs[closure.0].with_active
+                    && let Some(result) = crate::v2::exec::try_call(
+                        self,
+                        fn_obj,
+                        &ast,
+                        closure,
+                        effective_this.clone(),
+                        args,
+                    )
+                {
+                    return result;
+                }
                 // The compiler rejects super, private names and dynamic
                 // lookup. An ordinary method may use its actual receiver.
                 let candidate = new_target.is_none() && !self.envs[closure.0].with_active;
@@ -6871,7 +6965,7 @@ impl JsRuntime {
     }
 
     #[inline]
-    fn check_budget(&mut self) -> Result<(), JsVal> {
+    pub(crate) fn check_budget(&mut self) -> Result<(), JsVal> {
         if self.step_budget & 1023 == 0 {
             if ferrum_platform::stack_is_low() {
                 return Err(self.throw_str("RangeError: Maximum call stack size exceeded"));
@@ -8511,7 +8605,7 @@ impl JsRuntime {
     }
 
     // Same dispatcher for interpreted and compiled non-spread calls.
-    fn invoke_simple(&mut self, id: ObjId, receiver: JsVal, vals: &[JsVal], call_pos: u32) -> Result<JsVal, JsVal> {
+    pub(crate) fn invoke_simple(&mut self, id: ObjId, receiver: JsVal, vals: &[JsVal], call_pos: u32) -> Result<JsVal, JsVal> {
         debug_assert!(vals.len() <= 8);
         self.set_frame_pos(call_pos);
         if let ObjectKind::Function(JsFunction::Native { func, name }) =
@@ -8949,7 +9043,7 @@ impl JsRuntime {
         Ok(primitive.to_number())
     }
 
-    fn eval_bin_op(&mut self, op: JsBinOp, l: JsVal, r: JsVal) -> Result<JsVal, JsVal> {
+    pub(crate) fn eval_bin_op(&mut self, op: JsBinOp, l: JsVal, r: JsVal) -> Result<JsVal, JsVal> {
         Ok(match op {
             JsBinOp::Add | JsBinOp::Sub | JsBinOp::Mul | JsBinOp::Div | JsBinOp::Rem
             | JsBinOp::Pow | JsBinOp::BitAnd | JsBinOp::BitOr | JsBinOp::BitXor
@@ -8978,7 +9072,7 @@ impl JsRuntime {
         })
     }
 
-    fn recycle_args(&mut self,mut args:Vec<JsVal>) {
+    pub(crate) fn recycle_args(&mut self,mut args:Vec<JsVal>) {
         if (1..=32).contains(&args.capacity()) && self.free_args.len()<48 {
             args.clear();
             self.free_args.push(args);

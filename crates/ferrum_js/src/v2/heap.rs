@@ -147,6 +147,17 @@ impl HeapTable {
         }
     }
 
+    /// JS truthiness of a descriptor: the empty string is falsy, symbols
+    /// and bigints are always truthy (used by the v2 interpreter's branch
+    /// ops without unpacking the value into a `JsVal`).
+    pub fn is_truthy(&self, idx: u32) -> bool {
+        match &self.slots[idx as usize] {
+            Some(HeapEntry::Str(s)) => !s.is_empty(),
+            Some(HeapEntry::Symbol(_)) | Some(HeapEntry::BigInt(_)) => true,
+            None => false,
+        }
+    }
+
     /// Mark a descriptor as reachable for the next sweep.
     pub fn mark(&mut self, idx: u32) {
         self.marks[idx as usize] = true;
