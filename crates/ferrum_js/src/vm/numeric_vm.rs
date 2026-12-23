@@ -39,6 +39,18 @@ pub static JS_VM_HELPERS: VmHelpers = VmHelpers {
     store_slow: js_vm_store_slow,
 };
 
+#[cfg(test)]
+std::thread_local! {
+    /// Test switch allowing end-to-end tests (e.g. `numeric_fn`) to force the
+    /// portable reference interpreter for `exec_bytecode`.
+    static FORCE_PORTABLE_EXEC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_force_portable(on: bool) -> bool {
+    FORCE_PORTABLE_EXEC.with(|cell| cell.replace(on))
+}
+
 #[inline]
 unsafe fn store_seq_elem(s: &SeqDesc, idx: usize, val: f64) {
     // SAFETY: Caller guarantees `idx < s.len` and `s.ptr` is writable for `s.kind`.
@@ -166,12 +178,14 @@ fn check_index(v: f64, len: usize) -> Option<usize> {
 /// - All pointers in `ctx` (`code`, `regs`, `seqs`, `consts`, `stores`) and
 ///   jump targets / register indices (`< 128`) must be valid as produced by the compiler.
 pub unsafe fn exec_bytecode_portable(ctx: &mut VmExecCtx) {
-    let mut pc = 0usize;
+    let mut pc = ctx.resume_pc as usize;
     let mut budget = ctx.budget_iters;
+    let mut regs_off = ctx.frame_depth as usize * REGISTERS;
+    let regs_ptr = ctx.regs;
     // SAFETY: Caller validates bytecode registers, constants, jump targets, and sequence pointers.
     unsafe {
-        let regs = std::slice::from_raw_parts_mut(ctx.regs, REGISTERS);
         loop {
+            let regs = std::slice::from_raw_parts_mut(regs_ptr.add(regs_off), REGISTERS);
             let inst = *ctx.code.add(pc);
             let dst = inst.dst as usize;
             let a = inst.a as usize;
@@ -341,7 +355,72 @@ pub unsafe fn exec_bytecode_portable(ctx: &mut VmExecCtx) {
                 OP_RETURN => {
                     ctx.completion_val = regs[a];
                     ctx.exit_status = EXIT_RETURN;
+                    ctx.resume_pc = pc as u32;
+                    ctx.budget_left = budget;
                     return;
+                }
+                OP_CALL => {
+                    if inst.imm != 0 {
+                        ctx.exit_status = EXIT_DEOPT;
+                        break;
+                    }
+                    let depth = ctx.frame_depth as usize;
+                    if depth >= ctx.frame_limit as usize || ctx.frames.is_null() {
+                        ctx.exit_status = EXIT_STACK_OVERFLOW;
+                        break;
+                    }
+                    let cost = ctx.call_cost as u64;
+                    if budget < cost {
+                        ctx.exit_status = EXIT_BUDGET;
+                        break;
+                    }
+                    let argc = inst.b as usize;
+                    let arg_base = inst.a as usize;
+                    if arg_base + argc > REGISTERS || inst.dst as usize >= REGISTERS {
+                        ctx.exit_status = EXIT_DEOPT;
+                        break;
+                    }
+                    budget -= cost;
+                    let frame = &mut *ctx.frames.add(depth);
+                    frame.return_pc = (pc + 1) as u32;
+                    frame.dst = inst.dst as u32;
+                    frame.callee = 0;
+                    frame._pad = 0;
+                    for i in 0..argc {
+                        let value = regs[arg_base + i];
+                        *regs_ptr.add(regs_off + REGISTERS + i) = value;
+                    }
+                    ctx.frame_depth = (depth + 1) as u32;
+                    regs_off += REGISTERS;
+                    pc = 0;
+                    continue;
+                }
+                OP_RET => {
+                    if a >= REGISTERS {
+                        ctx.exit_status = EXIT_DEOPT;
+                        break;
+                    }
+                    let value = regs[a];
+                    if ctx.frame_depth == 0 {
+                        ctx.completion_val = value;
+                        ctx.exit_status = EXIT_RETURN;
+                        ctx.resume_pc = pc as u32;
+                        ctx.budget_left = budget;
+                        return;
+                    }
+                    let depth = (ctx.frame_depth - 1) as usize;
+                    let frame = &*ctx.frames.add(depth);
+                    let dst = frame.dst as usize;
+                    let return_pc = frame.return_pc as usize;
+                    if dst >= REGISTERS {
+                        ctx.exit_status = EXIT_DEOPT;
+                        break;
+                    }
+                    ctx.frame_depth = depth as u32;
+                    regs_off -= REGISTERS;
+                    *regs_ptr.add(regs_off + dst) = value;
+                    pc = return_pc;
+                    continue;
                 }
                 _ => {
                     ctx.exit_status = EXIT_DEOPT;
@@ -350,8 +429,10 @@ pub unsafe fn exec_bytecode_portable(ctx: &mut VmExecCtx) {
             }
             pc += 1;
         }
-        if ctx.completion_reg >= 0 {
-            ctx.completion_val = regs[ctx.completion_reg as usize];
+        ctx.resume_pc = pc as u32;
+        ctx.budget_left = budget;
+        if ctx.completion_reg >= 0 && ctx.exit_status != EXIT_RETURN {
+            ctx.completion_val = *regs_ptr.add(regs_off + ctx.completion_reg as usize);
         }
     }
 }
@@ -374,7 +455,11 @@ pub unsafe fn exec_bytecode(ctx: &mut VmExecCtx) {
     if ctx.helpers.is_null() {
         ctx.helpers = &JS_VM_HELPERS;
     }
-    if uses_native_vm() {
+    #[cfg(test)]
+    let force_portable = FORCE_PORTABLE_EXEC.with(|cell| cell.get());
+    #[cfg(not(test))]
+    let force_portable = false;
+    if uses_native_vm() && !force_portable {
         // SAFETY: Validated `VmExecCtx` with non-null `helpers`.
         if unsafe { ferrum_platform::js_vm::try_exec_native(ctx) } {
             return;
@@ -527,6 +612,12 @@ mod tests {
             completion_reg,
             _pad: 0,
             helpers: &JS_VM_HELPERS,
+            frames: std::ptr::null_mut(),
+            frame_limit: 0,
+            frame_depth: 0,
+            resume_pc: 0,
+            call_cost: 0,
+            budget_left: 0,
         };
 
         // SAFETY: Test harness allocates independent buffers, bitmaps, and registers
@@ -1028,6 +1119,12 @@ mod tests {
             completion_reg: 2,
             _pad: 0,
             helpers: std::ptr::null(),
+            frames: std::ptr::null_mut(),
+            frame_limit: 0,
+            frame_depth: 0,
+            resume_pc: 0,
+            call_cost: 0,
+            budget_left: 0,
         };
         // SAFETY: Valid test context; `exec_bytecode` populates `helpers` when null.
         unsafe { exec_bytecode(&mut ctx) };
@@ -2192,7 +2289,11 @@ mod tests {
         let mut terminated_end = false;
 
         for (pc, inst) in code.iter().enumerate() {
-            assert!(inst.op <= OP_RETURN, "invalid opcode {} at pc {pc}", inst.op);
+            assert!(
+                inst.op <= OP_RETURN || inst.op == OP_CALL || inst.op == OP_RET,
+                "invalid opcode {} at pc {pc}",
+                inst.op
+            );
             assert!((inst.dst as usize) < REGISTERS, "dst out of range at pc {pc}");
             if !matches!(inst.op, OP_CHECK_INDEX | OP_LOAD_SEQ | OP_FORWARD_F64) {
                 assert!((inst.a as usize) < REGISTERS, "a out of range at pc {pc}");
@@ -2273,7 +2374,15 @@ mod tests {
                         terminated_end = true;
                     }
                 }
-                OP_DONE | OP_RETURN => {
+                OP_CALL => {
+                    assert_eq!(inst.imm, 0, "OP_CALL callee_id must be 0 at pc {pc}");
+                    assert!(
+                        (inst.a as usize) + (inst.b as usize) <= REGISTERS,
+                        "OP_CALL argument window out of range at pc {pc}"
+                    );
+                    assert!(inst.b as usize <= 8, "OP_CALL argc too large at pc {pc}");
+                }
+                OP_DONE | OP_RETURN | OP_RET => {
                     if pc + 1 == code.len() {
                         terminated_end = true;
                     }
@@ -2287,6 +2396,7 @@ mod tests {
                 inst.op,
                 OP_LOAD_CONST
                     | OP_MOVE
+                    | OP_CALL
                     | OP_ADD
                     | OP_SUB
                     | OP_MUL

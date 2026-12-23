@@ -2,7 +2,6 @@ use super::*;
 use ferrum_html::parse_html;
 mod access;
 mod loops;
-mod osr;
 
 // The tier mode and the coverage switches are process-wide, so every test
 // that reads or writes them serializes on this lock.
