@@ -853,3 +853,35 @@ fn coverage_counters_separate_calls_steps_and_reasons() {
     let _ = coverage::take_coverage();
     coverage::set_enabled(false);
 }
+
+#[test]
+fn compiled_global_callee_tracks_delete_define_and_accessor() {
+    let _lock = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let source = concat!(
+        "Object.defineProperty(globalThis,'helper',{",
+        "value:function(){return 1},writable:true,configurable:true});",
+        "function subject(){return helper()}"
+    );
+    let script = r#"
+var log=[];
+function run(){return subject()}
+for(let i=0;i<100;i++)run();
+log.push(run());
+delete globalThis.helper;
+log.push(typeof helper);
+Object.defineProperty(globalThis,'helper',{value:function(){return 2},writable:true,configurable:true});
+log.push(run());
+Object.defineProperty(globalThis,'helper',{get:function(){return function(){return 3}},configurable:true});
+log.push(run());
+Object.defineProperty(globalThis,'helper',{value:function(){return 4},writable:false,configurable:true});
+log.push(run());
+globalThis.helper=function(){return 5};
+log.push(run());
+var scope={helper:function(){return 6}};
+with(scope){log.push(helper());log.push(run())}
+log.join(',')
+"#;
+    let expected = execute(source, script, false);
+    assert_eq!(expected.0, "1,undefined,2,3,4,4,6,4");
+    assert_eq!(execute(source, script, true), expected);
+}
