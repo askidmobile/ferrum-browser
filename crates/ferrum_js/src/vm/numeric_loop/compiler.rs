@@ -237,7 +237,8 @@ fn collect_local_decls(
                     collect_local_decls(std::slice::from_ref(eb), out, true)?;
                 }
             }
-            _ => {}
+            JsStmt::Empty | JsStmt::Strict | JsStmt::Expr(_) | JsStmt::Return(_) => {}
+            _ => return None,
         }
     }
     Some(())
@@ -336,6 +337,9 @@ impl<'a> Compiler<'_, 'a> {
         Some(d)
     }
     fn binding(&self, name: &str) -> Option<(EnvId, &JsVal, bool, bool)> {
+        if self.catch_params.iter().any(|(n, _)| n == name) {
+            return None;
+        }
         let mut scope = Some(self.env);
         let rt = &*self.rt;
         while let Some(id) = scope {
@@ -460,6 +464,9 @@ impl<'a> Compiler<'_, 'a> {
         Some(())
     }
     fn resolve_function(&self, name: &str) -> Option<ObjId> {
+        if self.catch_params.iter().any(|(n, _)| n == name) {
+            return None;
+        }
         let base = self.frames.last().map_or(self.env, |f| f.closure);
         resolve_fn_object(&*self.rt, base, name)
     }
@@ -1161,7 +1168,7 @@ impl<'a> Compiler<'_, 'a> {
     }
 
     fn compile_try_catch(&mut self, t: &'a TryStmt, d: usize) -> Option<()> {
-        if self.try_ctx.len() >= 4 || !self.frames.is_empty() {
+        if !self.try_ctx.is_empty() || !self.frames.is_empty() {
             return None;
         }
         let catch_block = t.catch_block.as_deref()?;

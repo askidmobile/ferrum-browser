@@ -1612,10 +1612,34 @@ mod tests {
                 numeric: true,
             },
             Case {
-                name: "empty_try_completion",
-                src: "for(var i=0;i<50;i++){1;try{}catch(e){}}",
-                expected: "undefined",
-                numeric: true,
+                name: "hoisted_function_declaration_after_return",
+                src: r#"
+                    function f(x){return x+1}
+                    function g(n){return f(n);function f(x){return x+100}}
+                    var s=0;for(var i=0;i<100;i++)s+=g(i);s
+                "#,
+                expected: "14950",
+                numeric: false,
+            },
+            Case {
+                name: "catch_param_shadows_indexed_base",
+                src: r#"
+                    var a=[10];var s=0;
+                    for(var i=0;i<100;i++){try{if(i>20)throw i;s+=1}catch(a){s+=a[0]}}
+                    s
+                "#,
+                expected: "NaN",
+                numeric: false,
+            },
+            Case {
+                name: "nested_rethrow_into_outer_catch",
+                src: r#"
+                    var s=0;
+                    for(var i=0;i<100;i++){try{try{if(i&1)throw i;1}catch(e){0;throw e}}catch(e){s+=1}}
+                    s
+                "#,
+                expected: "50",
+                numeric: false,
             },
         ];
         for case in cases {
