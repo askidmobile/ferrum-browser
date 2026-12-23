@@ -106,6 +106,11 @@ fn arithmetic_and_calls_match() {    for src in [
         "[1===1, 1===1.0, 'a'==='a', 1==='1', null===undefined, NaN===NaN, 0===-0].join()",
         "[2<3, 3<=3, 4>5, 5>=5, 'b'<'a'].join()",
         "[1!==2, 'x'!=='y'].join()",
+        // Signed-zero and i32::MIN edge pairs must match the f64 path.
+        "[1/(0/-1), 1/(-4%2), (0/-1)===0, (-4%2)===-0].join()",
+        "[(-2147483648/-1), (-2147483648%-1)].join()",
+        "function f(x){if(x)return 1} [f(false),f(true)].join()",
+        "function f(x){if(x){return 1}return 2} [f(0n),f(1n)].join()",
     ] {
         run_both(src);
     }
@@ -135,6 +140,8 @@ fn assignments_updates_and_properties_match() {
         "var g=1;function f(){g+=5;g*=2;g-=1;return g} [f(),g].join()",
         "function f(){var x=1;x++;let y=2;++y;return [x,y,x--,--x].join()} f()",
         "function f(){let x=5;return x++ + ++x} f()",
+        "function f(){for(let i;;){return i}} f()",
+        "function f(){for(let i=0;i<2;i++){let j;}return 'ok'} f()",
         "var o={a:1,b:'x'};function f(){o.a=o.a+1;o['b']=o.b+'!';return [o.a,o.b].join()} [f(),o.a,o.b].join()",
         "var o={n:0};function f(){o.n++;return o.n} [f(),f(),o.n].join()",
         "var a=[1,2,3];function f(){a[1]=a[1]*10;a[0]+=7;return a.join()} [f(),a.join()].join()",
@@ -142,6 +149,14 @@ fn assignments_updates_and_properties_match() {
         "var c=10;function f(){c--;return c} [f(),f(),c].join()",
         "var obj={v:1};var keys=['v'];obj[keys[0]]=9;obj.v",
         "function f(o){o.w=5;return o.w} [f({}),f({w:1})].join()",
+        // const bindings reject updates at runtime.
+        "function f(){const x=1;try{x++;return 'no'}catch(e){return 'const'}} f()",
+        // Computed keys with observable conversion convert once for `o[k]++`.
+        "var log='';var k={toString:function(){log+='k';return 'p'}};var o={p:5};o[k]++;[log,o.p].join()",
+        // Method-call layout must not clobber the receiver register.
+        "var r={m:function(){return this.x},x:7};function f(o){return [1,o.m()].join()} f(r)",
+        // Nine-argument bridge call goes through the general dispatcher.
+        "function s(a,b,c,d,e,f,g,h,i){return a+b+c+d+e+f+g+h+(i||0)} s(1,2,3,4,5,6,7,8,9)",
     ] {
         run_both(src);
     }

@@ -6651,7 +6651,7 @@ impl JsRuntime {
         // Nested component renderers can reach hundreds of ordinary JS
         // calls. The native watermark remains authoritative for large
         // interpreter frames; the logical cap also bounds tiny calls.
-        let max_depth = if cfg!(windows) { 2048 } else { 96 };
+        let max_depth = ferrum_platform::js_call_depth_cap();
         if self.call_depth >= max_depth || ferrum_platform::stack_is_low() {
             return Err(self.throw_str("RangeError: Maximum call stack size exceeded"));
         }

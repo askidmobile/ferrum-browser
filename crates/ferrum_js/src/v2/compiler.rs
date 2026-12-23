@@ -85,8 +85,11 @@ pub fn compile(ast: &FunctionAst) -> Build<Arc<V2Function>> {
     }
     b.temps_base = b.next_reg;
     b.block_body(&ast.body)?;
-    // Implicit `return undefined` for bodies that fall off the end.
-    if !matches!(b.code.last(), Some(inst) if inst.op() == Op::Ret as u8) {
+    // Implicit `return undefined` for reachable fallthrough paths. Appended
+    // unconditionally: branch/patch targets (`end`) point past the body, so
+    // a trailing `Ret` alone does not prove the path is unreachable
+    // (`if (x) return 1` falls through the false branch to the epilogue).
+    {
         let r = b.temp()?;
         b.emit(NO_POS, Inst::new1(Op::LoadUndef, r));
         b.emit(NO_POS, Inst::new1(Op::Ret, r));
@@ -179,6 +182,15 @@ impl<'a> Builder<'a> {
     fn use_reg(&mut self, r: u8) {
         self.next_reg = self.next_reg.max(r.saturating_add(1));
         self.regs_used = self.regs_used.max(r.saturating_add(1));
+    }
+
+    /// Private names route through the runtime's private-element machinery,
+    /// which the plain property bridge does not implement yet.
+    fn reject_private(prop: &str) -> Build<()> {
+        if prop.starts_with('#') {
+            return Err(Reject::DynamicScope);
+        }
+        Ok(())
     }
     fn emit(&mut self, pos: u32, inst: Inst) {
         if pos != NO_POS {
@@ -550,6 +562,13 @@ impl<'a> Builder<'a> {
                             self.emit(NO_POS, Inst::new1(Op::TdzClear, reg));
                         }
                         self.emit(NO_POS, Inst::new2(Op::Move, reg, slot));
+                    } else if kind != DeclKind::Var {
+                        // `for (let i;;)` — the binding initializes to
+                        // undefined right at the loop head.
+                        let slot = self.temp()?;
+                        self.emit(NO_POS, Inst::new1(Op::LoadUndef, slot));
+                        self.emit(NO_POS, Inst::new1(Op::TdzClear, reg));
+                        self.emit(NO_POS, Inst::new2(Op::Move, reg, slot));
                     }
                 }
             }
@@ -781,6 +800,7 @@ impl<'a> Builder<'a> {
             }
             JsExpr::Call(call) => self.call(call, slot)?,
             JsExpr::Member(m) => {
+                Self::reject_private(&m.prop)?;
                 if m.optional {
                     return Err(Reject::Expression);
                 }
@@ -909,6 +929,7 @@ impl<'a> Builder<'a> {
                 if m.optional {
                     return Err(Reject::Expression);
                 }
+                Self::reject_private(&m.prop)?;
                 let obj = self.expr(&m.object)?;
                 let key = self.str_idx(&m.prop)?;
                 if op == JsAssignOp::Assign {
@@ -1000,6 +1021,12 @@ impl<'a> Builder<'a> {
                 }
                 match self.local(name) {
                     Some(reg) => {
+                        // `const x = 1; x++` throws at runtime like any
+                        // other assignment to a const binding.
+                        if self.is_const_reg(reg) {
+                            let i = self.str_idx(name)?;
+                            self.emit(NO_POS, Inst::new_w(Op::CheckConst, reg, i));
+                        }
                         self.emit(name.pos, Inst::new3(Op::UpdLocal, slot, reg, flags));
                     }
                     None => {
@@ -1012,6 +1039,7 @@ impl<'a> Builder<'a> {
                 if m.optional {
                     return Err(Reject::Expression);
                 }
+                Self::reject_private(&m.prop)?;
                 let obj = self.expr(&m.object)?;
                 let key = self.str_idx(&m.prop)?;
                 self.emit(m.pos, Inst::new3_w(Op::UpdProp, slot, obj, flags, key));
@@ -1053,12 +1081,17 @@ impl<'a> Builder<'a> {
                 if m.optional {
                     return Err(Reject::Call);
                 }
+                Self::reject_private(&m.prop)?;
                 let obj = self.expr(&m.object)?;
                 let key = self.str_idx(&m.prop)?;
-                let callee = slot + 2;
+                // Allocate from the real cursor: the receiver may sit above
+                // `slot + 1` when earlier sibling expressions raised it, so
+                // a hardcoded `slot + 2` could clobber it.
+                let callee = self.next_reg;
                 self.emit(m.pos, Inst::new_w(Op::GetProp, callee, key).with_b(obj));
                 self.use_reg(callee);
-                (callee, obj, slot + 3)
+                let base = self.next_reg;
+                (callee, obj, base)
             }
             JsExpr::Index {
                 object,
@@ -1071,10 +1104,11 @@ impl<'a> Builder<'a> {
                 }
                 let obj = self.expr(object)?;
                 let idx = self.expr(index)?;
-                let callee = slot + 2;
+                let callee = self.next_reg;
                 self.emit(*pos, Inst::new3(Op::GetElem, callee, obj, idx));
                 self.use_reg(callee);
-                (callee, obj, slot + 3)
+                let base = self.next_reg;
+                (callee, obj, base)
             }
             _ => {
                 let callee = self.expr(&call.callee)?;

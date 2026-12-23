@@ -238,19 +238,38 @@ fn arith(rt: &mut crate::vm::JsRuntime, op: Op, a: V2Val, b: V2Val) -> Result<V2
                 }
             }
             Op::Div => {
-                if y != 0 && x % y == 0 {
-                    Some(NanBox::smi(x / y))
+                // `y == -1` must fall back to f64: `i32::MIN % -1` traps in
+                // Rust, and `i32::MIN / -1` overflows the smi range anyway.
+                if y != 0 && y != -1 && x % y == 0 {
+                    let q = x / y;
+                    if q != 0 {
+                        Some(NanBox::smi(q))
+                    } else {
+                        // Exact zero keeps the JS sign: (x<0) xor (y<0).
+                        Some(V2Val::from_f64(
+                            if (x < 0) != (y < 0) { -0.0 } else { 0.0 },
+                            &mut (),
+                        ))
+                    }
                 } else {
-                    None // inexact quotient or x/0 (±Infinity, NaN for 0/0)
+                    None // inexact quotient, x/0 (±Infinity, NaN for 0/0),
+                         // or the i32::MIN / -1 pair
                 }
             }
             Op::Rem => {
-                if y != 0 {
+                // `y == -1` traps on i32::MIN; the f64 path yields the
+                // correctly signed -0.0 for that pair.
+                if y != 0 && y != -1 {
                     // Rust's % truncates toward zero, matching JS for the
-                    // sign of the result.
-                    Some(NanBox::smi(x % y))
+                    // sign of the result; zero keeps the dividend's sign.
+                    let r = x % y;
+                    if r != 0 {
+                        Some(NanBox::smi(r))
+                    } else {
+                        Some(V2Val::from_f64(if x < 0 { -0.0 } else { 0.0 }, &mut ()))
+                    }
                 } else {
-                    None // x % 0 is NaN
+                    None // x % 0 is NaN; x % -1 is a signed zero
                 }
             }
             _ => unreachable!("arith on non-arithmetic op"),
@@ -346,7 +365,11 @@ pub(crate) fn try_call(
     };
     rt.v2.calls.fetch_add(1, Ordering::Relaxed);
     let mut frame = take_frame(rt);
-    setup_frame(rt, &mut frame, code, fn_obj, closure, this, args);
+    // `call_generic` already switched to the callee's realm before the hook
+    // and set `caller` to the caller's realm (invoke's bookkeeping), so the
+    // frame saves exactly what `invoke` would.
+    let saved = rt.realms.caller;
+    setup_frame(rt, &mut frame, code, fn_obj, closure, this, args, saved, saved);
     Some(run_top(rt, frame))
 }
 
@@ -359,6 +382,7 @@ pub(crate) fn compiled(ast: &Arc<FunctionAst>) -> Result<Arc<V2Function>, Reject
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn setup_frame(
     rt: &mut crate::vm::JsRuntime,
     frame: &mut V2Frame,
@@ -367,6 +391,8 @@ fn setup_frame(
     closure: EnvId,
     this: JsVal,
     args: &[JsVal],
+    saved_realm: u16,
+    saved_caller: u16,
 ) {
     frame.code = code;
     frame.fn_obj = fn_obj;
@@ -387,15 +413,16 @@ fn setup_frame(
         frame.tdz.clear();
         frame.tdz.resize((frame.code.num_registers as usize + 63) / 64, 0);
     }
-    // Realm bookkeeping mirrors `invoke`: the callee's realm becomes current
-    // and the caller's realm is remembered as `caller`.
-    frame.saved_realm = rt.realms.current;
-    frame.saved_caller = rt.realms.caller;
+    // Realm bookkeeping mirrors `invoke`: the caller passes the values it
+    // saved before switching, and the callee's realm must already be
+    // current so `this` coercion sees the callee's intrinsics.
+    frame.saved_realm = saved_realm;
+    frame.saved_caller = saved_caller;
     let fn_realm = rt.heap[fn_obj.0].realm;
     if rt.realms.current != fn_realm {
         rt.switch_realm(fn_realm);
     }
-    rt.realms.caller = frame.saved_realm;
+    rt.realms.caller = saved_realm;
     frame.this = to_v2(&mut rt.v2.heap, &this);
 }
 
@@ -453,9 +480,11 @@ fn run_loop(rt: &mut crate::vm::JsRuntime, frames: &mut Vec<V2Frame>) -> Result<
                 let f = frames.pop().expect("frame under Ret");
                 leave_frame(rt, &f);
                 if frames.is_empty() {
+                    recycle_frame(rt, f);
                     return Ok(to_js(&rt.v2.heap, v));
                 }
                 rt.active_calls.pop();
+                recycle_frame(rt, f);
                 // The call instruction sits at the caller's `pc - 1`.
                 let cf = frames.last_mut().expect("caller frame");
                 let call = cf.code.code[(cf.pc - 1) as usize];
@@ -476,6 +505,7 @@ fn run_loop(rt: &mut crate::vm::JsRuntime, frames: &mut Vec<V2Frame>) -> Result<
                     if !frames.is_empty() {
                         rt.active_calls.pop();
                     }
+                    recycle_frame(rt, f);
                 }
                 return Err(err);
             }
@@ -792,8 +822,11 @@ fn step(
                 (to_js(heap, obj), to_js(heap, idx))
             };
             rt.set_frame_pos(pos);
-            let key = rt.reference_key(&obj_js, idx_js.clone(), true)?;
-            let old = rt.get_computed(&obj_js, idx_js)?;
+            // Convert the key once (mirrors `eval_update_expr`): an
+            // object-valued key with an observable `toString` must not be
+            // coerced separately for the read and for the write.
+            let key = rt.reference_key(&obj_js, idx_js, true)?;
+            let old = rt.get_member_ic(&obj_js, &key, &MemberIc::new())?;
             let delta = if flags & 2 != 0 { -1.0 } else { 1.0 };
             let (old_v, new_v) = rt.increment(&old, delta)?;
             rt.write_property(&obj_js, &key, new_v.clone(), true, strict)?;
@@ -949,7 +982,7 @@ fn call(
     }
     // Flat frames replace `invoke` recursion for v2 callees; enforce the
     // same logical depth cap so runaway recursion fails identically.
-    let max_depth = if cfg!(windows) { 2048 } else { 96 };
+    let max_depth = ferrum_platform::js_call_depth_cap();
     if frames.len() + rt.call_depth >= max_depth {
         rt.set_frame_pos(pos);
         return Err(rt.throw_str("RangeError: Maximum call stack size exceeded"));
@@ -983,6 +1016,17 @@ fn call(
         match compiled(&ast) {
             Ok(code) => {
                 flat = true;
+                // Switch to the callee's realm BEFORE coercing `this`: a
+                // nullish receiver becomes the callee's global object and a
+                // primitive is boxed with the callee's intrinsics, exactly
+                // like `call_generic` does for the AST path.
+                let saved_realm = rt.realms.current;
+                let saved_caller = rt.realms.caller;
+                let fn_realm = rt.heap[id.0].realm;
+                if saved_realm != fn_realm {
+                    rt.switch_realm(fn_realm);
+                }
+                rt.realms.caller = saved_realm;
                 let receiver_js = {
                     let heap = &rt.v2.heap;
                     to_js(heap, receiver)
@@ -998,7 +1042,17 @@ fn call(
                     receiver_js
                 };
                 let mut frame = take_frame(rt);
-                setup_frame(rt, &mut frame, code, id, closure, effective_this, &args);
+                setup_frame(
+                    rt,
+                    &mut frame,
+                    code,
+                    id,
+                    closure,
+                    effective_this,
+                    &args,
+                    saved_realm,
+                    saved_caller,
+                );
                 let origin = ast.source.as_ref().map(|s| std::sync::Arc::clone(&s.origin));
                 let start = ast.source.as_ref().map_or(0, |s| s.start);
                 rt.active_calls.push(crate::vm::CallFrame {
@@ -1022,14 +1076,20 @@ fn call(
         rt.recycle_args(args);
         return Ok(Flow::Continue);
     }
-    // Bridge call: identical to the AST path's `invoke_simple`.
+    // Bridge call: identical to the AST path. `invoke_simple` is the
+    // lower-cost dispatcher but is contracted for at most 8 arguments;
+    // larger lists go through the general `call_function`.
     rt.v2.bridge_calls.fetch_add(1, Ordering::Relaxed);
     let receiver_js = {
         let heap = &rt.v2.heap;
         to_js(heap, receiver)
     };
     rt.set_frame_pos(pos);
-    let out = rt.invoke_simple(id, receiver_js, &args, pos);
+    let out = if args.len() <= 8 {
+        rt.invoke_simple(id, receiver_js, &args, pos)
+    } else {
+        rt.call_function(id, receiver_js, &args)
+    };
     rt.recycle_args(args);
     match out {
         Ok(v) => {
