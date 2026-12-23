@@ -118,6 +118,11 @@ impl JsRuntime {
         let url = selected.key().to_owned();
         self.view.invalidate();
         self.doc.image_sources.insert(id, selected);
+        // Selection can switch to a different cached resource without any
+        // DOM stamp or stylesheet change; incremental layout fingerprints
+        // this counter instead of re-deriving intrinsic sizes.
+        self.view.images_layout_revision =
+            self.view.images_layout_revision.wrapping_add(1);
         self.image_tasks.active.insert(id);
         if self.images.contains_key(&url) {
             self.finish_image(id, true);
@@ -211,6 +216,8 @@ impl JsRuntime {
             }
             if !same_selection {
                 self.doc.image_sources.insert(live_nid, normalized);
+                self.view.images_layout_revision =
+                    self.view.images_layout_revision.wrapping_add(1);
                 self.image_tasks.done.remove(&live_nid);
                 self.image_tasks.ready.remove(&live_nid);
                 self.image_tasks.active.insert(live_nid);

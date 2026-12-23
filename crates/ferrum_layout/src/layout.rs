@@ -461,11 +461,13 @@ pub fn plan_update(
         || tree.has_typographic_pseudo_runs
         || ctx.styles.values().any(has_ch_dimensions)
         // Relative inline ancestors drive `inline_insets`, which reused
-        // inline batches cannot re-derive; such pages stay on the full path.
-        || ctx
-            .styles
-            .values()
-            .any(|st| st.position == Position::Relative && st.display == Display::Inline)
+        // inline batches cannot re-derive; ruby inline containers set the
+        // same flag in the atom collector, so they are excluded too. Such
+        // pages stay on the full path.
+        || ctx.styles.values().any(|st| {
+            st.position == Position::Relative
+                && (st.display == Display::Inline || st.display.is_ruby_container())
+        })
         // Floats interact through physical positions accumulated across
         // siblings; reused descendant heights keep rounding from their
         // previous slots, which can flip exact float-boundary comparisons.
@@ -5628,11 +5630,22 @@ fn layout_block_and_inline_children(
         if parent_multicol {
             // Column fragmentation appends to `children` while the reuse
             // pool is bypassed; retained contents would duplicate.
+            for r in &ln.text_runs {
+                ctx.prune_ids.push(r.text_node);
+            }
             ln.children.clear();
             ln.text_runs.clear();
             ln.last_baseline = None;
         } else {
             old_children = std::mem::take(&mut ln.children);
+            // Replaced text (set_text_content creates a NEW Text node)
+            // leaves entries keyed by the old text-node id; the retained
+            // block's own runs are discarded here, so their ids go to the
+            // prune list. Children's runs are handled by their own heads
+            // or by the leftover collector at the end.
+            for r in &ln.text_runs {
+                ctx.prune_ids.push(r.text_node);
+            }
             ln.text_runs.clear();
             ln.last_baseline = None;
             for (i, old) in old_children.iter().enumerate() {
