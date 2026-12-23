@@ -100,6 +100,34 @@ impl MemberIc {
     }
 }
 
+/// Lock-free inline cache for an own data property of the realm global
+/// object resolved after the lexical chain missed. Packed layout:
+/// `(runtime_id: u16) << 48 | (realm: u16) << 32 | (slot_index + 1: u16)`.
+/// `0` means uncached. The slot key and descriptor are verified on every
+/// use, so a delete/redefine or realm switch simply misses.
+#[derive(Debug, Default)]
+pub(crate) struct GlobalIc(AtomicU64);
+
+impl GlobalIc {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    #[inline]
+    pub(crate) fn load(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn store(&self, runtime_id: u16, realm: u16, slot_idx: u16) {
+        let packed = ((runtime_id as u64) << 48)
+            | ((realm as u64) << 32)
+            | ((slot_idx as u64) + 1);
+        self.0.store(packed, Ordering::Relaxed);
+    }
+}
+
 impl Default for MemberIc {
     #[inline]
     fn default() -> Self {

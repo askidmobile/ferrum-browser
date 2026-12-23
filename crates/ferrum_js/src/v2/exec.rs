@@ -1171,12 +1171,14 @@ fn call(
                 // the mirror: an error inside the callee snapshots this
                 // frame's `pos` at that moment.
                 rt.set_frame_pos(pos);
+                let positioned = origin.is_some();
                 rt.active_calls.push(crate::vm::CallFrame {
                     fn_obj: Some(id),
                     label: None,
                     origin,
                     pos: start,
                     is_constructor: false,
+                    positioned,
                 });
                 rt.v2.frames.push(frame);
             }

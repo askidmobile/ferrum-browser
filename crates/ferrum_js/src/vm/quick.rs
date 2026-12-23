@@ -161,6 +161,8 @@ pub(crate) struct Site {
     reason: AtomicU8,
     id: AtomicU32,
     code: OnceLock<Box<Program>>,
+    // 0 = not analyzed, 1 = false, 2 = true (cached tiny_body verdict).
+    tiny: AtomicU8,
 }
 
 impl Clone for Site {
@@ -207,6 +209,19 @@ impl Site {
     #[inline]
     pub(super) fn ready(&self) -> Option<&Program> {
         self.code.get().map(Box::as_ref)
+    }
+
+    #[inline]
+    pub(super) fn tiny(&self, ast: &FunctionAst) -> bool {
+        match self.tiny.load(Ordering::Relaxed) {
+            0 => {
+                let value = tiny_body(ast);
+                self.tiny.store(if value { 2 } else { 1 }, Ordering::Relaxed);
+                value
+            }
+            1 => false,
+            _ => true,
+        }
     }
 
     #[inline]
@@ -616,8 +631,13 @@ impl Program {
             .free_args
             .pop()
             .unwrap_or_else(|| Vec::with_capacity(self.locals + 4));
-        frame.extend_from_slice(&args[..args.len().min(self.params)]);
-        frame.resize(self.locals, JsVal::Undefined);
+        let copied = args.len().min(self.params);
+        if copied != 0 {
+            frame.extend_from_slice(&args[..copied]);
+        }
+        if frame.len() != self.locals {
+            frame.resize(self.locals, JsVal::Undefined);
+        }
         // A return or a throw can leave several for-of loops. Unwind their
         // iterators in reverse order, preserving the original exception.
         let mut iterators = Vec::new();

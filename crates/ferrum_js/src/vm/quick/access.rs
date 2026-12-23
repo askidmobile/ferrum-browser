@@ -8,6 +8,8 @@ pub(super) struct Outer {
     name: JsString,
     // Depth in the closure chain and index in that environment, plus one.
     hint: AtomicU32,
+    // Cached own data property of the realm global object.
+    global: GlobalIc,
 }
 
 impl Outer {
@@ -15,6 +17,7 @@ impl Outer {
         Self {
             name: JsString::from(name),
             hint: AtomicU32::new(0),
+            global: GlobalIc::new(),
         }
     }
 
@@ -61,7 +64,19 @@ impl Outer {
             current = scope.parent;
             depth += 1;
         }
-        rt.lookup_ident(start, key)
+        if current.is_some() {
+            // A `with` object, module alias or TDZ hit interrupted the walk;
+            // the general lookup owns those semantics.
+            return rt.lookup_ident(start, key);
+        }
+        if let Some(value) = rt.global_ic_get(&self.global, key) {
+            return Ok(value);
+        }
+        let result = rt.lookup_ident_missed_env(key, false);
+        if result.is_ok() {
+            rt.global_ic_store(&self.global, key);
+        }
+        result
     }
 }
 

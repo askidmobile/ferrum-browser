@@ -124,7 +124,7 @@ pub(super) fn compile(ast: &FunctionAst) -> Build<Program> {
         })
         .map_err(|_| Reject::Capacity)?;
     Ok(Program {
-        tiny: tiny_body(ast),
+        tiny: ast.quick.tiny(ast),
         _charge: charge,
         ops: b.ops.into_boxed_slice(),
         params: ast.params.len(),
