@@ -456,6 +456,10 @@ pub fn update_layout_tree(
         // Media surfaces (video frames/resolution) change intrinsic geometry
         // without DOM mutations or stamps; such pages stay on the full path.
         || !ctx.doc.media_surfaces.is_empty()
+        // Floats interact through physical positions accumulated across
+        // siblings; reused descendant heights keep rounding from their
+        // previous slots, which can flip exact float-boundary comparisons.
+        || ctx.styles.values().any(|st| st.float != FloatMode::None)
     {
         return Err("pass inputs differ from the stored fingerprint");
     }
@@ -630,10 +634,11 @@ fn build_with_cache(
                 let replaced_like = root_replaced_like;
                 if replaced_like {
                     // Replaced roots resolve intrinsic dimensions and return
-                    // before any child cleanup.
+                    // before any child cleanup; drop the old natural height.
                     root.children.clear();
                     root.text_runs.clear();
                     root.last_baseline = None;
+                    root.natural_height = None;
                     root.grid_extent = [0., 0.];
                 } else if matches!(
                     root_style.display,
@@ -6313,10 +6318,12 @@ fn layout_block_and_inline_children(
             if replaced_like {
                 // Replaced boxes resolve intrinsic dimensions and return
                 // before the block-child cleanup, so previous fallback
-                // contents would survive the relayout.
+                // contents and the old natural height (used by the planner
+                // to defer replaced foreground painting) must go.
                 cbox.children.clear();
                 cbox.text_runs.clear();
                 cbox.last_baseline = None;
+                cbox.natural_height = None;
                 cbox.grid_extent = [0., 0.];
             } else if matches!(
                 cbox.style.display,
