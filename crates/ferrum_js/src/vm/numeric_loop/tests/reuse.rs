@@ -210,3 +210,54 @@ fn interrupt_after_fused_chunk_flushes_exactly_once() {
     let i = 4096 + WARMUP as usize - 1;
     assert_eq!(run(&mut rt, "[i,s].join()"), format!("{i},{}", 5 + 2 * i));
 }
+
+#[test]
+fn polymorphic_method_template_reuses_and_revalidates() {
+    let mut rt = test_runtime();
+    run(
+        &mut rt,
+        r#"
+            function K0(v){this.v=v}K0.prototype.step=function(d){return this.v+d+0};
+            function K1(v){this.v=v}K1.prototype.step=function(d){return this.v+d+1};
+            var items=[];for(var i=0;i<16;i++)items.push(new (i&1?K1:K0)(i));
+            var s=0;
+        "#,
+    );
+    let program = parse_script("for(var j=0;j<64;j++)s+=items[j&15].step(2);s").unwrap();
+    let first = rt.eval_parsed(&program, 10000).unwrap();
+    assert_eq!(rt.val_to_string(&first), "640");
+    let bound = prepared(&mut rt, &program).unwrap();
+    let template = bound.template.unwrap();
+    assert!(template.lowered.get().unwrap().is_some());
+    drop(bound);
+    let again = prepared(&mut rt, &program).unwrap();
+    assert!(std::ptr::eq(template, again.template.unwrap()));
+    drop(again);
+    run(&mut rt, "items[3].extra=1");
+    assert!(prepared(&mut rt, &program).is_none());
+    run(&mut rt, "s=0");
+    let second = rt.eval_parsed(&program, 10000).unwrap();
+    assert_eq!(rt.val_to_string(&second), "640");
+    run(&mut rt, "K1.prototype.step=function(d){return this.v+d+100}");
+    assert!(prepared(&mut rt, &program).is_none());
+    run(&mut rt, "s=0");
+    let third = rt.eval_parsed(&program, 10000).unwrap();
+    assert_eq!(rt.val_to_string(&third), "3808");
+    run(&mut rt, "items.push(new K0(16))");
+    assert!(prepared(&mut rt, &program).is_none());
+}
+
+#[test]
+fn store_into_method_receiver_is_rejected() {
+    let mut rt = test_runtime();
+    run(
+        &mut rt,
+        r#"
+            function P(v){this.v=v}P.prototype.step=function(d){return this.v+d};
+            var objs=[];for(var i=0;i<16;i++)objs.push(new P(i));
+            var i=0;
+        "#,
+    );
+    let p = parse_script("for(;i<64;i++)objs[i&15]=objs[i&15].step(2)").unwrap();
+    assert!(prepared(&mut rt, &p).is_none());
+}

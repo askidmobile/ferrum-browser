@@ -5,7 +5,7 @@ use std::sync::{OnceLock, atomic::AtomicUsize};
 
 #[derive(Default)]
 pub(crate) struct Inputs<'a> {
-    pub(super) names: Vec<&'a str>,
+    pub(super) names: Vec<(usize, &'a str)>,
     pub(super) lengths: Vec<(usize, Reg)>,
 }
 
@@ -15,9 +15,31 @@ struct Slot {
     current: Reg,
 }
 
+enum TemplateArray {
+    Named { name: Box<str>, kind: Option<TypedKind> },
+    GuardLen { guard: usize },
+    GuardClass { guard: usize },
+    GuardField { guard: usize, field: usize },
+}
+
+struct GuardTemplate {
+    base: Box<str>,
+    method: Box<str>,
+    len: usize,
+    branches: Box<[Branch]>,
+    fields: Box<[Box<str>]>,
+}
+
+struct GuardData {
+    classes: Vec<f64>,
+    fields: Vec<Vec<f64>>,
+    inspected: usize,
+}
+
 pub(crate) struct Template {
     slots: Box<[Slot]>,
-    arrays: Box<[(Box<str>, Option<TypedKind>)]>,
+    arrays: Box<[TemplateArray]>,
+    guards: Box<[GuardTemplate]>,
     lengths: Box<[(usize, Reg)]>,
     initial: Box<[f64]>,
     code: Box<[Op]>,
@@ -45,17 +67,78 @@ fn shape(a: &Sequence) -> Option<Option<TypedKind>> {
     }
 }
 
+fn validate_guard(rt: &JsRuntime, array_id: ObjId, g: &GuardTemplate) -> Option<GuardData> {
+    if !rt.frames.proxies.is_empty() {
+        return None;
+    }
+    let o = &rt.heap[array_id.0];
+    let ObjectKind::Array(a) = &o.kind else {
+        return None;
+    };
+    if o.sparse_len() != 0
+        || o.has_holes()
+        || o.props.len() >= 64
+        || o.props.keys().any(|k| array::index(k).is_some())
+        || a.len() != g.len
+        || !(1..=8192).contains(&g.len)
+    {
+        return None;
+    }
+    let n = g.len;
+    let mut classes = vec![0.0; n];
+    let mut fields: Vec<Vec<f64>> = g.fields.iter().map(|_| Vec::with_capacity(n)).collect();
+    for (i, v) in a.iter().enumerate() {
+        let JsVal::Object(oid) = *v else {
+            return None;
+        };
+        let obj = &rt.heap[oid.0];
+        if !matches!(obj.kind, ObjectKind::Ordinary) {
+            return None;
+        }
+        let shape = obj.shape_id();
+        if shape == 0 {
+            return None;
+        }
+        let proto = obj.proto;
+        let fnid = super::lookup_method_user(rt, oid, &g.method)?;
+        let class = g
+            .branches
+            .iter()
+            .position(|b| b.fnid == fnid && b.proto == proto && b.shape == shape)?;
+        classes[i] = class as f64;
+        for (fi, name) in g.fields.iter().enumerate() {
+            let slot = obj.props.get(name)?;
+            if slot.accessor {
+                return None;
+            }
+            let JsVal::Number(val) = slot.value else {
+                return None;
+            };
+            fields[fi].push(val);
+        }
+    }
+    let inspected = n.checked_mul(1 + g.fields.len())?;
+    if inspected > 8192 {
+        return None;
+    }
+    Some(GuardData {
+        classes,
+        fields,
+        inspected,
+    })
+}
+
 impl Template {
     fn capture(plan: &Plan<'_>) -> Option<Self> {
         let inputs = plan.inputs.as_ref()?;
         if plan.append.is_some()
-            || plan.inspected != 0
-            || inputs.names.len() != plan.arrays.len()
+            || (plan.inspected != 0 && plan.method_guards.is_empty())
+            || plan.inspected > 8192
             || plan.arrays.len() > 8
             || plan.scalars.len() > 24
             || plan.code.len() > 96
             || plan.scalars.iter().any(|s| s.name.len() > 128)
-            || inputs.names.iter().any(|s| s.len() > 128)
+            || inputs.names.iter().any(|(_, s)| s.len() > 128)
         {
             return None;
         }
@@ -64,8 +147,59 @@ impl Template {
             if plan.arrays[..i].iter().any(|other| a.aliases(other)) {
                 return None;
             }
-            arrays.push((inputs.names[i].into(), shape(a)?));
+            if let Some((_, name)) = inputs.names.iter().find(|(seq, _)| *seq == i) {
+                arrays.push(TemplateArray::Named {
+                    name: (*name).into(),
+                    kind: shape(a)?,
+                });
+                continue;
+            }
+            let mut desc = None;
+            for (gi, g) in plan.method_guards.iter().enumerate() {
+                if g.guard_seq == i {
+                    desc = Some(TemplateArray::GuardLen { guard: gi });
+                    break;
+                }
+                if g.class_seq == Some(i) {
+                    desc = Some(TemplateArray::GuardClass { guard: gi });
+                    break;
+                }
+                if let Some((fi, _)) = g
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (_, seq))| *seq == i)
+                {
+                    desc = Some(TemplateArray::GuardField {
+                        guard: gi,
+                        field: fi,
+                    });
+                    break;
+                }
+            }
+            let desc = desc?;
+            if !matches!(a.elements, Elements::Properties(_)) || a.writable || a.growable {
+                return None;
+            }
+            arrays.push(desc);
         }
+        let guards = plan
+            .method_guards
+            .iter()
+            .map(|g| GuardTemplate {
+                base: g.base.as_str().into(),
+                method: g.method.as_str().into(),
+                len: g.len,
+                branches: g.branches.clone().into_boxed_slice(),
+                fields: g
+                    .fields
+                    .iter()
+                    .map(|(name, _)| name.as_str().into())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         // The nonzero initializers are literals, update deltas and booleans.
         // Never retain the current values of lexical bindings or view lengths.
         let mut initial = plan.regs[..plan.count].to_vec();
@@ -91,6 +225,7 @@ impl Template {
         Some(Self {
             slots,
             arrays: arrays.into_boxed_slice(),
+            guards,
             lengths: inputs.lengths.clone().into_boxed_slice(),
             initial: initial.into_boxed_slice(),
             code: plan.code.as_ref().into(),
@@ -138,17 +273,72 @@ impl Template {
                 current: s.current,
             });
         }
-        for (i, (name, kind)) in self.arrays.iter().enumerate() {
-            let (_, &JsVal::Object(id), _, _) = c.binding(name)? else {
-                return None;
+        let mut guard_data = Vec::with_capacity(self.guards.len());
+        for g in &self.guards {
+            let array_id = match c.binding(&g.base)?.1 {
+                JsVal::Object(id) => *id,
+                _ => return None,
             };
-            // Rebuild descriptors and alias sets even when a previous call
-            // used this same object. Detach/resize can invalidate a view.
-            if c.sequence_for(id)? != i {
-                return None;
+            guard_data.push(validate_guard(&*c.rt, array_id, g)?);
+        }
+        for data in &guard_data {
+            c.plan.inspected = c.plan.inspected.checked_add(data.inspected)?;
+        }
+        if c.plan.inspected > 8192 {
+            return None;
+        }
+        for (i, desc) in self.arrays.iter().enumerate() {
+            match desc {
+                TemplateArray::Named { name, kind } => {
+                    let (_, &JsVal::Object(id), _, _) = c.binding(name)? else {
+                        return None;
+                    };
+                    // Rebuild descriptors and alias sets even when a previous call
+                    // used this same object. Detach/resize can invalidate a view.
+                    if c.sequence_for(id)? != i {
+                        return None;
+                    }
+                    let a = &c.plan.arrays[i];
+                    if shape(a)? != *kind
+                        || c.plan.arrays[..i].iter().any(|other| a.aliases(other))
+                    {
+                        return None;
+                    }
+                }
+                TemplateArray::GuardLen { guard } => {
+                    let len = self.guards[*guard].len;
+                    c.plan.arrays.push(Sequence {
+                        id: None,
+                        elements: Elements::Properties(vec![0.0; len]),
+                        length: len,
+                        writable: false,
+                        growable: false,
+                    });
+                }
+                TemplateArray::GuardClass { guard } => {
+                    let len = self.guards[*guard].len;
+                    let values = guard_data[*guard].classes.clone();
+                    c.plan.arrays.push(Sequence {
+                        id: None,
+                        elements: Elements::Properties(values),
+                        length: len,
+                        writable: false,
+                        growable: false,
+                    });
+                }
+                TemplateArray::GuardField { guard, field } => {
+                    let len = self.guards[*guard].len;
+                    let values = guard_data[*guard].fields[*field].clone();
+                    c.plan.arrays.push(Sequence {
+                        id: None,
+                        elements: Elements::Properties(values),
+                        length: len,
+                        writable: false,
+                        growable: false,
+                    });
+                }
             }
-            let a = &c.plan.arrays[i];
-            if shape(a)? != *kind || c.plan.arrays[..i].iter().any(|other| a.aliases(other)) {
+            if c.plan.arrays.len() != i + 1 {
                 return None;
             }
         }
@@ -156,12 +346,12 @@ impl Template {
             c.plan.regs[reg as usize] = c.checked_length(array)? as f64;
         }
         for store in &self.stores {
-            let array = &p.arrays[store.sequence];
+            let array = &c.plan.arrays[store.sequence];
             if !array.writable {
                 return None;
             }
             if let Elements::Typed(_, _, _, slot) = array.elements {
-                p.buffer_written[slot] = true;
+                c.plan.buffer_written[slot] = true;
             }
         }
         Some(p)
@@ -178,10 +368,15 @@ impl<'a> Plan<'a> {
         this_val: &JsVal,
         hot: &'a LoopHot,
     ) -> Option<Self> {
-        if let Some(t) = hot.template.get()
-            && let Some(p) = t.bind(rt, env)
-        {
-            return Some(p);
+        if let Some(t) = hot.template.get() {
+            if let Some(p) = t.bind(rt, env) {
+                return Some(p);
+            }
+            if !t.guards.is_empty() {
+                // A changed prototype, shape, method or length invalidates
+                // the compiled receiver dispatch; let the ordinary path run.
+                return None;
+            }
         }
         let mut plan = Self::compile(rt, env, test, body, step, this_val)?;
         if hot.template.get().is_none()

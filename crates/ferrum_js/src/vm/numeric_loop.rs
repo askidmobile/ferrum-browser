@@ -112,6 +112,25 @@ enum Completion {
     Undefined,
     Number(Reg),
 }
+#[derive(Clone)]
+struct Branch {
+    fnid: ObjId,
+    proto: Option<ObjId>,
+    shape: u32,
+}
+
+/// Revalidated on every activation of a cached method template: the array,
+/// per-element class, prototype, shape and own numeric snapshot fields.
+struct MethodGuard {
+    base: String,
+    method: String,
+    len: usize,
+    branches: Vec<Branch>,
+    guard_seq: usize,
+    class_seq: Option<usize>,
+    fields: Vec<(String, usize)>,
+}
+
 struct Plan<'a> {
     scalars: Vec<Scalar<'a>>,
     arrays: Vec<Sequence>,
@@ -125,6 +144,7 @@ struct Plan<'a> {
     inspected: usize,
     completion: Completion,
     append: Option<Append<'a>>,
+    method_guards: Vec<MethodGuard>,
     // All references into the live heap and environment stay in this plan.
     template: Option<&'a Template>,
     inputs: Option<compiler::Inputs<'a>>,
@@ -505,12 +525,18 @@ impl Plan<'_> {
 
         let completion_reg: i32 = match self.completion {
             Completion::Number(n) => {
-                if next_reg >= REGISTERS {
-                    return None;
+                if self.scalars.iter().any(|s| s.entry == n) {
+                    if next_reg >= REGISTERS {
+                        return None;
+                    }
+                    let comp = next_reg as u8;
+                    code.push(BcInst::new(OP_MOVE, comp, n, 0, 0));
+                    comp as i32
+                } else {
+                    // The epilogue only rewrites scalar entry registers, so a
+                    // fresh expression register still holds the last value.
+                    n as i32
                 }
-                let comp = next_reg as u8;
-                code.push(BcInst::new(OP_MOVE, comp, n, 0, 0));
-                comp as i32
             }
             Completion::Empty | Completion::Undefined => -1,
         };
@@ -1645,6 +1671,224 @@ mod tests {
                     s
                 "#,
                 expected: "50",
+                numeric: false,
+            },
+        ];
+        for case in cases {
+            let (native_res, native_stats) = eval_with_mode(case.src, false);
+            let (portable_res, portable_stats) = eval_with_mode(case.src, true);
+            assert_eq!(native_res, case.expected, "{}: native result", case.name);
+            assert_eq!(portable_res, case.expected, "{}: portable result", case.name);
+            assert_eq!(
+                native_stats, portable_stats,
+                "{}: native/portable bytecode stats differ",
+                case.name
+            );
+            if case.numeric {
+                assert!(
+                    native_stats.0 > 0 && native_stats.2 > 0,
+                    "{}: expected numeric bytecode execution, got {:?}",
+                    case.name,
+                    native_stats
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_polymorphic_methods_and_guards_match_portable() {
+        struct Case {
+            name: &'static str,
+            src: &'static str,
+            expected: &'static str,
+            numeric: bool,
+        }
+        let cases = [
+            Case {
+                name: "poly8_bodies",
+                src: r#"
+                    function K0(v){this.v=v}K0.prototype.step=function(d){return this.v+d+0};
+                    function K1(v){this.v=v}K1.prototype.step=function(d){return this.v+d+1};
+                    function K2(v){this.v=v}K2.prototype.step=function(d){return this.v+d+2};
+                    function K3(v){this.v=v}K3.prototype.step=function(d){return this.v+d+3};
+                    function K4(v){this.v=v}K4.prototype.step=function(d){return this.v+d+4};
+                    function K5(v){this.v=v}K5.prototype.step=function(d){return this.v+d+5};
+                    function K6(v){this.v=v}K6.prototype.step=function(d){return this.v+d+6};
+                    function K7(v){this.v=v}K7.prototype.step=function(d){return this.v+d+7};
+                    var kinds=[K0,K1,K2,K3,K4,K5,K6,K7],items=[];
+                    for(var i=0;i<64;i++){var C=kinds[i&7];items.push(new C(i))}
+                    var s=0;for(var j=0;j<512;j++)s+=items[j&63].step(2);s
+                "#,
+                expected: "18944",
+                numeric: true,
+            },
+            Case {
+                name: "poly2_bodies",
+                src: r#"
+                    function A(v){this.v=v}A.prototype.step=function(d){return this.v+d+5};
+                    function B(v){this.v=v}B.prototype.step=function(d){return this.v+d+20};
+                    var items=[];for(var i=0;i<32;i++)items.push(i&1?new B(i):new A(i));
+                    var s=0;for(var j=0;j<256;j++)s+=items[j&31].step(2);s
+                "#,
+                expected: "7680",
+                numeric: true,
+            },
+            Case {
+                name: "poly_same_fn_two_prototypes",
+                src: r#"
+                    function step(d){return this.v+d+9}
+                    function A(v){this.v=v}A.prototype.step=step;
+                    function B(v){this.v=v}B.prototype.step=step;
+                    var items=[];for(var i=0;i<32;i++)items.push(i&1?new B(i):new A(i));
+                    var s=0;for(var j=0;j<256;j++)s+=items[j&31].step(2);s
+                "#,
+                expected: "6784",
+                numeric: true,
+            },
+            Case {
+                name: "poly_shapes",
+                src: r#"
+                    function P(v){this.v=v}P.prototype.step=function(d){return this.v+d+3};
+                    var objs=[];for(var i=0;i<32;i++){var o=new P(i);if(i&1)o.pad=1;objs.push(o)}
+                    var s=0;for(var j=0;j<256;j++)s+=objs[j&31].step(2);s
+                "#,
+                expected: "5248",
+                numeric: true,
+            },
+            Case {
+                name: "poly_prototype_change_between_calls",
+                src: r#"
+                    function P(v){this.v=v}P.prototype.step=function(d){return this.v+d};
+                    var objs=[];for(var i=0;i<32;i++)objs.push(new P(i));
+                    function run(n){var s=0;for(var j=0;j<n;j++)s+=objs[j&31].step(2);return s}
+                    var a=run(256);
+                    P.prototype.step=function(d){return this.v+d*2};
+                    var b=run(256);
+                    a+":"+b
+                "#,
+                expected: "4480:4992",
+                numeric: true,
+            },
+            Case {
+                name: "poly_shape_change_between_calls",
+                src: r#"
+                    function P(v){this.v=v}P.prototype.step=function(d){return this.v+d};
+                    var objs=[];for(var i=0;i<32;i++)objs.push(new P(i));
+                    function run(n){var s=0;for(var j=0;j<n;j++)s+=objs[j&31].step(2);return s}
+                    var a=run(256);
+                    objs[3].extra=1;
+                    var b=run(256);
+                    a+":"+b
+                "#,
+                expected: "4480:4480",
+                numeric: true,
+            },
+            Case {
+                name: "poly_step_getter",
+                src: r#"
+                    function P(v){this.v=v}P.prototype.step=function(d){return this.v+d};
+                    var objs=[];for(var i=0;i<32;i++)objs.push(new P(i));
+                    function run(n){var s=0;for(var j=0;j<n;j++)s+=objs[j&31].step(2);return s}
+                    var a=run(256);
+                    Object.defineProperty(P.prototype,'step',{configurable:true,get:function(){return function(d){return this.v+d+7}}});
+                    var b=run(256);
+                    a+":"+b
+                "#,
+                expected: "4480:6272",
+                numeric: true,
+            },
+            Case {
+                name: "poly_v_getter",
+                src: r#"
+                    function P(v){this.v=v}P.prototype.step=function(d){return this.v+d};
+                    var objs=[];for(var i=0;i<32;i++)objs.push(new P(i));
+                    function run(n){var s=0;for(var j=0;j<n;j++)s+=objs[j&31].step(2);return s}
+                    var a=run(256);
+                    Object.defineProperty(objs[5],'v',{configurable:true,get:function(){return 100}});
+                    var b=run(256);
+                    a+":"+b
+                "#,
+                expected: "4480:5240",
+                numeric: true,
+            },
+            Case {
+                name: "poly_delete_v",
+                src: r#"
+                    function P(v){this.v=v}P.prototype.step=function(d){return this.v+d};
+                    var objs=[];for(var i=0;i<32;i++)objs.push(new P(i));
+                    function run(n){var s=0;for(var j=0;j<n;j++)s+=objs[j&31].step(2);return s}
+                    var a=run(256);
+                    delete objs[4].v;
+                    var b=run(256);
+                    a+":"+b
+                "#,
+                expected: "4480:NaN",
+                numeric: true,
+            },
+            Case {
+                name: "poly_delete_step",
+                src: r#"
+                    function P(v){this.v=v}P.prototype.step=function(d){return this.v+d};
+                    var objs=[];for(var i=0;i<32;i++)objs.push(new P(i));
+                    function run(n){var s=0;for(var j=0;j<n;j++)s+=objs[j&31].step(2);return s}
+                    var a=run(256);
+                    delete P.prototype.step;
+                    var hit=false;try{run(256)}catch(e){hit=true}
+                    a+":"+hit
+                "#,
+                expected: "4480:true",
+                numeric: true,
+            },
+            Case {
+                name: "poly_proxy_element",
+                src: r#"
+                    function P(v){this.v=v}P.prototype.step=function(d){return this.v+d};
+                    var objs=[];for(var i=0;i<32;i++)objs.push(new P(i));
+                    function run(n){var s=0;for(var j=0;j<n;j++)s+=objs[j&31].step(2);return s}
+                    var a=run(256);
+                    objs[3]=new Proxy(objs[3],{});
+                    var b=run(256);
+                    a+":"+b
+                "#,
+                expected: "4480:4480",
+                numeric: true,
+            },
+            Case {
+                name: "poly_primitive_element",
+                src: r#"
+                    function P(v){this.v=v}P.prototype.step=function(d){return this.v+d};
+                    var objs=[];for(var i=0;i<32;i++)objs.push(new P(i));
+                    function run(n){var s=0;for(var j=0;j<n;j++)s+=objs[j&31].step(2);return s}
+                    var a=run(256);
+                    objs[2]=7;
+                    var hit=false;try{run(256)}catch(e){hit=true}
+                    a+":"+hit
+                "#,
+                expected: "4480:true",
+                numeric: true,
+            },
+            Case {
+                name: "poly_length_change_between_calls",
+                src: r#"
+                    function P(v){this.v=v}P.prototype.step=function(d){return this.v+d};
+                    var objs=[];for(var i=0;i<32;i++)objs.push(new P(i));
+                    function run(n){var s=0;for(var j=0;j<n;j++)s+=objs[j&31].step(2);return s}
+                    var a=run(256);
+                    objs.push(new P(32));
+                    var b=run(256);
+                    a+":"+b
+                "#,
+                expected: "4480:4480",
+                numeric: true,
+            },
+            Case {
+                name: "poly_write_to_receiver",
+                src: r#"
+                    function P(v){this.v=v}P.prototype.step=function(d){return this.v+d};
+                    var objs=[];for(var i=0;i<32;i++)objs.push(new P(i));
+                    var s=0;for(var j=0;j<128;j++){objs[j&31].v=j;s+=objs[j&31].step(2)}s
+                "#,
+                expected: "8384",
                 numeric: false,
             },
         ];
