@@ -8,21 +8,32 @@
 //!   boxed into a pool, the classic HeapNumber design.
 //!
 //! `JsVal` (24 B) implements the same trait and serves as the baseline in
-//! the benchmark. The engine itself is untouched in this stage: `V2Val`
-//! values cross to `JsVal` only through the boundary conversions
+//! the benchmark. The engine itself runs with v2 disabled by default
+//! (`FERRUM_V2=on` opts in): the register bytecode of plan §2.3 lives in
+//! [`bytecode`] (format), [`compiler`] (AST → bytecode) and [`exec`] (the
+//! portable interpreter behind the call-site hook), while [`bench_interp`]
+//! keeps the stage-1 measurement harness (`examples/v2val_bench.rs`).
+//! `V2Val` values cross to `JsVal` only through the boundary conversions
 //! [`js_to_v2`]/[`v2_to_js`].
 
+pub mod bench_interp;
+pub mod bytecode;
+pub mod compiler;
+pub mod exec;
 pub mod heap;
-pub mod interp;
 pub mod nan;
 pub mod tag;
 pub mod value;
 
+pub use bench_interp::{run, InterpState, Program};
+pub use bytecode::{Inst, Reject, V2Function};
 pub use heap::HeapTable;
-pub use interp::{run, Inst, InterpState, Program};
 pub use nan::NanBox;
 pub use tag::{DoublePool, TagPayload};
 pub use value::{js_to_v2, v2_to_js, V2Value};
+
+#[cfg(test)]
+mod diff_tests;
 
 /// The encoding selected for the v2 engine core by the stage-1 measurement
 /// (numbers and rationale in `docs/JS_ENGINE_V2_PLAN.md` §2.1).

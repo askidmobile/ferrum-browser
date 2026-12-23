@@ -229,6 +229,7 @@ pub(crate) fn dynamic_function(
             quick: Default::default(),
             hoist_plan: std::sync::OnceLock::new(),
             coroutine_code: std::sync::OnceLock::new(),
+            v2: std::sync::OnceLock::new(),
         })
     })();
     p.finish_stream_unannotated(result)
@@ -1551,6 +1552,7 @@ impl<'src> Parser<'src> {
             quick: Default::default(),
             hoist_plan: std::sync::OnceLock::new(),
             coroutine_code: std::sync::OnceLock::new(),
+            v2: std::sync::OnceLock::new(),
         })
     }
 
@@ -1726,6 +1728,7 @@ impl<'src> Parser<'src> {
             quick: Default::default(),
             hoist_plan: std::sync::OnceLock::new(),
             coroutine_code: std::sync::OnceLock::new(),
+            v2: std::sync::OnceLock::new(),
         })))
     }
 
@@ -2786,6 +2789,7 @@ impl<'src> Parser<'src> {
                     quick: Default::default(),
                     hoist_plan: std::sync::OnceLock::new(),
             coroutine_code: std::sync::OnceLock::new(),
+            v2: std::sync::OnceLock::new(),
                 }));
                 self.push_ast(
                     &mut props,

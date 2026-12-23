@@ -366,6 +366,7 @@ impl Parser<'_> {
                 quick: Default::default(),
                 hoist_plan: std::sync::OnceLock::new(),
                 coroutine_code: std::sync::OnceLock::new(),
+                v2: std::sync::OnceLock::new(),
             });
             if ctor {
                 constructor = Some(func);
