@@ -43,6 +43,8 @@ enum Op {
     CheckIndex(usize, Reg),
     Test(Reg),
     SideExit(Reg),
+    Jump(usize),
+    JumpIfFalse(Reg, usize),
 }
 struct Scalar<'a> {
     name: &'a str,
@@ -294,9 +296,12 @@ impl Plan<'_> {
         bufs: &mut [BorrowedBuf<'_>],
         last: &mut JsVal,
     ) -> Option<bool> {
-        for op in self.code.iter() {
+        let mut pc = 0usize;
+        while pc < self.code.len() {
+            let op = self.code[pc];
+            pc += 1;
             let r = &mut self.regs;
-            match *op {
+            match op {
                 Op::Arithmetic(op, l, b, d) => {
                     r[d as usize] = eval(op, r[l as usize], r[b as usize])
                 }
@@ -335,6 +340,12 @@ impl Plan<'_> {
                 Op::SideExit(v) => {
                     if truth(r[v as usize]) {
                         return None;
+                    }
+                }
+                Op::Jump(target) => pc = target,
+                Op::JumpIfFalse(v, target) => {
+                    if !truth(r[v as usize]) {
+                        pc = target;
                     }
                 }
             }
@@ -376,8 +387,10 @@ impl Plan<'_> {
         use super::numeric_vm::*;
         // Lower SSA `Op` stream into flat 8-byte `BcInst` bytecode.
         let mut code: Vec<BcInst> = Vec::with_capacity(self.code.len() + self.scalars.len() + 4);
+        let mut starts: Vec<usize> = Vec::with_capacity(self.code.len() + 1);
         let mut next_reg = self.count;
         for op in self.code.iter() {
+            starts.push(code.len());
             match *op {
                 Op::Test(v) => code.push(BcInst::new(OP_TEST_EXIT, 0, v, 0, 0)),
                 Op::SideExit(v) => code.push(BcInst::new(OP_SIDE_EXIT, 0, v, 0, 0)),
@@ -441,6 +454,10 @@ impl Plan<'_> {
                     }
                 }
                 Op::CheckIndex(arr, i) => code.push(BcInst::new(OP_CHECK_INDEX, 0, arr as u8, i, 0)),
+                Op::Jump(target) => code.push(BcInst::new(OP_JUMP, 0, 0, 0, target as i32)),
+                Op::JumpIfFalse(v, target) => {
+                    code.push(BcInst::new(OP_JUMP_IF_FALSE, 0, v, 0, target as i32))
+                }
                 Op::Read(arr, i, d) => code.push(BcInst::new(OP_LOAD_SEQ, d, arr as u8, i, 0)),
                 Op::Forward(arr, i, d, mask) => {
                     if !matches!(self.arrays[arr].elements, Elements::Dense(_)) {
@@ -455,6 +472,21 @@ impl Plan<'_> {
                     ));
                 }
             }
+        }
+
+        starts.push(code.len());
+        for (idx, op) in self.code.iter().enumerate() {
+            let target = match *op {
+                Op::Jump(target) | Op::JumpIfFalse(_, target) => target,
+                _ => continue,
+            };
+            let to = *starts.get(target)?;
+            let at = *starts.get(idx)?;
+            let inst = code.get_mut(at)?;
+            if !matches!(inst.op, OP_JUMP | OP_JUMP_IF_FALSE) {
+                return None;
+            }
+            inst.imm = i32::try_from(to).ok()?;
         }
 
         let stores: Vec<DeferredStore> = self
@@ -1378,4 +1410,173 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn numeric_calls_try_methods_and_guards_match_portable() {
+        struct Case {
+            name: &'static str,
+            src: &'static str,
+            expected: &'static str,
+            numeric: bool,
+        }
+        let cases = [
+            Case {
+                name: "global_call_short_fn",
+                src: r#"
+                    function add1(x){return x+1}
+                    var s=0;for(var j=0;j<4096;j++)s+=add1(j&255);s
+                "#,
+                expected: "526336",
+                numeric: true,
+            },
+            Case {
+                name: "inline_locals_if_returns",
+                src: r#"
+                    function f(x){var y=x*3;let z=y+1;if(y>300){return z-2}return z+5}
+                    function g(a,b){var t=a+b;t+=a;if(t>30)return t-3;return t*2}
+                    var s=0;for(var j=0;j<512;j++)s+=f(j&255);
+                    var t=0;for(var j=0;j<64;j++)t+=g(j&7,8);
+                    s+":"+t
+                "#,
+                expected: "196742:1920",
+                numeric: true,
+            },
+            Case {
+                name: "try_catch_hot",
+                src: "var s=0;for(var j=0;j<4096;j++){try{s+=j&255}catch(e){s-=1}}s",
+                expected: "522240",
+                numeric: true,
+            },
+            Case {
+                name: "throw_catch_branch",
+                src: "var s=0;for(var j=0;j<2048;j++){try{if(j&1)throw j;s+=2}catch(e){s+=e}}s",
+                expected: "1050624",
+                numeric: true,
+            },
+            Case {
+                name: "direct_throw_catch",
+                src: "var s=0;for(var j=0;j<300;j++){try{throw j}catch(e){s+=e}}s",
+                expected: "44850",
+                numeric: true,
+            },
+            Case {
+                name: "method_mono",
+                src: r#"
+                    function P(v){this.v=v}
+                    P.prototype.step=function(d){return this.v+d};
+                    var objs=[];for(var i=0;i<16;i++)objs.push(new P(i));
+                    var s=0;for(var j=0;j<256;j++)s+=objs[j&15].step(2);s
+                "#,
+                expected: "2432",
+                numeric: true,
+            },
+            Case {
+                name: "reassign_global_between_calls",
+                src: r#"
+                    function f(x){return x+1}
+                    function run(n){var s=0;for(var i=0;i<n;i++)s+=f(i&7);return s}
+                    var a=run(100);
+                    f=function(x){return x*2};
+                    var b=run(100);
+                    a+":"+b
+                "#,
+                expected: "442:684",
+                numeric: true,
+            },
+            Case {
+                name: "reassign_global_mid_loop_side_exit",
+                src: r#"
+                    function f(x){return x+1}
+                    var s=0;for(var i=0;i<100;i++){if(i===50)f=function(x){return x+100};s+=f(i&7)}
+                    s
+                "#,
+                expected: "5392",
+                numeric: false,
+            },
+            Case {
+                name: "with_loop_exits_plan",
+                src: r#"
+                    function f(x){return x+1}
+                    var s=0;with({}){for(var i=0;i<100;i++)s+=f(i&7)}s
+                "#,
+                expected: "442",
+                numeric: false,
+            },
+            Case {
+                name: "eval_in_loop_exits_plan",
+                src: r#"
+                    function f(x){return x+1}
+                    function g(){var s=0;for(var i=0;i<100;i++){if(i===50)eval("f=function(x){return x+100}");s+=f(i&7)}return s}
+                    g()
+                "#,
+                expected: "5392",
+                numeric: false,
+            },
+            Case {
+                name: "shape_change_between_calls",
+                src: r#"
+                    function P(v){this.v=v}
+                    P.prototype.step=function(d){return this.v+d};
+                    var objs=[];for(var i=0;i<16;i++)objs.push(new P(i));
+                    function run(n){var s=0;for(var j=0;j<n;j++)s+=objs[j&15].step(2);return s}
+                    var a=run(256);
+                    objs[3].w=1;
+                    var b=run(256);
+                    a+":"+b
+                "#,
+                expected: "2432:2432",
+                numeric: true,
+            },
+            Case {
+                name: "prototype_method_change_between_calls",
+                src: r#"
+                    function P(v){this.v=v}
+                    P.prototype.step=function(d){return this.v+d};
+                    var objs=[];for(var i=0;i<16;i++)objs.push(new P(i));
+                    function run(n){var s=0;for(var j=0;j<n;j++)s+=objs[j&15].step(2);return s}
+                    var a=run(256);
+                    P.prototype.step=function(d){return this.v+d*2};
+                    var b=run(256);
+                    a+":"+b
+                "#,
+                expected: "2432:2944",
+                numeric: true,
+            },
+            Case {
+                name: "array_length_change_between_runs",
+                src: r#"
+                    var arr=[],total=0;
+                    for(var q=0;q<20;q++)arr.push(1);
+                    for(var r=0;r<3;r++){
+                        for(var i=0;i<arr.length;i++){total+=arr[i]}
+                        if(r===0){for(var k=0;k<20;k++)arr.push(2)}
+                        if(r===1)arr.length=5;
+                    }
+                    total
+                "#,
+                expected: "85",
+                numeric: true,
+            },
+        ];
+        for case in cases {
+            let (native_res, native_stats) = eval_with_mode(case.src, false);
+            let (portable_res, portable_stats) = eval_with_mode(case.src, true);
+            assert_eq!(native_res, case.expected, "{}: native result", case.name);
+            assert_eq!(portable_res, case.expected, "{}: portable result", case.name);
+            assert_eq!(
+                native_stats, portable_stats,
+                "{}: native/portable bytecode stats differ",
+                case.name
+            );
+            if case.numeric {
+                assert!(
+                    native_stats.0 > 0 && native_stats.2 > 0,
+                    "{}: expected numeric bytecode execution, got {:?}",
+                    case.name,
+                    native_stats
+                );
+            }
+        }
+    }
+
 }

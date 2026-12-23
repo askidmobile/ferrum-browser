@@ -42,6 +42,10 @@ impl<'a> Plan<'a> {
             },
             plan: &mut p,
             nodes: 0,
+            frames: Vec::new(),
+            frozen: Vec::new(),
+            try_ctx: Vec::new(),
+            catch_params: Vec::new(),
         };
         let suffix = c.append_target(body);
         let cond = c.test(test, 0)?;
@@ -64,13 +68,57 @@ struct Compiler<'r, 'a> {
     this_obj: Option<ObjId>,
     plan: &'r mut Plan<'a>,
     nodes: usize,
+    frames: Vec<InlineFrame>,
+    frozen: Vec<ObjId>,
+    try_ctx: Vec<TryCtx>,
+    catch_params: Vec<(String, Reg)>,
+}
+
+struct TryCtx {
+    exc_reg: Reg,
+    entry_scalars: Vec<Reg>,
+    throws: Vec<usize>,
+    dead: bool,
+}
+
+#[derive(Clone)]
+struct Receiver {
+    index_reg: Reg,
+    objs: Vec<ObjId>,
+    fields: Vec<(String, usize)>,
+}
+
+struct InlineLocal {
+    name: String,
+    current: Option<Reg>,
+    writable: bool,
+}
+
+struct InlineFrame {
+    closure: EnvId,
+    locals: Vec<InlineLocal>,
+    receiver: Option<Receiver>,
+    ret_reg: Reg,
+    returns: Vec<usize>,
+    terminated: bool,
+}
+
+fn global_function(rt: &JsRuntime, name: &str) -> Option<ObjId> {
+    let prop = rt.heap[rt.global_obj.0].props.get(name)?;
+    if prop.accessor {
+        return None;
+    }
+    match prop.value {
+        JsVal::Object(fnid) => Some(fnid),
+        _ => None,
+    }
 }
 
 fn resolve_fn_object(rt: &JsRuntime, env: EnvId, name: &str) -> Option<ObjId> {
     let mut scope = Some(env);
     while let Some(id) = scope {
         let e = &rt.envs[id.0];
-        if e.with_object || rt.modules.alias(id, name) {
+        if e.with_object || e.with_active || e.may_eval || rt.modules.alias(id, name) {
             return None;
         }
         if let Some(b) = e.bindings.get(name) {
@@ -84,7 +132,114 @@ fn resolve_fn_object(rt: &JsRuntime, env: EnvId, name: &str) -> Option<ObjId> {
         }
         scope = e.parent;
     }
+    global_function(rt, name)
+}
+
+fn lookup_method_user(rt: &JsRuntime, obj: ObjId, name: &str) -> Option<ObjId> {
+    let mut cur = Some(obj);
+    let mut depth = 0usize;
+    while let Some(id) = cur {
+        let o = &rt.heap[id.0];
+        if !matches!(o.kind, ObjectKind::Ordinary) {
+            return None;
+        }
+        if let Some(prop) = o.props.get(name) {
+            if prop.accessor {
+                return None;
+            }
+            let JsVal::Object(fnid) = prop.value else {
+                return None;
+            };
+            let fobj = &rt.heap[fnid.0];
+            if !matches!(&fobj.kind, ObjectKind::Function(JsFunction::User { .. })) {
+                return None;
+            }
+            return Some(fnid);
+        }
+        cur = o.proto;
+        depth += 1;
+        if depth > 16 {
+            return None;
+        }
+    }
     None
+}
+
+fn stmt_has_throw(list: &[JsStmt]) -> bool {
+    for st in list {
+        match st {
+            JsStmt::Throw(_) => return true,
+            JsStmt::Block(list) if stmt_has_throw(list) => return true,
+            JsStmt::If(if_stmt) => {
+                if stmt_has_throw(std::slice::from_ref(&if_stmt.then_branch)) {
+                    return true;
+                }
+                if let Some(b) = &if_stmt.else_branch
+                    && stmt_has_throw(std::slice::from_ref(b))
+                {
+                    return true;
+                }
+            }
+            JsStmt::Try(t) => {
+                if stmt_has_throw(&t.try_block) {
+                    return true;
+                }
+                if t.catch_block.as_deref().is_some_and(stmt_has_throw) {
+                    return true;
+                }
+                if t.finally_block.as_deref().is_some_and(stmt_has_throw) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn single_throw(s: &JsStmt) -> Option<&JsExpr> {
+    match s {
+        JsStmt::Throw(e) => Some(e),
+        JsStmt::Block(list) if list.len() == 1 => single_throw(&list[0]),
+        _ => None,
+    }
+}
+
+fn collect_local_decls(
+    list: &[JsStmt],
+    out: &mut Vec<(String, bool)>,
+    nested: bool,
+) -> Option<()> {
+    for st in list {
+        match st {
+            JsStmt::VarDecl { kind, decls } => {
+                let writable = match kind {
+                    VarKind::Var => true,
+                    VarKind::Let | VarKind::Const if !nested => *kind != VarKind::Const,
+                    VarKind::Let | VarKind::Const => return None,
+                    VarKind::Using | VarKind::AwaitUsing => return None,
+                };
+                for (pat, _) in decls {
+                    let BindingPattern::Ident(name) = pat else {
+                        return None;
+                    };
+                    if out.iter().any(|(n, _)| n == name.as_str()) {
+                        return None;
+                    }
+                    out.push((name.clone(), writable));
+                }
+            }
+            JsStmt::Block(list) => collect_local_decls(list, out, true)?,
+            JsStmt::If(if_stmt) => {
+                collect_local_decls(std::slice::from_ref(&if_stmt.then_branch), out, true)?;
+                if let Some(eb) = &if_stmt.else_branch {
+                    collect_local_decls(std::slice::from_ref(eb), out, true)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(())
 }
 
 fn compile_fast_function(
@@ -303,10 +458,12 @@ impl<'a> Compiler<'_, 'a> {
         }
         Some(())
     }
+    fn resolve_function(&self, name: &str) -> Option<ObjId> {
+        let base = self.frames.last().map_or(self.env, |f| f.closure);
+        resolve_fn_object(&*self.rt, base, name)
+    }
     fn fast_function(&self, name: &str) -> Option<crate::fastnum::NumCode> {
-        let (_, &JsVal::Object(id), _, _) = self.binding(name)? else {
-            return None;
-        };
+        let id = self.resolve_function(name)?;
         let obj = &self.rt.heap[id.0];
         let ObjectKind::Function(JsFunction::User { ast, closure, .. }) = &obj.kind else {
             return None;
@@ -667,6 +824,9 @@ impl<'a> Compiler<'_, 'a> {
         match x {
             JsExpr::Number(n) => self.const_reg(*n),
             JsExpr::Ident(name) => {
+                if let Some((_, reg)) = self.catch_params.iter().rev().find(|(n, _)| n == name.as_str()) {
+                    return Some(*reg);
+                }
                 let s = self.scalar(name)?;
                 Some(self.plan.scalars[s].current)
             }
@@ -718,16 +878,33 @@ impl<'a> Compiler<'_, 'a> {
                     self.intrinsic(self.rt.string_proto, &m.prop, strings::char_code_at)?;
                     return self.character_code(&m.object, index, d);
                 }
+                if let JsExpr::Member(m) = &call.callee
+                    && !m.optional
+                {
+                    return self.method_call(m, args, d);
+                }
                 let JsExpr::Ident(name) = &call.callee else {
                     return None;
                 };
                 if args.len() > 8 || !args.iter().all(|a| matches!(a, ArrayElem::Single(_))) {
                     return None;
                 }
-                let code = self.fast_function(name)?;
-                if args.len() != code.arity {
-                    return None;
+                if let Some(code) = self.fast_function(name) {
+                    if args.len() != code.arity {
+                        return None;
+                    }
+                    let mut regs = Vec::with_capacity(args.len());
+                    for a in args {
+                        let ArrayElem::Single(e) = a else {
+                            return None;
+                        };
+                        regs.push(self.number(e, d + 1)?);
+                    }
+                    let mut stack = Vec::new();
+                    self.inline_num(&code, &regs, &mut stack, 0)?;
+                    return (stack.len() == 1).then_some(stack[0]);
                 }
+                let fnid = self.resolve_function(name)?;
                 let mut regs = Vec::with_capacity(args.len());
                 for a in args {
                     let ArrayElem::Single(e) = a else {
@@ -735,9 +912,7 @@ impl<'a> Compiler<'_, 'a> {
                     };
                     regs.push(self.number(e, d + 1)?);
                 }
-                let mut stack = Vec::new();
-                self.inline_num(&code, &regs, &mut stack, 0)?;
-                (stack.len() == 1).then_some(stack[0])
+                self.inline_call(fnid, &regs, None, d + 1)
             }
             JsExpr::Member(m) if !m.optional && m.prop == "length" => self.length(&m.object),
             JsExpr::Index {
@@ -799,6 +974,9 @@ impl<'a> Compiler<'_, 'a> {
                 let JsExpr::Ident(name) = &**target else {
                     return None;
                 };
+                if self.catch_params.iter().any(|(n, _)| n == name.as_str()) {
+                    return None;
+                }
                 let s = self.scalar(name)?;
                 let original = self.plan.scalars[s].current;
                 let by = self.reg(*delta)?;
@@ -815,6 +993,9 @@ impl<'a> Compiler<'_, 'a> {
                 };
                 match &**target {
                     JsExpr::Ident(name) => {
+                        if self.catch_params.iter().any(|(n, _)| n == name.as_str()) {
+                            return None;
+                        }
                         let s = if op.is_none() {
                             self.var_scalar(name)?
                         } else {
@@ -836,6 +1017,11 @@ impl<'a> Compiler<'_, 'a> {
                         ..
                     } => {
                         let seq = self.sequence(object)?;
+                        if let Some(id) = self.plan.arrays[seq].id
+                            && self.frozen.contains(&id)
+                        {
+                            return None;
+                        }
                         if !self.plan.arrays[seq].writable || self.plan.stores.len() == MAX_STORES {
                             return None;
                         }
@@ -876,6 +1062,9 @@ impl<'a> Compiler<'_, 'a> {
         match s {
             JsStmt::Block(list) => {
                 for st in list {
+                    if self.try_ctx.last().is_some_and(|c| c.dead) {
+                        break;
+                    }
                     self.statement(st, d + 1)?
                 }
             }
@@ -890,6 +1079,9 @@ impl<'a> Compiler<'_, 'a> {
                     let BindingPattern::Ident(name) = pat else {
                         return None;
                     };
+                    if self.catch_params.iter().any(|(n, _)| n == name.as_str()) {
+                        return None;
+                    }
                     if let Some(init) = init {
                         let s = self.var_scalar(name.as_str())?;
                         let value = self.expression(init, d + 1)?;
@@ -899,6 +1091,49 @@ impl<'a> Compiler<'_, 'a> {
                 self.plan.completion = Completion::Undefined;
             }
             JsStmt::Empty => {}
+            JsStmt::If(if_stmt)
+                if if_stmt.else_branch.is_none()
+                    && !self.try_ctx.is_empty()
+                    && single_throw(&if_stmt.then_branch).is_some() =>
+            {
+                let exc = self.try_ctx.last()?.exc_reg;
+                let entry = self.try_ctx.last()?.entry_scalars.clone();
+                for (i, s) in self.plan.scalars.iter().enumerate() {
+                    let at = entry.get(i).copied().unwrap_or(s.entry);
+                    if s.current != at {
+                        return None;
+                    }
+                }
+                let cond = self.test(&if_stmt.cond, d + 1)?;
+                let jfalse = self.emit_jump_if_false(cond)?;
+                let expr = single_throw(&if_stmt.then_branch)?;
+                let value = self.number(expr, d + 1)?;
+                if value != exc {
+                    self.emit(Op::Copy(value, exc))?;
+                }
+                let jump = self.emit_jump()?;
+                self.try_ctx.last_mut()?.throws.push(jump);
+                self.patch_jump(jfalse)?;
+                self.plan.completion = Completion::Undefined;
+            }
+            JsStmt::Throw(expr) if !self.try_ctx.is_empty() => {
+                let exc = self.try_ctx.last()?.exc_reg;
+                let entry = self.try_ctx.last()?.entry_scalars.clone();
+                for (i, s) in self.plan.scalars.iter().enumerate() {
+                    let at = entry.get(i).copied().unwrap_or(s.entry);
+                    if s.current != at {
+                        return None;
+                    }
+                }
+                let value = self.number(expr, d + 1)?;
+                if value != exc {
+                    self.emit(Op::Copy(value, exc))?;
+                }
+                let jump = self.emit_jump()?;
+                let ctx = self.try_ctx.last_mut()?;
+                ctx.throws.push(jump);
+                ctx.dead = true;
+            }
             JsStmt::If(if_stmt) if if_stmt.else_branch.is_none() => {
                 // A rarely taken branch may contain arbitrary calls or a
                 // break. Commit nothing and let the full VM take it.
@@ -906,8 +1141,776 @@ impl<'a> Compiler<'_, 'a> {
                 self.emit(Op::SideExit(predicate))?;
                 self.plan.completion = Completion::Undefined;
             }
+            JsStmt::Try(t) if t.finally_block.is_none() => {
+                if stmt_has_throw(&t.try_block) {
+                    self.compile_try_catch(t, d + 1)?;
+                } else {
+                    for st in &t.try_block {
+                        self.statement(st, d + 1)?;
+                    }
+                }
+            }
             _ => return None,
         }
         Some(())
     }
+
+    fn compile_try_catch(&mut self, t: &'a TryStmt, d: usize) -> Option<()> {
+        if self.try_ctx.len() >= 4 || !self.frames.is_empty() {
+            return None;
+        }
+        let catch_block = t.catch_block.as_deref()?;
+        let catch_name: Option<String> = match &t.catch_param {
+            None => None,
+            Some(p) => match &**p {
+                BindingPattern::Ident(name) => Some(name.clone()),
+                _ => return None,
+            },
+        };
+        self.enter(d)?;
+        self.plan.inputs = None;
+        let nscalars = self.plan.scalars.len();
+        let entry_scalars: Vec<Reg> = self.plan.scalars.iter().map(|s| s.current).collect();
+        let exc_reg = self.reg(0.0)?;
+        let mut merges = Vec::with_capacity(nscalars);
+        for i in 0..nscalars {
+            let init = self.plan.regs[self.plan.scalars[i].entry as usize];
+            merges.push(self.reg(init)?);
+        }
+        let comp_merge = self.reg(0.0)?;
+        self.try_ctx.push(TryCtx {
+            exc_reg,
+            entry_scalars: entry_scalars.clone(),
+            throws: Vec::new(),
+            dead: false,
+        });
+        let try_result = (|| -> Option<()> {
+            for st in &t.try_block {
+                if self.try_ctx.last()?.dead {
+                    break;
+                }
+                self.statement(st, d + 1)?;
+            }
+            Some(())
+        })();
+        let ctx = self.try_ctx.pop()?;
+        try_result?;
+        let try_dead = ctx.dead;
+        let try_scalars: Vec<Reg> = self.plan.scalars.iter().map(|s| s.current).collect();
+        for i in nscalars..try_scalars.len() {
+            let init = self.plan.regs[self.plan.scalars[i].entry as usize];
+            merges.push(self.reg(init)?);
+        }
+        let try_completion = self.plan.completion;
+        let try_jump = if try_dead {
+            None
+        } else {
+            let Completion::Number(r) = try_completion else {
+                return None;
+            };
+            if r != comp_merge {
+                self.emit(Op::Copy(r, comp_merge))?;
+            }
+            for i in 0..try_scalars.len() {
+                if try_scalars[i] != merges[i] {
+                    self.emit(Op::Copy(try_scalars[i], merges[i]))?;
+                }
+            }
+            Some(self.emit_jump()?)
+        };
+        let catch_target = self.here();
+        for at in ctx.throws {
+            self.patch_jump_to(at, catch_target)?;
+        }
+        for i in 0..self.plan.scalars.len() {
+            let at = if i < entry_scalars.len() {
+                entry_scalars[i]
+            } else {
+                self.plan.scalars[i].entry
+            };
+            self.plan.scalars[i].current = at;
+        }
+        if let Some(name) = &catch_name {
+            self.catch_params.push((name.clone(), exc_reg));
+        }
+        let catch_result = (|| -> Option<()> {
+            for st in catch_block {
+                self.statement(st, d + 1)?;
+            }
+            Some(())
+        })();
+        if catch_name.is_some() {
+            self.catch_params.pop();
+        }
+        catch_result?;
+        let catch_scalars: Vec<Reg> = self.plan.scalars.iter().map(|s| s.current).collect();
+        for i in try_scalars.len()..catch_scalars.len() {
+            let init = self.plan.regs[self.plan.scalars[i].entry as usize];
+            merges.push(self.reg(init)?);
+        }
+        let catch_completion = self.plan.completion;
+        let Completion::Number(cr) = catch_completion else {
+            return None;
+        };
+        if cr != comp_merge {
+            self.emit(Op::Copy(cr, comp_merge))?;
+        }
+        for i in 0..catch_scalars.len() {
+            if catch_scalars[i] != merges[i] {
+                self.emit(Op::Copy(catch_scalars[i], merges[i]))?;
+            }
+        }
+        let end_target = self.here();
+        if let Some(j) = try_jump {
+            self.patch_jump_to(j, end_target)?;
+        }
+        for i in 0..self.plan.scalars.len() {
+            self.plan.scalars[i].current = merges[i];
+        }
+        self.plan.completion = Completion::Number(comp_merge);
+        Some(())
+    }
+    fn here(&self) -> usize {
+        self.plan.code.len()
+    }
+    fn emit_jump(&mut self) -> Option<usize> {
+        let at = self.here();
+        self.emit(Op::Jump(0))?;
+        Some(at)
+    }
+    fn emit_jump_if_false(&mut self, cond: Reg) -> Option<usize> {
+        let at = self.here();
+        self.emit(Op::JumpIfFalse(cond, 0))?;
+        Some(at)
+    }
+    fn patch_jump_to(&mut self, at: usize, to: usize) -> Option<()> {
+        match self.plan.code.to_mut().get_mut(at)? {
+            Op::Jump(t) | Op::JumpIfFalse(_, t) => {
+                *t = to;
+                Some(())
+            }
+            _ => None,
+        }
+    }
+    fn patch_jump(&mut self, at: usize) -> Option<()> {
+        let to = self.here();
+        self.patch_jump_to(at, to)
+    }
+    fn local_pos(&self, name: &str) -> Option<usize> {
+        self.frames
+            .last()?
+            .locals
+            .iter()
+            .position(|l| l.name == name)
+    }
+    fn local_reg(&self, name: &str) -> Option<Reg> {
+        self.frames
+            .last()?
+            .locals
+            .iter()
+            .find(|l| l.name == name)?
+            .current
+    }
+    fn receiver_objects(&mut self, id: ObjId) -> Option<Vec<ObjId>> {
+        if !self.rt.frames.proxies.is_empty() {
+            return None;
+        }
+        let o = &self.rt.heap[id.0];
+        let ObjectKind::Array(a) = &o.kind else {
+            return None;
+        };
+        if o.sparse_len() != 0
+            || o.props.len() >= 64
+            || o.props.keys().any(|k| array::index(k).is_some())
+        {
+            return None;
+        }
+        let n = a.len();
+        if !(1..=8192).contains(&n) {
+            return None;
+        }
+        let mut objs = Vec::with_capacity(n);
+        let mut shape = None;
+        let mut proto = None;
+        for v in a.iter() {
+            let JsVal::Object(oid) = *v else {
+                return None;
+            };
+            let obj = &self.rt.heap[oid.0];
+            if !matches!(obj.kind, ObjectKind::Ordinary) {
+                return None;
+            }
+            let sh = obj.shape_id();
+            if sh == 0 {
+                return None;
+            }
+            if let Some(s) = shape {
+                if s != sh {
+                    return None;
+                }
+            } else {
+                shape = Some(sh);
+            }
+            if let Some(p) = proto {
+                if p != obj.proto {
+                    return None;
+                }
+            } else {
+                proto = Some(obj.proto);
+            }
+            objs.push(oid);
+        }
+        self.plan.inspected = self.plan.inspected.checked_add(n)?;
+        if self.plan.inspected > 8192 {
+            return None;
+        }
+        Some(objs)
+    }
+    fn same_method(&self, objs: &[ObjId], prop: &str) -> Option<ObjId> {
+        // `receiver_objects` proved every element has the same shape and
+        // prototype, so the lookup result is identical for all of them.
+        let first = *objs.first()?;
+        lookup_method_user(&self.rt, first, prop)
+    }
+    fn method_call(&mut self, m: &'a MemberExpr, args: &'a [ArrayElem], d: usize) -> Option<Reg> {
+        if !self.frames.is_empty() {
+            return None;
+        }
+        let JsExpr::Index {
+            object,
+            index,
+            optional: false,
+            ..
+        } = &m.object
+        else {
+            return None;
+        };
+        let JsExpr::Ident(base) = &**object else {
+            return None;
+        };
+        let (_, &JsVal::Object(array_id), _, _) = self.binding(base)? else {
+            return None;
+        };
+        let objs = self.receiver_objects(array_id)?;
+        if self
+            .plan
+            .stores
+            .iter()
+            .any(|st| self.plan.arrays[st.sequence].id == Some(array_id))
+        {
+            return None;
+        }
+        let key = self.number(index, d + 1)?;
+        let fnid = self.same_method(&objs, &m.prop)?;
+        if args.len() > 8 || !args.iter().all(|a| matches!(a, ArrayElem::Single(_))) {
+            return None;
+        }
+        let mut regs = Vec::with_capacity(args.len());
+        for a in args {
+            let ArrayElem::Single(e) = a else {
+                return None;
+            };
+            regs.push(self.number(e, d + 1)?);
+        }
+        self.frozen.push(array_id);
+        self.plan.inputs = None;
+        let receiver = Receiver {
+            index_reg: key,
+            objs,
+            fields: Vec::new(),
+        };
+        self.inline_call(fnid, &regs, Some(receiver), d + 1)
+    }
+    fn this_field(&mut self, prop: &str) -> Option<Reg> {
+        let found = {
+            let f = self.frames.last()?;
+            let r = f.receiver.as_ref()?;
+            r.fields
+                .iter()
+                .find(|(n, _)| n == prop)
+                .map(|(_, seq)| (*seq, r.index_reg))
+        };
+        if let Some((seq, index_reg)) = found {
+            return self.read(seq, index_reg);
+        }
+        let (index_reg, objs) = {
+            let f = self.frames.last()?;
+            let r = f.receiver.as_ref()?;
+            (r.index_reg, r.objs.clone())
+        };
+        if objs.len() > 8192
+            || self.plan.inspected.checked_add(objs.len())? > 8192
+        {
+            return None;
+        }
+        let mut vals = Vec::with_capacity(objs.len());
+        for &oid in &objs {
+            let o = &self.rt.heap[oid.0];
+            if !matches!(o.kind, ObjectKind::Ordinary) {
+                return None;
+            }
+            let slot = o.props.get(prop)?;
+            if slot.accessor {
+                return None;
+            }
+            let JsVal::Number(v) = slot.value else {
+                return None;
+            };
+            vals.push(v);
+        }
+        self.plan.inspected += objs.len();
+        let seq = self.plan.arrays.len();
+        self.plan.arrays.push(Sequence {
+            id: None,
+            elements: Elements::Properties(vals),
+            length: objs.len(),
+            writable: false,
+            growable: false,
+        });
+        let f = self.frames.last_mut()?;
+        f.receiver
+            .as_mut()?
+            .fields
+            .push((prop.to_string(), seq));
+        self.read(seq, index_reg)
+    }
+    fn closure_visible(&self, closure: EnvId) -> bool {
+        let mut cur = Some(self.env);
+        while let Some(id) = cur {
+            if id == closure {
+                return true;
+            }
+            cur = self.rt.envs[id.0].parent;
+        }
+        false
+    }
+    fn inline_call(
+        &mut self,
+        fnid: ObjId,
+        args: &[Reg],
+        receiver: Option<Receiver>,
+        d: usize,
+    ) -> Option<Reg> {
+        if self.frames.len() >= 8 {
+            return None;
+        }
+        let (ast, closure) = {
+            let obj = &self.rt.heap[fnid.0];
+            let ObjectKind::Function(JsFunction::User {
+                ast,
+                closure,
+                extra,
+            }) = &obj.kind
+            else {
+                return None;
+            };
+            if extra.is_some() {
+                return None;
+            }
+            (ast.clone(), *closure)
+        };
+        if ast.constructor.is_some() || ast.is_async || ast.is_generator || ast.is_arrow {
+            return None;
+        }
+        if !ast.simple_params || ast.params.len() != args.len() {
+            return None;
+        }
+        if ast
+            .source
+            .as_ref()
+            .is_none_or(|s| s.needs_arguments || s.needs_target || s.may_eval)
+        {
+            return None;
+        }
+        if !self.closure_visible(closure) {
+            return None;
+        }
+        let mut locals = Vec::with_capacity(ast.params.len() + 4);
+        let mut names: Vec<String> = Vec::new();
+        for (i, p) in ast.params.iter().enumerate() {
+            if p.is_rest || p.default.is_some() {
+                return None;
+            }
+            let BindingPattern::Ident(name) = &p.pattern else {
+                return None;
+            };
+            if names.iter().any(|n| n == name) {
+                return None;
+            }
+            names.push(name.clone());
+            locals.push(InlineLocal {
+                name: name.clone(),
+                current: Some(args[i]),
+                writable: true,
+            });
+        }
+        let mut decls = Vec::new();
+        collect_local_decls(&ast.body, &mut decls, false)?;
+        for (name, writable) in decls {
+            if names.iter().any(|n| n == &name) {
+                return None;
+            }
+            names.push(name.clone());
+            locals.push(InlineLocal {
+                name,
+                current: None,
+                writable,
+            });
+        }
+        let ret_reg = self.reg(0.0)?;
+        self.frames.push(InlineFrame {
+            closure,
+            locals,
+            receiver,
+            ret_reg,
+            returns: Vec::new(),
+            terminated: false,
+        });
+        let result = (|| -> Option<()> {
+            for st in &ast.body {
+                if self.frames.last()?.terminated {
+                    break;
+                }
+                self.inline_stmt(st, d + 1)?;
+            }
+            if !self.frames.last()?.terminated {
+                return None;
+            }
+            Some(())
+        })();
+        let frame = self.frames.pop()?;
+        result?;
+        for at in frame.returns {
+            self.patch_jump(at)?;
+        }
+        Some(frame.ret_reg)
+    }
+    fn inline_bool_const(&self, x: &JsExpr, d: usize) -> Option<bool> {
+        if d > 24 {
+            return None;
+        }
+        match x {
+            JsExpr::Bool(v) => Some(*v),
+            JsExpr::Unary(JsUnaryOp::Not, v) => Some(!self.inline_bool_const(v, d + 1)?),
+            JsExpr::Binary(
+                op @ (JsBinOp::Eq | JsBinOp::StrictEq | JsBinOp::Ne | JsBinOp::StrictNe),
+                l,
+                r,
+            ) => {
+                let (JsExpr::Str(a), JsExpr::Str(b)) = (&**l, &**r) else {
+                    return None;
+                };
+                let eq = a == b;
+                Some(match op {
+                    JsBinOp::Eq | JsBinOp::StrictEq => eq,
+                    _ => !eq,
+                })
+            }
+            _ => None,
+        }
+    }
+    fn inline_number(&mut self, x: &JsExpr, d: usize) -> Option<Reg> {
+        self.enter(d)?;
+        match x {
+            JsExpr::Number(n) => self.const_reg(*n),
+            JsExpr::Ident(name) => self.local_reg(name),
+            JsExpr::Unary(
+                op @ (JsUnaryOp::Minus | JsUnaryOp::BitNot | JsUnaryOp::Plus),
+                v,
+            ) => {
+                let n = self.inline_number(v, d + 1)?;
+                if *op == JsUnaryOp::Plus {
+                    Some(n)
+                } else {
+                    self.unary(*op, n)
+                }
+            }
+            JsExpr::Ternary(cond, a, b) => {
+                if self.inline_bool_const(cond, d + 1)? {
+                    self.inline_number(a, d + 1)
+                } else {
+                    self.inline_number(b, d + 1)
+                }
+            }
+            JsExpr::Binary(op, l, r)
+                if matches!(
+                    op,
+                    JsBinOp::Add
+                        | JsBinOp::Sub
+                        | JsBinOp::Div
+                        | JsBinOp::Mul
+                        | JsBinOp::Rem
+                        | JsBinOp::Pow
+                        | JsBinOp::Shl
+                        | JsBinOp::Shr
+                        | JsBinOp::UShr
+                        | JsBinOp::BitAnd
+                        | JsBinOp::BitOr
+                        | JsBinOp::BitXor
+                ) =>
+            {
+                let a = self.inline_number(l, d + 1)?;
+                let b = self.inline_number(r, d + 1)?;
+                self.binary(*op, a, b)
+            }
+            JsExpr::Call(call) if !call.optional => {
+                let args = &call.args;
+                let JsExpr::Ident(name) = &call.callee else {
+                    return None;
+                };
+                if args.len() > 8 || !args.iter().all(|a| matches!(a, ArrayElem::Single(_))) {
+                    return None;
+                }
+                let base = self.frames.last()?.closure;
+                let fnid = resolve_fn_object(&*self.rt, base, name)?;
+                let mut regs = Vec::with_capacity(args.len());
+                for a in args {
+                    let ArrayElem::Single(e) = a else {
+                        return None;
+                    };
+                    regs.push(self.inline_number(e, d + 1)?);
+                }
+                self.inline_call(fnid, &regs, None, d + 1)
+            }
+            JsExpr::Member(m) if !m.optional && matches!(m.object, JsExpr::This) => {
+                self.this_field(&m.prop)
+            }
+            _ => None,
+        }
+    }
+    fn inline_test(&mut self, x: &JsExpr, d: usize) -> Option<Reg> {
+        self.enter(d)?;
+        use JsBinOp::*;
+        match x {
+            JsExpr::Binary(op @ (Eq | StrictEq | Ne | StrictNe), l, r)
+                if let (JsExpr::Str(a), JsExpr::Str(b)) = (&**l, &**r) =>
+            {
+                let eq = a == b;
+                self.reg(f64::from(match op {
+                    Eq | StrictEq => eq,
+                    _ => !eq,
+                }))
+            }
+            JsExpr::Binary(op @ (Eq | StrictEq | Ne | StrictNe | Le | Lt | Ge | Gt), l, r) => {
+                let a = self.inline_number(l, d + 1)?;
+                let b = self.inline_number(r, d + 1)?;
+                self.binary(*op, a, b)
+            }
+            JsExpr::Binary(op @ (And | Or), l, r) => {
+                let a = self.inline_test(l, d + 1)?;
+                let b = self.inline_test(r, d + 1)?;
+                self.binary(*op, a, b)
+            }
+            JsExpr::Unary(JsUnaryOp::Not, v) => {
+                let n = self.inline_test(v, d + 1)?;
+                self.unary(JsUnaryOp::Not, n)
+            }
+            JsExpr::Bool(v) => self.reg(f64::from(*v)),
+            _ => self.inline_number(x, d + 1),
+        }
+    }
+    fn inline_expression(&mut self, x: &JsExpr, d: usize) -> Option<Reg> {
+        self.enter(d)?;
+        match x {
+            JsExpr::Update {
+                target,
+                delta,
+                prefix,
+            } => {
+                let JsExpr::Ident(name) = &**target else {
+                    return None;
+                };
+                let pos = self.local_pos(name)?;
+                let original = self.local_reg(name)?;
+                if !self.frames.last()?.locals.get(pos)?.writable {
+                    return None;
+                }
+                let by = self.const_reg(*delta)?;
+                let next = self.binary(JsBinOp::Add, original, by)?;
+                self.frames.last_mut()?.locals.get_mut(pos)?.current = Some(next);
+                Some(if *prefix { next } else { original })
+            }
+            JsExpr::Assign {
+                op, target, value, ..
+            } => {
+                let op = match op {
+                    JsAssignOp::Assign => None,
+                    op => Some(op.arithmetic()?),
+                };
+                let JsExpr::Ident(name) = &**target else {
+                    return None;
+                };
+                let pos = self.local_pos(name)?;
+                if !self.frames.last()?.locals.get(pos)?.writable {
+                    return None;
+                }
+                let original = if op.is_some() {
+                    Some(self.local_reg(name)?)
+                } else {
+                    None
+                };
+                let val = self.inline_expression(value, d + 1)?;
+                let val = if let Some(op) = op {
+                    self.binary(op, original?, val)?
+                } else {
+                    val
+                };
+                self.frames.last_mut()?.locals.get_mut(pos)?.current = Some(val);
+                Some(val)
+            }
+            JsExpr::Sequence(items) => {
+                let mut last = None;
+                for item in items {
+                    last = Some(self.inline_expression(item, d + 1)?);
+                }
+                last
+            }
+            _ => self.inline_number(x, d + 1),
+        }
+    }
+    fn inline_if(&mut self, if_stmt: &IfStmt, d: usize) -> Option<()> {
+        let cond = self.inline_test(&if_stmt.cond, d + 1)?;
+        let jfalse = self.emit_jump_if_false(cond)?;
+        let n = self.frames.last()?.locals.len();
+        let entry: Vec<Option<Reg>> = self
+            .frames
+            .last()?
+            .locals
+            .iter()
+            .map(|l| l.current)
+            .collect();
+        let mut merges = Vec::with_capacity(n);
+        for _ in 0..n {
+            merges.push(self.reg(0.0)?);
+        }
+        self.inline_stmt(&if_stmt.then_branch, d + 1)?;
+        let then_term = self.frames.last()?.terminated;
+        let then_state: Vec<Option<Reg>> = self
+            .frames
+            .last()?
+            .locals
+            .iter()
+            .map(|l| l.current)
+            .collect();
+        let mut jend = None;
+        if !then_term {
+            for (i, state) in then_state.iter().enumerate() {
+                if let Some(r) = *state
+                    && r != merges[i]
+                {
+                    self.emit(Op::Copy(r, merges[i]))?;
+                }
+            }
+            jend = Some(self.emit_jump()?);
+        }
+        self.patch_jump(jfalse)?;
+        {
+            let f = self.frames.last_mut()?;
+            for (l, e) in f.locals.iter_mut().zip(&entry) {
+                l.current = *e;
+            }
+            f.terminated = false;
+        }
+        if let Some(eb) = &if_stmt.else_branch {
+            self.inline_stmt(eb, d + 1)?;
+        }
+        let else_term = self.frames.last()?.terminated;
+        let else_state: Vec<Option<Reg>> = self
+            .frames
+            .last()?
+            .locals
+            .iter()
+            .map(|l| l.current)
+            .collect();
+        if !else_term {
+            for (i, state) in else_state.iter().enumerate() {
+                if let Some(r) = *state
+                    && r != merges[i]
+                {
+                    self.emit(Op::Copy(r, merges[i]))?;
+                }
+            }
+        }
+        if let Some(at) = jend {
+            self.patch_jump(at)?;
+        }
+        let f = self.frames.last_mut()?;
+        if then_term && else_term {
+            f.terminated = true;
+        } else {
+            f.terminated = false;
+            let then_has = !then_term;
+            let else_has = !else_term;
+            for i in 0..n {
+                let ok = (!then_has || then_state[i].is_some())
+                    && (!else_has || else_state[i].is_some())
+                    && (then_has || else_has);
+                let any = then_state[i].is_some() || else_state[i].is_some();
+                f.locals[i].current = if ok && any { Some(merges[i]) } else { None };
+            }
+        }
+        Some(())
+    }
+    fn inline_stmt(&mut self, s: &JsStmt, d: usize) -> Option<()> {
+        self.enter(d)?;
+        if self.frames.last()?.terminated {
+            return Some(());
+        }
+        match s {
+            JsStmt::Empty | JsStmt::Strict => Some(()),
+            JsStmt::Block(list) => {
+                for st in list {
+                    if self.frames.last()?.terminated {
+                        break;
+                    }
+                    self.inline_stmt(st, d + 1)?;
+                }
+                Some(())
+            }
+            JsStmt::Expr(x) => {
+                self.inline_expression(x, d + 1)?;
+                Some(())
+            }
+            JsStmt::Return(opt) => {
+                let Some(e) = opt else {
+                    return None;
+                };
+                let value = self.inline_number(e, d + 1)?;
+                let ret = self.frames.last()?.ret_reg;
+                if value != ret {
+                    self.emit(Op::Copy(value, ret))?;
+                }
+                let j = self.emit_jump()?;
+                let f = self.frames.last_mut()?;
+                f.returns.push(j);
+                f.terminated = true;
+                Some(())
+            }
+            JsStmt::VarDecl { kind, decls } => {
+                match kind {
+                    VarKind::Var | VarKind::Let | VarKind::Const => {}
+                    _ => return None,
+                }
+                for (pat, init) in decls {
+                    let BindingPattern::Ident(name) = pat else {
+                        return None;
+                    };
+                    let pos = self.local_pos(name)?;
+                    if let Some(init) = init {
+                        let value = self.inline_expression(init, d + 1)?;
+                        let f = self.frames.last_mut()?;
+                        let l = f.locals.get_mut(pos)?;
+                        if !l.writable && l.current.is_some() {
+                            return None;
+                        }
+                        l.current = Some(value);
+                    }
+                }
+                Some(())
+            }
+            JsStmt::If(if_stmt) => self.inline_if(if_stmt, d + 1),
+            _ => None,
+        }
+    }
 }
+
