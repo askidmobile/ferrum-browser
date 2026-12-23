@@ -131,6 +131,24 @@ struct MethodGuard {
     fields: Vec<(String, usize)>,
 }
 
+/// A closure created by an inlined factory in the loop body. Its captured
+/// cell lives in a register; one real closure is materialized on flush.
+struct VirtualClosure<'a> {
+    name: &'a str,
+    decl: &'a JsStmt,
+    factory: Box<str>,
+    cell: Box<str>,
+    params: Box<[Box<str>]>,
+    init: JsExpr,
+    inner: std::sync::Arc<crate::ast::FunctionAst>,
+    env: EnvId,
+    global: bool,
+    lexical: bool,
+    state_entry: Reg,
+    current: Reg,
+    declared: bool,
+}
+
 struct Plan<'a> {
     scalars: Vec<Scalar<'a>>,
     arrays: Vec<Sequence>,
@@ -145,6 +163,7 @@ struct Plan<'a> {
     completion: Completion,
     append: Option<Append<'a>>,
     method_guards: Vec<MethodGuard>,
+    closures: Vec<VirtualClosure<'a>>,
     // All references into the live heap and environment stay in this plan.
     template: Option<&'a Template>,
     inputs: Option<compiler::Inputs<'a>>,
@@ -401,6 +420,11 @@ impl Plan<'_> {
                 r[scalar.entry as usize] = r[scalar.current as usize];
             }
         }
+        for closure in &self.closures {
+            if closure.current != closure.state_entry {
+                r[closure.state_entry as usize] = r[closure.current as usize];
+            }
+        }
         Some(true)
     }
     fn lower(&self) -> Option<Lowered> {
@@ -544,6 +568,17 @@ impl Plan<'_> {
         for scalar in &self.scalars {
             if scalar.entry != scalar.current {
                 code.push(BcInst::new(OP_MOVE, scalar.entry, scalar.current, 0, 0));
+            }
+        }
+        for closure in &self.closures {
+            if closure.current != closure.state_entry {
+                code.push(BcInst::new(
+                    OP_MOVE,
+                    closure.state_entry,
+                    closure.current,
+                    0,
+                    0,
+                ));
             }
         }
         code.push(BcInst::new(OP_BACKEDGE, 0, 0, 0, 0));
@@ -833,6 +868,45 @@ impl Plan<'_> {
                     .value = JsVal::Number(n);
             }
         }
+        for closure in &self.closures {
+            if closure.lexical {
+                continue;
+            }
+            let value = JsVal::Number(self.regs[closure.state_entry as usize]);
+            let parent = rt.global_env;
+            let env = rt.alloc_env(Some(parent), false);
+            rt.envs[env.0].bindings.insert(
+                JsString::from(&*closure.cell),
+                EnvEntry {
+                    val: value,
+                    is_const: false,
+                    readonly_silent: false,
+                    uninitialized: false,
+                    lexical: false,
+                    deletable: false,
+                },
+            );
+            let fn_val = rt.instantiate_user_fn(closure.inner.clone(), env, None, None);
+            if closure.global {
+                let strict = rt.envs[closure.env.0].strict;
+                let assigned = match rt.global_cache_entry(closure.name) {
+                    IdentCacheEntry::Global(_, env_idx, prop_idx) => {
+                        rt.assign_global_cached(closure.name, &fn_val, strict, env_idx, prop_idx)
+                    }
+                    _ => None,
+                };
+                if !matches!(assigned, Some(Ok(()))) {
+                    if let Some(entry) = rt.envs[closure.env.0].bindings.get_mut(closure.name) {
+                        entry.val = fn_val.clone();
+                    }
+                    if let Some(slot) = rt.heap[rt.global_obj.0].props.get_mut(closure.name) {
+                        slot.value = fn_val;
+                    }
+                }
+            } else if let Some(entry) = rt.envs[closure.env.0].bindings.get_mut(closure.name) {
+                entry.val = fn_val;
+            }
+        }
     }
 }
 
@@ -954,6 +1028,7 @@ pub(super) fn hot(warm: &mut u8) -> bool {
 mod tests {
     use super::*;
     mod reuse;
+    mod closures;
     use ferrum_html::parse_html;
     use ferrum_net::{HttpClient, Url};
 

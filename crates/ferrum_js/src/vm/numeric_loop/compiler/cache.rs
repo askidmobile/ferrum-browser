@@ -131,7 +131,8 @@ fn validate_guard(rt: &JsRuntime, array_id: ObjId, g: &GuardTemplate) -> Option<
 impl Template {
     fn capture(plan: &Plan<'_>) -> Option<Self> {
         let inputs = plan.inputs.as_ref()?;
-        if plan.append.is_some()
+        if !plan.closures.is_empty()
+            || plan.append.is_some()
             || (plan.inspected != 0 && plan.method_guards.is_empty())
             || plan.inspected > 8192
             || plan.arrays.len() > 8
