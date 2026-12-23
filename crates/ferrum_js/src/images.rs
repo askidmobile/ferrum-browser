@@ -100,6 +100,10 @@ impl JsRuntime {
             if let Some(record) = self.doc.image_sources.get_mut(&id) {
                 if record.density != *d {
                     record.density = *d;
+                    // Same URL, different density: intrinsic dimensions can
+                    // change without any DOM stamp; fingerprint must move.
+                    self.view.images_layout_revision =
+                        self.view.images_layout_revision.wrapping_add(1);
                     self.view.invalidate();
                     self.dom_mutated = true;
                 }

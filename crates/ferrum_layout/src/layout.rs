@@ -5627,25 +5627,24 @@ fn layout_block_and_inline_children(
     let mut old_children: Vec<LayoutNode> = Vec::new();
     let mut old_index: HashMap<NodeId, usize> = HashMap::new();
     if ctx.update_pass && !ctx.inline_insets {
+        // The retained block's own runs are discarded here; entries keyed
+        // by their text-node ids are evicted NOW — before the inline
+        // batches re-cache the same (live) ids during this pass. Post-update
+        // eviction would delete the fresh entries again. Children's runs are
+        // handled by their own heads; leftovers by the end collector.
+        let stale_run_ids: Vec<NodeId> =
+            ln.text_runs.iter().map(|r| r.text_node).collect();
+        if let Some(cache) = ctx.text_cache.as_deref_mut() {
+            cache.remove_entries(&stale_run_ids);
+        }
         if parent_multicol {
             // Column fragmentation appends to `children` while the reuse
             // pool is bypassed; retained contents would duplicate.
-            for r in &ln.text_runs {
-                ctx.prune_ids.push(r.text_node);
-            }
             ln.children.clear();
             ln.text_runs.clear();
             ln.last_baseline = None;
         } else {
             old_children = std::mem::take(&mut ln.children);
-            // Replaced text (set_text_content creates a NEW Text node)
-            // leaves entries keyed by the old text-node id; the retained
-            // block's own runs are discarded here, so their ids go to the
-            // prune list. Children's runs are handled by their own heads
-            // or by the leftover collector at the end.
-            for r in &ln.text_runs {
-                ctx.prune_ids.push(r.text_node);
-            }
             ln.text_runs.clear();
             ln.last_baseline = None;
             for (i, old) in old_children.iter().enumerate() {
