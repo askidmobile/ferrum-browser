@@ -116,6 +116,10 @@ impl Template {
             this_obj: None,
             plan: &mut p,
             nodes: 0,
+            frames: Vec::new(),
+            frozen: Vec::new(),
+            try_ctx: Vec::new(),
+            catch_params: Vec::new(),
         };
         for s in &self.slots {
             let (env, &JsVal::Number(value), global, writable) = c.binding(&s.name)? else {
