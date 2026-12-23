@@ -547,6 +547,35 @@ fn tdz_is_set(f: &V2Frame, reg: u8) -> bool {
 
 const TDZ_ERROR: &str = "ReferenceError: binding is not initialized";
 
+/// Descriptor-reclamation threshold for mid-execution sweeps: string-heavy
+/// loops (`s += 'x'`) intern every intermediate result, and the runtime
+/// collector cannot run under `call_depth >= 1`, so the interpreter sweeps
+/// unreachable descriptors itself once fresh allocations cross this bound.
+const DESCRIPTOR_SWEEP_THRESHOLD: usize = 16 * 1024;
+
+/// Mark every descriptor reachable from live v2 frames and sweep the rest.
+/// Safe at any execution point: the only `V2Val` words outside `HeapTable`
+/// live in the frames, and `HeapTable::sweep` touches nothing else.
+fn sweep_unreachable_descriptors(rt: &mut crate::vm::JsRuntime, frames: &Vec<V2Frame>) {
+    use crate::v2::value::V2Value;
+    for f in frames.iter() {
+        for v in f.regs.iter().chain(&f.consts).chain(std::iter::once(&f.this)) {
+            if let Some(d) = v.as_heap_ref() {
+                rt.v2.heap.mark(d);
+            }
+        }
+    }
+    rt.v2.heap.sweep();
+}
+
+/// Cheap check on charged loop back edges: only walks frames when enough
+/// fresh descriptors accumulated since the last sweep.
+fn maybe_sweep_descriptors(rt: &mut crate::vm::JsRuntime, frames: &Vec<V2Frame>) {
+    if rt.v2.heap.allocations_since_sweep() > DESCRIPTOR_SWEEP_THRESHOLD {
+        sweep_unreachable_descriptors(rt, frames);
+    }
+}
+
 /// The const-write TypeError for `UpdLocal`, with the binding's name.
 fn self_const_error(
     rt: &mut crate::vm::JsRuntime,
@@ -708,11 +737,13 @@ fn step(
         }
         Op::JmpBack => {
             rt.check_budget()?;
+            maybe_sweep_descriptors(rt, frames);
             frames[fi].pc = inst.w() as u32;
             Ok(Flow::Continue)
         }
         Op::JmpBackIf => {
             rt.check_budget()?;
+            maybe_sweep_descriptors(rt, frames);
             let v = reg!(inst.a());
             let t = {
                 let heap = &rt.v2.heap;
@@ -859,9 +890,11 @@ fn step(
             rt.set_frame_pos(pos);
             // Convert the key once (mirrors `eval_update_expr`): an
             // object-valued key with an observable `toString` must not be
-            // coerced separately for the read and for the write.
+            // coerced separately for the read and for the write. The read
+            // goes through `get_prop` — like the AST update path — so
+            // string-index semantics (`s[0]++`) survive the bridge.
             let key = rt.reference_key(&obj_js, idx_js, true)?;
-            let old = rt.get_member_ic(&obj_js, &key, &MemberIc::new())?;
+            let old = rt.get_prop(&obj_js, &key)?;
             let delta = if flags & 2 != 0 { -1.0 } else { 1.0 };
             let (old_v, new_v) = rt.increment(&old, delta)?;
             rt.write_property(&obj_js, &key, new_v.clone(), true, strict)?;

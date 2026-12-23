@@ -44,6 +44,9 @@ pub struct HeapTable {
     slots: Vec<Option<HeapEntry>>,
     free: Vec<u32>,
     marks: Vec<bool>,
+    /// Fresh allocations since the last sweep: the v2 interpreter uses it
+    /// to trigger mid-execution reclamation of dead string descriptors.
+    allocs_since_sweep: usize,
     // Hash-bucket -> candidate slots; exact content equality decides hits,
     // so distinct strings never collide even when their textual keys do
     // (ill-formed `Wide` strings share a lossy view).
@@ -65,14 +68,21 @@ impl HeapTable {
             slots: Vec::new(),
             free: Vec::new(),
             marks: Vec::new(),
+            allocs_since_sweep: 0,
             str_map: fx_hash_map(),
             sym_map: fx_hash_map(),
             big_map: fx_hash_map(),
         }
     }
 
+    /// Fresh allocations since the last sweep.
+    pub fn allocations_since_sweep(&self) -> usize {
+        self.allocs_since_sweep
+    }
+
     /// Allocate (or reuse) a slot holding `entry`.
     fn alloc(&mut self, entry: HeapEntry) -> u32 {
+        self.allocs_since_sweep += 1;
         if let Some(idx) = self.free.pop() {
             self.slots[idx as usize] = Some(entry);
             self.marks[idx as usize] = false;
@@ -168,6 +178,7 @@ impl HeapTable {
     /// from the survivors. Returns the number of freed slots.
     pub fn sweep(&mut self) -> usize {
         let mut freed = 0;
+        self.allocs_since_sweep = 0;
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.is_some() && !self.marks[i] {
                 *slot = None;

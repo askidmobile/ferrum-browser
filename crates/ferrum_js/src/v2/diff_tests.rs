@@ -167,6 +167,11 @@ fn assignments_updates_and_properties_match() {
         // Loop-lexical registers never collide with re-evaluated condition
         // temporaries after `continue`.
         "function f(n){var limit=0;while(n>limit){n--;if(n===1)continue;let x=0;}return n} f(2)",
+        // String-index reads survive the computed-update bridge.
+        "function f(){var s='1';return s[0]++} f()",
+        // Mid-execution descriptor sweeps keep long string building correct
+        // (the sweep must not drop reachable intermediates).
+        "var s='';for(var i=0;i<200;i++){s+='xy'} [s.length, s.charCodeAt(199)].join()",
     ] {
         run_both(src);
     }
