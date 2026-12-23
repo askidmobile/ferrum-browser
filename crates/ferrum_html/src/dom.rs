@@ -628,6 +628,10 @@ pub struct Node {
     pub last_child: Option<NodeId>,
     pub prev_sibling: Option<NodeId>,
     pub next_sibling: Option<NodeId>,
+    /// Value of `Document::mutation_counter` when this node or any of its
+    /// descendants was last mutated. Incremental layout compares it against
+    /// the stamp recorded on the laid-out box to skip unchanged subtrees.
+    pub subtree_mutation: u64,
 }
 
 /// Read-only snapshot used by layout and hit-testing. Clones share the
@@ -715,6 +719,15 @@ pub struct Document {
     /// Per-tree-root mutation counters (excludes detached `alloc_node` calls and
     /// unrelated documents sharing this arena; used by DOM XPath iterators).
     tree_mutations: HashMap<NodeId, u64>,
+    /// Bumped whenever a media surface appears, changes its intrinsic
+    /// geometry, or disappears: none of that touches DOM mutation stamps,
+    /// so incremental layout fingerprints this counter separately.
+    pub media_generation: u64,
+    /// Monotonic counter bumped by every [`Document::mark_node_mutated`]. Its
+    /// value is written into the `subtree_mutation` stamps of the mutated node
+    /// and all its ancestors, giving incremental layout an O(1) "did anything
+    /// in this subtree change" test per node.
+    mutation_counter: u64,
     /// Last change to tree order or an ID. Styling and unrelated attributes
     /// need not invalidate the script engine's document ID index.
     pub id_generation: u64,
@@ -754,6 +767,7 @@ impl Document {
             last_child: None,
             prev_sibling: None,
             next_sibling: None,
+            subtree_mutation: 0,
         };
         Self {
             nodes: vec![root],
@@ -773,6 +787,8 @@ impl Document {
             dirty_generation: 1,
             visual_generation: 1,
             tree_mutations: HashMap::new(),
+            mutation_counter: 0,
+            media_generation: 0,
             id_generation: 1,
             id_index: Some(HashMap::new()),
             id_index_bytes: 0,
@@ -934,6 +950,8 @@ impl Document {
     }
 
     pub(crate) fn mark_node_mutated(&mut self, node: NodeId) -> bool {
+        self.mutation_counter = self.mutation_counter.wrapping_add(1);
+        let stamp = self.mutation_counter;
         let mut cur = node;
         let mut touches_doc = false;
         loop {
@@ -949,6 +967,35 @@ impl Document {
                 break;
             }
         }
+        // Stamp the mutated node and every ancestor so incremental layout can
+        // test "did anything in this subtree change" in O(1) per node. The
+        // flat parent chain stops at a shadow-root fragment; continue through
+        // the shadow host so light-tree wrappers above the host see the
+        // mutation too (mirrors the tree-mutation counter walk above).
+        let mut cur = Some(node);
+        let mut steps = 0usize;
+        loop {
+            let mut chain_root = cur;
+            while let Some(id) = cur {
+                if let Some(n) = self.nodes.get_mut(id.0) {
+                    n.subtree_mutation = stamp;
+                } else {
+                    break;
+                }
+                steps += 1;
+                if steps > 512 {
+                    return touches_doc;
+                }
+                cur = self.nodes[id.0].parent;
+                if cur.is_some() {
+                    chain_root = cur;
+                }
+            }
+            match chain_root.and_then(|root| self.shadow(root).map(|s| s.host)) {
+                Some(host) => cur = Some(host),
+                None => break,
+            }
+        }
         touches_doc
     }
 
@@ -957,6 +1004,12 @@ impl Document {
     pub fn tree_mutation_generation(&self, node: NodeId) -> u64 {
         let root = self.tree_root_id(node);
         self.tree_mutations.get(&root).copied().unwrap_or(0)
+    }
+
+    /// Stamp written when `node` or one of its descendants was last mutated.
+    /// A laid-out subtree is reusable only while its recorded stamp matches.
+    pub fn subtree_mutation(&self, node: NodeId) -> u64 {
+        self.nodes.get(node.0).map_or(0, |n| n.subtree_mutation)
     }
 
     pub fn show_modal_dialog(&mut self, id: NodeId) {
@@ -1029,6 +1082,7 @@ impl Document {
             last_child: None,
             prev_sibling: None,
             next_sibling: None,
+            subtree_mutation: 0,
         });
         if template {self.create_template_contents(id);}
         if self.is_slot(id){self.add_slot(id);}

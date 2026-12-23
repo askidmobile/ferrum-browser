@@ -1003,6 +1003,10 @@ pub struct Tab {
     wheel_retest_after: Option<std::time::Instant>,
     pub styles: Rc<HashMap<NodeId, ComputedStyle>>,
     pub images: HashMap<String, ImageResource>,
+    /// Bumped whenever `images` content changes in a way layout can see
+    /// (inserted, replaced or cleared entries). Incremental layout compares
+    /// it against the fingerprint of the previous pass.
+    pub(super) images_layout_revision: u64,
     fetched_bg_urls: HashSet<String>,
     fetched_css_urls: HashSet<(NodeId,String)>,
     fetched_img_urls: HashSet<String>,
@@ -1148,6 +1152,112 @@ pub struct Tab {
     pending_open_tabs: VecDeque<(u64, ferrum_js::OpenTabRequest, bool)>,
     pending_popup_ops: VecDeque<(u64, u64, ferrum_js::PopupOp)>,
     pending_popup_messages: VecDeque<(ferrum_js::PopupSource, Vec<u8>, String, String)>,
+}
+
+/// Fingerprint of the current pass inputs for incremental layout.
+fn layout_fingerprint(
+    js: &mut JsRuntime,
+    styles: &Rc<HashMap<NodeId, ComputedStyle>>,
+    images: &HashMap<String, ImageResource>,
+    interaction: &InteractionState,
+    sheets: &[Rc<Stylesheet>],
+    css_vp: MediaViewport,
+) -> ferrum_layout::LayoutFingerprint {
+    let mut fp = {
+        let probe = LayoutContext {
+            doc: &js.doc,
+            styles,
+            fonts: &mut js.fonts,
+            images,
+            viewport_w: css_vp.width,
+            viewport_h: css_vp.height,
+        };
+        ferrum_layout::compute_fingerprint(
+            &probe,
+            sheets,
+            js.view.images_layout_revision,
+            interaction,
+            css_vp.dark_mode,
+            css_vp.reduced_motion,
+        )
+    };
+    fp.animations_active = js.any_node_has_active_animation(styles);
+    fp.style_feedback = js.view.cascade.has_sizes()
+        || styles.values().any(|s| s.container_type != ferrum_css::ContainerType::Normal);
+    fp
+}
+
+/// Attempts an in-place incremental relayout of the current tree. Field
+/// borrows are passed individually so the caller keeps `js` and tab state
+/// simultaneously borrowed. Returns `None` (with the previous tree restored)
+/// when the update is refused; the caller falls back to a full rebuild.
+fn try_incremental_layout(
+    js: &mut JsRuntime,
+    layout: &mut Option<Rc<LayoutTree>>,
+    prev_styles: &Rc<HashMap<NodeId, ComputedStyle>>,
+    styles: &Rc<HashMap<NodeId, ComputedStyle>>,
+    images: &HashMap<String, ImageResource>,
+    interaction: &InteractionState,
+    sheets: &[Rc<Stylesheet>],
+    css_vp: MediaViewport,
+) -> Option<Rc<LayoutTree>> {
+    let Some(mut rc) = layout.take() else {
+        return None;
+    };
+    // The script snapshot pins the tree; drop it so `make_mut` mutates in
+    // place instead of deep-cloning.
+    js.view.layout = None;
+    let fp = layout_fingerprint(js, styles, images, interaction, sheets, css_vp);
+    // Plan while the tree is still shared: an ineligible pass must not pay
+    // for the `Rc::make_mut` deep clone.
+    let plan = match ferrum_layout::plan_update(
+        &rc,
+        &LayoutContext {
+            doc: &js.doc,
+            styles,
+            fonts: &mut js.fonts,
+            images,
+            viewport_w: css_vp.width,
+            viewport_h: css_vp.height,
+        },
+        &fp,
+        Some(prev_styles.as_ref()),
+    ) {
+        Ok(p) => p,
+        Err(_) => {
+            *layout = Some(rc);
+            return None;
+        }
+    };
+    let updated = {
+        let tree = Rc::make_mut(&mut rc);
+        ferrum_layout::apply_update(
+            tree,
+            LayoutContext {
+                doc: &js.doc,
+                styles,
+                fonts: &mut js.fonts,
+                images,
+                viewport_w: css_vp.width,
+                viewport_h: css_vp.height,
+            },
+            Some(&mut js.view.text_layout),
+            plan,
+        );
+        // Dropped subtrees' text-cache entries must go: cache keys are
+        // text-node ids, and dead entries accumulate toward the limits.
+        js.view.text_layout.remove_entries(&tree.pruned_dom_ids);
+        true
+    };
+    if updated {
+        if let Some(t) = Rc::get_mut(&mut rc) {
+            t.fingerprint = Some(fp);
+        }
+        Some(rc)
+    } else {
+        *layout = Some(rc);
+        None
+    }
 }
 
 impl Tab {
@@ -1453,6 +1563,7 @@ impl Tab {
             wheel_retest_after: None,
             styles: Rc::default(),
             images: HashMap::new(),
+            images_layout_revision: 0,
             fetched_bg_urls: HashSet::new(),
             fetched_css_urls: HashSet::new(),
             fetched_img_urls: HashSet::new(),
@@ -2697,6 +2808,7 @@ impl Tab {
         self.smooth_scroll.cancel();
         self.bump_paint_epoch();
         self.styles = Rc::default();
+        self.images_layout_revision = self.images_layout_revision.wrapping_add(1);
         self.images.clear();
         self.image_animations.clear();
         self.svg_sprites = Default::default();
@@ -3853,6 +3965,7 @@ impl Tab {
                                     && let Ok(mut img) = decode_image_resource(&resp.body)
                                 {
                                     self.register_image_resource(&mut img);
+                                    self.images_layout_revision = self.images_layout_revision.wrapping_add(1);
                                     self.images.insert(src.to_owned(), img);
                                 }
                             } else if matches!(u.scheme.as_str(), "http" | "https")
@@ -3893,6 +4006,7 @@ impl Tab {
                                     && let Ok(mut img) = decode_image_resource(&resp.body)
                                 {
                                     self.register_image_resource(&mut img);
+                                    self.images_layout_revision = self.images_layout_revision.wrapping_add(1);
                                     self.images.insert(href.to_owned(), img);
                                 }
                             } else if matches!(u.scheme.as_str(), "http" | "https")
@@ -3917,6 +4031,7 @@ impl Tab {
                                     && let Ok(mut img) = decode_image_resource(&resp.body)
                                 {
                                     self.register_image_resource(&mut img);
+                                    self.images_layout_revision = self.images_layout_revision.wrapping_add(1);
                                     self.images.insert(data.to_owned(), img);
                                 }
                             } else if matches!(u.scheme.as_str(), "http" | "https") {
@@ -4817,6 +4932,7 @@ impl Tab {
                         if let Ok(mut img) = decode_image_resource(&resp.body) {
                             let u_str = final_url.to_string();
                             self.register_image_resource(&mut img);
+                            self.images_layout_revision = self.images_layout_revision.wrapping_add(1);
                             self.images.insert(u_str.clone(), img);
                             let u_str = crate::pages::escape_html(&u_str);
                             let html = format!(
@@ -7678,6 +7794,13 @@ impl Tab {
         let Some(js) = &mut self.js else {
             return;
         };
+        // Image selection (srcset/picture) bumps the script-side counter
+        // without passing through the tab: converge both counters so a
+        // selection increment survives this synchronization.
+        self.images_layout_revision = self
+            .images_layout_revision
+            .max(js.view.images_layout_revision);
+        js.view.images_layout_revision = self.images_layout_revision;
 
         let style_t0 = std::time::Instant::now();
         // Re-collect live `<style>` and `<link rel="stylesheet">` tags in exact DOM document order!
@@ -7713,6 +7836,7 @@ impl Tab {
             &js.doc, &combined_sheets, css_vp, &self.interaction,
         );
         js.view.sources.interaction.clone_from(&self.interaction);
+        let prev_styles = self.styles.clone();
         self.styles = if measured.is_some() {
             Rc::clone(&js.view.styles)
         } else {
@@ -7918,6 +8042,7 @@ impl Tab {
                             img.set_frame_index(idx);
                         }
                         js.images.insert(bg_raw.clone(), img.clone());
+                        self.images_layout_revision = self.images_layout_revision.wrapping_add(1);
                         self.images.insert(bg_raw, img);
                         measured = None;
                     }
@@ -7975,6 +8100,7 @@ impl Tab {
                                     }
                                     measured = None;
                                     js.images.insert(src.to_owned(), img.clone());
+                                    self.images_layout_revision = self.images_layout_revision.wrapping_add(1);
                                     self.images.insert(src.to_owned(), img);
                                 }
                             } else if u.scheme == "blob" {
@@ -7989,6 +8115,7 @@ impl Tab {
                                     }
                                     measured = None;
                                     js.images.insert(src.to_owned(), img.clone());
+                                    self.images_layout_revision = self.images_layout_revision.wrapping_add(1);
                                     self.images.insert(src.to_owned(), img);
                                 }
                             } else if matches!(u.scheme.as_str(), "http" | "https")
@@ -8041,6 +8168,7 @@ impl Tab {
                                     }
                                     measured = None;
                                     js.images.insert(href.to_owned(), img.clone());
+                                    self.images_layout_revision = self.images_layout_revision.wrapping_add(1);
                                     self.images.insert(href.to_owned(), img);
                                 }
                             } else if u.scheme == "blob" {
@@ -8055,6 +8183,7 @@ impl Tab {
                                     }
                                     measured = None;
                                     js.images.insert(href.to_owned(), img.clone());
+                                    self.images_layout_revision = self.images_layout_revision.wrapping_add(1);
                                     self.images.insert(href.to_owned(), img);
                                 }
                             } else if matches!(u.scheme.as_str(), "http" | "https")
@@ -8089,6 +8218,7 @@ impl Tab {
                                 }
                                 measured=None;
                                 js.images.insert(data.to_owned(), img.clone());
+                                self.images_layout_revision = self.images_layout_revision.wrapping_add(1);
                                 self.images.insert(data.to_owned(), img);
                             }
                         } else if u.scheme == "blob" {
@@ -8103,6 +8233,7 @@ impl Tab {
                                 }
                                 measured=None;
                                 js.images.insert(data.to_owned(), img.clone());
+                                self.images_layout_revision = self.images_layout_revision.wrapping_add(1);
                                 self.images.insert(data.to_owned(), img);
                             }
                         } else if matches!(u.scheme.as_str(), "http" | "https") {
@@ -8115,9 +8246,30 @@ impl Tab {
         }
 
         let lay_t1 = std::time::Instant::now();
-        let tree = measured.unwrap_or_else(|| js.layout_with_containers(
-            &mut self.styles, &combined_sheets, css_vp, Some(&self.images),
-        ));
+        let mut tree = match measured {
+            Some(t) => t,
+            None => {
+                if let Some(updated) = try_incremental_layout(
+                    js, &mut self.layout, &prev_styles, &self.styles, &self.images,
+                    &self.interaction, &combined_sheets, css_vp,
+                ) {
+                    updated
+                } else {
+                    js.layout_with_containers(
+                        &mut self.styles, &combined_sheets, css_vp, Some(&self.images),
+                    )
+                }
+            }
+        };
+        // Adopted trees already carry their pass fingerprint; fresh full
+        // builds record this pass's inputs so the next pass can update.
+        if tree.fingerprint.is_none()
+            && let Some(t) = Rc::get_mut(&mut tree)
+        {
+            t.fingerprint = Some(layout_fingerprint(
+                js, &self.styles, &self.images, &self.interaction, &combined_sheets, css_vp,
+            ));
+        }
         js.acknowledge_animation();
         view::publish(js, &tree, &self.styles, &mut self.elem_scroll_x, &mut self.elem_scroll_y);
         js.view.svg_sprites = Rc::clone(&self.svg_sprites);

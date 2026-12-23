@@ -1266,6 +1266,9 @@ fn range_clone_or_extract(
                     if let NodeKind::Text(dst) = &mut rt.doc.nodes[original_start.0].kind {
                         *dst = remaining;
                     }
+                    // Layout (and incremental reuse) must see the edit: the
+                    // string replacement bypasses the usual mutation helpers.
+                    rt.doc.mark_tree_mutated(original_start);
                     rt.ranges[idx].end_offset = original_start_off;
                     rt.dom_mutated = true;
                 }
@@ -1409,6 +1412,7 @@ fn range_clone_or_extract(
                     if let NodeKind::Text(dst) = &mut rt.doc.nodes[fp.0].kind {
                         *dst = utf16_slice(&t, 0, original_start_off);
                     }
+                    rt.doc.mark_tree_mutated(fp);
                 }
             }
             NodeKind::Comment(c) => {
@@ -1472,6 +1476,7 @@ fn range_clone_or_extract(
                     if let NodeKind::Text(dst) = &mut rt.doc.nodes[lp.0].kind {
                         *dst = utf16_slice(&t, original_end_off, usize::MAX);
                     }
+                    rt.doc.mark_tree_mutated(lp);
                 }
             }
             NodeKind::Comment(c) => {
