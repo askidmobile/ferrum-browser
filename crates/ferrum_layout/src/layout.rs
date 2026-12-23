@@ -453,6 +453,9 @@ pub fn update_layout_tree(
             .styles
             .values()
             .any(|st| st.position == Position::Relative && st.display == Display::Inline)
+        // Media surfaces (video frames/resolution) change intrinsic geometry
+        // without DOM mutations or stamps; such pages stay on the full path.
+        || !ctx.doc.media_surfaces.is_empty()
     {
         return Err("pass inputs differ from the stored fingerprint");
     }
@@ -6262,7 +6265,28 @@ fn layout_block_and_inline_children(
             cbox.list_marker = None;
             cbox.applied_offset = (0., 0.);
             cbox.applied_transform = (0., 0.);
-            if matches!(
+            // A former flex/grid item re-enters normal flow: its item BFC
+            // flag would wrongly suppress child margin collapse. Arrange
+            // paths re-set it when the box stays an item.
+            cbox.bfc_item = false;
+            let replaced_like = cst.content_url.is_some()
+                || ctx.doc.as_element(child_id).is_some_and(|e| {
+                    matches!(
+                        e.tag_name.as_str(),
+                        "img" | "svg" | "canvas" | "video" | "audio" | "input"
+                            | "textarea" | "select" | "button" | "fieldset"
+                            | "object" | "br"
+                    )
+                });
+            if replaced_like {
+                // Replaced boxes resolve intrinsic dimensions and return
+                // before the block-child cleanup, so previous fallback
+                // contents would survive the relayout.
+                cbox.children.clear();
+                cbox.text_runs.clear();
+                cbox.last_baseline = None;
+                cbox.grid_extent = [0., 0.];
+            } else if matches!(
                 cbox.style.display,
                 Display::Flex
                     | Display::InlineFlex
