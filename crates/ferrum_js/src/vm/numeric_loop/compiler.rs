@@ -2,6 +2,7 @@
 //! resolves all names and storage afresh, even on a template hit.
 use super::*;
 mod cache;
+mod closure;
 pub(crate) use cache::{Inputs, Template};
 
 impl<'a> Plan<'a> {
@@ -20,6 +21,7 @@ impl<'a> Plan<'a> {
             completion: Completion::Empty,
             append: None,
             method_guards: Vec::new(),
+            closures: Vec::new(),
             template: None,
             inputs: None,
         }
@@ -48,6 +50,7 @@ impl<'a> Plan<'a> {
             try_ctx: Vec::new(),
             catch_params: Vec::new(),
         };
+        c.prepare_closures(body)?;
         let suffix = c.append_target(body);
         let cond = c.test(test, 0)?;
         c.emit(Op::Test(cond))?;
@@ -340,7 +343,9 @@ impl<'a> Compiler<'_, 'a> {
         Some(d)
     }
     fn binding(&self, name: &str) -> Option<(EnvId, &JsVal, bool, bool)> {
-        if self.catch_params.iter().any(|(n, _)| n == name) {
+        if self.catch_params.iter().any(|(n, _)| n == name)
+            || self.plan.closures.iter().any(|v| v.name == name)
+        {
             return None;
         }
         let mut scope = Some(self.env);
@@ -467,7 +472,9 @@ impl<'a> Compiler<'_, 'a> {
         Some(())
     }
     fn resolve_function(&self, name: &str) -> Option<ObjId> {
-        if self.catch_params.iter().any(|(n, _)| n == name) {
+        if self.catch_params.iter().any(|(n, _)| n == name)
+            || self.plan.closures.iter().any(|v| v.name == name)
+        {
             return None;
         }
         let base = self.frames.last().map_or(self.env, |f| f.closure);
@@ -905,6 +912,17 @@ impl<'a> Compiler<'_, 'a> {
                 let JsExpr::Ident(name) = &call.callee else {
                     return None;
                 };
+                if let Some(vi) = self
+                    .plan
+                    .closures
+                    .iter()
+                    .position(|v| v.name == name.as_str())
+                {
+                    if !args.is_empty() {
+                        return None;
+                    }
+                    return self.virtual_call(vi, d + 1);
+                }
                 if args.len() > 8 || !args.iter().all(|a| matches!(a, ArrayElem::Single(_))) {
                     return None;
                 }
@@ -1097,21 +1115,30 @@ impl<'a> Compiler<'_, 'a> {
             JsStmt::Expr(x) => {
                 self.plan.completion = Completion::Number(self.expression(x, d + 1)?)
             }
-            JsStmt::VarDecl {
-                kind: VarKind::Var,
-                decls,
-            } => {
+            JsStmt::VarDecl { kind, decls } => {
                 for (pat, init) in decls {
                     let BindingPattern::Ident(name) = pat else {
                         return None;
                     };
+                    if let Some(vi) = self
+                        .plan
+                        .closures
+                        .iter()
+                        .position(|v| v.name == name.as_str())
+                    {
+                        self.declare_virtual_closure(vi, s, init.as_ref(), d + 1)?;
+                        continue;
+                    }
+                    if *kind != VarKind::Var {
+                        return None;
+                    }
                     if self.catch_params.iter().any(|(n, _)| n == name.as_str()) {
                         return None;
                     }
                     if let Some(init) = init {
-                        let s = self.var_scalar(name.as_str())?;
+                        let scalar = self.var_scalar(name.as_str())?;
                         let value = self.expression(init, d + 1)?;
-                        self.assign(s, value)?;
+                        self.assign(scalar, value)?;
                     }
                 }
                 self.plan.completion = Completion::Undefined;
