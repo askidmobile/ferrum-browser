@@ -692,6 +692,12 @@ impl Plan<'_> {
                 completion_reg,
                 _pad: 0,
                 helpers: &JS_VM_HELPERS,
+                frames: std::ptr::null_mut(),
+                frame_limit: 0,
+                frame_depth: 0,
+                resume_pc: 0,
+                call_cost: 0,
+                budget_left: 0,
             };
             if let Some((count, value)) = fused {
                 ctx.iters_done = count;

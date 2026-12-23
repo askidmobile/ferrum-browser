@@ -37,6 +37,7 @@ pub(crate) mod bigints;
 mod numeric_vm;
 pub use numeric_vm::uses_native_vm;
 pub(crate) mod numeric_loop;
+pub(crate) mod numeric_fn;
 mod math;
 mod timers;
 #[cfg(test)]
@@ -6950,6 +6951,13 @@ impl JsRuntime {
         new_target: Option<ObjId>,
         next: &mut Option<calls::Call>,
     ) -> Result<JsVal, JsVal> {
+        // Pure numeric functions (including direct self-recursion) run on the
+        // numeric VM with explicit call frames before the quick/AST paths.
+        if new_target.is_none()
+            && let Some(result) = numeric_fn::try_call(self, fn_obj, args)
+        {
+            return result;
+        }
         // The caller already installed the stack frame and owns the tail
         // trampoline. Avoid preparing an interpreter activation between
         // consecutive compiled calls. Keep realm switches and boxing on

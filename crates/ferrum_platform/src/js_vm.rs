@@ -63,10 +63,22 @@ pub const OP_COMMIT_STORES: u8 = 33;
 pub const OP_BACKEDGE: u8 = 34;
 pub const OP_RETURN: u8 = 35;
 
+// Call protocol opcodes (range 48..=55 is reserved for numeric function
+// frames; 36..=47 are left free for other extensions).
+/// `OP_CALL dst, arg_base, argc, callee_id`: copy `argc` arguments from
+/// `regs[arg_base..]` into a new frame window, push a call frame and continue
+/// at pc 0 of the callee. `callee_id` 0 means the current function (direct
+/// self-recursion); other ids exit with `EXIT_DEOPT` for now.
+pub const OP_CALL: u8 = 48;
+/// `OP_RET reg`: return `regs[reg]` to the caller frame (`dst` of the frame)
+/// or finish the invocation with `completion_val` / `EXIT_RETURN` at depth 0.
+pub const OP_RET: u8 = 49;
+
 pub const EXIT_FINISHED: u32 = 0;
 pub const EXIT_BUDGET: u32 = 1;
 pub const EXIT_DEOPT: u32 = 2;
 pub const EXIT_RETURN: u32 = 3;
+pub const EXIT_STACK_OVERFLOW: u32 = 4;
 
 pub const SEQ_F64: u32 = 0;
 pub const SEQ_U8: u32 = 1;
@@ -131,6 +143,21 @@ pub struct VmHelpers {
     pub store_slow: unsafe extern "C" fn(*const SeqDesc, usize, f64),
 }
 
+/// One pushed numeric call frame (16 bytes): where the caller resumes and
+/// which register receives the callee result. Frames live in a caller-owned
+/// array pointed to by [`VmExecCtx::frames`], never on the native stack.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VmCallFrame {
+    /// Caller instruction index to resume at after the callee returns.
+    pub return_pc: u32,
+    /// Caller register receiving the callee result.
+    pub dst: u32,
+    /// Reserved callee id (0 = current function); kept for future extensions.
+    pub callee: u32,
+    pub _pad: u32,
+}
+
 /// Execution context shared between the JS engine and native bytecode VM
 /// backends.
 #[repr(C)]
@@ -148,6 +175,19 @@ pub struct VmExecCtx {
     pub completion_reg: i32,
     pub _pad: u32,
     pub helpers: *const VmHelpers,
+    /// Frame array for `OP_CALL`/`OP_RET` (capacity `frame_limit`).
+    pub frames: *mut VmCallFrame,
+    /// Maximum number of simultaneously pushed call frames.
+    pub frame_limit: u32,
+    /// Current pushed frame depth; register window base is
+    /// `regs + REGISTERS * frame_depth`.
+    pub frame_depth: u32,
+    /// Instruction index to start at / resume from (updated on every exit).
+    pub resume_pc: u32,
+    /// Step-budget units charged per `OP_CALL`.
+    pub call_cost: u32,
+    /// Remaining `budget_iters` at the last exit (for exact step accounting).
+    pub budget_left: u64,
 }
 
 const _: () = {
@@ -174,7 +214,12 @@ const _: () = {
     assert!(offset_of!(VmHelpers, pow) == 8);
     assert!(offset_of!(VmHelpers, store_slow) == 16);
 
-    assert!(size_of::<VmExecCtx>() == 88);
+    assert!(size_of::<VmCallFrame>() == 16);
+    assert!(offset_of!(VmCallFrame, return_pc) == 0);
+    assert!(offset_of!(VmCallFrame, dst) == 4);
+    assert!(offset_of!(VmCallFrame, callee) == 8);
+
+    assert!(size_of::<VmExecCtx>() == 120);
     assert!(offset_of!(VmExecCtx, code) == 0);
     assert!(offset_of!(VmExecCtx, regs) == 8);
     assert!(offset_of!(VmExecCtx, seqs) == 16);
@@ -187,6 +232,12 @@ const _: () = {
     assert!(offset_of!(VmExecCtx, completion_val) == 64);
     assert!(offset_of!(VmExecCtx, completion_reg) == 72);
     assert!(offset_of!(VmExecCtx, helpers) == 80);
+    assert!(offset_of!(VmExecCtx, frames) == 88);
+    assert!(offset_of!(VmExecCtx, frame_limit) == 96);
+    assert!(offset_of!(VmExecCtx, frame_depth) == 100);
+    assert!(offset_of!(VmExecCtx, resume_pc) == 104);
+    assert!(offset_of!(VmExecCtx, call_cost) == 108);
+    assert!(offset_of!(VmExecCtx, budget_left) == 112);
 };
 
 /// Returns `true` when the native Windows x64 direct-threaded bytecode VM
@@ -209,10 +260,13 @@ pub const fn has_native_x64_vm() -> bool {
 ///   `helpers`) must be valid for the duration of the call (`helpers` must be
 ///   non-null whenever any slow-path opcode is reachable; callers should always
 ///   provide a valid `&VmHelpers`).
-/// - All opcodes (`<= OP_RETURN`), register indices (`< REGISTERS`), constant
-///   indices, jump targets, sequence bounds, and deferred-store index checks
-///   must uphold the bytecode VM invariants.
+/// - All opcodes (`<= OP_RETURN`, `OP_CALL`, `OP_RET`), register indices
+///   (`< REGISTERS`), constant indices, jump targets, sequence bounds, and
+///   deferred-store index checks must uphold the bytecode VM invariants.
 /// - `ctx.budget_iters` must be `>= 1` if `OP_BACKEDGE` is reachable.
+/// - If `OP_CALL` is reachable, `frames` must point to `frame_limit` valid
+///   `VmCallFrame`s and the register buffer must hold `(frame_limit + 1) *
+///   REGISTERS` `f64`s; `call_cost >= 1`.
 #[inline]
 pub unsafe fn try_exec_native(ctx: &mut VmExecCtx) -> bool {
     #[cfg(all(
@@ -313,11 +367,18 @@ mod tests {
     fn js_vm_abi_layout_and_backend_availability() {
         assert_eq!(size_of::<BcInst>(), 8);
         assert_eq!(size_of::<SeqDesc>(), 32);
-        assert_eq!(offset_of!(SeqDesc, defined), 24);
+        assert!(offset_of!(SeqDesc, defined) == 24);
         assert_eq!(size_of::<DeferredStore>(), 8);
         assert_eq!(size_of::<VmHelpers>(), 24);
-        assert_eq!(size_of::<VmExecCtx>(), 88);
-        assert_eq!(offset_of!(VmExecCtx, helpers), 80);
+        assert_eq!(size_of::<VmCallFrame>(), 16);
+        assert_eq!(size_of::<VmExecCtx>(), 120);
+        assert!(offset_of!(VmExecCtx, helpers) == 80);
+        assert!(offset_of!(VmExecCtx, frames) == 88);
+        assert!(offset_of!(VmExecCtx, frame_limit) == 96);
+        assert!(offset_of!(VmExecCtx, frame_depth) == 100);
+        assert!(offset_of!(VmExecCtx, resume_pc) == 104);
+        assert!(offset_of!(VmExecCtx, call_cost) == 108);
+        assert!(offset_of!(VmExecCtx, budget_left) == 112);
 
         let expected_native = cfg!(all(
             target_arch = "x86_64",
@@ -426,6 +487,12 @@ mod tests {
             completion_reg: 12,
             _pad: 0,
             helpers: &TEST_HELPERS,
+            frames: core::ptr::null_mut(),
+            frame_limit: 0,
+            frame_depth: 0,
+            resume_pc: 0,
+            call_cost: 0,
+            budget_left: 0,
         };
 
         // Keep live values across the native call to check callee-saved preservation.
@@ -596,6 +663,12 @@ mod tests {
                     completion_reg,
                     _pad: 0,
                     helpers: &TEST_HELPERS,
+                    frames: core::ptr::null_mut(),
+                    frame_limit: 0,
+                    frame_depth: 0,
+                    resume_pc: 0,
+                    call_cost: 0,
+                    budget_left: 0,
                 };
                 // SAFETY: `code_ptr` points to valid `BcInst`s inside the RW page and all
                 // sequences below terminate at or before the last instruction.
