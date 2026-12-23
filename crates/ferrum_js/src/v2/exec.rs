@@ -1167,6 +1167,10 @@ fn call(
                 );
                 let origin = ast.source.as_ref().map(|s| std::sync::Arc::clone(&s.origin));
                 let start = ast.source.as_ref().map_or(0, |s| s.start);
+                // Record the caller's call-site position before installing
+                // the mirror: an error inside the callee snapshots this
+                // frame's `pos` at that moment.
+                rt.set_frame_pos(pos);
                 rt.active_calls.push(crate::vm::CallFrame {
                     fn_obj: Some(id),
                     label: None,
