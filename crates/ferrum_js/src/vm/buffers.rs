@@ -65,10 +65,10 @@ impl JsRuntime {
     /// Detach a transferable ArrayBuffer on behalf of the embedding host.
     /// WebAssembly-owned memory cannot be detached by this operation.
     pub fn detach_array_buffer(&mut self, id: ObjId) -> bool {
-        if id.0 >= self.heap.len() {
+        let Some(obj) = self.heap.get(id.0) else {
             return false;
-        }
-        if let ObjectKind::ArrayBuffer(b) = &self.heap[id.0].kind
+        };
+        if let ObjectKind::ArrayBuffer(b) = &obj.kind
             && self.buffer_limits(b).detached
         {
             return true;

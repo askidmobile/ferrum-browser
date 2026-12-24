@@ -19,7 +19,7 @@ impl ImageTasks {
     pub fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.waiting.values().flatten().copied()
     }
-    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &crate::value::HeapArena) {
         if realm == 0 {
             return;
         }

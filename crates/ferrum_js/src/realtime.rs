@@ -47,7 +47,7 @@ impl State {
     pub fn sweep(&mut self, marked: &[bool]) {
         self.0.retain(|id, _| marked[id.0]);
     }
-    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &crate::value::HeapArena) {
         if realm == 0 {
             return;
         }

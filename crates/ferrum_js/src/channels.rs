@@ -417,7 +417,7 @@ impl State {
     pub(crate) fn start(&mut self, port: ObjId) {
         self.started.insert(port);
     }
-    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &crate::value::HeapArena) {
         if realm == 0 {
             return;
         }

@@ -15,6 +15,8 @@ pub(crate) mod fxhash;
 pub(crate) use fxhash::{FxHashMap, fx_hash_map};
 mod slots;
 pub use slots::Slots;
+mod arena;
+pub use arena::{CHUNK_SHIFT, CHUNK_SIZE, HeapArena, HeapChunk};
 pub(crate) const SMALL_OBJECT_LIMIT: usize = slots::SMALL;
 mod string;
 pub use string::JsString;
@@ -141,7 +143,7 @@ impl JsVal {
         self.to_i32() as u32
     }
 
-    pub fn typeof_str(&self, heap: &[JsObject]) -> &'static str {
+    pub fn typeof_str(&self, heap: &HeapArena) -> &'static str {
         match self {
             Self::Undefined => "undefined",
             Self::Object(id) if id.is_html_dda() => "undefined",
