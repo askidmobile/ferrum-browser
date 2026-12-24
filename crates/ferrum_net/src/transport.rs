@@ -648,7 +648,9 @@ impl HttpClient {
         }
         // WICG User-Agent Client Hints §3.1: send only the three low-entropy
         // headers over HTTPS when advertising a Ferrum User-Agent (never on
-        // insecure HTTP, non-Ferrum custom UAs, or unsolicited high-entropy hints).
+        // insecure HTTP, non-Ferrum custom UAs, or unsolicited high-entropy
+        // hints). High-entropy hints are sent only after the origin opted in
+        // through a secure `Accept-CH` response (RFC 8942).
         if req.url.is_https()
             && let Some(major) = ferrum_ua_major(&self.user_agent)
         {
@@ -663,6 +665,16 @@ impl HttpClient {
             }
             if !has("sec-ch-ua-platform") {
                 push("Sec-CH-UA-Platform", "\"Windows\"");
+            }
+            // Chrome and Google's servers use the bare `dark`/`light` value
+            // for this hint, so mirror the real browser rather than quoting it.
+            if !has("sec-ch-prefers-color-scheme")
+                && self.client_hints.accepts_color_scheme(&req.url)
+            {
+                push(
+                    "Sec-CH-Prefers-Color-Scheme",
+                    if self.dark_mode() { "dark" } else { "light" },
+                );
             }
         }
         for (k, v) in &req.headers {
@@ -1014,6 +1026,7 @@ impl HttpClient {
 
     pub(crate) fn record_headers(&self, req: &HttpRequest, fields: &Fields, start: Instant) {
         let url = &req.url;
+        self.client_hints.observe(url, fields);
         let jar = self.cookies.for_request(req);
         for (k, v) in fields {
             if k.eq_ignore_ascii_case("set-cookie") {
@@ -1150,6 +1163,7 @@ mod identity_and_metadata_tests {
             "sec-ch-ua-form-factors",
             "sec-ch-ua-wow64",
             "sec-ch-ua-platform-version",
+            "sec-ch-prefers-color-scheme",
         ] {
             assert_eq!(
                 field(&https_fields, forbidden),
@@ -1201,6 +1215,159 @@ mod identity_and_metadata_tests {
                 );
             }
         }
+    }
+
+    fn accept_ch(fields: &[&str]) -> Fields {
+        fields
+            .iter()
+            .map(|value| ("Accept-CH".to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn accept_ch_opts_in_prefers_color_scheme_only_for_same_https_origin() {
+        let client = HttpClient::new();
+        let origin = Url::parse("https://scheme.example/page").unwrap();
+        let origin_req = HttpRequest::get(origin.clone());
+        let hint = |client: &HttpClient, url: &Url| {
+            client
+                .request_fields(&HttpRequest::get(url.clone()))
+                .unwrap()
+                .into_iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("sec-ch-prefers-color-scheme"))
+                .map(|(_, v)| v)
+        };
+
+        assert!(client.dark_mode());
+        assert_eq!(hint(&client, &origin), None);
+
+        // Multiple Accept-CH header fields, tokens, and mixed case combine.
+        let response = accept_ch(&[
+            "Downlink, SEC-CH-PREFERS-COLOR-SCHEME",
+            "  sec-ch-prefers-color-scheme , Sec-CH-UA-Arch",
+        ]);
+        client.record_headers(&origin_req, &response, Instant::now());
+        assert_eq!(hint(&client, &origin).as_deref(), Some("dark"));
+
+        // The low-entropy headers are still present alongside the opted-in hint.
+        let fields = client.request_fields(&origin_req).unwrap();
+        assert_eq!(
+            field(&fields, "sec-ch-ua"),
+            Some(
+                format!(
+                    "\"Not.A/Brand\";v=\"99\", \"Ferrum\";v=\"{}\"",
+                    crate::http::FERRUM_MAJOR_VERSION
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(field(&fields, "sec-ch-ua-mobile"), Some("?0"));
+        assert_eq!(field(&fields, "sec-ch-ua-platform"), Some("\"Windows\""));
+
+        // Another origin, port or scheme does not inherit the opt-in.
+        for other in [
+            "https://other.example/page",
+            "https://scheme.example:8443/page",
+            "http://scheme.example/page",
+        ] {
+            assert_eq!(
+                hint(&client, &Url::parse(other).unwrap()),
+                None,
+                "opt-in must not leak to {other}"
+            );
+        }
+
+        // Accept-CH delivered over plain HTTP is ignored, as is the insecure request.
+        let insecure = Url::parse("http://plain.example/page").unwrap();
+        let insecure_req = HttpRequest::get(insecure.clone());
+        let plain_response = accept_ch(&["Sec-CH-Prefers-Color-Scheme"]);
+        client.record_headers(&insecure_req, &plain_response, Instant::now());
+        assert_eq!(hint(&client, &insecure), None);
+        assert_eq!(
+            hint(&client, &Url::parse("https://plain.example/page").unwrap()),
+            None
+        );
+
+        // The live color-scheme preference is shared by all client clones.
+        let cloned = client.clone();
+        client.set_dark_mode(false);
+        assert!(!cloned.dark_mode());
+        assert_eq!(hint(&cloned, &origin).as_deref(), Some("light"));
+        cloned.set_dark_mode(true);
+        assert!(client.dark_mode());
+        assert_eq!(hint(&client, &origin).as_deref(), Some("dark"));
+
+        // A response without Accept-CH keeps the opt-in.
+        client.record_headers(
+            &origin_req,
+            &vec![("Cache-Control".into(), "no-store".into())],
+            Instant::now(),
+        );
+        assert_eq!(hint(&client, &origin).as_deref(), Some("dark"));
+
+        // Accept-CH replaces the origin's hint set; an empty value clears it.
+        client.record_headers(&origin_req, &accept_ch(&["Downlink"]), Instant::now());
+        assert_eq!(hint(&client, &origin), None);
+        client.record_headers(
+            &origin_req,
+            &accept_ch(&["Sec-CH-Prefers-Color-Scheme"]),
+            Instant::now(),
+        );
+        assert_eq!(hint(&client, &origin).as_deref(), Some("dark"));
+        client.record_headers(&origin_req, &accept_ch(&[""]), Instant::now());
+        assert_eq!(hint(&client, &origin), None);
+
+        // Re-opt in, then verify clear() drops it and HTTP/2 fields carry it.
+        client.record_headers(
+            &origin_req,
+            &accept_ch(&["Sec-CH-Prefers-Color-Scheme"]),
+            Instant::now(),
+        );
+        let h2 = crate::http2::fields(&client, &origin_req).unwrap();
+        assert_eq!(field(&h2, "sec-ch-prefers-color-scheme"), Some("dark"));
+        let other_scope =
+            crate::SiteDataScope::site(&Url::parse("https://other.example/").unwrap()).unwrap();
+        client.client_hints.clear_scope(&other_scope);
+        assert_eq!(hint(&client, &origin).as_deref(), Some("dark"));
+        let origin_scope = crate::SiteDataScope::site(&origin).unwrap();
+        client.client_hints.clear_scope(&origin_scope);
+        assert_eq!(hint(&client, &origin), None);
+        client.record_headers(
+            &origin_req,
+            &accept_ch(&["Sec-CH-Prefers-Color-Scheme"]),
+            Instant::now(),
+        );
+        client.client_hints.clear();
+        assert_eq!(hint(&client, &origin), None);
+
+        // Opt-in does not make non-Ferrum custom UAs advertise client hints.
+        let mut custom = HttpClient::new();
+        custom.record_headers(
+            &origin_req,
+            &accept_ch(&["Sec-CH-Prefers-Color-Scheme"]),
+            Instant::now(),
+        );
+        assert_eq!(hint(&custom, &origin).as_deref(), Some("dark"));
+        custom.user_agent = "CustomClient/1.0".into();
+        assert_eq!(hint(&custom, &origin), None);
+    }
+
+    #[test]
+    fn http2_request_fields_include_only_opted_in_color_scheme() {
+        let client = HttpClient::new();
+        let origin = Url::parse("https://h2.example/page").unwrap();
+        let req = HttpRequest::get(origin.clone());
+
+        let before = crate::http2::fields(&client, &req).unwrap();
+        assert_eq!(field(&before, "sec-ch-prefers-color-scheme"), None);
+
+        client.record_headers(
+            &req,
+            &accept_ch(&["Sec-CH-Prefers-Color-Scheme"]),
+            Instant::now(),
+        );
+        let after = crate::http2::fields(&client, &req).unwrap();
+        assert_eq!(field(&after, "sec-ch-prefers-color-scheme"), Some("dark"));
     }
 
     #[test]

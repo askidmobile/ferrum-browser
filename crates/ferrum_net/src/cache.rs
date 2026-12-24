@@ -2567,6 +2567,7 @@ impl HttpClient {
             .find_constrained(&key, false, cc.max_age, false, self.cache_tab)
         {
             CacheLookup::Fresh(mut resp) => {
+                self.client_hints.observe(&req.url, &resp.headers);
                 resp.body.clear();
                 resp.encoded_body_size = 0;
                 resp.final_url = req.url.clone();
@@ -2713,6 +2714,7 @@ impl HttpClient {
                 self.cache
                     .find_constrained(&k, false, cc.max_age, false, self.cache_tab)
         {
+            self.client_hints.observe(&req.url, &resp.headers);
             resp.final_url = req.url.clone();
             return Ok(resp);
         }
@@ -2726,6 +2728,7 @@ impl HttpClient {
                 self.cache_tab,
             ) {
                 CacheLookup::Fresh(mut resp) => {
+                    self.client_hints.observe(&req.url, &resp.headers);
                     resp.final_url = req.url.clone();
                     return Ok(resp);
                 }
@@ -2744,6 +2747,7 @@ impl HttpClient {
                         })
                     {
                         if let Ok(mut resp) = entry.try_into_response(&key.url) {
+                            self.client_hints.observe(&req.url, &resp.headers);
                             resp.final_url = req.url.clone();
                             self.cache.record_hit(key.range.is_some());
                             return Ok(resp);
@@ -2786,7 +2790,9 @@ impl HttpClient {
                 self.cache.invalidate_key(&key);
                 return Err("Revalidation ETag changed without a body".into());
             }
-            return Ok(self.cache.refresh(&key, entry, &resp, self.cache_tab));
+            let refreshed = self.cache.refresh(&key, entry, &resp, self.cache_tab);
+            self.client_hints.observe(&req.url, &refreshed.headers);
+            return Ok(refreshed);
         }
         if (varies_on_controls(&resp.headers) && key.controls)
             || varies_on_validators(&resp.headers)

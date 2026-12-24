@@ -74,11 +74,13 @@
      - Поисковые запросы (`rust webgl tutorial`) направляются в поисковую систему (`https://html.duckduckgo.com/html/?q=...`).
 2. **Сетевая загрузка (`Resource Fetching`)**:
    - Фоновые рабочие потоки выполняют HTTP/1.1 или HTTPS (TLS 1.2/1.3) запрос, обрабатывают редиректы (`301..308`), распаковывают `gzip`/`deflate` и декодируют текст согласно `Content-Type` / `<meta charset>` (`UTF-8`, `Windows-1251` и др.).
+   - Для HTTPS-запросов с `User-Agent`, содержащим `Ferrum/<major>`, отправляются низкоэнтропийные `Sec-CH-UA`, `Sec-CH-UA-Mobile`, `Sec-CH-UA-Platform`. После ответа `Accept-CH: Sec-CH-Prefers-Color-Scheme` от того же origin (opt-in хранится в `HttpClient` по `scheme://host[:port]`) к HTTPS-запросам этого origin, включая подресурсы и редиректы, добавляется `Sec-CH-Prefers-Color-Scheme: dark|light` по текущей теме (`dark_mode`); работает в HTTP/1.1, HTTP/2 и HTTP/3. На HTTP и без opt-in клиентские хинты не отправляются, `Critical-CH` не обрабатывается.
 3. **Парсинг HTML5 и построение DOM (`ferrum_html`)**:
    - Формируется `Document` на базе плоской векторной арены `Vec<Node>`.
    - Извлекаются внешние и встроенные таблицы стилей (`<style>`, `<link rel="stylesheet">`), изображения (`<img src>`), фавиконки и скрипты (`<script>`).
 4. **Исполнение JavaScript и WebAssembly (`ferrum_js` + `ferrum_wasm`)**:
    - Инициализируется глобальное окружение `window`, `document`, `navigator`, `console`, `WebAssembly`.
+   - Интерфейсы DOM повторяют Web IDL-наследование (`HTMLElement`, `SVGElement`/`SVGSVGElement`): для проверок редакторов поддержаны `HTMLElement.contentEditable`/`isContentEditable`, `Document.designMode` (состояние на документ, влияет на `isContentEditable`) и `SVGSVGElement.createSVGRect()` с изменяемым `SVGRect`. Само редактирование содержимого и `execCommand` не реализованы, чтобы не подменять отсутствующую возможность; `contentEditable` и `designMode` отражают атрибут/состояние.
    - Выполняются скрипты страницы, регистрируются обработчики событий и кадры анимации `requestAnimationFrame`.
    - Если скрипт обращается к `<canvas>.getContext('2d')` или `getContext('webgl' | 'webgl2')`, для соответствующего DOM-узла инициализируется графический буфер холста, который напрямую композитится в дерево отображения.
 5. **Каскад стилей (`ferrum_css`)**:
