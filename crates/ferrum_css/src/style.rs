@@ -157,6 +157,42 @@ pub enum ClearMode {
     Both,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BorderStyle {
+    #[default]
+    None,
+    Hidden,
+    Solid,
+    Dashed,
+    Dotted,
+    Double,
+    Groove,
+    Ridge,
+    Inset,
+    Outset,
+}
+
+impl BorderStyle {
+    pub fn is_none(self) -> bool {
+        matches!(self, Self::None | Self::Hidden)
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Hidden => "hidden",
+            Self::Solid => "solid",
+            Self::Dashed => "dashed",
+            Self::Dotted => "dotted",
+            Self::Double => "double",
+            Self::Groove => "groove",
+            Self::Ridge => "ridge",
+            Self::Inset => "inset",
+            Self::Outset => "outset",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
     Start,
@@ -739,7 +775,7 @@ pub struct StyleData {
     pub border_bottom_width: f32,
     pub border_left_width: f32,
     pub raw_border_width: [f32; 4],
-    pub border_style_none: [bool; 4],
+    pub border_styles: [BorderStyle; 4],
     pub border_current_color: [bool; 4],
     pub border_top_color: CssColor,
     pub border_right_color: CssColor,
@@ -820,6 +856,8 @@ pub struct StyleData {
     pub order: i32,
     pub row_gap: f32,
     pub column_gap: f32,
+    pub row_gap_normal: bool,
+    pub column_gap_normal: bool,
     pub multicol: MultiColumn,
 
     pub grid_template_columns: Vec<GridTrack>,
@@ -934,7 +972,7 @@ impl Default for StyleData {
             border_bottom_width: 0.0,
             border_left_width: 0.0,
             raw_border_width: [3.0; 4],
-            border_style_none: [true; 4],
+            border_styles: [BorderStyle::None; 4],
             border_top_color: CssColor::BLACK,
             border_current_color: [true; 4],
             border_right_color: CssColor::BLACK,
@@ -1018,6 +1056,8 @@ impl Default for StyleData {
             order: 0,
             row_gap: 0.0,
             column_gap: 0.0,
+            row_gap_normal: true,
+            column_gap_normal: true,
             multicol: MultiColumn::default(),
 
             grid_template_columns: Vec::new(),
@@ -3225,14 +3265,14 @@ fn resolve_pseudo_unit_ctx(
 fn resolve_font_size(val: &str, parent_ctx: UnitContext) -> Option<f32> {
     let lower = val.trim().to_ascii_lowercase();
     match lower.as_str() {
-        "xx-small" => Some(10.0),
-        "x-small" => Some(12.0),
-        "small" => Some(13.3),
+        "xx-small" => Some(9.0),
+        "x-small" => Some(10.0),
+        "small" => Some(13.0),
         "medium" | "initial" => Some(16.0),
         "large" => Some(18.0),
         "x-large" => Some(24.0),
         "xx-large" => Some(32.0),
-        "smaller" => Some(parent_ctx.font_size * 0.85),
+        "smaller" => Some(parent_ctx.font_size / 1.2),
         "larger" => Some(parent_ctx.font_size * 1.2),
         "inherit" | "unset" => Some(parent_ctx.font_size),
         _ => parse_px(val, parent_ctx),
@@ -3887,9 +3927,9 @@ fn apply_declaration(
             st.mask_image_url = url;
         }
         "border" => {
-            let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
+            let (raw_w, style, col) = parse_border_shorthand_full(val, ctx, cc, dark);
             st.raw_border_width = [raw_w; 4];
-            st.border_style_none = [is_none; 4];
+            st.border_styles = [style; 4];
             st.border_current_color = [col.is_none(); 4];
             let c = col.unwrap_or(cc);
             st.border_top_color = c;
@@ -3898,30 +3938,30 @@ fn apply_declaration(
             st.border_left_color = c;
         }
         "border-top" | "border-block-start" => {
-            let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
+            let (raw_w, style, col) = parse_border_shorthand_full(val, ctx, cc, dark);
             st.raw_border_width[0] = raw_w;
-            st.border_style_none[0] = is_none;
+            st.border_styles[0] = style;
             st.border_current_color[0] = col.is_none();
             st.border_top_color = col.unwrap_or(cc);
         }
         "border-right" | "border-inline-end" => {
-            let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
+            let (raw_w, style, col) = parse_border_shorthand_full(val, ctx, cc, dark);
             st.raw_border_width[1] = raw_w;
-            st.border_style_none[1] = is_none;
+            st.border_styles[1] = style;
             st.border_current_color[1] = col.is_none();
             st.border_right_color = col.unwrap_or(cc);
         }
         "border-bottom" | "border-block-end" => {
-            let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
+            let (raw_w, style, col) = parse_border_shorthand_full(val, ctx, cc, dark);
             st.raw_border_width[2] = raw_w;
-            st.border_style_none[2] = is_none;
+            st.border_styles[2] = style;
             st.border_current_color[2] = col.is_none();
             st.border_bottom_color = col.unwrap_or(cc);
         }
         "border-left" | "border-inline-start" => {
-            let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
+            let (raw_w, style, col) = parse_border_shorthand_full(val, ctx, cc, dark);
             st.raw_border_width[3] = raw_w;
-            st.border_style_none[3] = is_none;
+            st.border_styles[3] = style;
             st.border_current_color[3] = col.is_none();
             st.border_left_color = col.unwrap_or(cc);
         }
@@ -4005,17 +4045,23 @@ fn apply_declaration(
             }
         }
         "border-style" => {
-            let parts: Vec<bool> = split_top_level_spaces(val)
+            let parts: Vec<BorderStyle> = split_top_level_spaces(val)
                 .into_iter()
-                .filter_map(|p| match p.to_ascii_lowercase().as_str() {
-                    "none" | "hidden" => Some(true),
-                    "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset"
-                    | "outset" => Some(false),
-                    _ => None,
-                })
+                .filter_map(parse_border_style_token)
                 .collect();
-            if let Some(flags) = expand_box_4(&parts) {
-                st.border_style_none = flags;
+            if let Some(styles) = expand_box_4(&parts) {
+                st.border_styles = styles;
+            }
+        }
+        "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
+            if let Some(style) = parse_border_style_token(val) {
+                let index = match prop {
+                    "border-top-style" => 0,
+                    "border-right-style" => 1,
+                    "border-bottom-style" => 2,
+                    _ => 3,
+                };
+                st.border_styles[index] = style;
             }
         }
         "border-radius" => {
@@ -4480,7 +4526,8 @@ fn apply_declaration(
             }
         }
         "outline" => {
-            let (width, none, color) = parse_border_shorthand_full(val, ctx, cc, dark);
+            let (width, style, color) = parse_border_shorthand_full(val, ctx, cc, dark);
+            let none = style.is_none();
             let auto = val.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("auto"));
             st.outline_visible = !none;
             st.outline_none = none && !auto;
@@ -4861,15 +4908,19 @@ fn apply_declaration(
                     if let Some((rg, is_norm)) = parse_gap_tok(a) {
                         st.row_gap = rg;
                         st.column_gap = rg;
+                        st.row_gap_normal = is_norm;
+                        st.column_gap_normal = is_norm;
                         st.multicol.explicit_gap = !is_norm;
                     }
                 }
                 [a, b] => {
-                    if let (Some((rg, _)), Some((cg, col_norm))) =
+                    if let (Some((rg, row_norm)), Some((cg, col_norm))) =
                         (parse_gap_tok(a), parse_gap_tok(b))
                     {
                         st.row_gap = rg;
                         st.column_gap = cg;
+                        st.row_gap_normal = row_norm;
+                        st.column_gap_normal = col_norm;
                         st.multicol.explicit_gap = !col_norm;
                     }
                 }
@@ -4879,16 +4930,20 @@ fn apply_declaration(
         "row-gap" | "grid-row-gap" => {
             if val.eq_ignore_ascii_case("normal") {
                 st.row_gap = 0.0;
+                st.row_gap_normal = true;
             } else if let Some(g) = parse_px(val, ctx) {
                 st.row_gap = g.max(0.0);
+                st.row_gap_normal = false;
             }
         }
         "column-gap" | "grid-column-gap" => {
             if val.eq_ignore_ascii_case("normal") {
                 st.column_gap = 0.;
+                st.column_gap_normal = true;
                 st.multicol.explicit_gap = false;
             } else if let Some(g) = parse_px(val, ctx) {
                 st.column_gap = g.max(0.0);
+                st.column_gap_normal = false;
                 st.multicol.explicit_gap = true;
             }
         }
@@ -5248,10 +5303,26 @@ fn finalize_box_paint(st: &mut ComputedStyle) {
             shadow.color = color;
         }
     }
-    st.border_top_width = if st.border_style_none[0] { 0.0 } else { st.raw_border_width[0] };
-    st.border_right_width = if st.border_style_none[1] { 0.0 } else { st.raw_border_width[1] };
-    st.border_bottom_width = if st.border_style_none[2] { 0.0 } else { st.raw_border_width[2] };
-    st.border_left_width = if st.border_style_none[3] { 0.0 } else { st.raw_border_width[3] };
+    st.border_top_width = if st.border_styles[0].is_none() { 0.0 } else { st.raw_border_width[0] };
+    st.border_right_width = if st.border_styles[1].is_none() { 0.0 } else { st.raw_border_width[1] };
+    st.border_bottom_width = if st.border_styles[2].is_none() { 0.0 } else { st.raw_border_width[2] };
+    st.border_left_width = if st.border_styles[3].is_none() { 0.0 } else { st.raw_border_width[3] };
+}
+
+fn parse_border_style_token(tok: &str) -> Option<BorderStyle> {
+    Some(match tok.trim().to_ascii_lowercase().as_str() {
+        "none" => BorderStyle::None,
+        "hidden" => BorderStyle::Hidden,
+        "solid" => BorderStyle::Solid,
+        "dashed" => BorderStyle::Dashed,
+        "dotted" => BorderStyle::Dotted,
+        "double" => BorderStyle::Double,
+        "groove" => BorderStyle::Groove,
+        "ridge" => BorderStyle::Ridge,
+        "inset" => BorderStyle::Inset,
+        "outset" => BorderStyle::Outset,
+        _ => return None,
+    })
 }
 
 fn parse_border_shorthand_full(
@@ -5259,21 +5330,15 @@ fn parse_border_shorthand_full(
     ctx: UnitContext,
     current_color: CssColor,
     dark_mode: bool,
-) -> (f32, bool, Option<CssColor>) {
+) -> (f32, BorderStyle, Option<CssColor>) {
     let mut width = 3.0f32; // CSS initial `border-width: medium` (3px)
-    let mut style_none = false;
-    let mut has_visible_style = false;
+    let mut style = BorderStyle::None;
     let mut color = None;
 
     for tok in split_top_level_spaces(val) {
         let low = tok.to_ascii_lowercase();
-        if low == "none" || low == "hidden" {
-            style_none = true;
-        } else if matches!(
-            low.as_str(),
-            "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
-        ) {
-            has_visible_style = true;
+        if let Some(parsed) = parse_border_style_token(&low) {
+            style = parsed;
         } else if let Some(w) = parse_border_width_token(tok, ctx) {
             width = w;
         } else if low == "currentcolor" {
@@ -5282,8 +5347,7 @@ fn parse_border_shorthand_full(
             color = Some(c);
         }
     }
-    let is_none = style_none || !has_visible_style;
-    (width, is_none, color)
+    (width, style, color)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -6783,5 +6847,187 @@ mod stacking_and_bg_tests {
         assert_eq!(fs_rtl.clear, ClearMode::Right);
         assert_eq!(fe_rtl.float, FloatMode::Left);
         assert_eq!(fe_rtl.clear, ClearMode::Left);
+    }
+
+    #[test]
+    fn ua_form_controls_match_blink_defaults() {
+        let (doc, styles) = styles_for(
+            r#"<html><body>
+                <input id="text">
+                <input id="search" type="search">
+                <input id="email" type="email">
+                <input id="password" type="password">
+                <input id="submit" type="submit">
+                <input id="button" type="button">
+                <input id="reset" type="reset">
+                <button id="btn">ok</button>
+                <textarea id="ta"></textarea>
+                <select id="sel"><option>one</option></select>
+                <input id="cb" type="checkbox">
+                <input id="radio" type="radio">
+                <input id="range" type="range">
+                <input id="file" type="file">
+                <input id="hidden" type="hidden">
+            </body></html>"#,
+            "",
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        for id in ["text", "email", "password"] {
+            let s = st(id);
+            assert_eq!(s.display, Display::InlineBlock, "{id}");
+            assert_eq!(s.box_sizing, BoxSizing::ContentBox, "{id}");
+            assert_eq!(s.padding_top, LengthVal::Px(1.0), "{id}");
+            assert_eq!(s.padding_right, LengthVal::Px(2.0), "{id}");
+            assert_eq!(s.padding_bottom, LengthVal::Px(1.0), "{id}");
+            assert_eq!(s.padding_left, LengthVal::Px(2.0), "{id}");
+            assert_eq!(s.border_top_width, 2.0, "{id}");
+            assert_eq!(s.border_styles[0], BorderStyle::Inset, "{id}");
+            assert_eq!(s.border_top_color, CssColor::rgb(118, 118, 118), "{id}");
+            assert!(
+                s.border_radius_len.iter().all(|r| *r == LengthVal::Px(0.0)),
+                "{id}: {:?}",
+                s.border_radius_len
+            );
+            assert!((s.font_size - 13.3333).abs() < 0.001, "{id}");
+            assert_eq!(s.font_family, "Arial", "{id}");
+            assert_eq!(s.color, CssColor::rgb(0, 0, 0), "{id}");
+            assert_eq!(s.background_color, CssColor::rgb(255, 255, 255), "{id}");
+        }
+        assert_eq!(st("search").box_sizing, BoxSizing::BorderBox);
+        for id in ["submit", "button", "reset", "btn"] {
+            let s = st(id);
+            assert_eq!(s.box_sizing, BoxSizing::BorderBox, "{id}");
+            assert_eq!(s.padding_top, LengthVal::Px(1.0), "{id}");
+            assert_eq!(s.padding_right, LengthVal::Px(6.0), "{id}");
+            assert_eq!(s.padding_bottom, LengthVal::Px(1.0), "{id}");
+            assert_eq!(s.padding_left, LengthVal::Px(6.0), "{id}");
+            assert_eq!(s.border_top_width, 2.0, "{id}");
+            assert_eq!(s.border_styles[0], BorderStyle::Outset, "{id}");
+            assert_eq!(s.background_color, CssColor::rgb(240, 240, 240), "{id}");
+            assert!(
+                s.border_radius_len.iter().all(|r| *r == LengthVal::Px(0.0)),
+                "{id}: {:?}",
+                s.border_radius_len
+            );
+        }
+        let ta = st("ta");
+        assert_eq!(ta.box_sizing, BoxSizing::ContentBox);
+        assert_eq!(ta.padding_top, LengthVal::Px(2.0));
+        assert_eq!(ta.border_top_width, 1.0);
+        assert_eq!(ta.font_family, "monospace");
+        assert!((ta.font_size - 13.3333).abs() < 0.001);
+        let sel = st("sel");
+        assert_eq!(sel.box_sizing, BoxSizing::BorderBox);
+        assert_eq!(sel.padding_top, LengthVal::Px(0.0));
+        assert_eq!(sel.border_top_width, 1.0);
+        assert_eq!(sel.border_top_color, CssColor::rgb(118, 118, 118));
+        let cb = st("cb");
+        assert_eq!(cb.box_sizing, BoxSizing::BorderBox);
+        assert_eq!(cb.width, LengthVal::Px(13.0));
+        assert_eq!(cb.height, LengthVal::Px(13.0));
+        assert_eq!(cb.border_top_width, 0.0);
+        assert_eq!(cb.background_color.a, 0);
+        let radio = st("radio");
+        assert_eq!(radio.border_top_width, 0.0);
+        assert_eq!(radio.background_color.a, 0);
+        let range = st("range");
+        assert_eq!(range.box_sizing, BoxSizing::ContentBox);
+        assert_eq!(range.border_top_width, 0.0);
+        let file = st("file");
+        assert_eq!(file.box_sizing, BoxSizing::ContentBox);
+        assert_eq!(file.padding_top, LengthVal::Px(0.0));
+        assert_eq!(file.border_top_width, 0.0);
+        assert_eq!(file.background_color.a, 0);
+        assert_eq!(st("hidden").display, Display::None);
+    }
+
+    #[test]
+    fn ua_sup_sub_vertical_align_and_blink_font_size_keywords() {
+        let (doc, styles) = styles_for(
+            r#"<html><body>
+                <p><sup id="sup">1</sup><sub id="sub">2</sub><small id="small_el">s</small></p>
+                <div id="xxs" style="font-size:xx-small"></div>
+                <div id="xs" style="font-size:x-small"></div>
+                <div id="sm" style="font-size:small"></div>
+                <div id="md" style="font-size:medium"></div>
+                <div id="lg" style="font-size:large"></div>
+                <div id="xlg" style="font-size:x-large"></div>
+                <div id="xxlg" style="font-size:xx-large"></div>
+                <div id="smaller" style="font-size:smaller"></div>
+                <div id="larger" style="font-size:larger"></div>
+            </body></html>"#,
+            "",
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(st("sup").vertical_align, VerticalAlign::Super);
+        assert_eq!(st("sub").vertical_align, VerticalAlign::Sub);
+        let smaller = 16.0 / 1.2;
+        assert!((st("small_el").font_size - smaller).abs() < 1e-3);
+        for (id, expected) in [
+            ("xxs", 9.0),
+            ("xs", 10.0),
+            ("sm", 13.0),
+            ("md", 16.0),
+            ("lg", 18.0),
+            ("xlg", 24.0),
+            ("xxlg", 32.0),
+            ("smaller", smaller),
+            ("larger", 19.2),
+        ] {
+            assert!(
+                (st(id).font_size - expected).abs() < 1e-3,
+                "{id}: got {}, expected {expected}",
+                st(id).font_size
+            );
+        }
+    }
+
+    #[test]
+    fn ua_table_is_border_box_and_media_is_inline() {
+        let (doc, styles) = styles_for(
+            r#"<html><body>
+                <table id="tbl"><tr><td id="td">x</td></tr></table>
+                <img id="img" alt="">
+                <svg id="svg"></svg>
+                <canvas id="canvas"></canvas>
+                <video id="video"></video>
+                <audio id="audio" controls></audio>
+                <audio id="audio_plain"></audio>
+            </body></html>"#,
+            "",
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(st("tbl").display, Display::Table);
+        assert_eq!(st("tbl").box_sizing, BoxSizing::BorderBox);
+        for id in ["img", "svg", "canvas", "video", "audio"] {
+            assert_eq!(st(id).display, Display::Inline, "{id}");
+        }
+        assert_eq!(st("audio_plain").display, Display::None);
+    }
+
+    #[test]
+    fn ua_html_color_follows_color_scheme() {
+        let doc = parse_html("<!doctype html><html><body><p id='p'>x</p></body></html>");
+        for (dark, expected) in [
+            (false, CssColor::rgb(0, 0, 0)),
+            (true, CssColor::rgb(255, 255, 255)),
+        ] {
+            let sheet = parse_stylesheet("html { color-scheme: light dark; }");
+            let styles = compute_styles(
+                &doc,
+                &[sheet],
+                MediaViewport {
+                    width: 800.0,
+                    height: 600.0,
+                    dark_mode: dark,
+                    reduced_motion: false,
+                },
+                &InteractionState::default(),
+            );
+            let html = &styles[&doc.document_element().unwrap()];
+            assert_eq!(html.color, expected, "dark={dark}");
+            let p = &styles[&doc.get_element_by_id("p").unwrap()];
+            assert_eq!(p.color, expected, "dark={dark} inherited");
+        }
     }
 }

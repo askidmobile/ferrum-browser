@@ -259,7 +259,7 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "border-bottom-left-radius" => st.set_border_radius_corner(3, from.border_radius_len[3].clone()),
         "border" => fields!(
             raw_border_width,
-            border_style_none,
+            border_styles,
             border_current_color,
             border_top_color,
             border_right_color,
@@ -274,7 +274,7 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
             border_bottom_color,
             border_left_color
         ),
-        "border-style" => fields!(border_style_none),
+        "border-style" => fields!(border_styles),
         "border-top-color" => { fields!(border_top_color); st.border_current_color[0] = from.border_current_color[0]; }
         "border-right-color" => { fields!(border_right_color); st.border_current_color[1] = from.border_current_color[1]; }
         "border-bottom-color" => { fields!(border_bottom_color); st.border_current_color[2] = from.border_current_color[2]; }
@@ -302,7 +302,7 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
                 st.raw_border_width[index] = from.raw_border_width[index];
             }
             if !name.ends_with("-width") {
-                st.border_style_none[index] = from.border_style_none[index];
+                st.border_styles[index] = from.border_styles[index];
             }
             if !name.ends_with("-width") && !name.ends_with("-style") {
                 st.border_current_color[index] = from.border_current_color[index];
@@ -466,14 +466,14 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "column-width" => st.multicol.width = from.multicol.width,
         "column-fill" => st.multicol.fill_auto = from.multicol.fill_auto,
         "gap" | "grid-gap" => {
-            fields!(row_gap, column_gap);
+            fields!(row_gap, column_gap, row_gap_normal, column_gap_normal);
             st.multicol.explicit_gap = from.multicol.explicit_gap;
         }
         "column-gap" | "grid-column-gap" => {
-            fields!(column_gap);
+            fields!(column_gap, column_gap_normal);
             st.multicol.explicit_gap = from.multicol.explicit_gap;
         }
-        "row-gap" | "grid-row-gap" => fields!(row_gap),
+        "row-gap" | "grid-row-gap" => fields!(row_gap, row_gap_normal),
         "grid-auto-flow" => fields!(grid_auto_flow_column, grid_auto_flow_dense),
         "grid-auto-rows" => fields!(grid_auto_rows),
         "grid-auto-columns" => fields!(grid_auto_columns),

@@ -641,9 +641,9 @@ fn review_regressions_important_all_var_shorthand_computed_spacing_oof_grid_and_
             "center",
             "flex-end",
             "7",
-            "0px",
+            "normal",
             "24px",
-            "0px",
+            "normal",
             "14px",
             "column",
             // P2-10

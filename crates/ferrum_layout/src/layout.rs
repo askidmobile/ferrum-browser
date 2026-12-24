@@ -144,6 +144,9 @@ struct LayoutSession<'a, 'b> {
     static_positions: HashMap<NodeId, StaticPosition>,
     inline_containers: HashMap<NodeId, Rect>,
     inline_pieces: HashMap<NodeId, Vec<Rect>>,
+    /// Floats from enclosing non-BFC blocks (page coordinates) that shorten
+    /// line boxes inside the block currently being laid out.
+    outer_floats: Vec<(FloatMode, Rect)>,
     // Bound the total generated fragments across nested multi-column spans.
     fragment_count: usize,
     positioned: HashMap<NodeId, Vec<(NodeId, StaticPosition)>>,
@@ -659,6 +662,7 @@ fn build_with_cache(
         static_positions: HashMap::new(),
         inline_containers: HashMap::new(),
         inline_pieces: HashMap::new(),
+        outer_floats: Vec::new(),
         fragment_count: 0,
         positioned: HashMap::new(),
         flex_pass: 0,
@@ -2468,6 +2472,35 @@ fn record_bounds(
     if let Some(id) = ln.dom_node {
         map.entry(id).or_insert(bb);
     }
+    // Inline descendants without their own LayoutNode carry their fragment
+    // rectangles relative to this block's content origin.
+    let content = ln.dims.content;
+    for &(id, rel) in &ln.inline_boxes {
+        let rect = Rect {
+            x: content.x + rel.x,
+            y: content.y + rel.y,
+            width: rel.width,
+            height: rel.height,
+        };
+        match map.entry(id) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(rect);
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let old = *e.get();
+                let x0 = old.x.min(rect.x);
+                let y0 = old.y.min(rect.y);
+                let x1 = old.right().max(rect.right());
+                let y1 = old.bottom().max(rect.bottom());
+                e.insert(Rect {
+                    x: x0,
+                    y: y0,
+                    width: (x1 - x0).max(0.0),
+                    height: (y1 - y0).max(0.0),
+                });
+            }
+        }
+    }
     if ln.text_runs.is_empty() {
         ln.text_bounds = None;
     } else {
@@ -3074,6 +3107,34 @@ fn is_replaced_or_atomic_inline(
         .unwrap_or(false)
 }
 
+fn form_control_chrome(style: &ComputedStyle, containing_w: f32) -> (f32, f32) {
+    let horizontal = style.padding_left.resolve_or(containing_w, 0.0)
+        + style.padding_right.resolve_or(containing_w, 0.0)
+        + style.border_left_width
+        + style.border_right_width;
+    let vertical = style.padding_top.resolve_or(containing_w, 0.0)
+        + style.padding_bottom.resolve_or(containing_w, 0.0)
+        + style.border_top_width
+        + style.border_bottom_width;
+    (horizontal, vertical)
+}
+
+/// Blink's `normal` line height for form-control text at a given font size
+/// (rounded whole CSS pixels, measured against Chrome on Windows).
+fn form_control_line_height(font_size: f32) -> f32 {
+    (font_size * 1.15 - 1e-4).round()
+}
+
+fn is_monospace_control_family(family: &str) -> bool {
+    family.split(',').any(|part| {
+        let name = part.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+        matches!(
+            name.as_str(),
+            "monospace" | "consolas" | "courier new" | "courier" | "lucida console" | "menlo" | "monaco"
+        )
+    })
+}
+
 fn intrinsic_replaced_size(
     ctx: &mut LayoutContext<'_>,
     node_id: NodeId,
@@ -3208,7 +3269,7 @@ fn intrinsic_replaced_size_ex(
                         "Submit"
                     };
                     let tw = ctx.fonts.measure_style(label, &style);
-                    (tw, style.line_height)
+                    (tw, form_control_line_height(style.font_size))
                 }
                 "hidden" => return Some((0.0, 0.0)),
                 _ => {
@@ -3216,7 +3277,19 @@ fn intrinsic_replaced_size_ex(
                         .get_attr("size")
                         .and_then(|s| s.parse::<f32>().ok())
                         .unwrap_or(20.0);
-                    (size_chars * style.font_size * 0.56 + 16.0, style.font_size + 12.0)
+                    let font_size = style.font_size;
+                    let line_height = form_control_line_height(font_size);
+                    let mono = is_monospace_control_family(&style.font_family);
+                    let char_width = if mono {
+                        ctx.fonts.measure_style("0", &style)
+                    } else {
+                        // Blink rounds the proportional average character width.
+                        (font_size * 0.5).round()
+                    };
+                    let extra = if mono { font_size * 0.6 } else { (font_size * 13.0 / 6.0).round() };
+                    let content_w = (size_chars * char_width + extra).round();
+                    let (chrome_w, chrome_h) = form_control_chrome(style, containing_w);
+                    (content_w + chrome_w, line_height + chrome_h)
                 }
             }
         }
@@ -3224,12 +3297,23 @@ fn intrinsic_replaced_size_ex(
             let cols = el
                 .get_attr("cols")
                 .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(30.0);
+                .unwrap_or(20.0);
             let rows = el
                 .get_attr("rows")
                 .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(3.0);
-            (cols * style.font_size * 0.55 + 16.0, rows * style.line_height + 12.0)
+                .unwrap_or(2.0);
+            let font_size = style.font_size;
+            let line_height = form_control_line_height(font_size);
+            let mono = is_monospace_control_family(&style.font_family);
+            let char_width = if mono {
+                ctx.fonts.measure_style("0", &style)
+            } else {
+                (font_size * 0.5).round()
+            };
+            let content_w = (cols * char_width + line_height).ceil();
+            let content_h = rows * line_height;
+            let (chrome_w, chrome_h) = form_control_chrome(style, containing_w);
+            (content_w + chrome_w, content_h + chrome_h)
         }
         "select" => {
             content_sized_control = true;
@@ -3241,18 +3325,6 @@ fn intrinsic_replaced_size_ex(
                 el,
                 style,
             );
-            let pad_start = if style.direction_rtl {
-                &style.padding_right
-            } else {
-                &style.padding_left
-            }
-            .resolve_or(containing_w, 0.0);
-            let start_inset = if !style.appearance_none && pad_start < 1.0 {
-                4.0
-            } else {
-                0.0
-            };
-            let arrow_w = if style.appearance_none { 0.0 } else { 20.0 };
             let min_text_w = if text_w > 0.0 {
                 text_w
             } else if style.appearance_none {
@@ -3262,10 +3334,20 @@ fn intrinsic_replaced_size_ex(
             };
             let nat_h = if style.appearance_none {
                 style.line_height.max(style.font_size)
+            } else if style.has_normal_line_height() {
+                form_control_line_height(style.font_size)
+                    + if style.font_size >= 16.0 { 1.0 } else { 2.0 }
             } else {
-                style.line_height.max(style.font_size + 6.0)
+                style.line_height
             };
-            (min_text_w + start_inset + arrow_w, nat_h)
+            if style.appearance_none {
+                (min_text_w, nat_h)
+            } else {
+                // Chrome sizes a closed select as ceil(label + inset + arrow)
+                // including the border, independent of padding.
+                let border_w = style.border_left_width + style.border_right_width;
+                ((min_text_w + 22.0).ceil() - border_w, nat_h)
+            }
         }
         _ => return None,
         }
@@ -3314,7 +3396,8 @@ fn intrinsic_replaced_size_ex(
                 let height = if ratio_box { ((ew+horiz_pb)/aspect-vert_pb).max(0.) } else { ew/aspect };
                 (ew,height)
             } else {
-                (ew, (nat_h - vert_pb).max(16.0))
+                let min_content_h = if is_form_control || content_sized_control { 12.0 } else { 16.0 };
+                (ew, (nat_h - vert_pb).max(min_content_h))
             }
         }
         (None, Some(eh)) => {
@@ -5346,6 +5429,7 @@ fn attach_list_marker(
             &box_node.dims.border,
             cst.line_height,
         );
+        box_node.self_collapsing = false;
     }
     let ord = li_ordinal.max(1);
     let marker_str = match cst.list_style_type {
@@ -5575,6 +5659,42 @@ fn place_float_pseudo_box(
     ln.children.push(pbox);
 }
 
+/// CSS 2.1 §8.3.1: a set of adjoining margins collapses to the largest
+/// positive margin plus the smallest (most negative) negative margin.
+fn collapse_margin_set(values: impl IntoIterator<Item = f32>) -> f32 {
+    let mut max_pos = 0.0f32;
+    let mut min_neg = 0.0f32;
+    for v in values {
+        if v > max_pos {
+            max_pos = v;
+        }
+        if v < min_neg {
+            min_neg = v;
+        }
+    }
+    max_pos + min_neg
+}
+
+/// Floats inside non-BFC descendants participate in the nearest enclosing
+/// block formatting context. Collect them recursively, stopping at boxes
+/// that establish their own independent formatting context.
+fn collect_escaped_floats(node: &LayoutNode, out: &mut Vec<(FloatMode, Rect)>) {
+    for c in &node.children {
+        if c.style.float != FloatMode::None {
+            out.push((c.style.float, c.dims.margin_box()));
+            continue;
+        }
+        if is_out_of_flow(&c.style)
+            || c.bfc_item
+            || c.style.overflow_hidden
+            || c.style.display.establishes_bfc()
+        {
+            continue;
+        }
+        collect_escaped_floats(c, out);
+    }
+}
+
 fn layout_block_and_inline_children(
     ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
@@ -5585,6 +5705,16 @@ fn layout_block_and_inline_children(
     let Some(dom_id) = ln.dom_node else {
         return 0.0;
     };
+    if ctx.doc.as_element(dom_id).is_some_and(|e| e.tag_name == "button")
+        && ln.style.has_normal_line_height()
+    {
+        ln.style.line_height = form_control_line_height(ln.style.font_size);
+    }
+    // Inline descendants without their own boxes rebuild their fragment
+    // rectangles on every flow pass; reused subtrees keep them relative to
+    // their content origin.
+    ln.inline_boxes.clear();
+    ln.self_collapsing = false;
     let cx = ln.dims.content.x;
     let cy = ln.dims.content.y;
     let cw = ln.dims.content.width;
@@ -5621,6 +5751,17 @@ fn layout_block_and_inline_children(
 
     let mut raw_kids = Vec::new();
     collect_flow_items_ex(ctx.doc, ctx.styles, dom_id, 0, true, &mut raw_kids);
+    let is_bfc_root = ln.bfc_item
+        || ln.style.float != FloatMode::None
+        || is_out_of_flow(&ln.style)
+        || ln.style.overflow_hidden
+        || ln.style.display.establishes_bfc();
+    let inherited_floats: Vec<(FloatMode, Rect)> = if is_bfc_root {
+        Vec::new()
+    } else {
+        ctx.outer_floats.clone()
+    };
+    let mut propagated_floats: Vec<(FloatMode, Rect)> = Vec::new();
     let mut cursor_y = 0.0f32;
     let mut prev_margin_bottom = 0.0f32;
     let mut has_prev_block = false;
@@ -5630,6 +5771,32 @@ fn layout_block_and_inline_children(
     let mut right_float_bottom = 0.0f32;
     let mut left_float_x = 0.0f32;
     let mut right_float_x = cw;
+    // Floats from the enclosing non-BFC block remain in the same formatting
+    // context: they affect `clear` and the placement of this block's own
+    // floats, not only its line boxes.
+    for &(side, r) in &inherited_floats {
+        let bottom = (r.y + r.height) - cy;
+        if bottom <= 0.0 {
+            continue;
+        }
+        if side == FloatMode::Left {
+            let right = (r.x + r.width) - cx;
+            if bottom > left_float_bottom {
+                left_float_bottom = bottom;
+                left_float_x = right;
+            } else if bottom > left_float_bottom - 0.5 {
+                left_float_x = left_float_x.max(right);
+            }
+        } else if side == FloatMode::Right {
+            let left = r.x - cx;
+            if bottom > right_float_bottom {
+                right_float_bottom = bottom;
+                right_float_x = left;
+            } else if bottom > right_float_bottom - 0.5 {
+                right_float_x = right_float_x.min(left);
+            }
+        }
+    }
 
     // Incremental pass: previous boxes of this container's children become
     // the reuse pool. Runs are rebuilt by the inline batches, so stale ones
@@ -6133,8 +6300,11 @@ fn layout_block_and_inline_children(
         };
         // A float can impose a lower bound. Once normal flow has passed
         // its bottom edge, subsequent cleared siblings must not move back.
+        // Clearance of a cleared float positions only that float;
+        // subsequent in-flow content keeps the normal-flow cursor.
+        let is_floating = cst.float != FloatMode::None;
         let cleared_float = cst.clear != ClearMode::None && clear_target > cursor_y;
-        if cleared_float {
+        if cleared_float && !is_floating {
             cursor_y = cursor_y.max(clear_target);
         }
 
@@ -6146,7 +6316,8 @@ fn layout_block_and_inline_children(
         }
 
         // Handle `float: left | right`
-        if cst.float != FloatMode::None {
+        if is_floating {
+            let mut float_cursor_y = cursor_y;
             place_float_box(
                 ctx,
                 ln,
@@ -6156,7 +6327,7 @@ fn layout_block_and_inline_children(
                 cy,
                 cw,
                 pos_cb,
-                &mut cursor_y,
+                &mut float_cursor_y,
                 &mut left_float_bottom,
                 &mut right_float_bottom,
                 &mut left_float_x,
@@ -6214,13 +6385,12 @@ fn layout_block_and_inline_children(
         } else {child_start_y};
         let mut slot_x = cx;
         let mut slot_w = cw;
-        let has_box_chrome = cst.background_color.a > 0
-            || cst.border_top_width > 0.0
-            || cst.border_right_width > 0.0
-            || cst.border_bottom_width > 0.0
-            || cst.border_left_width > 0.0;
+        // CSS 2.1 §9.5: only block containers that establish an independent
+        // formatting context (e.g. `overflow: hidden`, `display: flow-root`)
+        // narrow their border box beside outer floats. An ordinary block box
+        // keeps the full containing-block width; only its line boxes avoid
+        // the floats (handled by the inline layout via float exclusions).
         let explicit_bfc = cst.overflow_hidden || cst.display.establishes_bfc();
-        let avoids_floats = explicit_bfc || (cst.width.is_auto() && !has_box_chrome);
         if explicit_bfc {
             // CSS 2.1 §9.5: an independent BFC (e.g. `display: flow-root`) must not overlap
             // outer floats. Narrow it to the space between floats, or drop below the higher
@@ -6277,20 +6447,6 @@ fn layout_block_and_inline_children(
                     break;
                 }
                 child_start_y = next_y;
-            }
-        } else if avoids_floats {
-            if child_start_y < left_float_bottom && left_float_x > 0.0 {
-                let l_used = left_float_x;
-                if slot_w - l_used >= 40.0 {
-                    slot_x += l_used;
-                    slot_w -= l_used;
-                }
-            }
-            if child_start_y < right_float_bottom && right_float_x < cw {
-                let r_used = cw - right_float_x;
-                if slot_w - r_used >= 40.0 {
-                    slot_w -= r_used;
-                }
             }
         }
         let can_propagate_typo = first_line_open
@@ -6421,7 +6577,16 @@ fn layout_block_and_inline_children(
                 // The grid may return early without re-assigning extents.
                 cbox.grid_extent = [0., 0.];
             }
+            let mut child_floats = inherited_floats.clone();
+            for c in &ln.children {
+                if c.style.float != FloatMode::None {
+                    child_floats.push((c.style.float, c.dims.margin_box()));
+                }
+            }
+            child_floats.extend(propagated_floats.iter().copied());
+            let saved_floats = std::mem::replace(&mut ctx.outer_floats, child_floats);
             layout_block_in_slot(ctx, &mut cbox, slot_x, cy + child_start_y, cw, slot_w, pos_cb);
+            ctx.outer_floats = saved_floats;
         }
         ctx.pending_typo = None;
         cbox.reuse = Some(child_ctx);
@@ -6439,14 +6604,13 @@ fn layout_block_and_inline_children(
             || cbox.style.overflow_hidden
             || cbox.style.display.establishes_bfc();
         if !child_is_bfc {
-            for fc in &cbox.children {
-                if fc.style.float == FloatMode::None {
-                    continue;
-                }
-                let fmb = fc.dims.margin_box();
+            let mut escaped = Vec::new();
+            collect_escaped_floats(&cbox, &mut escaped);
+            for (side, fmb) in escaped {
                 let fy_top = fmb.y - cy;
                 let fy_bot = (fmb.y + fmb.height) - cy;
-                if fc.style.float == FloatMode::Left {
+                propagated_floats.push((side, fmb));
+                if side == FloatMode::Left {
                     let fx_right = (fmb.x + fmb.width - cx).max(0.0);
                     if fy_top > cursor_y + 0.5 {
                         cursor_y = fy_top;
@@ -6455,7 +6619,7 @@ fn layout_block_and_inline_children(
                         left_float_x = left_float_x.max(fx_right);
                     }
                     left_float_bottom = left_float_bottom.max(fy_bot);
-                } else if fc.style.float == FloatMode::Right {
+                } else if side == FloatMode::Right {
                     let fx_left = (fmb.x - cx).max(0.0);
                     if fy_top > cursor_y + 0.5 {
                         cursor_y = fy_top;
@@ -6488,16 +6652,32 @@ fn layout_block_and_inline_children(
         }
 
         let c_bb = cbox.dims.border_box();
-        prev_margin_bottom = cbox.dims.margin.bottom;
-        // CSS2.1 §9.4.3: relative positioning offset does not affect normal-flow cursor_y.
-        // Keep `cursor_y` monotonic when a non-BFC child propagated a lower wrapped float row.
-        let next_cursor_y = (c_bb.y + c_bb.height + cbox.dims.margin.bottom) - cy;
-        cursor_y = if !child_is_bfc && c_bb.height <= 0.5 && cursor_y > next_cursor_y {
-            cursor_y
+        let child_self_collapsing = cbox.self_collapsing
+            && c_bb.height <= 0.5
+            && cst.clear == ClearMode::None
+            && !cleared_float;
+        if child_self_collapsing {
+            // CSS 2.1 §8.3.1: an empty self-collapsing block collapses its
+            // top and bottom margins (and the preceding sibling's bottom
+            // margin) into a single margin, which the cursor advances by once.
+            let base = if has_prev_block { cursor_y - prev_margin_bottom } else { cursor_y };
+            let prev = if has_prev_block { prev_margin_bottom } else { 0.0 };
+            let combined = collapse_margin_set([prev, child_mt, cbox.dims.margin.bottom]);
+            cursor_y = base + combined;
+            prev_margin_bottom = combined;
+            has_prev_block = true;
         } else {
-            next_cursor_y
-        };
-        has_prev_block = true;
+            prev_margin_bottom = cbox.dims.margin.bottom;
+            // CSS2.1 §9.4.3: relative positioning offset does not affect normal-flow cursor_y.
+            // Keep `cursor_y` monotonic when a non-BFC child propagated a lower wrapped float row.
+            let next_cursor_y = (c_bb.y + c_bb.height + cbox.dims.margin.bottom) - cy;
+            cursor_y = if !child_is_bfc && c_bb.height <= 0.5 && cursor_y > next_cursor_y {
+                cursor_y
+            } else {
+                next_cursor_y
+            };
+            has_prev_block = true;
+        }
         if let Some(offset) = cbox.last_baseline {
             ln.last_baseline = Some(cbox.dims.content.y + offset - ln.dims.content.y);
         }
@@ -6589,11 +6769,53 @@ fn layout_block_and_inline_children(
     for (id, i) in old_index.iter() {
         collect_prune_ids(&old_children[*i], *id, &mut ctx.prune_ids);
     }
-    if establishes_bfc {
+    let mut auto_h = if establishes_bfc {
         cursor_y.max(left_float_bottom).max(right_float_bottom)
     } else {
         cursor_y
+    };
+    let min_h_zero = ln
+        .style
+        .min_height
+        .resolve(pos_cb.height)
+        .is_none_or(|h| h <= 0.0);
+    // CSS 2.1 §8.3.1 & §10.6.3: the bottom margin of an auto-height,
+    // zero-min-height block box with no bottom border/padding collapses with
+    // its last in-flow child's bottom margin, so it is excluded from the
+    // parent's content height and folded into the parent's own margin.
+    if !establishes_bfc
+        && ln.style.height.is_auto()
+        && min_h_zero
+        && ln.style.aspect_ratio.is_none()
+        && ln.dims.border.bottom == 0.0
+        && ln.dims.padding.bottom == 0.0
+        && has_prev_block
+    {
+        auto_h -= prev_margin_bottom;
+        ln.dims.margin.bottom = collapse_margin_set([ln.dims.margin.bottom, prev_margin_bottom]);
     }
+    let zero_height = match resolve_height_len(&ln.style.height, pos_cb.height) {
+        Some(h) => h <= 0.0,
+        None => auto_h <= 0.0,
+    };
+    ln.self_collapsing = !establishes_bfc
+        && ln.style.float == FloatMode::None
+        && !is_out_of_flow(&ln.style)
+        && ln.style.clear == ClearMode::None
+        && ln.style.aspect_ratio.is_none()
+        && min_h_zero
+        && zero_height
+        && ln.dims.border.top == 0.0
+        && ln.dims.border.bottom == 0.0
+        && ln.dims.padding.top == 0.0
+        && ln.dims.padding.bottom == 0.0
+        && ln.text_runs.is_empty()
+        && ln.children.iter().all(|c| {
+            is_out_of_flow(&c.style)
+                || c.style.float != FloatMode::None
+                || c.self_collapsing
+        });
+    auto_h
 }
 
 /// Records the DOM ids and cached TEXT-node ids of a dropped subtree for
@@ -6660,6 +6882,10 @@ enum InlineAnchor {
     Empty(NodeId),
     Start(NodeId),
     End(NodeId),
+    /// Start/end markers for every inline element's bounds rectangle, so DOM
+    /// nodes without a LayoutNode (e.g. nested `sup > a`) still have a rect.
+    BoundsStart(NodeId),
+    BoundsEnd(NodeId),
 }
 
 fn needs_inline_position(style: &ComputedStyle) -> bool {
@@ -6709,6 +6935,32 @@ fn apply_active_bidi_override(
         target.unicode_bidi = inherited_style.unicode_bidi;
         target.direction_rtl = inherited_style.direction_rtl;
     }
+}
+
+fn text_in_button_chain(
+    doc: &ferrum_html::Document,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    text_id: NodeId,
+) -> bool {
+    let mut cur = doc.nodes.get(text_id.0).and_then(|n| n.parent);
+    let mut steps = 0usize;
+    while let Some(id) = cur {
+        if steps > 64 {
+            return false;
+        }
+        steps += 1;
+        let Some(el) = doc.as_element(id) else {
+            return false;
+        };
+        if el.tag_name == "button" {
+            return true;
+        }
+        if styles.get(&id).is_some_and(|st| st.display.is_block_outside()) {
+            return false;
+        }
+        cur = doc.nodes.get(id.0).and_then(|n| n.parent);
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6788,6 +7040,11 @@ fn collect_inline_atoms(
                     inherited_style,
                     &mut eff_style,
                 );
+                if eff_style.has_normal_line_height()
+                    && text_in_button_chain(ctx.doc, ctx.styles, nid)
+                {
+                    eff_style.line_height = form_control_line_height(eff_style.font_size);
+                }
                 // Accumulate explicit text property declarations from any flattened
                 // `display: contents` ancestors between this text node and `inherited_style_node`.
                 let mut text_blocked = blocked_text_props;
@@ -7043,6 +7300,7 @@ fn collect_inline_atoms(
                 if container {
                     out.push(InlineAtom::Anchor(InlineAnchor::Start(nid)));
                 }
+                out.push(InlineAtom::Anchor(InlineAnchor::BoundsStart(nid)));
                 let child_bg = if cst.background_color.a > 0 {
                     Some(cst.background_color.to_rgba_array())
                 } else {
@@ -7106,6 +7364,7 @@ fn collect_inline_atoms(
                     next_blocked,
                     out,
                 );
+                out.push(InlineAtom::Anchor(InlineAnchor::BoundsEnd(nid)));
                 if container {
                     out.push(InlineAtom::Anchor(InlineAnchor::End(nid)));
                 }
@@ -7723,11 +7982,13 @@ fn layout_inline_atoms_ex(
     // Floats shorten only the lines that overlap their margin box. Re-evaluate
     // the available interval after each line, including explicit line breaks
     // and floated `::first-letter` drop caps placed during line 0.
-    let mut floats: Vec<(FloatMode, Rect)> = parent.children.iter()
-        .filter(|n| n.style.float != FloatMode::None)
-        .map(|n| (n.style.float, n.dims.margin_box()))
-        .filter(|(_, r)| r.bottom() > start_y)
-        .collect();
+    let mut floats: Vec<(FloatMode, Rect)> = ctx.outer_floats.clone();
+    floats.extend(
+        parent.children.iter()
+            .filter(|n| n.style.float != FloatMode::None)
+            .map(|n| (n.style.float, n.dims.margin_box())),
+    );
+    floats.retain(|(_, r)| r.bottom() > start_y);
     let float_band = |floats: &[(FloatMode, Rect)], mut y: f32, min_width: f32| {
         loop {
             let (mut x, mut end, mut bottom) = (start_x, start_x + avail_w, f32::INFINITY);
@@ -8844,6 +9105,57 @@ fn layout_inline_atoms_ex(
     };
 
     let mut starts: HashMap<NodeId, (usize, usize)> = HashMap::new();
+    let mut box_starts: HashMap<NodeId, (usize, usize, Rect)> = HashMap::new();
+    // Vertical extent of an inline element's border box: the font box of its
+    // own style, raised/lowered by its inline ancestors' vertical-align.
+    let container = parent.dims.content;
+    let inline_vertical = |ctx: &mut LayoutSession<'_, '_>,
+                           id: NodeId,
+                           line_idx: usize,
+                           line_top: f32|
+     -> Option<(f32, f32, f32, f32)> {
+        let (fam, size, weight, italic) = {
+            let st = ctx.styles.get(&id)?;
+            (st.font_family.clone(), st.font_size, st.font_weight, st.italic)
+        };
+        let mut shift = 0.0f32;
+        let mut rel_dx = 0.0f32;
+        let mut rel_dy = 0.0f32;
+        let mut cur = Some(id);
+        let mut steps = 0usize;
+        while let Some(n) = cur {
+            if n == parent_dom || steps > 64 {
+                break;
+            }
+            if let Some(st) = ctx.styles.get(&n)
+                && matches!(st.display, Display::Inline | Display::Contents)
+            {
+                match &st.vertical_align {
+                    VerticalAlign::Super => shift += st.font_size * 0.34,
+                    VerticalAlign::Sub => shift -= st.font_size * 0.20,
+                    VerticalAlign::Offset(v) => shift += v.resolve_or(st.line_height, 0.0),
+                    _ => {}
+                }
+                if st.display == Display::Inline && st.position == Position::Relative {
+                    let (dx, dy) = relative_delta(st, container);
+                    rel_dx += dx;
+                    rel_dy += dy;
+                }
+            }
+            cur = ctx.doc.nodes.get(n.0).and_then(|x| x.parent);
+            steps += 1;
+        }
+        let (asc, desc) = ctx
+            .fonts
+            .font_vertical_metrics(&fam, size, weight, italic);
+        let line_ascent = lines.get(line_idx).map_or(0.0, |l| l.ascent);
+        Some((
+            rel_dx,
+            rel_dy,
+            line_top + line_ascent - shift - asc + rel_dy,
+            (asc - desc).max(0.0),
+        ))
+    };
     for (anchor, index, item_idx, pen, lead_gap, follows_content) in anchors {
         let (y, x, width) = lines.get(index).map_or(area, |line| line.area);
         let line_width = lines.get(index).map_or(0., |line| line.width);
@@ -8874,6 +9186,82 @@ fn layout_inline_atoms_ex(
                     StaticPosition { x: 0., y: if follows_content { y + height } else { y } }
                 };
                 ctx.static_positions.insert(id, pos);
+            }
+            InlineAnchor::BoundsStart(id) => {
+                let mut rect = if let Some(line) = lines.get(index)
+                    && line.bidi_reordered
+                {
+                    if let Some((min_x, max_x)) =
+                        visual_span_bounds(line, item_idx, line.items.len())
+                    {
+                        Rect {
+                            x: line_left + min_x,
+                            y,
+                            width: (max_x - min_x).max(0.),
+                            height,
+                        }
+                    } else {
+                        Rect { x, y, width: 0., height }
+                    }
+                } else {
+                    Rect { x, y, width: (line_width - pen).max(0.), height }
+                };
+                if let Some((_, _, top, h)) = inline_vertical(ctx, id, index, y) {
+                    rect.y = top;
+                    rect.height = h;
+                }
+                box_starts.insert(id, (index, item_idx, rect));
+            }
+            InlineAnchor::BoundsEnd(id) => {
+                if let Some((start_line, start_item, mut rect)) = box_starts.remove(&id) {
+                    let vertical = inline_vertical(ctx, id, index, y);
+                    if start_line == index {
+                        if let Some(line) = lines.get(index) {
+                            if line.bidi_reordered {
+                                if let Some((min_x, max_x)) =
+                                    visual_span_bounds(line, start_item, item_idx)
+                                {
+                                    rect.x = line_left + min_x;
+                                    rect.width = (max_x - min_x).max(0.);
+                                } else {
+                                    rect.width = 0.;
+                                }
+                            } else {
+                                rect.width = (line_left + pen.min(line_width) - rect.x).max(0.);
+                            }
+                        }
+                        if let Some((dx, _, top, h)) = vertical {
+                            rect.x += dx;
+                            rect.y = top;
+                            rect.height = h;
+                        }
+                    } else {
+                        // If the inline's first item wrapped to the next line,
+                        // the start anchor sat after the previous line's last
+                        // item and the inline has no box on the start line.
+                        let start_items = lines.get(start_line).map_or(0, |l| l.items.len());
+                        let (dx, _, end_top, end_h) = vertical.unwrap_or((0., 0., y, height));
+                        if start_item >= start_items {
+                            rect.x = line_left + dx;
+                            rect.width = pen.min(line_width).max(0.);
+                            rect.y = end_top;
+                            rect.height = end_h;
+                        } else {
+                            // Multi-line inline: union of the first and last
+                            // fragments spans the whole inline box.
+                            let line_right = line_left + pen.min(line_width);
+                            let left = rect.x.min(line_left);
+                            let right = rect.right().max(line_right);
+                            rect.x = left + dx;
+                            rect.width = (right - left).max(0.);
+                            let top = rect.y.min(end_top);
+                            let bottom = rect.bottom().max(end_top + end_h);
+                            rect.y = top;
+                            rect.height = (bottom - top).max(0.);
+                        }
+                    }
+                    parent.inline_boxes.push((id, rect));
+                }
             }
             InlineAnchor::Start(id) => {
                 starts.insert(id, (index, item_idx));
@@ -9492,6 +9880,66 @@ mod overlay_and_scroll_tests {
             viewport_h: h,
         });
         (doc, tree)
+    }
+
+    #[test]
+    fn ua_form_control_intrinsic_sizes_match_blink() {
+        let (doc, tree) = layout_for(
+            r#"<body>
+                <input id="i">
+                <input id="i10" size="10">
+                <input id="i20f" style="font-size:20px">
+                <input id="ipad" style="padding:5px 7px">
+                <input id="sub" type="submit" value="Submit">
+                <button id="btn">Go</button>
+                <button id="btn20" style="font-size:20px">Go</button>
+                <button id="btnlh" style="line-height:30px">Go</button>
+                <button id="btnpad" style="padding:5px 7px">Go</button>
+                <textarea id="ta"></textarea>
+                <textarea id="ta30" cols="30"></textarea>
+                <textarea id="ta4" rows="4"></textarea>
+                <select id="sel"><option>One</option><option>Two</option></select>
+                <select id="s12" style="font-size:12px"><option>One</option></select>
+                <select id="s16" style="font-size:16px"><option>One</option></select>
+                <select id="s20" style="font-size:20px"><option>One</option></select>
+                <select id="s24" style="font-size:24px"><option>One</option></select>
+            </body>"#,
+            "body{margin:0} input,textarea,select{display:block}",
+            800.,
+            600.,
+        );
+        let dims = |id: &str| {
+            let r = tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+            (r.width, r.height)
+        };
+        let exact = |id: &str, w: f32, h: f32| {
+            let (gw, gh) = dims(id);
+            assert!((gw - w).abs() < 0.01 && (gh - h).abs() < 0.01, "{id}: {gw}x{gh}, expected {w}x{h}");
+        };
+        exact("i", 177., 21.);
+        exact("i10", 107., 21.);
+        exact("i20f", 251., 29.);
+        exact("ipad", 187., 29.);
+        exact("ta", 168., 36.);
+        exact("ta30", 241., 36.);
+        exact("ta4", 168., 66.);
+        let (sub_w, sub_h) = dims("sub");
+        assert!((sub_w - 57.5).abs() < 0.6 && (sub_h - 21.).abs() < 0.01, "submit: {sub_w}x{sub_h}");
+        let near = |id: &str, w: f32, h: f32| {
+            let (gw, gh) = dims(id);
+            assert!((gw - w).abs() < 0.6, "{id}: width {gw}, expected {w}");
+            assert!((gh - h).abs() < 0.55, "{id}: height {gh}, expected {h}");
+        };
+        let (sel_w, sel_h) = dims("sel");
+        assert!((sel_w - 48.).abs() < 0.6 && (sel_h - 19.).abs() < 0.01, "select: {sel_w}x{sel_h}");
+        near("btn", 33.8, 21.);
+        near("btn20", 42.69, 29.);
+        near("btnlh", 33.8, 36.);
+        near("btnpad", 35.8, 29.);
+        near("s12", 45., 18.);
+        near("s16", 53., 21.);
+        near("s20", 60., 26.);
+        near("s24", 68., 31.);
     }
 
     #[test]
@@ -10721,6 +11169,147 @@ mod overlay_and_scroll_tests {
         assert_eq!(r2("pad").y, r2("cb2").y);
         assert_eq!(r2("pad").x, 120.0, "100px float + 10% of 200px margin-left = 120px");
         assert_eq!(r2("pad").width, 80.0, "30% content (60) + 10% padding-left (20) = 80px border-box");
+    }
+
+    #[test]
+    fn auto_width_block_after_float_stays_full_width_and_only_lines_wrap() {
+        let (doc, tree) = layout_for(
+            r#"<div id="box"><div id="fl"></div><section id="s1"><p id="p1">word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word</p></section><div id="fr"></div></div>"#,
+            "body{margin:0;font:16px/20px monospace}
+             #box{width:780px}
+             #fl{float:right;width:331px;height:400px}
+             #s1{margin:0}
+             #p1{margin:0}
+             #fr{display:flow-root;height:10px}",
+            900.0,
+            600.0,
+        );
+        let r = |id| tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+        // CSS 2.1 §9.5: an ordinary auto-width block keeps the full containing
+        // block width even when it starts beside a float.
+        assert_eq!(r("s1").x, 0.0);
+        assert_eq!(r("s1").width, 780.0);
+        assert_eq!(r("p1").x, 0.0);
+        assert_eq!(r("p1").width, 780.0);
+
+        // Only line boxes are narrowed by the float.
+        fn find_node<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a LayoutNode> {
+            if node.dom_node == Some(id) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|c| find_node(c, id))
+        }
+        let p_id = doc.get_element_by_id("p1").unwrap();
+        let p_node = find_node(&tree.root, p_id).expect("p1 layout node");
+        let first_line_bottom = p_node.text_runs.first().expect("first run").rect.bottom();
+        let first_line_runs: Vec<_> = p_node
+            .text_runs
+            .iter()
+            .filter(|run| run.rect.y < first_line_bottom)
+            .collect();
+        assert!(!first_line_runs.is_empty());
+        assert!(
+            first_line_runs.iter().all(|run| run.rect.right() <= 449.0 + 0.5),
+            "line boxes beside the 331px right float must end by x=449"
+        );
+        assert!(
+            p_node.text_runs.iter().any(|run| run.rect.y > first_line_bottom),
+            "text must wrap onto a second line beside the float"
+        );
+        // An explicit BFC root still narrows to the float slot.
+        assert_eq!(r("fr").x, 0.0);
+        assert_eq!(r("fr").width, 449.0);
+    }
+
+    #[test]
+    fn empty_self_collapsing_block_collapses_margins_in_flow_grid_and_negative() {
+        let (doc, tree) = layout_for(
+            r#"<div id="flow"><div id="a">A</div><div id="empty"></div><div id="b">B</div></div>
+               <div id="grid"><div id="wrap"><div id="notice"></div></div><div id="cell">C</div></div>
+               <div id="neg"><div id="n1"></div><div id="nempty"></div><div id="n2"></div></div>
+               <div id="collapse"><div id="c1"></div><div id="c2"></div></div>"#,
+            "body{margin:0;font:16px/20px monospace}
+             #flow{width:300px;border:1px solid black}
+             #a,#b{margin:0;height:10px}
+             #empty{margin:24px 0;height:0}
+             #grid{width:300px;display:grid;grid-template-columns:150px 150px;grid-template-rows:min-content 1fr}
+             #wrap{grid-column:1/3}
+             #notice{margin:24px 0;height:0}
+             #cell{margin:0}
+             #neg{width:300px;border:1px solid black}
+             #n1,#n2{margin:0;height:10px}
+             #nempty{margin:-10px 0 -6px}
+             #collapse{width:200px;border:1px solid black}
+             #c1{height:10px;margin:0 0 20px}
+             #c2{height:10px;margin:30px 0 0}",
+            600.0,
+            600.0,
+        );
+        let r = |id| tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+
+        // Ordinary flow: empty block top and bottom 24px margins collapse through it.
+        assert_eq!(r("empty").height, 0.0);
+        assert_eq!(r("empty").y, r("a").y + 10.0 + 24.0);
+        assert_eq!(r("b").y, r("a").y + 10.0 + 24.0);
+        assert_eq!(r("flow").height, 1.0 + 10.0 + 24.0 + 10.0 + 1.0);
+
+        // Grid row item (.notice-wrap establishes a BFC): collapsed 24px margin, not 48px.
+        assert_eq!(r("wrap").height, 24.0);
+        assert_eq!(r("notice").y, r("wrap").y + 24.0);
+        assert_eq!(r("cell").y, r("wrap").y + 24.0);
+
+        // Negative adjoining margins collapse to the most negative one (-10).
+        assert_eq!(r("n2").y, r("n1").y + 10.0 - 10.0);
+        assert_eq!(r("neg").height, 1.0 + 10.0 + 1.0);
+
+        // Regular sibling margin collapsing still takes the maximum positive margin.
+        assert_eq!(r("c2").y, r("c1").y + 10.0 + 30.0);
+        assert_eq!(r("collapse").height, 1.0 + 10.0 + 30.0 + 10.0 + 1.0);
+    }
+
+    #[test]
+    fn nested_inline_elements_record_bounds() {
+        let (doc, tree) = layout_for(
+            r#"<p id="p">text <sup id="sup"><a id="aref" href="n"><span id="sptext">[1]</span></a></sup> tail</p>"#,
+            "body{margin:0;font:16px/20px monospace}
+             #p{margin:0}
+             #sup{display:inline;font-size:85%;line-height:1;vertical-align:baseline;white-space:nowrap}
+             #aref{display:inline}
+             #sptext{display:inline}",
+            400.0,
+            200.0,
+        );
+        let r = |id| tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+        let sup = r("sup");
+        let aref = r("aref");
+        let sptext = r("sptext");
+        assert!(sup.width > 0.0 && sup.height > 0.0, "sup rect must be non-empty: {sup:?}");
+        assert!(aref.width > 0.0 && aref.height > 0.0, "a rect must be non-empty: {aref:?}");
+        assert!(sptext.width > 0.0 && sptext.height > 0.0, "span rect must be non-empty: {sptext:?}");
+        assert!(aref.x >= sup.x - 0.01 && aref.right() <= sup.right() + 0.01);
+        assert!(aref.y >= sup.y - 0.01 && aref.bottom() <= sup.bottom() + 0.01);
+
+        fn find_node<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a LayoutNode> {
+            if node.dom_node == Some(id) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|c| find_node(c, id))
+        }
+        let p_node = find_node(&tree.root, doc.get_element_by_id("p").unwrap()).expect("p node");
+        let run = p_node
+            .text_runs
+            .iter()
+            .find(|r| r.text == "[1]")
+            .expect("text run [1]");
+        assert!(run.rect.x >= sup.x - 0.5 && run.rect.right() <= sup.right() + 0.5);
+        assert!(
+            run.rect.x >= sup.x - 0.5
+                && run.rect.right() <= sup.right() + 0.5
+                && run.rect.y >= sup.y - 1.5
+                && run.rect.bottom() <= sup.bottom() + 1.5,
+            "the [1] text run must lie inside the sup rect: sup={sup:?} run={:?}",
+            run.rect
+        );
     }
 
     #[test]
