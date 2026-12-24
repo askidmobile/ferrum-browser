@@ -80,6 +80,7 @@
    - Извлекаются внешние и встроенные таблицы стилей (`<style>`, `<link rel="stylesheet">`), изображения (`<img src>`), фавиконки и скрипты (`<script>`).
 4. **Исполнение JavaScript и WebAssembly (`ferrum_js` + `ferrum_wasm`)**:
    - Инициализируется глобальное окружение `window`, `document`, `navigator`, `console`, `WebAssembly`.
+   - Интерфейсы DOM повторяют Web IDL-наследование (`HTMLElement`, `SVGElement`/`SVGSVGElement`): для проверок редакторов поддержаны `HTMLElement.contentEditable`/`isContentEditable`, `Document.designMode` (состояние на документ, влияет на `isContentEditable`) и `SVGSVGElement.createSVGRect()` с изменяемым `SVGRect`. Само редактирование содержимого и `execCommand` не реализованы, чтобы не подменять отсутствующую возможность; `contentEditable` и `designMode` отражают атрибут/состояние.
    - Выполняются скрипты страницы, регистрируются обработчики событий и кадры анимации `requestAnimationFrame`.
    - Если скрипт обращается к `<canvas>.getContext('2d')` или `getContext('webgl' | 'webgl2')`, для соответствующего DOM-узла инициализируется графический буфер холста, который напрямую композитится в дерево отображения.
 5. **Каскад стилей (`ferrum_css`)**:
