@@ -287,6 +287,84 @@ fn report(app: &BrowserApp, selectors: &[String]) {
     }
 }
 
+fn print_long_tasks(js: &ferrum_js::JsRuntime, last: &mut Option<Instant>, elapsed: f64) {
+    for r in js.long_tasks() {
+        if last.is_none_or(|t| r.recorded_at > t) {
+            let stage = ferrum_js::PerfStage::from_u8(r.stage as u8).short_tag();
+            println!(
+                "longtask wall={:.3} at_ms={} dur_us={} stage={} long={} detail={:?}",
+                elapsed, r.at_ms, r.duration_us, stage, r.is_long_task, r.detail
+            );
+        }
+        if last.is_none_or(|t| r.recorded_at > t) {
+            *last = Some(r.recorded_at);
+        }
+    }
+}
+
+fn print_timer_records(recs: Vec<ferrum_js::TimerTraceRecord>, elapsed: f64) {
+    for r in recs {
+        println!(
+            "timer wall={:.3} kind={} wall_us={} cb_us={} settle_us={} mt_us={} gc_us={} style_us={} layout_us={} events_us={} eval_us={} due_lat_ms={:.1} due_ms={:.1} start_ms={:.1} pending={} due_count={} idle_to={} idle_rem_ms={:.1} label={:?}",
+            elapsed,
+            r.kind,
+            r.wall_us,
+            r.callback_us,
+            r.settle_us,
+            r.microtasks_us,
+            r.gc_us,
+            r.style_us,
+            r.layout_us,
+            r.events_us,
+            r.eval_us,
+            r.due_latency_ms,
+            r.due_ms,
+            r.start_ms,
+            r.pending,
+            r.due_count,
+            r.idle_timeout,
+            r.idle_remaining_ms,
+            r.label
+        );
+    }
+}
+
+fn print_function_profile(js: &mut ferrum_js::JsRuntime) {
+    js.set_function_profiling(true);
+    let p = js.take_function_profile();
+    if p.interpreter.calls == 0
+        && p.bytecode.calls == 0
+        && p.builtin.calls == 0
+        && p.numeric.calls == 0
+        && p.other.calls == 0
+    {
+        return;
+    }
+    println!(
+        "fnprof functions={} interp={}/{} bytecode={}/{} builtin={}/{} numeric={}/{} other={}/{}",
+        p.functions,
+        p.interpreter.calls,
+        p.interpreter.self_ns,
+        p.bytecode.calls,
+        p.bytecode.self_ns,
+        p.builtin.calls,
+        p.builtin.self_ns,
+        p.numeric.calls,
+        p.numeric.self_ns,
+        p.other.calls,
+        p.other.self_ns
+    );
+    for (i, reason) in ferrum_js::FallbackReason::ALL.iter().enumerate() {
+        let c = p.fallback[i];
+        if c.calls > 0 {
+            println!(
+                "fnprof_fallback reason={:?} calls={} ns={}",
+                reason, c.calls, c.self_ns
+            );
+        }
+    }
+}
+
 fn main() {
     let media_trace = ferrum_media::trace_start().is_some();
     if media_trace {
@@ -352,6 +430,12 @@ fn main() {
         let mut logged = 0;
         let mut generation = 0;
         let mut frame_report = FrameReport::new(frames);
+        let timer_trace_on = std::env::var_os("FERRUM_TIMER_TRACE").is_some();
+        let long_tasks_on = std::env::var_os("FERRUM_PROBE_LONG_TASKS").is_some();
+        let fn_profile_on =
+            std::env::var_os("FERRUM_PROBE_FUNCTION_PROFILE").is_some();
+        let mut last_long_task: Option<Instant> = None;
+        let mut next_trace_sample = Duration::ZERO;
         let mut click = std::env::var("FERRUM_PROBE_CLICK").ok().map(|args| {
             let [when, x, y]: [u32; 3] = args.split(',').map(|v| v.parse().expect("seconds,x,y"))
                 .collect::<Vec<_>>().try_into().expect("seconds,x,y");
@@ -388,6 +472,23 @@ fn main() {
                 paints += 1;
             }
             let elapsed = start.elapsed();
+            if elapsed >= next_trace_sample
+                && (timer_trace_on || long_tasks_on || fn_profile_on)
+            {
+                next_trace_sample = elapsed + Duration::from_millis(200);
+                if let Some(js) = app.tabs[app.active_tab].js.as_mut() {
+                    if timer_trace_on {
+                        let recs = js.take_timer_trace();
+                        print_timer_records(recs, elapsed.as_secs_f64());
+                    }
+                    if long_tasks_on {
+                        print_long_tasks(js, &mut last_long_task, elapsed.as_secs_f64());
+                    }
+                    if fn_profile_on {
+                        print_function_profile(js);
+                    }
+                }
+            }
             let t = app.cur_tab();
             if frames {
                 frame_report.sample(t, elapsed);

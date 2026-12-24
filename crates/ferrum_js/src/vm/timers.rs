@@ -106,7 +106,9 @@ impl JsRuntime {
         }
     }
 
-    fn run_scheduled(&mut self, cb: ObjId, args: &[JsVal], label: &str) {
+    fn run_scheduled(&mut self, cb: ObjId, args: &[JsVal], label: &str) -> ScheduledTiming {
+        let traced = self.perf.timer_trace;
+        let t0 = traced.then(Instant::now);
         // An animation frame can materialize an entire component tree in
         // one callback. Preserve a finite limit on all scheduled scripts.
         self.install_budget(self.task_budget());
@@ -127,26 +129,30 @@ impl JsRuntime {
                 text: format!("{label} Error: {msg}"),
             });
         }
+        let t1 = traced.then(Instant::now);
         if !crate::interrupt::requested() {
             self.drain_microtasks_reclaiming();
             if self.allocs_since_gc >= 65_536 {
                 self.maybe_collect_garbage();
             }
         }
+        let t2 = traced.then(Instant::now);
+        let mut timing = ScheduledTiming::default();
+        if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2) {
+            let us = |d: std::time::Duration| d.as_micros().min(u128::from(u32::MAX)) as u32;
+            timing.callback_us = us(t1.saturating_duration_since(t0));
+            timing.settle_us = us(t2.saturating_duration_since(t1));
+        }
+        timing
     }
-    // Leave time for rendering and input on a visible frame. Keep the
-    // throughput-oriented drain for background workers. A loading page
-    // still gets a finite slice so paint and input are serviced between
-    // portions even without rAF, animation or media demand yet. No JS
-    // callback is interrupted by this budget.
+
+    // Leave time for rendering and input on every visible page, even when
+    // no rAF, animation or media demand exists yet: timers and microtasks
+    // can still mutate and paint the document. Keep the throughput-oriented
+    // drain only for hidden/background pages. No JS callback is interrupted
+    // by this budget.
     pub(super) fn frame_deadline(&self, start: f64) -> f64 {
-        let base = if self.page_visible
-            && (self.page_loading
-                || !self.raf_queue.is_empty()
-                || self.animations.busy()
-                || self.suppress_idle
-                || self.has_playing_media())
-        {
+        let base = if self.page_visible {
             let slice = if self.page_loading && self.raf_queue.is_empty() {
                 LOADING_FRAME_BUDGET_MS
             } else {
@@ -163,13 +169,7 @@ impl JsRuntime {
     }
 
     pub(crate) fn frame_budget_ms(&self) -> f64 {
-        let base = if self.page_visible
-            && (self.page_loading
-                || !self.raf_queue.is_empty()
-                || self.animations.busy()
-                || self.suppress_idle
-                || self.has_playing_media())
-        {
+        let base = if self.page_visible {
             if self.page_loading && self.raf_queue.is_empty() {
                 LOADING_FRAME_BUDGET_MS
             } else {
@@ -213,6 +213,8 @@ impl JsRuntime {
             .collect();
         batch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let end = (self.now_ms() + 24.).min(frame_deadline);
+        let trace = self.perf.timer_trace;
+        let due_count = batch.len() as u32;
         let mut ran = false;
         for (_, id) in batch.into_iter().take(max_count) {
             if crate::interrupt::requested() || crate::interrupt::yield_requested() {
@@ -232,6 +234,7 @@ impl JsRuntime {
                 self.timers.remove(&id);
                 continue;
             }
+            let pending = self.timers.len() as u32;
             if task.interval_ms.is_none() {
                 self.timers.remove(&id);
             }
@@ -242,15 +245,52 @@ impl JsRuntime {
                 "setTimeout"
             };
             let cb = task.callback;
-            self.with_perf_stage(
+            let trace_label = trace.then(|| self.fn_trace_label(cb, timer_kind));
+            let trace_start_ms = trace.then(|| self.now_ms());
+            let trace_tick_before = trace.then_some(self.perf.tick);
+            let trace_t0 = trace.then(Instant::now);
+            let timing = self.with_perf_stage(
                 PerfStage::JsTimers,
                 move |rt| rt.fn_perf_detail(cb, timer_kind),
                 |rt| {
                     rt.with_realm(task.realm, |rt| {
                         rt.run_scheduled(cb, &[], "Timer")
-                    });
+                    })
                 },
             );
+            if let (Some(label), Some(start_ms), Some(before), Some(t0)) =
+                (trace_label, trace_start_ms, trace_tick_before, trace_t0)
+            {
+                let after = self.perf.tick;
+                let us = |d: std::time::Duration| d.as_micros().min(u128::from(u32::MAX)) as u32;
+                let wall_us = us(t0.elapsed());
+                self.perf.push_timer_record(TimerTraceRecord {
+                    kind: timer_kind,
+                    label,
+                    due_ms: task.fire_at_ms,
+                    start_ms,
+                    due_latency_ms: (start_ms - task.fire_at_ms).max(0.),
+                    wall_us,
+                    callback_us: timing.callback_us,
+                    settle_us: timing.settle_us,
+                    microtasks_us: after
+                        .microtasks_obs_us
+                        .saturating_sub(before.microtasks_obs_us),
+                    gc_us: after.gc_us.saturating_sub(before.gc_us),
+                    style_us: after
+                        .forced_style_us
+                        .saturating_sub(before.forced_style_us),
+                    layout_us: after
+                        .forced_layout_us
+                        .saturating_sub(before.forced_layout_us),
+                    events_us: after.events_us.saturating_sub(before.events_us),
+                    eval_us: after.eval_us.saturating_sub(before.eval_us),
+                    pending,
+                    due_count,
+                    idle_timeout: false,
+                    idle_remaining_ms: f64::NAN,
+                });
+            }
             self.scheduling.nesting = saved;
             ran = true;
             let fired = self.now_ms();
@@ -263,10 +303,6 @@ impl JsRuntime {
         }
         ran
     }
-    pub(super) fn run_frame(&mut self, now: f64) -> bool {
-        self.run_frame_with_budget(now, None)
-    }
-
     pub(super) fn run_frame_with_budget(&mut self, now: f64, budget_ms: Option<f64>) -> bool {
         if self.raf_queue.is_empty() || crate::interrupt::requested() {
             return false;
@@ -357,25 +393,72 @@ impl JsRuntime {
             };
             // Both snapshots may mention this handle. Delivery or
             // cancellation removes it from the sole live registry.
-            let Some((cb, _, realm)) = self.scheduling.idle.remove(&id) else {
+            let Some((cb, expiry, realm)) = self.scheduling.idle.remove(&id) else {
                 continue;
             };
             if !self.is_live_context_realm(realm) {
                 continue;
             }
-            self.with_perf_stage(
+            let idle_deadline = if late { 0. } else { end.max(time) };
+            let idle_remaining = (idle_deadline - time).clamp(0., 50.);
+            let trace_label = self
+                .perf
+                .timer_trace
+                .then(|| self.fn_trace_label(cb, "requestIdleCallback"));
+            let trace_tick_before = self
+                .perf
+                .timer_trace
+                .then_some(self.perf.tick);
+            let trace_t0 = self.perf.timer_trace.then(Instant::now);
+            let timing = self.with_perf_stage(
                 PerfStage::JsTimers,
                 move |rt| rt.fn_perf_detail(cb, "requestIdleCallback"),
                 |rt| {
                     rt.with_realm(realm, |rt| {
                         let d = rt.alloc_obj(
                             Some(rt.dom_interfaces["IdleDeadline"]),
-                            ObjectKind::IdleDeadline(if late { 0. } else { end.max(time) }),
+                            ObjectKind::IdleDeadline(idle_deadline),
                         );
-                        rt.run_scheduled(cb, &[JsVal::Object(d)], "Idle callback");
-                    });
+                        rt.run_scheduled(cb, &[JsVal::Object(d)], "Idle callback")
+                    })
                 },
             );
+            if let (Some(label), Some(before), Some(t0)) =
+                (trace_label, trace_tick_before, trace_t0)
+            {
+                let after = self.perf.tick;
+                let us = |d: std::time::Duration| d.as_micros().min(u128::from(u32::MAX)) as u32;
+                self.perf.push_timer_record(TimerTraceRecord {
+                    kind: "requestIdleCallback",
+                    label,
+                    due_ms: expiry,
+                    start_ms: time,
+                    due_latency_ms: if expiry.is_finite() {
+                        (time - expiry).max(0.)
+                    } else {
+                        0.
+                    },
+                    wall_us: us(t0.elapsed()),
+                    callback_us: timing.callback_us,
+                    settle_us: timing.settle_us,
+                    microtasks_us: after
+                        .microtasks_obs_us
+                        .saturating_sub(before.microtasks_obs_us),
+                    gc_us: after.gc_us.saturating_sub(before.gc_us),
+                    style_us: after
+                        .forced_style_us
+                        .saturating_sub(before.forced_style_us),
+                    layout_us: after
+                        .forced_layout_us
+                        .saturating_sub(before.forced_layout_us),
+                    events_us: after.events_us.saturating_sub(before.events_us),
+                    eval_us: after.eval_us.saturating_sub(before.eval_us),
+                    pending: self.scheduling.idle.len() as u32,
+                    due_count: 0,
+                    idle_timeout: late,
+                    idle_remaining_ms: idle_remaining,
+                });
+            }
             count += 1;
             if !late && end <= time {
                 break;
@@ -669,11 +752,13 @@ mod loading_budget_tests {
     }
 
     #[test]
-    fn a_loading_visible_page_gets_a_finite_frame_budget() {
+    fn every_visible_page_gets_a_finite_frame_budget() {
         let mut rt = runtime();
         rt.page_visible = true;
-        assert!(rt.frame_budget_ms().is_infinite());
-        assert_eq!(rt.frame_deadline(100.), f64::INFINITY);
+        // A loaded, idle visible page still shares the thread with paint
+        // and input, so timers and microtasks get the interactive slice.
+        assert_eq!(rt.frame_budget_ms(), 8.0);
+        assert_eq!(rt.frame_deadline(100.), 108.);
         rt.page_loading = true;
         assert_eq!(rt.frame_budget_ms(), LOADING_FRAME_BUDGET_MS);
         assert_eq!(rt.frame_deadline(100.), 100. + LOADING_FRAME_BUDGET_MS);
@@ -686,7 +771,7 @@ mod loading_budget_tests {
         rt.scheduling.raf_realms.insert(id, 0);
         assert_eq!(rt.frame_budget_ms(), 8.0);
         assert_eq!(rt.frame_deadline(100.), 108.);
-        // An invisible page never gets a budget from loading alone.
+        // An invisible page keeps the throughput-oriented unbounded drain.
         rt.page_visible = false;
         assert!(rt.frame_budget_ms().is_infinite());
         assert_eq!(rt.frame_deadline(100.), f64::INFINITY);

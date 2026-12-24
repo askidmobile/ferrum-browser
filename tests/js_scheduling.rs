@@ -15,6 +15,14 @@ fn page() -> JsRuntime {
         rt.start_instant -= Duration::from_millis(20);
         Ok(JsVal::Undefined)
     });
+    rt.set_global_fn("advanceClockMs", |rt, _, args| {
+        let ms = match args.first() {
+            Some(JsVal::Number(n)) => n.clamp(0.0, 1000.0),
+            _ => 1.0,
+        };
+        rt.start_instant -= Duration::from_secs_f64(ms / 1000.0);
+        Ok(JsVal::Undefined)
+    });
     rt
 }
 
@@ -279,4 +287,93 @@ fn a_long_job_chain_returns_control_to_the_host_before_the_next_frame() {
         rt.tick_timers_and_raf();
     }
     assert_eq!(trace(&mut rt), "4");
+}
+
+#[test]
+fn visible_idle_page_slices_long_microtask_chains() {
+    let mut rt = page();
+    rt.eval_script(
+        r#"
+        var seen = [];
+        var done = 0;
+        setTimeout(() => {
+          seen.push('timer');
+          function step() {
+            advanceClockMs(1);
+            if (++done < 200) queueMicrotask(step);
+            else seen.push('done');
+          }
+          queueMicrotask(step);
+        }, 0);
+        setTimeout(() => seen.push('next'), 0);
+        "#,
+    )
+    .unwrap();
+    rt.tick_timers_and_raf();
+    assert_eq!(trace(&mut rt), "timer");
+    assert!(rt.has_drainable_microtask_checkpoint());
+    let completed = rt
+        .get_prop(&JsVal::Object(rt.global_obj), "done")
+        .unwrap();
+    assert!(matches!(completed, JsVal::Number(v) if v > 0.0 && v < 200.0));
+    for _ in 0..64 {
+        if !rt.has_active_animations() {
+            break;
+        }
+        rt.tick_timers_and_raf();
+    }
+    assert_eq!(trace(&mut rt), "timer,done,next");
+}
+
+#[test]
+fn visible_idle_page_does_not_drain_a_timer_storm_in_one_tick() {
+    let mut rt = page();
+    rt.eval_script(
+        r#"
+        var seen = [];
+        for (let i = 0; i < 100; i++) {
+          setTimeout(() => { seen.push(i); advanceClockMs(1); }, 0);
+        }
+        "#,
+    )
+    .unwrap();
+    rt.tick_timers_and_raf();
+    let first = trace(&mut rt);
+    let count = first.split(',').filter(|s| !s.is_empty()).count();
+    assert!(count > 0 && count < 40, "one tick drained {count} timers");
+    let mut ticks = 1;
+    while rt.has_active_animations() && ticks < 200 {
+        rt.tick_timers_and_raf();
+        ticks += 1;
+    }
+    let all = trace(&mut rt);
+    let items: Vec<&str> = all.split(',').collect();
+    assert_eq!(items.len(), 100);
+    assert_eq!(items.first(), Some(&"0"));
+    assert_eq!(items.last(), Some(&"99"));
+    assert!(ticks > 2, "the storm finished in only {ticks} ticks");
+}
+
+#[test]
+fn visible_raf_callbacks_share_the_frame_budget() {
+    let mut rt = page();
+    rt.eval_script(
+        r#"
+        var seen = [];
+        for (let i = 0; i < 40; i++) {
+          requestAnimationFrame(() => { seen.push(i); advanceClockMs(1); });
+        }
+        "#,
+    )
+    .unwrap();
+    rt.tick_timers_and_raf();
+    let count = trace(&mut rt).split(',').filter(|s| !s.is_empty()).count();
+    assert!(count > 0 && count < 20, "one tick ran {count} rAF callbacks");
+    let mut ticks = 1;
+    while rt.has_active_animations() && ticks < 100 {
+        rt.tick_timers_and_raf();
+        ticks += 1;
+    }
+    assert_eq!(trace(&mut rt).split(',').count(), 40);
+    assert!(ticks >= 4, "rAF burst finished in only {ticks} ticks");
 }

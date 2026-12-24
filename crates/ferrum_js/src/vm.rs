@@ -55,8 +55,9 @@ pub use modules::javascript_mime;
 pub mod perf;
 pub use perf::{
     JsTickTelemetry, LONG_TASK_RING_CAP, LONG_TASK_THRESHOLD_US, LongTaskRecord, PerfStage,
-    SLOW_FRAME_THRESHOLD_US,
+    SLOW_FRAME_THRESHOLD_US, TimerTraceRecord,
 };
+pub(crate) use perf::ScheduledTiming;
 
 pub const TASK_STEP_BUDGET: usize = 1_500_000_000;
 /// Dedicated workers run on their own OS thread and are terminated through
@@ -925,6 +926,7 @@ impl JsRuntime {
 
         // Inline scripts run before the first UI tick. Give them the
         // same reserve for geometry reads as subsequent event turns.
+        rt.perf.timer_trace = perf::timer_trace_from_env();
         rt.view.begin_tick();
         rt.init_realm_intrinsics();
         let doc_root = rt.doc.root();
@@ -4341,12 +4343,10 @@ impl JsRuntime {
         if self.page_visible {
             dispatch!(crate::animations::tick(self, self.now_ms()));
             if !crate::interrupt::yield_requested() {
-                if self.has_playing_media() {
-                    let slice = (frame_deadline - self.now_ms()).clamp(0.5, 4.);
-                    dispatch!(self.run_frame_with_budget(now, Some(slice)));
-                } else {
-                    dispatch!(self.run_frame(now));
-                }
+                // A visible frame shares its budget between timers, rAF and
+                // rendering even when video is not playing.
+                let slice = (frame_deadline - self.now_ms()).clamp(0.5, 4.);
+                dispatch!(self.run_frame_with_budget(now, Some(slice)));
             }
         }
         if crate::interrupt::yield_requested() {
