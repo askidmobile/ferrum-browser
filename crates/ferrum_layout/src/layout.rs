@@ -3064,6 +3064,34 @@ fn is_replaced_or_atomic_inline(
         .unwrap_or(false)
 }
 
+fn form_control_chrome(style: &ComputedStyle, containing_w: f32) -> (f32, f32) {
+    let horizontal = style.padding_left.resolve_or(containing_w, 0.0)
+        + style.padding_right.resolve_or(containing_w, 0.0)
+        + style.border_left_width
+        + style.border_right_width;
+    let vertical = style.padding_top.resolve_or(containing_w, 0.0)
+        + style.padding_bottom.resolve_or(containing_w, 0.0)
+        + style.border_top_width
+        + style.border_bottom_width;
+    (horizontal, vertical)
+}
+
+/// Blink's `normal` line height for form-control text at a given font size
+/// (rounded whole CSS pixels, measured against Chrome on Windows).
+fn form_control_line_height(font_size: f32) -> f32 {
+    (font_size * 1.15 - 1e-4).round()
+}
+
+fn is_monospace_control_family(family: &str) -> bool {
+    family.split(',').any(|part| {
+        let name = part.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+        matches!(
+            name.as_str(),
+            "monospace" | "consolas" | "courier new" | "courier" | "lucida console" | "menlo" | "monaco"
+        )
+    })
+}
+
 fn intrinsic_replaced_size(
     ctx: &mut LayoutContext<'_>,
     node_id: NodeId,
@@ -3198,7 +3226,7 @@ fn intrinsic_replaced_size_ex(
                         "Submit"
                     };
                     let tw = ctx.fonts.measure_style(label, &style);
-                    (tw, style.line_height)
+                    (tw, form_control_line_height(style.font_size))
                 }
                 "hidden" => return Some((0.0, 0.0)),
                 _ => {
@@ -3206,7 +3234,19 @@ fn intrinsic_replaced_size_ex(
                         .get_attr("size")
                         .and_then(|s| s.parse::<f32>().ok())
                         .unwrap_or(20.0);
-                    (size_chars * style.font_size * 0.56 + 16.0, style.font_size + 12.0)
+                    let font_size = style.font_size;
+                    let line_height = form_control_line_height(font_size);
+                    let mono = is_monospace_control_family(&style.font_family);
+                    let char_width = if mono {
+                        ctx.fonts.measure_style("0", &style)
+                    } else {
+                        // Blink rounds the proportional average character width.
+                        (font_size * 0.5).round()
+                    };
+                    let extra = if mono { font_size * 0.6 } else { (font_size * 13.0 / 6.0).round() };
+                    let content_w = (size_chars * char_width + extra).round();
+                    let (chrome_w, chrome_h) = form_control_chrome(style, containing_w);
+                    (content_w + chrome_w, line_height + chrome_h)
                 }
             }
         }
@@ -3214,12 +3254,23 @@ fn intrinsic_replaced_size_ex(
             let cols = el
                 .get_attr("cols")
                 .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(30.0);
+                .unwrap_or(20.0);
             let rows = el
                 .get_attr("rows")
                 .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(3.0);
-            (cols * style.font_size * 0.55 + 16.0, rows * style.line_height + 12.0)
+                .unwrap_or(2.0);
+            let font_size = style.font_size;
+            let line_height = form_control_line_height(font_size);
+            let mono = is_monospace_control_family(&style.font_family);
+            let char_width = if mono {
+                ctx.fonts.measure_style("0", &style)
+            } else {
+                (font_size * 0.5).round()
+            };
+            let content_w = (cols * char_width + line_height).ceil();
+            let content_h = rows * line_height;
+            let (chrome_w, chrome_h) = form_control_chrome(style, containing_w);
+            (content_w + chrome_w, content_h + chrome_h)
         }
         "select" => {
             content_sized_control = true;
@@ -3231,18 +3282,6 @@ fn intrinsic_replaced_size_ex(
                 el,
                 style,
             );
-            let pad_start = if style.direction_rtl {
-                &style.padding_right
-            } else {
-                &style.padding_left
-            }
-            .resolve_or(containing_w, 0.0);
-            let start_inset = if !style.appearance_none && pad_start < 1.0 {
-                4.0
-            } else {
-                0.0
-            };
-            let arrow_w = if style.appearance_none { 0.0 } else { 20.0 };
             let min_text_w = if text_w > 0.0 {
                 text_w
             } else if style.appearance_none {
@@ -3253,9 +3292,16 @@ fn intrinsic_replaced_size_ex(
             let nat_h = if style.appearance_none {
                 style.line_height.max(style.font_size)
             } else {
-                style.line_height.max(style.font_size + 6.0)
+                form_control_line_height(style.font_size) + 2.0
             };
-            (min_text_w + start_inset + arrow_w, nat_h)
+            if style.appearance_none {
+                (min_text_w, nat_h)
+            } else {
+                // Chrome sizes a closed select as ceil(label + inset + arrow)
+                // including the border, independent of padding.
+                let border_w = style.border_left_width + style.border_right_width;
+                ((min_text_w + 22.0).ceil() - border_w, nat_h)
+            }
         }
         _ => return None,
         }
@@ -3304,7 +3350,8 @@ fn intrinsic_replaced_size_ex(
                 let height = if ratio_box { ((ew+horiz_pb)/aspect-vert_pb).max(0.) } else { ew/aspect };
                 (ew,height)
             } else {
-                (ew, (nat_h - vert_pb).max(16.0))
+                let min_content_h = if is_form_control || content_sized_control { 12.0 } else { 16.0 };
+                (ew, (nat_h - vert_pb).max(min_content_h))
             }
         }
         (None, Some(eh)) => {
@@ -9482,6 +9529,45 @@ mod overlay_and_scroll_tests {
             viewport_h: h,
         });
         (doc, tree)
+    }
+
+    #[test]
+    fn ua_form_control_intrinsic_sizes_match_blink() {
+        let (doc, tree) = layout_for(
+            r#"<body>
+                <input id="i">
+                <input id="i10" size="10">
+                <input id="i20f" style="font-size:20px">
+                <input id="ipad" style="padding:5px 7px">
+                <input id="sub" type="submit" value="Submit">
+                <textarea id="ta"></textarea>
+                <textarea id="ta30" cols="30"></textarea>
+                <textarea id="ta4" rows="4"></textarea>
+                <select id="sel"><option>One</option><option>Two</option></select>
+            </body>"#,
+            "body{margin:0} input,textarea,select{display:block}",
+            800.,
+            600.,
+        );
+        let dims = |id: &str| {
+            let r = tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+            (r.width, r.height)
+        };
+        let exact = |id: &str, w: f32, h: f32| {
+            let (gw, gh) = dims(id);
+            assert!((gw - w).abs() < 0.01 && (gh - h).abs() < 0.01, "{id}: {gw}x{gh}, expected {w}x{h}");
+        };
+        exact("i", 177., 21.);
+        exact("i10", 107., 21.);
+        exact("i20f", 251., 29.);
+        exact("ipad", 187., 29.);
+        exact("ta", 168., 36.);
+        exact("ta30", 241., 36.);
+        exact("ta4", 168., 66.);
+        let (sub_w, sub_h) = dims("sub");
+        assert!((sub_w - 57.5).abs() < 0.6 && (sub_h - 21.).abs() < 0.01, "submit: {sub_w}x{sub_h}");
+        let (sel_w, sel_h) = dims("sel");
+        assert!((sel_w - 48.).abs() < 0.6 && (sel_h - 19.).abs() < 0.01, "select: {sel_w}x{sel_h}");
     }
 
     #[test]

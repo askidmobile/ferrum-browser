@@ -1783,6 +1783,9 @@ mod tests {
                 <div id="gapzero" style="gap:0">gz</div>
                 <div id="gapnormal" style="gap:normal">gn</div>
                 <div id="bordered" style="border-bottom:2px inset rgb(1, 2, 3)">bd</div>
+                <div id="uniform" style="border:2px solid rgb(1, 2, 3)">u</div>
+                <div id="mixedborder" style="border-top:1px solid red;border-right:2px solid red;border-bottom:1px solid red;border-left:1px solid red">m</div>
+                <input id="inp">
             </body></html>"#,
         );
         let out = rt
@@ -1809,7 +1812,13 @@ mod tests {
                     zero.gap, zero.rowGap, zero.columnGap,
                     normal.gap, normal.rowGap, normal.columnGap,
                     gs('bordered').borderBottom, gs('bordered').borderBottomStyle,
-                    gs('bordered').borderTopStyle
+                    gs('bordered').borderTopStyle, gs('bordered').border,
+                    block.border,
+                    gs('uniform').border, gs('uniform').borderTop,
+                    gs('uniform').borderWidth, gs('uniform').borderStyle,
+                    gs('uniform').borderColor,
+                    gs('mixedborder').border,
+                    gs('inp').border, gs('inp').borderWidth, gs('inp').borderStyle
                 ].join('|')
                 "#,
             )
@@ -1818,7 +1827,9 @@ mod tests {
             rt.val_to_string(&out),
             "none|0px|0px|normal|normal|normal|auto|auto|auto|auto|0px|0px|both|\
 5px 24px|5px|24px|normal 24px|normal|24px|0px|0px|0px|normal|normal|normal|\
-2px inset rgb(1, 2, 3)|inset|none"
+2px inset rgb(1, 2, 3)|inset|none||0px none rgb(0, 0, 0)|\
+2px solid rgb(1, 2, 3)|2px solid rgb(1, 2, 3)|2px|solid|rgb(1, 2, 3)||\
+2px inset rgb(118, 118, 118)|2px|inset"
         );
     }
 }

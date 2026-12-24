@@ -955,6 +955,25 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
             s.border_styles[0].css(),
             color(s.border_top_color)
         ),
+        "border" => {
+            let uniform = s.border_top_width == s.border_right_width
+                && s.border_right_width == s.border_bottom_width
+                && s.border_bottom_width == s.border_left_width
+                && s.border_styles.iter().all(|st| *st == s.border_styles[0])
+                && s.border_top_color == s.border_right_color
+                && s.border_right_color == s.border_bottom_color
+                && s.border_bottom_color == s.border_left_color;
+            if uniform {
+                format!(
+                    "{} {} {}",
+                    px(s.border_top_width),
+                    s.border_styles[0].css(),
+                    color(s.border_top_color)
+                )
+            } else {
+                String::new()
+            }
+        }
         "border-right" => format!(
             "{} {} {}",
             px(s.border_right_width),
