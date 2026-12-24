@@ -34,7 +34,7 @@ dialog:modal {
 
 html {
     display: block;
-    color: light-dark(#18181b, #eeeeee);
+    color: light-dark(#000000, #ffffff);
     font-family: "Segoe UI", Arial, sans-serif;
     font-size: 16px;
     line-height: normal;
@@ -110,12 +110,15 @@ i, em, cite, dfn, var { font-style: italic; }
 u, ins { text-decoration: underline; }
 s, strike, del { text-decoration: line-through; }
 mark { background-color: #fef08a; color: #18181b; }
-small, sub, sup { font-size: 0.82em; }
+small, sub, sup { font-size: smaller; }
+sup { vertical-align: super; }
+sub { vertical-align: sub; }
 
 table {
     display: table;
     border-spacing: 2px;
     text-align: left;
+    box-sizing: border-box;
 }
 thead { display: table-header-group; vertical-align: middle; }
 tbody { display: table-row-group; vertical-align: middle; }
@@ -135,7 +138,7 @@ th {
 }
 
 img, svg, canvas, video, audio[controls] {
-    display: inline-block;
+    display: inline;
 }
 audio:not([controls]), source, track {
     display: none;
@@ -149,14 +152,14 @@ video[controls], audio[controls] {
 
 button, input, select, textarea {
     display: inline-block;
-    font-family: "Segoe UI", Arial, sans-serif;
-    font-size: 14px;
-    color: #18181b;
+    font-family: Arial;
+    font-size: 13.3333px;
+    color: #000000;
     background-color: #ffffff;
-    border: 1px solid #cbd5e1;
-    border-radius: 5px;
-    padding: 5px 10px;
-    box-sizing: border-box;
+    border: 2px inset #767676;
+    border-radius: 0;
+    padding: 1px 2px;
+    box-sizing: content-box;
 }
 
 input, textarea {
@@ -167,12 +170,42 @@ input::placeholder, textarea::placeholder {
 }
 
 button, input[type="submit"], input[type="button"], input[type="reset"] {
-    background-color: #f1f5f9;
+    box-sizing: border-box;
+    padding: 1px 6px;
+    border: 2px outset #000000;
+    background-color: #f0f0f0;
     text-align: center;
     cursor: pointer;
 }
 
+input[type="search"] {
+    box-sizing: border-box;
+}
+textarea {
+    padding: 2px;
+    border: 1px solid #767676;
+    font-family: monospace;
+}
+select {
+    box-sizing: border-box;
+    padding: 0;
+    border: 1px solid #767676;
+    border-radius: 0;
+    cursor: pointer;
+}
+input[type="date"], input[type="time"], input[type="datetime-local"], input[type="month"], input[type="week"] {
+    padding: 0 0 0 1px;
+    font-family: monospace;
+}
+input[type="color"] {
+    box-sizing: border-box;
+    padding: 1px 2px;
+    border: 1px solid #000000;
+    background-color: #f0f0f0;
+}
+
 input[type="radio"], input[type="checkbox"] {
+    box-sizing: border-box;
     width: 13px;
     height: 13px;
     padding: 0;
@@ -200,8 +233,10 @@ input[type="range"] {
     background-color: transparent;
     cursor: pointer;
 }
-select {
+input[type="file"] {
     padding: 0;
-    cursor: pointer;
+    border: none;
+    border-radius: 0;
+    background-color: transparent;
 }
 "#;

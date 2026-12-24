@@ -1768,4 +1768,57 @@ mod tests {
             "selector cache must retain >64 entries with bounded eviction <=512, got {n}"
         );
     }
+
+    #[test]
+    fn computed_style_serializes_clear_min_size_and_gap_defaults() {
+        let mut rt = new_test_rt(
+            r#"<!doctype html><html><body>
+                <div id="block">b</div>
+                <div id="flex" style="display:flex"><div id="flexitem">f</div></div>
+                <div id="grid" style="display:grid"><div id="griditem">g</div></div>
+                <div id="auto" style="min-width:auto;min-height:auto">a</div>
+                <div id="clearboth" style="clear:both">c</div>
+                <div id="gapmixed" style="gap:5px 24px">g</div>
+                <div id="gapcol" style="column-gap:24px">gc</div>
+                <div id="gapzero" style="gap:0">gz</div>
+                <div id="gapnormal" style="gap:normal">gn</div>
+                <div id="bordered" style="border-bottom:2px inset rgb(1, 2, 3)">bd</div>
+            </body></html>"#,
+        );
+        let out = rt
+            .eval_script(
+                r#"
+                const gs = id => getComputedStyle(document.getElementById(id));
+                const block = gs('block');
+                const flexitem = gs('flexitem');
+                const griditem = gs('griditem');
+                const auto = gs('auto');
+                const mixed = gs('gapmixed');
+                const col = gs('gapcol');
+                const zero = gs('gapzero');
+                const normal = gs('gapnormal');
+                [
+                    block.clear, block.minWidth, block.minHeight,
+                    block.gap, block.rowGap, block.columnGap,
+                    flexitem.minWidth, flexitem.minHeight,
+                    griditem.minWidth, griditem.minHeight,
+                    auto.minWidth, auto.minHeight,
+                    gs('clearboth').clear,
+                    mixed.gap, mixed.rowGap, mixed.columnGap,
+                    col.gap, col.rowGap, col.columnGap,
+                    zero.gap, zero.rowGap, zero.columnGap,
+                    normal.gap, normal.rowGap, normal.columnGap,
+                    gs('bordered').borderBottom, gs('bordered').borderBottomStyle,
+                    gs('bordered').borderTopStyle
+                ].join('|')
+                "#,
+            )
+            .expect("computed style serialization query");
+        assert_eq!(
+            rt.val_to_string(&out),
+            "none|0px|0px|normal|normal|normal|auto|auto|auto|auto|0px|0px|both|\
+5px 24px|5px|24px|normal 24px|normal|24px|0px|0px|0px|normal|normal|normal|\
+2px inset rgb(1, 2, 3)|inset|none"
+        );
+    }
 }

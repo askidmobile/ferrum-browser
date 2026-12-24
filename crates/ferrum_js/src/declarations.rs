@@ -609,6 +609,26 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         .parent
         .and_then(|p| rt.view.boxes.get(&p))
         .map_or(rt.viewport_size.0, |m| m.content_width);
+    let is_flex_or_grid_item = pseudo == 0
+        && !matches!(
+            s.position,
+            ferrum_css::Position::Absolute | ferrum_css::Position::Fixed
+        )
+        && rt
+            .doc
+            .nodes
+            .get(n.0)
+            .and_then(|node| node.parent)
+            .and_then(|p| rt.view.styles.get(&p))
+            .is_some_and(|parent| {
+                matches!(
+                    parent.display,
+                    ferrum_css::Display::Flex
+                        | ferrum_css::Display::InlineFlex
+                        | ferrum_css::Display::Grid
+                        | ferrum_css::Display::InlineGrid
+                )
+            });
     let spacing = |v: &LengthVal| {
         if !has_box {
             length(v)
@@ -638,6 +658,7 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "unicode-bidi" => s.unicode_bidi.css().to_owned(),
         "position" => keyword(s.position),
         "float" => keyword(s.float),
+        "clear" => keyword(s.clear),
         "white-space" => keyword(s.white_space),
         "text-wrap-mode" => if s.white_space.allows_wrap() { "wrap" } else { "nowrap" }.into(),
         "text-wrap-style" => if s.text_wrap_balance { "balance" } else { "auto" }.into(),
@@ -799,13 +820,25 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "width" | "inline-size" => s.format_sizing_prop("width", &s.width, s.width_intrinsic),
         "height" | "block-size" => s.format_sizing_prop("height", &s.height, s.height_intrinsic),
         "min-width" | "min-inline-size" => {
-            s.format_sizing_prop("min-width", &s.min_width, s.min_width_intrinsic)
+            if s.min_width == LengthVal::Auto
+                && s.min_width_intrinsic == ferrum_css::IntrinsicSize::None
+            {
+                if is_flex_or_grid_item { "auto".into() } else { "0px".into() }
+            } else {
+                s.format_sizing_prop("min-width", &s.min_width, s.min_width_intrinsic)
+            }
         }
         "max-width" | "max-inline-size" => {
             s.format_sizing_prop("max-width", &s.max_width, s.max_width_intrinsic)
         }
         "min-height" | "min-block-size" => {
-            s.format_sizing_prop("min-height", &s.min_height, s.min_height_intrinsic)
+            if s.min_height == LengthVal::Auto
+                && s.min_height_intrinsic == ferrum_css::IntrinsicSize::None
+            {
+                if is_flex_or_grid_item { "auto".into() } else { "0px".into() }
+            } else {
+                s.format_sizing_prop("min-height", &s.min_height, s.min_height_intrinsic)
+            }
         }
         "max-height" | "max-block-size" => {
             s.format_sizing_prop("max-height", &s.max_height, s.max_height_intrinsic)
@@ -908,10 +941,56 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "border-left-width" => px(s.border_left_width),
         "border-bottom-width" => px(s.border_bottom_width),
         "border-right-width" => px(s.border_right_width),
+        "border-top-style" => s.border_styles[0].css().into(),
+        "border-right-style" => s.border_styles[1].css().into(),
+        "border-bottom-style" => s.border_styles[2].css().into(),
+        "border-left-style" => s.border_styles[3].css().into(),
         "border-top-color" => color(s.border_top_color),
         "border-bottom-color" => color(s.border_bottom_color),
         "border-left-color" => color(s.border_left_color),
         "border-right-color" => color(s.border_right_color),
+        "border-top" => format!(
+            "{} {} {}",
+            px(s.border_top_width),
+            s.border_styles[0].css(),
+            color(s.border_top_color)
+        ),
+        "border-right" => format!(
+            "{} {} {}",
+            px(s.border_right_width),
+            s.border_styles[1].css(),
+            color(s.border_right_color)
+        ),
+        "border-bottom" => format!(
+            "{} {} {}",
+            px(s.border_bottom_width),
+            s.border_styles[2].css(),
+            color(s.border_bottom_color)
+        ),
+        "border-left" => format!(
+            "{} {} {}",
+            px(s.border_left_width),
+            s.border_styles[3].css(),
+            color(s.border_left_color)
+        ),
+        "border-width" => ferrum_css::shorthand::serialize_box_4(
+            &px(s.border_top_width),
+            &px(s.border_right_width),
+            &px(s.border_bottom_width),
+            &px(s.border_left_width),
+        ),
+        "border-style" => ferrum_css::shorthand::serialize_box_4(
+            s.border_styles[0].css(),
+            s.border_styles[1].css(),
+            s.border_styles[2].css(),
+            s.border_styles[3].css(),
+        ),
+        "border-color" => ferrum_css::shorthand::serialize_box_4(
+            &color(s.border_top_color),
+            &color(s.border_right_color),
+            &color(s.border_bottom_color),
+            &color(s.border_left_color),
+        ),
         "border-radius" => {
             let [a, b, c, d] = &s.border_radius_len;
             if a == b && b == c && c == d {
@@ -976,14 +1055,16 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "flex-flow" | "-webkit-flex-flow" => {
             format!("{} {}", keyword(s.flex_direction), keyword(s.flex_wrap))
         }
-        "column-gap" | "grid-column-gap" => px(s.column_gap),
-        "row-gap" | "grid-row-gap" => px(s.row_gap),
+        "column-gap" | "grid-column-gap" => {
+            if s.column_gap_normal { "normal".into() } else { px(s.column_gap) }
+        }
+        "row-gap" | "grid-row-gap" => {
+            if s.row_gap_normal { "normal".into() } else { px(s.row_gap) }
+        }
         "gap" | "grid-gap" => {
-            if (s.row_gap - s.column_gap).abs() < 1e-6 {
-                px(s.row_gap)
-            } else {
-                format!("{} {}", px(s.row_gap), px(s.column_gap))
-            }
+            let row = if s.row_gap_normal { "normal".to_owned() } else { px(s.row_gap) };
+            let column = if s.column_gap_normal { "normal".to_owned() } else { px(s.column_gap) };
+            if row == column { row } else { format!("{row} {column}") }
         }
         "grid-auto-columns" => format_grid_tracks(&s.grid_auto_columns, &[], "auto"),
         "grid-auto-rows" => format_grid_tracks(&s.grid_auto_rows, &[], "auto"),
