@@ -2896,6 +2896,7 @@ fn reopen_child_document(rt: &mut JsRuntime, doc_nid: NodeId) {
         }
     }
     rt.open_doc_buffers.insert(doc_nid, String::new());
+    rt.design_mode_docs.remove(&doc_nid);
     rt.doc.clear_children(doc_nid);
     if let Some(realm) = realm {
         crate::realms::update_child_csp_and_base_url(rt, realm);
@@ -6739,11 +6740,154 @@ pub(crate) fn has_dom_node_prop(rt: &JsRuntime, nid: NodeId, key: &str) -> bool 
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContentEditableState {
+    Inherit,
+    True,
+    PlaintextOnly,
+    False,
+}
+
+fn contenteditable_state(rt: &JsRuntime, nid: NodeId) -> ContentEditableState {
+    let Some(el) = rt
+        .doc
+        .as_element(nid)
+        .filter(|el| el.namespace == Namespace::Html)
+    else {
+        return ContentEditableState::Inherit;
+    };
+    match el.get_attr("contenteditable") {
+        None => ContentEditableState::Inherit,
+        Some(v) if v.is_empty() || v.eq_ignore_ascii_case("true") => ContentEditableState::True,
+        Some(v) if v.eq_ignore_ascii_case("plaintext-only") => {
+            ContentEditableState::PlaintextOnly
+        }
+        Some(v) if v.eq_ignore_ascii_case("false") => ContentEditableState::False,
+        Some(_) => ContentEditableState::Inherit,
+    }
+}
+
+/// `HTMLElement.isContentEditable`: design mode of the element's document
+/// makes every connected element editable; otherwise the nearest
+/// `contenteditable` attribute with a true/false state decides, including
+/// across detached parent chains.
+fn is_content_editable(rt: &JsRuntime, nid: NodeId) -> bool {
+    let mut root = Some(nid);
+    let mut doc = None;
+    while let Some(id) = root {
+        if matches!(rt.doc.nodes[id.0].kind, NodeKind::Document) {
+            doc = Some(id);
+            break;
+        }
+        root = rt.doc.nodes[id.0].parent;
+    }
+    if doc.is_some_and(|d| rt.design_mode_docs.get(&d).copied().unwrap_or(false)) {
+        return true;
+    }
+    let mut cur = Some(nid);
+    while let Some(id) = cur {
+        if rt.doc.as_element(id).is_some() {
+            match contenteditable_state(rt, id) {
+                ContentEditableState::True | ContentEditableState::PlaintextOnly => return true,
+                ContentEditableState::False => return false,
+                ContentEditableState::Inherit => {}
+            }
+        }
+        cur = rt.doc.nodes[id.0].parent;
+    }
+    false
+}
+
+/// SVG DOM legacy interfaces: `SVGSVGElement.prototype.createSVGRect()` and
+/// `SVGRect.prototype.{x,y,width,height}` (IDL float, mutable, defaults 0).
+pub(crate) fn install_svg_rect_interface(rt: &mut JsRuntime, svg_root: ObjId, svg_rect: ObjId) {
+    macro_rules! rect_accessor {
+        ($key:literal, $slot:literal, $get_name:literal, $set_name:literal) => {{
+            let get = rt.alloc_native_fn($get_name, |rt, this, _| {
+                let JsVal::Object(oid) = this else {
+                    return Err(rt.throw_str("TypeError: Illegal invocation"));
+                };
+                if rt.get_hidden(oid, "@@svg_rect").is_none() {
+                    return Err(rt.throw_str("TypeError: Illegal invocation"));
+                }
+                Ok(rt.get_hidden(oid, $slot).unwrap_or(JsVal::Number(0.0)))
+            });
+            let set = rt.alloc_native_fn($set_name, |rt, this, args| {
+                let JsVal::Object(oid) = this else {
+                    return Err(rt.throw_str("TypeError: Illegal invocation"));
+                };
+                if rt.get_hidden(oid, "@@svg_rect").is_none() {
+                    return Err(rt.throw_str("TypeError: Illegal invocation"));
+                }
+                let raw = args.first().cloned().unwrap_or(JsVal::Undefined);
+                let value = rt.number_checked(&raw)? as f32;
+                if !value.is_finite() {
+                    return Err(rt.throw_str(format!(
+                        "TypeError: Failed to set the '{}' property on 'SVGRect': The provided float value is non-finite.",
+                        $key
+                    )));
+                }
+                rt.set_hidden(oid, $slot, JsVal::Number(f64::from(value)));
+                Ok(JsVal::Undefined)
+            });
+            rt.heap[svg_rect.0].accessor($key, get, true, true);
+            rt.heap[svg_rect.0].accessor($key, set, false, true);
+        }};
+    }
+    rect_accessor!("x", "@@svg_rect_x", "get x", "set x");
+    rect_accessor!("y", "@@svg_rect_y", "get y", "set y");
+    rect_accessor!("width", "@@svg_rect_width", "get width", "set width");
+    rect_accessor!("height", "@@svg_rect_height", "get height", "set height");
+    rt.set_native_method(svg_root, "createSVGRect", |rt, this, _| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        };
+        let is_svg_root = rt.doc.as_element(nid).is_some_and(|el| {
+            el.local_name() == "svg"
+                && (el.namespace == Namespace::Svg
+                    || el.namespace_uri.as_deref() == Some("http://www.w3.org/2000/svg"))
+        });
+        if !is_svg_root {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        let proto = rt.dom_interfaces["SVGRect"];
+        let obj = rt.alloc_obj(Some(proto), ObjectKind::Ordinary);
+        rt.set_hidden(obj, "@@svg_rect", JsVal::Bool(true));
+        Ok(JsVal::Object(obj))
+    });
+}
+
 pub fn get_dom_node_prop(
     rt: &mut JsRuntime,
     nid: NodeId,
     key: &str,
 ) -> Option<Result<JsVal, JsVal>> {
+    if key == "contentEditable"
+        && rt
+            .doc
+            .as_element(nid)
+            .is_some_and(|el| el.namespace == Namespace::Html)
+    {
+        let value = match contenteditable_state(rt, nid) {
+            ContentEditableState::True => "true",
+            ContentEditableState::PlaintextOnly => "plaintext-only",
+            ContentEditableState::False => "false",
+            ContentEditableState::Inherit => "inherit",
+        };
+        return Some(Ok(JsVal::str(value)));
+    }
+    if key == "isContentEditable"
+        && rt
+            .doc
+            .as_element(nid)
+            .is_some_and(|el| el.namespace == Namespace::Html)
+    {
+        return Some(Ok(JsVal::Bool(is_content_editable(rt, nid))));
+    }
+    if key == "designMode" && matches!(rt.doc.nodes[nid.0].kind, NodeKind::Document) {
+        let on = rt.design_mode_docs.get(&nid).copied().unwrap_or(false);
+        return Some(Ok(JsVal::str(if on { "on" } else { "off" })));
+    }
     if key == "nodeType" {
         let kind = match &rt.doc.nodes[nid.0].kind {
             NodeKind::Element(_) => 1.,
@@ -7559,6 +7703,38 @@ pub fn set_dom_node_prop(
 ) -> Result<bool, JsVal> {
     if let Some(result) = crate::frames::live::write(rt, nid, key, &val) {
         return result;
+    }
+    if key == "designMode" && matches!(rt.doc.nodes[nid.0].kind, NodeKind::Document) {
+        let raw = rt.val_to_string(&val);
+        if raw.eq_ignore_ascii_case("on") {
+            rt.design_mode_docs.insert(nid, true);
+        } else {
+            rt.design_mode_docs.remove(&nid);
+        }
+        return Ok(true);
+    }
+    if key == "contentEditable"
+        && rt
+            .doc
+            .as_element(nid)
+            .is_some_and(|el| el.namespace == Namespace::Html)
+    {
+        let raw = rt.val_to_string(&val);
+        if raw.eq_ignore_ascii_case("inherit") {
+            rt.doc.remove_attribute(nid, "contenteditable");
+        } else if raw.eq_ignore_ascii_case("true") {
+            rt.doc.set_attribute(nid, "contenteditable", "true");
+        } else if raw.eq_ignore_ascii_case("false") {
+            rt.doc.set_attribute(nid, "contenteditable", "false");
+        } else if raw.eq_ignore_ascii_case("plaintext-only") {
+            rt.doc.set_attribute(nid, "contenteditable", "plaintext-only");
+        } else {
+            return Err(rt.throw_str(format!(
+                "SyntaxError: Failed to set the 'contentEditable' property on 'HTMLElement': The value provided ('{raw}') is not one of 'true', 'false', 'plaintext-only', or 'inherit'."
+            )));
+        }
+        rt.dom_mutated = true;
+        return Ok(true);
     }
     if key == "classList" {
         crate::element_maps::set_value(rt,nid,&val);
@@ -9948,6 +10124,252 @@ mod script_idl_tests {
                 ("/ordered-3.js".to_owned(), true),
                 ("/explicit-async.js".to_owned(), false),
             ]
+        );
+    }
+
+    #[test]
+    fn visual_editor_support_check_passes_feature_detection() {
+        let mut rt = runtime("<!doctype html><html><head></head><body></body></html>");
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+                window.VisualEditorSupportCheck=function(){return(
+                  (function(){try{new Function('(a = 0) => a');return true;}catch(e){return false;}})()
+                  && /./g.flags==='g'
+                  && !!('contentEditable' in document.createElement('div'))
+                  && !!document.createElementNS
+                  && (function(){let doc;try{doc=new DOMParser().parseFromString('<body></body>','text/html');}catch(e){}
+                      return doc instanceof HTMLDocument;}())
+                  && !!(('classList' in document.createElement('_'))||('classList' in document.createElementNS('http://www.w3.org/2000/svg ','g')))
+                  && !!('createSVGRect' in document.createElementNS('http://www.w3.org/2000/svg','svg')));
+                };
+                [
+                    VisualEditorSupportCheck(),
+                    'contentEditable' in HTMLElement.prototype,
+                    'contentEditable' in Element.prototype,
+                    'isContentEditable' in HTMLElement.prototype,
+                    'designMode' in Document.prototype,
+                    'createSVGRect' in SVGSVGElement.prototype,
+                    'createSVGRect' in document.createElement('div'),
+                ].join(',');
+                "#,
+            ),
+            "true,true,false,true,true,true,false"
+        );
+    }
+
+    #[test]
+    fn content_editable_and_is_content_editable_match_chrome_semantics() {
+        let mut rt = runtime(
+            "<!doctype html><html><head></head><body><div id='host'></div></body></html>",
+        );
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+                const out = [];
+                const descriptors = (proto, key) => {
+                    const d = Object.getOwnPropertyDescriptor(proto, key);
+                    return [typeof d.get, typeof d.set, d.enumerable, d.configurable].join(':');
+                };
+                out.push(descriptors(HTMLElement.prototype, 'contentEditable'));
+                out.push(descriptors(HTMLElement.prototype, 'isContentEditable'));
+                const cases = [undefined, '', 'true', 'TRUE', 'false', 'plaintext-only', 'inherit', 'bogus', ' true '];
+                for (const value of cases) {
+                    const div = document.createElement('div');
+                    if (value !== undefined) div.setAttribute('contenteditable', value);
+                    out.push([String(value), div.contentEditable, div.isContentEditable].join('|'));
+                }
+                const setter = document.createElement('div');
+                setter.contentEditable = 'TRUE';
+                out.push([setter.getAttribute('contenteditable'), setter.contentEditable, setter.isContentEditable].join('|'));
+                setter.contentEditable = 'Plaintext-Only';
+                out.push([setter.getAttribute('contenteditable'), setter.contentEditable].join('|'));
+                setter.contentEditable = 'inherit';
+                out.push([setter.hasAttribute('contenteditable'), setter.contentEditable, setter.isContentEditable].join('|'));
+                setter.contentEditable = 'false';
+                const before = setter.getAttribute('contenteditable');
+                let err = '';
+                try { setter.contentEditable = 'bogus'; } catch (e) { err = e.name; }
+                out.push([err, setter.getAttribute('contenteditable') === before, setter.contentEditable].join('|'));
+                let errEmpty = '';
+                try { setter.contentEditable = ''; } catch (e) { errEmpty = e.name; }
+                out.push([errEmpty, setter.getAttribute('contenteditable') === 'false'].join('|'));
+
+                // Ancestor inheritance, explicit false, and re-enabled descendants.
+                const root = document.createElement('div');
+                root.contentEditable = 'true';
+                const mid = document.createElement('div');
+                mid.contentEditable = 'inherit';
+                const off = document.createElement('div');
+                off.contentEditable = 'false';
+                const inner = document.createElement('span');
+                inner.contentEditable = 'true';
+                const leaf = document.createElement('span');
+                mid.appendChild(off); off.appendChild(inner); inner.appendChild(leaf);
+                root.appendChild(mid);
+                document.getElementById('host').appendChild(root);
+                out.push([root, mid, off, inner, leaf].map(e => e.isContentEditable).join(','));
+                // contenteditable="" enables editing; invalid values inherit.
+                const empty = document.createElement('div');
+                empty.setAttribute('contenteditable', '');
+                const badRoot = document.createElement('div');
+                badRoot.setAttribute('contenteditable', 'bogus');
+                const badChild = document.createElement('span');
+                badRoot.appendChild(badChild);
+                root.appendChild(empty);
+                document.getElementById('host').appendChild(badRoot);
+                out.push([empty.isContentEditable, badRoot.isContentEditable, badChild.isContentEditable].join(','));
+
+                // Detached chains still inherit explicit contenteditable, but
+                // inherit without an editable ancestor is false.
+                const detached = document.createElement('div');
+                detached.contentEditable = 'true';
+                const detachedChild = document.createElement('span');
+                detached.appendChild(detachedChild);
+                const plainDetached = document.createElement('div');
+                out.push([detached.isContentEditable, detachedChild.isContentEditable, plainDetached.isContentEditable].join(','));
+
+                // Attribute reflection round-trips through serialization.
+                const reflected = document.createElement('div');
+                reflected.contentEditable = 'true';
+                const html = reflected.outerHTML;
+                reflected.contentEditable = 'false';
+                out.push([html, reflected.outerHTML].join('|'));
+                out.join('\n');
+                "#,
+            ),
+            [
+                "function:function:true:true",
+                "function:undefined:true:true",
+                "undefined|inherit|false",
+                "|true|true",
+                "true|true|true",
+                "TRUE|true|true",
+                "false|false|false",
+                "plaintext-only|plaintext-only|true",
+                "inherit|inherit|false",
+                "bogus|inherit|false",
+                " true |inherit|false",
+                "true|true|true",
+                "plaintext-only|plaintext-only",
+                "false|inherit|false",
+                "SyntaxError|true|false",
+                "SyntaxError|true",
+                "true,true,false,true,true",
+                "true,false,false",
+                "true,true,false",
+                "<div contenteditable=\"true\"></div>|<div contenteditable=\"false\"></div>",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn document_design_mode_controls_is_content_editable_and_resets() {
+        let mut rt = runtime(
+            "<!doctype html><html><head></head><body><div id='d'></div></body></html>",
+        );
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+                const out = [];
+                const d = document.getElementById('d');
+                out.push(document.designMode);
+                out.push(d.isContentEditable);
+                const detached = document.createElement('div');
+                const explicitDetached = document.createElement('div');
+                explicitDetached.contentEditable = 'true';
+                document.designMode = 'ON';
+                out.push(document.designMode, document.documentElement.isContentEditable,
+                         d.isContentEditable, document.body.isContentEditable,
+                         detached.isContentEditable, explicitDetached.isContentEditable);
+                d.contentEditable = 'false';
+                out.push(d.isContentEditable);
+                document.designMode = 'off';
+                out.push(document.designMode, d.isContentEditable, document.documentElement.isContentEditable);
+                document.designMode = 'bogus';
+                out.push(document.designMode);
+                document.designMode = true;
+                out.push(document.designMode);
+
+                // Separate documents keep independent state.
+                const other = document.implementation.createHTMLDocument('x');
+                const otherDiv = other.createElement('div');
+                out.push(other.designMode, other.body.isContentEditable, otherDiv.isContentEditable);
+                other.designMode = 'on';
+                out.push(other.designMode, other.body.isContentEditable, otherDiv.isContentEditable, document.designMode);
+                other.designMode = 'off';
+                out.push(other.body.isContentEditable);
+                out.join('|');
+                "#,
+            ),
+            "off|false|on|true|true|true|false|true|true|off|false|false|off|off|off|false|false|on|true|false|off|false"
+        );
+    }
+
+    #[test]
+    fn svg_create_svg_rect_returns_mutable_svg_rect() {
+        let mut rt = runtime("<!doctype html><html><head></head><body></body></html>");
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+                const out = [];
+                const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+                const htmlDiv = document.createElement('div');
+                out.push([svg instanceof SVGSVGElement, svg instanceof SVGElement, g instanceof SVGElement,
+                          g instanceof SVGSVGElement, 'createSVGRect' in svg, typeof svg.createSVGRect,
+                          'createSVGRect' in g, 'createSVGRect' in htmlDiv].join(','));
+                const r = svg.createSVGRect();
+                out.push([r instanceof SVGRect, Object.prototype.toString.call(r),
+                          Object.getPrototypeOf(r) === SVGRect.prototype, r.constructor === SVGRect,
+                          [r.x, r.y, r.width, r.height].join(','), Object.keys(r).length, JSON.stringify(r)].join('|'));
+                r.x = 10; r.y = 20; r.width = 30; r.height = 40;
+                out.push([r.x, r.y, r.width, r.height].join(','));
+                const fresh = svg.createSVGRect();
+                out.push([fresh.x, fresh.y, fresh.width, fresh.height].join(','));
+                r.x = 0.1;
+                out.push(String(r.x));
+                r.y = ' 3 ';
+                r.width = { valueOf() { return 7; } };
+                out.push([r.y, r.width].join(','));
+                const errors = [];
+                for (const key of ['x', 'y', 'width', 'height']) {
+                    for (const bad of [NaN, Infinity, 'abc', undefined, Symbol('s')]) {
+                        try { r[key] = bad; errors.push('ok'); } catch (e) { errors.push(e.name); }
+                    }
+                }
+                out.push(errors.join(','));
+                let protoErr = '';
+                try { new SVGRect(); } catch (e) { protoErr = e.name; }
+                let callErr = '';
+                try { svg.createSVGRect.call(g); } catch (e) { callErr = e.name; }
+                let getterErr = '';
+                try { Object.getOwnPropertyDescriptor(SVGRect.prototype, 'x').get.call({}); } catch (e) { getterErr = e.name; }
+                out.push([protoErr, callErr, getterErr].join(','));
+                const desc = Object.getOwnPropertyDescriptor(SVGRect.prototype, 'x');
+                out.push([typeof desc.get, typeof desc.set, desc.enumerable, desc.configurable].join(':'));
+                out.push(desc.get ? ['x', 'y', 'width', 'height'].map(k => Object.getOwnPropertyDescriptor(SVGRect.prototype, k).enumerable).join(',') : '');
+                out.join('\n');
+                "#,
+            ),
+            [
+                "true,true,true,false,true,function,false,false",
+                "true|[object SVGRect]|true|true|0,0,0,0|0|{}",
+                "10,20,30,40",
+                "0,0,0,0",
+                "0.10000000149011612",
+                "3,7",
+                "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError",
+                "TypeError,TypeError,TypeError",
+                "function:function:true:true",
+                "true,true,true,true",
+            ]
+            .join("\n")
         );
     }
 
