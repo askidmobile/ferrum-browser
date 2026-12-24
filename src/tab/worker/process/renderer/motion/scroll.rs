@@ -287,6 +287,7 @@ mod tests {
 
     fn scene(dy: f32, extra: &str) -> (Tab, FontSystem, Frame, Rect) {
         let mut storage = BrowserStorage::in_memory();
+        storage.settings.reduced_motion = crate::storage::ReducedMotionPreference::Off;
         let url = Url::parse("about:blank").unwrap();
         let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 400., 240.);
         let rows = "<div>one</div><div>two</div><div>three</div>".repeat(40);
