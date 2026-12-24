@@ -196,8 +196,10 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         } =>
         {
             if from.motion.is_some() || st.motion.is_some() {
-                st.motion
-                    .get_or_insert_with(Default::default)
+                let declarations = st.motion.get_or_insert_with(|| {
+                    std::sync::Arc::new(crate::motion::Declarations::default())
+                });
+                std::sync::Arc::make_mut(declarations)
                     .reset_property(prop, from.motion.as_deref());
             }
         }

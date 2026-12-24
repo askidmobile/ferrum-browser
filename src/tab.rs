@@ -7578,13 +7578,7 @@ impl Tab {
                 need_full = true;
                 break;
             }
-            if old_st.motion.is_some()
-                || new_st.motion.is_some()
-                || old_st.before_block.as_deref().is_some_and(|p| p.motion.is_some())
-                || new_st.before_block.as_deref().is_some_and(|p| p.motion.is_some())
-                || old_st.after_block.as_deref().is_some_and(|p| p.motion.is_some())
-                || new_st.after_block.as_deref().is_some_and(|p| p.motion.is_some())
-            {
+            if old_st.has_active_motion() || new_st.has_active_motion() {
                 needs_motion_sync = true;
             }
         }

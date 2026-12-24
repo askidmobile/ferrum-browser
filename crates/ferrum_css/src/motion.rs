@@ -10,6 +10,7 @@ use crate::values::{
     parse_color, parse_length, parse_single_shadow, split_top_level_commas, split_top_level_spaces,
 };
 use crate::{BgPos, BoxShadow, ComputedStyle, CssColor, IntrinsicSize, LengthVal, UnitContext};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Easing {
@@ -1030,12 +1031,21 @@ pub struct Spec {
     pub allow_discrete: bool,
 }
 fn time(s: &str) -> Option<f64> {
-    let seconds = if let Some(v) = s.strip_suffix("ms") {
-        v.parse::<f64>().ok()?
+    let bytes = s.as_bytes();
+    let (body, scale) = if bytes.len() >= 2
+        && bytes[bytes.len() - 2].eq_ignore_ascii_case(&b'm')
+        && bytes[bytes.len() - 1].eq_ignore_ascii_case(&b's')
+    {
+        (&s[..bytes.len() - 2], 1.0)
+    } else if let Some(&last) = bytes.last()
+        && last.eq_ignore_ascii_case(&b's')
+    {
+        (&s[..bytes.len() - 1], 1000.0)
     } else {
-        s.strip_suffix('s')?.parse::<f64>().ok()? * 1000.
+        return None;
     };
-    seconds.is_finite().then_some(seconds)
+    let ms = body.parse::<f64>().ok()? * scale;
+    ms.is_finite().then_some(ms)
 }
 fn format_seconds(ms: f64) -> String {
     let sec = (ms / 1000.0 * 1_000_000.0).round() / 1_000_000.0;
@@ -1119,106 +1129,460 @@ fn shorthand(item: &str, transition: bool) -> Spec {
     }
 }
 
-/// Retain only the winning shorthand and following longhands. Lists of
-/// duration, delay and easing repeat to match the list of names.
-#[derive(Default, Clone, Debug, PartialEq)]
-pub struct Declarations {
-    animations: List,
-    transitions: List,
+const FIELD_COUNT: usize = 10;
+const MAX_INTERNED: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Field {
+    Behavior,
+    Delay,
+    Direction,
+    Duration,
+    FillMode,
+    IterationCount,
+    Name,
+    PlayState,
+    Property,
+    TimingFunction,
 }
-#[derive(Default, Clone, Debug, PartialEq)]
-struct List {
-    base: Vec<Spec>,
-    fields: std::collections::BTreeMap<String, Vec<String>>,
+impl Field {
+    const ALL: [Field; FIELD_COUNT] = [
+        Field::Behavior,
+        Field::Delay,
+        Field::Direction,
+        Field::Duration,
+        Field::FillMode,
+        Field::IterationCount,
+        Field::Name,
+        Field::PlayState,
+        Field::Property,
+        Field::TimingFunction,
+    ];
+    fn from_suffix(field: &str) -> Option<Self> {
+        Some(match field {
+            "-behavior" => Self::Behavior,
+            "-delay" => Self::Delay,
+            "-direction" => Self::Direction,
+            "-duration" => Self::Duration,
+            "-fill-mode" => Self::FillMode,
+            "-iteration-count" => Self::IterationCount,
+            "-name" => Self::Name,
+            "-play-state" => Self::PlayState,
+            "-property" => Self::Property,
+            "-timing-function" => Self::TimingFunction,
+            _ => return None,
+        })
+    }
 }
-impl List {
-    fn set(&mut self, field: &str, value: &str, transition: bool) {
-        let items = split_top_level_commas(value).into_iter().take(64);
-        if field.is_empty() {
-            self.base = items.map(|v| shorthand(v.trim(), transition)).collect();
-            self.fields.clear();
-        } else {
-            self.fields
-                .insert(field.into(), items.map(|s| s.trim().to_owned()).collect());
+
+#[derive(Debug)]
+struct FieldValue {
+    items: Vec<String>,
+}
+impl FieldValue {
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+    fn item(&self, index: usize) -> &str {
+        &self.items[index % self.items.len()]
+    }
+}
+impl PartialEq for FieldValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items
+    }
+}
+
+fn split_items(value: &str) -> Vec<String> {
+    split_top_level_commas(value)
+        .into_iter()
+        .take(64)
+        .map(|s| s.trim().to_owned())
+        .collect()
+}
+
+struct FieldCache {
+    fields: [std::collections::HashMap<String, Arc<FieldValue>>; FIELD_COUNT],
+    bases: [std::collections::HashMap<String, Arc<[Spec]>>; 2],
+    declarations: std::collections::HashMap<u64, Vec<Arc<Declarations>>>,
+    entries: usize,
+}
+impl FieldCache {
+    fn new() -> Self {
+        Self {
+            fields: std::array::from_fn(|_| std::collections::HashMap::new()),
+            bases: std::array::from_fn(|_| std::collections::HashMap::new()),
+            declarations: std::collections::HashMap::new(),
+            entries: 0,
         }
     }
-    fn items(&self, transition: bool) -> Vec<Spec> {
-        if self.fields.is_empty() {
-            return self.base.clone();
+    fn clear(&mut self) {
+        for map in &mut self.fields {
+            map.clear();
         }
-        let count = self
-            .fields
-            .get(if transition { "-property" } else { "-name" })
-            .map_or(self.base.len().max(1), Vec::len);
+        for map in &mut self.bases {
+            map.clear();
+        }
+        self.declarations.clear();
+        self.entries = 0;
+    }
+}
+static FIELD_CACHE: std::sync::OnceLock<std::sync::Mutex<FieldCache>> =
+    std::sync::OnceLock::new();
+
+fn with_field_cache<T>(f: impl FnOnce(&mut FieldCache) -> T) -> T {
+    let mutex = FIELD_CACHE.get_or_init(|| std::sync::Mutex::new(FieldCache::new()));
+    let mut cache = mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut cache)
+}
+
+fn intern_field(field: Field, value: &str) -> Arc<FieldValue> {
+    with_field_cache(|cache| {
+        if let Some(found) = cache.fields[field as usize].get(value) {
+            return Arc::clone(found);
+        }
+        if cache.entries >= MAX_INTERNED {
+            cache.clear();
+        }
+        let value_arc = Arc::new(FieldValue {
+            items: split_items(value),
+        });
+        cache.fields[field as usize].insert(value.to_owned(), Arc::clone(&value_arc));
+        cache.entries += 1;
+        value_arc
+    })
+}
+
+fn intern_base(value: &str, transition: bool) -> Option<Arc<[Spec]>> {
+    let slot = usize::from(transition);
+    with_field_cache(|cache| {
+        if let Some(found) = cache.bases[slot].get(value) {
+            return (!found.is_empty()).then(|| Arc::clone(found));
+        }
+        if cache.entries >= MAX_INTERNED {
+            cache.clear();
+        }
+        let specs: Vec<Spec> = split_top_level_commas(value)
+            .into_iter()
+            .take(64)
+            .map(|v| shorthand(v.trim(), transition))
+            .collect();
+        let base: Arc<[Spec]> = Arc::from(specs);
+        cache.bases[slot].insert(value.to_owned(), Arc::clone(&base));
+        cache.entries += 1;
+        (!base.is_empty()).then_some(base)
+    })
+}
+
+fn empty_specs() -> Arc<[Spec]> {
+    static EMPTY: std::sync::OnceLock<Arc<[Spec]>> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from(Vec::<Spec>::new())))
+}
+
+fn arc_value_eq<T: PartialEq>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
+        _ => false,
+    }
+}
+
+fn arc_slice_eq<T: PartialEq>(a: &Option<Arc<[T]>>, b: &Option<Arc<[T]>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
+        _ => false,
+    }
+}
+
+/// Retain only the winning shorthand and following longhands. Fields are
+/// interned in a process-wide cache so a universal rule (e.g. reduced-motion
+/// overrides on every element) shares its parsed values across lanes instead
+/// of allocating per node.
+struct List {
+    base: Option<Arc<[Spec]>>,
+    fields: [Option<Arc<FieldValue>>; FIELD_COUNT],
+    extras: Option<Box<std::collections::BTreeMap<String, Arc<FieldValue>>>>,
+    resolved: std::sync::OnceLock<Arc<[Spec]>>,
+}
+impl Default for List {
+    fn default() -> Self {
+        Self {
+            base: None,
+            fields: std::array::from_fn(|_| None),
+            extras: None,
+            resolved: std::sync::OnceLock::new(),
+        }
+    }
+}
+impl Clone for List {
+    fn clone(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            fields: std::array::from_fn(|i| self.fields[i].clone()),
+            extras: self.extras.clone(),
+            resolved: std::sync::OnceLock::new(),
+        }
+    }
+}
+impl std::fmt::Debug for List {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("List")
+            .field("base", &self.base)
+            .field("fields", &self.fields)
+            .field("extras", &self.extras)
+            .finish()
+    }
+}
+impl PartialEq for List {
+    fn eq(&self, other: &Self) -> bool {
+        if !arc_slice_eq(&self.base, &other.base) {
+            return false;
+        }
+        for i in 0..FIELD_COUNT {
+            if !arc_value_eq(&self.fields[i], &other.fields[i]) {
+                return false;
+            }
+        }
+        match (&self.extras, &other.extras) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.len() == b.len()
+                    && a.iter().all(|(key, av)| {
+                        b.get(key)
+                            .is_some_and(|bv| Arc::ptr_eq(av, bv) || av.as_ref() == bv.as_ref())
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+impl List {
+    fn touch(&mut self) {
+        self.resolved = std::sync::OnceLock::new();
+    }
+    fn field(&self, field: Field) -> Option<&Arc<FieldValue>> {
+        self.fields[field as usize].as_ref()
+    }
+    fn field_by_str(&self, field: &str) -> Option<&Arc<FieldValue>> {
+        match Field::from_suffix(field) {
+            Some(field) => self.fields[field as usize].as_ref(),
+            None => self.extras.as_deref().and_then(|map| map.get(field)),
+        }
+    }
+    fn set_raw_field(&mut self, field: &str, value: Arc<FieldValue>) {
+        match Field::from_suffix(field) {
+            Some(field) => self.fields[field as usize] = Some(value),
+            None => {
+                self.extras
+                    .get_or_insert_with(|| Box::new(std::collections::BTreeMap::new()))
+                    .insert(field.to_owned(), value);
+            }
+        }
+        self.touch();
+    }
+    fn remove_field(&mut self, field: &str) {
+        match Field::from_suffix(field) {
+            Some(field) => self.fields[field as usize] = None,
+            None => {
+                if let Some(map) = self.extras.as_deref_mut() {
+                    map.remove(field);
+                    if map.is_empty() {
+                        self.extras = None;
+                    }
+                }
+            }
+        }
+        self.touch();
+    }
+    fn set(&mut self, field: &str, value: &str, transition: bool) {
+        if field.is_empty() {
+            self.base = intern_base(value, transition);
+            self.fields = std::array::from_fn(|_| None);
+            self.extras = None;
+        } else if let Some(field) = Field::from_suffix(field) {
+            self.fields[field as usize] = Some(intern_field(field, value));
+        } else {
+            let raw = Arc::new(FieldValue {
+                items: split_items(value),
+            });
+            self.extras
+                .get_or_insert_with(|| Box::new(std::collections::BTreeMap::new()))
+                .insert(field.to_owned(), raw);
+        }
+        self.touch();
+    }
+    fn base_len(&self) -> usize {
+        self.base.as_deref().map_or(0, <[Spec]>::len)
+    }
+    fn item_count(&self, transition: bool) -> usize {
+        let key = if transition {
+            Field::Property
+        } else {
+            Field::Name
+        };
+        match self.field(key) {
+            Some(items) => items.len(),
+            None => self.base_len().max(1),
+        }
+    }
+    fn base_spec(&self, index: usize) -> Option<&Spec> {
+        let base = self.base.as_deref()?;
+        (!base.is_empty()).then(|| &base[index % base.len()])
+    }
+    /// True if any resolved animation entry has a non-`none` name. This scans
+    /// raw interned fields without building `Vec<Spec>` or allocating strings.
+    fn has_active_animation(&self) -> bool {
+        let count = self.item_count(false);
+        for i in 0..count {
+            let mut name: &str = self.base_spec(i).map_or("none", |spec| spec.name.as_str());
+            for field in [Field::Name, Field::Property] {
+                if let Some(items) = self.field(field)
+                    && !items.is_empty()
+                {
+                    name = items.item(i).trim_matches(['\'', '"']);
+                }
+            }
+            if name != "none" {
+                return true;
+            }
+        }
+        false
+    }
+    /// True if any transition entry can start a transition: its resolved
+    /// property is not `none` and duration + delay is positive.
+    fn has_active_transition(&self) -> bool {
+        let count = self.item_count(true);
+        for i in 0..count {
+            let base = self.base_spec(i);
+            let mut name: &str = base.map_or("all", |spec| spec.name.as_str());
+            let mut duration = base.map_or(0.0, |spec| spec.timing.duration);
+            let mut delay = base.map_or(0.0, |spec| spec.timing.delay);
+            if let Some(items) = self.field(Field::Delay)
+                && !items.is_empty()
+            {
+                delay = time(items.item(i)).unwrap_or(0.);
+            }
+            if let Some(items) = self.field(Field::Duration)
+                && !items.is_empty()
+            {
+                duration = time(items.item(i)).unwrap_or(0.).max(0.);
+            }
+            for field in [Field::Name, Field::Property] {
+                if let Some(items) = self.field(field)
+                    && !items.is_empty()
+                {
+                    name = items.item(i).trim_matches(['\'', '"']);
+                }
+            }
+            let mut normalized = name;
+            if normalized.len() >= 8
+                && normalized.as_bytes()[..8].eq_ignore_ascii_case(b"-webkit-")
+            {
+                normalized = &normalized[8..];
+            }
+            if !normalized.eq_ignore_ascii_case("none") && duration + delay > 0.0 {
+                return true;
+            }
+        }
+        false
+    }
+    fn build_items(&self, transition: bool) -> Vec<Spec> {
+        let count = self.item_count(transition);
         let mut out = Vec::new();
         for i in 0..count {
-            let mut spec = if self.base.is_empty() {
-                shorthand("", transition)
-            } else {
-                self.base[i % self.base.len()].clone()
-            };
-            for (key, items) in &self.fields {
+            let mut spec = self
+                .base_spec(i)
+                .cloned()
+                .unwrap_or_else(|| shorthand("", transition));
+            for field in Field::ALL {
+                let Some(items) = self.field(field) else {
+                    continue;
+                };
                 if items.is_empty() {
                     continue;
                 }
-                let value = &items[i % items.len()];
-                let t = &mut spec.timing;
-                match key.as_str() {
-                    "-property" | "-name" => {
+                let value = items.item(i);
+                match field {
+                    Field::Name | Field::Property => {
                         spec.name = value.trim_matches(['\'', '"']).to_string()
                     }
-                    "-duration" => t.duration = time(&value.to_ascii_lowercase()).unwrap_or(0.).max(0.),
-                    "-delay" => t.delay = time(&value.to_ascii_lowercase()).unwrap_or(0.),
-                    "-iteration-count" => {
-                        t.iterations = if value.eq_ignore_ascii_case("infinite") {
+                    Field::Duration => {
+                        spec.timing.duration = time(value).unwrap_or(0.).max(0.)
+                    }
+                    Field::Delay => spec.timing.delay = time(value).unwrap_or(0.),
+                    Field::IterationCount => {
+                        spec.timing.iterations = if value.eq_ignore_ascii_case("infinite") {
                             f64::INFINITY
                         } else {
                             value.parse::<f64>().unwrap_or(1.).max(0.)
                         }
                     }
-                    "-play-state" => spec.paused = value.eq_ignore_ascii_case("paused"),
-                    "-behavior" => {
-                        let low = value.to_ascii_lowercase();
-                        if low == "allow-discrete" {
+                    Field::PlayState => spec.paused = value.eq_ignore_ascii_case("paused"),
+                    Field::Behavior => {
+                        if value.eq_ignore_ascii_case("allow-discrete") {
                             spec.allow_discrete = true;
-                        } else if low == "normal" {
+                        } else if value.eq_ignore_ascii_case("normal") {
                             spec.allow_discrete = false;
                         }
                     }
-                    "-fill-mode" => {
-                        let low = value.to_ascii_lowercase();
-                        if matches!(low.as_str(), "none" | "forwards" | "backwards" | "both") {
-                            t.fill = low;
+                    Field::FillMode => {
+                        if value.eq_ignore_ascii_case("none") {
+                            spec.timing.fill = "none".into();
+                        } else if value.eq_ignore_ascii_case("forwards") {
+                            spec.timing.fill = "forwards".into();
+                        } else if value.eq_ignore_ascii_case("backwards") {
+                            spec.timing.fill = "backwards".into();
+                        } else if value.eq_ignore_ascii_case("both") {
+                            spec.timing.fill = "both".into();
                         }
                     }
-                    "-direction" => {
-                        let low = value.to_ascii_lowercase();
-                        if matches!(
-                            low.as_str(),
-                            "normal" | "reverse" | "alternate" | "alternate-reverse"
-                        ) {
-                            t.direction = low;
+                    Field::Direction => {
+                        if value.eq_ignore_ascii_case("normal") {
+                            spec.timing.direction = "normal".into();
+                        } else if value.eq_ignore_ascii_case("reverse") {
+                            spec.timing.direction = "reverse".into();
+                        } else if value.eq_ignore_ascii_case("alternate") {
+                            spec.timing.direction = "alternate".into();
+                        } else if value.eq_ignore_ascii_case("alternate-reverse") {
+                            spec.timing.direction = "alternate-reverse".into();
                         }
                     }
-                    "-timing-function" if Easing::parse(value).is_some() => {
-                        t.easing = value.to_ascii_lowercase();
+                    Field::TimingFunction => {
+                        if Easing::parse(value).is_some() {
+                            spec.timing.easing = value.to_ascii_lowercase();
+                        }
                     }
-                    _ => {}
                 }
             }
             out.push(spec);
         }
         out
     }
+    fn items(&self, transition: bool) -> Arc<[Spec]> {
+        let has_fields = self.fields.iter().any(Option::is_some)
+            || self.extras.as_ref().is_some_and(|map| !map.is_empty());
+        if !has_fields {
+            return self.base.clone().unwrap_or_else(empty_specs);
+        }
+        Arc::clone(
+            self.resolved
+                .get_or_init(|| Arc::from(self.build_items(transition))),
+        )
+    }
     fn resolved_field_values(&self, field: &str) -> Option<Vec<String>> {
-        if let Some(raw_items) = self.fields.get(field)
+        if let Some(raw_items) = self.field_by_str(field)
             && !raw_items.is_empty()
         {
-            return Some(raw_items.clone());
+            return Some(raw_items.items.clone());
         }
-        if !self.base.is_empty() {
-            let values: Vec<String> = self
-                .base
+        if let Some(base) = self.base.as_deref().filter(|base| !base.is_empty()) {
+            let values: Vec<String> = base
                 .iter()
                 .map(|spec| match field {
                     "-name" => spec.name.clone(),
@@ -1239,10 +1603,11 @@ impl List {
         None
     }
     fn serialize_field(&self, field: &str, transition: bool) -> Option<String> {
-        if let Some(raw_items) = self.fields.get(field)
+        if let Some(raw_items) = self.field_by_str(field)
             && !raw_items.is_empty()
         {
             let formatted: Vec<String> = raw_items
+                .items
                 .iter()
                 .map(|v| match field {
                     "-name" => {
@@ -1253,10 +1618,8 @@ impl List {
                         let s = v.trim().trim_matches(['\'', '"']).to_ascii_lowercase();
                         if s.is_empty() { "all".into() } else { s }
                     }
-                    "-duration" => {
-                        format_seconds(time(&v.to_ascii_lowercase()).unwrap_or(0.).max(0.))
-                    }
-                    "-delay" => format_seconds(time(&v.to_ascii_lowercase()).unwrap_or(0.)),
+                    "-duration" => format_seconds(time(v).unwrap_or(0.).max(0.)),
+                    "-delay" => format_seconds(time(v).unwrap_or(0.)),
                     "-timing-function" => {
                         if Easing::parse(v).is_some() {
                             v.trim().to_ascii_lowercase()
@@ -1309,9 +1672,8 @@ impl List {
                 .collect();
             return Some(formatted.join(", "));
         }
-        if !self.base.is_empty() {
-            let formatted: Vec<String> = self
-                .base
+        if let Some(base) = self.base.as_deref().filter(|base| !base.is_empty()) {
+            let formatted: Vec<String> = base
                 .iter()
                 .map(|spec| match field {
                     "-name" => spec.name.clone(),
@@ -1370,7 +1732,42 @@ impl List {
             .join(", ")
     }
 }
+
+/// Retain only the winning shorthand and following longhands. Lists of
+/// duration, delay and easing repeat to match the list of names.
+#[derive(Clone, Debug, Default)]
+pub struct Declarations {
+    animations: List,
+    transitions: List,
+}
+impl PartialEq for Declarations {
+    fn eq(&self, other: &Self) -> bool {
+        self.animations == other.animations && self.transitions == other.transitions
+    }
+}
 impl Declarations {
+    fn content_hash(&self) -> u64 {
+        fn mix(hash: &mut u64, word: u64) {
+            *hash ^= word;
+            *hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let mut hash = 0xcbf29ce484222325u64;
+        for list in [&self.animations, &self.transitions] {
+            match &list.base {
+                Some(base) => mix(&mut hash, Arc::as_ptr(base) as *const u8 as usize as u64),
+                None => mix(&mut hash, 0),
+            }
+            for slot in &list.fields {
+                match slot {
+                    Some(value) => {
+                        mix(&mut hash, Arc::as_ptr(value) as *const u8 as usize as u64)
+                    }
+                    None => mix(&mut hash, 0),
+                }
+            }
+        }
+        hash
+    }
     pub(crate) fn set(&mut self, key: &str, value: &str) {
         let key = key.strip_prefix("-webkit-").unwrap_or(key);
         if let Some(field) = key.strip_prefix("animation") {
@@ -1386,14 +1783,13 @@ impl Declarations {
                 if let Some(s) = src {
                     *dst = s.clone();
                 } else {
-                    dst.base.clear();
-                    dst.fields.clear();
+                    *dst = List::default();
                 }
             } else if let Some(vals) = src.and_then(|s| s.resolved_field_values(field)) {
-                dst.fields.insert(field.into(), vals);
+                dst.set_raw_field(field, Arc::new(FieldValue { items: vals }));
             } else {
-                dst.fields.remove(field);
-                if !dst.base.is_empty() {
+                dst.remove_field(field);
+                if dst.base_len() > 0 {
                     let default_val = match field {
                         "-name" => "none",
                         "-property" => "all",
@@ -1407,7 +1803,10 @@ impl Declarations {
                         _ => "",
                     };
                     if !default_val.is_empty() {
-                        dst.fields.insert(field.into(), vec![default_val.into()]);
+                        let value = Arc::new(FieldValue {
+                            items: vec![default_val.into()],
+                        });
+                        dst.set_raw_field(field, value);
                     }
                 }
             }
@@ -1418,11 +1817,27 @@ impl Declarations {
             copy(&mut self.transitions, from.map(|d| &d.transitions), field);
         }
     }
-    pub fn animations(&self) -> Vec<Spec> {
+    pub fn animations(&self) -> Arc<[Spec]> {
         self.animations.items(false)
     }
-    pub fn transitions(&self) -> Vec<Spec> {
+    pub fn transitions(&self) -> Arc<[Spec]> {
         self.transitions.items(true)
+    }
+    /// True if any animation entry has a real animation name (`!= none`).
+    /// Allocates nothing and does not build `Vec<Spec>`.
+    pub fn has_active_animation(&self) -> bool {
+        self.animations.has_active_animation()
+    }
+    /// True if any transition entry can actually run (property != none and
+    /// duration + delay > 0). Allocates nothing.
+    pub fn has_active_transition(&self) -> bool {
+        self.transitions.has_active_transition()
+    }
+    pub fn has_active_motion(&self) -> bool {
+        self.has_active_animation() || self.has_active_transition()
+    }
+    pub fn is_inert(&self) -> bool {
+        !self.has_active_motion()
     }
     pub fn computed_property(motion: Option<&Self>, key: &str) -> Option<String> {
         let key = key
@@ -1473,9 +1888,117 @@ impl Declarations {
     }
 }
 
+/// Share identical motion declaration sets (a universal reduced-motion rule
+/// produces one Arc for all elements) and drop duplicate scratch allocations.
+pub(crate) fn intern_motion(motion: Option<Arc<Declarations>>) -> Option<Arc<Declarations>> {
+    let motion = motion?;
+    if motion.animations.extras.is_some() || motion.transitions.extras.is_some() {
+        return Some(motion);
+    }
+    let hash = motion.content_hash();
+    with_field_cache(|cache| {
+        if let Some(bucket) = cache.declarations.get(&hash)
+            && let Some(existing) = bucket.iter().find(|entry| entry.as_ref() == motion.as_ref())
+        {
+            return Some(Arc::clone(existing));
+        }
+        if cache.entries >= MAX_INTERNED {
+            cache.clear();
+        }
+        cache.entries += 1;
+        cache
+            .declarations
+            .entry(hash)
+            .or_default()
+            .push(Arc::clone(&motion));
+        Some(motion)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn universal_reduced_motion_overrides_are_inert_with_preserved_computed_values() {
+        let mut spec = Declarations::default();
+        spec.set("animation-delay", "-0.01ms");
+        spec.set("animation-duration", "0.01ms");
+        spec.set("animation-iteration-count", "1");
+        spec.set("transition-duration", "0ms");
+        assert!(!spec.has_active_animation());
+        assert!(!spec.has_active_transition());
+        assert!(spec.is_inert());
+        assert_eq!(
+            Declarations::computed_property(Some(&spec), "animation-duration").as_deref(),
+            Some("0.00001s")
+        );
+        assert_eq!(
+            Declarations::computed_property(Some(&spec), "animation-delay").as_deref(),
+            Some("-0.00001s")
+        );
+        assert_eq!(
+            Declarations::computed_property(Some(&spec), "animation-iteration-count").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            Declarations::computed_property(Some(&spec), "animation-name").as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            Declarations::computed_property(Some(&spec), "transition-duration").as_deref(),
+            Some("0s")
+        );
+        assert_eq!(
+            Declarations::computed_property(Some(&spec), "transition-property").as_deref(),
+            Some("all")
+        );
+        assert_eq!(
+            Declarations::computed_property(Some(&spec), "animation").as_deref(),
+            Some("0.00001s ease -0.00001s 1 normal none running none")
+        );
+        let tracks = spec.animations();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].name, "none");
+        assert_eq!(tracks[0].timing.duration, 0.01);
+        assert_eq!(tracks[0].timing.delay, -0.01);
+        let transitions = spec.transitions();
+        assert_eq!(transitions.len(), 1);
+        assert_eq!(transitions[0].name, "all");
+        assert_eq!(transitions[0].timing.duration, 0.0);
+    }
+
+    #[test]
+    fn active_motion_checks_distinguish_real_animations_and_transitions() {
+        let mut animation = Declarations::default();
+        animation.set("animation-duration", "0.01ms");
+        animation.set("animation-name", "pulse");
+        assert!(animation.has_active_animation());
+        assert!(!animation.has_active_transition());
+        assert!(!animation.is_inert());
+        assert_eq!(animation.animations()[0].timing.duration, 0.01);
+        animation.set("animation-name", "none");
+        assert!(animation.is_inert());
+
+        let mut transition = Declarations::default();
+        transition.set("transition", "color 1s");
+        assert!(transition.has_active_transition());
+        assert!(!transition.has_active_animation());
+        transition.set("transition-property", "none");
+        assert!(transition.is_inert());
+        transition.set("transition-property", "color");
+        transition.set("transition-duration", "0ms");
+        assert!(transition.is_inert());
+        transition.set("transition-delay", "1ms");
+        assert!(transition.has_active_transition());
+        let mut delayed_webkitted = Declarations::default();
+        delayed_webkitted.set("transition-property", "-webkit-color");
+        delayed_webkitted.set("transition-duration", "10ms");
+        assert!(delayed_webkitted.has_active_transition());
+        let mut zero_shorthand = Declarations::default();
+        zero_shorthand.set("transition", "all 0s");
+        assert!(zero_shorthand.is_inert());
+    }
+
     #[test]
     fn css_track_lists_repeat_and_resolve_subranges() {
         let mut spec = Declarations::default();
