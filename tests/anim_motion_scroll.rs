@@ -181,6 +181,50 @@ fn reduced_motion_setting_menu_about_settings_and_match_media_updates() {
 }
 
 #[test]
+fn auto_reduced_motion_matches_os_spi_and_quenches_pulsating_dot() {
+    let expected = ferrum_platform::reduced_motion().unwrap_or(false);
+    let html = r#"<!doctype html><style>
+        .mw-pulsating-dot { position: relative; width: 12px; height: 12px; }
+        .mw-pulsating-dot::before {
+            content: ''; display: block; width: 36px; height: 36px; border-radius: 50%;
+            background: #36c; animation: mw-pulsating-dot-pulse 3s ease-out infinite;
+        }
+        @keyframes mw-pulsating-dot-pulse { from { opacity: 0.5; } to { opacity: 0; } }
+        @media (prefers-reduced-motion: reduce) {
+            *, ::before, ::after {
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+            }
+        }
+    </style><div class="mw-pulsating-dot"></div>"#;
+    let mut h = Harness::open(&data_url(html));
+
+    assert_eq!(
+        h.eval("matchMedia('(prefers-reduced-motion: reduce)').matches"),
+        expected.to_string()
+    );
+    assert_eq!(
+        h.eval("matchMedia('(prefers-reduced-motion)').matches"),
+        expected.to_string()
+    );
+    let probe = h.eval(
+        "(() => { const cs = getComputedStyle(document.querySelector('.mw-pulsating-dot'), '::before'); \
+         return cs.animationDuration + '|' + cs.animationIterationCount; })()",
+    );
+    if expected {
+        assert_eq!(
+            probe, "0.00001s|1",
+            "prefers-reduced-motion must quench the MediaWiki pulsating dot"
+        );
+    } else {
+        assert_eq!(
+            probe, "3s|infinite",
+            "without reduced motion the pulsating dot must keep animating"
+        );
+    }
+}
+
+#[test]
 fn intersection_observer_fires_on_scroll_by_and_scrollbar_drag_without_animations() {
     let html = r#"<!doctype html><style>
         body { margin: 0; height: 3000px; }
@@ -527,6 +571,14 @@ fn iframe_wheel_prevent_default_blocks_parent_scroll_and_reduced_motion_propagat
         h.app.tick(&mut h.window);
         h.app.render_and_present(&mut h.window);
     }
+    // Normalize the setting so propagation events do not depend on the OS
+    // reduced-motion preference (Auto is reduce over Remote Desktop).
+    h.app.set_reduced_motion(ReducedMotionPreference::Off);
+    for _ in 0..4 {
+        h.app.tick(&mut h.window);
+        h.app.render_and_present(&mut h.window);
+    }
+    h.eval("window.__msgs = []");
     let vp = Rect {
         x: 0.0,
         y: 0.0,
@@ -612,11 +664,15 @@ fn live_gemini_4_carbon_animates_and_scrolls() {
     let mut h = Harness { app, window };
     h.settle();
 
-    // Default Auto setting must NOT enable reduced-motion over RDP.
+    // Default Auto follows the OS (reduce over Remote Desktop, matching
+    // Chrome); explicitly disable it to exercise the live site's animations.
     assert_eq!(
         h.app.storage.settings.reduced_motion,
         ReducedMotionPreference::Auto
     );
+    h.app.set_reduced_motion(ReducedMotionPreference::Off);
+    h.app.tick(&mut h.window);
+    h.app.render_and_present(&mut h.window);
     // Allow external scripts (GSAP, ScrollTrigger, crystal, app) to finish loading.
     let load_start = Instant::now();
     while load_start.elapsed() < Duration::from_secs(15) {
