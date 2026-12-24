@@ -2,8 +2,52 @@
 //! every DOM node, line fragment and text run. Each declaring element owns
 //! only the values that it changes. Substitution precedes inheritance.
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+thread_local! {
+    /// Names of custom properties consulted while computing one element's
+    /// style (hash fingerprints only, collision-safe for invalidation).
+    static VAR_TRACK: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn name_hash(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+pub(crate) fn begin_tracking() {
+    VAR_TRACK.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
+}
+
+pub(crate) fn end_tracking() -> Option<Box<[u64]>> {
+    VAR_TRACK.with(|cell| {
+        let mut names = cell.borrow_mut().take()?;
+        if names.is_empty() {
+            return None;
+        }
+        names.sort_unstable();
+        names.dedup();
+        Some(names.into_boxed_slice())
+    })
+}
+
+fn record_use(name: &str) {
+    if !name.starts_with("--") {
+        return;
+    }
+    let h = name_hash(name);
+    VAR_TRACK.with(|cell| {
+        if let Some(names) = &mut *cell.borrow_mut() {
+            names.push(h);
+        }
+    });
+}
 
 #[derive(Clone, Default, Debug)]
 pub struct CustomProperties(Option<Arc<Scope>>);
@@ -25,6 +69,7 @@ struct Scope {
 }
 impl CustomProperties {
     pub fn get(&self, key: &str) -> Option<&str> {
+        record_use(key);
         let mut head = self;
         while let Some(frame) = &head.0 {
             if let Some(value) = frame.values.get(key) {
@@ -33,6 +78,17 @@ impl CustomProperties {
             head = &frame.inherited;
         }
         None
+    }
+
+    /// All custom property names visible in this scope chain.
+    pub(crate) fn keys(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut head = self;
+        while let Some(frame) = &head.0 {
+            out.extend(frame.values.keys().map(String::as_str));
+            head = &frame.inherited;
+        }
+        out
     }
 
     pub(crate) fn cascade<'a>(&mut self, declarations: impl Iterator<Item = (&'a str, &'a str)>) {
