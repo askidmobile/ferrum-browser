@@ -351,6 +351,10 @@ pub struct JsRuntime {
 
     microtasks: VecDeque<Job>,
     draining: bool,
+    /// Script evaluation keeps its original unbounded microtask checkpoint
+    /// when the visible page has no rendering demand; host ticks and timer
+    /// turns still use the finite frame budget.
+    checkpoint_unbounded: bool,
     pub(crate) checkpoint_pending: bool,
     cleanups: VecDeque<ObjId>,
     pub timers: std::collections::BTreeMap<u32,TimerTask>,
@@ -814,6 +818,7 @@ impl JsRuntime {
             win_listeners: fx_hash_map(),
             microtasks: VecDeque::new(),
             draining: false,
+            checkpoint_unbounded: false,
             checkpoint_pending: false,
             cleanups: VecDeque::new(),
             timers: Default::default(),
@@ -3983,7 +3988,14 @@ impl JsRuntime {
                 }
                 _ => false,
             };
-            self.drain_microtasks_reclaiming();
+            if self.script_checkpoint_unbounded() {
+                let previous = self.checkpoint_unbounded;
+                self.checkpoint_unbounded = true;
+                self.drain_microtasks_reclaiming();
+                self.checkpoint_unbounded = previous;
+            } else {
+                self.drain_microtasks_reclaiming();
+            }
             if rooted {
                 self.gc_temp_roots.pop();
             }
@@ -4609,6 +4621,20 @@ impl JsRuntime {
             || crate::frames::live::any_child_microtasks_pending(self)
     }
 
+    /// Top-level script evaluation historically drained its microtask
+    /// checkpoint without a wall-time slice whenever the visible page had no
+    /// rendering demand (loading, rAF, animations, media, scroll suppression).
+    /// Preserve that for embedder/script completion while frame ticks, timer
+    /// turns and idle callbacks still slice at the frame deadline.
+    fn script_checkpoint_unbounded(&self) -> bool {
+        !self.page_visible
+            || !(self.page_loading
+                || !self.raf_queue.is_empty()
+                || self.animations.busy()
+                || self.suppress_idle
+                || self.has_playing_media())
+    }
+
     fn checkpoint_inner(&mut self, limit: usize, allow_gc: bool) {
         let mut remaining = limit;
         let mut jobs_left = 4096usize;
@@ -4616,7 +4642,9 @@ impl JsRuntime {
         let has_work = !self.microtasks.is_empty()
             || self.doc.mutations.busy()
             || crate::frames::live::any_child_microtasks_pending(self);
-        let mut time_budget_ms = if has_work {
+        let mut time_budget_ms = if self.checkpoint_unbounded {
+            f64::INFINITY
+        } else if has_work {
             self.frame_budget_ms()
         } else {
             f64::INFINITY
@@ -4686,7 +4714,9 @@ impl JsRuntime {
     ) {
         self.draining = true;
         let outer = self.step_budget;
-        if !self.microtasks.is_empty() || self.doc.mutations.busy() {
+        if !self.checkpoint_unbounded
+            && (!self.microtasks.is_empty() || self.doc.mutations.busy())
+        {
             *time_budget_ms = time_budget_ms.min(self.frame_budget_ms());
         }
         let start_now = self.now_ms();
