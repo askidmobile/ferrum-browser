@@ -304,7 +304,10 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
         let input = rt.dom_interfaces["HTMLInputElement"];
         rt.heap[input.0].put("checked", slot);
     }
-    interface(rt, "SVGElement", element);
+    let svg = interface(rt, "SVGElement", element);
+    let svg_svg = interface(rt, "SVGSVGElement", svg);
+    let svg_rect = interface(rt, "SVGRect", rt.object_proto);
+    crate::web_apis::install_svg_rect_interface(rt, svg_svg, svg_rect);
     let document = interface(rt, "Document", node);
     interface(rt, "HTMLDocument", document);
     interface(rt, "XMLDocument", document);
@@ -478,7 +481,13 @@ pub(crate) fn prototype_for(rt: &JsRuntime, node: NodeId) -> ObjId {
         }
         NodeKind::Doctype(_) => "DocumentType",
         NodeKind::Element(el) => match el.namespace_uri.as_deref() {
-            Some("http://www.w3.org/2000/svg") => "SVGElement",
+            Some("http://www.w3.org/2000/svg") => {
+                if el.local_name() == "svg" {
+                    "SVGSVGElement"
+                } else {
+                    "SVGElement"
+                }
+            }
             Some("http://www.w3.org/1999/xhtml") => {
                 let local = el.local_name();
                 if let Some(&(_, iface)) = HTML.iter().find(|(tag, _)| *tag == local) {
@@ -493,7 +502,11 @@ pub(crate) fn prototype_for(rt: &JsRuntime, node: NodeId) -> ObjId {
             }
             _ => {
                 if el.namespace == Namespace::Svg {
-                    "SVGElement"
+                    if el.local_name() == "svg" {
+                        "SVGSVGElement"
+                    } else {
+                        "SVGElement"
+                    }
                 } else {
                     "Element"
                 }
@@ -567,7 +580,8 @@ fn descriptors(rt: &mut JsRuntime) {
     mutable!(script, "src", "text", "innerText", "textContent", "async", "defer", "noModule");
     let frame = rt.dom_interfaces["HTMLIFrameElement"];
     mutable!(frame, "srcdoc", "allow", "allowFullscreen");
-    mutable!(html, "innerText", "style", "hidden");
+    mutable!(html, "innerText", "style", "hidden", "contentEditable");
+    read!(html, "isContentEditable");
     read!(
         doc,
         "all",
@@ -595,7 +609,7 @@ fn descriptors(rt: &mut JsRuntime) {
         "links",
         "styleSheets"
     );
-    mutable!(doc, "title", "cookie", "body", "location");
+    mutable!(doc, "title", "cookie", "body", "location", "designMode");
     read!(html, "dataset");
     read!(char_data, "length");
     mutable!(char_data, "data");

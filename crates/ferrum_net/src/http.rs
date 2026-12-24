@@ -14,6 +14,7 @@ use crate::security::{
     is_valid_header_name, is_valid_header_value, CspPolicy, HstsStore,
 };
 use crate::url::{percent_decode, Url};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -273,6 +274,92 @@ impl HttpResponse {
     }
 }
 
+/// Per-origin opt-in state for high-entropy Client Hints (RFC 8942 / WICG
+/// Client Hints Infrastructure). The map is shared between all clones of an
+/// [`HttpClient`] and lives for the client/session lifetime.
+///
+/// Only hints actually implemented by Ferrum are stored: currently
+/// `Sec-CH-Prefers-Color-Scheme`. The origin is `scheme://host[:port]`, so a
+/// subdomain, another port or another scheme is a distinct origin and never
+/// inherits the opt-in. Non-HTTPS responses are ignored.
+#[derive(Debug, Clone, Default)]
+pub struct ClientHintsStore {
+    origins: Arc<RwLock<HashMap<String, u8>>>,
+}
+
+const HINT_PREFERS_COLOR_SCHEME: u8 = 1 << 0;
+
+impl ClientHintsStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record an `Accept-CH` response header for the response URL's origin.
+    /// Multiple header fields are combined. A response without `Accept-CH`
+    /// leaves the existing opt-in untouched; an `Accept-CH` response replaces
+    /// the origin's previous hint set (an empty value clears it), as required
+    /// by RFC 8942 §3.
+    pub fn observe(&self, url: &Url, fields: &[(String, String)]) {
+        if !url.is_https() || url.host.is_empty() {
+            return;
+        }
+        let mut seen = false;
+        let mut mask = 0u8;
+        for (name, value) in fields {
+            if !name.eq_ignore_ascii_case("accept-ch") {
+                continue;
+            }
+            seen = true;
+            for token in value.split(',') {
+                let token = token.trim_matches([' ', '\t']);
+                if token.eq_ignore_ascii_case("sec-ch-prefers-color-scheme") {
+                    mask |= HINT_PREFERS_COLOR_SCHEME;
+                }
+                // Unsupported or malformed tokens are ignored instead of
+                // being persisted or echoed back as request headers.
+            }
+        }
+        if !seen {
+            return;
+        }
+        let origin = url.origin();
+        let mut map = self.origins.write().unwrap_or_else(|e| e.into_inner());
+        if mask == 0 {
+            map.remove(&origin);
+        } else {
+            map.insert(origin, mask);
+        }
+    }
+
+    /// True when `url`'s origin opted in to `Sec-CH-Prefers-Color-Scheme`
+    /// over HTTPS and the request is itself HTTPS.
+    pub fn accepts_color_scheme(&self, url: &Url) -> bool {
+        if !url.is_https() || url.host.is_empty() {
+            return false;
+        }
+        let map = self.origins.read().unwrap_or_else(|e| e.into_inner());
+        map.get(&url.origin())
+            .is_some_and(|mask| mask & HINT_PREFERS_COLOR_SCHEME != 0)
+    }
+
+    /// Drop every stored opt-in, e.g. when clearing browsing data.
+    pub fn clear(&self) {
+        self.origins
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Drop opt-ins for every origin covered by `scope` (all when the scope
+    /// has no site domain). Origins are stored as `scheme://host[:port]`.
+    pub fn clear_scope(&self, scope: &crate::SiteDataScope) {
+        self.origins
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|origin, _| !scope.matches_storage(origin));
+    }
+}
+
 #[derive(Clone)]
 pub struct HttpClient {
     #[doc(hidden)]
@@ -285,6 +372,11 @@ pub struct HttpClient {
     pub hsts: HstsStore,
     pub user_agent: String,
     pub accept_language: Arc<RwLock<String>>,
+    /// User's preferred color scheme shared with all clones of this client;
+    /// read live on every request for `Sec-CH-Prefers-Color-Scheme`.
+    pub dark_mode: Arc<RwLock<bool>>,
+    /// Per-origin Client Hints opt-in collected from `Accept-CH` responses.
+    pub client_hints: ClientHintsStore,
     /// Set for protocol tests or servers requiring a specific version.
     pub force_version: Option<HttpVersion>,
     pub resolver: crate::Resolver,
@@ -308,6 +400,8 @@ impl Default for HttpClient {
             hsts: HstsStore::new(),
             user_agent: String::from(DEFAULT_USER_AGENT),
             accept_language: Arc::new(RwLock::new(String::from(DEFAULT_ACCEPT_LANGUAGE))),
+            dark_mode: Arc::new(RwLock::new(true)),
+            client_hints: ClientHintsStore::new(),
             force_version: None,
             resolver: Default::default(),
             http1: crate::Http1Pool::default(),
@@ -357,6 +451,17 @@ impl HttpClient {
         guard.clear();
         guard.push_str(trimmed);
         true
+    }
+
+    /// Returns the active color-scheme preference shared across all clones.
+    pub fn dark_mode(&self) -> bool {
+        *self.dark_mode.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Updates the color-scheme preference for this client and all its clones.
+    /// Subsequent requests use the new value for `Sec-CH-Prefers-Color-Scheme`.
+    pub fn set_dark_mode(&self, dark: bool) {
+        *self.dark_mode.write().unwrap_or_else(|e| e.into_inner()) = dark;
     }
 
     /// Creates a production persistent `HttpClient` storing cookies, cache, and HSTS inside `data_dir`.

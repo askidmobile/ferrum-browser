@@ -102,6 +102,7 @@ impl BrowserApp {
                     .spawn(move || match change {
                         Removal::CookiesAndStorage => {
                             let cookies = http.cookies.clear_scope(&target);
+                            http.client_hints.clear_scope(&target);
                             let stored = clear(&target);
                             cookies && stored
                         }
