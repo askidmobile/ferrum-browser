@@ -715,6 +715,34 @@ fn format_error_object_stack(rt: &JsRuntime, id: ObjId, trace: &str) -> JsVal {
     JsVal::str(result)
 }
 
+/// Returns an error formatted with its lazily captured stack for diagnostic
+/// console messages (timer/callback crashes). Only internal Error traces and
+/// data slots are read; user-defined accessors are never invoked.
+pub(crate) fn console_stack(rt: &JsRuntime, val: &JsVal) -> Option<String> {
+    let JsVal::Object(id) = val else {
+        return None;
+    };
+    if let ObjectKind::Error(data) = &rt.heap[id.0].kind {
+        let trace = data.trace.render();
+        if let JsVal::Str(text) = format_error_object_stack(rt, *id, trace) {
+            return Some(text.to_string());
+        }
+    }
+    let mut cur = Some(*id);
+    for _ in 0..=16 {
+        let cid = cur?;
+        let obj = &rt.heap[cid.0];
+        if let Some(slot) = obj.props.get("stack") {
+            return match &slot.value {
+                JsVal::Str(text) if !slot.accessor => Some(text.to_string()),
+                _ => None,
+            };
+        }
+        cur = obj.proto;
+    }
+    None
+}
+
 fn get_stack(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
     let JsVal::Object(id) = this else {
         return Err(rt.throw_str("TypeError: invalid stack receiver"));

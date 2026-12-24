@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### Диагностика: стек JS-ошибок в сообщениях таймеров
+
+- `vm/timers.rs::run_scheduled` для JS-исключений в `setTimeout`/`setInterval`/rAF/idle-колбэках теперь пишет в консоль `{Label} Error: <Error.stack>` вместо только сообщения; `errors::console_stack` строит текст из лениво собранного `Trace` или data-слота `stack`, не вызывая пользовательские accessors. Для не-Error бросков сохраняется прежний `format_console_val`. Это позволило локализовать `Timer Error: TypeError: Cannot read properties of undefined (reading 'trim')` из VisualEditor до модуля `ext.visualEditor.mwimage.core`; добавлен тест `timer_error_console_entry_includes_error_stack`.
+
 ### UA-стили форм, надстрочники и сериализация computed-стилей
 
 - UA-таблица (`crates/ferrum_css/src/ua.rs`) приведена к Blink: текстовые `input` — `box-sizing: content-box`, `padding: 1px 2px`, `border: 2px inset #767676`, `border-radius: 0`, `font: 13.3333px Arial`; `input[type=search]`, `select` и `input[type=checkbox|radio]` — `border-box`; `button` и `input[type=submit|button|reset]` — `border-box`, `padding: 1px 6px`, `border: 2px outset #000`, `background: #f0f0f0`; `textarea` — `padding: 2px`, `border: 1px solid #767676`, `monospace`; добавлены правила для `file`, `color` и date/time-полей. `sup`/`sub` получили `vertical-align: super`/`sub` и `font-size: smaller`; `img`/`svg`/`canvas`/`video`/`audio[controls]` переведены на `display: inline`; `table` — `box-sizing: border-box`; цвет `html` — `light-dark(#000, #fff)`.
