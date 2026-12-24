@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+### Вёрстка: схлопывание верхних margin, переносы inline-групп, `vertical-align` и вложенные списки
+
+- `crates/ferrum_layout/src/layout.rs`: верхний margin первого in-flow блочного потомка схлопывается с margin родителя через цепочку блоков без верхней рамки/отступа и не-BFC (включая случай нулевого margin родителя); эффективный набор margin (`MarginSet`) сохраняет положительные и отрицательные компоненты, а self-collapsing блоки используют тот же набор. На фикстуре Википедии устранён остаток 4 px: `nY/colY` 750 → 754, `s0h` 310 → 302, `s1y` 370 → 366 (совпадает с Chrome).
+- `crates/ferrum_layout/src/layout.rs`: мягкий перенос строки разрешён только в точках разрыва (пробел, breakable CJK/Thai, границы atomic inline-box); неделимая группа вида `word<sup>[1]</sup>.` переносится целиком, а не разрывается перед точкой или соседним inline. `sup`/`sub` и вложенные inline-предки (`sup > a`) сдвигают текст и bounds по формуле Chrome (`parent-size/3 + 1px` для `super`, `parent-size/5 + 1px` для `sub`).
+- `crates/ferrum_css/src/ua.rs`: вложенные списки `ul ul, ol ul` получают `list-style-type: circle`, третий уровень — `square` (как в Chrome UA).
+- Тесты: `first_child_top_margin_collapses_through_non_bfc_ancestors`, `first_child_collapsing_parent_box_matches_child_border_box`, `inline_breaks_only_at_break_opportunities_and_after_atomic_boxes`, `vertical_align_shifts_text_through_nested_inline_ancestors`, `ua_nested_lists_use_circle_and_square_markers`.
+
 ### Производительность стилей: инертные motion-правила `prefers-reduced-motion`
 
 - `Declarations`/`List` в `crates/ferrum_css/src/motion.rs` переведены на компактные фиксированные поля и глобальный интернирующий кэш разобранных значений и шорткатов; одинаковые наборы motion-объявлений (включая универсальное правило `*, ::before, ::after` под `prefers-reduced-motion: reduce`) разделяют один `Arc<Declarations>` между элементами и потоками каскада, не клонируя строки и карты на каждый узел. Разобранные `Spec`-списки кэшируются в `List` до следующей мутации.

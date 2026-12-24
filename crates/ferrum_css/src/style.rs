@@ -6965,6 +6965,29 @@ mod stacking_and_bg_tests {
     }
 
     #[test]
+    fn ua_nested_lists_use_circle_and_square_markers() {
+        let (doc, styles) = styles_for(
+            r#"<html><body>
+                <ul id="u1"><li><ul id="u2"><li><ul id="u3"><li>x</li></ul></li></ul></li></ul>
+                <ol id="o1"><li><ol id="o2"><li><ol id="o3"><li>x</li></ol></li></ol></li></ol>
+                <ol id="o4"><li><ul id="u4"><li>x</li></ul></li></ol>
+                <ul id="u5"><li><ol id="o5"><li>x</li></ol></li></ul>
+            </body></html>"#,
+            "",
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(st("u1").list_style_type, ListStyleType::Disc);
+        assert_eq!(st("u2").list_style_type, ListStyleType::Circle);
+        assert_eq!(st("u3").list_style_type, ListStyleType::Square);
+        assert_eq!(st("o1").list_style_type, ListStyleType::Decimal);
+        assert_eq!(st("o2").list_style_type, ListStyleType::Decimal);
+        assert_eq!(st("o3").list_style_type, ListStyleType::Decimal);
+        assert_eq!(st("u4").list_style_type, ListStyleType::Circle);
+        assert_eq!(st("u5").list_style_type, ListStyleType::Disc);
+        assert_eq!(st("o5").list_style_type, ListStyleType::Decimal);
+    }
+
+    #[test]
     fn ua_sup_sub_vertical_align_and_blink_font_size_keywords() {
         let (doc, styles) = styles_for(
             r#"<html><body>

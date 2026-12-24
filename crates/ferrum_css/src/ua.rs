@@ -70,6 +70,8 @@ ul, ol, menu {
 }
 ul, menu { list-style-type: disc; }
 ol { list-style-type: decimal; }
+ul ul, ol ul { list-style-type: circle; }
+ol ol ul, ol ul ul, ul ol ul, ul ul ul { list-style-type: square; }
 li { display: list-item; }
 ul ul, ul ol, ol ul, ol ol { margin-top: 0; margin-bottom: 0; }
 
