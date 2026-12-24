@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+### Canvas 2D: `globalCompositeOperation` и строка порядка иконок Yandex SmartCaptcha
+
+- `crates/ferrum_render/src/canvas2d.rs`, `crates/ferrum_render/src/canvas2d/{bitmap,text}.rs`, `crates/ferrum_render/src/lib.rs`: в `CanvasState`/`Canvas2dContext` добавлено состояние `globalCompositeOperation` с Porter-Duff операторами `source-over` (по умолчанию), `source-in`, `source-out`, `source-atop`, `destination-over`, `destination-in`, `destination-out`, `destination-atop`, `lighter`, `copy`, `xor`; неизвестные значения игнорируются, `save()`/`restore()` сохраняют оператор. Операторы, переписывающие область вне новой фигуры (`source-in/out`, `destination-in/atop`, `copy`), снимают снимок области отсечения до первого пикселя и очищают её с учётом clip-coverage; `drawImage` больше не обходит композитинг быстрым путём при не-`source-over`.
+- `crates/ferrum_js/src/web_apis.rs`: `CanvasRenderingContext2D.globalCompositeOperation` читается и пишется через Web API-биндинг (раньше присваивание оставляло оператор `source-over`, а геттер возвращал только записанное JS-свойство).
+- Причина пустой белой полосы «Нажмите в таком порядке:» в Yandex SmartCaptcha: компонент `TaskImage` рисует иконки на canvas, затем ставит `globalCompositeOperation='source-in'` и заливает весь canvas цветом текста; из-за отсутствия оператора заливка перекрывала иконки сплошным прямоугольником `120×20`.
+- Тесты: `crates/ferrum_js/tests/canvas_compositing.rs` — сверка 11 операторов с эталонными значениями Chromium, `source-in` с альфа-маской и очисткой непокрытых пикселей, `save`/`restore`/неизвестное значение, `drawImage` с `copy` и очисткой вне изображения.
+
 ### Вёрстка: схлопывание верхних margin, переносы inline-групп, `vertical-align` и вложенные списки
 
 - `crates/ferrum_layout/src/layout.rs`: верхний margin первого in-flow блочного потомка схлопывается с margin родителя через цепочку блоков без верхней рамки/отступа и не-BFC (включая случай нулевого margin родителя); эффективный набор margin (`MarginSet`) сохраняет положительные и отрицательные компоненты, а self-collapsing блоки используют тот же набор. На фикстуре Википедии устранён остаток 4 px: `nY/colY` 750 → 754, `s0h` 310 → 302, `s1y` 370 → 366 (совпадает с Chrome).
