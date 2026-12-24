@@ -711,6 +711,72 @@ pub(crate) struct PlacedItem {
     pub y_scroll: f32,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PaintBandCache {
+    scroll_y_bits: u32,
+    scale_bits: u32,
+    band_size: f32,
+    bands: Vec<Vec<u32>>,
+    always: Vec<u32>,
+}
+
+impl PaintBandCache {
+    fn query(
+        &self,
+        scroll_y: f32,
+        scale: f32,
+        clip: Rect,
+        vp: Rect,
+        total: usize,
+    ) -> Option<Vec<u32>> {
+        let y_lo = scroll_y + (clip.y - vp.y) / scale;
+        let y_hi = scroll_y + (clip.bottom() - vp.y) / scale;
+        let b0 = ((y_lo / self.band_size).floor() as i64).clamp(0, self.bands.len() as i64) as usize;
+        let b1 = ((y_hi / self.band_size).floor() as i64).clamp(0, self.bands.len() as i64) as usize;
+        let mut out: Vec<u32> = self.always.clone();
+        if self.bands.is_empty() || b0 >= self.bands.len() {
+            // Only the always list can paint inside this range.
+            if out.len() * 8 >= total * 7 {
+                return None;
+            }
+            out.sort_unstable();
+            return Some(out);
+        }
+        let hi = b1.min(self.bands.len() - 1);
+        for band in b0..=hi {
+            let list = &self.bands[band];
+            if !list.is_empty() {
+                out = merge_sorted(out, list);
+            }
+        }
+        if out.len() * 8 >= total * 7 {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+fn merge_sorted(a: Vec<u32>, b: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        if a[i] < b[j] {
+            out.push(a[i]);
+            i += 1;
+        } else if b[j] < a[i] {
+            out.push(b[j]);
+            j += 1;
+        } else {
+            out.push(a[i]);
+            i += 1;
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PlacementCache {
     pub valid: bool,
@@ -837,6 +903,7 @@ impl LayoutTree {
         let mut cache = self.placement_cache.borrow_mut();
         cache.valid = false;
         cache.nodes.clear();
+        self.paint_bands.borrow_mut().take();
     }
 
     /// Drops the cached node pointers while keeping the placed items. Called
@@ -846,6 +913,121 @@ impl LayoutTree {
     /// fresh provenance without rebuilding the items.
     pub(crate) fn invalidate_placement_nodes(&self) {
         self.placement_cache.borrow_mut().nodes.clear();
+        self.paint_bands.borrow_mut().take();
+    }
+
+    /// Returns the sorted step indices that may paint inside `clip` (painter
+    /// pixel coordinates). Root-level effect-free boxes/text outside the
+    /// clip's vertical bands are skipped; stacking groups, transforms,
+    /// filters, fixed/sticky subtrees and everything unproven stay in the
+    /// always list. `None` means the caller should walk the full plan.
+    pub(crate) fn paint_candidates(
+        &self,
+        placed: &PlacedView<'_>,
+        _scroll_x: f32,
+        scroll_y: f32,
+        scale: f32,
+        clip: Rect,
+        vp: Rect,
+    ) -> Option<Vec<u32>> {
+        let n = self.static_nodes.len();
+        if n < 256 || placed.items.len() != n || (scale - 1.0).abs() > 0.001 {
+            return None;
+        }
+        let key_y = scroll_y.to_bits();
+        let key_scale = scale.to_bits();
+        {
+            let cache = self.paint_bands.borrow();
+            if let Some(c) = cache.as_ref()
+                && c.scroll_y_bits == key_y
+                && c.scale_bits == key_scale
+            {
+                return c.query(scroll_y, scale, clip, vp, n);
+            }
+        }
+        // Build: mark whole stacking group ranges (plus their exclusive end
+        // index where pending layers are finished) as always-on, then index
+        // simple root-level steps into 256 CSS-px vertical bands.
+        const BAND: f32 = 256.0;
+        let mut cover = vec![false; n];
+        for (idx, step) in self.plan.iter().enumerate() {
+            let end = step.group_end as usize;
+            if end > idx {
+                let last = end.min(n.saturating_sub(1));
+                for k in idx..=last {
+                    cover[k] = true;
+                }
+            }
+        }
+        let mut always: Vec<u32> = Vec::new();
+        let mut ranged: Vec<(u32, i32, i32)> = Vec::new();
+        for index in 0..n {
+            let step = self.plan[index];
+            let sn = &self.static_nodes[index];
+            let item = placed.item(index);
+            let node = placed.node(index);
+            let simple = !cover[index]
+                && step.group_end == 0
+                && matches!(step.phase, Phase::Box | Phase::Text | Phase::Replaced | Phase::Outline | Phase::Scrollbar)
+                && item.local == Affine::IDENTITY
+                && item.opacity >= 1.0
+                && !item.fixed
+                && !sn.node_is_fixed
+                && sn.position != Position::Sticky
+                && !sn.is_sticky_or_fixed_subtree
+                && !sn.is_top_layer
+                && !sn.has_transform
+                && !sn.has_filter
+                && !sn.has_outset_paint
+                && !sn.has_curved_overflow
+                && item.local_x == 0.0
+                && item.local_y == 0.0
+                && node.style.mask_gradients.is_none()
+                && node.style.box_shadows.is_empty()
+                && !node.style.outline_visible;
+            if !simple {
+                always.push(index as u32);
+                continue;
+            }
+            let (y0, y1) = if step.phase == Phase::Text {
+                let Some(tb) = node.text_bounds else {
+                    always.push(index as u32);
+                    continue;
+                };
+                (tb.y - item.extra_y, tb.y - item.extra_y + tb.height)
+            } else {
+                let bb = sn.border_box;
+                (bb.y - item.extra_y, bb.y - item.extra_y + bb.height)
+            };
+            let pad = 48.0 / scale.max(0.05) + 8.0;
+            let b0 = (((y0 - pad) / BAND).floor() as i32).max(0);
+            let b1 = (((y1 + pad) / BAND).floor() as i32).max(0);
+            if b1 - b0 > 24 {
+                always.push(index as u32);
+            } else {
+                ranged.push((index as u32, b0, b1));
+            }
+        }
+        let max_band = ranged.iter().map(|&(_, _, b1)| b1 + 1).max().unwrap_or(0) as usize;
+        if max_band > 16_384 {
+            return None;
+        }
+        let mut bands: Vec<Vec<u32>> = vec![Vec::new(); max_band];
+        for (idx, b0, b1) in ranged {
+            for band in b0..=b1 {
+                bands[band as usize].push(idx);
+            }
+        }
+        let cache = PaintBandCache {
+            scroll_y_bits: key_y,
+            scale_bits: key_scale,
+            always,
+            bands,
+            band_size: BAND,
+        };
+        let result = cache.query(scroll_y, scale, clip, vp, n);
+        *self.paint_bands.borrow_mut() = Some(cache);
+        result
     }
 
     /// Computes or reuses cached `PlacedItem`s for `(x, y, scroll)` using a
@@ -929,6 +1111,7 @@ impl LayoutTree {
                 cache.views.clear();
                 cache.views.resize(n, root_view);
 
+                self.paint_bands.borrow_mut().take();
                 for (index, sn) in self.static_nodes.iter().enumerate() {
                     // CSS Masking 1: `clip-path` clips all non-top-layer descendants in the
                     // element's subtree, including out-of-flow `absolute`/`fixed` descendants

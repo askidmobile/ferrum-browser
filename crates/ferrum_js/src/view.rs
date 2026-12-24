@@ -57,6 +57,11 @@ pub struct View {
     pub(crate) fallback_key: Option<(u64, Option<NodeId>)>,
     pub svg_sprites: Rc<ferrum_image::svg::SvgSprites>,
     pub boxes: HashMap<NodeId, BoxMetrics>,
+    /// Relative propagated scroll extents of the last capture, keyed by DOM
+    /// node (relative to the box's border origin so translation is invariant).
+    scroll_extents: HashMap<NodeId, ferrum_layout::ScrollExtent>,
+    /// Layout epoch of the tree the previous capture was built from.
+    captured_epoch: Option<u64>,
     pub offsets_x: HashMap<NodeId, f32>,
     pub offsets: HashMap<NodeId, f32>,
     pub pending_elements: HashSet<NodeId>,

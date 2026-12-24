@@ -914,6 +914,10 @@ pub struct StyleData {
     pub object_fit: ObjectFit,
     pub object_position: [LengthVal;2],
     pub custom_props: crate::variables::CustomProperties,
+    /// Hash fingerprints of custom properties consulted by this element's
+    /// own declarations (including pseudo-elements and custom property
+    /// definitions). Used to invalidate only variable-dependent subtrees.
+    pub var_deps: Option<Box<[u64]>>,
 }
 
 impl Default for StyleData {
@@ -1114,6 +1118,7 @@ impl Default for StyleData {
             object_fit: ObjectFit::Fill,
             object_position: [LengthVal::Percent(50.),LengthVal::Percent(50.)],
             custom_props: Default::default(),
+            var_deps: None,
         }
     }
 }
@@ -2164,6 +2169,7 @@ fn compute_node<'a, 'b>(
         return ComputedStyle::inherit_from(parent_style);
     };
 
+    crate::variables::begin_tracking();
     let mut style = ComputedStyle::inherit_from(parent_style);
     if parent_style.legacy_center && el.namespace == ferrum_html::Namespace::Html && el.tag_name == "table" {
         // Apply before declarations, so explicit author margins still win.
@@ -3045,6 +3051,7 @@ fn compute_node<'a, 'b>(
     }
     (style.overflow_x,style.overflow_y)=(style.overflow_x.computed(style.overflow_y),style.overflow_y.computed(style.overflow_x));
     style.motion = crate::motion::intern_motion(style.motion.take());
+    style.var_deps = crate::variables::end_tracking();
     style
 }
 

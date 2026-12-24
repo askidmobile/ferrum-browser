@@ -186,6 +186,10 @@ struct LayoutSession<'a, 'b> {
     /// Root of the current layout pass; root-box margins do not collapse
     /// with its in-flow children (CSS 2.1 §8.3.1).
     root_dom: NodeId,
+    /// Epoch stamped on boxes laid out from scratch in this pass.
+    layout_epoch: u64,
+    /// A reused subtree was translated, so CSSOM bounds need a full copy.
+    bounds_full: bool,
 }
 
 impl LayoutSession<'_, '_> {
@@ -654,6 +658,16 @@ fn build_with_cache(
     let fullscreen_active = !ctx.doc.fullscreen.is_empty()
         && ctx.doc.document_element() != Some(root_dom);
     let modal_dialogs = ctx.doc.modal_dialogs.clone();
+    let prev_epoch = update.as_deref().map(|t| t.epoch);
+    let is_update = update.is_some();
+    let layout_epoch = if is_update {
+        prev_epoch.unwrap_or(0).wrapping_add(1).max(1)
+    } else {
+        1
+    };
+    let bounds_full = style_dirty_all
+        || !style_dirty_roots.is_empty()
+        || !is_update;
     let mut session = LayoutSession {
         text_cache,
         viewport_overflow,
@@ -680,6 +694,8 @@ fn build_with_cache(
         style_dirty_roots,
         style_dirty_all,
         root_dom,
+        layout_epoch,
+        bounds_full,
     };
 
     let mut root_box = match update.as_deref_mut() {
@@ -753,6 +769,13 @@ fn build_with_cache(
         dom_to_index,
     } = crate::stacking::prepare(&root_box, &modal_dialogs);
 
+    let capture_bounds_full = session.bounds_full;
+    let mut capture_updated = Vec::new();
+    if is_update && !capture_bounds_full {
+        collect_capture_updated(&root_box, layout_epoch, &mut capture_updated);
+        capture_updated.sort_unstable_by_key(|id| id.0);
+        capture_updated.dedup();
+    }
     LayoutTree {
         root: root_box,
         plan,
@@ -767,6 +790,30 @@ fn build_with_cache(
         has_typographic_pseudo_runs,
         fingerprint: None,
         pruned_dom_ids: std::mem::take(&mut session.prune_ids),
+        epoch: layout_epoch,
+        capture_delta_base: if is_update { prev_epoch } else { None },
+        capture_bounds_full,
+        capture_updated,
+        paint_bands: Default::default(),
+    }
+}
+
+/// Collects DOM ids owned by boxes laid out from scratch in `epoch`,
+/// skipping wholesale-reused element subtrees. Anonymous boxes are always
+/// walked because they are rebuilt together with their fresh parent.
+fn collect_capture_updated(node: &LayoutNode, epoch: u64, out: &mut Vec<NodeId>) {
+    let fresh = node.fresh_epoch == epoch || node.dom_node.is_none();
+    if !fresh {
+        return;
+    }
+    if let Some(id) = node.dom_node {
+        out.push(id);
+    }
+    for &(id, _) in &node.inline_boxes {
+        out.push(id);
+    }
+    for child in &node.children {
+        collect_capture_updated(child, epoch, out);
     }
 }
 
@@ -1009,6 +1056,11 @@ impl LayoutTree {
             has_typographic_pseudo_runs: false,
             fingerprint: None,
             pruned_dom_ids: Vec::new(),
+            epoch: self.epoch,
+            capture_delta_base: None,
+            capture_bounds_full: true,
+            capture_updated: Vec::new(),
+            paint_bands: Default::default(),
         }
     }
 }
@@ -4413,6 +4465,7 @@ fn layout_box_internal_in_slot(
         return;
     }
     ctx.depth += 1;
+    ln.fresh_epoch = ctx.layout_epoch;
     if ln.dom_node==Some(ctx.viewport_overflow) {
         ln.style.overflow_hidden=false;
         ln.style.overflow_y_scrollable=false;
@@ -6658,7 +6711,12 @@ fn layout_block_and_inline_children(
             // in this loop identical to the cold path.
             let old_origin_x = cbox.dims.content.x - mar.left - bdr.left - pad.left;
             let old_origin_y = cbox.dims.content.y - mar.top - bdr.top - pad.top;
-            cbox.translate_subtree(slot_x - old_origin_x, cy + child_start_y - old_origin_y);
+            let translate_x = slot_x - old_origin_x;
+            let translate_y = cy + child_start_y - old_origin_y;
+            if translate_x != 0.0 || translate_y != 0.0 {
+                ctx.bounds_full = true;
+            }
+            cbox.translate_subtree(translate_x, translate_y);
             cbox.applied_offset = (0., 0.);
             cbox.applied_transform = (0., 0.);
         } else {

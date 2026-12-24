@@ -306,7 +306,42 @@ fn paint_placed_clip(
     let base_clip = painter.current_clip();
     let mut layers = crate::effects::Layers::default();
     let mut skip_until = 0;
-    for (index, step) in layout_ref.plan.iter().enumerate() {
+    let candidates = layout_ref.paint_candidates(
+        &placed,
+        params.scroll_x / scale,
+        params.scroll_y / scale,
+        scale,
+        Rect {
+            x: base_clip.x0 as f32,
+            y: base_clip.y0 as f32,
+            width: (base_clip.x1 - base_clip.x0).max(0) as f32,
+            height: (base_clip.y1 - base_clip.y0).max(0) as f32,
+        },
+        vp,
+    );
+    let n_steps = layout_ref.plan.len();
+    let mut cand_pos = 0usize;
+    let mut full_pos = 0usize;
+    loop {
+        let index = match &candidates {
+            Some(list) => {
+                if cand_pos >= list.len() {
+                    break;
+                }
+                let i = list[cand_pos] as usize;
+                cand_pos += 1;
+                i
+            }
+            None => {
+                if full_pos >= n_steps {
+                    break;
+                }
+                let i = full_pos;
+                full_pos += 1;
+                i
+            }
+        };
+        let step = &layout_ref.plan[index];
         if index < skip_until {
             continue;
         }
