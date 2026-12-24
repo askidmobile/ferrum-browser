@@ -267,6 +267,8 @@ pub struct JsRuntime {
     pub(crate) script_parser_docs: FxHashMap<NodeId, NodeId>,
     pub(crate) script_prep_docs: FxHashMap<NodeId, NodeId>,
     pub(crate) doc_current_scripts: FxHashMap<NodeId, NodeId>,
+    /// Per-document `Document.designMode` state ("on" when present).
+    pub(crate) design_mode_docs: FxHashMap<NodeId, bool>,
     pub pending_scripts: Vec<PendingDynamicScript>,
     pub written_scripts: VecDeque<PendingWrittenScript>,
     pub http_client: HttpClient,
@@ -734,6 +736,7 @@ impl JsRuntime {
             script_parser_docs: fx_hash_map(),
             script_prep_docs: fx_hash_map(),
             doc_current_scripts: fx_hash_map(),
+            design_mode_docs: fx_hash_map(),
             pending_scripts: Vec::new(),
             written_scripts: VecDeque::new(),
             http_client,
