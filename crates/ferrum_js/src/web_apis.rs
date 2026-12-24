@@ -10423,4 +10423,24 @@ mod script_idl_tests {
             ]
         );
     }
+
+    #[test]
+    fn timer_error_console_entry_includes_error_stack() {
+        let mut rt = runtime("<!doctype html><html><head></head><body></body></html>");
+        rt.eval_script(
+            "setTimeout(() => { const missing = undefined; missing.trim(); }, 0);",
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        rt.tick_timers_and_raf();
+        let entry = rt
+            .console
+            .iter()
+            .rev()
+            .find(|e| e.text.starts_with("Timer Error:"))
+            .expect("timer crash must be logged");
+        assert!(entry.text.contains("TypeError"), "missing type: {}", entry.text);
+        assert!(entry.text.contains("reading 'trim'"), "missing message: {}", entry.text);
+        assert!(entry.text.contains("\n    at "), "missing stack frames: {}", entry.text);
+    }
 }

@@ -118,7 +118,10 @@ impl JsRuntime {
         if let Err(err) = self.call_function(cb, this, args)
             && !crate::interrupt::requested()
         {
-            let msg = self.format_console_val(&err, 0);
+            let msg = match crate::errors::console_stack(self, &err) {
+                Some(stack) if !stack.is_empty() => stack,
+                _ => self.format_console_val(&err, 0),
+            };
             self.push_console_entry(ConsoleEntry {
                 level: LogLevel::Error,
                 text: format!("{label} Error: {msg}"),

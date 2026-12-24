@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### Диагностика: стек JS-ошибок в сообщениях таймеров
+
+- `vm/timers.rs::run_scheduled` для JS-исключений в `setTimeout`/`setInterval`/rAF/idle-колбэках теперь пишет в консоль `{Label} Error: <Error.stack>` вместо только сообщения; `errors::console_stack` строит текст из лениво собранного `Trace` или data-слота `stack`, не вызывая пользовательские accessors. Для не-Error бросков сохраняется прежний `format_console_val`. Это позволило локализовать `Timer Error: TypeError: Cannot read properties of undefined (reading 'trim')` из VisualEditor до модуля `ext.visualEditor.mwimage.core`; добавлен тест `timer_error_console_entry_includes_error_stack`.
+
 ### Client Hints: opt-in `Accept-CH` и `Sec-CH-Prefers-Color-Scheme`
 
 - В `ferrum_net::http::ClientHintsStore` (`HttpClient.client_hints`) добавлено per-origin хранилище opt-in из ответов `Accept-CH`: разбор списка токенов через запятую без учёта регистра (несколько одноимённых заголовков объединяются), привязка к `scheme://host[:port]`, замена прошлого набора для origin при новом `Accept-CH` и очистка пустым значением; ответы по HTTP не учитываются, неподдержанные токены и `Critical-CH` игнорируются. Хранилище общее для клонов `HttpClient`, живёт в пределах клиента/сессии и очищается вместе с данными сайта в панели сведений о сайте.
