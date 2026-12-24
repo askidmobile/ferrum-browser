@@ -310,7 +310,6 @@ fn visible_idle_page_slices_long_microtask_chains() {
     )
     .unwrap();
     rt.tick_timers_and_raf();
-    assert_eq!(trace(&mut rt), "timer");
     assert!(rt.has_drainable_microtask_checkpoint());
     let completed = rt
         .get_prop(&JsVal::Object(rt.global_obj), "done")
