@@ -1181,9 +1181,17 @@ fn layout_fingerprint(
             css_vp.reduced_motion,
         )
     };
-    fp.animations_active = js.any_node_has_active_animation(styles);
+    fp.animations_active = js.has_full_layout_animations(styles);
     fp.style_feedback = js.view.cascade.has_sizes()
-        || styles.values().any(|s| s.container_type != ferrum_css::ContainerType::Normal);
+        || js.view.cascade.has_container_type();
+    let layout_affecting = js.has_layout_affecting_animations(styles);
+    let summary_valid = js.view.cascade.summary_valid();
+    fp.style_checks_cached = summary_valid && !layout_affecting;
+    if fp.style_checks_cached {
+        fp.has_ch_dimensions = js.view.cascade.has_ch_dimensions();
+        fp.has_inline_relative_ruby = js.view.cascade.has_inline_relative_or_ruby();
+        fp.has_float = js.view.cascade.has_float();
+    }
     fp
 }
 
@@ -7222,26 +7230,91 @@ impl Tab {
             true
         };
         if !paint_only {
-            // Geometry changes need a new box tree, but the unchanged DOM,
-            // stylesheets, viewport and interaction still have the same cascade.
-            // If `@container` sizes exist on the page, check whether this animation
-            // actually changed any container's `(w, h)` before triggering a cascade.
+            // Geometry animation: reuse the previous box tree through the
+            // incremental updater when possible instead of rebuilding every
+            // frame. Pages with measured @container sizes keep the old path so
+            // a resized container can invalidate the cascade cleanly.
             let mut next_styles = (*self.styles).clone();
             next_styles.extend(layers);
-            ferrum_layout::resolve_line_heights(&mut next_styles, &mut js.fonts);
-            let next_tree = build_layout_tree(LayoutContext{
-                doc:&js.doc,styles:&next_styles,fonts:&mut js.fonts,images:&self.images,
-                viewport_w:(self.viewport_w/self.zoom).max(120.),
-                viewport_h:(self.viewport_h/self.zoom).max(120.),
-            });
-            if js.view.cascade.has_sizes() && next_tree.container_sizes() != *js.view.cascade.sizes() {
-                js.view.cascade.update_sizes(next_tree.container_sizes());
-                js.view.styles = Rc::clone(&self.styles);
-                js.view.layout = Some(Rc::clone(tree));
-                return false;
+            if js.animations_affect_font_metrics() {
+                ferrum_layout::resolve_line_heights(&mut next_styles, &mut js.fonts);
             }
-            self.styles = Rc::new(next_styles);
-            *tree = Rc::new(next_tree);
+            let css_vp = MediaViewport {
+                width: (self.viewport_w / self.zoom).max(120.0),
+                height: (self.viewport_h / self.zoom).max(120.0),
+                dark_mode: self.dark_mode,
+                reduced_motion: js.reduced_motion,
+            };
+            let sheets: Vec<Rc<Stylesheet>> = self
+                .stylesheets
+                .iter()
+                .map(|(_, sheet)| Rc::clone(sheet))
+                .collect();
+            let next_styles_rc = Rc::new(next_styles);
+            let fp = layout_fingerprint(
+                js,
+                &next_styles_rc,
+                &self.images,
+                &self.interaction,
+                &sheets,
+                css_vp,
+            );
+            let mut updated = false;
+            if !js.view.cascade.has_sizes()
+                && let Ok(plan) = ferrum_layout::plan_update(
+                    &**tree,
+                    &LayoutContext {
+                        doc: &js.doc,
+                        styles: &next_styles_rc,
+                        fonts: &mut js.fonts,
+                        images: &self.images,
+                        viewport_w: css_vp.width,
+                        viewport_h: css_vp.height,
+                    },
+                    &fp,
+                    Some(self.styles.as_ref()),
+                )
+            {
+                let tree_mut = Rc::make_mut(tree);
+                ferrum_layout::apply_update(
+                    tree_mut,
+                    LayoutContext {
+                        doc: &js.doc,
+                        styles: &next_styles_rc,
+                        fonts: &mut js.fonts,
+                        images: &self.images,
+                        viewport_w: css_vp.width,
+                        viewport_h: css_vp.height,
+                    },
+                    Some(&mut js.view.text_layout),
+                    plan,
+                );
+                js.view.text_layout.remove_entries(&tree_mut.pruned_dom_ids);
+                updated = true;
+            }
+            if !updated {
+                let next_tree = build_layout_tree(LayoutContext {
+                    doc: &js.doc,
+                    styles: &next_styles_rc,
+                    fonts: &mut js.fonts,
+                    images: &self.images,
+                    viewport_w: css_vp.width,
+                    viewport_h: css_vp.height,
+                });
+                if js.view.cascade.has_sizes()
+                    && next_tree.container_sizes() != *js.view.cascade.sizes()
+                {
+                    js.view.cascade.update_sizes(next_tree.container_sizes());
+                    js.view.styles = Rc::clone(&self.styles);
+                    js.view.layout = Some(Rc::clone(tree));
+                    return false;
+                }
+                *tree = Rc::new(next_tree);
+            }
+            if let Some(t) = Rc::get_mut(tree) {
+                t.fingerprint = Some(fp);
+            }
+            self.styles = next_styles_rc;
         } else {
             Rc::make_mut(&mut self.styles).extend(layers);
         }
@@ -7281,6 +7354,7 @@ impl Tab {
                 Rc::clone(&self.styles),
                 js.doc.dirty_generation,
                 js.doc.visual_generation,
+                js.doc.layout_generation,
             );
         }
         js.view.layout = Some(Rc::clone(tree));
@@ -7843,7 +7917,7 @@ impl Tab {
             let mut styles = js.view.cascade.compute(
                 &js.doc, &combined_sheets, css_vp, &self.interaction,
             );
-            js.sample_animations(&mut styles, &combined_sheets);
+            js.settle_styles(&mut styles, &combined_sheets);
             Rc::new(styles)
         };
         if !self.svg_cache.is_empty() {
@@ -7892,12 +7966,14 @@ impl Tab {
         let mut layout_elapsed_us = 0u32;
         if measured.is_none() {
             let lh_t0 = std::time::Instant::now();
-            ferrum_layout::resolve_line_heights(Rc::make_mut(&mut self.styles), &mut js.fonts);
+            if js.view.cascade.line_height_epoch() != Some(js.fonts.metrics_epoch())
+                || js.animations_affect_font_metrics()
+            {
+                ferrum_layout::resolve_line_heights(Rc::make_mut(&mut self.styles), &mut js.fonts);
+            }
             style_elapsed_us = style_elapsed_us
                 .saturating_add(lh_t0.elapsed().as_micros().min(u32::MAX as u128) as u32);
-            if js.view.cascade.has_sizes() || self.styles.values().any(|st|
-                st.container_type != ferrum_css::ContainerType::Normal
-            ) {
+            if js.view.cascade.has_sizes() || js.view.cascade.has_container_type() {
                 // Select background and mask resources from the *matching*
                 // container rules, not a provisional viewport-only style.
                 let lay_t0 = std::time::Instant::now();
@@ -15958,4 +16034,58 @@ mod scroll_blit_tests {
         }
         assert!(tab.rx.try_recv().is_err(), "the remainder must be drained");
     }
+    #[test]
+    fn transition_layout_refreshes_animated_layers_incrementally() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff;}
+            #probe{width:120px;max-height:300px;overflow:hidden;background:#2563eb;
+                   transition:max-height 200ms linear;}
+            body.flip #probe{max-height:100px;}
+            #probe div{height:400px;}
+        </style></head><body><div id="probe"><div></div></div></body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/transition-layout").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 240.0, height: 360.0 };
+        let mut tab = Tab::empty(83, url.clone(), http, &storage, vp.width, vp.height);
+        tab.reduced_motion = false;
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(240, 360);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        let probe = tab.doc().unwrap().get_element_by_id("probe").unwrap();
+        assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&probe].height, 300.0);
+
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("document.body.classList.add('flip');")
+            .unwrap();
+        tab.needs_style_and_layout = true;
+        tab.ensure_layout(&mut fonts);
+        let layout_ptr = Rc::as_ptr(tab.layout.as_ref().unwrap());
+        let count = tab
+            .js
+            .as_mut()
+            .unwrap()
+            .eval_script("document.getAnimations().length")
+            .unwrap();
+        assert_eq!(count.to_number(), 1.0, "max-height transition must be active");
+
+        std::thread::sleep(std::time::Duration::from_millis(70));
+        let _ = tab.js.as_mut().unwrap().tick_timers_and_raf();
+        tab.ensure_layout(&mut fonts);
+        let height = tab.layout.as_ref().unwrap().node_bounds[&probe].height;
+        assert!(
+            height < 300.0 && height > 100.0,
+            "transition must produce an intermediate max-height, got {height}"
+        );
+        assert_eq!(
+            Rc::as_ptr(tab.layout.as_ref().unwrap()),
+            layout_ptr,
+            "layout transition layers must update the tree incrementally"
+        );
+        tab.paint(&mut painter, &mut fonts, vp, false);
+    }
+
 }

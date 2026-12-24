@@ -1,13 +1,13 @@
 //! Retain the unanimated cascade, separately from the sampled styles seen
 //! by script and layout. No global keys or pointers into a previous document.
 use super::{
-    RuleIndex, adjust_box, compute_element_style_with_index, compute_node, flat_parent, parallel,
+    RuleIndex, adjust_box, compute_element_style_with_index, compute_element_style_with_lookup, compute_node, flat_parent, parallel,
     filter::{Filter, MAX_RELATIONAL, Relation, RelationBits},
     ua_stylesheet,
 };
 use crate::selector::{Combinator, ComplexSelector, CompoundSelector, PseudoClass, Specificity};
 use crate::{
-    ComputedStyle, Display, InteractionState, MediaViewport, Stylesheet,
+    ComputedStyle, Display, FloatMode, InteractionState, LengthVal, MediaViewport, Stylesheet,
 };
 use ferrum_html::{Document, ElementData, Namespace, NodeId, NodeKind};
 use std::{
@@ -460,6 +460,78 @@ impl SiblingIndex {
     }
 }
 
+/// Cheap aggregate flags over the last pure cascade map. They replace
+/// repeated O(N) scans of `HashMap<NodeId, ComputedStyle>` on every layout
+/// pass and let callers skip no-op animation/line-height passes.
+#[derive(Default, Clone, Copy)]
+struct StyleSummary {
+    count: usize,
+    motion: usize,
+    container: usize,
+    ch: usize,
+    inline_relative_ruby: usize,
+    floats: usize,
+    normal_line_height: usize,
+}
+
+fn style_has_motion(s: &ComputedStyle) -> bool {
+    s.motion.is_some()
+        || [&s.before_block, &s.after_block, &s.first_letter, &s.first_line]
+            .into_iter()
+            .any(|p| p.as_deref().is_some_and(|p| p.motion.is_some()))
+}
+
+fn style_has_ch(s: &ComputedStyle) -> bool {
+    [
+        &s.width,
+        &s.min_width,
+        &s.max_width,
+        &s.height,
+        &s.min_height,
+        &s.max_height,
+        &s.flex_basis,
+    ]
+    .into_iter()
+    .any(|l| matches!(l, LengthVal::Ch { .. }))
+}
+
+fn style_has_inline_relative_or_ruby(s: &ComputedStyle) -> bool {
+    s.position == crate::Position::Relative
+        && (s.display == Display::Inline || s.display.is_ruby_container())
+}
+
+fn style_has_float(s: &ComputedStyle) -> bool {
+    s.float != FloatMode::None
+        || s.before_block.as_deref().is_some_and(|b| b.float != FloatMode::None)
+        || s.after_block.as_deref().is_some_and(|b| b.float != FloatMode::None)
+}
+
+fn style_has_normal_line_height(s: &ComputedStyle) -> bool {
+    s.has_normal_line_height()
+        || [&s.before_block, &s.after_block, &s.first_letter, &s.first_line]
+            .into_iter()
+            .any(|p| p.as_deref().is_some_and(|p| p.has_normal_line_height()))
+}
+
+impl StyleSummary {
+    fn add(&mut self, s: &ComputedStyle) {
+        self.count += 1;
+        self.motion += usize::from(style_has_motion(s));
+        self.container += usize::from(s.container_type != crate::ContainerType::Normal);
+        self.ch += usize::from(style_has_ch(s));
+        self.inline_relative_ruby += usize::from(style_has_inline_relative_or_ruby(s));
+        self.floats += usize::from(style_has_float(s));
+        self.normal_line_height += usize::from(style_has_normal_line_height(s));
+    }
+    fn recompute(styles: &HashMap<NodeId, ComputedStyle>) -> Self {
+        let mut out = Self::default();
+        for st in styles.values() {
+            out.add(st);
+        }
+        out
+    }
+}
+
 #[derive(Default)]
 pub struct StyleCache {
     sheets: Vec<Rc<Stylesheet>>,
@@ -474,6 +546,14 @@ pub struct StyleCache {
     sizes: crate::container::Sizes,
     dirty_containers: HashSet<NodeId>,
     cpu_busy: Option<fn() -> bool>,
+    summary: StyleSummary,
+    summary_valid: bool,
+    last_recomputed: usize,
+    /// Font metrics epoch for which `last_styles`/entries carry resolved
+    /// `line-height: normal` values.
+    line_height_epoch: Option<u64>,
+    /// Nodes recomputed by the last cascade pass (fresh or invalidated).
+    last_fresh: Vec<NodeId>,
 }
 
 impl StyleCache {
@@ -499,6 +579,10 @@ impl StyleCache {
             viewport.dark_mode,
             viewport.reduced_motion,
         ));
+        self.summary = StyleSummary::default();
+        self.summary_valid = false;
+        self.line_height_epoch = None;
+        self.last_fresh.clear();
         if self.doc_epoch != doc.epoch.get() {
             // A different arena must never reuse cached entries.
             self.nodes = Elements::default();
@@ -537,6 +621,49 @@ impl StyleCache {
     pub fn sizes(&self) -> &crate::container::Sizes { &self.sizes }
     pub fn has_sizes(&self) -> bool { !self.sizes.is_empty() }
     pub fn has_viewport(&self) -> bool { self.viewport.is_some() }
+
+    /// Whether cached aggregate flags describe the last cascade result.
+    pub fn summary_valid(&self) -> bool { self.summary_valid }
+    pub fn style_count(&self) -> usize { self.summary.count }
+    pub fn has_motion(&self) -> bool { self.summary_valid && self.summary.motion > 0 }
+    pub fn has_container_type(&self) -> bool {
+        self.summary_valid && self.summary.container > 0
+    }
+    pub fn has_ch_dimensions(&self) -> bool {
+        self.summary_valid && self.summary.ch > 0
+    }
+    pub fn has_inline_relative_or_ruby(&self) -> bool {
+        self.summary_valid && self.summary.inline_relative_ruby > 0
+    }
+    pub fn has_float(&self) -> bool { self.summary_valid && self.summary.floats > 0 }
+    pub fn has_normal_line_height(&self) -> bool {
+        self.summary_valid && self.summary.normal_line_height > 0
+    }
+    /// Number of nodes whose styles were freshly computed in the last pass.
+    pub fn last_recomputed(&self) -> usize { self.last_recomputed }
+    pub fn line_height_epoch(&self) -> Option<u64> { self.line_height_epoch }
+    pub fn fresh_nodes(&self) -> &[NodeId] { &self.last_fresh }
+
+    /// Records line heights resolved from `fonts` (epoch) back into the
+    /// persistent pure-cascade snapshot and cached entries.
+    pub fn adopt_resolved_line_heights(
+        &mut self,
+        styles: &HashMap<NodeId, ComputedStyle>,
+        epoch: u64,
+        all: bool,
+    ) {
+        let ids: Vec<NodeId> = if all {
+            styles.keys().copied().collect()
+        } else {
+            self.last_fresh.clone()
+        };
+        for id in ids {
+            if let Some(st) = styles.get(&id) {
+                self.nodes.set_style(id, st);
+            }
+        }
+        self.line_height_epoch = Some(epoch);
+    }
 
     pub fn covers(&self, sheets: &[Rc<Stylesheet>], viewport: MediaViewport) -> bool {
         self.viewport == Some((viewport.width, viewport.height, viewport.dark_mode, viewport.reduced_motion))
@@ -630,10 +757,13 @@ impl StyleCache {
             .chain(author.iter().map(Rc::as_ref))
             .collect();
         if self.doc_epoch != doc.epoch.get() {
-            // A different arena must never reuse cached entries, even when the
-            // stylesheet set happens to be identical.
+            // A different arena must never reuse cached entries.
             self.nodes = Elements::default();
             self.doc_epoch = doc.epoch.get();
+            self.summary = StyleSummary::default();
+            self.summary_valid = false;
+            self.line_height_epoch = None;
+            self.last_fresh.clear();
         }
         if !self.covers(author, viewport) {
             self.reindex(doc, author, &sheets, viewport);
@@ -647,12 +777,16 @@ impl StyleCache {
             self.nodes = Elements::default();
             self.doc_epoch = doc.epoch.get();
             self.dirty_containers.clear();
-            return pass.run(doc.root(), None, lanes);
+            self.line_height_epoch = None;
+            let styles = pass.run(doc.root(), None, lanes);
+            let fresh: Vec<NodeId> = styles.keys().copied().collect();
+            return self.finish_styles(styles, fresh);
         }
         // On cold start, cascade first so `display: none` subtrees (such as a
         // 130K-option `<datalist>`) are never materialized into `Elements`.
         if self.nodes.entries.is_empty() {
             self.dirty_containers.clear();
+            self.line_height_epoch = None;
             let styles = pass.run(doc.root(), None, lanes);
             if self.nodes.populate(
                 doc,
@@ -666,26 +800,156 @@ impl StyleCache {
                 self.nodes = Elements::default();
                 self.doc_epoch = doc.epoch.get();
             }
-            return styles;
+            let fresh: Vec<NodeId> = styles.keys().copied().collect();
+            return self.finish_styles(styles, fresh);
         }
         // Shadow hosts, shadow-scoped nodes, and slotted light-DOM children
         // always recompute fresh (never_reuse), while pure light-DOM subtrees
         // safely reuse cached styles even when the document has shadow roots.
         let dirty_containers = std::mem::take(&mut self.dirty_containers);
-        let cache = if self.nodes.prepare(
+        if !self.nodes.prepare(
             doc,
             interaction,
             &self.index.relational,
             &self.siblings,
             &dirty_containers,
         ) {
-            Some(&mut self.nodes)
-        } else {
             self.nodes = Elements::default();
             self.doc_epoch = doc.epoch.get();
-            None
-        };
-        pass.run(doc.root(), cache, lanes)
+            self.summary = StyleSummary::default();
+            self.summary_valid = false;
+            self.line_height_epoch = None;
+            let styles = pass.run(doc.root(), None, lanes);
+            let fresh: Vec<NodeId> = styles.keys().copied().collect();
+            return self.finish_styles(styles, fresh);
+        }
+        // Localized delta path: when `prepare` invalidated only a small set of
+        // elements (a class toggle on one leaf, an inline style edit, an added
+        // child), recompute just those nodes against the already-cached entry
+        // map instead of walking and filter-matching the whole document. Any
+        // ambiguity (shadow trees, container reflow, large batches, SVG) falls
+        // back to the full pass below.
+        const FAST_DELTA_MAX: usize = 512;
+        let invalid = self.nodes.invalid_nodes.clone();
+        let delta_eligible = self.summary_valid
+            && dirty_containers.is_empty()
+            && !doc.has_shadow_trees()
+            && self.nodes.invalid_count <= FAST_DELTA_MAX
+            && invalid.len() == self.nodes.invalid_count
+            && self.nodes.entries.iter().all(|(id, e)| {
+                if e.invalid {
+                    doc.as_element(*id).is_some_and(|el| {
+                        el.namespace != Namespace::Svg && el.tag_name != "svg"
+                    })
+                } else {
+                    e.style.is_some()
+                }
+            });
+        if delta_eligible {
+            let mut overlay: HashMap<NodeId, ComputedStyle> =
+                HashMap::with_capacity(invalid.len());
+            let mut ok = true;
+            for &id in &invalid {
+                // Descendants of a `display: none` ancestor are not part of
+                // the cascade output; fall back to the pruning full walk.
+                let mut anc = flat_parent(doc, id);
+                while let Some(parent) = anc {
+                    let hidden = overlay
+                        .get(&parent)
+                        .cloned()
+                        .or_else(|| {
+                            self.nodes.entries.get(&parent).and_then(|e| e.style.clone())
+                        })
+                        .is_some_and(|st| st.display == Display::None);
+                    if hidden {
+                        ok = false;
+                        break;
+                    }
+                    anc = flat_parent(doc, parent);
+                }
+                if !ok {
+                    break;
+                }
+                let style = compute_element_style_with_lookup(
+                    doc,
+                    doc.root(),
+                    id,
+                    &sheets,
+                    &self.index,
+                    viewport,
+                    interaction,
+                    &self.sizes,
+                    |nid| {
+                        if nid == id {
+                            None
+                        } else {
+                            overlay
+                                .get(&nid)
+                                .cloned()
+                                .or_else(|| self.nodes.entries.get(&nid).and_then(|e| e.style.clone()))
+                        }
+                    },
+                );
+                match style {
+                    Some(style) if style.display == Display::None => {
+                        // Hiding a subtree drops descendants from the cascade;
+                        // let the full walk prune them.
+                        ok = false;
+                        break;
+                    }
+                    Some(style) => {
+                        overlay.insert(id, style);
+                    }
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                for (&id, style) in &overlay {
+                    self.nodes.set_style_valid(id, style);
+                }
+                let mut styles = HashMap::with_capacity(self.nodes.entries.len());
+                let mut summary = StyleSummary::default();
+                for (&id, entry) in &self.nodes.entries {
+                    let Some(style) = entry.style.as_ref() else {
+                        ok = false;
+                        break;
+                    };
+                    if entry.invalid && !overlay.contains_key(&id) {
+                        ok = false;
+                        break;
+                    }
+                    summary.add(style);
+                    styles.insert(id, style.clone());
+                }
+                if ok {
+                    self.summary = summary;
+                    self.summary_valid = true;
+                    self.last_recomputed = invalid.len();
+                    self.last_fresh = invalid;
+                    return styles;
+                }
+                // Should be unreachable after the eligibility check; keep the
+                // cache consistent and fall through to the full pass.
+            }
+        }
+        let styles = pass.run(doc.root(), Some(&mut self.nodes), lanes);
+        let fresh = self.nodes.take_fresh_nodes();
+        self.finish_styles(styles, fresh)
+    }
+
+    fn finish_styles(
+        &mut self,
+        styles: HashMap<NodeId, ComputedStyle>,
+        fresh: Vec<NodeId>,
+    ) -> HashMap<NodeId, ComputedStyle> {
+        self.summary = StyleSummary::recompute(&styles);
+        self.summary_valid = true;
+        self.last_recomputed = styles.len();
+        self.last_fresh = fresh;
+        styles
     }
 
     /// Fast O(|changed_path|) localized style recomputation when ONLY
@@ -969,6 +1233,11 @@ impl StyleCache {
                 }
             }
         }
+        // Hover recomputed nodes bypassed `compute`; drop the persistent pure
+        // map so the next full pass rebuilds a consistent base.
+        self.summary_valid = false;
+        self.line_height_epoch = None;
+        self.last_fresh.clear();
         for &id in changed_nodes {
             if let Some(entry) = self.nodes.entries.get_mut(&id) {
                 entry.state.flags[8] = interaction.hovered.contains(&id);
@@ -1185,6 +1454,10 @@ pub(super) struct Elements {
     dom_generation: u64,
     dom_unchanged: bool,
     pub(super) invalid_count: usize,
+    /// Preorder list of entries marked invalid by the latest `prepare`.
+    pub(super) invalid_nodes: Vec<NodeId>,
+    /// Nodes whose cached entry was written fresh by the latest pass.
+    fresh_nodes: Vec<NodeId>,
 }
 
 fn is_empty_element(doc: &Document, node: NodeId) -> bool {
@@ -1255,12 +1528,27 @@ impl Elements {
         if e.invalid { None } else { e.style.as_ref() }
     }
     pub(super) fn store(&mut self, id: NodeId, style: &ComputedStyle) {
+        self.fresh_nodes.push(id);
         if let Some(e) = self.entries.get_mut(&id)
             && !e.never_reuse
         {
             e.style = Some(style.clone());
             e.invalid = false;
         }
+    }
+    fn set_style(&mut self, id: NodeId, style: &ComputedStyle) {
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.style = Some(style.clone());
+        }
+    }
+    fn set_style_valid(&mut self, id: NodeId, style: &ComputedStyle) {
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.style = Some(style.clone());
+            e.invalid = false;
+        }
+    }
+    fn take_fresh_nodes(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.fresh_nodes)
     }
     pub(super) fn known_no_svg(&self, id: NodeId) -> bool {
         self.dom_unchanged
@@ -1282,6 +1570,9 @@ impl Elements {
         siblings: &SiblingIndex,
         styles: &HashMap<NodeId, ComputedStyle>,
     ) -> bool {
+        self.invalid_nodes.clear();
+        self.invalid_count = 0;
+        self.fresh_nodes.clear();
         let Some(root) = doc.document_element() else {
             return false;
         };
@@ -1392,6 +1683,8 @@ impl Elements {
         let Some(root) = doc.document_element() else {
             return false;
         };
+        self.invalid_nodes.clear();
+        self.fresh_nodes.clear();
         self.dom_unchanged = self.dom_generation == doc.dirty_generation;
         self.dom_generation = doc.dirty_generation;
         let within: HashSet<_> = interaction
@@ -1630,6 +1923,9 @@ impl Elements {
             || siblings.decl_positional;
         for id in order {
             let e = &self.entries[&id];
+            if e.invalid {
+                self.invalid_nodes.push(id);
+            }
             let parent_invalid = e.invalid;
             // Children at or after `from` are invalidated; `usize::MAX` keeps
             // every surviving sibling cached.
@@ -1689,6 +1985,15 @@ impl Elements {
             if let Some(entry) = self.entries.get_mut(&cid) {
                 invalid_count += usize::from(!entry.invalid);
                 entry.invalid = true;
+            }
+        }
+        if !dirty_containers.is_empty() {
+            for &cid in dirty_containers {
+                if self.entries.get(&cid).is_some_and(|e| e.invalid)
+                    && !self.invalid_nodes.contains(&cid)
+                {
+                    self.invalid_nodes.push(cid);
+                }
             }
         }
         self.invalid_count = invalid_count;
@@ -3373,4 +3678,88 @@ mod tests {
             "span must follow the clone's own tree, not the original's"
         );
     }
+    #[test]
+    fn localized_delta_recomputes_only_changed_leaf_and_matches_full_cascade() {
+        let mut doc = parse_html(
+            "<body><div id=a class=box><span id=s class=marker>hi</span></div>\
+             <div id=b class=box>two</div></body>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            ":root { --ink: rgb(1, 2, 3); } \
+             body.theme { --ink: rgb(9, 8, 7); } \
+             .box { color: rgb(10, 10, 10); outline-color: var(--ink); } \
+             .box.hot { color: rgb(200, 10, 10); width: 30px; } \
+             #a:has(.hot) span { font-weight: 700; }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let s0 = cache.compute(&doc, &sheets, vp, &state);
+        assert!(cache.summary_valid());
+        assert_eq!(cache.style_count(), s0.len());
+        assert!(!cache.has_motion());
+        assert!(!cache.has_ch_dimensions());
+        assert!(!cache.has_container_type());
+
+        let a = doc.get_element_by_id("a").unwrap();
+        let b = doc.get_element_by_id("b").unwrap();
+        let span = doc.get_element_by_id("s").unwrap();
+        doc.set_attribute(span, "class", "marker hot");
+        let s1 = cache.compute(&doc, &sheets, vp, &state);
+        assert!(
+            cache.last_recomputed() <= 8,
+            "leaf class toggle must only recompute the localized delta, got {}",
+            cache.last_recomputed()
+        );
+        assert_eq!(s1[&span].font_weight, 700);
+        assert_eq!(s1[&b].color, crate::CssColor::rgb(10, 10, 10));
+        doc.set_attribute(a, "class", "box hot");
+        let s1 = cache.compute(&doc, &sheets, vp, &state);
+        assert_eq!(s1[&a].color, crate::CssColor::rgb(200, 10, 10));
+        assert_eq!(s1[&a].width, crate::LengthVal::Px(30.0));
+        // The delta result must match a cold cascade value-for-value.
+        let expected =
+            compute_styles_from_root(&doc, doc.root(), sheets.iter().map(Rc::as_ref), vp, &state);
+        assert_eq!(s1.len(), expected.len());
+        for (id, st) in &s1 {
+            assert_eq!(st, &expected[id], "delta mismatch on {id:?}");
+        }
+
+        // Body-level custom property change invalidates the subtree; correctness
+        // matters even when it falls back to the full pass.
+        doc.set_attribute(doc.body().unwrap(), "class", "theme");
+        let s2 = cache.compute(&doc, &sheets, vp, &state);
+        assert_eq!(s2[&a].outline_color, Some(crate::CssColor::rgb(9, 8, 7)));
+        assert_eq!(s2[&b].outline_color, Some(crate::CssColor::rgb(9, 8, 7)));
+        let expected =
+            compute_styles_from_root(&doc, doc.root(), sheets.iter().map(Rc::as_ref), vp, &state);
+        for (id, st) in &s2 {
+            assert_eq!(st, &expected[id], "theme delta mismatch on {id:?}");
+        }
+    }
+
+    #[test]
+    fn style_summary_flags_track_motion_ch_container_and_normal_line_height() {
+        let doc = parse_html(
+            "<div id=c style='container-type:inline-size; width:10ch; transition:color 1s; color:red'>x</div>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            "#c { line-height: normal; transition: color 1s linear; }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let styles = cache.compute(&doc, &sheets, vp, &state);
+        assert!(cache.summary_valid());
+        assert_eq!(cache.style_count(), styles.len());
+        assert!(cache.has_motion());
+        assert!(cache.has_ch_dimensions());
+        assert!(cache.has_container_type());
+        assert!(cache.has_normal_line_height());
+        assert!(!cache.has_float());
+        assert!(!cache.has_inline_relative_or_ruby());
+    }
+
 }

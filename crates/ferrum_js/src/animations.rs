@@ -495,6 +495,7 @@ pub(crate) fn is_paint_only_property(name: &str) -> bool {
             | "translate"
             | "rotate"
             | "scale"
+            | "color"
             | "background-color"
             | "background-position"
             | "background-position-x"
@@ -512,8 +513,20 @@ pub(crate) fn is_paint_only_property(name: &str) -> bool {
             | "box-shadow"
             | "filter"
             | "clip-path"
+            | "outline-color"
+            | "outline-width"
+            | "outline-style"
+            | "outline-offset"
+            | "text-decoration-color"
+            | "text-emphasis-color"
+            | "caret-color"
+            | "column-rule-color"
+            | "accent-color"
             | "fill"
             | "stroke"
+            | "stop-color"
+            | "flood-color"
+            | "lighting-color"
             | "fill-opacity"
             | "stroke-opacity"
             | "stroke-width"
@@ -1580,6 +1593,141 @@ impl JsRuntime {
             .any(|m| nodes.contains_key(&m.target))
     }
 
+    /// Active animation/transition targeting a styled node whose sampled
+    /// properties can change layout geometry (not only paint output).
+    pub fn has_layout_affecting_animations(
+        &self,
+        nodes: &HashMap<NodeId, ComputedStyle>,
+    ) -> bool {
+        self.animations.active.iter().any(|&id| {
+            animation(self, id)
+                .and_then(|a| effect(self, a.effect))
+                .is_some_and(|e| {
+                    e.target.is_some_and(|t| nodes.contains_key(&t))
+                        && self.effect_layout_affecting(e, e.target.unwrap())
+                })
+        }) || self
+            .animations
+            .mirrored
+            .iter()
+            .any(|m| nodes.contains_key(&m.target))
+    }
+
+    /// Active animations that must force a full layout rebuild because they
+    /// can change box tree structure (display) or text line layout, or flip a
+    /// transformed containing block on a non-leaf. Geometry-only animations
+    /// (width/top/max-height) can safely use the incremental layout update.
+    pub fn has_full_layout_animations(&self, nodes: &HashMap<NodeId, ComputedStyle>) -> bool {
+        self.animations.active.iter().any(|&id| {
+            animation(self, id)
+                .and_then(|a| effect(self, a.effect))
+                .is_some_and(|e| {
+                    e.target.is_some_and(|t| nodes.contains_key(&t))
+                        && self.effect_requires_full_layout_animation(e, e.target.unwrap())
+                })
+        }) || self
+            .animations
+            .mirrored
+            .iter()
+            .any(|m| nodes.contains_key(&m.target))
+    }
+
+    /// Active animations that can change font metrics and therefore require
+    /// re-resolving `line-height: normal`.
+    pub fn animations_affect_font_metrics(&self) -> bool {
+        if !self.animations.mirrored.is_empty() {
+            return true;
+        }
+        let font_prop = |name: &str| {
+            let name = name.strip_prefix("-webkit-").unwrap_or(name);
+            matches!(
+                name,
+                "all"
+                    | "font"
+                    | "font-size"
+                    | "font-family"
+                    | "font-weight"
+                    | "font-style"
+                    | "font-variant"
+                    | "line-height"
+            )
+        };
+        self.animations.active.iter().any(|&id| {
+            animation(self, id)
+                .and_then(|a| effect(self, a.effect))
+                .is_some_and(|e| {
+                    if let Some((key, _, _)) = &e.transition {
+                        return font_prop(key);
+                    }
+                    e.frames.iter().any(|f| {
+                        f.values.iter().any(|(k, _)| font_prop(k))
+                    })
+                })
+        })
+    }
+
+    fn target_has_flat_children(&self, target: NodeId) -> bool {
+        self.doc
+            .nodes
+            .get(target.0)
+            .is_some_and(|n| n.first_child.is_some())
+            || self.doc.shadow_root(target).is_some()
+    }
+
+    fn effect_layout_affecting(&self, e: &Effect, target: NodeId) -> bool {
+        if effect_animates_display(e) {
+            return true;
+        }
+        let has_children = self.target_has_flat_children(target);
+        let affects = |name: &str| -> bool {
+            let name = name.strip_prefix("-webkit-").unwrap_or(name);
+            if is_transform_property(name) {
+                has_children
+            } else {
+                !is_paint_only_property(name)
+            }
+        };
+        if let Some((key, _, _)) = &e.transition {
+            return affects(key);
+        }
+        e.frames
+            .iter()
+            .any(|f| f.values.iter().any(|(key, _)| affects(key)))
+    }
+
+    fn effect_requires_full_layout_animation(&self, e: &Effect, target: NodeId) -> bool {
+        if effect_animates_display(e) {
+            return true;
+        }
+        let has_children = self.target_has_flat_children(target);
+        let full = |name: &str| -> bool {
+            let name = name.strip_prefix("-webkit-").unwrap_or(name);
+            (is_transform_property(name) && has_children)
+                || matches!(
+                    name,
+                    "all"
+                        | "font-size"
+                        | "font-family"
+                        | "font-weight"
+                        | "font-style"
+                        | "font-variant"
+                        | "line-height"
+                        | "letter-spacing"
+                        | "word-spacing"
+                        | "white-space"
+                        | "content"
+                        | "container-type"
+                        | "container-name"
+                )
+        };
+        if let Some((key, _, _)) = &e.transition {
+            return full(key);
+        }
+        e.frames
+            .iter()
+            .any(|f| f.values.iter().any(|(key, _)| full(key)))
+    }
+
     /// Reconciles and samples CSS animations/transitions ONLY for `delta` nodes in
     /// O(|delta| + |active|) time without running a full-document `sample_animations`.
     /// Returns `false` if any active or newly started effect touches `display`.
@@ -1701,6 +1849,18 @@ impl JsRuntime {
         styles: &mut HashMap<NodeId, ComputedStyle>,
         sheets: &[std::rc::Rc<ferrum_css::Stylesheet>],
     ) {
+        // Nothing can be active and no computed style declares motion rules:
+        // reconciliation and sampling would be a no-op O(N) scan.
+        if self.animations.active.is_empty()
+            && self.animations.mirrored.is_empty()
+            && self.animations.css.is_empty()
+            && self.view.cascade.summary_valid()
+            && !self.view.cascade.has_motion()
+        {
+            self.animations.underlying.clear();
+            self.animations.compositable = true;
+            return;
+        }
         css::sync(self, styles, sheets);
         let mut underlying = HashMap::new();
         let mut pre_displays: HashMap<NodeId, ferrum_css::Display> = HashMap::new();

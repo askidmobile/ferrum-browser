@@ -8,6 +8,7 @@ use ferrum_layout::{
     LayoutContext, LayoutNode, LayoutTree, build_layout_tree, measure_text_control,
 };
 use ferrum_render::FontSystem;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -151,6 +152,23 @@ impl StyleSources {
         combined_sheets
     }
 }
+fn style_stage_detail(rendering: bool, styled: usize) -> String {
+    if rendering {
+        format!("Observer style ({styled} styled)")
+    } else {
+        format!("Forced style ({styled} styled)")
+    }
+}
+
+fn layout_stage_detail(rendering: bool, styled: usize, suffix: &str) -> String {
+    let prefix = if rendering { "Observer layout" } else { "Forced layout" };
+    if suffix.is_empty() {
+        format!("{prefix} ({styled} styled)")
+    } else {
+        format!("{prefix} ({styled} styled, {suffix})")
+    }
+}
+
 fn visit_into(
     boxes: &mut HashMap<NodeId, BoxMetrics>,
     doc: &Document,
@@ -276,6 +294,28 @@ impl JsRuntime {
     /// Both synchronous CSSOM reads and paints settle the same container
     /// queries. Every pass starts with the unanimated cascade; layout uses
     /// the previous pass's content-box sizes, never its painted bounds.
+    /// Resolve `line-height: normal` and CSP/JS animation samples for a fresh
+    /// cascade map. Line-height resolution is incremental across passes when
+    /// font metrics are unchanged and no active animation touches fonts.
+    pub fn settle_styles(
+        &mut self,
+        styles: &mut HashMap<NodeId, ComputedStyle>,
+        sheets: &[Rc<Stylesheet>],
+    ) {
+        let font_anim = self.animations_affect_font_metrics();
+        if !font_anim {
+            ferrum_layout::resolve_line_heights_cached(
+                &mut self.view.cascade,
+                styles,
+                &mut self.fonts,
+            );
+        }
+        self.sample_animations(styles, sheets);
+        if font_anim || self.animations_affect_font_metrics() {
+            ferrum_layout::resolve_line_heights(styles, &mut self.fonts);
+        }
+    }
+
     pub fn layout_with_containers(
         &mut self,
         styles: &mut Rc<HashMap<NodeId, ComputedStyle>>,
@@ -294,8 +334,15 @@ impl JsRuntime {
             });
             // One additional pass per depth of nested changes. Guard sites
             // with pathological depth or unstable layout against a spin.
-            if round >= 8 || (!self.view.cascade.has_sizes() &&
-                !styles.values().any(|s|s.container_type != ferrum_css::ContainerType::Normal))
+            let has_containers = if self.view.cascade.summary_valid() {
+                self.view.cascade.has_container_type()
+            } else {
+                styles
+                    .values()
+                    .any(|s| s.container_type != ferrum_css::ContainerType::Normal)
+            };
+            if round >= 8
+                || (!self.view.cascade.has_sizes() && !has_containers)
                 || !self.view.cascade.update_sizes(tree.container_sizes())
             {
                 return Rc::new(tree);
@@ -303,8 +350,7 @@ impl JsRuntime {
             let mut next = self.view.cascade.compute(
                 &self.doc, sheets, vp, &self.view.sources.interaction,
             );
-            self.sample_animations(&mut next, sheets);
-            ferrum_layout::resolve_line_heights(&mut next, &mut self.fonts);
+            self.settle_styles(&mut next, sheets);
             *styles = Rc::new(next);
         }
         unreachable!()
@@ -734,10 +780,9 @@ impl JsRuntime {
             return;
         }
         self.view.sources.interaction.focused = self.focused_node_in_main_doc();
-        let style_count_hint = self.doc.nodes.len();
         let styles = self.with_perf_stage(
             crate::PerfStage::Style,
-            |_| format!("Forced style ({style_count_hint} nodes)"),
+            |rt| format!("Forced style ({} styled)", rt.view.cascade.style_count()),
             |rt| {
                 let mut s = rt.view.cascade.compute(
                     &rt.doc,
@@ -745,8 +790,7 @@ impl JsRuntime {
                     vp,
                     &rt.view.sources.interaction,
                 );
-                rt.sample_animations(&mut s, &sheets);
-                ferrum_layout::resolve_line_heights(&mut s, &mut rt.fonts);
+                rt.settle_styles(&mut s, &sheets);
                 s
             },
         );
@@ -947,10 +991,9 @@ impl JsRuntime {
             &self.doc, self.scripting_enabled, self.csp.as_ref(), vp,
         );
         self.view.sources.interaction.focused = self.focused_node_in_main_doc();
-        let node_count = self.doc.nodes.len();
         let styles = self.with_perf_stage(
             crate::PerfStage::Style,
-            |_| format!("Forced style ({node_count} nodes)"),
+            |rt| style_stage_detail(rendering, rt.view.cascade.style_count()),
             |rt| {
                 let mut s = rt.view.cascade.compute(
                     &rt.doc,
@@ -958,129 +1001,211 @@ impl JsRuntime {
                     vp,
                     &rt.view.sources.interaction,
                 );
-                rt.sample_animations(&mut s, &sheets);
-                ferrum_layout::resolve_line_heights(&mut s, &mut rt.fonts);
+                rt.settle_styles(&mut s, &sheets);
                 s
             },
         );
-        let mut styles = Rc::new(styles);
-        // Fingerprint of this pass's inputs, shared by the incremental
-        // attempt below and the full rebuild fallback.
-        let mut fp = {
-            let probe = LayoutContext {
-                doc: &self.doc,
-                styles: &styles,
-                fonts: &mut self.fonts,
-                images: &self.images,
-                viewport_w: vp.width,
-                viewport_h: vp.height,
-            };
-            ferrum_layout::compute_fingerprint(
-                &probe,
-                &sheets,
-                self.view.images_layout_revision,
-                &self.view.sources.interaction,
-                vp.dark_mode,
-                vp.reduced_motion,
-            )
-        };
-        fp.animations_active = self.any_node_has_active_animation(&styles);
-        fp.style_feedback = self.view.cascade.has_sizes()
-            || styles
-                .values()
-                .any(|s| s.container_type != ferrum_css::ContainerType::Normal);
-        // Try the incremental relayout of the script-side tree first. A
-        // geometry read must observe every previous write: the update runs
-        // before the answer is served, guided by DOM subtree stamps.
-        let mut incremental: Option<Rc<LayoutTree>> = None;
-        if let Some(mut rc) = self.view.layout.take() {
-            // Plan while the tree is still shared: an ineligible pass must
-            // not pay for the `Rc::make_mut` deep clone.
-            let prev_styles = self.view.layout_styles.upgrade();
-            let plan = ferrum_layout::plan_update(
-                &rc,
-                &LayoutContext {
-                    doc: &self.doc,
-                    styles: &styles,
-                    fonts: &mut self.fonts,
-                    images: &self.images,
-                    viewport_w: vp.width,
-                    viewport_h: vp.height,
-                },
-                &fp,
-                prev_styles.as_deref(),
-            );
-            let updated = match plan {
-                Ok(plan) => {
-                    let tree = Rc::make_mut(&mut rc);
-                    ferrum_layout::apply_update(
-                        tree,
-                        LayoutContext {
-                            doc: &self.doc,
+        let hit = Cell::new("");
+        self.with_perf_stage(
+            crate::PerfStage::Layout,
+            |rt| layout_stage_detail(rendering, rt.view.cascade.style_count(), hit.get()),
+            |rt| {
+                let mut styles = Rc::new(styles);
+                // Fingerprint of this pass's inputs, shared by the incremental
+                // attempt below and the full rebuild fallback.
+                let mut fp = {
+                    let probe = LayoutContext {
+                        doc: &rt.doc,
+                        styles: &styles,
+                        fonts: &mut rt.fonts,
+                        images: &rt.images,
+                        viewport_w: vp.width,
+                        viewport_h: vp.height,
+                    };
+                    ferrum_layout::compute_fingerprint(
+                        &probe,
+                        &sheets,
+                        rt.view.images_layout_revision,
+                        &rt.view.sources.interaction,
+                        vp.dark_mode,
+                        vp.reduced_motion,
+                    )
+                };
+                // Paint-only and geometry-only animations can use incremental
+                // updates; only box-structure/text-layout animations force a
+                // full rebuild.
+                fp.animations_active = rt.has_full_layout_animations(&styles);
+                fp.style_feedback = rt.view.cascade.has_sizes()
+                    || rt.view.cascade.has_container_type();
+                let layout_affecting = rt.has_layout_affecting_animations(&styles);
+                let summary_valid = rt.view.cascade.summary_valid();
+                fp.style_checks_cached = summary_valid && !layout_affecting;
+                if fp.style_checks_cached {
+                    fp.has_ch_dimensions = rt.view.cascade.has_ch_dimensions();
+                    fp.has_inline_relative_ruby =
+                        rt.view.cascade.has_inline_relative_or_ruby();
+                    fp.has_float = rt.view.cascade.has_float();
+                }
+
+                // Paint-only fast path: when only class/style attributes changed
+                // (layout_generation unchanged), layout inputs match, and every
+                // style delta is paint-only, patch paint styles in place
+                // without running incremental layout or capture.
+                let prev_styles = rt.view.layout_styles.upgrade();
+                if !layout_affecting
+                    && summary_valid
+                    && rt.view.layout_generation == Some(rt.doc.layout_generation)
+                    && let (Some(prev), Some(tree)) =
+                        (prev_styles.as_ref(), rt.view.layout.as_ref())
+                    && tree
+                        .fingerprint
+                        .as_ref()
+                        .is_some_and(|pf| pf.same_layout_inputs(&fp))
+                    && prev.len() == styles.len()
+                {
+                    let mut changed: HashMap<NodeId, ComputedStyle> = HashMap::new();
+                    let mut paint_only = true;
+                    for (&id, new_st) in styles.iter() {
+                        let Some(old_st) = prev.get(&id) else {
+                            paint_only = false;
+                            break;
+                        };
+                        if old_st.same_data(new_st) {
+                            continue;
+                        }
+                        if !ferrum_layout::is_paint_only_change(old_st, new_st) {
+                            paint_only = false;
+                            break;
+                        }
+                        changed.insert(id, new_st.clone());
+                    }
+                    if paint_only
+                        && !changed.is_empty()
+                        && !tree.affects_typographic_pseudo_runs(&changed)
+                        && let Some(mut rc) = rt.view.layout.take()
+                    {
+                        Rc::make_mut(&mut rc).update_paint_styles(&changed);
+                        rt.view.capture_epoch = rt.view.capture_epoch.wrapping_add(1).max(1);
+                        rt.view.styles = styles;
+                        rt.view.layout_styles = Rc::downgrade(&rt.view.styles);
+                        rt.view.generation = Some(rt.doc.dirty_generation);
+                        rt.view.visual_generation = Some(rt.doc.visual_generation);
+                        rt.view.style_generation = Some(rt.doc.visual_generation);
+                        rt.view.layout_generation = Some(rt.doc.layout_generation);
+                        rt.view.observers.dirty = true;
+                        rt.view.prepared = true;
+                        rt.view.fallback_styles.clear();
+                        rt.view.fallback_key = None;
+                        rt.realms.invalidate_all_layouts();
+                        rt.view.layout = Some(rc);
+                        rt.view.layout_cost += started.elapsed();
+                        hit.set("paint-only");
+                        return;
+                    }
+                    if paint_only && changed.is_empty() {
+                        // Identical computed styles: only refresh generations.
+                        rt.view.generation = Some(rt.doc.dirty_generation);
+                        rt.view.visual_generation = Some(rt.doc.visual_generation);
+                        rt.view.style_generation = Some(rt.doc.visual_generation);
+                        rt.view.layout_generation = Some(rt.doc.layout_generation);
+                        rt.view.prepared = true;
+                        rt.view.layout_cost += started.elapsed();
+                        hit.set("no-op");
+                        return;
+                    }
+                }
+
+                // Try the incremental relayout of the script-side tree first.
+                // A geometry read must observe every previous write: the
+                // update runs before the answer is served, guided by DOM
+                // subtree stamps.
+                let mut incremental: Option<Rc<LayoutTree>> = None;
+                if let Some(mut rc) = rt.view.layout.take() {
+                    // Plan while the tree is still shared: an ineligible pass
+                    // must not pay for the `Rc::make_mut` deep clone.
+                    let prev_styles = rt.view.layout_styles.upgrade();
+                    let plan = ferrum_layout::plan_update(
+                        &rc,
+                        &LayoutContext {
+                            doc: &rt.doc,
                             styles: &styles,
-                            fonts: &mut self.fonts,
-                            images: &self.images,
+                            fonts: &mut rt.fonts,
+                            images: &rt.images,
                             viewport_w: vp.width,
                             viewport_h: vp.height,
                         },
-                        Some(&mut self.view.text_layout),
-                        plan,
+                        &fp,
+                        prev_styles.as_deref(),
                     );
-                    // Dropped subtrees' text-cache entries must go.
-                    self.view
-                        .text_layout
-                        .remove_entries(&tree.pruned_dom_ids);
-                    true
+                    let updated = match plan {
+                        Ok(plan) => {
+                            let tree = Rc::make_mut(&mut rc);
+                            ferrum_layout::apply_update(
+                                tree,
+                                LayoutContext {
+                                    doc: &rt.doc,
+                                    styles: &styles,
+                                    fonts: &mut rt.fonts,
+                                    images: &rt.images,
+                                    viewport_w: vp.width,
+                                    viewport_h: vp.height,
+                                },
+                                Some(&mut rt.view.text_layout),
+                                plan,
+                            );
+                            // Dropped subtrees' text-cache entries must go.
+                            rt.view
+                                .text_layout
+                                .remove_entries(&tree.pruned_dom_ids);
+                            true
+                        }
+                        Err(_) => false,
+                    };
+                    if updated {
+                        if let Some(t) = Rc::get_mut(&mut rc) {
+                            t.fingerprint = Some(fp.clone());
+                        }
+                        incremental = Some(rc);
+                    } else {
+                        rt.view.layout = Some(rc);
+                    }
                 }
-                Err(_) => false,
-            };
-            if updated {
-                if let Some(t) = Rc::get_mut(&mut rc) {
-                    t.fingerprint = Some(fp.clone());
+                if let Some(tree) = incremental {
+                    hit.set("incremental");
+                    rt.view.layout_styles = Rc::downgrade(&styles);
+                    rt.view.capture(
+                        &rt.doc,
+                        &mut rt.node_bounds,
+                        &tree,
+                        styles,
+                        &mut rt.fonts,
+                    );
+                    rt.realms.invalidate_all_layouts();
+                    rt.view.layout = Some(tree);
+                    rt.view.prepared = true;
+                    rt.view.layout_cost += started.elapsed();
+                    return;
                 }
-                incremental = Some(rc);
-            } else {
-                self.view.layout = Some(rc);
-            }
-        }
-        if let Some(tree) = incremental {
-            self.view.layout_styles = Rc::downgrade(&styles);
-            self.view.capture(
-                &self.doc,
-                &mut self.node_bounds,
-                &tree,
-                styles,
-                &mut self.fonts,
-            );
-            self.realms.invalidate_all_layouts();
-            self.view.layout = Some(tree);
-            self.view.prepared = true;
-            self.view.layout_cost += started.elapsed();
-            return;
-        }
-        let style_count = styles.len();
-        let mut tree = self.with_perf_stage(
-            crate::PerfStage::Layout,
-            |_| format!("Forced layout ({style_count} styled)"),
-            |rt| rt.layout_with_containers(&mut styles, &sheets, vp, None),
+                let mut tree = rt.layout_with_containers(&mut styles, &sheets, vp, None);
+                if tree.fingerprint.is_none()
+                    && let Some(t) = Rc::get_mut(&mut tree)
+                {
+                    t.fingerprint = Some(fp);
+                }
+                rt.view.layout_styles = Rc::downgrade(&styles);
+                rt.view.capture(
+                    &rt.doc,
+                    &mut rt.node_bounds,
+                    &tree,
+                    styles,
+                    &mut rt.fonts,
+                );
+                rt.realms.invalidate_all_layouts();
+                rt.view.layout = Some(tree);
+                rt.view.prepared = true;
+                rt.view.layout_cost += started.elapsed();
+            },
         );
-        if tree.fingerprint.is_none()
-            && let Some(t) = Rc::get_mut(&mut tree)
-        {
-            t.fingerprint = Some(fp);
-        }
-        self.view.layout_styles = Rc::downgrade(&styles);
-        self.view.capture(
-            &self.doc,
-            &mut self.node_bounds,
-            &tree,
-            styles,
-            &mut self.fonts,
-        );
-        self.realms.invalidate_all_layouts();
-        self.view.layout = Some(tree);
-        self.view.prepared = true;
-        self.view.layout_cost += started.elapsed();
     }
 }
 
@@ -1173,13 +1298,12 @@ mod tests {
         rt.doc.set_attribute(grow, "class", "active");
         rt.flush_for_observers();
         rt.acknowledge_animation();
-        let layout_before_grow = Rc::as_ptr(rt.view.layout.as_ref().unwrap());
+        let capture_before_grow = rt.view.capture_epoch;
         rt.tick_timers_and_raf();
         assert!(rt.animation_changed());
         assert_ne!(
-            Rc::as_ptr(rt.view.layout.as_ref().unwrap()),
-            layout_before_grow,
-            "layout-affecting width animation must invalidate layout"
+            rt.view.capture_epoch, capture_before_grow,
+            "layout-affecting width animation must invalidate layout and capture geometry"
         );
     }
 
@@ -1355,4 +1479,115 @@ mod tests {
             "none|rgb(20, 120, 200)|18px|rgb(250, 240, 10)|700|rgb(15, 160, 80)|24px|12px"
         );
     }
+    #[test]
+    fn incremental_forced_reflow_is_attributed_to_layout_and_skips_paint_only_work() {
+        let mut html = String::from(
+            "<style>\
+               .box { width: 20px; height: 10px; color: rgb(10, 10, 10); }\
+               .hot { width: 30px; }\
+               .red { color: rgb(200, 10, 10); }\
+             </style>",
+        );
+        for i in 0..200 {
+            html.push_str(&format!("<div class='box' id='n{i}'>x</div>"));
+        }
+        let mut rt = JsRuntime::new(
+            parse_html(&html),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        let n0 = rt.doc.get_element_by_id("n0").unwrap();
+        rt.flush_layout();
+        rt.acknowledge_animation();
+        let _ = rt.take_js_tick_telemetry();
+        // Width change: incremental forced layout must report Layout time, not JS/rAF.
+        rt.doc.set_attribute(n0, "class", "box hot");
+        rt.flush_element_layout(n0);
+        assert_eq!(rt.node_bounds[&n0].2, 30.0);
+        let tick = rt.take_js_tick_telemetry();
+        assert!(tick.forced_style_us > 0, "forced style must be attributed to Style");
+        assert!(
+            tick.forced_layout_us > 0,
+            "incremental layout path must be attributed to Layout, got {tick:?}"
+        );
+        assert_eq!(tick.raf_us, 0);
+        assert!(
+            rt.view.cascade.last_recomputed() <= 4,
+            "leaf class change should recompute a small delta, got {}",
+            rt.view.cascade.last_recomputed()
+        );
+
+        // Paint-only class change: updates computed styles without moving boxes.
+        let before = rt.node_bounds[&n0];
+        let layout_ptr = Rc::as_ptr(rt.view.layout.as_ref().unwrap());
+        let _ = rt.take_js_tick_telemetry();
+        rt.doc.set_attribute(n0, "class", "box hot red");
+        rt.flush_element_layout(n0);
+        assert_eq!(
+            rt.view.styles[&n0].color,
+            ferrum_css::CssColor::rgb(200, 10, 10)
+        );
+        assert_eq!(rt.node_bounds[&n0], before);
+        assert_eq!(
+            Rc::as_ptr(rt.view.layout.as_ref().unwrap()),
+            layout_ptr,
+            "paint-only style change must not rebuild the layout tree"
+        );
+        assert!(rt.view.style_generation == Some(rt.doc.visual_generation));
+    }
+
+    #[test]
+    fn paint_only_animations_do_not_block_incremental_layout() {
+        let mut rt = JsRuntime::new(
+            parse_html(r#"<style>
+                @keyframes fade { from { opacity: 0.2; } to { opacity: 1; } }
+                @keyframes grow { from { width: 10px; } to { width: 30px; } }
+                #fade { width: 20px; height: 10px; animation: fade 1s linear infinite; }
+                #grow { width: 10px; height: 10px; }
+                #grow.active { animation: grow 1s linear infinite; }
+                .t { transition: color 200ms linear; }
+            </style><div id="fade"></div><div id="grow"></div><div id="t" class="t">x</div>"#),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        let styles = (*rt.view.styles).clone();
+        assert!(
+            !rt.has_layout_affecting_animations(&styles),
+            "opacity keyframe animation is paint-only"
+        );
+        assert!(!rt.has_full_layout_animations(&styles));
+
+        let grow = rt.doc.get_element_by_id("grow").unwrap();
+        rt.doc.set_attribute(grow, "class", "active");
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        let styles = (*rt.view.styles).clone();
+        assert!(
+            rt.has_layout_affecting_animations(&styles),
+            "width keyframe animation affects geometry"
+        );
+        assert!(
+            !rt.has_full_layout_animations(&styles),
+            "width animation should stay on the incremental layout path"
+        );
+        assert!(!rt.animations_affect_font_metrics());
+    }
+
+    #[test]
+    fn reflow_labels_distinguish_observer_and_js_reads_with_styled_count() {
+        assert_eq!(style_stage_detail(false, 6308), "Forced style (6308 styled)");
+        assert_eq!(style_stage_detail(true, 42), "Observer style (42 styled)");
+        assert_eq!(layout_stage_detail(false, 6308, ""), "Forced layout (6308 styled)");
+        assert_eq!(
+            layout_stage_detail(false, 6308, "incremental"),
+            "Forced layout (6308 styled, incremental)"
+        );
+        assert_eq!(
+            layout_stage_detail(true, 42, "paint-only"),
+            "Observer layout (42 styled, paint-only)"
+        );
+    }
+
 }

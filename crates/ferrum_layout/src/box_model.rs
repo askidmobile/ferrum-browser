@@ -456,6 +456,30 @@ pub struct LayoutFingerprint {
     /// Container queries or `ch` sizing feed layout results back into the
     /// cascade, which plain stamp checks cannot observe.
     pub style_feedback: bool,
+    /// Callers that maintain aggregate style flags (`StyleCache`) set this to
+    /// true so `plan_update` does not re-scan every computed style.
+    pub style_checks_cached: bool,
+    pub has_ch_dimensions: bool,
+    pub has_inline_relative_ruby: bool,
+    pub has_float: bool,
+}
+
+impl LayoutFingerprint {
+    /// Layout-environment inputs (animation/style-feedback flags excluded):
+    /// equal values mean an unchanged geometry can reuse the retained tree
+    /// when all computed-style differences are paint-only.
+    pub fn same_layout_inputs(&self, other: &Self) -> bool {
+        self.viewport_w_bits == other.viewport_w_bits
+            && self.viewport_h_bits == other.viewport_h_bits
+            && self.doc_epoch == other.doc_epoch
+            && self.fonts_epoch == other.fonts_epoch
+            && self.images_revision == other.images_revision
+            && self.media_generation == other.media_generation
+            && self.sheets == other.sheets
+            && self.interaction == other.interaction
+            && self.dark_mode == other.dark_mode
+            && self.reduced_motion == other.reduced_motion
+    }
 }
 
 #[derive(Debug, Clone)]
