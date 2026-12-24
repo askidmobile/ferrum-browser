@@ -6235,8 +6235,11 @@ fn layout_block_and_inline_children(
         };
         // A float can impose a lower bound. Once normal flow has passed
         // its bottom edge, subsequent cleared siblings must not move back.
+        // Clearance of a cleared float positions only that float;
+        // subsequent in-flow content keeps the normal-flow cursor.
+        let is_floating = cst.float != FloatMode::None;
         let cleared_float = cst.clear != ClearMode::None && clear_target > cursor_y;
-        if cleared_float {
+        if cleared_float && !is_floating {
             cursor_y = cursor_y.max(clear_target);
         }
 
@@ -6248,7 +6251,8 @@ fn layout_block_and_inline_children(
         }
 
         // Handle `float: left | right`
-        if cst.float != FloatMode::None {
+        if is_floating {
+            let mut float_cursor_y = cursor_y;
             place_float_box(
                 ctx,
                 ln,
@@ -6258,7 +6262,7 @@ fn layout_block_and_inline_children(
                 cy,
                 cw,
                 pos_cb,
-                &mut cursor_y,
+                &mut float_cursor_y,
                 &mut left_float_bottom,
                 &mut right_float_bottom,
                 &mut left_float_x,
