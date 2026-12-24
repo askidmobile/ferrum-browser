@@ -206,6 +206,12 @@ pub struct LayoutNode {
     /// End of the laid-out tracks relative to the content origin, including
     /// empty tracks. Relative offsets survive subtree translation.
     pub(crate) grid_extent: [f32; 2],
+    /// CSS 2.1 §8.3.1: the box has zero height and no border/padding/content,
+    /// so its top and bottom margins collapse through it.
+    pub(crate) self_collapsing: bool,
+    /// Border/content rectangles of inline descendants that have no
+    /// `LayoutNode` of their own, relative to this box's content origin.
+    pub(crate) inline_boxes: Vec<(NodeId, Rect)>,
     /// Flex and grid items establish a block formatting context even when
     /// their computed `overflow` is visible (CSS Flexbox §4 / Grid §6).
     pub(crate) bfc_item: bool,
@@ -266,6 +272,8 @@ impl LayoutNode {
             last_baseline: None,
             natural_height: None,
             grid_extent: [0.; 2],
+            self_collapsing: false,
+            inline_boxes: Vec::new(),
             bfc_item: false,
             reuse: None,
             reuse_stamp: 0,
