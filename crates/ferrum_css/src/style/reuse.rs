@@ -1,10 +1,11 @@
 //! Retain the unanimated cascade, separately from the sampled styles seen
 //! by script and layout. No global keys or pointers into a previous document.
 use super::{
-    RuleIndex, adjust_box, compute_element_style_with_index, compute_element_style_with_lookup, compute_node, flat_parent, parallel,
+    IndexedRule, RuleIndex, adjust_box, compute_element_style_with_index, compute_element_style_with_lookup, compute_node, flat_parent, parallel,
     filter::{Filter, MAX_RELATIONAL, Relation, RelationBits},
     ua_stylesheet,
 };
+use crate::variables::{CustomProperties, name_hash};
 use crate::selector::{Combinator, ComplexSelector, CompoundSelector, PseudoClass, Specificity};
 use crate::{
     ComputedStyle, Display, FloatMode, InteractionState, LengthVal, MediaViewport, Stylesheet,
@@ -520,6 +521,21 @@ impl StyleSummary {
         self.floats += usize::from(style_has_float(s));
         self.normal_line_height += usize::from(style_has_normal_line_height(s));
     }
+    fn remove(&mut self, s: &ComputedStyle) {
+        self.count = self.count.saturating_sub(1);
+        self.motion = self.motion.saturating_sub(usize::from(style_has_motion(s)));
+        self.container = self
+            .container
+            .saturating_sub(usize::from(s.container_type != crate::ContainerType::Normal));
+        self.ch = self.ch.saturating_sub(usize::from(style_has_ch(s)));
+        self.inline_relative_ruby = self
+            .inline_relative_ruby
+            .saturating_sub(usize::from(style_has_inline_relative_or_ruby(s)));
+        self.floats = self.floats.saturating_sub(usize::from(style_has_float(s)));
+        self.normal_line_height = self
+            .normal_line_height
+            .saturating_sub(usize::from(style_has_normal_line_height(s)));
+    }
     fn recompute(styles: &HashMap<NodeId, ComputedStyle>) -> Self {
         let mut out = Self::default();
         for st in styles.values() {
@@ -932,9 +948,254 @@ impl StyleCache {
                 // cache consistent and fall through to the full pass.
             }
         }
+        if invalid.len() > FAST_DELTA_MAX
+            && let Some(styles) = Self::try_variable_delta(
+                doc,
+                &sheets,
+                viewport,
+                interaction,
+                &invalid,
+                &self.index,
+                &self.sizes,
+                &self.siblings,
+                &mut self.nodes,
+                &mut self.summary,
+                self.summary_valid,
+                &mut self.last_recomputed,
+                &mut self.last_fresh,
+            )
+        {
+            return styles;
+        }
         let styles = pass.run(doc.root(), Some(&mut self.nodes), lanes);
         let fresh = self.nodes.take_fresh_nodes();
         self.finish_styles(styles, fresh)
+    }
+
+    /// Incremental cascade for a large set of invalid nodes whose root cause
+    /// is a small number of attribute-only changes (typically a class toggle
+    /// on `body`/`:root` that rewrites CSS custom properties). Only elements
+    /// whose own declarations depend on a changed variable, that inherit a
+    /// changed non-custom property, that match an affected selector, or that
+    /// declare local custom properties are recomputed; everything else keeps
+    /// its computed values with the inherited custom-property scope patched.
+    /// Returns `None` whenever anything cannot be proven exactly.
+    #[allow(clippy::too_many_arguments)]
+    fn try_variable_delta(
+        doc: &Document,
+        sheets: &[&Stylesheet],
+        viewport: MediaViewport,
+        interaction: &InteractionState,
+        invalid: &[NodeId],
+        index: &RuleIndex,
+        sizes: &crate::container::Sizes,
+        siblings: &SiblingIndex,
+        nodes: &mut Elements,
+        summary: &mut StyleSummary,
+        summary_valid: bool,
+        last_recomputed: &mut usize,
+        last_fresh: &mut Vec<NodeId>,
+    ) -> Option<HashMap<NodeId, ComputedStyle>> {
+        if !summary_valid
+            || invalid.len() < 2
+            || invalid.len() != nodes.invalid_count
+            || nodes.changed_roots.is_empty()
+            || nodes.changed_roots.len() > 8
+            || nodes.structural_changed
+            || nodes.other_own_changes
+            || doc.has_shadow_trees()
+            || !index.relational.is_empty()
+        {
+            return None;
+        }
+        let sib = siblings;
+        if sib.all_next || sib.all_subsequent || !sib.next_lhs.is_empty() || !sib.subsequent_lhs.is_empty() {
+            return None;
+        }
+        let html = doc.document_element()?;
+        let root_old: HashMap<NodeId, ElementData> = nodes
+            .changed_roots
+            .iter()
+            .filter(|(_, old)| old.namespace != Namespace::Svg && old.tag_name != "svg")
+            .cloned()
+            .collect();
+        if root_old.is_empty() {
+            return None;
+        }
+        // Every invalid node must be a plain light-DOM element with a cached
+        // style whose entry is still present.
+        for &id in invalid {
+            let e = nodes.entries.get(&id)?;
+            e.style.as_ref()?;
+            let el = doc.as_element(id)?;
+            if el.namespace == Namespace::Svg || el.tag_name == "svg" {
+                return None;
+            }
+        }
+        // Selector subjects whose ancestor compound may match the changed
+        // element before or after its attribute change.
+        let mut subjects: Vec<CompoundSelector> = Vec::new();
+        for sheet in sheets {
+            for rule in &sheet.rules {
+                for sel in &rule.selectors {
+                    if sel.parts.len() < 2 {
+                        continue;
+                    }
+                    if sel.combinators.iter().any(|c| {
+                        matches!(
+                            c,
+                            Combinator::NextSibling | Combinator::SubsequentSibling
+                        )
+                    }) {
+                        continue;
+                    }
+                    let last = sel.parts.last()?;
+                    let changed_match = root_old.iter().any(|(node, old_el)| {
+                        let new_el = doc.as_element(*node);
+                        sel.parts[..sel.parts.len() - 1]
+                            .iter()
+                            .zip(&sel.combinators)
+                            .any(|(part, comb)| {
+                                matches!(comb, Combinator::Descendant | Combinator::Child)
+                                    && (compound_may_match(part, old_el)
+                                        || new_el.is_some_and(|el| compound_may_match(part, el)))
+                            })
+                    });
+                    if changed_match && !subjects.iter().any(|s| same_compound(s, last)) {
+                        subjects.push(last.clone());
+                        if subjects.len() > 128 {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        // Topmost changed roots in document order from the preorder invalid list.
+        let mut roots: Vec<NodeId> = Vec::new();
+        for &id in invalid {
+            let Some((node, _)) = nodes.changed_roots.iter().find(|(n, _)| *n == id) else {
+                continue;
+            };
+            let nested = root_old.keys().any(|other| {
+                *other != *node
+                    && is_flat_ancestor(doc, *other, *node)
+            });
+            if !nested && !roots.contains(node) {
+                roots.push(*node);
+            }
+        }
+        if roots.is_empty() {
+            return None;
+        }
+        let filter_tree = !doc.has_shadow_trees();
+        let mut overlay: HashMap<NodeId, ComputedStyle> = HashMap::new();
+        let mut recomputed: Vec<NodeId> = Vec::new();
+        for root in roots {
+            // Reconstruct the ancestor chain's effective styles and cascade state.
+            let mut chain = Vec::new();
+            let mut cur = flat_parent(doc, root);
+            while let Some(id) = cur {
+                if doc.as_element(id).is_some() {
+                    chain.push(id);
+                }
+                if id == html {
+                    break;
+                }
+                cur = flat_parent(doc, id);
+                if chain.len() > 512 {
+                    return None;
+                }
+            }
+            if chain.last().copied() != Some(html) {
+                return None;
+            }
+            chain.reverse();
+            let mut parent_style = ComputedStyle::default();
+            let mut root_font_size = 16.0f32;
+            let mut item = false;
+            let mut inlinify = false;
+            let mut anc_filter = Filter::default();
+            let mut containers = crate::container::Context::new(&sizes, viewport);
+            if root != html {
+                for anc in chain {
+                    let st = nodes.entries.get(&anc)?.style.clone()?;
+                    let filter = if filter_tree {
+                        Filter::element(anc_filter, doc.as_element(anc)?)
+                    } else {
+                        Filter::unrestricted()
+                    };
+                    containers.enter(anc, &st);
+                    item = matches!(
+                        st.display,
+                        Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+                    ) || (item && st.display == Display::Contents);
+                    inlinify = st.display.is_ruby_container()
+                        || (inlinify && matches!(st.display, Display::Contents | Display::Inline));
+                    anc_filter = filter;
+                    if anc == html {
+                        root_font_size = st.font_size.max(1.0);
+                    }
+                    parent_style = st;
+                }
+                if parent_style.display == Display::None {
+                    return None;
+                }
+            }
+            let parent_old_custom = parent_style.custom_props.clone();
+            let parent_new_custom = parent_style.custom_props.clone();
+            let depth = if root == html { 0 } else { chain_len(doc, root)? };
+            let incoming = VarDeltaNames::default();
+            let mut cand_buf: Vec<&IndexedRule> = Vec::with_capacity(64);
+            let mut budget = 128usize;
+            variable_delta_visit(
+                doc,
+                root,
+                &parent_style,
+                &parent_old_custom,
+                &parent_new_custom,
+                depth,
+                item,
+                inlinify,
+                anc_filter,
+                &incoming,
+                false,
+                &mut root_font_size,
+                &index,
+                viewport,
+                interaction,
+                sheets,
+                &nodes,
+                &root_old,
+                &subjects,
+                &mut overlay,
+                &mut containers,
+                &mut cand_buf,
+                &mut recomputed,
+                &mut budget,
+            )?;
+        }
+        if invalid.iter().any(|id| !overlay.contains_key(id)) {
+            return None;
+        }
+        let mut styles = HashMap::with_capacity(nodes.entries.len());
+        for (&id, entry) in &nodes.entries {
+            let style = overlay
+                .get(&id)
+                .or(entry.style.as_ref())?
+                .clone();
+            styles.insert(id, style);
+        }
+        for (&id, style) in &overlay {
+            let old = nodes.entries.get(&id).and_then(|e| e.style.as_ref());
+            if let Some(old) = old {
+                summary.remove(old);
+            }
+            summary.add(style);
+            nodes.set_style_valid(id, style);
+        }
+        *last_recomputed = recomputed.len();
+        *last_fresh = recomputed;
+        Some(styles)
     }
 
     fn finish_styles(
@@ -1455,6 +1716,14 @@ pub(super) struct Elements {
     pub(super) invalid_nodes: Vec<NodeId>,
     /// Nodes whose cached entry was written fresh by the latest pass.
     fresh_nodes: Vec<NodeId>,
+    /// Attribute-only changed nodes from the latest `prepare` (old element
+    /// data), eligible for the custom-property delta path.
+    changed_roots: Vec<(NodeId, ElementData)>,
+    /// A node was added/removed or its child list changed this pass.
+    structural_changed: bool,
+    /// Some own change was not a plain attribute swap (state, sheet, text
+    /// pseudo-positional), so the variable delta path must not run.
+    other_own_changes: bool,
 }
 
 fn is_empty_element(doc: &Document, node: NodeId) -> bool {
@@ -1570,6 +1839,9 @@ impl Elements {
         self.invalid_nodes.clear();
         self.invalid_count = 0;
         self.fresh_nodes.clear();
+        self.changed_roots.clear();
+        self.structural_changed = false;
+        self.other_own_changes = false;
         let Some(root) = doc.document_element() else {
             return false;
         };
@@ -1682,6 +1954,13 @@ impl Elements {
         };
         self.invalid_nodes.clear();
         self.fresh_nodes.clear();
+        self.changed_roots.clear();
+        self.structural_changed = false;
+        self.other_own_changes = false;
+        let mut changed_roots: Vec<(NodeId, ElementData)> = Vec::new();
+        let mut structural_changed = false;
+        let mut other_own_changes = false;
+        let entries_before = self.entries.len();
         self.dom_unchanged = self.dom_generation == doc.dirty_generation;
         self.dom_generation = doc.dirty_generation;
         let within: HashSet<_> = interaction
@@ -1737,6 +2016,10 @@ impl Elements {
                     doc.is_defined_element(node),
                 ],
             };
+            let existed = self.entries.contains_key(&node);
+            if !existed {
+                structural_changed = true;
+            }
             let e = self
                 .entries
                 .entry(node)
@@ -1746,8 +2029,19 @@ impl Elements {
                     && e.element.attributes == el.attributes
                     && e.element.attr_ns == el.attr_ns
                     && e.element.cssom_style == el.cssom_style);
-            let changed =
-                e.state != state || !element_same || positional_inline_style(el);
+            let positional = positional_inline_style(el);
+            let state_changed = e.state != state;
+            let changed = state_changed || !element_same || positional;
+            if changed {
+                if !state_changed && !positional && e.style.is_some() {
+                    changed_roots.push((node, e.element.clone()));
+                } else {
+                    other_own_changes = true;
+                }
+            }
+            if e.sheet_changed {
+                other_own_changes = true;
+            }
             let prev_sibling_mask = e.sibling_mask;
             if !e.element.ptr_eq(el) {
                 e.element = el.clone();
@@ -1788,6 +2082,9 @@ impl Elements {
                 e.order_changed = !e.children_populated
                     || common != e.children.len()
                     || scratch.len() != e.children.len();
+                if e.order_changed {
+                    structural_changed = true;
+                }
                 e.order_shape = if !e.children_populated {
                     OrderShape::Other
                 } else if scratch.len() > e.children.len() && common == e.children.len() {
@@ -1822,6 +2119,12 @@ impl Elements {
             visit.extend(e.children.iter().rev().copied());
         }
         self.entries.retain(|_, e| std::mem::take(&mut e.seen));
+        if self.entries.len() != entries_before {
+            structural_changed = true;
+        }
+        self.changed_roots = changed_roots;
+        self.structural_changed = structural_changed;
+        self.other_own_changes = other_own_changes;
         // Mark descendants of containers whose measured `(w, h)` changed without
         // invalidating unrelated sibling subtrees or wiping the entire StyleCache.
         for &cid in dirty_containers {
@@ -1996,6 +2299,303 @@ impl Elements {
         self.invalid_count = invalid_count;
         true
     }
+}
+
+#[derive(Default, Clone)]
+struct VarDeltaNames {
+    names: Vec<String>,
+    hashes: Vec<u64>,
+}
+
+impl VarDeltaNames {
+    fn from_names(mut names: Vec<String>) -> Self {
+        names.sort_unstable();
+        names.dedup();
+        let mut hashes: Vec<u64> = names.iter().map(|n| name_hash(n)).collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        Self { names, hashes }
+    }
+    fn hits(&self, deps: Option<&[u64]>) -> bool {
+        let Some(deps) = deps else { return false };
+        deps.iter()
+            .any(|h| self.hashes.binary_search(h).is_ok())
+    }
+}
+
+fn diff_custom_props(old: &CustomProperties, new: &CustomProperties) -> VarDeltaNames {
+    let mut names: Vec<String> = old
+        .keys()
+        .into_iter()
+        .chain(new.keys())
+        .map(str::to_owned)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names.retain(|name| old.get(name) != new.get(name));
+    VarDeltaNames::from_names(names)
+}
+
+fn same_compound(a: &CompoundSelector, b: &CompoundSelector) -> bool {
+    a.tag == b.tag
+        && a.id == b.id
+        && a.classes == b.classes
+        && a.attrs.len() == b.attrs.len()
+        && a.attrs.iter().zip(&b.attrs).all(|(x, y)| {
+            x.name == y.name
+                && x.op == y.op
+                && x.value == y.value
+                && x.case_insensitive == y.case_insensitive
+        })
+        && a.pseudos.len() == b.pseudos.len()
+}
+
+fn inherited_props_differ(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    a.color != b.color
+        || a.fill != b.fill
+        || a.stroke != b.stroke
+        || a.vector != b.vector
+        || a.visibility_hidden != b.visibility_hidden
+        || a.font_family != b.font_family
+        || a.font_size != b.font_size
+        || a.font_weight != b.font_weight
+        || a.font_features != b.font_features
+        || a.italic != b.italic
+        || a.line_height != b.line_height
+        || a.leading != b.leading
+        || a.letter_spacing != b.letter_spacing
+        || a.text_align != b.text_align
+        || a.legacy_center != b.legacy_center
+        || a.direction_rtl != b.direction_rtl
+        || a.underline != b.underline
+        || a.line_through != b.line_through
+        || a.text_transform != b.text_transform
+        || a.white_space != b.white_space
+        || a.text_wrap_balance != b.text_wrap_balance
+        || a.list_style_type != b.list_style_type
+        || a.border_collapse != b.border_collapse
+        || a.border_spacing != b.border_spacing
+        || a.border_spacing_y != b.border_spacing_y
+        || a.caption_bottom != b.caption_bottom
+        || a.cursor_pointer != b.cursor_pointer
+        || a.cursor != b.cursor
+        || a.pointer_events_none != b.pointer_events_none
+        || a.pointer_events != b.pointer_events
+        || a.accent_color != b.accent_color
+        || a.dark_color_scheme != b.dark_color_scheme
+}
+
+fn compound_may_match(part: &CompoundSelector, el: &ElementData) -> bool {
+    if let Some(tag) = &part.tag
+        && !tag.eq_ignore_ascii_case(&el.tag_name)
+    {
+        return false;
+    }
+    if let Some(id) = &part.id
+        && el.id.as_deref() != Some(id.as_str())
+    {
+        return false;
+    }
+    for class in &part.classes {
+        if !el.classes.iter().any(|c| c == class) {
+            return false;
+        }
+    }
+    for attr in &part.attrs {
+        if !el
+            .attributes
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(&attr.name))
+        {
+            return false;
+        }
+    }
+    // Pseudo-classes/arguments are treated conservatively as possible matches.
+    true
+}
+
+fn is_flat_ancestor(doc: &Document, ancestor: NodeId, mut node: NodeId) -> bool {
+    let mut steps = 0;
+    while let Some(parent) = flat_parent(doc, node) {
+        if parent == ancestor {
+            return true;
+        }
+        node = parent;
+        steps += 1;
+        if steps > 512 {
+            break;
+        }
+    }
+    false
+}
+
+fn chain_len(doc: &Document, node: NodeId) -> Option<usize> {
+    let mut count = 0;
+    let mut cur = flat_parent(doc, node);
+    while let Some(id) = cur {
+        if doc.as_element(id).is_some() {
+            count += 1;
+        }
+        cur = flat_parent(doc, id);
+        if count > 512 {
+            return None;
+        }
+    }
+    Some(count)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn variable_delta_visit<'b>(
+    doc: &Document,
+    node: NodeId,
+    parent_style: &ComputedStyle,
+    parent_old_custom: &CustomProperties,
+    parent_new_custom: &CustomProperties,
+    depth: usize,
+    item: bool,
+    inlinify: bool,
+    filter_parent: Filter,
+    incoming: &VarDeltaNames,
+    parent_inherited_changed: bool,
+    root_font_size: &mut f32,
+    index: &'b RuleIndex,
+    viewport: MediaViewport,
+    interaction: &InteractionState,
+    sheets: &[&Stylesheet],
+    entries: &Elements,
+    root_old: &HashMap<NodeId, ElementData>,
+    subjects: &[CompoundSelector],
+    overlay: &mut HashMap<NodeId, ComputedStyle>,
+    containers: &mut crate::container::Context<'_>,
+    cand_buf: &mut Vec<&'b IndexedRule>,
+    recomputed: &mut Vec<NodeId>,
+    budget: &mut usize,
+) -> Option<()> {
+    let entry = entries.entries.get(&node)?;
+    let old_style = entry.style.clone()?;
+    if old_style.display == Display::None {
+        return None;
+    }
+    let el = doc.as_element(node)?;
+    let is_changed_root = root_old.contains_key(&node);
+    let local_custom = old_style.custom_props != *parent_old_custom;
+    let deps_hit = incoming.hits(old_style.var_deps.as_deref());
+    let subject_hit = subjects
+        .iter()
+        .any(|part| compound_may_match(part, el));
+    let recompute = is_changed_root
+        || parent_inherited_changed
+        || deps_hit
+        || subject_hit
+        || (local_custom && !incoming.names.is_empty());
+    let filter_tree = !doc.has_shadow_trees();
+    let filter = if filter_tree {
+        Filter::element(filter_parent, el)
+    } else {
+        Filter::unrestricted()
+    };
+    let new_style = if recompute {
+        containers.truncate(depth);
+        let mut s = compute_node(
+            doc,
+            node,
+            parent_style,
+            root_font_size,
+            node == doc.document_element().unwrap_or(node),
+            index,
+            viewport,
+            interaction,
+            filter,
+            cand_buf,
+            sheets,
+            containers,
+        );
+        adjust_box(
+            doc,
+            node,
+            node == doc.document_element().unwrap_or(node),
+            item,
+            inlinify,
+            viewport,
+            &mut s,
+        );
+        if s.display == Display::None {
+            return None;
+        }
+        recomputed.push(node);
+        *budget = budget.saturating_sub(1);
+        if *budget == 0 {
+            return None;
+        }
+        s
+    } else if parent_style.custom_props != old_style.custom_props {
+        let mut s = old_style.clone();
+        let data = &mut *s;
+        data.custom_props = parent_style.custom_props.clone();
+        s
+    } else {
+        old_style.clone()
+    };
+    // Changed custom properties visible to children.
+    let inherited_only = old_style.custom_props == *parent_old_custom
+        && new_style.custom_props == *parent_new_custom;
+    let outgoing = if inherited_only {
+        let mut names = Vec::new();
+        for name in &incoming.names {
+            if old_style.custom_props.get(name) != new_style.custom_props.get(name) {
+                names.push(name.clone());
+            }
+        }
+        VarDeltaNames::from_names(names)
+    } else {
+        diff_custom_props(&old_style.custom_props, &new_style.custom_props)
+    };
+    let inherited_changed = inherited_props_differ(&old_style, &new_style);
+    let next_item = matches!(
+        new_style.display,
+        Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+    ) || (item && new_style.display == Display::Contents);
+    let next_inlinify = new_style.display.is_ruby_container()
+        || (inlinify && matches!(new_style.display, Display::Contents | Display::Inline));
+    overlay.insert(node, new_style.clone());
+    let old_custom_for_children = old_style.custom_props.clone();
+    let new_custom_for_children = new_style.custom_props.clone();
+    containers.enter(node, &new_style);
+    for &child in &entry.children {
+        let child_entry = entries.entries.get(&child)?;
+        if !child_entry.invalid {
+            containers.truncate(depth);
+            return None;
+        }
+        variable_delta_visit(
+            doc,
+            child,
+            &new_style,
+            &old_custom_for_children,
+            &new_custom_for_children,
+            depth + 1,
+            next_item,
+            next_inlinify,
+            filter,
+            &outgoing,
+            inherited_changed,
+            root_font_size,
+            index,
+            viewport,
+            interaction,
+            sheets,
+            entries,
+            root_old,
+            subjects,
+            overlay,
+            containers,
+            cand_buf,
+            recomputed,
+            budget,
+        )?;
+    }
+    containers.truncate(depth);
+    Some(())
 }
 
 #[cfg(test)]
@@ -3826,4 +4426,162 @@ mod tests {
         );
     }
 
+
+    fn assert_matches_full(
+        doc: &Document,
+        sheets: &[Rc<Stylesheet>],
+        vp: MediaViewport,
+        state: &InteractionState,
+        got: &HashMap<NodeId, ComputedStyle>,
+        what: &str,
+    ) {
+        let expected = compute_styles_from_root(
+            doc,
+            doc.root(),
+            sheets.iter().map(Rc::as_ref),
+            vp,
+            state,
+        );
+        assert_eq!(got.len(), expected.len(), "{what}: style count");
+        for (id, style) in &expected {
+            let actual = got.get(id).unwrap_or_else(|| panic!("{what}: missing {id:?}"));
+            let fmt = |st: &ComputedStyle| {
+                format!(
+                    "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                    st.display,
+                    st.color,
+                    st.background_color,
+                    st.outline_color,
+                    st.font_size,
+                    st.width,
+                    st.padding_left,
+                    st.custom_props.get("--ink"),
+                    st.custom_props.get("--accent"),
+                )
+            };
+            assert_eq!(fmt(actual), fmt(style), "{what}: stale node {id:?}");
+        }
+    }
+
+    #[test]
+    fn variable_delta_recomputes_only_variable_dependent_nodes() {
+        let mut html = String::from(
+            "<html><body class='page'>\
+             <div class='nested'><span id='nested-ink'>x</span></div>\
+             <span class='used' id='u0'>u</span>\
+             <div class='themed' id='themed'>t</div>",
+        );
+        for i in 0..620 {
+            html.push_str(&format!(
+                "<div class='item' id='i{i}'><span class='plain'>p{i}</span></div>"
+            ));
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            r#"
+            :root { --ink: rgb(1, 2, 3); --accent: rgb(4, 5, 6); }
+            body { color: rgb(10, 10, 10); }
+            body.theme { --ink: rgb(200, 100, 50); --accent: rgb(9, 8, 7); }
+            .used { color: var(--ink, rgb(1, 1, 1)); outline-color: var(--missing, var(--accent)); }
+            .item { color: rgb(20, 20, 20); }
+            body.theme .themed { background-color: var(--accent); }
+            .nested { --ink: rgb(0, 0, 0); }
+            .nested > span { color: var(--ink); }
+            "#,
+        ));
+        let sheets = [sheet.clone()];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let before = cache.compute(&doc, &sheets, vp, &state);
+        let body = doc.body().unwrap();
+        let plain = doc.get_element_by_id("i300").unwrap();
+        let plain_color_before = &before[&doc.get_element_by_id("i300").unwrap()];
+        assert_eq!(plain_color_before.color, crate::CssColor::rgb(20, 20, 20));
+
+        doc.set_attribute(body, "class", "page theme");
+        let after = cache.compute(&doc, &sheets, vp, &state);
+
+        assert_matches_full(&doc, &sheets, vp, &state, &after, "body variable toggle");
+        assert!(
+            cache.last_recomputed() < 40,
+            "only variable-dependent/selector nodes should recompute, got {}",
+            cache.last_recomputed()
+        );
+        let plain_after = &after[&plain];
+        assert_eq!(plain_after.color, crate::CssColor::rgb(20, 20, 20));
+        assert_eq!(
+            plain_after.custom_props.get("--ink"),
+            Some("rgb(200, 100, 50)"),
+            "skipped nodes must inherit the new custom property scope"
+        );
+        let used = &after[&doc.get_element_by_id("u0").unwrap()];
+        assert_eq!(used.color, crate::CssColor::rgb(200, 100, 50));
+        assert_eq!(used.custom_props.get("--accent"), Some("rgb(9, 8, 7)"));
+        let nested_span = &after[&doc.get_element_by_id("nested-ink").unwrap()];
+        assert_eq!(
+            nested_span.color,
+            crate::CssColor::rgb(0, 0, 0),
+            "a locally redeclared variable must shield descendants"
+        );
+        let themed = &after[&doc.get_element_by_id("themed").unwrap()];
+        assert_eq!(themed.background_color, crate::CssColor::rgb(9, 8, 7));
+
+        // Toggling the class back must restore the original values exactly.
+        doc.set_attribute(body, "class", "page");
+        let restored = cache.compute(&doc, &sheets, vp, &state);
+        assert_matches_full(&doc, &sheets, vp, &state, &restored, "body variable restore");
+        assert_eq!(
+            restored[&plain].custom_props.get("--ink"),
+            Some("rgb(1, 2, 3)")
+        );
+    }
+
+    #[test]
+    fn variable_delta_handles_root_media_dark_mode_and_falls_back_safely() {
+        let mut html = String::from("<html><body><span class='used' id='u'>u</span>");
+        for i in 0..620 {
+            html.push_str(&format!("<div class='item' id='i{i}'><i>p{i}</i></div>"));
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            r#"
+            :root { --ink: rgb(1, 2, 3); }
+            html.theme { --ink: rgb(7, 8, 9); }
+            @media (prefers-color-scheme: dark) {
+                html.theme { --ink: rgb(70, 80, 90); }
+                .used { color: var(--ink); }
+            }
+            .used { color: var(--ink); }
+            .box:has(.flag) .used { font-weight: 700; }
+            "#,
+        ));
+        let sheets = [sheet.clone()];
+        let state = InteractionState::default();
+        let mut vp = MediaViewport::default();
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        let html_id = doc.document_element().unwrap();
+        doc.set_attribute(html_id, "class", "theme");
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_matches_full(&doc, &sheets, vp, &state, &after, "html class toggle");
+        // `:has()` makes the cascade relational; the variable delta must
+        // conservatively fall back to the full pass and still stay exact.
+        assert_eq!(cache.last_recomputed(), after.len());
+        assert_eq!(
+            after[&doc.get_element_by_id("u").unwrap()].color,
+            crate::CssColor::rgb(7, 8, 9)
+        );
+
+        // Changing the media environment must rebuild and respect dark mode.
+        vp.dark_mode = true;
+        let dark = cache.compute(&doc, &sheets, vp, &state);
+        assert_matches_full(&doc, &sheets, vp, &state, &dark, "dark mode media flip");
+        assert_eq!(
+            dark[&doc.get_element_by_id("u").unwrap()].color,
+            crate::CssColor::rgb(70, 80, 90)
+        );
+    }
 }

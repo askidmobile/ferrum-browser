@@ -204,7 +204,131 @@ fn visit_into(
     node.propagated_scroll_extent(extent)
 }
 fn visit(view: &mut View, doc: &Document, node: &LayoutNode, fonts: &mut FontSystem) -> ferrum_layout::ScrollExtent {
-    visit_into(&mut view.boxes, doc, node, fonts)
+    visit_capture(view, doc, node, fonts)
+}
+
+/// Full capture walk: rebuilds `boxes` and relative scroll extents for every
+/// box in the tree.
+fn visit_capture(
+    view: &mut View,
+    doc: &Document,
+    node: &LayoutNode,
+    fonts: &mut FontSystem,
+) -> ferrum_layout::ScrollExtent {
+    let client = node.dims.padding_box();
+    let extent = node.scroll_content_extent(|child| visit_capture(view, doc, child, fonts));
+    if let Some(id) = node.dom_node {
+        let limit_x = node.horizontal_scroll_limit(extent);
+        let mut m = BoxMetrics {
+            content_width: node.dims.content.width,
+            content_height: node.dims.content.height,
+            client_width: client.width,
+            client_height: client.height,
+            left: node.dims.border.left,
+            top: node.dims.border.top,
+            margin: node.dims.margin,
+            scroll_width: client.width + limit_x.abs(),
+            scroll_left_min: limit_x.min(0.),
+            scroll_height: (extent.bottom - client.y).max(client.height),
+        };
+        if let Some(e) = doc.as_element(id)
+            && e.tag_name == "textarea"
+        {
+            let (w, h) = measure_text_control(fonts, node, e);
+            let pad = node.dims.padding;
+            m.scroll_height = m.scroll_height.max(h + pad.top + pad.bottom);
+            m.scroll_width = m.scroll_width.max(w + pad.left + pad.right);
+        }
+        view.boxes.insert(id, m);
+        let bb = node.dims.border_box();
+        view.scroll_extents.insert(
+            id,
+            ferrum_layout::ScrollExtent {
+                left: extent.left - bb.x,
+                right: extent.right - bb.x,
+                bottom: extent.bottom - bb.y,
+            },
+        );
+    }
+    node.propagated_scroll_extent(extent)
+}
+
+/// Delta capture walk: recomputes boxes only for boxes laid out in this
+/// tree's epoch; wholesale-reused element subtrees keep their cached metrics
+/// and return their stored relative scroll extent. Returns `None` when a
+/// reused subtree has no cached extent (caller falls back to a full capture).
+fn visit_delta(
+    view: &mut View,
+    doc: &Document,
+    node: &LayoutNode,
+    fonts: &mut FontSystem,
+    epoch: u64,
+    is_root: bool,
+) -> Option<ferrum_layout::ScrollExtent> {
+    let fresh = is_root || node.dom_node.is_none() || node.laid_out_in_epoch(epoch);
+    if !fresh {
+        let id = node.dom_node?;
+        let rel = *view.scroll_extents.get(&id)?;
+        view.boxes.get(&id)?;
+        let bb = node.dims.border_box();
+        return Some(ferrum_layout::ScrollExtent {
+            left: rel.left + bb.x,
+            right: rel.right + bb.x,
+            bottom: rel.bottom + bb.y,
+        });
+    }
+    let client = node.dims.padding_box();
+    let mut failed = false;
+    let extent = node.scroll_content_extent(|child| {
+        match visit_delta(view, doc, child, fonts, epoch, false) {
+            Some(e) => e,
+            None => {
+                failed = true;
+                ferrum_layout::ScrollExtent {
+                    left: client.x,
+                    right: client.right(),
+                    bottom: client.bottom(),
+                }
+            }
+        }
+    });
+    if failed {
+        return None;
+    }
+    if let Some(id) = node.dom_node {
+        let limit_x = node.horizontal_scroll_limit(extent);
+        let mut m = BoxMetrics {
+            content_width: node.dims.content.width,
+            content_height: node.dims.content.height,
+            client_width: client.width,
+            client_height: client.height,
+            left: node.dims.border.left,
+            top: node.dims.border.top,
+            margin: node.dims.margin,
+            scroll_width: client.width + limit_x.abs(),
+            scroll_left_min: limit_x.min(0.),
+            scroll_height: (extent.bottom - client.y).max(client.height),
+        };
+        if let Some(e) = doc.as_element(id)
+            && e.tag_name == "textarea"
+        {
+            let (w, h) = measure_text_control(fonts, node, e);
+            let pad = node.dims.padding;
+            m.scroll_height = m.scroll_height.max(h + pad.top + pad.bottom);
+            m.scroll_width = m.scroll_width.max(w + pad.left + pad.right);
+        }
+        view.boxes.insert(id, m);
+        let bb = node.dims.border_box();
+        view.scroll_extents.insert(
+            id,
+            ferrum_layout::ScrollExtent {
+                left: extent.left - bb.x,
+                right: extent.right - bb.x,
+                bottom: extent.bottom - bb.y,
+            },
+        );
+    }
+    Some(node.propagated_scroll_extent(extent))
 }
 
 impl View {
@@ -215,6 +339,7 @@ impl View {
         self.fallback_styles.clear();
         self.fallback_key = None;
         self.prepared = false;
+        self.captured_epoch = None;
     }
 
     /// A geometry read or ResizeObserver may already have produced the
@@ -251,24 +376,73 @@ impl View {
         styles: Rc<HashMap<NodeId, ComputedStyle>>,
         fonts: &mut FontSystem,
     ) {
-        bounds.clear();
-        bounds.extend(
-            tree.node_bounds
-                .iter()
-                .map(|(&id, r)| (id, (r.x, r.y, r.width, r.height))),
-        );
         self.generation = Some(doc.dirty_generation);
         self.visual_generation = Some(doc.visual_generation);
         self.style_generation = Some(doc.visual_generation);
+        self.layout_generation = Some(doc.layout_generation);
         self.capture_epoch = self.capture_epoch.wrapping_add(1).max(1);
         self.prepared = false;
         self.observers.dirty = true;
-        self.styles = styles;
+        let _previous_styles = std::mem::replace(&mut self.styles, styles);
         self.fallback_styles.clear();
         self.fallback_key = None;
-        self.boxes.clear();
-        let extent = visit(self, doc, tree.root(), fonts);
-        self.content_size = (extent.right, tree.content_height);
+        let mut delta_ok = false;
+        if let Some(base) = tree.capture_delta_base()
+            && self.captured_epoch == Some(base)
+            && !self.boxes.is_empty()
+            && !self.scroll_extents.is_empty()
+        {
+            let updated = tree.capture_updated();
+            if tree.capture_bounds_full() {
+                bounds.clear();
+                bounds.reserve(tree.node_bounds.len());
+                bounds.extend(
+                    tree.node_bounds
+                        .iter()
+                        .map(|(&id, r)| (id, (r.x, r.y, r.width, r.height))),
+                );
+            } else {
+                for &id in updated {
+                    if let Some(r) = tree.node_bounds.get(&id) {
+                        bounds.insert(id, (r.x, r.y, r.width, r.height));
+                    } else {
+                        bounds.remove(&id);
+                        self.boxes.remove(&id);
+                        self.scroll_extents.remove(&id);
+                    }
+                }
+            }
+            for &id in &tree.pruned_dom_ids {
+                // An id can be pruned and re-created (positioned descendants
+                // are re-laid each pass); keep it when the new tree still
+                // owns a box for it.
+                if tree.node_bounds.contains_key(&id) {
+                    continue;
+                }
+                bounds.remove(&id);
+                self.boxes.remove(&id);
+                self.scroll_extents.remove(&id);
+            }
+            let epoch = tree.epoch();
+            if let Some(extent) = visit_delta(self, doc, tree.root(), fonts, epoch, true) {
+                self.content_size = (extent.right, tree.content_height);
+                delta_ok = true;
+            }
+        }
+        if !delta_ok {
+            bounds.clear();
+            bounds.reserve(tree.node_bounds.len());
+            bounds.extend(
+                tree.node_bounds
+                    .iter()
+                    .map(|(&id, r)| (id, (r.x, r.y, r.width, r.height))),
+            );
+            self.boxes.clear();
+            self.scroll_extents.clear();
+            let extent = visit(self, doc, tree.root(), fonts);
+            self.content_size = (extent.right, tree.content_height);
+        }
+        self.captured_epoch = Some(tree.epoch());
         // A CSSOM read can force layout before the next paint. Remove stale
         // offsets immediately when the scrollport resized or stopped clipping.
         for (values, horizontal) in [(&mut self.offsets_x, true), (&mut self.offsets, false)] {
@@ -1376,6 +1550,140 @@ mod tests {
         assert!(rt.pending_layout());
         rt.view.begin_tick();
         assert_eq!(rt.view.overflow_measurements, 16);
+    }
+
+    #[test]
+    fn delta_capture_matches_full_capture_after_incremental_layout() {
+        let mut rt = JsRuntime::new(
+            parse_html(r#"<style>
+                #scroll { width: 200px; height: 60px; overflow: auto; }
+                #inner { width: 100%; }
+                #block { height: 200px; background: rgb(1, 2, 3); }
+                #sticky { position: sticky; top: 4px; height: 12px; }
+                #fixed { position: fixed; top: 7px; left: 9px; width: 20px; height: 10px; }
+                .paint { color: rgb(10, 20, 30); }
+                .paint.red { color: rgb(200, 10, 10); }
+            </style>
+            <div id="scroll"><div id="inner"><div id="block"></div><div id="sticky"></div><div id="tail" class="paint tail">tail</div></div></div><div id="fixed"></div>"#),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_for_observers();
+        let scroll = rt.doc.get_element_by_id("scroll").unwrap();
+        let tail = rt.doc.get_element_by_id("tail").unwrap();
+        let sticky = rt.doc.get_element_by_id("sticky").unwrap();
+        let fixed = rt.doc.get_element_by_id("fixed").unwrap();
+        assert!(rt.node_bounds.contains_key(&sticky));
+        assert!(rt.node_bounds.contains_key(&fixed));
+
+        let compare_full = |rt: &mut JsRuntime| {
+            let tree = Rc::clone(rt.view.layout.as_ref().unwrap());
+            let styles = Rc::clone(&rt.view.styles);
+            let mut bounds = HashMap::new();
+            let mut full = View::default();
+            full.capture(&rt.doc, &mut bounds, &tree, styles, &mut rt.fonts);
+            if bounds.len() != rt.node_bounds.len() {
+                let missing: Vec<_> = bounds.keys().filter(|k| !rt.node_bounds.contains_key(k)).collect();
+                let extra: Vec<_> = rt.node_bounds.keys().filter(|k| !bounds.contains_key(k)).collect();
+                panic!("bounds id count {} vs {}: missing={missing:?} extra={extra:?}", bounds.len(), rt.node_bounds.len());
+            }
+            for (id, (x, y, w, h)) in &bounds {
+                let got = rt
+                    .node_bounds
+                    .get(id)
+                    .unwrap_or_else(|| panic!("delta capture missing bounds for {id:?}"));
+                assert_eq!(
+                    (got.0, got.1, got.2, got.3),
+                    (*x, *y, *w, *h),
+                    "bounds mismatch for {id:?}"
+                );
+            }
+            assert_eq!(full.boxes.len(), rt.view.boxes.len(), "box count");
+            for (id, a) in &full.boxes {
+                let b = rt
+                    .view
+                    .boxes
+                    .get(id)
+                    .unwrap_or_else(|| panic!("delta capture missing box metrics for {id:?}"));
+                assert_eq!(format!("{a:?}"), format!("{b:?}"), "box metrics for {id:?}");
+            }
+            assert_eq!(full.content_size, rt.view.content_size, "content size");
+        };
+
+        // 1. Scroll clamping + text/layout growth: incremental update + delta capture.
+        rt.view.offsets.insert(scroll, 1000.);
+        let epoch_before = rt.view.layout.as_ref().unwrap().epoch();
+        rt.doc.set_text_content(tail, "short tail");
+        rt.flush_for_observers();
+        let tree = rt.view.layout.as_ref().unwrap();
+        assert_eq!(tree.capture_delta_base(), Some(epoch_before), "incremental layout expected");
+        assert_eq!(rt.view.captured_epoch, Some(tree.epoch()));
+        let limit1 = rt.view.scroll_limits(scroll).1;
+        assert!(limit1 > 0., "scroll content should overflow");
+        assert_eq!(
+            rt.view.offsets.get(&scroll).copied().unwrap_or(0.),
+            limit1,
+            "capture must clamp the retained scroll offset to the current limit"
+        );
+        compare_full(&mut rt);
+        rt.doc.set_text_content(tail, "much longer tail text that wraps and grows the inner height significantly");
+        rt.flush_for_observers();
+        let limit2 = rt.view.scroll_limits(scroll).1;
+        assert!(limit2 > limit1, "scroll content should grow");
+        assert_eq!(
+            rt.view.offsets.get(&scroll).copied().unwrap_or(0.),
+            limit1,
+            "growing content keeps the retained offset"
+        );
+        rt.eval_script("document.getElementById('block').style.height='10px';").unwrap();
+        rt.flush_for_observers();
+        let limit3 = rt.view.scroll_limits(scroll).1;
+        assert!(limit3 < limit1, "content should shrink ({limit3} < {limit1})");
+        assert_eq!(
+            rt.view.offsets.get(&scroll).copied().unwrap_or(0.),
+            limit3,
+            "shrinking content clamps the retained scroll offset"
+        );
+        compare_full(&mut rt);
+
+        // 2. Add a child element.
+        rt.eval_script(
+            "var n=document.createElement('div'); n.id='added'; n.style.height='40px'; \
+             document.getElementById('inner').appendChild(n);",
+        )
+        .unwrap();
+        rt.flush_for_observers();
+        assert!(rt.node_bounds.contains_key(&rt.doc.get_element_by_id("added").unwrap()));
+        compare_full(&mut rt);
+
+        // 3. Remove a child again (pruned ids must disappear from the snapshot).
+        let added = rt.doc.get_element_by_id("added").unwrap();
+        rt.eval_script("document.getElementById('added').remove();").unwrap();
+        rt.flush_for_observers();
+        assert!(!rt.node_bounds.contains_key(&added));
+        assert!(!rt.view.boxes.contains_key(&added));
+        assert!(rt.view.layout.as_ref().unwrap().pruned_dom_ids.contains(&added));
+        compare_full(&mut rt);
+
+        // 4. Sticky/fixed positions and scroll clamping remain exact.
+        rt.view.offsets.clear();
+        rt.flush_for_observers();
+        let sticky_y = rt.node_bounds[&sticky].1;
+        assert!(sticky_y >= 4.0 - 0.01, "sticky top bound: {sticky_y}");
+        assert!(rt.node_bounds.contains_key(&fixed));
+        compare_full(&mut rt);
+
+        // 5. Paint-only class change must use the paint-only fast path now that
+        //    capture records layout_generation; tree and capture epoch stay.
+        let layout_ptr = Rc::as_ptr(rt.view.layout.as_ref().unwrap());
+        rt.doc.set_attribute(tail, "class", "paint red");
+        rt.flush_for_observers();
+        assert_eq!(
+            Rc::as_ptr(rt.view.layout.as_ref().unwrap()),
+            layout_ptr,
+            "paint-only class change must not relayout"
+        );
+        assert_eq!(rt.view.styles[&tail].color, ferrum_css::CssColor::rgb(200, 10, 10));
     }
 
     #[test]

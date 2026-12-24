@@ -241,12 +241,21 @@ pub struct LayoutNode {
     /// depend on list ordinals of siblings outside the subtree, which reuse
     /// cannot re-derive.
     pub(crate) has_list_item: bool,
+    /// Layout epoch in which this box was last laid out from scratch (not
+    /// wholesale-reused). Used by the incremental CSSOM capture path.
+    pub(crate) fresh_epoch: u64,
 }
 
 impl LayoutNode {
     /// Read-only view of the laid-out children (see the field docs).
     pub fn children(&self) -> &[LayoutNode] {
         &self.children
+    }
+
+    /// True when this box was laid out from scratch in `epoch` (its subtree
+    /// was not wholesale-reused from the previous pass).
+    pub fn laid_out_in_epoch(&self, epoch: u64) -> bool {
+        self.fresh_epoch == epoch
     }
 
     /// Appends a child. Only usable on detached trees: outside the crate no
@@ -282,6 +291,7 @@ impl LayoutNode {
             has_oof: false,
             has_float: false,
             has_list_item: false,
+            fresh_epoch: 0,
         }
     }
 
@@ -504,9 +514,31 @@ pub struct LayoutTree {
     /// DOM nodes whose boxes were dropped during the most recent
     /// incremental update (removed children). Empty after a full build.
     pub pruned_dom_ids: Vec<NodeId>,
+    /// Monotonic identity of this tree's layout pass. Incremental updates
+    /// advance it; a full build starts at 1.
+    pub(crate) epoch: u64,
+    /// Epoch of the tree this update was derived from (`None` after a full
+    /// build). A CSSOM snapshot captured from exactly `capture_delta_base`
+    /// may be patched incrementally instead of rebuilt.
+    pub(crate) capture_delta_base: Option<u64>,
+    /// True when unchanged boxes may have moved (reused subtrees translated
+    /// or layout-affecting styles changed), so node bounds need a full copy.
+    pub(crate) capture_bounds_full: bool,
+    /// DOM ids owned by freshly laid out boxes (including inline fragments)
+    /// whose `node_bounds` entries must be refreshed on a delta capture.
+    pub(crate) capture_updated: Vec<NodeId>,
+    /// Lazily built per-band paint candidate index, cleared whenever
+    /// placements or node paint styles are invalidated.
+    pub(crate) paint_bands: std::cell::RefCell<Option<crate::stacking::PaintBandCache>>,
 }
 
 impl LayoutTree {
+    /// Layout pass identity of this tree.
+    pub fn epoch(&self) -> u64 { self.epoch }
+    pub fn capture_delta_base(&self) -> Option<u64> { self.capture_delta_base }
+    pub fn capture_bounds_full(&self) -> bool { self.capture_bounds_full }
+    pub fn capture_updated(&self) -> &[NodeId] { &self.capture_updated }
+
     /// Query size is physical content-box geometry in CSS pixels. Never
     /// measure a transformed rect, borders, or scrolling overflow here.
     pub fn container_sizes(&self) -> ferrum_css::container::Sizes {
