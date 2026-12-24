@@ -544,6 +544,7 @@ mod tests {
     use super::*;
     fn root(extra: &str) -> (Tab, Frame, FontSystem, Rect, Arc<Pipe>) {
         let mut storage = BrowserStorage::in_memory();
+        storage.settings.reduced_motion = crate::storage::ReducedMotionPreference::Off;
         let url = Url::parse("about:blank").unwrap();
         let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 400., 240.);
         let rows = "<section>row</section><div>строка</div>".repeat(50);

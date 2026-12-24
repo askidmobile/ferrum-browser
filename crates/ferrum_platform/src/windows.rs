@@ -2596,21 +2596,21 @@ mod tests {
     }
 
     #[test]
-    fn reduced_motion_policy_ignores_rdp_animation_disable() {
-        // Remote Desktop forces SPI_GETCLIENTAREAANIMATION=0 for bandwidth;
-        // do not treat RDP sessions as explicit reduced-motion requests.
-        assert_eq!(resolve_reduced_motion(true, true, false), Some(false));
-        assert_eq!(resolve_reduced_motion(true, false, false), Some(false));
-        assert_eq!(resolve_reduced_motion(true, true, true), Some(false));
+    fn reduced_motion_follows_client_area_animation_in_rdp_and_local_sessions() {
+        // Chrome derives prefers-reduced-motion from SPI_GETCLIENTAREAANIMATION
+        // in both local and Remote Desktop sessions. Windows forces the SPI to
+        // FALSE over RDP for bandwidth, and Chrome reports reduced motion there.
+        for remote in [false, true] {
+            assert_eq!(resolve_reduced_motion(remote, true, false), Some(true));
+            assert_eq!(resolve_reduced_motion(remote, true, true), Some(false));
+            assert_eq!(resolve_reduced_motion(remote, false, false), None);
+            assert_eq!(resolve_reduced_motion(remote, false, true), None);
+        }
 
-        // Local sessions honor SPI_GETCLIENTAREAANIMATION when query succeeds.
-        assert_eq!(resolve_reduced_motion(false, true, false), Some(true));
-        assert_eq!(resolve_reduced_motion(false, true, true), Some(false));
-        assert_eq!(resolve_reduced_motion(false, false, false), None);
-
-        // On an actual RDP session, reduced_motion() must not return Some(true).
+        // On an actual RDP session Windows reports animation disabled; Ferrum
+        // must report reduced motion just like Chrome.
         if is_remote_session() {
-            assert_eq!(reduced_motion(), Some(false));
+            assert_eq!(reduced_motion(), Some(true));
         }
     }
 
@@ -2655,32 +2655,31 @@ fn is_remote_session() -> bool {
 }
 
 fn resolve_reduced_motion(
-    remote_session: bool,
+    _remote_session: bool,
     spi_ok: bool,
     client_area_animation: bool,
 ) -> Option<bool> {
-    if remote_session {
-        return Some(false);
-    }
+    // Match Chrome: mirror SPI_GETCLIENTAREAANIMATION in local and Remote
+    // Desktop sessions alike. Windows forces the SPI to FALSE over RDP, and
+    // Chrome reports prefers-reduced-motion: reduce there, so RDP must not be
+    // special-cased as animated.
     spi_ok.then_some(!client_area_animation)
 }
 
 /// Read the current user's animation preference without modifying it.
-/// Over Windows Remote Desktop (`SM_REMOTESESSION != 0`), Windows forces
-/// `SPI_GETCLIENTAREAANIMATION` to `FALSE` for remote bandwidth optimization,
-/// so we do not treat that as an explicit reduced-motion accessibility request.
+/// Mirrors Chrome by following `SPI_GETCLIENTAREAANIMATION` in both local and
+/// Remote Desktop sessions; over RDP Windows forces the SPI to `FALSE`, which
+/// Chrome reports as `prefers-reduced-motion: reduce`. A failed query returns
+/// `None` so callers keep the previously known preference.
 pub(super) fn reduced_motion() -> Option<bool> {
     const SPI_GETCLIENTAREAANIMATION: UINT = 0x1042;
-    if is_remote_session() {
-        return Some(false);
-    }
     let mut enabled: BOOL = 1;
     // SAFETY: SPI_GETCLIENTAREAANIMATION expects a writable BOOL for the
     // duration of the synchronous query and retains no pointer.
     let ok = unsafe {
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0)
     };
-    resolve_reduced_motion(false, ok != 0, enabled != 0)
+    resolve_reduced_motion(is_remote_session(), ok != 0, enabled != 0)
 }
 
 fn resolve_wheel_scroll_setting(spi_ok: bool, raw_lines: u32) -> crate::WheelScrollSetting {
