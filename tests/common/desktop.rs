@@ -20,6 +20,12 @@ impl Desktop {
         });
         let app = BrowserApp::new_isolated_desktop(820, 620, Some(url));
         let mut desktop = Self { app, window };
+        // Scenario helpers assert animation and scrolling behavior; pin the
+        // preference so they are independent of the host OS (Remote Desktop
+        // reports reduced motion). Dedicated tests toggle it explicitly.
+        desktop
+            .app
+            .set_reduced_motion(ferrum_browser::storage::ReducedMotionPreference::Off);
         desktop.app.render_and_present(&mut desktop.window);
         desktop
     }

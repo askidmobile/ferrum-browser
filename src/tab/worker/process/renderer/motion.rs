@@ -735,12 +735,20 @@ impl Job {
 mod tests {
     use super::*;
 
+    fn test_storage() -> BrowserStorage {
+        let mut storage = BrowserStorage::in_memory();
+        // These scenarios assert animations; pin the preference so the tests
+        // behave the same in local and Remote Desktop sessions.
+        storage.settings.reduced_motion = crate::storage::ReducedMotionPreference::Off;
+        storage
+    }
+
     fn loader_frame() -> (Tab, Frame) {
         loader_with_header("")
     }
 
     fn loader_with_header(extra: &str) -> (Tab, Frame) {
-        let mut storage = BrowserStorage::in_memory();
+        let mut storage = test_storage();
         let url = Url::parse("about:blank").unwrap();
         let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 1516., 850.);
         tab.install_html_document(
@@ -844,7 +852,7 @@ mod tests {
 
     #[test]
     fn fractional_edge_keeps_a_rotating_indicator_after_a_wheel_reversal() {
-        let mut storage = BrowserStorage::in_memory();
+        let mut storage = test_storage();
         let url = Url::parse("about:blank").unwrap();
         let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 400., 400.);
         let html = r#"<!doctype html><style>
@@ -997,7 +1005,7 @@ mod tests {
     }
 
     fn capture_boxes(markup: &str, extra_style: &str) -> Option<Scene> {
-        let mut storage = BrowserStorage::in_memory();
+        let mut storage = test_storage();
         let url = Url::parse("about:blank").unwrap();
         let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 400., 240.);
         tab.install_html_document(
@@ -1067,7 +1075,7 @@ mod tests {
 
     #[test]
     fn temporarily_transparent_rotating_layer_reappears_without_js() {
-        let mut storage = BrowserStorage::in_memory();
+        let mut storage = test_storage();
         let url = Url::parse("about:blank").unwrap();
         let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 400., 240.);
         tab.install_html_document(url, r#"<!doctype html>
@@ -1100,7 +1108,7 @@ mod tests {
 
     #[test]
     fn committed_transform_is_paintable_without_the_runtime() {
-        let mut storage = BrowserStorage::in_memory();
+        let mut storage = test_storage();
         let url = Url::parse("about:blank").unwrap();
         let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 800., 480.);
         tab.install_html_document(
