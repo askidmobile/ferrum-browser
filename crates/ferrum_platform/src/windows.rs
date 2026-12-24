@@ -2607,9 +2607,12 @@ mod tests {
             assert_eq!(resolve_reduced_motion(remote, false, true), None);
         }
 
-        // On an actual RDP session Windows reports animation disabled; Ferrum
-        // must report reduced motion just like Chrome.
-        if is_remote_session() {
+        // Live query: reduced motion mirrors the current SPI value without
+        // assuming the machine's setting (an RDP session normally forces the
+        // SPI off, but the test must not hardcode the environment state).
+        let enabled = client_area_animation_enabled();
+        assert_eq!(reduced_motion(), enabled.map(|animations| !animations));
+        if is_remote_session() && enabled == Some(false) {
             assert_eq!(reduced_motion(), Some(true));
         }
     }
@@ -2672,6 +2675,12 @@ fn resolve_reduced_motion(
 /// Chrome reports as `prefers-reduced-motion: reduce`. A failed query returns
 /// `None` so callers keep the previously known preference.
 pub(super) fn reduced_motion() -> Option<bool> {
+    let enabled = client_area_animation_enabled();
+    resolve_reduced_motion(is_remote_session(), enabled.is_some(), enabled.unwrap_or(true))
+}
+
+/// Reads `SPI_GETCLIENTAREAANIMATION` once; `None` when the query fails.
+fn client_area_animation_enabled() -> Option<bool> {
     const SPI_GETCLIENTAREAANIMATION: UINT = 0x1042;
     let mut enabled: BOOL = 1;
     // SAFETY: SPI_GETCLIENTAREAANIMATION expects a writable BOOL for the
@@ -2679,7 +2688,7 @@ pub(super) fn reduced_motion() -> Option<bool> {
     let ok = unsafe {
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0)
     };
-    resolve_reduced_motion(is_remote_session(), ok != 0, enabled != 0)
+    (ok != 0).then_some(enabled != 0)
 }
 
 fn resolve_wheel_scroll_setting(spi_ok: bool, raw_lines: u32) -> crate::WheelScrollSetting {
