@@ -2244,7 +2244,8 @@ fn visual_mirror_routes_mouse_clicks_and_keyboard_typing_to_live_child_realm() {
         "clicking a visual mirror button must dispatch to the live child realm"
     );
     assert_eq!(
-        page.frame_pixel("f", 60.0, 20.0),
+        // Sample near the right edge, away from the centered "Go" label glyphs.
+        page.frame_pixel("f", 100.0, 20.0),
         0x22aa66,
         "live child DOM mutation from click handler must repaint into visual mirror"
     );

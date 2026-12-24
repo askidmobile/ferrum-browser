@@ -27,7 +27,7 @@ pub use selector::{
 };
 pub use style::{
     compute_styles, AlignItems, BackgroundLayer, BackgroundLayerImage, BgBox, BgDim, BgPattern, BgPos, BgRepeat, BgSize,
-    BoxSizing, ClearMode, ClipPath, ComputedStyle, Display, FlexDirection, FlexWrap, FloatMode, GridLine,
+    BoxSizing, BorderStyle, ClearMode, ClipPath, ComputedStyle, Display, FlexDirection, FlexWrap, FloatMode, GridLine,
     GridPlacement, GridTrack, IntrinsicSize, JustifyContent, ListStyleType, ObjectFit, PointerEvents, Position,
     ReadingFlow, SizingFunctions, TextAlign, TextTransform, UnicodeBidi, VerticalAlign, WhiteSpace,
 };
