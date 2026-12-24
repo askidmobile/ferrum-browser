@@ -5695,6 +5695,11 @@ fn layout_block_and_inline_children(
     let Some(dom_id) = ln.dom_node else {
         return 0.0;
     };
+    if ctx.doc.as_element(dom_id).is_some_and(|e| e.tag_name == "button")
+        && ln.style.has_normal_line_height()
+    {
+        ln.style.line_height = form_control_line_height(ln.style.font_size);
+    }
     // Inline descendants without their own boxes rebuild their fragment
     // rectangles on every flow pass; reused subtrees keep them relative to
     // their content origin.
