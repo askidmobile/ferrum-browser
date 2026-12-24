@@ -3269,7 +3269,12 @@ fn intrinsic_replaced_size_ex(
                         "Submit"
                     };
                     let tw = ctx.fonts.measure_style(label, &style);
-                    (tw, form_control_line_height(style.font_size))
+                    let h = if style.has_normal_line_height() {
+                        form_control_line_height(style.font_size)
+                    } else {
+                        style.line_height
+                    };
+                    (tw, h)
                 }
                 "hidden" => return Some((0.0, 0.0)),
                 _ => {
@@ -9894,6 +9899,8 @@ mod overlay_and_scroll_tests {
                 <button id="btn">Go</button>
                 <button id="btn20" style="font-size:20px">Go</button>
                 <button id="btnlh" style="line-height:30px">Go</button>
+                <button id="btnlh10" style="line-height:10px;padding:0;border:0">Go</button>
+                <button id="btnlh10o" style="line-height:10px;padding:0;border:0;outline:1px solid">Go</button>
                 <button id="btnpad" style="padding:5px 7px">Go</button>
                 <textarea id="ta"></textarea>
                 <textarea id="ta30" cols="30"></textarea>
@@ -9935,6 +9942,10 @@ mod overlay_and_scroll_tests {
         near("btn", 33.8, 21.);
         near("btn20", 42.69, 29.);
         near("btnlh", 33.8, 36.);
+        exact("btnlh10", dims("btnlh10").0, 10.);
+        let (o_w, o_h) = dims("btnlh10o");
+        assert!((o_h - 10.).abs() < 0.01, "outline must not change button height: {o_h}");
+        assert!((o_w - dims("btnlh10").0).abs() < 0.01, "outline must not change button width: {o_w}");
         near("btnpad", 35.8, 29.);
         near("s12", 45., 18.);
         near("s16", 53., 21.);
