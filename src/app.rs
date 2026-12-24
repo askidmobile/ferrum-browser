@@ -216,6 +216,7 @@ impl BrowserApp {
         mut storage: BrowserStorage, http: HttpClient, threaded: bool,
     ) -> Self {
         http.set_accept_language(storage.settings.language.accept_language_header());
+        http.set_dark_mode(storage.settings.dark_mode);
         let mut fonts = FontSystem::new();
         let painter = Painter::new(width, height);
 
@@ -1392,6 +1393,7 @@ impl BrowserApp {
         let dark = self.storage.settings.dark_mode;
         self.settings_saved = self.storage.save_settings();
         window.set_dark_mode(dark);
+        self.http.set_dark_mode(dark);
 
         for tab in &mut self.tabs {
             tab.change_theme(dark);

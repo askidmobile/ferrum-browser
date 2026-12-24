@@ -192,3 +192,45 @@ impl HttpClient {
         self.finish_response(req, head, raw, tls, start)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{HttpVersion, Url};
+
+    #[test]
+    fn http2_response_accept_ch_is_recorded_and_sent_on_followup_request() {
+        let client = HttpClient::new();
+        let req = HttpRequest::get(Url::parse("https://h2.example/page").unwrap());
+
+        let head = Head {
+            version: HttpVersion::Http2,
+            status: 200,
+            reason: "OK".to_owned(),
+            fields: vec![(
+                "Accept-CH".to_owned(),
+                "Downlink, Sec-CH-Prefers-Color-Scheme".to_owned(),
+            )],
+        };
+        let response = client
+            .finish_multiplexed(&req, head, b"ok".to_vec(), None, Instant::now(), 0)
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.version, Some(HttpVersion::Http2));
+
+        let followup = client.request_fields(&req).unwrap();
+        let hint = followup
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("sec-ch-prefers-color-scheme"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(hint, Some("dark"));
+
+        client.set_dark_mode(false);
+        let light = client.request_fields(&req).unwrap();
+        let hint = light
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("sec-ch-prefers-color-scheme"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(hint, Some("light"));
+    }
+}
