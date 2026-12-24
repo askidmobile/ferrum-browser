@@ -3292,7 +3292,7 @@ fn intrinsic_replaced_size_ex(
             let nat_h = if style.appearance_none {
                 style.line_height.max(style.font_size)
             } else {
-                form_control_line_height(style.font_size) + 2.0
+                style.line_height.max(form_control_line_height(style.font_size) + 2.0)
             };
             if style.appearance_none {
                 (min_text_w, nat_h)
