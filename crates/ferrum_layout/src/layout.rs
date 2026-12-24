@@ -5706,6 +5706,32 @@ fn layout_block_and_inline_children(
     let mut right_float_bottom = 0.0f32;
     let mut left_float_x = 0.0f32;
     let mut right_float_x = cw;
+    // Floats from the enclosing non-BFC block remain in the same formatting
+    // context: they affect `clear` and the placement of this block's own
+    // floats, not only its line boxes.
+    for &(side, r) in &inherited_floats {
+        let bottom = (r.y + r.height) - cy;
+        if bottom <= 0.0 {
+            continue;
+        }
+        if side == FloatMode::Left {
+            let right = (r.x + r.width) - cx;
+            if bottom > left_float_bottom {
+                left_float_bottom = bottom;
+                left_float_x = right;
+            } else if bottom > left_float_bottom - 0.5 {
+                left_float_x = left_float_x.max(right);
+            }
+        } else if side == FloatMode::Right {
+            let left = r.x - cx;
+            if bottom > right_float_bottom {
+                right_float_bottom = bottom;
+                right_float_x = left;
+            } else if bottom > right_float_bottom - 0.5 {
+                right_float_x = right_float_x.min(left);
+            }
+        }
+    }
 
     // Incremental pass: previous boxes of this container's children become
     // the reuse pool. Runs are rebuilt by the inline batches, so stale ones
