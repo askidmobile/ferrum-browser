@@ -183,6 +183,9 @@ struct LayoutSession<'a, 'b> {
     /// True when no previous style map was supplied: nothing is provably
     /// unchanged, so every wholesale subtree reuse is refused.
     style_dirty_all: bool,
+    /// Root of the current layout pass; root-box margins do not collapse
+    /// with its in-flow children (CSS 2.1 §8.3.1).
+    root_dom: NodeId,
     /// Epoch stamped on boxes laid out from scratch in this pass.
     layout_epoch: u64,
     /// A reused subtree was translated, so CSSOM bounds need a full copy.
@@ -690,6 +693,7 @@ fn build_with_cache(
         prune_ids: Vec::new(),
         style_dirty_roots,
         style_dirty_all,
+        root_dom,
         layout_epoch,
         bounds_full,
     };
@@ -5733,6 +5737,137 @@ fn collapse_margin_set(values: impl IntoIterator<Item = f32>) -> f32 {
     max_pos + min_neg
 }
 
+/// Adjoining vertical margins reduced to their largest positive and smallest
+/// negative components. Keeping both lets margin sets collapse associatively
+/// (CSS 2.1 §8.3.1).
+#[derive(Clone, Copy, Default)]
+struct MarginSet {
+    pos: f32,
+    neg: f32,
+}
+
+impl MarginSet {
+    fn from_margin(v: f32) -> Self {
+        if v > 0.0 {
+            Self { pos: v, neg: 0.0 }
+        } else {
+            Self { pos: 0.0, neg: v }
+        }
+    }
+
+    fn adjoin(self, other: Self) -> Self {
+        Self {
+            pos: self.pos.max(other.pos),
+            neg: self.neg.min(other.neg),
+        }
+    }
+
+    fn value(self) -> f32 {
+        self.pos + self.neg
+    }
+}
+
+/// Effective top margin of a normal-flow block-level box as seen by its
+/// parent: its own top margin collapsed with the top margins of its first
+/// in-flow block-level descendants through boxes that have no top border or
+/// padding and do not establish a new block formatting context
+/// (CSS 2.1 §8.3.1).
+fn effective_top_margin_set(
+    ctx: &LayoutSession<'_, '_>,
+    id: NodeId,
+    style: &ComputedStyle,
+    containing_w: f32,
+) -> MarginSet {
+    effective_top_margin_set_depth(ctx, id, style, containing_w, 0)
+}
+
+fn effective_top_margin_set_depth(
+    ctx: &LayoutSession<'_, '_>,
+    id: NodeId,
+    style: &ComputedStyle,
+    containing_w: f32,
+    depth: usize,
+) -> MarginSet {
+    let (pad, border, margin) = resolve_edges(style, containing_w);
+    let set = MarginSet::from_margin(margin.top);
+    if depth >= 64
+        || style.float != FloatMode::None
+        || is_out_of_flow(style)
+        || style.overflow_hidden
+        || style.display.establishes_bfc()
+        || !matches!(style.display, Display::Block | Display::ListItem)
+        || border.top != 0.0
+        || pad.top != 0.0
+    {
+        return set;
+    }
+    // A non-floated block `::before` precedes the in-flow children and breaks
+    // the sibling chain with their top margins.
+    if style.before_block.as_deref().is_some_and(|b| {
+        !is_out_of_flow(b)
+            && generated::block(b)
+            && b.display != Display::None
+            && b.float == FloatMode::None
+    }) {
+        return set;
+    }
+    let mut raw_kids = Vec::new();
+    collect_flow_items_ex(ctx.doc, ctx.styles, id, 0, false, &mut raw_kids);
+    for item in raw_kids {
+        let child_id = match item {
+            FlowItem::Pseudo { .. } => return set,
+            FlowItem::Node(cid) => cid,
+        };
+        if let NodeKind::Text(t) = &ctx.doc.nodes[child_id.0].kind {
+            if t.chars().all(is_css_collapsible_ws) {
+                continue;
+            }
+            return set;
+        }
+        let Some(child_style) = ctx.styles.get(&child_id) else {
+            continue;
+        };
+        let used_disp = used_display(ctx.doc, child_id, child_style);
+        if used_disp == Display::None {
+            continue;
+        }
+        if used_disp.is_inline_outside()
+            || is_inline_level_child(ctx.doc, ctx.styles, child_id)
+        {
+            return set;
+        }
+        if is_out_of_flow(child_style) || child_style.float != FloatMode::None {
+            continue;
+        }
+        if table::is_table_internal_child(ctx.doc, ctx.styles, child_id) {
+            return set;
+        }
+        if child_style.clear != ClearMode::None {
+            // Clearance prevents the child's top margin from adjoining the parent's.
+            return set;
+        }
+        if !used_disp.is_block_outside() {
+            return set;
+        }
+        let (cpad, cbdr, cmar) = resolve_edges(child_style, containing_w);
+        let hpb = cpad.horizontal() + cbdr.horizontal();
+        let child_w = match child_style.width.resolve(containing_w) {
+            Some(w) if child_style.box_sizing == BoxSizing::BorderBox => (w - hpb).max(0.0),
+            Some(w) => w.max(0.0),
+            None => (containing_w - hpb - cmar.horizontal()).max(0.0),
+        };
+        let child_set = effective_top_margin_set_depth(
+            ctx,
+            child_id,
+            child_style,
+            child_w,
+            depth + 1,
+        );
+        return set.adjoin(child_set);
+    }
+    set
+}
+
 /// Floats inside non-BFC descendants participate in the nearest enclosing
 /// block formatting context. Collect them recursively, stopping at boxes
 /// that establish their own independent formatting context.
@@ -5824,6 +5959,17 @@ fn layout_block_and_inline_children(
     let mut prev_margin_bottom = 0.0f32;
     let mut has_prev_block = false;
     let mut inline_batch: Vec<FlowItem> = Vec::new();
+    // CSS 2.1 §8.3.1: the first in-flow block child's top margin collapses
+    // with this box's top margin when this box has no top border/padding,
+    // is not a BFC root or the root element, and does not float.
+    let can_collapse_first_child = ln.dom_node != Some(ctx.root_dom)
+        && !ln.bfc_item
+        && ln.style.float == FloatMode::None
+        && !is_out_of_flow(&ln.style)
+        && !ln.style.overflow_hidden
+        && !ln.style.display.establishes_bfc()
+        && ln.dims.border.top == 0.0
+        && ln.dims.padding.top == 0.0;
 
     let mut left_float_bottom = 0.0f32;
     let mut right_float_bottom = 0.0f32;
@@ -6394,16 +6540,27 @@ fn layout_block_and_inline_children(
             continue;
         }
 
-        // Normal block child with vertical sibling margin collapsing
+        // Normal block child with vertical sibling margin collapsing.
+        // The child's effective top margin includes that of its first in-flow
+        // block descendants when margins collapse through it.
         let child_mt = cst.margin_top.resolve_or(cw, 0.0);
-        let collapsed_offset = if has_prev_block {
-            if child_mt >= 0.0 && prev_margin_bottom >= 0.0 {
-                child_mt.max(prev_margin_bottom) - prev_margin_bottom
-            } else {
-                child_mt
-            }
-        } else {
+        let child_top_set = effective_top_margin_set(ctx, child_id, &cst, cw);
+        let border_rel = if cleared_float {
+            clear_target
+        } else if has_prev_block {
+            let prev_set = MarginSet::from_margin(prev_margin_bottom);
+            (cursor_y - prev_margin_bottom) + prev_set.adjoin(child_top_set).value()
+        } else if can_collapse_first_child {
+            // The first child's top margin collapsed into this box's effective
+            // top margin, which the parent used to place this border box.
             0.0
+        } else {
+            child_top_set.value()
+        };
+        let border_rel = if cst.clear != ClearMode::None && clear_target > 0.0 {
+            border_rel.max(clear_target)
+        } else {
+            border_rel
         };
 
         let (mut cbox, reused, old_style_matches) = match old_index.get(&child_id).copied() {
@@ -6417,30 +6574,9 @@ fn layout_block_and_inline_children(
         old_index.remove(&child_id);
         cbox.style = cst.clone();
         cbox.is_fixed = cst.position == ferrum_css::Position::Fixed;
-        // CSS2.1 §8.3.1: first in-flow block child's positive top margin collapses into
-        // parent's positive top margin when parent has no top border/padding and is not a BFC.
-        let parent_can_collapse_top = !has_prev_block
-            && !ln.bfc_item
-            && ln.dims.border.top == 0.0
-            && ln.dims.padding.top == 0.0
-            && ln.dims.margin.top > 0.0
-            && ln.style.float == FloatMode::None
-            && !is_out_of_flow(&ln.style)
-            && !ln.style.overflow_hidden
-            && !ln.style.display.establishes_bfc();
-        let child_start_y = if cleared_float {
-            // CSS2.1 §9.5.2: clearance puts the element's border-top edge at `clear_target`
-            clear_target - child_mt
-        } else if has_prev_block {
-            cursor_y - child_mt + collapsed_offset
-        } else if parent_can_collapse_top && child_mt > 0.0 {
-            cursor_y - child_mt.min(ln.dims.margin.top)
-        } else {
-            cursor_y
-        };
-        let mut child_start_y = if cst.clear != ClearMode::None && clear_target > 0.0 {
-            child_start_y.max(clear_target-child_mt)
-        } else {child_start_y};
+        // `layout_normal_flow` adds the child's own top margin to the slot
+        // origin, so pass an origin that yields the collapsed border position.
+        let mut child_start_y = border_rel - child_mt;
         let mut slot_x = cx;
         let mut slot_w = cw;
         // CSS 2.1 §9.5: only block containers that establish an independent
@@ -6724,8 +6860,15 @@ fn layout_block_and_inline_children(
             // top and bottom margins (and the preceding sibling's bottom
             // margin) into a single margin, which the cursor advances by once.
             let base = if has_prev_block { cursor_y - prev_margin_bottom } else { cursor_y };
-            let prev = if has_prev_block { prev_margin_bottom } else { 0.0 };
-            let combined = collapse_margin_set([prev, child_mt, cbox.dims.margin.bottom]);
+            let prev_set = if has_prev_block {
+                MarginSet::from_margin(prev_margin_bottom)
+            } else {
+                MarginSet::default()
+            };
+            let combined = prev_set
+                .adjoin(child_top_set)
+                .adjoin(MarginSet::from_margin(cbox.dims.margin.bottom))
+                .value();
             cursor_y = base + combined;
             prev_margin_bottom = combined;
             has_prev_block = true;
@@ -6928,6 +7071,12 @@ enum InlineAtom {
         ascent: f32,
         line_h: f32,
         leading_space: f32,
+        /// True when CSS line-breaking allows a soft wrap before this atom
+        /// (inter-word space, breakable CJK/Thai boundary, long-token chunk).
+        break_before: bool,
+        /// Cumulative upward baseline shift from `vertical-align` on this
+        /// text's inline box and its inline ancestors (positive raises).
+        vertical_shift: f32,
         inline_bg: Option<[u8; 4]>,
         no_inline_box: bool,
         first_line_blocked: u16,
@@ -7032,6 +7181,7 @@ fn collect_inline_atoms(
     items: &[FlowItem],
     inherited_style_node: NodeId,
     inherited_style: &ComputedStyle,
+    inherited_shift: f32,
     inline_bg: Option<[u8; 4]>,
     containing_w: f32,
     pos_cb: Rect,
@@ -7160,6 +7310,8 @@ fn collect_inline_atoms(
                                     ascent: asc,
                                     line_h: eff_style.line_height,
                                     leading_space: 0.0,
+                                    break_before: false,
+                                    vertical_shift: inherited_shift,
                                     inline_bg,
                                     no_inline_box,
                                     first_line_blocked: text_blocked,
@@ -7173,6 +7325,7 @@ fn collect_inline_atoms(
                                     &eff_style,
                                     asc,
                                     sp_w,
+                                    inherited_shift,
                                     inline_bg,
                                     containing_w,
                                     no_inline_box,
@@ -7191,6 +7344,7 @@ fn collect_inline_atoms(
                         &eff_style,
                         asc,
                         sp_w,
+                        inherited_shift,
                         inline_bg,
                         containing_w,
                         no_inline_box,
@@ -7247,6 +7401,7 @@ fn collect_inline_atoms(
                         &kids,
                         inherited_style_node,
                         inherited_style,
+                        inherited_shift,
                         inline_bg,
                         containing_w,
                         pos_cb,
@@ -7387,6 +7542,8 @@ fn collect_inline_atoms(
                         ascent: 0.0,
                         line_h: 0.0,
                         leading_space: 0.0,
+                        break_before: false,
+                        vertical_shift: 0.0,
                         inline_bg: None,
                         no_inline_box: false,
                         first_line_blocked: 0,
@@ -7394,6 +7551,12 @@ fn collect_inline_atoms(
                 }
 
                 let next_blocked = blocked_text_props | cst.own_text_props;
+                let child_shift = inherited_shift
+                    + vertical_align_shift(
+                        &cst.vertical_align,
+                        inherited_style.font_size,
+                        cst.line_height,
+                    );
                 generated::append(
                     ctx,
                     nid,
@@ -7410,6 +7573,7 @@ fn collect_inline_atoms(
                     &kids,
                     nid,
                     &cst,
+                    child_shift,
                     child_bg,
                     containing_w,
                     pos_cb,
@@ -7442,6 +7606,8 @@ fn collect_inline_atoms(
                         ascent: 0.0,
                         line_h: 0.0,
                         leading_space: 0.0,
+                        break_before: false,
+                        vertical_shift: 0.0,
                         inline_bg: None,
                         no_inline_box: false,
                         first_line_blocked: 0,
@@ -7612,6 +7778,23 @@ fn reverse_rtl_override_clusters(s: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Upward baseline shift contributed by a `vertical-align` value on an inline
+/// box whose parent inline/block font size is `parent_font_size`. Blink raises
+/// super by parent-size/3 + 1px and lowers sub by parent-size/5 + 1px; measured
+/// against Chrome 159 (constant across font families and child font sizes).
+fn vertical_align_shift(
+    align: &VerticalAlign,
+    parent_font_size: f32,
+    own_line_height: f32,
+) -> f32 {
+    match align {
+        VerticalAlign::Super => parent_font_size / 3.0 + 1.0,
+        VerticalAlign::Sub => -(parent_font_size / 5.0 + 1.0),
+        VerticalAlign::Offset(v) => v.resolve_or(own_line_height, 0.0),
+        _ => 0.0,
+    }
+}
+
 fn push_wrappable_words(
     ctx: &mut LayoutContext<'_>,
     raw: &str,
@@ -7620,6 +7803,7 @@ fn push_wrappable_words(
     st: &ComputedStyle,
     asc: f32,
     sp_w: f32,
+    vertical_shift: f32,
     inline_bg: Option<[u8; 4]>,
     max_line_w: f32,
     no_inline_box: bool,
@@ -7646,6 +7830,8 @@ fn push_wrappable_words(
                 ascent: asc,
                 line_h: st.line_height,
                 leading_space: sp_w,
+                break_before: false,
+                vertical_shift,
                 inline_bg: None,
                 no_inline_box,
                 first_line_blocked,
@@ -7716,6 +7902,8 @@ fn push_wrappable_words(
                             ascent: asc,
                             line_h: st.line_height,
                             leading_space: if first_chunk { lead } else { 0.0 },
+                            break_before: allow_wrap && (!first_chunk || lead > 0.0),
+                            vertical_shift,
                             inline_bg,
                             no_inline_box,
                             first_line_blocked,
@@ -7745,6 +7933,8 @@ fn push_wrappable_words(
                         ascent: asc,
                         line_h: st.line_height,
                         leading_space: if first_chunk { lead } else { 0.0 },
+                        break_before: allow_wrap && (!first_chunk || lead > 0.0),
+                        vertical_shift,
                         inline_bg,
                         no_inline_box,
                         first_line_blocked,
@@ -7763,6 +7953,8 @@ fn push_wrappable_words(
                     ascent: asc,
                     line_h: st.line_height,
                     leading_space: lead,
+                    break_before: allow_wrap && (u_idx > 0 || lead > 0.0),
+                    vertical_shift,
                     inline_bg,
                     no_inline_box,
                     first_line_blocked,
@@ -7783,11 +7975,70 @@ fn push_wrappable_words(
             ascent: asc,
             line_h: st.line_height,
             leading_space: sp_w,
+            break_before: false,
+            vertical_shift,
             inline_bg: None,
             no_inline_box,
             first_line_blocked,
         });
     }
+}
+
+/// Total width of each unbreakable inline word group, keyed by the atom that
+/// starts the group (its first break opportunity). Empty whitespace atoms and
+/// atomic inline boxes terminate a word group.
+fn inline_group_widths(atoms: &[InlineAtom]) -> Vec<f32> {
+    let no_soft_wrap = |ws: WhiteSpace| matches!(ws, WhiteSpace::Nowrap | WhiteSpace::Pre);
+    let mut widths = vec![0.0f32; atoms.len()];
+    let n = atoms.len();
+    let mut i = 0usize;
+    while i < n {
+        match &atoms[i] {
+            InlineAtom::Anchor(_) | InlineAtom::LineBreak | InlineAtom::AtomicBox { .. } => {
+                i += 1;
+                continue;
+            }
+            InlineAtom::Word { text, .. } if text.is_empty() => {
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let mut total = 0.0f32;
+        let mut pending = 0.0f32;
+        let mut first = true;
+        let mut j = i;
+        while j < n {
+            match &atoms[j] {
+                InlineAtom::Anchor(_) => j += 1,
+                InlineAtom::LineBreak | InlineAtom::AtomicBox { .. } => break,
+                InlineAtom::Word { text, width, leading_space, style, break_before, .. } => {
+                    if text.is_empty() {
+                        if !no_soft_wrap(style.white_space) {
+                            break;
+                        }
+                        pending = pending.max(leading_space + width);
+                        j += 1;
+                        continue;
+                    }
+                    if !first && *break_before {
+                        break;
+                    }
+                    if first {
+                        total = *width;
+                        first = false;
+                    } else {
+                        total += pending.max(*leading_space) + *width;
+                    }
+                    pending = 0.0;
+                    j += 1;
+                }
+            }
+        }
+        widths[i] = total;
+        i = if j > i { j } else { i + 1 };
+    }
+    widths
 }
 
 fn measure_flow_items_intrinsic_width(
@@ -7897,6 +8148,7 @@ fn layout_inline_flow_items_ex(
         items,
         parent_dom,
         &parent.style,
+        0.0,
         None,
         avail_w,
         pos_cb,
@@ -8167,6 +8419,11 @@ fn layout_inline_atoms_ex(
         f32::INFINITY
     };
 
+    // Width of the unbreakable inline group starting at each break opportunity.
+    // Adjacent inline boxes without whitespace (e.g. "word<sup>[1]</sup>.")
+    // cannot be split across lines, so the fit decision must consider the
+    // whole group at its first breakable atom.
+    let group_widths = inline_group_widths(&atoms);
     let mut area = float_band(&floats, start_y, 1.);
     let mut lines = Vec::new();
     let mut cur_line: Vec<PlacedItem> = Vec::new();
@@ -8225,7 +8482,7 @@ fn layout_inline_atoms_ex(
         *metrics = strut.metrics();
     };
 
-    for atom in atoms {
+    for (atom_idx, atom) in atoms.into_iter().enumerate() {
         match atom {
             InlineAtom::Anchor(anchor) => {
                 anchors.push((
@@ -8261,6 +8518,8 @@ fn layout_inline_atoms_ex(
                 mut ascent,
                 mut line_h,
                 leading_space,
+                break_before,
+                vertical_shift,
                 mut inline_bg,
                 no_inline_box,
                 first_line_blocked,
@@ -8281,6 +8540,10 @@ fn layout_inline_atoms_ex(
                     InlineAtom::AtomicBox { outer_ws, .. } => no_soft_wrap(*outer_ws),
                     _ => false,
                 });
+                let prev_is_atomic = cur_line.last().is_some_and(|p| {
+                    matches!(&p.atom, InlineAtom::AtomicBox { .. })
+                });
+                let can_break_before = pending_space_wrappable || break_before || prev_is_atomic;
                 let no_break_before =
                     !pending_space_wrappable && no_soft_wrap(style.white_space) && prev_is_nowrap;
 
@@ -8337,7 +8600,16 @@ fn layout_inline_atoms_ex(
                     pending_space.max(eff_lead)
                 };
                 let mut fl_applied = false;
-                if !no_break_before && !cur_line.is_empty() && pen_x + sp + eff_w > area.2.min(wrap_limit) + 0.5 {
+                let group_w = if can_break_before && fl_cand.is_none() && first_letter_chain.is_empty() {
+                    group_widths.get(atom_idx).copied().unwrap_or(eff_w).max(eff_w)
+                } else {
+                    eff_w
+                };
+                if can_break_before
+                    && !no_break_before
+                    && !cur_line.is_empty()
+                    && pen_x + sp + group_w > area.2.min(wrap_limit) + 0.5
+                {
                     finish_line(
                         &floats,
                         &mut lines,
@@ -8548,9 +8820,18 @@ fn layout_inline_atoms_ex(
                                 || no_inline_box
                                 || first_style.display == Display::Contents
                             {
-                                Placement::Baseline(first_asc)
-                            } else {
+                                Placement::Baseline(first_asc + vertical_shift)
+                            } else if matches!(
+                                first_style.vertical_align,
+                                VerticalAlign::Top
+                                    | VerticalAlign::Bottom
+                                    | VerticalAlign::TextTop
+                                    | VerticalAlign::TextBottom
+                                    | VerticalAlign::Middle
+                            ) {
                                 active_strut.position(&first_style, first_asc, first_lh)
+                            } else {
+                                Placement::Baseline(first_asc + vertical_shift)
                             };
                             if !no_inline_box {
                                 metrics.include(first_vert, first_lh);
@@ -8571,6 +8852,8 @@ fn layout_inline_atoms_ex(
                                     ascent: first_asc,
                                     line_h: first_lh,
                                     leading_space,
+                                    break_before,
+                                    vertical_shift,
                                     inline_bg: first_bg,
                                     no_inline_box,
                                     first_line_blocked: 0,
@@ -8586,9 +8869,18 @@ fn layout_inline_atoms_ex(
                                     || no_inline_box
                                     || style.display == Display::Contents
                                 {
-                                    Placement::Baseline(ascent)
-                                } else {
+                                    Placement::Baseline(ascent + vertical_shift)
+                                } else if matches!(
+                                    style.vertical_align,
+                                    VerticalAlign::Top
+                                        | VerticalAlign::Bottom
+                                        | VerticalAlign::TextTop
+                                        | VerticalAlign::TextBottom
+                                        | VerticalAlign::Middle
+                                ) {
                                     active_strut.position(&style, ascent, line_h)
+                                } else {
+                                    Placement::Baseline(ascent + vertical_shift)
                                 };
                                 if !no_inline_box {
                                     metrics.include(rest_vert, line_h);
@@ -8608,6 +8900,8 @@ fn layout_inline_atoms_ex(
                                         ascent,
                                         line_h,
                                         leading_space: 0.0,
+                                        break_before: false,
+                                        vertical_shift,
                                         inline_bg,
                                         no_inline_box,
                                         first_line_blocked,
@@ -8629,9 +8923,18 @@ fn layout_inline_atoms_ex(
                     || no_inline_box
                     || style.display == Display::Contents
                 {
-                    Placement::Baseline(ascent)
-                } else {
+                    Placement::Baseline(ascent + vertical_shift)
+                } else if matches!(
+                    style.vertical_align,
+                    VerticalAlign::Top
+                        | VerticalAlign::Bottom
+                        | VerticalAlign::TextTop
+                        | VerticalAlign::TextBottom
+                        | VerticalAlign::Middle
+                ) {
                     active_strut.position(&style, ascent, line_h)
+                } else {
+                    Placement::Baseline(ascent + vertical_shift)
                 };
                 if !no_inline_box {
                     metrics.include(vertical, line_h);
@@ -8651,6 +8954,8 @@ fn layout_inline_atoms_ex(
                         ascent,
                         line_h,
                         leading_space,
+                        break_before,
+                        vertical_shift,
                         inline_bg,
                         no_inline_box,
                         first_line_blocked,
@@ -8994,6 +9299,8 @@ fn layout_inline_atoms_ex(
                             ascent,
                             line_h,
                             leading_space,
+                            break_before,
+                            vertical_shift,
                             inline_bg,
                             no_inline_box,
                             ..
@@ -9029,6 +9336,8 @@ fn layout_inline_atoms_ex(
                                     ascent,
                                     line_h,
                                     leading_space: if pi == 0 { leading_space } else { 0.0 },
+                                    break_before: pi == 0 && break_before,
+                                    vertical_shift,
                                     inline_bg,
                                     no_inline_box,
                                     first_line_blocked: 0,
@@ -9193,9 +9502,16 @@ fn layout_inline_atoms_ex(
             if let Some(st) = ctx.styles.get(&n)
                 && matches!(st.display, Display::Inline | Display::Contents)
             {
+                let parent_fs = ctx
+                    .doc
+                    .nodes
+                    .get(n.0)
+                    .and_then(|x| x.parent)
+                    .and_then(|p| ctx.styles.get(&p))
+                    .map_or(size, |ps| ps.font_size);
                 match &st.vertical_align {
-                    VerticalAlign::Super => shift += st.font_size * 0.34,
-                    VerticalAlign::Sub => shift -= st.font_size * 0.20,
+                    VerticalAlign::Super => shift += parent_fs / 3.0 + 1.0,
+                    VerticalAlign::Sub => shift -= parent_fs / 5.0 + 1.0,
                     VerticalAlign::Offset(v) => shift += v.resolve_or(st.line_height, 0.0),
                     _ => {}
                 }
@@ -11334,6 +11650,136 @@ mod overlay_and_scroll_tests {
         // Regular sibling margin collapsing still takes the maximum positive margin.
         assert_eq!(r("c2").y, r("c1").y + 10.0 + 30.0);
         assert_eq!(r("collapse").height, 1.0 + 10.0 + 30.0 + 10.0 + 1.0);
+    }
+
+    #[test]
+    fn inline_breaks_only_at_break_opportunities_and_after_atomic_boxes() {
+        let (doc, tree) = layout_for(
+            r#"<div id="a">aaaa <span id="a1">bbbb</span><sup id="as">xx</sup>.<span id="a2">cc</span></div>
+               <div id="b">aaaa <span id="b1">bbbb</span><span id="b2">xxxx</span>.</div>
+               <div id="c"><span id="c1" style="display:inline-block">AAAA</span><span id="c2" style="display:inline-block">BBBB</span></div>
+               <div id="d"><span id="d1" style="display:inline-block">BBBB</span><span id="d2">cccc</span></div>
+               <div id="e">aaaa<span id="e1" style="display:inline-block">BBBB</span></div>"#,
+            "body{margin:0;font:16px/20px monospace}
+             #a,#b{width:70px}
+             #c,#d,#e{width:60px}",
+            400., 600.,
+        );
+        let r = |id| tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+        // No break opportunity between an inline element and following text:
+        // "bbbb<sup>xx</sup>.cc" is one unbreakable group, wrapped at the
+        // preceding space even though the group is wider than the line.
+        assert!(r("a1").y > r("a").y + 19.0, "a1={:?} a={:?}", r("a1"), r("a"));
+        assert_eq!(r("a2").y, r("a1").y);
+        assert!((r("as").y - r("a1").y).abs() < 10.0);
+        assert!(r("a2").x >= r("as").x + r("as").width - 0.5);
+        // Adjacent inline spans without whitespace stay on the same line.
+        assert_eq!(r("b2").y, r("b1").y);
+        assert!(r("b2").x >= r("b1").x + r("b1").width - 0.5);
+        // Atomic inline boxes provide break opportunities before and after.
+        assert!(r("c2").y >= r("c1").y + 19.5, "c1={:?} c2={:?}", r("c1"), r("c2"));
+        assert!(r("d2").y >= r("d1").y + 19.5, "d1={:?} d2={:?}", r("d1"), r("d2"));
+        assert!(r("e1").y > r("e").y + 19.0, "e={:?} e1={:?}", r("e"), r("e1"));
+    }
+
+    #[test]
+    fn vertical_align_shifts_text_through_nested_inline_ancestors() {
+        let (doc, tree) = layout_for(
+            r#"<p id="p"><span id="n" class="ref">x</span><sup id="sup" class="ref"><a id="a">[1]</a></sup><span id="sw" class="ref" style="vertical-align:sub"><a id="sb">y</a></span></p>
+               <div id="q"><span id="bq">z</span><span id="sq" style="vertical-align:super">z</span></div>"#,
+            "body{margin:0;font:16px/26px Arial}
+             p{margin:0}
+             .ref{font-size:85%;line-height:1}
+             #q{margin:0;font-size:32px;line-height:40px}",
+            600., 300.,
+        );
+        fn find_node<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a LayoutNode> {
+            if node.dom_node == Some(id) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|c| find_node(c, id))
+        }
+        let p_node = find_node(&tree.root, doc.get_element_by_id("p").unwrap()).unwrap();
+        let run_y = |text: &str| {
+            p_node
+                .text_runs
+                .iter()
+                .find(|r| r.text == text)
+                .unwrap_or_else(|| panic!("run {text}"))
+                .rect
+                .y
+        };
+        let x_y = run_y("x");
+        let one_y = run_y("[1]");
+        let y_y = run_y("y");
+        // Chrome 159 raises `sup` content by parent-font-size/3 + 1px
+        // (6.33px at 16px) through nested inline boxes such as `sup > a`.
+        let raised = x_y - one_y;
+        assert!((raised - (16.0 / 3.0 + 1.0)).abs() < 0.6, "raised={raised}");
+        // The reported rect of sup/a must match the painted text run.
+        let r = |id: &str| tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+        assert!((r("sup").y - one_y).abs() < 1.0, "sup rect {:?} run_y {one_y}", r("sup"));
+        assert!((r("a").y - one_y).abs() < 1.0, "a rect {:?} run_y {one_y}", r("a"));
+        // `sub` lowers by parent-font-size/5 + 1px (4.2px at 16px).
+        let lowered = y_y - x_y;
+        assert!((lowered - (16.0 / 5.0 + 1.0)).abs() < 0.6, "lowered={lowered}");
+        // Nested parent inline font-size (32px) drives the super shift.
+        let q_node = find_node(&tree.root, doc.get_element_by_id("q").unwrap()).unwrap();
+        let z_runs: Vec<f32> = q_node.text_runs.iter().map(|r| r.rect.y).collect();
+        assert_eq!(z_runs.len(), 2);
+        let raised_q = z_runs[0] - z_runs[1];
+        assert!((raised_q - (32.0 / 3.0 + 1.0)).abs() < 0.6, "raised_q={raised_q}");
+    }
+
+    #[test]
+    fn first_child_top_margin_collapses_through_non_bfc_ancestors() {
+        let (doc, tree) = layout_for(
+            r#"<h1 id="h">H</h1><div id="box"><section id="s0"><table id="fl"></table><p id="p0">A</p><p id="p0b">C</p></section><section id="s1"><div id="head"><h2 id="h2">T</h2></div><p id="p1">D</p></section></div>"#,
+            "body{margin:0;padding:12px;font:16px/20px monospace}
+             h1{font-size:16px;line-height:18px;margin:10px 0 4px}
+             #box{width:780px;position:relative}
+             #fl{float:right;width:331px;height:100px;margin:0 0 7px 14px}
+             #s0,#s1{margin:0}
+             p{margin:8px 0 16px;height:20px}
+             #head{display:flow-root;height:31px;margin:6px 0}
+             #h2{margin:0;font-size:24px;line-height:27px}",
+            900., 600.,
+        );
+        let r = |id| tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+        // h1 bottom = 22 + 18 = 40. #p0's 8px top margin collapses through
+        // #s0 and #box and adjoins h1's 4px bottom margin: all start at 48.
+        assert_eq!(r("h").y, 22.0);
+        assert_eq!(r("box").y, 48.0);
+        assert_eq!(r("s0").y, 48.0);
+        assert_eq!(r("p0").y, 48.0);
+        assert_eq!(r("p0b").y, 48.0 + 20.0 + 16.0);
+        // #s0's auto height excludes the collapsed top/bottom margins.
+        assert_eq!(r("s0").height, 20.0 + 16.0 + 20.0);
+        // #p0b's 16px bottom margin stays the gap to #s1; the flow-root
+        // heading's 6px top margin collapses with #s1 (not through it).
+        assert_eq!(r("s1").y, 120.0);
+        assert_eq!(r("head").y, 120.0);
+        assert_eq!(r("p1").y, 120.0 + 31.0 + 8.0);
+        assert_eq!(r("s1").height, 31.0 + 8.0 + 20.0);
+    }
+
+    #[test]
+    fn first_child_collapsing_parent_box_matches_child_border_box() {
+        let (doc, tree) = layout_for(
+            r#"<div id="outer"><div id="inner"></div></div>"#,
+            "body{margin:8px;font:16px/20px monospace}
+             #outer{margin-top:20px}
+             #inner{margin-top:10px;height:10px}",
+            400., 300.,
+        );
+        let r = |id| tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+        // #inner's 10px margin collapses with #outer's 20px margin; #outer's
+        // border box coincides with #inner's and excludes the inner margin.
+        assert_eq!(r("outer").y, 20.0);
+        assert_eq!(r("inner").y, 20.0);
+        assert_eq!(r("outer").height, 10.0);
+        let body_id = doc.body().unwrap();
+        assert_eq!(tree.node_bounds[&body_id].y, 20.0);
     }
 
     #[test]

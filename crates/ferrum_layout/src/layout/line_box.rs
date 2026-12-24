@@ -49,8 +49,8 @@ impl Strut {
             V::Middle => Placement::Baseline(height * 0.5 + self.font_size * 0.25),
             V::Baseline => Placement::Baseline(natural),
             V::Offset(v) => Placement::Baseline(natural + v.resolve_or(style.line_height, 0.)),
-            V::Super => Placement::Baseline(natural + self.font_size * 0.34),
-            V::Sub => Placement::Baseline(natural - self.font_size * 0.20),
+            V::Super => Placement::Baseline(natural + self.font_size / 3.0 + 1.0),
+            V::Sub => Placement::Baseline(natural - (self.font_size / 5.0 + 1.0)),
         }
     }
 }
