@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+### Производительность стилей: инертные motion-правила `prefers-reduced-motion`
+
+- `Declarations`/`List` в `crates/ferrum_css/src/motion.rs` переведены на компактные фиксированные поля и глобальный интернирующий кэш разобранных значений и шорткатов; одинаковые наборы motion-объявлений (включая универсальное правило `*, ::before, ::after` под `prefers-reduced-motion: reduce`) разделяют один `Arc<Declarations>` между элементами и потоками каскада, не клонируя строки и карты на каждый узел. Разобранные `Spec`-списки кэшируются в `List` до следующей мутации.
+- Добавлены без-аллокационные проверки `Declarations::has_active_animation()` / `has_active_transition()` / `has_active_motion()` / `is_inert()`: анимация с `animation-name: none` и переход с `transition-property: none` либо суммой `duration + delay <= 0` считаются инертными, тогда как реальные `0.01ms`-анимации по имени и переходы с ненулевой длительностью/задержкой остаются активными. `StyleSummary::has_motion`, `sync_scope`/`sync_nodes`, `collect_visible_overrides` и дельта-пересинхронизация `Tab` используют эти проверки до построения `Vec<Spec>`, а `sample_animations` снова пропускает `css::sync` при отсутствии активных эффектов.
+- `getComputedStyle` и каскад сохранены: вычисленные `animation-*`/`transition-*` longhands и шорткаты для инертного универсального набора отдают прежние значения (`animationDuration: 0.00001s`, `animationDelay: -0.00001s`, `animationIterationCount: 1`, `transitionDuration: 0s`), а `@keyframes`-анимации с явным именем (включая `0.01ms`) и transitions продолжают запускаться; тяжёлый `::after`-бокс не создаётся, если motion-объявления псевдоэлемента инертны и совпадают со стилем хоста.
+- Тесты: инертный universal-reduced-motion набор на 5000 элементах (один `Arc`, `has_motion() == false`, сохранённые computed-значения), проверки активности реальных анимаций/переходов, а также JS-проверка `matchMedia`/`getComputedStyle` и запуска реального `0.01ms`-эффекта в `media_query` и `tests/anim_motion_scroll.rs`.
+- Замеры `startup_metrics` (release, 1320x860, 4000 мс): статья ru.wikipedia «Яндекс Маркет» — style 431–466 → 175–188 мс, p50 38–44 → 19–28 мс, samples 20–26 → 27–30, ready 1.15–1.29 → 0.96–1.40 с (p95 на разреженной телеметрии остаётся 263–448 мс из-за загрузочных пауз: 20–30 обновлений вместо ~200 кадров анимации; на фикстурах `raf_read_leaf` style 2,56 мс/сэмпл, p95 19,4 мс и `transition_color` p95 85–89 мс — не хуже #124).
+
 ### Производительность UI: дельта-каскад стилей, атрибуция reflow и инкрементальная вёрстка анимаций
 
 - Атрибуция: инкрементальный путь принудительной вёрстки (`compute_fingerprint` + `plan_update`/`apply_update` + `capture`) перенесён в стадию `Layout`; `Forced style` в long-task-записях показывает число styled-элементов (`StyleCache::style_count()`), а reflow из доставки наблюдателей отличается подписями `Observer style`/`Observer layout` от JS-чтения геометрии.

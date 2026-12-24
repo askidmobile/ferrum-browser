@@ -736,7 +736,7 @@ pub struct StyleData {
     pub z_index: i32,
     pub has_z_index: bool,
     pub transforms: crate::transform::Transforms,
-    pub motion: Option<Box<crate::motion::Declarations>>,
+    pub motion: Option<std::sync::Arc<crate::motion::Declarations>>,
     pub isolate: bool,
     pub has_backdrop_filter: bool,
     pub has_clip_path: bool,
@@ -1276,6 +1276,21 @@ impl StyleData {
             || self.contain_layout
             || self.contain_paint
             || self.will_change_containing_block
+    }
+
+    /// True when this style (or one of its pseudo-element blocks) declares a
+    /// CSS animation or transition that can actually run. Inert universal
+    /// reduced-motion overrides report `false` without building `Spec` lists.
+    pub fn has_active_motion(&self) -> bool {
+        let active = |motion: &Option<std::sync::Arc<crate::motion::Declarations>>| {
+            motion
+                .as_deref()
+                .is_some_and(crate::motion::Declarations::has_active_motion)
+        };
+        active(&self.motion)
+            || [&self.before_block, &self.after_block, &self.first_letter, &self.first_line]
+                .into_iter()
+                .any(|p| p.as_deref().is_some_and(|p| active(&p.motion)))
     }
 
     /// Returns `true` when this element establishes a CSS stacking context per
@@ -2844,6 +2859,7 @@ fn compute_node<'a, 'b>(
             finalize_box_paint(&mut bst);
             style.before_out_of_flow = matches!(bst.position,Position::Absolute|Position::Fixed);
             if bst.display != Display::None {
+                bst.motion = crate::motion::intern_motion(bst.motion.take());
                 style.before_block = Some(Box::new(bst));
             }
         }
@@ -2921,7 +2937,9 @@ fn compute_node<'a, 'b>(
                 || ast.has_z_index
                 || ast.opacity < 1.0
                 || ast.transforms.active()
-                || ast.motion.is_some()
+                || ast.motion.as_deref().is_some_and(|m| {
+                    m.has_active_motion() || style.motion.as_deref() != Some(m)
+                })
                 || ast.filters.is_some()
                 || !ast.box_shadows.is_empty()
                 || ast.border_top_width > 0.0
@@ -2938,6 +2956,7 @@ fn compute_node<'a, 'b>(
                 if has_rich_box && style.after_out_of_flow {
                     style.after_positioned = None;
                 }
+                ast.motion = crate::motion::intern_motion(ast.motion.take());
                 style.after_block = Some(Box::new(ast));
             }
         }
@@ -3025,6 +3044,7 @@ fn compute_node<'a, 'b>(
         };
     }
     (style.overflow_x,style.overflow_y)=(style.overflow_x.computed(style.overflow_y),style.overflow_y.computed(style.overflow_x));
+    style.motion = crate::motion::intern_motion(style.motion.take());
     style
 }
 
@@ -3381,7 +3401,10 @@ fn apply_declaration(
     if motion_prop == "animation" || motion_prop == "transition"
         || motion_prop.starts_with("animation-") || motion_prop.starts_with("transition-")
     {
-        st.motion.get_or_insert_with(Default::default).set(motion_prop, val);
+        let declarations = st
+            .motion
+            .get_or_insert_with(|| std::sync::Arc::new(crate::motion::Declarations::default()));
+        std::sync::Arc::make_mut(declarations).set(motion_prop, val);
         return;
     }
     let DeclarationContext { units: ctx, color: cc } = context;

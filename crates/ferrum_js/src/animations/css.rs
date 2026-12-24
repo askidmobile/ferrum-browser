@@ -358,7 +358,7 @@ fn transitions(
     n: NodeId,
     pseudo: PseudoTarget,
     s: &ComputedStyle,
-    list: Vec<Spec>,
+    list: Arc<[Spec]>,
 ) {
     if list.is_empty()
         || rt
@@ -371,7 +371,7 @@ fn transitions(
         return;
     }
     let mut seen = std::collections::HashSet::new();
-    for spec in list.into_iter().rev() {
+    for spec in list.iter().rev() {
         let named_low = spec.name.to_ascii_lowercase();
         let named = named_low.strip_prefix("-webkit-").unwrap_or(&named_low);
         let names: &[&str] = if let Some(expanded) = expand_transition_property(named) {
@@ -545,11 +545,13 @@ fn can_transition_display_to_none(
     motion: &ferrum_css::motion::Declarations,
 ) -> bool {
     if s.display != Display::None
+        || !motion.has_active_transition()
         || !parent_displayed_with_overrides(&rt.doc, styles, visible_overrides, node)
     {
         return false;
     }
-    let Some(spec) = motion.transitions().into_iter().rev().find(|spec| {
+    let transitions = motion.transitions();
+    let Some(spec) = transitions.iter().rev().find(|spec| {
         let low = spec.name.to_ascii_lowercase();
         let named = low.strip_prefix("-webkit-").unwrap_or(&low);
         named == "display" || named == "all"
@@ -675,10 +677,28 @@ fn collect_visible_overrides(
         .chain(tracks.tracked.values())
         .map(|t| t.id)
         .collect();
+    let waapi_display = rt.animations.active.iter().any(|&id| {
+        !css_ids.contains(&id)
+            && animation(rt, id)
+                .and_then(|a| effect(rt, a.effect))
+                .is_some_and(effect_animates_display)
+    }) || rt.animations.mirrored.iter().any(|anim| {
+        anim.transition
+            .as_ref()
+            .is_some_and(|(key, _, _)| key == "display")
+            || anim
+                .frames
+                .iter()
+                .any(|frame| frame.values.iter().any(|(key, _)| key == "display"))
+    });
     let mut candidates: Vec<(usize, NodeId, &ComputedStyle)> = styles
         .iter()
         .filter(|&(&node, s)| {
             s.display == Display::None
+                && (waapi_display
+                    || s.motion
+                        .as_deref()
+                        .is_some_and(|m| m.has_active_transition()))
                 && scope_root.is_none_or(|root| {
                     node != root && super::is_flat_descendant_of(&rt.doc, root, node)
                 })
@@ -724,17 +744,30 @@ fn sync_scope(
         {
             continue;
         }
-        let self_m = s.motion.as_deref();
+        let self_m = s
+            .motion
+            .as_deref()
+            .filter(|m| m.has_active_motion());
         let before_m = s
             .before_block
             .as_deref()
             .filter(|b| b.display != Display::None)
-            .and_then(|b| b.motion.as_deref().map(|m| (b, m)));
+            .and_then(|b| {
+                b.motion
+                    .as_deref()
+                    .filter(|m| m.has_active_motion())
+                    .map(|m| (b, m))
+            });
         let after_m = s
             .after_block
             .as_deref()
             .filter(|a| a.display != Display::None)
-            .and_then(|a| a.motion.as_deref().map(|m| (a, m)));
+            .and_then(|a| {
+                a.motion
+                    .as_deref()
+                    .filter(|m| m.has_active_motion())
+                    .map(|m| (a, m))
+            });
         if self_m.is_none() && before_m.is_none() && after_m.is_none() {
             continue;
         }
@@ -758,57 +791,65 @@ fn sync_scope(
             dark_mode: rt.dark_mode,
             reduced_motion: rt.reduced_motion,
         };
+        let needs_animations = nodes.iter().any(|(_, _, _, m)| m.has_active_animation());
         let mut definitions = HashMap::new();
-        for sheet in sheets {
-            for rule in &sheet.keyframes {
-                if rule
-                    .media
-                    .as_ref()
-                    .is_none_or(|q| ferrum_css::parser::matches_media_query(q, vp))
-                {
-                    definitions.insert(rule.name.as_str(), rule.frames.clone());
+        if needs_animations {
+            for sheet in sheets {
+                for rule in &sheet.keyframes {
+                    if rule
+                        .media
+                        .as_ref()
+                        .is_none_or(|q| ferrum_css::parser::matches_media_query(q, vp))
+                    {
+                        definitions.insert(rule.name.as_str(), rule.frames.clone());
+                    }
                 }
             }
         }
         nodes.sort_unstable_by_key(|e| (e.0.0, e.1));
         for (n, pseudo, s, motion) in nodes {
-            for (index, spec) in motion.animations().into_iter().enumerate() {
-                if spec.name == "none" {
-                    continue;
-                }
-                let Some(frames) = definitions.get(spec.name.as_str()) else {
-                    continue;
-                };
-                let key = Key {
-                    node: n,
-                    pseudo,
-                    name: spec.name.clone(),
-                    index,
-                    transition: false,
-                };
-                if let Some(mut old) = prev.remove(&key) {
-                    if old
-                        .source
-                        .as_ref()
-                        .is_some_and(|f| Arc::ptr_eq(f, frames) || f == frames)
-                        && old.spec.timing == spec.timing
-                    {
-                        if old.spec.paused != spec.paused {
-                            old.spec.paused = spec.paused;
-                            let _ = control(
-                                rt,
-                                JsVal::Object(old.id),
-                                if spec.paused { "pause" } else { "play" },
-                            );
-                        }
-                        tracks.tracked.insert(key, old);
+            if motion.has_active_animation() {
+                let animations = motion.animations();
+                for (index, spec) in animations.iter().enumerate() {
+                    if spec.name == "none" {
                         continue;
                     }
-                    tracks.stop(rt, &key, old);
+                    let Some(frames) = definitions.get(spec.name.as_str()) else {
+                        continue;
+                    };
+                    let key = Key {
+                        node: n,
+                        pseudo,
+                        name: spec.name.clone(),
+                        index,
+                        transition: false,
+                    };
+                    if let Some(mut old) = prev.remove(&key) {
+                        if old
+                            .source
+                            .as_ref()
+                            .is_some_and(|f| Arc::ptr_eq(f, frames) || f == frames)
+                            && old.spec.timing == spec.timing
+                        {
+                            if old.spec.paused != spec.paused {
+                                old.spec.paused = spec.paused;
+                                let _ = control(
+                                    rt,
+                                    JsVal::Object(old.id),
+                                    if spec.paused { "pause" } else { "play" },
+                                );
+                            }
+                            tracks.tracked.insert(key, old);
+                            continue;
+                        }
+                        tracks.stop(rt, &key, old);
+                    }
+                    tracks.add(rt, key, spec.clone(), Some(frames.clone()), None);
                 }
-                tracks.add(rt, key, spec, Some(frames.clone()), None);
             }
-            transitions(rt, tracks, prev, n, pseudo, s, motion.transitions());
+            if motion.has_active_transition() {
+                transitions(rt, tracks, prev, n, pseudo, s, motion.transitions());
+            }
         }
     }
     for (key, entry) in std::mem::take(prev) {
@@ -914,17 +955,27 @@ pub(super) fn sync_nodes(
     }
     let mut nodes = Vec::new();
     for (&node, s) in delta {
-        let self_m = s.motion.as_deref();
+        let self_m = s.motion.as_deref().filter(|m| m.has_active_motion());
         let before_m = s
             .before_block
             .as_deref()
             .filter(|b| b.display != Display::None)
-            .and_then(|b| b.motion.as_deref().map(|m| (b, m)));
+            .and_then(|b| {
+                b.motion
+                    .as_deref()
+                    .filter(|m| m.has_active_motion())
+                    .map(|m| (b, m))
+            });
         let after_m = s
             .after_block
             .as_deref()
             .filter(|a| a.display != Display::None)
-            .and_then(|a| a.motion.as_deref().map(|m| (a, m)));
+            .and_then(|a| {
+                a.motion
+                    .as_deref()
+                    .filter(|m| m.has_active_motion())
+                    .map(|m| (a, m))
+            });
         if self_m.is_none() && before_m.is_none() && after_m.is_none() {
             continue;
         }
@@ -948,57 +999,73 @@ pub(super) fn sync_nodes(
             dark_mode: rt.dark_mode,
             reduced_motion: rt.reduced_motion,
         };
+        let needs_animations = nodes.iter().any(|(_, _, _, m)| m.has_active_animation());
         let mut definitions = HashMap::new();
-        for sheet in sheets {
-            for rule in &sheet.keyframes {
-                if rule
-                    .media
-                    .as_ref()
-                    .is_none_or(|q| ferrum_css::parser::matches_media_query(q, vp))
-                {
-                    definitions.insert(rule.name.as_str(), rule.frames.clone());
+        if needs_animations {
+            for sheet in sheets {
+                for rule in &sheet.keyframes {
+                    if rule
+                        .media
+                        .as_ref()
+                        .is_none_or(|q| ferrum_css::parser::matches_media_query(q, vp))
+                    {
+                        definitions.insert(rule.name.as_str(), rule.frames.clone());
+                    }
                 }
             }
         }
         nodes.sort_unstable_by_key(|e| (e.0.0, e.1));
         for (n, pseudo, s, motion) in nodes {
-            for (index, spec) in motion.animations().into_iter().enumerate() {
-                if spec.name == "none" {
-                    continue;
-                }
-                let Some(frames) = definitions.get(spec.name.as_str()) else {
-                    continue;
-                };
-                let key = Key {
-                    node: n,
-                    pseudo,
-                    name: spec.name.clone(),
-                    index,
-                    transition: false,
-                };
-                if let Some(mut old) = node_prev.remove(&key) {
-                    if old
-                        .source
-                        .as_ref()
-                        .is_some_and(|f| Arc::ptr_eq(f, frames) || f == frames)
-                        && old.spec.timing == spec.timing
-                    {
-                        if old.spec.paused != spec.paused {
-                            old.spec.paused = spec.paused;
-                            let _ = control(
-                                rt,
-                                JsVal::Object(old.id),
-                                if spec.paused { "pause" } else { "play" },
-                            );
-                        }
-                        tracks.tracked.insert(key, old);
+            if motion.has_active_animation() {
+                let animations = motion.animations();
+                for (index, spec) in animations.iter().enumerate() {
+                    if spec.name == "none" {
                         continue;
                     }
-                    tracks.stop(rt, &key, old);
+                    let Some(frames) = definitions.get(spec.name.as_str()) else {
+                        continue;
+                    };
+                    let key = Key {
+                        node: n,
+                        pseudo,
+                        name: spec.name.clone(),
+                        index,
+                        transition: false,
+                    };
+                    if let Some(mut old) = node_prev.remove(&key) {
+                        if old
+                            .source
+                            .as_ref()
+                            .is_some_and(|f| Arc::ptr_eq(f, frames) || f == frames)
+                            && old.spec.timing == spec.timing
+                        {
+                            if old.spec.paused != spec.paused {
+                                old.spec.paused = spec.paused;
+                                let _ = control(
+                                    rt,
+                                    JsVal::Object(old.id),
+                                    if spec.paused { "pause" } else { "play" },
+                                );
+                            }
+                            tracks.tracked.insert(key, old);
+                            continue;
+                        }
+                        tracks.stop(rt, &key, old);
+                    }
+                    tracks.add(rt, key, spec.clone(), Some(frames.clone()), None);
                 }
-                tracks.add(rt, key, spec, Some(frames.clone()), None);
             }
-            transitions(rt, &mut tracks, &mut node_prev, n, pseudo, s, motion.transitions());
+            if motion.has_active_transition() {
+                transitions(
+                    rt,
+                    &mut tracks,
+                    &mut node_prev,
+                    n,
+                    pseudo,
+                    s,
+                    motion.transitions(),
+                );
+            }
         }
     }
     for (key, entry) in node_prev {

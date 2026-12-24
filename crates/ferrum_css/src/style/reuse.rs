@@ -475,10 +475,7 @@ struct StyleSummary {
 }
 
 fn style_has_motion(s: &ComputedStyle) -> bool {
-    s.motion.is_some()
-        || [&s.before_block, &s.after_block, &s.first_letter, &s.first_line]
-            .into_iter()
-            .any(|p| p.as_deref().is_some_and(|p| p.motion.is_some()))
+    s.has_active_motion()
 }
 
 fn style_has_ch(s: &ComputedStyle) -> bool {
@@ -3760,6 +3757,73 @@ mod tests {
         assert!(cache.has_normal_line_height());
         assert!(!cache.has_float());
         assert!(!cache.has_inline_relative_or_ruby());
+    }
+
+    #[test]
+    fn universal_reduced_motion_stays_inert_and_shares_one_declaration_arc() {
+        let mut html = String::from("<!doctype html><body>");
+        for i in 0..5000 {
+            html.push_str("<div class=item>");
+            html.push_str(if i % 2 == 0 { "x" } else { "y" });
+            html.push_str("</div>");
+        }
+        html.push_str("</body>");
+        let doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            "@media (prefers-reduced-motion: reduce) { \
+             *, ::before, ::after { \
+                 animation-delay: -0.01ms !important; \
+                 animation-duration: 0.01ms !important; \
+                 animation-iteration-count: 1 !important; \
+                 transition-duration: 0ms !important; \
+             } }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport {
+            width: 800.0,
+            height: 600.0,
+            dark_mode: false,
+            reduced_motion: true,
+        };
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let styles = cache.compute(&doc, &sheets, vp, &state);
+        assert!(styles.len() >= 5000);
+        assert!(cache.summary_valid());
+        assert!(
+            !cache.has_motion(),
+            "inert universal reduced-motion overrides must not request animation sync"
+        );
+        let first = styles
+            .values()
+            .find_map(|st| st.motion.as_ref())
+            .expect("universal rule must attach motion declarations");
+        for st in styles.values() {
+            let motion = st.motion.as_deref().expect("every element gets the rule");
+            assert!(motion.is_inert());
+            assert!(!st.has_active_motion());
+            let other = st.motion.as_ref().unwrap();
+            assert!(
+                std::sync::Arc::ptr_eq(first, other),
+                "identical universal declarations must share one Arc across all elements and lanes"
+            );
+        }
+        assert_eq!(
+            crate::motion::Declarations::computed_property(
+                Some(first.as_ref()),
+                "animation-duration"
+            )
+            .as_deref(),
+            Some("0.00001s")
+        );
+        assert_eq!(
+            crate::motion::Declarations::computed_property(
+                Some(first.as_ref()),
+                "transition-duration"
+            )
+            .as_deref(),
+            Some("0s")
+        );
     }
 
 }

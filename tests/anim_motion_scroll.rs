@@ -192,8 +192,10 @@ fn auto_reduced_motion_matches_os_spi_and_quenches_pulsating_dot() {
         @keyframes mw-pulsating-dot-pulse { from { opacity: 0.5; } to { opacity: 0; } }
         @media (prefers-reduced-motion: reduce) {
             *, ::before, ::after {
+                animation-delay: -0.01ms !important;
                 animation-duration: 0.01ms !important;
                 animation-iteration-count: 1 !important;
+                transition-duration: 0ms !important;
             }
         }
     </style><div class="mw-pulsating-dot"></div>"#;
@@ -209,16 +211,17 @@ fn auto_reduced_motion_matches_os_spi_and_quenches_pulsating_dot() {
     );
     let probe = h.eval(
         "(() => { const cs = getComputedStyle(document.querySelector('.mw-pulsating-dot'), '::before'); \
-         return cs.animationDuration + '|' + cs.animationIterationCount; })()",
+         return cs.animationDuration + '|' + cs.animationIterationCount + '|' + \
+                cs.animationDelay + '|' + cs.transitionDuration; })()",
     );
     if expected {
         assert_eq!(
-            probe, "0.00001s|1",
+            probe, "0.00001s|1|-0.00001s|0s",
             "prefers-reduced-motion must quench the MediaWiki pulsating dot"
         );
     } else {
         assert_eq!(
-            probe, "3s|infinite",
+            probe, "3s|infinite|0s|0s",
             "without reduced motion the pulsating dot must keep animating"
         );
     }

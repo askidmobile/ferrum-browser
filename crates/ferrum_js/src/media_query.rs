@@ -482,4 +482,56 @@ mod preference_tests {
             "true|change:false|change:true|72"
         );
     }
+
+    #[test]
+    fn universal_reduced_motion_is_inert_but_preserves_computed_values_and_real_effects() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<!doctype html><style>
+                @keyframes pulse { from { opacity: 0; } to { opacity: 1; } }
+                @media (prefers-reduced-motion: reduce) {
+                    *, ::before, ::after {
+                        animation-delay: -0.01ms !important;
+                        animation-duration: 0.01ms !important;
+                        animation-iteration-count: 1 !important;
+                        transition-duration: 0ms !important;
+                    }
+                }
+                #dot::before { content: ''; animation: pulse 3s infinite; }
+                #real { animation: pulse 3s infinite; }
+                #plain { transition: color 1s; color: red; }
+                #plain.go { color: blue; }
+                </style><div id=dot></div><div id=real></div><div id=plain>x</div>"#,
+            ),
+            Url::parse("https://site.test/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.initialize_reduced_motion(true);
+        let out = rt
+            .eval_script(
+                r#"
+                const plain = document.getElementById('plain');
+                const cs = getComputedStyle(plain);
+                const before = getComputedStyle(document.getElementById('dot'), '::before');
+                plain.className = 'go';
+                const after = getComputedStyle(plain);
+                [
+                    matchMedia('(prefers-reduced-motion: reduce)').matches,
+                    cs.animationName, cs.animationDuration, cs.animationDelay,
+                    cs.animationIterationCount, cs.transitionDuration,
+                    before.animationName, before.animationDuration, before.animationDelay,
+                    after.color,
+                    plain.getAnimations().length,
+                    document.getElementById('real').getAnimations().length,
+                    document.getElementById('dot').getAnimations().length
+                ].join('|')
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&out),
+            "true|none|0.00001s|-0.00001s|1|0s|pulse|0.00001s|-0.00001s|\
+             rgb(0, 0, 255)|0|1|1"
+        );
+    }
 }
