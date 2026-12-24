@@ -134,6 +134,7 @@ impl Canvas2dContext {
             .ceil()
             .min(self.surface.height as f32) as i32;
         let smooth = self.state.image_smoothing;
+        self.begin_draw();
         for iy in top..bottom {
             let y = iy as f32 + 0.5 - f;
             for ix in left..right {
@@ -152,13 +153,18 @@ impl Canvas2dContext {
                 } else {
                     image.at(x as usize, y as usize)
                 };
-                if pixel[3] == 255 && self.state.global_alpha == 1. && self.state.clip.is_none() {
+                if pixel[3] == 255
+                    && self.state.global_alpha == 1.
+                    && self.state.clip.is_none()
+                    && self.state.composite_operation == super::CompositeOperation::SourceOver
+                {
                     self.surface.set_pixel(ix as u32, iy as u32, pixel);
                 } else {
                     self.blend_surface(ix, iy, pixel, 1.);
                 }
             }
         }
+        self.end_draw();
     }
 }
 

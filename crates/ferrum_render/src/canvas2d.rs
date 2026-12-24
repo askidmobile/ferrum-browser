@@ -38,6 +38,71 @@ pub enum PaintStyle {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompositeOperation {
+    #[default]
+    SourceOver,
+    SourceIn,
+    SourceOut,
+    SourceAtop,
+    DestinationOver,
+    DestinationIn,
+    DestinationOut,
+    DestinationAtop,
+    Lighter,
+    Copy,
+    Xor,
+}
+
+impl CompositeOperation {
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "source-over" => Self::SourceOver,
+            "source-in" => Self::SourceIn,
+            "source-out" => Self::SourceOut,
+            "source-atop" => Self::SourceAtop,
+            "destination-over" => Self::DestinationOver,
+            "destination-in" => Self::DestinationIn,
+            "destination-out" => Self::DestinationOut,
+            "destination-atop" => Self::DestinationAtop,
+            "lighter" => Self::Lighter,
+            "copy" => Self::Copy,
+            "xor" => Self::Xor,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SourceOver => "source-over",
+            Self::SourceIn => "source-in",
+            Self::SourceOut => "source-out",
+            Self::SourceAtop => "source-atop",
+            Self::DestinationOver => "destination-over",
+            Self::DestinationIn => "destination-in",
+            Self::DestinationOut => "destination-out",
+            Self::DestinationAtop => "destination-atop",
+            Self::Lighter => "lighter",
+            Self::Copy => "copy",
+            Self::Xor => "xor",
+        }
+    }
+
+    /// These operators also rewrite pixels outside the new shape within the
+    /// clipping region (to transparent or the old destination), so the whole
+    /// region must be snapshotted before the first covered pixel is blended.
+    fn rewrites_uncovered(self) -> bool {
+        matches!(
+            self,
+            Self::SourceIn
+                | Self::SourceOut
+                | Self::DestinationIn
+                | Self::DestinationAtop
+                | Self::Copy
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CanvasState {
     pub transform: [f32; 6],
@@ -48,6 +113,7 @@ pub struct CanvasState {
     pub line_dash_offset: f64,
     pub clip: Option<Clip>,
     pub global_alpha: f32,
+    pub composite_operation: CompositeOperation,
     pub image_smoothing: bool,
     pub font_family: String,
     pub font_size: f32,
@@ -68,6 +134,7 @@ impl Default for CanvasState {
             line_dash_offset: 0.,
             clip: None,
             global_alpha: 1.0,
+            composite_operation: CompositeOperation::default(),
             image_smoothing: true,
             font_family: String::from("Segoe UI"),
             font_size: 14.0,
@@ -79,12 +146,20 @@ impl Default for CanvasState {
     }
 }
 
+struct CompositeBackup {
+    left: i32,
+    top: i32,
+    width: usize,
+    pixels: Vec<u8>,
+}
+
 pub struct Canvas2dContext {
     pub surface: RgbaImage,
     pub state: CanvasState,
     pub state_stack: Vec<CanvasState>,
     pub subpaths: Vec<(Vec<(f32, f32)>, bool)>,
     pub current_path: Vec<(f32, f32)>,
+    composite_backup: Option<CompositeBackup>,
 }
 
 impl Canvas2dContext {
@@ -95,6 +170,7 @@ impl Canvas2dContext {
             state_stack: Vec::new(),
             subpaths: Vec::new(),
             current_path: Vec::new(),
+            composite_backup: None,
         }
     }
 
@@ -104,6 +180,95 @@ impl Canvas2dContext {
         self.state_stack.clear();
         self.subpaths.clear();
         self.current_path.clear();
+        self.composite_backup = None;
+    }
+
+    pub fn composite_operation(&self) -> &'static str {
+        self.state.composite_operation.as_str()
+    }
+
+    /// Returns false for unknown values; the canvas specification keeps the
+    /// previous operation in that case.
+    pub fn set_composite_operation(&mut self, value: &str) -> bool {
+        match CompositeOperation::parse(value) {
+            Some(op) => {
+                self.state.composite_operation = op;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn begin_draw(&mut self) {
+        self.composite_backup = None;
+    }
+
+    pub(super) fn end_draw(&mut self) {
+        self.composite_backup = None;
+    }
+
+    fn snapshot_and_clear_clip_region(&mut self) {
+        let [l, t, r, b] = self.clip_bounds();
+        let left = l.clamp(0, self.surface.width as i32);
+        let top = t.clamp(0, self.surface.height as i32);
+        let right = r.clamp(0, self.surface.width as i32);
+        let bottom = b.clamp(0, self.surface.height as i32);
+        if left >= right || top >= bottom {
+            return;
+        }
+        let width = (right - left) as usize;
+        let height = (bottom - top) as usize;
+        let stride = self.surface.width as usize;
+        let mut pixels = Vec::with_capacity(width * height * 4);
+        for y in top..bottom {
+            let start = (y as usize * stride + left as usize) * 4;
+            pixels.extend_from_slice(&self.surface.data[start..start + width * 4]);
+        }
+        for y in top..bottom {
+            for x in left..right {
+                let coverage = self
+                    .state
+                    .clip
+                    .as_ref()
+                    .map_or(1.0, |clip| clip.coverage(x, y));
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let idx = (y as usize * stride + x as usize) * 4;
+                if coverage >= 1.0 {
+                    self.surface.data[idx..idx + 4].fill(0);
+                } else {
+                    let alpha = (self.surface.data[idx + 3] as f32 * (1.0 - coverage))
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    if alpha == 0 {
+                        self.surface.data[idx..idx + 4].fill(0);
+                    } else {
+                        self.surface.data[idx + 3] = alpha;
+                    }
+                }
+            }
+        }
+        self.composite_backup = Some(CompositeBackup {
+            left,
+            top,
+            width,
+            pixels,
+        });
+    }
+
+    fn snapshot_old_pixel(&self, x: i32, y: i32) -> Option<[u8; 4]> {
+        let backup = self.composite_backup.as_ref()?;
+        if x < backup.left || y < backup.top {
+            return None;
+        }
+        let col = (x - backup.left) as usize;
+        let row = (y - backup.top) as usize;
+        if col >= backup.width || row >= backup.pixels.len() / (backup.width * 4) {
+            return None;
+        }
+        let i = (row * backup.width + col) * 4;
+        Some(backup.pixels[i..i + 4].try_into().unwrap())
     }
 
     #[inline]
@@ -238,6 +403,12 @@ impl Canvas2dContext {
     }
 
     pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite())
+            || w == 0.0
+            || h == 0.0
+        {
+            return;
+        }
         let poly = vec![
             self.tx(x, y),
             self.tx(x + w, y),
@@ -245,10 +416,15 @@ impl Canvas2dContext {
             self.tx(x, y + h),
         ];
         let paint = self.state.fill_style.clone();
+        self.begin_draw();
         self.fill_polygons(&[(poly, true)], &paint);
+        self.end_draw();
     }
 
     pub fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) {
+            return;
+        }
         let poly = vec![
             self.tx(x, y),
             self.tx(x + w, y),
@@ -256,7 +432,9 @@ impl Canvas2dContext {
             self.tx(x, y + h),
         ];
         let paint = self.state.stroke_style.clone();
+        self.begin_draw();
         self.stroke_polylines(&[(poly, true)], &paint);
+        self.end_draw();
     }
 
     pub fn begin_path(&mut self) {
@@ -432,8 +610,13 @@ impl Canvas2dContext {
 
     pub fn fill_with_rule(&mut self, even_odd: bool) {
         let all = self.fill_paths();
+        if !all.iter().any(|(pts, _)| pts.len() >= 3) {
+            return;
+        }
         let paint = self.state.fill_style.clone();
+        self.begin_draw();
         self.paint_polygons(&all, &paint, even_odd);
+        self.end_draw();
     }
 
     pub fn stroke(&mut self) {
@@ -441,8 +624,13 @@ impl Canvas2dContext {
         if self.current_path.len() >= 2 {
             all.push((self.current_path.clone(), false));
         }
+        if !all.iter().any(|(pts, _)| pts.len() >= 2) {
+            return;
+        }
         let paint = self.state.stroke_style.clone();
+        self.begin_draw();
         self.stroke_polylines(&all, &paint);
+        self.end_draw();
     }
 
     fn eval_paint(&self, paint: &PaintStyle, px: f32, py: f32) -> [u8; 4] {
@@ -485,16 +673,63 @@ impl Canvas2dContext {
         if x < 0 || y < 0 || x >= self.surface.width as i32 || y >= self.surface.height as i32 {
             return;
         }
-        let cov = if let Some(clip) = &self.state.clip {
-            cov * clip.coverage(x, y)
-        } else {
-            cov
-        };
+        let clip_cov = self
+            .state
+            .clip
+            .as_ref()
+            .map_or(1.0, |clip| clip.coverage(x, y));
+        let op = self.state.composite_operation;
+        if op.rewrites_uncovered() {
+            if clip_cov <= 0.0 {
+                return;
+            }
+            if self.composite_backup.is_none() {
+                self.snapshot_and_clear_clip_region();
+            }
+            let alpha = (col[3] as f32 / 255.0)
+                * self.state.global_alpha
+                * cov.clamp(0.0, 1.0);
+            if alpha <= 0.002 {
+                return;
+            }
+            let Some(old) = self.snapshot_old_pixel(x, y) else {
+                return;
+            };
+            let comp = composite_straight(op, col, alpha, old);
+            let idx = ((y as usize) * (self.surface.width as usize) + (x as usize)) * 4;
+            if clip_cov >= 0.999 {
+                self.surface.data[idx..idx + 4].copy_from_slice(&comp);
+                return;
+            }
+            let old_a = old[3] as f32 / 255.0;
+            let comp_a = comp[3] as f32 / 255.0;
+            let out_alpha = old_a * (1.0 - clip_cov) + comp_a * clip_cov;
+            if out_alpha <= 1e-5 {
+                self.surface.data[idx..idx + 4].fill(0);
+                return;
+            }
+            for c in 0..3 {
+                let premul = old[c] as f32 * old_a * (1.0 - clip_cov)
+                    + comp[c] as f32 * comp_a * clip_cov;
+                self.surface.data[idx + c] =
+                    (premul / out_alpha).round().clamp(0.0, 255.0) as u8;
+            }
+            self.surface.data[idx + 3] =
+                (out_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+            return;
+        }
+        let cov = cov * clip_cov;
         let alpha = ((col[3] as f32) / 255.0) * self.state.global_alpha * cov.clamp(0.0, 1.0);
         if alpha <= 0.002 {
             return;
         }
         let idx = ((y as usize) * (self.surface.width as usize) + (x as usize)) * 4;
+        if op != CompositeOperation::SourceOver {
+            let old: [u8; 4] = self.surface.data[idx..idx + 4].try_into().unwrap();
+            let out = composite_straight(op, col, alpha, old);
+            self.surface.data[idx..idx + 4].copy_from_slice(&out);
+            return;
+        }
         let dst_a = self.surface.data[idx + 3] as f32 / 255.0;
         let out_a = alpha + dst_a * (1.0 - alpha);
         if out_a <= 1e-5 {
@@ -669,6 +904,57 @@ impl Canvas2dContext {
             }
         }
     }
+}
+
+fn composite_straight(
+    op: CompositeOperation,
+    src: [u8; 4],
+    alpha: f32,
+    dst: [u8; 4],
+) -> [u8; 4] {
+    let sa = alpha.clamp(0.0, 1.0);
+    let da = dst[3] as f32 / 255.0;
+    let (fs, fb) = match op {
+        CompositeOperation::SourceOver => (1.0, 1.0 - sa),
+        CompositeOperation::SourceIn => (da, 0.0),
+        CompositeOperation::SourceOut => (1.0 - da, 0.0),
+        CompositeOperation::SourceAtop => (da, 1.0 - sa),
+        CompositeOperation::DestinationOver => (1.0 - da, 1.0),
+        CompositeOperation::DestinationIn => (0.0, sa),
+        CompositeOperation::DestinationOut => (0.0, 1.0 - sa),
+        CompositeOperation::DestinationAtop => (1.0 - da, sa),
+        CompositeOperation::Lighter => (1.0, 1.0),
+        CompositeOperation::Copy => (1.0, 0.0),
+        CompositeOperation::Xor => (1.0 - da, 1.0 - sa),
+    };
+    let mut out_a = sa * fs + da * fb;
+    let mut channels = [0.0f32; 3];
+    for (i, out) in channels.iter_mut().enumerate() {
+        let sc = src[i] as f32 / 255.0 * sa;
+        let dc = dst[i] as f32 / 255.0 * da;
+        *out = sc * fs + dc * fb;
+    }
+    if op == CompositeOperation::Lighter {
+        out_a = out_a.min(1.0);
+        for channel in &mut channels {
+            *channel = channel.min(1.0);
+        }
+    } else {
+        out_a = out_a.clamp(0.0, 1.0);
+        for channel in &mut channels {
+            *channel = channel.clamp(0.0, out_a);
+        }
+    }
+    if out_a <= 1e-5 {
+        return [0, 0, 0, 0];
+    }
+    let inv = 1.0 / out_a;
+    [
+        (channels[0] * inv * 255.0).round().clamp(0.0, 255.0) as u8,
+        (channels[1] * inv * 255.0).round().clamp(0.0, 255.0) as u8,
+        (channels[2] * inv * 255.0).round().clamp(0.0, 255.0) as u8,
+        (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
 }
 
 fn eval_stops(stops: &[(f32, [u8; 4])], t: f32) -> [u8; 4] {
