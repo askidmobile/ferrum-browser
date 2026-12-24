@@ -3291,8 +3291,11 @@ fn intrinsic_replaced_size_ex(
             };
             let nat_h = if style.appearance_none {
                 style.line_height.max(style.font_size)
+            } else if style.has_normal_line_height() {
+                form_control_line_height(style.font_size)
+                    + if style.font_size >= 16.0 { 1.0 } else { 2.0 }
             } else {
-                style.line_height.max(form_control_line_height(style.font_size) + 2.0)
+                style.line_height
             };
             if style.appearance_none {
                 (min_text_w, nat_h)
@@ -6748,6 +6751,32 @@ fn apply_active_bidi_override(
     }
 }
 
+fn text_in_button_chain(
+    doc: &ferrum_html::Document,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    text_id: NodeId,
+) -> bool {
+    let mut cur = doc.nodes.get(text_id.0).and_then(|n| n.parent);
+    let mut steps = 0usize;
+    while let Some(id) = cur {
+        if steps > 64 {
+            return false;
+        }
+        steps += 1;
+        let Some(el) = doc.as_element(id) else {
+            return false;
+        };
+        if el.tag_name == "button" {
+            return true;
+        }
+        if styles.get(&id).is_some_and(|st| st.display.is_block_outside()) {
+            return false;
+        }
+        cur = doc.nodes.get(id.0).and_then(|n| n.parent);
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_inline_atoms(
     ctx: &mut LayoutSession<'_, '_>,
@@ -6825,6 +6854,11 @@ fn collect_inline_atoms(
                     inherited_style,
                     &mut eff_style,
                 );
+                if eff_style.has_normal_line_height()
+                    && text_in_button_chain(ctx.doc, ctx.styles, nid)
+                {
+                    eff_style.line_height = form_control_line_height(eff_style.font_size);
+                }
                 // Accumulate explicit text property declarations from any flattened
                 // `display: contents` ancestors between this text node and `inherited_style_node`.
                 let mut text_blocked = blocked_text_props;
@@ -9540,10 +9574,18 @@ mod overlay_and_scroll_tests {
                 <input id="i20f" style="font-size:20px">
                 <input id="ipad" style="padding:5px 7px">
                 <input id="sub" type="submit" value="Submit">
+                <button id="btn">Go</button>
+                <button id="btn20" style="font-size:20px">Go</button>
+                <button id="btnlh" style="line-height:30px">Go</button>
+                <button id="btnpad" style="padding:5px 7px">Go</button>
                 <textarea id="ta"></textarea>
                 <textarea id="ta30" cols="30"></textarea>
                 <textarea id="ta4" rows="4"></textarea>
                 <select id="sel"><option>One</option><option>Two</option></select>
+                <select id="s12" style="font-size:12px"><option>One</option></select>
+                <select id="s16" style="font-size:16px"><option>One</option></select>
+                <select id="s20" style="font-size:20px"><option>One</option></select>
+                <select id="s24" style="font-size:24px"><option>One</option></select>
             </body>"#,
             "body{margin:0} input,textarea,select{display:block}",
             800.,
@@ -9566,8 +9608,21 @@ mod overlay_and_scroll_tests {
         exact("ta4", 168., 66.);
         let (sub_w, sub_h) = dims("sub");
         assert!((sub_w - 57.5).abs() < 0.6 && (sub_h - 21.).abs() < 0.01, "submit: {sub_w}x{sub_h}");
+        let near = |id: &str, w: f32, h: f32| {
+            let (gw, gh) = dims(id);
+            assert!((gw - w).abs() < 0.6, "{id}: width {gw}, expected {w}");
+            assert!((gh - h).abs() < 0.55, "{id}: height {gh}, expected {h}");
+        };
         let (sel_w, sel_h) = dims("sel");
         assert!((sel_w - 48.).abs() < 0.6 && (sel_h - 19.).abs() < 0.01, "select: {sel_w}x{sel_h}");
+        near("btn", 33.8, 21.);
+        near("btn20", 42.69, 29.);
+        near("btnlh", 33.8, 36.);
+        near("btnpad", 35.8, 29.);
+        near("s12", 45., 18.);
+        near("s16", 53., 21.);
+        near("s20", 60., 26.);
+        near("s24", 68., 31.);
     }
 
     #[test]
