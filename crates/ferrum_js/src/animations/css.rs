@@ -172,6 +172,9 @@ impl Tracks {
     pub(super) fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.tracked.values().map(|e| e.id)
     }
+    pub(super) fn is_empty(&self) -> bool {
+        self.tracked.is_empty()
+    }
     pub(super) fn busy(&self) -> bool {
         !self.notices.is_empty()
     }

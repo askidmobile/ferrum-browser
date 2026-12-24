@@ -719,6 +719,11 @@ pub struct Document {
     /// Per-tree-root mutation counters (excludes detached `alloc_node` calls and
     /// unrelated documents sharing this arena; used by DOM XPath iterators).
     tree_mutations: HashMap<NodeId, u64>,
+    /// Bumped on any mutation that can change layout independently of computed
+    /// styles (text/tree/other attributes). Pure class/style attribute updates
+    /// only bump the visual/dirty generations; their layout impact is observed
+    /// by diffing computed styles.
+    pub layout_generation: u64,
     /// Bumped whenever a media surface appears, changes its intrinsic
     /// geometry, or disappears: none of that touches DOM mutation stamps,
     /// so incremental layout fingerprints this counter separately.
@@ -787,6 +792,7 @@ impl Document {
             dirty_generation: 1,
             visual_generation: 1,
             tree_mutations: HashMap::new(),
+            layout_generation: 1,
             mutation_counter: 0,
             media_generation: 0,
             id_generation: 1,
@@ -910,6 +916,7 @@ impl Document {
     pub fn mark_dirty(&mut self) {
         self.dirty_generation = self.dirty_generation.wrapping_add(1);
         self.visual_generation = self.visual_generation.wrapping_add(1);
+        self.layout_generation = self.layout_generation.wrapping_add(1);
     }
 
     /// Marks the arena dirty without invalidating rendered document visual state
@@ -919,6 +926,17 @@ impl Document {
     }
 
     pub fn mark_tree_mutated(&mut self, node: NodeId) {
+        self.layout_generation = self.layout_generation.wrapping_add(1);
+        let visual = self.mark_node_mutated(node);
+        self.dirty_generation = self.dirty_generation.wrapping_add(1);
+        if visual {
+            self.visual_generation = self.visual_generation.wrapping_add(1);
+        }
+    }
+
+    /// Marks a `class`/`style` attribute update: affects rendering through the
+    /// cascade only, so layout geometry is diffed from computed styles.
+    pub fn mark_style_mutated(&mut self, node: NodeId) {
         let visual = self.mark_node_mutated(node);
         self.dirty_generation = self.dirty_generation.wrapping_add(1);
         if visual {
@@ -932,6 +950,7 @@ impl Document {
     }
 
     fn mark_tree_dirty_for(&mut self, node: NodeId) {
+        self.layout_generation = self.layout_generation.wrapping_add(1);
         let visual = self.mark_node_mutated(node);
         self.dirty_generation = self.dirty_generation.wrapping_add(1);
         if visual {
@@ -1898,7 +1917,11 @@ impl Document {
             el.sync_fast_fields(update_val);
         }
         self.reset_canvas_attribute(node, &canonical);
-        self.mark_tree_mutated(node);
+        if canonical.eq_ignore_ascii_case("class") || canonical.eq_ignore_ascii_case("style") {
+            self.mark_style_mutated(node);
+        } else {
+            self.mark_tree_mutated(node);
+        }
         if canonical.eq_ignore_ascii_case("id") {
             self.id_generation = self.dirty_generation;
             let id_after = self.as_element(node).and_then(|el| el.id.clone());
@@ -1928,7 +1951,7 @@ impl Document {
             let Some(idx) = el.find_attr_by_qname(&canonical, false) else {
                 if had_cssom {
                     el.attribute_generation = change;
-                    self.mark_tree_mutated(node);
+                    self.mark_style_mutated(node);
                 }
                 return;
             };
@@ -1953,7 +1976,11 @@ impl Document {
             self.modal_dialogs.retain(|&n| n != node);
         }
         self.reset_canvas_attribute(node, &canonical);
-        self.mark_tree_mutated(node);
+        if canonical.eq_ignore_ascii_case("class") || canonical.eq_ignore_ascii_case("style") {
+            self.mark_style_mutated(node);
+        } else {
+            self.mark_tree_mutated(node);
+        }
         if canonical.eq_ignore_ascii_case("id") {
             self.id_generation = self.dirty_generation;
             let id_after = self.as_element(node).and_then(|el| el.id.clone());
@@ -1974,7 +2001,7 @@ impl Document {
                 el.cssom_style = Some(decls);
                 el.attribute_generation = change;
             }
-            self.mark_tree_mutated(node);
+            self.mark_style_mutated(node);
         }
     }
 
@@ -2073,7 +2100,13 @@ impl Document {
         if ns.is_none() {
             self.reset_canvas_attribute(node, local);
         }
-        self.mark_tree_mutated(node);
+        if ns.is_none()
+            && (local.eq_ignore_ascii_case("class") || local.eq_ignore_ascii_case("style"))
+        {
+            self.mark_style_mutated(node);
+        } else {
+            self.mark_tree_mutated(node);
+        }
         if ns.is_none() && local.eq_ignore_ascii_case("id") {
             self.id_generation = self.dirty_generation;
             let id_after = self.as_element(node).and_then(|el| el.id.clone());
@@ -2128,7 +2161,13 @@ impl Document {
             }
             self.reset_canvas_attribute(node, local_name);
         }
-        self.mark_tree_mutated(node);
+        if ns.is_none()
+            && (local_name.eq_ignore_ascii_case("class") || local_name.eq_ignore_ascii_case("style"))
+        {
+            self.mark_style_mutated(node);
+        } else {
+            self.mark_tree_mutated(node);
+        }
         if ns.is_none() && local_name.eq_ignore_ascii_case("id") {
             self.id_generation = self.dirty_generation;
             let id_after = self.as_element(node).and_then(|el| el.id.clone());

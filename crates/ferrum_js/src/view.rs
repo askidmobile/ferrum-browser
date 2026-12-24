@@ -32,6 +32,7 @@ pub struct View {
     generation: Option<u64>,
     visual_generation: Option<u64>,
     style_generation: Option<u64>,
+    layout_generation: Option<u64>,
     pub(crate) capture_epoch: u64,
     prepared: bool,
     layout_cost: std::time::Duration,
@@ -82,6 +83,7 @@ impl View {
         styles: Rc<HashMap<NodeId, ComputedStyle>>,
         generation: u64,
         visual_generation: u64,
+        layout_generation: u64,
     ) {
         self.styles = styles;
         self.fallback_styles.clear();
@@ -89,6 +91,7 @@ impl View {
         self.generation = Some(generation);
         self.visual_generation = Some(visual_generation);
         self.style_generation = Some(visual_generation);
+        self.layout_generation = Some(layout_generation);
     }
 
     pub(crate) fn scroll_axes(&self) -> ferrum_layout::ScrollAxes<'_> {

@@ -8,51 +8,91 @@ use ferrum_render::FontSystem;
 use std::collections::HashMap;
 
 type Faces = HashMap<(u32, u16, bool), f32>;
+fn resolve_style(st: &mut ComputedStyle, fonts: &mut FontSystem, families: &mut HashMap<String, Faces>) {
+    if st.has_normal_line_height() {
+        let family = &st.font_family;
+        let faces = if let Some(faces) = families.get_mut(family) {
+            faces
+        } else {
+            families.entry(family.clone()).or_default()
+        };
+        let height = *faces
+            .entry((st.font_size.to_bits(), st.font_weight, st.italic))
+            .or_insert_with(|| {
+                fonts.normal_line_height(family, st.font_size, st.font_weight, st.italic)
+            });
+        if height != st.line_height {
+            st.line_height = height;
+        }
+    }
+    // Generated and typographic pseudo-elements have their own font shorthand and size.
+    for kind in 0..4u8 {
+        let part = match kind {
+            0 => &st.before_block,
+            1 => &st.after_block,
+            2 => &st.first_letter,
+            _ => &st.first_line,
+        };
+        let Some(pseudo) = part.as_ref().filter(|p| p.has_normal_line_height()) else {
+            continue;
+        };
+        let height = fonts.normal_line_height(
+            &pseudo.font_family,
+            pseudo.font_size,
+            pseudo.font_weight,
+            pseudo.italic,
+        );
+        if height != pseudo.line_height {
+            let part = match kind {
+                0 => &mut st.before_block,
+                1 => &mut st.after_block,
+                2 => &mut st.first_letter,
+                _ => &mut st.first_line,
+            };
+            part.as_mut().unwrap().line_height = height;
+        }
+    }
+}
+
 pub fn resolve_line_heights(styles: &mut HashMap<NodeId, ComputedStyle>, fonts: &mut FontSystem) {
     let mut families = HashMap::<String, Faces>::new();
     for st in styles.values_mut() {
-        if st.has_normal_line_height() {
-            let family = &st.font_family;
-            let faces = if let Some(faces) = families.get_mut(family) {
-                faces
-            } else {
-                families.entry(family.clone()).or_default()
-            };
-            let height = *faces
-                .entry((st.font_size.to_bits(), st.font_weight, st.italic))
-                .or_insert_with(|| {
-                    fonts.normal_line_height(family, st.font_size, st.font_weight, st.italic)
-                });
-            if height != st.line_height {
-                st.line_height = height;
-            }
+        resolve_style(st, fonts, &mut families);
+    }
+}
+
+/// Resolve only the given nodes (freshly recomputed by a localized cascade
+/// delta). Line heights already resolved for unchanged nodes stay cached.
+pub fn resolve_line_heights_for(
+    styles: &mut HashMap<NodeId, ComputedStyle>,
+    fonts: &mut FontSystem,
+    ids: &[NodeId],
+) {
+    let mut families = HashMap::<String, Faces>::new();
+    for id in ids {
+        if let Some(st) = styles.get_mut(id) {
+            resolve_style(st, fonts, &mut families);
         }
-        // Generated and typographic pseudo-elements have their own font shorthand and size.
-        for kind in 0..4u8 {
-            let part = match kind {
-                0 => &st.before_block,
-                1 => &st.after_block,
-                2 => &st.first_letter,
-                _ => &st.first_line,
-            };
-            let Some(pseudo) = part.as_ref().filter(|p| p.has_normal_line_height()) else {
-                continue;
-            };
-            let height = fonts.normal_line_height(
-                &pseudo.font_family,
-                pseudo.font_size,
-                pseudo.font_weight,
-                pseudo.italic,
-            );
-            if height != pseudo.line_height {
-                let part = match kind {
-                    0 => &mut st.before_block,
-                    1 => &mut st.after_block,
-                    2 => &mut st.first_letter,
-                    _ => &mut st.first_line,
-                };
-                part.as_mut().unwrap().line_height = height;
-            }
+    }
+}
+
+/// Cached variant: skips nodes whose resolved line height is already in the
+/// persistent cascade snapshot for the current font epoch. On a font change
+/// every style is resolved once and written back to the cache.
+pub fn resolve_line_heights_cached(
+    cache: &mut ferrum_css::style::StyleCache,
+    styles: &mut HashMap<NodeId, ComputedStyle>,
+    fonts: &mut FontSystem,
+) {
+    let epoch = fonts.metrics_epoch();
+    if cache.line_height_epoch() != Some(epoch) {
+        resolve_line_heights(styles, fonts);
+        cache.adopt_resolved_line_heights(styles, epoch, true);
+    } else {
+        let fresh = cache.fresh_nodes().to_vec();
+        if !fresh.is_empty() {
+            resolve_line_heights_for(styles, fonts, &fresh);
+            cache.adopt_resolved_line_heights(styles, epoch, false);
         }
     }
 }

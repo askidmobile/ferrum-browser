@@ -5,7 +5,7 @@ mod controls;
 mod effects;
 mod media;
 mod leading;
-pub use leading::resolve_line_heights;
+pub use leading::{resolve_line_heights, resolve_line_heights_cached};
 pub use media::MediaAction;
 mod responsive;
 mod replaced;

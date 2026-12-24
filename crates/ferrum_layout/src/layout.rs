@@ -421,6 +421,10 @@ pub fn compute_fingerprint(
         reduced_motion,
         animations_active: false,
         style_feedback: false,
+        style_checks_cached: false,
+        has_ch_dimensions: false,
+        has_inline_relative_ruby: false,
+        has_float: false,
     }
 }
 
@@ -454,29 +458,35 @@ pub fn plan_update(
     let Some(prev_fingerprint) = tree.fingerprint.clone() else {
         return Err("no fingerprint recorded on the previous pass");
     };
+    // Relative inline ancestors drive `inline_insets`, which reused inline
+    // batches cannot re-derive; ruby inline containers set the same flag in
+    // the atom collector. Floats interact through physical positions
+    // accumulated across siblings; reused descendant heights keep rounding
+    // from their previous slots, which can flip exact float-boundary
+    // comparisons. Pseudo-element floats are checked on the pseudo styles.
+    let has_ch = fresh.style_checks_cached && fresh.has_ch_dimensions;
+    let has_inline_relative_ruby =
+        fresh.style_checks_cached && fresh.has_inline_relative_ruby;
+    let has_float = fresh.style_checks_cached && fresh.has_float;
     if prev_fingerprint != *fresh
         || prev_fingerprint.animations_active
         || prev_fingerprint.style_feedback
         || prev_fingerprint.media_generation != ctx.doc.media_generation
         || tree.has_typographic_pseudo_runs
-        || ctx.styles.values().any(has_ch_dimensions)
-        // Relative inline ancestors drive `inline_insets`, which reused
-        // inline batches cannot re-derive; ruby inline containers set the
-        // same flag in the atom collector, so they are excluded too. Such
-        // pages stay on the full path.
-        || ctx.styles.values().any(|st| {
-            st.position == Position::Relative
-                && (st.display == Display::Inline || st.display.is_ruby_container())
-        })
-        // Floats interact through physical positions accumulated across
-        // siblings; reused descendant heights keep rounding from their
-        // previous slots, which can flip exact float-boundary comparisons.
-        // Pseudo-element floats are checked on the pseudo styles.
-        || ctx.styles.values().any(|st| {
-            st.float != FloatMode::None
-                || st.before_block.as_deref().is_some_and(|b| b.float != FloatMode::None)
-                || st.after_block.as_deref().is_some_and(|b| b.float != FloatMode::None)
-        })
+        || has_ch
+        || has_inline_relative_ruby
+        || has_float
+        || (!fresh.style_checks_cached
+            && (ctx.styles.values().any(has_ch_dimensions)
+                || ctx.styles.values().any(|st| {
+                    st.position == Position::Relative
+                        && (st.display == Display::Inline || st.display.is_ruby_container())
+                })
+                || ctx.styles.values().any(|st| {
+                    st.float != FloatMode::None
+                        || st.before_block.as_deref().is_some_and(|b| b.float != FloatMode::None)
+                        || st.after_block.as_deref().is_some_and(|b| b.float != FloatMode::None)
+                })))
     {
         return Err("pass inputs differ from the stored fingerprint");
     }

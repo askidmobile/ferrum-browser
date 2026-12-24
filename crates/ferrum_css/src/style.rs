@@ -1815,6 +1815,30 @@ fn compute_element_style_with_index(
     sizes: &crate::container::Sizes,
     known_styles: &HashMap<NodeId, ComputedStyle>,
 ) -> Option<ComputedStyle> {
+    compute_element_style_with_lookup(
+        doc,
+        doc_root,
+        target,
+        sheets,
+        rule_index,
+        viewport,
+        interaction,
+        sizes,
+        |id| known_styles.get(&id).cloned(),
+    )
+}
+
+fn compute_element_style_with_lookup(
+    doc: &Document,
+    doc_root: NodeId,
+    target: NodeId,
+    sheets: &[&Stylesheet],
+    rule_index: &RuleIndex,
+    viewport: MediaViewport,
+    interaction: &InteractionState,
+    sizes: &crate::container::Sizes,
+    lookup: impl Fn(NodeId) -> Option<ComputedStyle>,
+) -> Option<ComputedStyle> {
     doc.as_element(target)?;
     let html_id = doc
         .element_children(doc_root)
@@ -1861,11 +1885,11 @@ fn compute_element_style_with_index(
         } else {
             Filter::unrestricted()
         };
-        let style = if let Some(existing) = known_styles.get(&node) {
+        let style = if let Some(existing) = lookup(node) {
             if is_root_html {
                 root_font_size = existing.font_size.max(1.0);
             }
-            existing.clone()
+            existing
         } else {
             let mut computed = compute_node(
                 doc,
