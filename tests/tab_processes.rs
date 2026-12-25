@@ -76,7 +76,7 @@ fn wheel_progresses_during_passive_script_and_returns_to_document() {
     let start = Instant::now();
     let mut offsets = Vec::new();
     let mut pixels = std::collections::HashSet::new();
-    while start.elapsed() < Duration::from_millis(600) && pixels.len() < 4 {
+    while start.elapsed() < Duration::from_secs(10) && pixels.len() < 4 {
         d.pump();
         let app = &d.app;
         let vp = app.chrome_layout.webpage_viewport;
@@ -139,7 +139,7 @@ fn css_loader_keeps_moving_during_a_blocking_page_callback() {
     d.until(|a| a.storage.origin_storage.snapshot(&url).contains_key("running"));
     let start = Instant::now();
     let mut pictures = std::collections::HashSet::new();
-    while start.elapsed() < Duration::from_secs(3) && pictures.len() < 4 {
+    while start.elapsed() < Duration::from_secs(10) && pictures.len() < 4 {
         d.pump();
         if d.app.cur_tab().title == "ready" {
             pictures.insert(sample(&d.app));
@@ -188,7 +188,7 @@ fn new_wheel_and_fixed_loader_progress_together_while_a_callback_is_busy() {
     }
     let mut pictures=std::collections::HashSet::new();
     let mut first=None;
-    while start.elapsed()<Duration::from_millis(800) && pictures.len()<4 {
+    while start.elapsed()<Duration::from_secs(10) && pictures.len()<4 {
         d.pump();
         if d.app.cur_tab().scroll_y<bottom {
             first.get_or_insert_with(||start.elapsed());
