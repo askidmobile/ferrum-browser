@@ -274,6 +274,7 @@ impl Scene {
                 zoom: self.zoom,
                 focused_node: None,
                 caret_visible: false,
+                caret_rect: None,
                 search_matches: &[],
                 active_match_idx: None,
                 selection_rects: &[],

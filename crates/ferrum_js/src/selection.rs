@@ -658,6 +658,79 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     rt.set_native_method(proto, "getRangeAt", get_range_at);
 }
 
+/// Returns the live selection state of `doc_root` without allocating a JS wrapper.
+pub(crate) fn doc_selection_state(rt: &JsRuntime, doc_root: NodeId) -> Option<(RangeState, bool)> {
+    let idx = rt
+        .selections
+        .iter()
+        .position(|s| s.doc_root == Some(doc_root))?;
+    Some((state_range(rt, idx)?, rt.selections[idx].backward))
+}
+
+/// Returns `(anchor, focus)` points of `doc_root`'s selection in selection order.
+pub(crate) fn doc_selection_anchor_focus(
+    rt: &JsRuntime,
+    doc_root: NodeId,
+) -> Option<((NodeId, usize), (NodeId, usize))> {
+    let idx = rt
+        .selections
+        .iter()
+        .position(|s| s.doc_root == Some(doc_root))?;
+    anchor_focus(rt, idx)
+}
+
+fn ensure_doc_selection_slot(rt: &mut JsRuntime, doc_root: NodeId) -> usize {
+    let _ = get_selection(rt, doc_root);
+    ensure_slot(rt, doc_root)
+}
+
+fn clamp_endpoint(rt: &JsRuntime, node: NodeId, offset: usize) -> Option<(NodeId, usize)> {
+    if !rt.doc.contains(node) {
+        return None;
+    }
+    Some((node, offset.min(node_length(&rt.doc, node))))
+}
+
+/// Collapses `doc_root`'s selection to `(node, offset)`, creating the Selection slot if needed.
+pub(crate) fn set_doc_selection_collapsed(
+    rt: &mut JsRuntime,
+    doc_root: NodeId,
+    node: NodeId,
+    offset: usize,
+) {
+    let Some((node, offset)) = clamp_endpoint(rt, node, offset) else {
+        return;
+    };
+    let idx = ensure_doc_selection_slot(rt, doc_root);
+    set_range(rt, idx, node, offset, node, offset, false);
+}
+
+/// Sets `doc_root`'s selection from anchor to focus, preserving direction.
+pub(crate) fn set_doc_selection_directed(
+    rt: &mut JsRuntime,
+    doc_root: NodeId,
+    anchor: (NodeId, usize),
+    focus: (NodeId, usize),
+) {
+    let Some((anchor, focus)) = clamp_endpoint(rt, anchor.0, anchor.1)
+        .zip(clamp_endpoint(rt, focus.0, focus.1))
+    else {
+        return;
+    };
+    let idx = ensure_doc_selection_slot(rt, doc_root);
+    match compare_points(&rt.doc, anchor.0, anchor.1, focus.0, focus.1) {
+        Some(cmp) if cmp <= 0 => {
+            set_range(rt, idx, anchor.0, anchor.1, focus.0, focus.1, false);
+        }
+        Some(_) => {
+            set_range(rt, idx, focus.0, focus.1, anchor.0, anchor.1, true);
+        }
+        None => {
+            set_range(rt, idx, anchor.0, anchor.1, anchor.0, anchor.1, false);
+        }
+    }
+}
+
 /// Called by the live-range hooks when a range's boundary points changed.
 pub(crate) fn notify_range_changed(rt: &mut JsRuntime, range_idx: usize) {
     let mut docs = Vec::new();
