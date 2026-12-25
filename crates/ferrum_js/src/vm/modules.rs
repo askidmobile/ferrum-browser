@@ -355,6 +355,26 @@ impl ModuleMap {
             }
         }
     }
+    pub(super) fn pinned_nodes(&self, out: &mut std::collections::HashSet<NodeId>) {
+        out.extend(self.deferred.keys().copied());
+        for (target, _) in &self.jobs {
+            if let Target::Script(node) = target {
+                out.insert(*node);
+            }
+        }
+    }
+
+    pub(super) fn forget_nodes(&mut self, freed: &std::collections::HashSet<NodeId>) {
+        if freed.is_empty() {
+            return;
+        }
+        self.deferred.retain(|node, _| !freed.contains(node));
+        self.jobs.retain(|(target, _)| match target {
+            Target::Script(node) => !freed.contains(node),
+            Target::Promise(..) => true,
+        });
+    }
+
     pub(super) fn trace(&self, mut obj: impl FnMut(ObjId), mut env: impl FnMut(EnvId)) {
         for e in &self.entries {
             if e.realm == 0 {

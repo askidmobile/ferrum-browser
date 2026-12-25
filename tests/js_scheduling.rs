@@ -376,3 +376,277 @@ fn visible_raf_callbacks_share_the_frame_budget() {
     assert_eq!(trace(&mut rt).split(',').count(), 40);
     assert!(ticks >= 4, "rAF burst finished in only {ticks} ticks");
 }
+
+#[test]
+fn timer_turn_and_microtasks_share_the_frame_budget() {
+    let mut rt = page();
+    rt.eval_script(
+        r#"
+        var seen = [], done = 0;
+        setTimeout(() => {
+            seen.push('timer');
+            advanceClockMs(7);
+            function step() {
+                advanceClockMs(1);
+                if (++done < 50) queueMicrotask(step);
+                else seen.push('done');
+            }
+            queueMicrotask(step);
+        }, 0);
+        "#,
+    )
+    .unwrap();
+    rt.tick_timers_and_raf();
+    // Read the slice before any eval helper: a top-level eval on an idle
+    // visible page keeps its unbounded microtask checkpoint.
+    let done = rt
+        .get_prop(&JsVal::Object(rt.global_obj), "done")
+        .unwrap();
+    assert!(
+        matches!(done, JsVal::Number(v) if (1.0..=2.0).contains(&v)),
+        "remaining frame budget must bound microtasks, got {done:?}"
+    );
+    assert!(rt.has_drainable_microtask_checkpoint());
+    assert_eq!(trace(&mut rt), "timer");
+    for _ in 0..64 {
+        if !rt.has_active_animations() {
+            break;
+        }
+        rt.tick_timers_and_raf();
+    }
+    assert_eq!(trace(&mut rt), "timer,done");
+}
+
+#[test]
+fn idle_deadline_uses_the_remaining_frame_budget() {
+    let mut rt = page();
+    rt.set_timer_trace(true);
+    rt.eval_script(
+        r#"
+        var seen = [];
+        setTimeout(() => advanceClockMs(5), 0);
+        requestIdleCallback(d => {
+            seen.push(d.didTimeout ? 'timeout' : 'ordinary');
+            seen.push(d.timeRemaining());
+        });
+        "#,
+    )
+    .unwrap();
+    rt.tick_timers_and_raf();
+    let text = trace(&mut rt);
+    let mut parts = text.split(',');
+    assert_eq!(parts.next(), Some("ordinary"), "idle result: {text}");
+    let remaining: f64 = parts
+        .next()
+        .unwrap_or_else(|| panic!("missing idle remaining: {text}"))
+        .parse()
+        .unwrap();
+    assert!(
+        (0.0..=3.5).contains(&remaining),
+        "idle deadline must use the remaining frame budget, got {remaining}"
+    );
+    let records = rt.take_timer_trace();
+    let record = records
+        .iter()
+        .find(|r| r.kind == "requestIdleCallback")
+        .expect("idle trace record");
+    assert!(
+        (0.0..=3.5).contains(&record.idle_remaining_ms),
+        "idle trace must record the remaining frame budget, got {}",
+        record.idle_remaining_ms
+    );
+    assert!(!record.idle_timeout);
+}
+
+#[test]
+fn idle_after_budget_delivers_only_one_starved_callback() {
+    let mut rt = page();
+    rt.eval_script(
+        r#"
+        var seen = [];
+        setTimeout(() => advanceClockMs(20), 0);
+        requestIdleCallback(d => seen.push('a:' + d.didTimeout + ':' + d.timeRemaining()));
+        requestIdleCallback(() => seen.push('b'));
+        "#,
+    )
+    .unwrap();
+    rt.tick_timers_and_raf();
+    assert_eq!(
+        trace(&mut rt),
+        "a:false:0",
+        "a spent frame budget may start only one idle callback with zero remaining time"
+    );
+    rt.tick_timers_and_raf();
+    assert_eq!(trace(&mut rt), "a:false:0,b");
+}
+
+#[test]
+fn expired_idle_timeout_reports_timeout_after_the_frame_budget_is_spent() {
+    let mut rt = page();
+    rt.eval_script(
+        r#"
+        var seen = [];
+        setTimeout(() => advanceClockMs(20), 0);
+        requestIdleCallback(d => seen.push('t:' + d.didTimeout + ':' + d.timeRemaining()), {timeout: 5});
+        requestIdleCallback(() => seen.push('ordinary'));
+        "#,
+    )
+    .unwrap();
+    rt.tick_timers_and_raf();
+    assert_eq!(trace(&mut rt), "t:true:0");
+    rt.tick_timers_and_raf();
+    assert_eq!(trace(&mut rt), "t:true:0,ordinary");
+}
+
+#[test]
+fn raf_stops_after_the_frame_budget_is_spent() {
+    let mut rt = page();
+    rt.eval_script(
+        r#"
+        var seen = [];
+        setTimeout(() => advanceClockMs(20), 0);
+        for (let i = 0; i < 5; i++) requestAnimationFrame(() => seen.push(i));
+        "#,
+    )
+    .unwrap();
+    rt.tick_timers_and_raf();
+    assert_eq!(
+        trace(&mut rt),
+        "0",
+        "only the first starved rAF may start after the frame budget is spent"
+    );
+    for _ in 0..8 {
+        if trace(&mut rt) == "0,1,2,3,4" {
+            break;
+        }
+        rt.tick_timers_and_raf();
+    }
+    assert_eq!(trace(&mut rt), "0,1,2,3,4");
+}
+
+#[test]
+fn idle_work_is_not_starved_by_continuous_frames_and_timers() {
+    let mut rt = page();
+    rt.eval_script(
+        r#"
+        var seen = [];
+        function frame() {
+            setTimeout(() => { seen.push('timer'); advanceClockMs(9); }, 0);
+            requestAnimationFrame(frame);
+            advanceClockMs(9);
+        }
+        requestAnimationFrame(frame);
+        requestIdleCallback(d => seen.push('idle:' + d.didTimeout + ':' + d.timeRemaining()));
+        "#,
+    )
+    .unwrap();
+    let mut ticks = 0;
+    while ticks < 8 {
+        rt.tick_timers_and_raf();
+        ticks += 1;
+        if trace(&mut rt).contains("idle:") {
+            break;
+        }
+    }
+    assert!(
+        trace(&mut rt).contains("idle:false:0"),
+        "continuous frame/timer load must not starve idle work: {}",
+        trace(&mut rt)
+    );
+}
+
+#[test]
+fn synchronous_script_microtask_checkpoint_stays_unbounded() {
+    let mut rt = page();
+    rt.eval_script(
+        r#"
+        var done = 0;
+        function step() {
+            advanceClockMs(1);
+            if (++done < 500) queueMicrotask(step);
+        }
+        queueMicrotask(step);
+        "#,
+    )
+    .unwrap();
+    let done = rt
+        .get_prop(&JsVal::Object(rt.global_obj), "done")
+        .unwrap();
+    assert_eq!(
+        rt.val_to_string(&done),
+        "500",
+        "top-level synchronous script must keep its unbounded microtask checkpoint"
+    );
+}
+
+#[test]
+fn timer_trace_reports_due_latency_and_completed_single_callback() {
+    let mut rt = page();
+    rt.set_timer_trace(true);
+    rt.eval_script(
+        r#"
+        var seen = [];
+        setTimeout(() => {
+            seen.push('before');
+            advanceClockMs(20);
+            seen.push('after');
+        }, 0);
+        setTimeout(() => seen.push('next'), 0);
+        advanceClockMs(5);
+        "#,
+    )
+    .unwrap();
+    rt.tick_timers_and_raf();
+    assert_eq!(trace(&mut rt), "before,after");
+    let records = rt.take_timer_trace();
+    let record = records
+        .iter()
+        .find(|r| r.kind == "setTimeout")
+        .expect("timer trace record");
+    assert!(
+        record.due_latency_ms >= 4.5,
+        "timer trace must report due->start latency, got {}",
+        record.due_latency_ms
+    );
+    assert!(record.start_ms >= record.due_ms);
+    assert!(record.callback_us <= record.wall_us);
+    assert_eq!(record.pending, 2);
+    assert_eq!(record.due_count, 2);
+    assert!(!record.idle_timeout);
+    // The long first callback must complete without being interrupted; the
+    // next due timer waits for the next turn.
+    rt.tick_timers_and_raf();
+    assert_eq!(trace(&mut rt), "before,after,next");
+}
+
+#[test]
+fn raf_trace_reports_single_callback_completion() {
+    let mut rt = page();
+    rt.set_timer_trace(true);
+    rt.eval_script(
+        r#"
+        var seen = [];
+        requestAnimationFrame(t => {
+            seen.push(typeof t);
+            advanceClockMs(20);
+            seen.push('after');
+            requestAnimationFrame(() => seen.push('next'));
+        });
+        advanceClockMs(5);
+        "#,
+    )
+    .unwrap();
+    rt.tick_timers_and_raf();
+    assert_eq!(trace(&mut rt), "number,after");
+    let records = rt.take_timer_trace();
+    let record = records
+        .iter()
+        .find(|r| r.kind == "requestAnimationFrame")
+        .expect("rAF trace record");
+    assert!(record.start_ms >= record.due_ms);
+    assert!(record.due_latency_ms >= 0.);
+    assert!(record.callback_us <= record.wall_us);
+    assert_eq!(record.due_count, 1);
+    rt.tick_timers_and_raf();
+    assert_eq!(trace(&mut rt), "number,after,next");
+}
