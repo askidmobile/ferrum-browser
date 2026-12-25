@@ -361,12 +361,77 @@ fn move_items(
     }
     resize(rt, this, total)
 }
+/// Append to a dense intrinsic array in place when no own descriptor or
+/// prototype link can observe or intercept the new indices. Returns `None`
+/// for any exotic shape and preserves the generic property path.
+fn dense_push(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal], n: usize) -> Option<ValueResult> {
+    let JsVal::Object(id) = this else {
+        return None;
+    };
+    let end = n.checked_add(args.len())?;
+    if args.is_empty() || end > MAX_ELEMENTS {
+        return None;
+    }
+    {
+        let o = &rt.heap[id.0];
+        let ObjectKind::Array(items) = &o.kind else {
+            return None;
+        };
+        if !o.extensible
+            || o.length_readonly
+            || o.sealed_elements
+            || o.frozen_elements
+            || !o.props.is_empty()
+            || o.has_holes()
+            || o.sparse_len() != 0
+            || items.len() != n
+        {
+            return None;
+        }
+        // Inherited accessors and non-writable data properties intercept or
+        // reject the new index. Writable data properties are shadowed by the
+        // own element, exactly like the generic set path.
+        let proto = o.proto();
+        for i in n..end {
+            let key = i.to_string();
+            let mut depth = 0usize;
+            let mut cur = proto;
+            while let Some(pid) = cur {
+                let p = &rt.heap[pid.0];
+                if !matches!(p.kind, ObjectKind::Ordinary | ObjectKind::Array(_)) {
+                    return None;
+                }
+                if let Some(slot) = rt.own_slot(pid, &key)
+                    && (slot.accessor || !slot.writable)
+                {
+                    return None;
+                }
+                depth += 1;
+                if depth > 256 {
+                    return None;
+                }
+                cur = p.proto();
+            }
+        }
+    }
+    let o = &mut rt.heap[id.0];
+    let ObjectKind::Array(items) = &mut o.kind else {
+        return None;
+    };
+    for value in args {
+        items.push_value(value.clone());
+    }
+    Some(Ok(JsVal::Number(end as f64)))
+}
 fn push(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
     let this = receiver(rt, this)?;
     let n = to_length(rt, &this)?;
     let end = n + args.len();
     if end > 9_007_199_254_740_991 {
         return Err(rt.throw_str("TypeError: array is too long"));
+    }
+    if let Some(result) = dense_push(rt, &this, args, n) {
+        return result;
     }
     for (i, v) in args.iter().enumerate() {
         write(rt, &this, n + i, Some(v.clone()))?;

@@ -197,6 +197,17 @@ fn install_legacy_accessors(rt: &mut JsRuntime, ctor: ObjId) {
     }
 }
 fn write_index(rt: &mut JsRuntime, rx: &JsVal, value: JsVal) -> Result<(), JsVal> {
+    if let JsVal::Object(id) = rx
+        && matches!(rt.heap[id.0].kind, ObjectKind::Regex { .. })
+        && let Some(slot) = rt.heap[id.0].props.get_mut("lastIndex")
+        && !slot.accessor
+        && slot.writable
+        && matches!(slot.value, JsVal::Number(_))
+        && let JsVal::Number(number) = &value
+    {
+        slot.value = JsVal::Number(*number);
+        return Ok(());
+    }
     let obj = object(rt, rx)?;
     if !rt.set_through(obj, "lastIndex", value, rx)? {
         return Err(rt.throw_str("TypeError: Cannot assign to RegExp.lastIndex"));
@@ -204,6 +215,14 @@ fn write_index(rt: &mut JsRuntime, rx: &JsVal, value: JsVal) -> Result<(), JsVal
     Ok(())
 }
 fn read_index(rt: &mut JsRuntime, rx: &JsVal) -> Result<usize, JsVal> {
+    if let JsVal::Object(id) = rx
+        && matches!(rt.heap[id.0].kind, ObjectKind::Regex { .. })
+        && let Some(slot) = rt.heap[id.0].props.get("lastIndex")
+        && !slot.accessor
+        && let JsVal::Number(n) = &slot.value
+    {
+        return Ok((*n as usize).min(9007199254740991));
+    }
     let raw = rt.get_prop(rx, "lastIndex")?;
     limit(rt, &raw)
 }
@@ -218,6 +237,23 @@ pub(super) fn is_regex(rt: &mut JsRuntime, v: &JsVal) -> Result<bool, JsVal> {
     let JsVal::Object(id) = v else {
         return Ok(false);
     };
+    // Intrinsic RegExp with the untouched built-in @@match hook is a regexp
+    // without reading through the full property dispatch path.
+    let obj = &rt.heap[id.0];
+    if matches!(obj.kind, ObjectKind::Regex { .. })
+        && obj.proto() == Some(rt.regexp_proto)
+        && !obj.props.contains_key("@@match")
+        && let Some(slot) = rt.heap[rt.regexp_proto.0].props.get("@@match")
+        && !slot.accessor
+        && let JsVal::Object(hook) = &slot.value
+        && matches!(
+            &rt.heap[hook.0].kind,
+            ObjectKind::Function(JsFunction::Native { func, .. })
+                if std::ptr::fn_addr_eq(*func, symbol_match as NativeFn)
+        )
+    {
+        return Ok(true);
+    }
     let custom = rt.get_prop(v, "@@match")?;
     if matches!(custom, JsVal::Undefined) {
         Ok(matches!(rt.heap[id.0].kind, ObjectKind::Regex { .. }))
@@ -380,8 +416,108 @@ fn flag(rt: &mut JsRuntime, this: JsVal, c: char) -> Value {
     }
     Err(rt.throw_str("TypeError: incompatible RegExp receiver"))
 }
+fn get_has_indices(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Value {
+    flag(rt, this, 'd')
+}
+fn get_global(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Value {
+    flag(rt, this, 'g')
+}
+fn get_ignore_case(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Value {
+    flag(rt, this, 'i')
+}
+fn get_multiline(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Value {
+    flag(rt, this, 'm')
+}
+fn get_dot_all(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Value {
+    flag(rt, this, 's')
+}
+fn get_unicode(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Value {
+    flag(rt, this, 'u')
+}
+fn get_unicode_sets(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Value {
+    flag(rt, this, 'v')
+}
+fn get_sticky(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Value {
+    flag(rt, this, 'y')
+}
+fn flag_getter(name: &str) -> Option<NativeFn> {
+    Some(match name {
+        "hasIndices" => get_has_indices as NativeFn,
+        "global" => get_global,
+        "ignoreCase" => get_ignore_case,
+        "multiline" => get_multiline,
+        "dotAll" => get_dot_all,
+        "unicode" => get_unicode,
+        "unicodeSets" => get_unicode_sets,
+        "sticky" => get_sticky,
+        _ => return None,
+    })
+}
+/// Canonical flags string when `this` is an unmodified RegExp: the `flags`
+/// accessor and all eight individual flag accessors on the intrinsic
+/// `RegExp.prototype` are still the built-ins and no own property shadows
+/// them. Any other case returns None so callers take the observable Get path.
+fn builtin_flags(rt: &JsRuntime, this: &JsVal) -> Option<JsString> {
+    let JsVal::Object(id) = this else {
+        return None;
+    };
+    let obj = &rt.heap[id.0];
+    let ObjectKind::Regex { rx } = &obj.kind else {
+        return None;
+    };
+    if obj.proto() != Some(rt.regexp_proto) {
+        return None;
+    }
+    // Own properties shadow the prototype getters (normally only lastIndex).
+    for (key, _) in &obj.props {
+        if &**key == "flags" || FLAGS.iter().any(|&(name, _)| name == &**key) {
+            return None;
+        }
+    }
+    let proto = &rt.heap[rt.regexp_proto.0];
+    let mut seen = 0u16;
+    for (key, slot) in &proto.props {
+        let (expected, bit): (NativeFn, u16) = match &**key {
+            "flags" => (flags as NativeFn, 1u16),
+            name => {
+                let Some(i) = FLAGS.iter().position(|&(n, _)| n == name) else {
+                    continue;
+                };
+                let Some(expected) = flag_getter(name) else {
+                    continue;
+                };
+                (expected, 2u16 << i)
+            }
+        };
+        let is_builtin = slot.accessor
+            && slot.getter().is_some_and(|getter| {
+                matches!(
+                    &rt.heap[getter.0].kind,
+                    ObjectKind::Function(JsFunction::Native { func, .. })
+                        if std::ptr::fn_addr_eq(*func, expected)
+                )
+            });
+        if !is_builtin {
+            return None;
+        }
+        seen |= bit;
+    }
+    if seen != 0x1FF {
+        return None;
+    }
+    Some(JsString::from(rx.flags.as_str()))
+}
+fn flags_of(rt: &mut JsRuntime, this: &JsVal) -> Result<JsString, JsVal> {
+    if let Some(flags) = builtin_flags(rt, this) {
+        return Ok(flags);
+    }
+    string_property(rt, this, "flags")
+}
 fn flags(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Value {
     object(rt, &this)?;
+    if let Some(result) = builtin_flags(rt, &this) {
+        return Ok(JsVal::Str(result));
+    }
     let mut result = String::with_capacity(8);
     for (name, c) in FLAGS {
         if rt.get_prop(&this, name)?.to_bool() {
@@ -521,9 +657,26 @@ fn builtin(rt: &mut JsRuntime, obj: ObjId, input: &JsString, only_test: bool) ->
     Ok(found.map_or(JsVal::Null, |m| match_array(rt, &rx, input, m)))
 }
 
+fn uses_builtin_exec(rt: &JsRuntime, this: &JsVal) -> bool {
+    let JsVal::Object(id) = *this else {
+        return false;
+    };
+    let obj = &rt.heap[id.0];
+    if !matches!(obj.kind, ObjectKind::Regex { .. })
+        || obj.proto() != Some(rt.regexp_proto)
+        || obj.props.contains_key("exec")
+    {
+        return false;
+    }
+    rt.heap[rt.regexp_proto.0]
+        .props
+        .get("exec")
+        .is_some_and(|slot| !slot.accessor && slot.value.strict_eq(&JsVal::Object(rt.regexp_exec)))
+}
 fn exec(rt: &mut JsRuntime, this: &JsVal, input: &JsString, only_test: bool) -> Value {
     let obj = object(rt, this)?;
-    if let JsVal::Object(method) = rt.get_prop(this, "exec")?
+    if !uses_builtin_exec(rt, this)
+        && let JsVal::Object(method) = rt.get_prop(this, "exec")?
         && method != rt.regexp_exec
         && rt.is_callable(method)
     {
@@ -540,22 +693,16 @@ fn exec(rt: &mut JsRuntime, this: &JsVal, input: &JsString, only_test: bool) -> 
 }
 
 fn quick(rt: &JsRuntime, this: &JsVal) -> Option<std::sync::Arc<Pattern>> {
+    if !uses_builtin_exec(rt, this) {
+        return None;
+    }
     let JsVal::Object(id) = *this else {
         return None;
     };
-    let obj = &rt.heap[id.0];
-    let ObjectKind::Regex { rx } = &obj.kind else {
+    let ObjectKind::Regex { rx } = &rt.heap[id.0].kind else {
         return None;
     };
-    if obj.proto() != Some(rt.regexp_proto) || obj.props.contains_key("exec") {
-        return None;
-    }
-    let method = rt.heap[rt.regexp_proto.0].props.get("exec")?;
-    if !method.accessor && method.value.strict_eq(&JsVal::Object(rt.regexp_exec)) {
-        Some(std::sync::Arc::clone(rx))
-    } else {
-        None
-    }
+    Some(std::sync::Arc::clone(rx))
 }
 fn advance_empty(
     rt: &mut JsRuntime,
@@ -577,7 +724,7 @@ fn count(rt: &mut JsRuntime, n: usize) -> Result<(), JsVal> {
 fn symbol_match(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Value {
     object(rt, &this)?;
     let input = text(rt, arg(args, 0))?;
-    let flags = string_property(rt, &this, "flags")?;
+    let flags = flags_of(rt, &this)?;
     if !flags.contains('g') {
         return exec(rt, &this, &input, false);
     }
@@ -654,7 +801,7 @@ fn symbol_match_all(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Value {
     object(rt, &this)?;
     let input = text(rt, arg(args, 0))?;
     let ctor = species(rt, &this)?;
-    let f = string_property(rt, &this, "flags")?;
+    let f = flags_of(rt, &this)?;
     let global = f.contains('g');
     let unicode = f.contains(['u', 'v']);
     let matcher = rt.construct_with_target(ctor, &[this.clone(), JsVal::Str(f)], ctor)?;
@@ -714,7 +861,7 @@ fn symbol_split(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Value {
     object(rt, &this)?;
     let s = text(rt, arg(args, 0))?;
     let ctor = species(rt, &this)?;
-    let mut f = string_property(rt, &this, "flags")?;
+    let mut f = flags_of(rt, &this)?;
     let unicode = f.contains(['u', 'v']);
     if !f.contains('y') {
         f.append("y")
@@ -961,7 +1108,7 @@ fn symbol_replace(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Value {
     object(rt, &this)?;
     let s = text(rt, arg(args, 0))?;
     let r = Replacer::from(rt, arg(args, 1))?;
-    let flags = string_property(rt, &this, "flags")?;
+    let flags = flags_of(rt, &this)?;
     let global = flags.contains('g');
     let unicode = flags.contains(['u', 'v']);
     if global {
@@ -1151,7 +1298,10 @@ fn dispatch(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], key: &str, all: boo
     let pattern = arg(args, 0);
     if matches!(pattern, JsVal::Object(_)) {
         if all && is_regex(rt, pattern)? {
-            let flags = rt.get_prop(pattern, "flags")?;
+            let flags = match builtin_flags(rt, pattern) {
+                Some(flags) => JsVal::Str(flags),
+                None => rt.get_prop(pattern, "flags")?,
+            };
             if flags.is_nullish() || !text(rt, &flags)?.contains('g') {
                 return Err(rt.throw_str("TypeError: expected a global regular expression"));
             }
@@ -1199,21 +1349,14 @@ pub(super) fn install(rt: &mut JsRuntime) {
         Ok(this)
     });
     rt.set_native_method(ctor, "escape", escape);
-    macro_rules! getter {
-        ($name:literal,$ch:literal) => {
-            rt.native_getter(p, $name, concat!("get ", $name), |rt, this, _| {
-                flag(rt, this, $ch)
-            })
-        };
-    }
-    getter!("hasIndices", 'd');
-    getter!("global", 'g');
-    getter!("ignoreCase", 'i');
-    getter!("multiline", 'm');
-    getter!("dotAll", 's');
-    getter!("unicode", 'u');
-    getter!("unicodeSets", 'v');
-    getter!("sticky", 'y');
+    rt.native_getter(p, "hasIndices", "get hasIndices", get_has_indices);
+    rt.native_getter(p, "global", "get global", get_global);
+    rt.native_getter(p, "ignoreCase", "get ignoreCase", get_ignore_case);
+    rt.native_getter(p, "multiline", "get multiline", get_multiline);
+    rt.native_getter(p, "dotAll", "get dotAll", get_dot_all);
+    rt.native_getter(p, "unicode", "get unicode", get_unicode);
+    rt.native_getter(p, "unicodeSets", "get unicodeSets", get_unicode_sets);
+    rt.native_getter(p, "sticky", "get sticky", get_sticky);
     rt.native_getter(p, "source", "get source", source);
     rt.native_getter(p, "flags", "get flags", flags);
 
@@ -1236,7 +1379,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
     rt.set_native_method(p, "toString", |rt, this, _| {
         object(rt, &this)?;
         let pat = string_property(rt, &this, "source")?;
-        let flags = string_property(rt, &this, "flags")?;
+        let flags = flags_of(rt, &this)?;
         Ok(JsVal::str(format!("/{pat}/{flags}")))
     });
     rt.set_native_method(p, "compile", |rt, this, args| {

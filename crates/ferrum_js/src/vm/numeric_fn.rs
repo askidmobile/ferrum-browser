@@ -182,6 +182,14 @@ pub(crate) fn try_call(
     if test_disabled() {
         return None;
     }
+    // Most calls carry objects, strings or callbacks. Reject them before
+    // touching heap metadata or source flags; pure numeric plans need every
+    // argument to be a Number.
+    if args.len() > MAX_PARAMS
+        || args.iter().any(|arg| !matches!(arg, JsVal::Number(_)))
+    {
+        return None;
+    }
     // Cheap eligibility gate: anything non-numeric or exotic keeps the old path.
     let (cached, closure, arity) = {
         let ObjectKind::Function(JsFunction::User { ast, closure, extra }) =
