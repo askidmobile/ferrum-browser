@@ -154,7 +154,7 @@ impl Job {
                         let ObjectKind::Array(items) = &mut rt.heap[id.0].kind else {
                             unreachable!()
                         };
-                        items.push(value);
+                        items.push_value(value);
                     }
                 }
             }

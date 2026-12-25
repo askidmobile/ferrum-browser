@@ -1,5 +1,5 @@
 use ferrum_html::parse_html;
-use ferrum_js::{JsRuntime, JsVal, wrap_dom_node, value::{CHUNK_SIZE, HeapArena, JsObject, PropSlot}};
+use ferrum_js::{JsRuntime, JsVal, wrap_dom_node, value::{ArrayPayload, CHUNK_SIZE, HeapArena, JsObject, JsString, ObjectKind, PropSlot, Slots}};
 use ferrum_net::{HttpClient, Url};
 use std::mem::size_of;
 
@@ -259,8 +259,19 @@ fn weakref_targets_stay_alive_across_mid_drain_gc_until_checkpoint_completes() {
 
 #[test]
 fn object_and_prop_slot_sizes_stay_compact() {
-    assert!(size_of::<JsObject>() <= 112, "JsObject grew to {}B", size_of::<JsObject>());
+    assert!(size_of::<JsObject>() <= 88, "JsObject grew to {}B", size_of::<JsObject>());
     assert!(size_of::<PropSlot>() <= 40, "PropSlot grew to {}B", size_of::<PropSlot>());
+    assert!(size_of::<ObjectKind>() <= 48, "ObjectKind grew to {}B", size_of::<ObjectKind>());
+    assert!(
+        size_of::<ArrayPayload>() <= 40,
+        "ArrayPayload grew to {}B",
+        size_of::<ArrayPayload>()
+    );
+    assert!(
+        size_of::<Slots<PropSlot, JsString>>() <= 8,
+        "Slots grew to {}B",
+        size_of::<Slots<PropSlot, JsString>>()
+    );
     let _ = JsVal::Undefined;
 }
 
@@ -504,10 +515,19 @@ fn heap_accounting_tracks_props_strings_arrays_envs_and_total() {
     );
     assert_eq!(base.own_bytes(), base.total_bytes - base.worker_bytes);
 
+    rt.eval_script("globalThis.inlineNumbers = [1, 2, 3, 4];")
+        .unwrap();
+    rt.collect_garbage();
+    let inline = rt.heap_memory_stats();
+    assert_eq!(
+        inline.array_bytes, base.array_bytes,
+        "inline numeric arrays must not allocate out-of-line element buffers"
+    );
     rt.eval_script(
         r#"
         globalThis.accountingProbe = { alpha: 1, beta: "accounting string longer than fourteen bytes" };
-        globalThis.accountingArray = [10, 20, 30, 40];
+        globalThis.accountingArray = [10, 20, 30, 40, 50, 60, 70, 80];
+        globalThis.accountingValues = [10, "mixed array element", { marker: 1 }];
         (function () { let a = 1; let b = 2; return a + b; })();
         "#,
     )
@@ -528,9 +548,12 @@ fn heap_accounting_tracks_props_strings_arrays_envs_and_total() {
         after.prop_bytes
     );
     assert!(
-        after.array_bytes >= base.array_bytes + 4 * size_of::<JsVal>() as u64,
-        "array bytes did not grow with the element buffer: {} -> {}",
-        base.array_bytes,
+        after.array_bytes
+            >= inline.array_bytes
+                + 8 * size_of::<f64>() as u64
+                + 3 * size_of::<JsVal>() as u64,
+        "array bytes must charge heap numeric (8B/element) and mixed buffers: {} -> {}",
+        inline.array_bytes,
         after.array_bytes
     );
     assert!(
@@ -589,7 +612,7 @@ fn heap_accounting_reports_deferred_pages_and_queue_bytes() {
     rt.eval_script(
         r#"
         var scratch = [];
-        for (let i = 0; i < 40000; i++) scratch.push({ i: i, pair: [i, i + 1] });
+        for (let i = 0; i < 40000; i++) scratch.push({ i: i, pair: [i, i + 1, i + 2, i + 3, i + 4] });
         scratch = null;
         globalThis.pinned = { marker: 42 };
         "#,
@@ -597,7 +620,7 @@ fn heap_accounting_reports_deferred_pages_and_queue_bytes() {
     .unwrap();
     let peak = rt.heap_memory_stats();
     assert!(peak.live_objects >= 40_000);
-    assert!(peak.array_bytes >= 40_000 * 2 * size_of::<JsVal>() as u64);
+    assert!(peak.array_bytes >= 40_000 * 5 * size_of::<f64>() as u64);
     assert!(
         peak.prop_bytes
             >= 40_000 * size_of::<(ferrum_js::value::JsString, PropSlot)>() as u64
@@ -619,10 +642,9 @@ fn heap_accounting_reports_deferred_pages_and_queue_bytes() {
     for _ in 0..4000 {
         rt.tick_timers_and_raf();
         let now = rt.heap_memory_stats();
-        if now.deferred_pages == 0 {
+        if now.deferred_pages == 0 && now.deferred_buffers == 0 {
             drained = true;
             assert_eq!(now.deferred_bytes, 0, "empty queue must report zero bytes");
-            assert_eq!(now.deferred_buffers, 0);
             break;
         }
     }
@@ -782,10 +804,16 @@ fn peak_rss_single_synchronous_call_benchmark() {
         peak_mem.total_bytes,
         rt.val_to_string(&result)
     );
+    assert_eq!(rt.val_to_string(&result), "78940");
     assert!(
         peak_mem.live_objects > 3_000_000,
         "expected >3M live arrays before GC, got {}",
         peak_mem.live_objects
+    );
+    assert!(
+        peak_mem.array_bytes < 1024 * 1024,
+        "synthetic numeric arrays must stay inline with no element buffers, got array_bytes={}",
+        peak_mem.array_bytes
     );
     assert_eq!(peak_mem.heap_slots, peak_mem.heap_pages * CHUNK_SIZE);
     assert!(peak_mem.peak_live_objects >= peak_mem.live_objects);

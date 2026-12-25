@@ -652,7 +652,7 @@ impl JsRuntime {
                 let kind=TypedKind::$kind;
                 let name=kind.name();
                 let ctor=self.alloc_native_fn(name,|rt,_,args| construct_ta(rt,TypedKind::$kind,args));
-                self.heap[ctor.0].proto=Some(base);
+                self.heap[ctor.0].set_proto(Some(base));
                 let proto=self.alloc_obj(Some(tap),ObjectKind::Ordinary);
                 self.dom_interfaces.insert(name,proto);
                 self.set_hidden(ctor,"prototype",JsVal::Object(proto));
@@ -723,7 +723,7 @@ impl JsRuntime {
             if rt.buffer_limits(&view.buffer).detached{return Err(rt.throw_str("TypeError: detached DataView buffer"));}
             if rt.view_bytes(&view).is_none(){return Err(rt.throw_str("RangeError: DataView out of bounds"));}
             let id=rt.alloc_obj(Some(rt.dataview_proto),ObjectKind::DataView{view});
-            rt.heap[id.0].proto=Some(proto);
+            rt.heap[id.0].set_proto(Some(proto));
             Ok(JsVal::Object(id))
         });
         self.set_prop_raw(dv_ctor, "prototype", JsVal::Object(dvp));

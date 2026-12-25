@@ -135,7 +135,7 @@ pub(crate) fn key_ops_opt(
         };
         let ops = items
             .iter()
-            .map(|item| isolated_to_string(rt, item))
+            .map(|item| isolated_to_string(rt, &item))
             .collect();
         return Ok(Some(ops));
     }

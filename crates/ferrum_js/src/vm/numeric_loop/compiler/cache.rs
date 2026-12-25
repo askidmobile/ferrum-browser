@@ -90,7 +90,7 @@ fn validate_guard(rt: &JsRuntime, array_id: ObjId, g: &GuardTemplate) -> Option<
     let mut classes = vec![0.0; n];
     let mut fields: Vec<Vec<f64>> = g.fields.iter().map(|_| Vec::with_capacity(n)).collect();
     for (i, v) in a.iter().enumerate() {
-        let JsVal::Object(oid) = *v else {
+        let JsVal::Object(oid) = v else {
             return None;
         };
         let obj = &rt.heap[oid.0];
@@ -101,7 +101,7 @@ fn validate_guard(rt: &JsRuntime, array_id: ObjId, g: &GuardTemplate) -> Option<
         if shape == 0 {
             return None;
         }
-        let proto = obj.proto;
+        let proto = obj.proto();
         let fnid = super::lookup_method_user(rt, oid, &g.method)?;
         let class = g
             .branches

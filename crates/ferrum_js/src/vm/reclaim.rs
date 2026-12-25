@@ -17,7 +17,7 @@ const GROUP: usize = 32;
 
 enum Buffer {
     Properties(usize, Slots<PropSlot, JsString>),
-    Array(usize, Vec<JsVal>),
+    Array(usize, ArrayPayload),
 }
 
 impl Buffer {
@@ -145,11 +145,12 @@ impl Queue {
                 }
             }
             ObjectKind::Array(items) if !items.is_empty() && items.len() <= MAX_ARRAY_LEN => {
-                let size = items.capacity().saturating_mul(size_of::<JsVal>());
-                if size > remaining.min(MAX_BUFFER_BYTES) {
+                let size = items.heap_bytes();
+                if size == 0 || size > remaining.min(MAX_BUFFER_BYTES) {
                     return;
                 }
-                let Some(n) = items.iter().try_fold(size, charge) else {
+                let Some(n) = items.iter().try_fold(size, |bytes, item| charge(bytes, &item))
+                else {
                     return;
                 };
                 if n <= remaining {

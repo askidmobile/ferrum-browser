@@ -507,12 +507,12 @@ pub(crate) fn account_kind_extra(kind: &ObjectKind, acc: &mut HeapAccountAcc) {
 }
 
 /// Adds the out-of-line storage owned by one dense array to the accumulator.
-pub(crate) fn account_array_items(items: &[JsVal], capacity: usize, acc: &mut HeapAccountAcc) {
-    acc.array_bytes = acc.array_bytes.saturating_add(
-        (capacity * std::mem::size_of::<JsVal>()) as u64,
-    );
-    for item in items {
-        account_value(item, acc);
+pub(crate) fn account_array_items(items: &ArrayPayload, acc: &mut HeapAccountAcc) {
+    acc.array_bytes = acc.array_bytes.saturating_add(items.heap_bytes() as u64);
+    if let ArrayPayload::Values(values) = items {
+        for item in values {
+            account_value(item, acc);
+        }
     }
 }
 
@@ -524,7 +524,7 @@ pub(crate) fn account_object(obj: &JsObject, acc: &mut HeapAccountAcc) {
         account_value(&slot.value, acc);
     });
     if let ObjectKind::Array(items) = &obj.kind {
-        account_array_items(items, items.capacity(), acc);
+        account_array_items(items, acc);
     } else {
         account_kind_extra(&obj.kind, acc);
     }

@@ -184,7 +184,7 @@ fn allocate(
         allocate_bytes(rt, n)?.into()
     };
     let id = rt.register_buffer(b, maximum);
-    rt.heap[id.0].proto = Some(proto);
+    rt.heap[id.0].set_proto(Some(proto));
     Ok(JsVal::Object(id))
 }
 

@@ -176,7 +176,7 @@ fn lookup_method_user(rt: &JsRuntime, obj: ObjId, name: &str) -> Option<ObjId> {
             }
             return Some(fnid);
         }
-        cur = o.proto;
+        cur = o.proto();
         depth += 1;
         if depth > 16 {
             return None;
@@ -298,7 +298,7 @@ impl<'a> Compiler<'_, 'a> {
         if !receiver.extensible || receiver.sealed_elements {
             return false;
         }
-        let mut parent = receiver.proto;
+        let mut parent = receiver.proto();
         for _ in 0..16 {
             let Some(id) = parent else { return true };
             let p = &self.rt.heap[id.0];
@@ -310,7 +310,7 @@ impl<'a> Compiler<'_, 'a> {
             if p.props.len() > 256 || p.props.keys().any(|name| array::index(name).is_some()) {
                 return false;
             }
-            parent = p.proto;
+            parent = p.proto();
         }
         false
     }
@@ -690,7 +690,7 @@ impl<'a> Compiler<'_, 'a> {
             if obj.props.contains_key("length") {
                 return None;
             }
-            let mut proto = obj.proto;
+            let mut proto = obj.proto();
             let mut depth = 0usize;
             while proto != Some(rt.typed_array_proto) {
                 let id = proto?;
@@ -698,7 +698,7 @@ impl<'a> Compiler<'_, 'a> {
                 if p.props.contains_key("length") || !matches!(p.kind, ObjectKind::Ordinary) {
                     return None;
                 }
-                proto = p.proto;
+                proto = p.proto();
                 depth += 1;
                 if depth > 16 {
                     return None;
@@ -1487,7 +1487,7 @@ impl<'a> Compiler<'_, 'a> {
         }
         let mut objs = Vec::with_capacity(n);
         for v in a.iter() {
-            let JsVal::Object(oid) = *v else {
+            let JsVal::Object(oid) = v else {
                 return None;
             };
             let obj = &self.rt.heap[oid.0];
@@ -1511,7 +1511,7 @@ impl<'a> Compiler<'_, 'a> {
             if shape == 0 {
                 return None;
             }
-            let proto = obj.proto;
+            let proto = obj.proto();
             let fnid = lookup_method_user(&self.rt, oid, prop)?;
             let class = match branches
                 .iter()

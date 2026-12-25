@@ -244,7 +244,7 @@ fn group_by(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> ResultValue {
             let ObjectKind::Array(items) = &mut rt.heap[array.0].kind else {
                 unreachable!()
             };
-            items.push(value);
+            items.push_value(value);
         } else {
             groups.insert(key, JsVal::Object(rt.alloc_array(vec![value])));
         }

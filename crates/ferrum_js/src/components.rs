@@ -325,7 +325,7 @@ fn define(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> ResultVal {
             break;
         }
         rt.heap[p.0].dom_proto = true;
-        cur_proto = rt.heap[p.0].proto;
+        cur_proto = rt.heap[p.0].proto();
     }
     let doc_root = rt.current_doc_root();
     rt.doc.register_custom_in_doc(doc_root, name.clone());
@@ -480,7 +480,7 @@ fn initialize(rt: &mut JsRuntime, id: NodeId, def: &Rc<Definition>, args: &[JsVa
     let JsVal::Object(wrapper) = wrap_dom_node(rt, id) else {
         unreachable!()
     };
-    rt.heap[wrapper.0].proto = Some(def.proto);
+    rt.heap[wrapper.0].set_proto(Some(def.proto));
     rt.custom.failed.insert(id);
     rt.custom.stack.push(Construction {
         receiver: wrapper,
@@ -595,7 +595,7 @@ pub(crate) fn construct(
     }
     if via_base
         && let Some(top) = rt.custom.stack.last()
-        && rt.heap[top.receiver.0].proto == Some(def.proto)
+        && rt.heap[top.receiver.0].proto() == Some(def.proto)
     {
         return Some(html_constructor(rt, JsVal::Object(top.receiver), args));
     }
@@ -609,7 +609,7 @@ pub(crate) fn construct(
     if via_base {
         let o = wrap_dom_node(rt, id);
         if let JsVal::Object(oid) = o {
-            rt.heap[oid.0].proto = Some(def.proto);
+            rt.heap[oid.0].set_proto(Some(def.proto));
         }
         rt.custom
             .elements

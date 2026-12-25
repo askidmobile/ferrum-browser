@@ -700,7 +700,7 @@ fn format_error_object_stack(rt: &JsRuntime, id: ObjId, trace: &str) -> JsVal {
                 }
                 return None;
             }
-            cur = obj.proto;
+            cur = obj.proto();
         }
         None
     };
@@ -738,7 +738,7 @@ pub(crate) fn console_stack(rt: &JsRuntime, val: &JsVal) -> Option<String> {
                 _ => None,
             };
         }
-        cur = obj.proto;
+        cur = obj.proto();
     }
     None
 }
@@ -793,7 +793,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         rt.set_hidden(proto, "message", JsVal::str(""));
         let ctor = rt.alloc_native_fn(name, make);
         if let Some(parent) = root {
-            rt.heap[ctor.0].proto = Some(parent)
+            rt.heap[ctor.0].set_proto(Some(parent))
         } else {
             root = Some(ctor);
             rt.set_native_method(ctor,"isError",|rt,_,args|{
@@ -822,7 +822,7 @@ pub(crate) fn from_dom(rt:&mut JsRuntime,details:DomError)->ObjId{
     let interface=if details.limits.is_some(){"QuotaExceededError"}else{"DOMException"};
     let id=object(rt,interface);
     if let Some(&proto)=rt.dom_interfaces.get(interface){
-        rt.heap[id.0].proto=Some(proto);
+        rt.heap[id.0].set_proto(Some(proto));
     }
     if let ObjectKind::Error(err)=&mut rt.heap[id.0].kind{
         err.dom=Some(std::rc::Rc::new(details));
@@ -881,7 +881,8 @@ pub(crate) fn install_dom(rt: &mut JsRuntime) -> (ObjId, ObjId) {
         let code=DOM_NAMES.iter().position(|s|*s==name).unwrap_or_default() as u16;
         Ok(JsVal::Object(from_dom(rt,DomError{name,message,code,limits:None})))
     },false);
-    rt.heap[proto.0].proto=intrinsic(rt,"Error").or(Some(rt.object_proto));
+    let dom_error_proto = intrinsic(rt, "Error").or(Some(rt.object_proto));
+    rt.heap[proto.0].set_proto(dom_error_proto);
     let (_,quota)=crate::channels::interface(rt,"QuotaExceededError",construct_quota,false);
     macro_rules! fields{
         ($owner:ident,$($key:literal),+)=>{$(

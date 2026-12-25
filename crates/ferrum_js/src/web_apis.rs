@@ -1980,12 +1980,12 @@ fn navigator_languages_array(rt: &mut JsRuntime) -> ObjId {
             items
                 .iter()
                 .zip(default_pair)
-                .all(|(val, lang)| matches!(val, JsVal::Str(s) if &**s == lang))
+                .all(|(val, lang)| matches!(val, JsVal::Str(s) if &*s == lang))
         } else {
             items
                 .iter()
                 .zip(&rt.languages)
-                .all(|(val, lang)| matches!(val, JsVal::Str(s) if &**s == lang.as_str()))
+                .all(|(val, lang)| matches!(val, JsVal::Str(s) if &*s == lang.as_str()))
         })
     {
         return id;
@@ -4210,7 +4210,8 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     let JsVal::Object(doc_obj) = wrap_dom_node(rt, doc_root) else {
         unreachable!()
     };
-    rt.heap[doc_obj.0].proto = Some(crate::interfaces::prototype_for(rt, doc_root));
+    let doc_proto = Some(crate::interfaces::prototype_for(rt, doc_root));
+    rt.heap[doc_obj.0].set_proto(doc_proto);
     rt.set_prop_raw(doc_obj, "readyState", JsVal::str("complete"));
     rt.set_prop_raw(doc_obj, "defaultCharset", JsVal::str("UTF-8"));
     rt.set_prop_raw(doc_obj, "referrer", JsVal::str(""));
@@ -6535,7 +6536,8 @@ pub(crate) fn wrap_sub_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
         .realm_for_doc(doc_id)
         .unwrap_or(rt.realms.current);
     rt.with_realm(target_realm, |rt| {
-        rt.heap[obj.0].proto = Some(crate::interfaces::prototype_for(rt, doc_id));
+        let proto = Some(crate::interfaces::prototype_for(rt, doc_id));
+        rt.heap[obj.0].set_proto(proto);
     });
     JsVal::Object(obj)
 }

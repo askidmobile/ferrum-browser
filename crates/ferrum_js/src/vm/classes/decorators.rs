@@ -63,7 +63,7 @@ fn add_initializer(rt: &mut JsRuntime, cell: JsVal, args: &[JsVal]) -> ResultVal
     if entries.len() >= array::MAX_ELEMENTS {
         return Err(rt.throw_str("RangeError: too many decorator initializers"));
     }
-    entries.push(JsVal::Object(f));
+    entries.push_value(JsVal::Object(f));
     Ok(JsVal::Undefined)
 }
 
@@ -186,7 +186,7 @@ impl Definition {
             else {
                 unreachable!()
             };
-            for v in added {
+            for v in added.iter() {
                 let JsVal::Object(id) = v else { unreachable!() };
                 callbacks.after.push(id);
             }
