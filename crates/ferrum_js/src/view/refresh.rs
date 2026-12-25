@@ -478,6 +478,136 @@ fn paint_debug() -> bool {
 }
 
 impl JsRuntime {
+    /// Computes the paint-only style patch set and updated layout inputs for
+    /// `styles`. Returns `Err(reason)` when any part of the pass needs layout.
+    fn paint_only_plan(
+        &mut self,
+        layout: &Option<Rc<LayoutTree>>,
+        prev_styles: &HashMap<NodeId, ComputedStyle>,
+        styles: &Rc<HashMap<NodeId, ComputedStyle>>,
+        sheets: &[Rc<Stylesheet>],
+        interaction: &InteractionState,
+        viewport: MediaViewport,
+    ) -> Result<(HashMap<NodeId, ComputedStyle>, ferrum_layout::LayoutFingerprint), &'static str>
+    {
+        if self.view.layout_generation != Some(self.doc.layout_generation) {
+            return Err("layout_generation changed");
+        }
+        if !self.view.cascade.summary_valid() {
+            return Err("style summary invalid");
+        }
+        // Container sizes cannot change here: `layout_generation` is
+        // unchanged (no DOM geometry mutation) and every style delta is
+        // paint-only, so the stored cascade sizes remain the tree's sizes.
+        if self.has_layout_affecting_animations(styles) {
+            return Err("layout-affecting animation");
+        }
+        if prev_styles.len() != styles.len() {
+            return Err("style map length changed");
+        }
+        let Some(rc) = layout.as_ref() else {
+            return Err("no retained tree");
+        };
+        if !self.view.layout.as_ref().is_some_and(|v| Rc::ptr_eq(v, rc)) {
+            return Err("retained tree differs from view tree");
+        }
+        let fp = {
+            let probe = LayoutContext {
+                doc: &self.doc,
+                styles,
+                fonts: &mut self.fonts,
+                images: &self.images,
+                viewport_w: viewport.width,
+                viewport_h: viewport.height,
+            };
+            ferrum_layout::compute_fingerprint(
+                &probe,
+                sheets,
+                self.view.images_layout_revision,
+                interaction,
+                viewport.dark_mode,
+                viewport.reduced_motion,
+            )
+        };
+        let Some(fingerprint) = rc.fingerprint.as_ref() else {
+            return Err("tree has no fingerprint");
+        };
+        if !fingerprint.same_layout_inputs(&fp) {
+            return Err("layout inputs differ");
+        }
+        let use_fresh = !self.view.cascade.has_motion()
+            && !self.has_active_web_animations()
+            && !self.view.cascade.fresh_nodes().is_empty();
+        let fresh_scan: Vec<NodeId> = if use_fresh {
+            self.view.cascade.fresh_nodes().to_vec()
+        } else {
+            Vec::new()
+        };
+        let mut changed: HashMap<NodeId, ComputedStyle> = HashMap::with_capacity(
+            if use_fresh { fresh_scan.len() } else { styles.len() },
+        );
+        if use_fresh {
+            for id in fresh_scan {
+                let Some(new_st) = styles.get(&id) else {
+                    continue;
+                };
+                let Some(old_st) = prev_styles.get(&id) else {
+                    return Err("node missing from previous styles");
+                };
+                if old_st.same_data(new_st) {
+                    continue;
+                }
+                if !ferrum_layout::is_paint_only_change(old_st, new_st) {
+                    return Err("non-paint-only style delta");
+                }
+                if old_st.own_text_props != new_st.own_text_props
+                    && rc.has_typographic_pseudo_runs()
+                {
+                    return Err("typographic own text props changed");
+                }
+                changed.insert(id, new_st.clone());
+            }
+        } else {
+            for (&id, new_st) in styles.iter() {
+                let Some(old_st) = prev_styles.get(&id) else {
+                    return Err("node missing from previous styles");
+                };
+                if old_st.same_data(new_st) {
+                    continue;
+                }
+                if !ferrum_layout::is_paint_only_change(old_st, new_st) {
+                    return Err("non-paint-only style delta");
+                }
+                if old_st.own_text_props != new_st.own_text_props
+                    && rc.has_typographic_pseudo_runs()
+                {
+                    return Err("typographic own text props changed");
+                }
+                changed.insert(id, new_st.clone());
+            }
+        }
+        if !changed.is_empty() && rc.affects_typographic_pseudo_runs(&changed) {
+            return Err("typographic pseudo run affected");
+        }
+        Ok((changed, fp))
+    }
+
+    /// Whether the fresh cascade map would qualify for the paint-only fast
+    /// path without mutating the retained tree. Container-query pages use it
+    /// to skip an eager full layout before resource selection.
+    pub fn paint_only_layout_candidate(
+        &mut self,
+        layout: &Option<Rc<LayoutTree>>,
+        prev_styles: &HashMap<NodeId, ComputedStyle>,
+        styles: &Rc<HashMap<NodeId, ComputedStyle>>,
+        sheets: &[Rc<Stylesheet>],
+        interaction: &InteractionState,
+        viewport: MediaViewport,
+    ) -> bool {
+        self.paint_only_plan(layout, prev_styles, styles, sheets, interaction, viewport)
+            .is_ok()
+    }
+
     /// Attempts to apply a fresh cascade map as an in-place paint-only update
     /// of the retained layout tree. Returns `true` when every changed computed
     /// style is paint-only, no layout input changed, and the tree was patched
@@ -497,12 +627,20 @@ impl JsRuntime {
     ) -> bool {
         let debug = paint_debug();
         let started = Instant::now();
-        macro_rules! bail {
-            ($reason:literal) => {{
+        let (changed, fp) = match self.paint_only_plan(
+            layout,
+            prev_styles,
+            &styles,
+            sheets,
+            interaction,
+            viewport,
+        ) {
+            Ok(plan) => plan,
+            Err(reason) => {
                 if debug {
                     eprintln!(
                         "[paint-debug] ensure paint-only refused: {} (layout_gen {:?} doc_gen {} styles {} prev {})",
-                        $reason,
+                        reason,
                         self.view.layout_generation,
                         self.doc.layout_generation,
                         styles.len(),
@@ -510,99 +648,9 @@ impl JsRuntime {
                     );
                 }
                 return false;
-            }};
-        }
-        if self.view.layout_generation != Some(self.doc.layout_generation) {
-            bail!("layout_generation changed");
-        }
-        if !self.view.cascade.summary_valid() {
-            bail!("style summary invalid");
-        }
-        if self.view.cascade.has_sizes() || self.view.cascade.has_container_type() {
-            bail!("style feedback active");
-        }
-        if self.has_layout_affecting_animations(&styles) {
-            bail!("layout-affecting animation");
-        }
-        if prev_styles.len() != styles.len() {
-            bail!("style map length changed");
-        }
-        let Some(rc) = layout.as_ref() else {
-            bail!("no retained tree");
-        };
-        if !self.view.layout.as_ref().is_some_and(|v| Rc::ptr_eq(v, rc)) {
-            bail!("retained tree differs from view tree");
-        }
-        let fp = {
-            let probe = LayoutContext {
-                doc: &self.doc,
-                styles: &styles,
-                fonts: &mut self.fonts,
-                images: &self.images,
-                viewport_w: viewport.width,
-                viewport_h: viewport.height,
-            };
-            ferrum_layout::compute_fingerprint(
-                &probe,
-                sheets,
-                self.view.images_layout_revision,
-                interaction,
-                viewport.dark_mode,
-                viewport.reduced_motion,
-            )
-        };
-        let Some(fingerprint) = rc.fingerprint.as_ref() else {
-            bail!("tree has no fingerprint");
-        };
-        if !fingerprint.same_layout_inputs(&fp) {
-            bail!("layout inputs differ");
-        }
-        let scan_started = Instant::now();
-        let use_fresh = !self.view.cascade.has_motion()
-            && !self.has_active_web_animations()
-            && !self.view.cascade.fresh_nodes().is_empty();
-        let fresh_scan: Vec<NodeId> = if use_fresh {
-            self.view.cascade.fresh_nodes().to_vec()
-        } else {
-            Vec::new()
-        };
-        let mut changed: HashMap<NodeId, ComputedStyle> = HashMap::with_capacity(
-            if use_fresh { fresh_scan.len() } else { styles.len() },
-        );
-        if use_fresh {
-            for id in fresh_scan {
-                let Some(new_st) = styles.get(&id) else {
-                    continue;
-                };
-                let Some(old_st) = prev_styles.get(&id) else {
-                    bail!("node missing from previous styles");
-                };
-                if old_st.same_data(new_st) {
-                    continue;
-                }
-                if !ferrum_layout::is_paint_only_change(old_st, new_st) {
-                    bail!("non-paint-only style delta");
-                }
-                changed.insert(id, new_st.clone());
             }
-        } else {
-            for (&id, new_st) in styles.iter() {
-                let Some(old_st) = prev_styles.get(&id) else {
-                    bail!("node missing from previous styles");
-                };
-                if old_st.same_data(new_st) {
-                    continue;
-                }
-                if !ferrum_layout::is_paint_only_change(old_st, new_st) {
-                    bail!("non-paint-only style delta");
-                }
-                changed.insert(id, new_st.clone());
-            }
-        }
-        let scan_elapsed = scan_started.elapsed();
-        if !changed.is_empty() && rc.affects_typographic_pseudo_runs(&changed) {
-            bail!("typographic pseudo run affected");
-        }
+        };
+        let scan_elapsed = started.elapsed();
         let update_started = Instant::now();
         let mut update_elapsed = Duration::ZERO;
         if !changed.is_empty() {
@@ -1493,6 +1541,12 @@ impl JsRuntime {
                                         paint_only = false;
                                         break;
                                     }
+                                    if old_st.own_text_props != new_st.own_text_props
+                                        && tree.has_typographic_pseudo_runs()
+                                    {
+                                        paint_only = false;
+                                        break;
+                                    }
                                     changed.insert(id, new_st.clone());
                                 }
                             } else {
@@ -1505,6 +1559,12 @@ impl JsRuntime {
                                         continue;
                                     }
                                     if !ferrum_layout::is_paint_only_change(old_st, new_st) {
+                                        paint_only = false;
+                                        break;
+                                    }
+                                    if old_st.own_text_props != new_st.own_text_props
+                                        && tree.has_typographic_pseudo_runs()
+                                    {
                                         paint_only = false;
                                         break;
                                     }
@@ -1575,50 +1635,110 @@ impl JsRuntime {
                     if !pending_paint.is_empty() {
                         Rc::make_mut(&mut rc).update_paint_styles(&pending_paint);
                     }
-                    // Plan while the tree is still shared: an ineligible pass
-                    // must not pay for the `Rc::make_mut` deep clone.
-                    let prev_styles = rt.view.layout_styles.upgrade();
-                    let plan = ferrum_layout::plan_update(
-                        &rc,
-                        &LayoutContext {
-                            doc: &rt.doc,
-                            styles: &styles,
-                            fonts: &mut rt.fonts,
-                            images: &rt.images,
-                            viewport_w: vp.width,
-                            viewport_h: vp.height,
-                        },
-                        &fp,
-                        prev_styles.as_deref(),
-                    );
-                    let updated = match plan {
-                        Ok(plan) => {
-                            let tree = Rc::make_mut(&mut rc);
-                            ferrum_layout::apply_update(
-                                tree,
-                                LayoutContext {
-                                    doc: &rt.doc,
-                                    styles: &styles,
-                                    fonts: &mut rt.fonts,
-                                    images: &rt.images,
-                                    viewport_w: vp.width,
-                                    viewport_h: vp.height,
-                                },
-                                Some(&mut rt.view.text_layout),
-                                plan,
+                    let mut prev_layout_styles = rt.view.layout_styles.upgrade();
+                    let mut applied = 0u32;
+                    let mut failed = false;
+                    // Container queries feed measured contents back into the
+                    // cascade: repeat the incremental pass for changed
+                    // container sizes instead of rebuilding the whole tree.
+                    for round in 0..=8u32 {
+                        let fp = {
+                            let probe = LayoutContext {
+                                doc: &rt.doc,
+                                styles: &styles,
+                                fonts: &mut rt.fonts,
+                                images: &rt.images,
+                                viewport_w: vp.width,
+                                viewport_h: vp.height,
+                            };
+                            let mut fp = ferrum_layout::compute_fingerprint(
+                                &probe,
+                                &sheets,
+                                rt.view.images_layout_revision,
+                                &rt.view.sources.interaction,
+                                vp.dark_mode,
+                                vp.reduced_motion,
                             );
-                            // Dropped subtrees' text-cache entries must go.
-                            rt.view
-                                .text_layout
-                                .remove_entries(&tree.pruned_dom_ids);
-                            true
+                            fp.animations_active = rt.has_full_layout_animations(&styles);
+                            fp.style_feedback = rt.view.cascade.has_sizes()
+                                || rt.view.cascade.has_container_type();
+                            let layout_affecting = rt.has_layout_affecting_animations(&styles);
+                            let summary_valid = rt.view.cascade.summary_valid();
+                            fp.style_checks_cached = summary_valid && !layout_affecting;
+                            if fp.style_checks_cached {
+                                fp.has_ch_dimensions = rt.view.cascade.has_ch_dimensions();
+                                fp.has_inline_relative_ruby =
+                                    rt.view.cascade.has_inline_relative_or_ruby();
+                                fp.has_float = rt.view.cascade.has_float();
+                            }
+                            fp
+                        };
+                        // Plan while the tree is still shared: an ineligible pass
+                        // must not pay for the `Rc::make_mut` deep clone.
+                        let plan = match ferrum_layout::plan_update(
+                            &rc,
+                            &LayoutContext {
+                                doc: &rt.doc,
+                                styles: &styles,
+                                fonts: &mut rt.fonts,
+                                images: &rt.images,
+                                viewport_w: vp.width,
+                                viewport_h: vp.height,
+                            },
+                            &fp,
+                            prev_layout_styles.as_deref(),
+                        ) {
+                            Ok(plan) => plan,
+                            Err(_) => {
+                                failed = true;
+                                break;
+                            }
+                        };
+                        let tree = Rc::make_mut(&mut rc);
+                        ferrum_layout::apply_update(
+                            tree,
+                            LayoutContext {
+                                doc: &rt.doc,
+                                styles: &styles,
+                                fonts: &mut rt.fonts,
+                                images: &rt.images,
+                                viewport_w: vp.width,
+                                viewport_h: vp.height,
+                            },
+                            Some(&mut rt.view.text_layout),
+                            plan,
+                        );
+                        tree.fingerprint = Some(fp);
+                        // Dropped subtrees' text-cache entries must go.
+                        rt.view
+                            .text_layout
+                            .remove_entries(&tree.pruned_dom_ids);
+                        applied += 1;
+                        if round >= 8
+                            || !(rt.view.cascade.has_sizes()
+                                || rt.view.cascade.has_container_type())
+                        {
+                            break;
                         }
-                        Err(_) => false,
-                    };
-                    if updated {
-                        if let Some(t) = Rc::get_mut(&mut rc) {
-                            t.fingerprint = Some(fp.clone());
+                        let sizes = rc.container_sizes();
+                        if !rt.view.cascade.update_sizes(sizes) {
+                            break;
                         }
+                        let mut next = rt.view.cascade.compute(
+                            &rt.doc,
+                            &sheets,
+                            vp,
+                            &rt.view.sources.interaction,
+                        );
+                        rt.settle_styles(&mut next, &sheets);
+                        prev_layout_styles = Some(Rc::clone(&styles));
+                        styles = Rc::new(next);
+                    }
+                    if failed {
+                        if applied == 0 {
+                            rt.view.layout = Some(rc);
+                        }
+                    } else if applied > 0 {
                         incremental = Some(rc);
                     } else {
                         rt.view.layout = Some(rc);
@@ -2238,6 +2358,161 @@ mod tests {
         assert_eq!(
             layout_stage_detail(true, 42, "paint-only"),
             "Observer layout (42 styled, paint-only)"
+        );
+    }
+
+    /// A pure paint-only style change must be deferred as an in-place patch;
+    /// `plan_update`/`apply_update` must not run (tree pointer and epoch stay
+    /// identical) and the layout generation is unchanged.
+    #[test]
+    fn paint_only_class_toggle_does_not_call_plan_update() {
+        let mut html = String::from(
+            "<style>\
+             .card { width: 40px; height: 20px; color: rgb(10, 10, 10); background: rgb(250, 250, 250); }\
+             .card.hot { color: rgb(200, 10, 10); background: rgb(255, 240, 240); }\
+             </style><body>",
+        );
+        for i in 0..80 {
+            html.push_str(&format!("<div class='card' id='c{i}'>x</div>"));
+        }
+        html.push_str("</body>");
+        let mut rt = JsRuntime::new(
+            parse_html(&html),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        let tree_ptr = Rc::as_ptr(rt.view.layout.as_ref().unwrap());
+        let epoch = rt.view.layout.as_ref().unwrap().epoch();
+        let layout_gen = rt.view.layout_generation;
+        let c0 = rt.doc.get_element_by_id("c0").unwrap();
+        let c1 = rt.doc.get_element_by_id("c1").unwrap();
+        rt.doc.set_attribute(c0, "class", "card hot");
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        assert_eq!(
+            Rc::as_ptr(rt.view.layout.as_ref().unwrap()),
+            tree_ptr,
+            "paint-only change must keep the retained tree"
+        );
+        assert_eq!(
+            rt.view.layout.as_ref().unwrap().epoch(),
+            epoch,
+            "paint-only change must not run plan_update/apply_update"
+        );
+        assert_eq!(rt.view.layout_generation, layout_gen);
+        assert!(rt.view.pending_paint_styles.contains_key(&c0));
+        assert_eq!(
+            rt.view.styles[&c0].color,
+            ferrum_css::CssColor::rgb(200, 10, 10)
+        );
+        // A second paint-only patch accumulates without invalidating the tree.
+        rt.doc.set_attribute(c1, "class", "card hot");
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        assert_eq!(Rc::as_ptr(rt.view.layout.as_ref().unwrap()), tree_ptr);
+        assert_eq!(rt.view.layout.as_ref().unwrap().epoch(), epoch);
+        assert_eq!(rt.view.pending_paint_styles.len(), 2);
+        assert_eq!(
+            rt.view.styles[&c1].background_color,
+            ferrum_css::CssColor::rgb(255, 240, 240)
+        );
+    }
+
+    /// `@container` feedback must update the tree incrementally: resizing the
+    /// container re-cascades descendants and relayouts only changed boxes,
+    /// while a subsequent paint-only class change runs neither layout nor
+    /// `plan_update`.
+    #[test]
+    fn container_query_geometry_and_paint_only_updates_stay_incremental() {
+        let html = r#"<style>
+            body { margin: 0; }
+            #c { container-type: inline-size; width: 200px; height: 80px; background: rgb(240, 240, 240); }
+            #child { width: 50px; height: 20px; background: rgb(10, 20, 30); }
+            @container (min-width: 300px) { #child { width: 150px; height: 30px; } }
+            #child.hot { color: rgb(200, 10, 10); }
+            #tail { height: 10px; }
+        </style><div id="c"><div id="child">x</div></div><div id="tail"></div>"#;
+        let mut rt = JsRuntime::new(
+            parse_html(html),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        let c = rt.doc.get_element_by_id("c").unwrap();
+        let child = rt.doc.get_element_by_id("child").unwrap();
+        assert_eq!(rt.node_bounds[&child].2, 50.0);
+        assert_eq!(rt.node_bounds[&child].3, 20.0);
+        let tree_ptr = Rc::as_ptr(rt.view.layout.as_ref().unwrap());
+        let epoch0 = rt.view.layout.as_ref().unwrap().epoch();
+
+        rt.doc.set_attribute(
+            c,
+            "style",
+            "container-type:inline-size;width:400px;height:80px;background:rgb(240,240,240)",
+        );
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        assert_eq!(rt.node_bounds[&child].2, 150.0);
+        assert_eq!(rt.node_bounds[&child].3, 30.0);
+        let tree = rt.view.layout.as_ref().unwrap();
+        assert_eq!(
+            Rc::as_ptr(tree),
+            tree_ptr,
+            "container feedback must reuse the retained tree"
+        );
+        assert!(
+            tree.epoch() > epoch0,
+            "geometry pass must advance the layout epoch"
+        );
+        // The incremental result must match a cold rebuild from the final styles.
+        let styles = (*rt.view.styles).clone();
+        let vp_w = rt.viewport_size.0.max(120.0);
+        let vp_h = rt.viewport_size.1.max(120.0);
+        let cold = build_layout_tree(LayoutContext {
+            doc: &rt.doc,
+            styles: &styles,
+            fonts: &mut rt.fonts,
+            images: &rt.images,
+            viewport_w: vp_w,
+            viewport_h: vp_h,
+        });
+        assert_eq!(cold.node_bounds.len(), rt.node_bounds.len());
+        for (id, r) in &cold.node_bounds {
+            let got = rt
+                .node_bounds
+                .get(id)
+                .unwrap_or_else(|| panic!("incremental bounds missing {id:?}"));
+            assert!(
+                (got.0 - r.x).abs() <= 1e-3
+                    && (got.1 - r.y).abs() <= 1e-3
+                    && (got.2 - r.width).abs() <= 1e-3
+                    && (got.3 - r.height).abs() <= 1e-3,
+                "bounds[{id:?}] {got:?} vs cold {:?}",
+                (r.x, r.y, r.width, r.height)
+            );
+        }
+
+        let epoch1 = rt.view.layout.as_ref().unwrap().epoch();
+        rt.doc.set_attribute(child, "class", "hot");
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        assert_eq!(
+            Rc::as_ptr(rt.view.layout.as_ref().unwrap()),
+            tree_ptr,
+            "paint-only change on a @container page must keep the tree"
+        );
+        assert_eq!(
+            rt.view.layout.as_ref().unwrap().epoch(),
+            epoch1,
+            "paint-only change on a @container page must not run plan_update"
+        );
+        assert!(rt.view.pending_paint_styles.contains_key(&child));
+        assert_eq!(
+            rt.view.styles[&child].color,
+            ferrum_css::CssColor::rgb(200, 10, 10)
         );
     }
 
