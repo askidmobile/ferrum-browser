@@ -677,3 +677,54 @@ fn review_regressions_important_all_var_shorthand_computed_spacing_oof_grid_and_
         .join("|")
     );
 }
+
+#[test]
+fn incremental_style_delta_updates_computed_styles_for_vars_attributes_and_siblings() {
+    let mut rt = make_rt(
+        r#"<!doctype html><style>
+          :root { --ink: rgb(1, 2, 3); --bg: rgb(250, 250, 250); }
+          body.flip { --ink: rgb(9, 8, 7); }
+          .item { color: var(--ink); background: var(--bg); }
+          .item .link { color: var(--ink); }
+          #box.hot .child { font-weight: 700; }
+          [data-state='on'] .child { padding-left: 7px; }
+          .x + .b { width: 33px; }
+          .x ~ .b .leaf { height: 21px; }
+          input:checked + label { color: rgb(5, 6, 7); }
+        </style>
+        <body>
+          <div id="box" class="item"><span class="child">c</span><span class="link">l</span></div>
+          <div id="a" class="a">a</div>
+          <div id="b" class="b">b<span class="leaf">x</span></div>
+          <input id="cb" type="checkbox"><label id="lb">L</label>
+        </body>"#,
+    );
+    let res = eval_str(
+        &mut rt,
+        r#"
+        const byId = id => document.getElementById(id);
+        const cs = id => getComputedStyle(byId(id));
+        const out = [];
+        out.push(cs('box').color, cs('box').backgroundColor);
+        document.body.classList.add('flip');
+        out.push(cs('box').color, cs('box').backgroundColor);
+        document.documentElement.style.setProperty('--ink', 'rgb(4, 5, 6)');
+        out.push(cs('box').color);
+        document.body.classList.remove('flip');
+        out.push(cs('box').color);
+        byId('box').classList.add('hot');
+        out.push(getComputedStyle(byId('box').firstElementChild).fontWeight);
+        byId('box').dataset.state = 'on';
+        out.push(getComputedStyle(byId('box').firstElementChild).paddingLeft);
+        byId('a').className = 'x';
+        out.push(cs('b').width, getComputedStyle(byId('b').firstElementChild).height);
+        byId('cb').checked = true;
+        out.push(cs('lb').color);
+        out.join('|')
+        "#,
+    );
+    assert_eq!(
+        res,
+        "rgb(1, 2, 3)|rgb(250, 250, 250)|rgb(9, 8, 7)|rgb(250, 250, 250)|rgb(9, 8, 7)|rgb(4, 5, 6)|700|7px|33px|21px|rgb(5, 6, 7)"
+    );
+}
