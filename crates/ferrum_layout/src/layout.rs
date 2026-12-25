@@ -192,8 +192,6 @@ struct LayoutSession<'a, 'b> {
     root_dom: NodeId,
     /// Epoch stamped on boxes laid out from scratch in this pass.
     layout_epoch: u64,
-    /// A reused subtree was translated, so CSSOM bounds need a full copy.
-    bounds_full: bool,
 }
 
 impl LayoutSession<'_, '_> {
@@ -662,9 +660,22 @@ fn build_with_cache(
     } else {
         1
     };
-    let bounds_full = style_dirty_all
-        || !style_dirty_roots.is_empty()
-        || !is_update;
+    // Chained incremental passes without an intervening CSSOM capture share
+    // one delta base and accumulate the node ids to refresh. Once the owning
+    // snapshot acknowledged the previous tree, the next update starts a new
+    // delta chain from that epoch.
+    let (chain_base, chain_bounds_full, chain_updated, mut chain_pruned) =
+        match update.as_deref() {
+            Some(prev) if prev.capture_acknowledged() => (None, false, Vec::new(), Vec::new()),
+            Some(prev) => (
+                prev.capture_delta_base,
+                prev.capture_bounds_full,
+                prev.capture_updated.clone(),
+                prev.pruned_dom_ids.clone(),
+            ),
+            None => (None, false, Vec::new(), Vec::new()),
+        };
+    let _epoch_guard = LayoutEpochGuard::enter(layout_epoch);
     let mut session = LayoutSession {
         text_cache,
         viewport_overflow,
@@ -693,7 +704,6 @@ fn build_with_cache(
         style_dirty_all,
         root_dom,
         layout_epoch,
-        bounds_full,
     };
 
     let mut root_box = match update.as_deref_mut() {
@@ -767,12 +777,19 @@ fn build_with_cache(
         dom_to_index,
     } = crate::stacking::prepare(&root_box, &modal_dialogs);
 
-    let capture_bounds_full = session.bounds_full;
-    let mut capture_updated = Vec::new();
+    let capture_bounds_full = !is_update || chain_bounds_full;
+    let mut capture_updated = chain_updated;
     if is_update && !capture_bounds_full {
         collect_capture_updated(&root_box, layout_epoch, &mut capture_updated);
-        capture_updated.sort_unstable_by_key(|id| id.0);
-        capture_updated.dedup();
+    }
+    capture_updated.sort_unstable_by_key(|id| id.0);
+    capture_updated.dedup();
+    let mut pruned_dom_ids = std::mem::take(&mut session.prune_ids);
+    if !chain_pruned.is_empty() {
+        chain_pruned.extend(pruned_dom_ids);
+        chain_pruned.sort_unstable_by_key(|id| id.0);
+        chain_pruned.dedup();
+        pruned_dom_ids = chain_pruned;
     }
     LayoutTree {
         root: root_box,
@@ -787,21 +804,42 @@ fn build_with_cache(
         node_bounds,
         has_typographic_pseudo_runs,
         fingerprint: None,
-        pruned_dom_ids: std::mem::take(&mut session.prune_ids),
+        pruned_dom_ids,
         epoch: layout_epoch,
-        capture_delta_base: if is_update { prev_epoch } else { None },
+        capture_delta_base: if is_update {
+            Some(chain_base.unwrap_or_else(|| prev_epoch.unwrap_or(0)))
+        } else {
+            None
+        },
         capture_bounds_full,
         capture_updated,
+        capture_ack_epoch: std::cell::Cell::new(None),
         paint_bands: Default::default(),
     }
 }
 
-/// Collects DOM ids owned by boxes laid out from scratch in `epoch`,
-/// skipping wholesale-reused element subtrees. Anonymous boxes are always
-/// walked because they are rebuilt together with their fresh parent.
+/// Restores the thread-local layout epoch when a layout pass ends.
+struct LayoutEpochGuard(u64);
+
+impl LayoutEpochGuard {
+    fn enter(epoch: u64) -> Self {
+        Self(set_active_layout_epoch(epoch))
+    }
+}
+
+impl Drop for LayoutEpochGuard {
+    fn drop(&mut self) {
+        set_active_layout_epoch(self.0);
+    }
+}
+
+/// Collects DOM ids owned by boxes laid out from scratch in `epoch` and
+/// reused subtrees that were translated during this pass, skipping unchanged
+/// wholesale-reused element subtrees.
 fn collect_capture_updated(node: &LayoutNode, epoch: u64, out: &mut Vec<NodeId>) {
     let fresh = node.fresh_epoch == epoch || node.dom_node.is_none();
-    if !fresh {
+    let moved = node.moved_epoch == epoch;
+    if !fresh && !moved {
         return;
     }
     if let Some(id) = node.dom_node {
@@ -1058,6 +1096,7 @@ impl LayoutTree {
             capture_delta_base: None,
             capture_bounds_full: true,
             capture_updated: Vec::new(),
+            capture_ack_epoch: std::cell::Cell::new(None),
             paint_bands: Default::default(),
         }
     }
@@ -1448,9 +1487,10 @@ impl LayoutTree {
                     || (node.style.outline_width - st.outline_width).abs() > 1e-4
                     || (node.style.outline_offset - st.outline_offset).abs() > 1e-4
                     || node.style.filters != st.filters
-                    // Band simplicity depends on whether a gradient mask is
-                    // present; keep the band index consistent with it.
+                    // Band simplicity depends on whether a gradient mask or
+                    // text shadow is present; keep the band index consistent.
                     || node.style.mask_gradients.is_none() != st.mask_gradients.is_none()
+                    || node.style.text_shadow.is_none() != st.text_shadow.is_none()
                     || node.style.stacking_context_flags() != st.stacking_context_flags()
                 {
                     *stacking_changed = true;
@@ -6092,7 +6132,13 @@ fn layout_block_and_inline_children(
     }
     // Inline descendants without their own boxes rebuild their fragment
     // rectangles on every flow pass; reused subtrees keep them relative to
-    // their content origin.
+    // their content origin. Record the previous fragment ids so delta capture
+    // drops boxes whose inline element disappeared from the new fragments.
+    if ctx.update_pass {
+        for &(id, _) in &ln.inline_boxes {
+            ctx.prune_ids.push(id);
+        }
+    }
     ln.inline_boxes.clear();
     ln.self_collapsing = false;
     let cx = ln.dims.content.x;
@@ -6925,9 +6971,9 @@ fn layout_block_and_inline_children(
             let old_origin_y = cbox.dims.content.y - mar.top - bdr.top - pad.top;
             let translate_x = slot_x - old_origin_x;
             let translate_y = cy + child_start_y - old_origin_y;
-            if translate_x != 0.0 || translate_y != 0.0 {
-                ctx.bounds_full = true;
-            }
+            // `translate_subtree` stamps the active epoch on every moved
+            // node, so delta capture refreshes this reused subtree's bounds
+            // without forcing a full-tree copy.
             cbox.translate_subtree(translate_x, translate_y);
             cbox.applied_offset = (0., 0.);
             cbox.applied_transform = (0., 0.);
@@ -7242,6 +7288,9 @@ fn layout_block_and_inline_children(
 /// side-table pruning: `TextLayoutCache` entries are keyed by text-node id.
 fn collect_prune_ids(box_node: &LayoutNode, id: NodeId, out: &mut Vec<NodeId>) {
     out.push(id);
+    for &(inline_id, _) in &box_node.inline_boxes {
+        out.push(inline_id);
+    }
     for r in &box_node.text_runs {
         out.push(r.text_node);
     }
@@ -7255,6 +7304,9 @@ fn collect_prune_ids(box_node: &LayoutNode, id: NodeId, out: &mut Vec<NodeId>) {
 }
 
 fn collect_anon_prune_ids(box_node: &LayoutNode, out: &mut Vec<NodeId>) {
+    for &(inline_id, _) in &box_node.inline_boxes {
+        out.push(inline_id);
+    }
     for r in &box_node.text_runs {
         out.push(r.text_node);
     }

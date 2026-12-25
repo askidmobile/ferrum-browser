@@ -460,6 +460,10 @@ impl View {
             self.content_size = (extent.right, tree.content_height);
         }
         self.captured_epoch = Some(tree.epoch());
+        // The snapshot now reflects this tree epoch: a following update
+        // starts a fresh delta chain from it instead of inheriting stale
+        // intermediate updates.
+        tree.mark_captured();
         // A CSSOM read can force layout before the next paint. Remove stale
         // offsets immediately when the scrollport resized or stopped clipping.
         for (values, horizontal) in [(&mut self.offsets_x, true), (&mut self.offsets, false)] {
@@ -2093,6 +2097,201 @@ mod tests {
             "paint-only class change must not relayout"
         );
         assert_eq!(rt.view.styles[&tail].color, ferrum_css::CssColor::rgb(200, 10, 10));
+    }
+
+    fn assert_delta_capture_matches_full(rt: &mut JsRuntime) {
+        let tree = Rc::clone(rt.view.layout.as_ref().expect("retained tree"));
+        let styles = Rc::clone(&rt.view.styles);
+        let mut full_bounds = HashMap::new();
+        let mut full = View::default();
+        full.capture(&rt.doc, &mut full_bounds, &tree, styles, &mut rt.fonts);
+        assert_eq!(
+            full_bounds.len(),
+            rt.node_bounds.len(),
+            "delta capture bounds key count {} vs full {}",
+            rt.node_bounds.len(),
+            full_bounds.len()
+        );
+        for (id, (x, y, w, h)) in &full_bounds {
+            let got = rt
+                .node_bounds
+                .get(id)
+                .unwrap_or_else(|| panic!("delta capture missing bounds for {id:?}"));
+            assert_eq!(
+                (got.0, got.1, got.2, got.3),
+                (*x, *y, *w, *h),
+                "delta capture bounds mismatch for {id:?}"
+            );
+        }
+        for id in rt.node_bounds.keys() {
+            assert!(
+                full_bounds.contains_key(id),
+                "delta capture retained stale bounds for {id:?}"
+            );
+        }
+        assert_eq!(full.boxes.len(), rt.view.boxes.len(), "box metrics count");
+        for (id, a) in &full.boxes {
+            let b = rt
+                .view
+                .boxes
+                .get(id)
+                .unwrap_or_else(|| panic!("delta capture missing box metrics for {id:?}"));
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "box metrics for {id:?}");
+        }
+        assert_eq!(full.content_size, rt.view.content_size, "content size");
+    }
+
+    #[test]
+    fn delta_capture_only_lists_changed_and_translated_nodes() {
+        let mut html = String::from(
+            "<style>body{margin:0} .row{height:10px;background:rgb(1,2,3)} .row.tall{height:30px}</style><body>",
+        );
+        for i in 0..120 {
+            html.push_str(&format!("<div id='r{i}' class='row'></div>"));
+        }
+        html.push_str("</body>");
+        let mut rt = JsRuntime::new(
+            parse_html(&html),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_for_observers();
+        let epoch0 = rt.view.layout.as_ref().unwrap().epoch();
+        let first = rt.doc.get_element_by_id("r0").unwrap();
+        let last = rt.doc.get_element_by_id("r119").unwrap();
+
+        // A local height change on the last row: siblings are reused and do
+        // not move, so only the changed branch (plus its ancestors) is fresh.
+        rt.doc.set_attribute(last, "class", "row tall");
+        rt.flush_for_observers();
+        let tree = rt.view.layout.as_ref().unwrap();
+        assert_eq!(tree.capture_delta_base(), Some(epoch0), "incremental layout expected");
+        assert!(!tree.capture_bounds_full(), "local style change must not force a full bounds copy");
+        let updated = tree.capture_updated();
+        assert!(updated.contains(&last), "changed row must be listed for refresh");
+        assert!(!updated.contains(&first), "unchanged earlier sibling must stay untouched");
+        assert!(
+            updated.len() < 16,
+            "delta capture must stay proportional to the changed branch, got {} ids",
+            updated.len()
+        );
+        assert!((rt.node_bounds[&last].3 - 30.0).abs() < 0.01);
+        assert_delta_capture_matches_full(&mut rt);
+
+        // Growing the first row translates every following reused sibling;
+        // their bounds must be refreshed without falling back to a full copy.
+        let epoch1 = rt.view.layout.as_ref().unwrap().epoch();
+        rt.doc.set_attribute(first, "class", "row tall");
+        rt.flush_for_observers();
+        let tree = rt.view.layout.as_ref().unwrap();
+        assert_eq!(tree.capture_delta_base(), Some(epoch1));
+        assert!(
+            !tree.capture_bounds_full(),
+            "translated reused subtrees must refresh via delta, not a full copy"
+        );
+        let updated = tree.capture_updated();
+        assert!(updated.contains(&first));
+        assert!(updated.contains(&last), "translated sibling must be refreshed");
+        assert!((rt.node_bounds[&last].1 - 1210.0).abs() < 0.01);
+        assert_delta_capture_matches_full(&mut rt);
+    }
+
+    #[test]
+    fn delta_capture_drops_hidden_inline_fragment_bounds() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style>body{margin:0} #box{width:300px} #inl{display:inline} #box2{width:300px} #inner{display:inline}</style>
+                   <div id="box">before <span id="inl">middle text</span> after</div>
+                   <div id="box2">before <span id="inner">nested inline</span> after</div>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_for_observers();
+        let box_id = rt.doc.get_element_by_id("box").unwrap();
+        let box2 = rt.doc.get_element_by_id("box2").unwrap();
+        let inl = rt.doc.get_element_by_id("inl").unwrap();
+        let inner = rt.doc.get_element_by_id("inner").unwrap();
+        assert!(rt.node_bounds.contains_key(&inl), "inline fragment must be recorded after initial capture");
+        assert!(rt.node_bounds.contains_key(&inner), "nested inline fragment must be recorded");
+        let epoch0 = rt.view.layout.as_ref().unwrap().epoch();
+        rt.doc.set_attribute(inl, "style", "display:none");
+        rt.flush_for_observers();
+        let tree = rt.view.layout.as_ref().unwrap();
+        assert_eq!(tree.capture_delta_base(), Some(epoch0));
+        assert!(
+            !tree.node_bounds.contains_key(&inl),
+            "hidden inline fragment must leave new node_bounds"
+        );
+        assert!(
+            !rt.node_bounds.contains_key(&inl),
+            "delta capture must drop stale inline bounds"
+        );
+        assert!(!rt.view.boxes.contains_key(&inl), "stale box metrics must be dropped");
+        assert!(rt.node_bounds.contains_key(&box_id));
+        assert_delta_capture_matches_full(&mut rt);
+
+        // Hiding the whole containing block must also drop inline fragment
+        // bounds of its reused/dropped descendants.
+        let epoch1 = rt.view.layout.as_ref().unwrap().epoch();
+        rt.doc.set_attribute(box2, "style", "display:none");
+        rt.flush_for_observers();
+        let tree = rt.view.layout.as_ref().unwrap();
+        assert_eq!(tree.capture_delta_base(), Some(epoch1));
+        assert!(!tree.node_bounds.contains_key(&box2), "hidden block must leave node_bounds");
+        assert!(!rt.node_bounds.contains_key(&box2), "hidden block bounds must be dropped");
+        assert!(
+            !rt.node_bounds.contains_key(&inner),
+            "inline fragment inside a hidden block must be dropped from delta bounds"
+        );
+        assert!(!rt.view.boxes.contains_key(&inner), "hidden nested inline box metrics must be dropped");
+        assert_delta_capture_matches_full(&mut rt);
+    }
+
+    #[test]
+    fn chained_container_updates_keep_one_delta_capture_base() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style>
+                    body { margin: 0; }
+                    #c { container-type: inline-size; width: 200px; height: 80px; background: rgb(240, 240, 240); }
+                    #child { width: 50px; height: 20px; background: rgb(10, 20, 30); }
+                    @container (min-width: 300px) { #child { width: 150px; height: 30px; } }
+                    #tail { height: 10px; }
+                </style><div id="c"><div id="child">x</div></div><div id="tail"></div>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_for_observers();
+        let c = rt.doc.get_element_by_id("c").unwrap();
+        let child = rt.doc.get_element_by_id("child").unwrap();
+        let tail = rt.doc.get_element_by_id("tail").unwrap();
+        assert_eq!(rt.node_bounds[&child].2, 50.0);
+        let epoch0 = rt.view.layout.as_ref().unwrap().epoch();
+
+        rt.doc.set_attribute(
+            c,
+            "style",
+            "container-type:inline-size;width:400px;height:80px;background:rgb(240,240,240)",
+        );
+        rt.flush_for_observers();
+        let tree = rt.view.layout.as_ref().unwrap();
+        assert!(tree.epoch() > epoch0, "container geometry pass must advance epoch");
+        assert_eq!(
+            tree.capture_delta_base(),
+            Some(epoch0),
+            "multi-round container update must keep the originally captured base epoch"
+        );
+        assert_eq!(rt.node_bounds[&child].2, 150.0);
+        assert_eq!(rt.node_bounds[&child].3, 30.0);
+        let updated = tree.capture_updated();
+        assert!(updated.contains(&child), "changed container child must be refreshed");
+        assert!(
+            !updated.contains(&tail),
+            "unchanged following sibling must stay out of the delta"
+        );
+        assert_delta_capture_matches_full(&mut rt);
     }
 
     #[test]
