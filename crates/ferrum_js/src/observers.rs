@@ -553,6 +553,7 @@ fn broadcast(
     intersection: bool,
     pass: &mut ResizePass,
     deadline: Option<f64>,
+    already_ran: bool,
 ) -> (bool, bool) {
     let mut main_nodes = Vec::new();
     let mut child_nodes: HashMap<u16, Vec<NodeId>> = HashMap::new();
@@ -702,7 +703,7 @@ fn broadcast(
             break;
         }
         if rt.agent_checkpoint_pending()
-            || (ran
+            || ((ran || already_ran)
                 && (crate::interrupt::yield_requested()
                     || deadline.is_some_and(|d| rt.now_ms() >= d)))
         {
@@ -763,7 +764,9 @@ pub(crate) fn deliver_after_frame(rt: &mut JsRuntime) -> bool {
     if rt.view.observers.delivery.is_empty() {
         return false;
     }
-    let end = rt.now_ms() + 2.;
+    // Share the frame budget with the rest of the turn; a spent budget
+    // still allows at most one starved delivery, then stops.
+    let end = rt.now_ms() + rt.frame_budget_ms().clamp(0.0, 2.0);
     let mut ran = false;
     while !rt.agent_checkpoint_pending()
         && !crate::interrupt::requested()
@@ -793,13 +796,16 @@ pub(crate) fn deliver_after_frame(rt: &mut JsRuntime) -> bool {
 /// Run after animation callbacks, before presentation. A mutation in a
 /// callback invalidates the snapshot used to compute intersection entries.
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
-    let budget = rt.view.observers.post_frame.then_some(4.0);
-    tick_with_budget(rt, budget)
+    // Every observer flush gets a bounded slice between callbacks, capped by
+    // the remaining frame budget. Post-frame intersections use the same
+    // slice; scroll frames pass their tighter budget explicitly.
+    tick_with_budget(rt, Some(4.0))
 }
 
-/// Budgeted variant used during active scroll gestures (`budget_ms = Some(4.0)`):
-/// delivers ready ResizeObserver / IntersectionObserver callbacks within the frame
-/// budget and cleanly defers remaining pending observer queues to the next frame.
+/// Budgeted observer flush used by normal frames (`Some(4.0)`) and active
+/// scroll gestures (`Some(0.5..=2.0)`): delivers ready ResizeObserver /
+/// IntersectionObserver callbacks within the slice and the remaining frame
+/// budget, and cleanly defers the rest of the queue to the next frame.
 pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bool {
     if rt.view.observers.active.is_empty()
         || crate::interrupt::requested()
@@ -828,7 +834,13 @@ pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bo
     }
     let start = std::time::Instant::now();
     let normal_frame = budget_ms.is_none_or(|b| b >= 4.0);
-    let deadline = budget_ms.map(|b| rt.now_ms() + b);
+    let now = rt.now_ms();
+    let frame_deadline = now + rt.frame_budget_ms();
+    let deadline = match budget_ms {
+        Some(b) => Some((now + b).min(frame_deadline)),
+        None if frame_deadline.is_finite() => Some(frame_deadline),
+        None => None,
+    };
     let mut ran = false;
     // Resize feedback may require another geometry snapshot. On the desktop
     // carry the depth threshold across slices only while the generation is
@@ -867,7 +879,7 @@ pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bo
             ..Default::default()
         };
         if check_resize {
-            let (r_ran, r_def) = broadcast(rt, false, &mut pass, deadline);
+            let (r_ran, r_def) = broadcast(rt, false, &mut pass, deadline, ran);
             ran |= r_ran;
             if r_def {
                 rt.view.observers.dirty = true;
@@ -877,7 +889,7 @@ pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bo
             if let Some(depth) = pass.shallowest {
                 after = depth;
                 if !rt.pending_layout() && !rt.view.observers.dirty {
-                    let (i_ran, i_def) = broadcast(rt, true, &mut pass, deadline);
+                    let (i_ran, i_def) = broadcast(rt, true, &mut pass, deadline, ran);
                     if i_def {
                         rt.view.observers.scroll_dirty = true;
                     }
@@ -889,7 +901,7 @@ pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bo
                 // the next paint redo the same cascade/layout. The 80 ms wall
                 // guard and the two-reflow threshold still bound the loop.
                 let must_flush_callback =
-                    normal_frame && rt.pending_layout() && reflows == 0;
+                    normal_frame && ran && rt.pending_layout() && reflows == 0;
                 let exceeded = (!must_flush_callback
                     && deadline.is_some_and(|d| rt.now_ms() >= d))
                     || (rt.view.observers.post_frame && reflows >= 2)
@@ -923,7 +935,7 @@ pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bo
                 }
             }
         }
-        let (i_ran, i_def) = broadcast(rt, true, &mut pass, deadline);
+        let (i_ran, i_def) = broadcast(rt, true, &mut pass, deadline, ran);
         if i_def {
             rt.view.observers.scroll_dirty = true;
         }
@@ -1162,5 +1174,130 @@ mod tests {
         assert!(rt.view.observers.dirty);
         assert!(tick(&mut rt));
         assert_eq!(eval_str(&mut rt, "window.__ro.join(',')"), "60,140");
+    }
+
+    fn install_advance_clock(rt: &mut JsRuntime) {
+        rt.set_global_fn("advanceClockMs", |rt, _, args| {
+            let ms = match args.first() {
+                Some(JsVal::Number(n)) => n.clamp(0.0, 1000.0),
+                _ => 1.0,
+            };
+            rt.start_instant -= std::time::Duration::from_secs_f64(ms / 1000.0);
+            Ok(JsVal::Undefined)
+        });
+    }
+
+    #[test]
+    fn observer_flush_budget_splits_callbacks_without_losing_entries() {
+        let mut html = String::from("<!doctype html><body style=\"margin:0\">");
+        for i in 0..10 {
+            html.push_str(&format!(
+                "<div id='ob{i}' style='width:{}px;height:10px'></div>",
+                20 + i
+            ));
+        }
+        html.push_str("</body>");
+        let mut rt = JsRuntime::new(
+            ferrum_html::parse_html(&html),
+            ferrum_net::Url::parse("https://example.test/").unwrap(),
+            ferrum_net::HttpClient::new(),
+        );
+        rt.viewport_size = (400.0, 300.0);
+        install_advance_clock(&mut rt);
+        publish_layout(&mut rt);
+        rt.eval_script(
+            r#"
+            window.__run = [];
+            for (let i = 0; i < 10; i++) {
+                new ResizeObserver(() => {
+                    window.__run.push(i);
+                    advanceClockMs(1);
+                }).observe(document.getElementById('ob' + i));
+            }
+            "#,
+        )
+        .unwrap();
+        let run_len = |rt: &mut JsRuntime| -> usize {
+            let v = rt.eval_script("window.__run.length").unwrap();
+            rt.val_to_string(&v).parse().unwrap()
+        };
+        // Even without post-frame mode the observer flush gets a bounded
+        // slice between callbacks rather than draining the whole queue.
+        tick(&mut rt);
+        let first = run_len(&mut rt);
+        assert!(
+            first > 0 && first < 10,
+            "one observer tick must share the budget between callbacks, ran {first}/10"
+        );
+        for _ in 0..4 {
+            if run_len(&mut rt) == 10 {
+                break;
+            }
+            tick(&mut rt);
+        }
+        assert_eq!(run_len(&mut rt), 10);
+        // Round-robin slices may reorder the batch across frames, but every
+        // observer callback must run exactly once.
+        let order = rt
+            .eval_script("window.__run.slice().sort((a, b) => a - b).join(',')")
+            .unwrap();
+        assert_eq!(rt.val_to_string(&order), "0,1,2,3,4,5,6,7,8,9");
+    }
+
+    #[test]
+    fn observer_queue_does_not_drain_after_a_spent_frame_budget() {
+        let mut rt = JsRuntime::new(
+            ferrum_html::parse_html(
+                r#"<!doctype html><body style="margin:0">
+                <div id="a" style="width:40px;height:10px"></div>
+                <div id="b" style="width:50px;height:10px"></div>
+                </body>"#,
+            ),
+            ferrum_net::Url::parse("https://example.test/").unwrap(),
+            ferrum_net::HttpClient::new(),
+        );
+        rt.viewport_size = (400.0, 300.0);
+        install_advance_clock(&mut rt);
+        publish_layout(&mut rt);
+        rt.eval_script(
+            r#"
+            window.__seen = [];
+            new ResizeObserver(es => {
+                for (const e of es) window.__seen.push(e.target.id);
+            }).observe(document.getElementById('a'));
+            new ResizeObserver(es => {
+                for (const e of es) window.__seen.push(e.target.id);
+            }).observe(document.getElementById('b'));
+            setTimeout(() => advanceClockMs(20), 0);
+            "#,
+        )
+        .unwrap();
+        let seen = |rt: &mut JsRuntime| -> String {
+            let v = rt.eval_script("window.__seen.join(',')").unwrap();
+            rt.val_to_string(&v)
+        };
+        rt.tick_timers_and_raf();
+        let first = seen(&mut rt);
+        let count = first.split(',').filter(|s| !s.is_empty()).count();
+        assert!(
+            count <= 1,
+            "observer queue must not drain after the frame budget is spent, ran [{first}]"
+        );
+        assert!(
+            rt.view.observers.dirty,
+            "deferred observers must stay dirty for the next frame"
+        );
+        for _ in 0..6 {
+            let now = seen(&mut rt);
+            if now == "a,b" || now == "b,a" {
+                break;
+            }
+            rt.tick_timers_and_raf();
+        }
+        let all = seen(&mut rt);
+        assert!(
+            all == "a,b" || all == "b,a",
+            "deferred observer callbacks must both run later, got [{all}]"
+        );
     }
 }
