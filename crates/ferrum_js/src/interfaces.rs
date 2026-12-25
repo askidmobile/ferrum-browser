@@ -441,6 +441,7 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
     interface(rt, "ProcessingInstruction", character);
     interface(rt, "Comment", character);
     interface(rt, "DocumentType", node);
+    interface(rt, "Selection", rt.object_proto);
     let window = interface(rt, "Window", target);
     rt.heap[rt.global_obj.0].proto = Some(window);
     descriptors(rt);

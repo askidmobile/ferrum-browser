@@ -201,6 +201,8 @@ pub(crate) struct ReuseCtx {
     /// slot. Reuse is refused once the float environment changes, because
     /// line boxes and BFC narrowing keep the old float geometry otherwise.
     pub floats_clear: bool,
+    /// Legacy `-webkit-center` block-table centering state.
+    pub centered: bool,
 }
 
 #[derive(Debug, Clone, Default)]

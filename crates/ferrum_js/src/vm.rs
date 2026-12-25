@@ -54,8 +54,8 @@ mod modules;
 pub use modules::javascript_mime;
 pub mod perf;
 pub use perf::{
-    JsTickTelemetry, LONG_TASK_RING_CAP, LONG_TASK_THRESHOLD_US, LongTaskRecord, PerfStage,
-    SLOW_FRAME_THRESHOLD_US, TimerTraceRecord,
+    HeapMemoryStats, JsTickTelemetry, LONG_TASK_RING_CAP, LONG_TASK_THRESHOLD_US, LongTaskRecord,
+    PerfStage, SLOW_FRAME_THRESHOLD_US, TimerTraceRecord,
 };
 pub(crate) use perf::ScheduledTiming;
 
@@ -145,6 +145,7 @@ enum Job {
     Thenable { promise: ObjId, then: ObjId, receiver: ObjId },
     Callback(ObjId),
     Mutations,
+    SelectionChange,
 }
 
 
@@ -236,6 +237,11 @@ pub struct GcStats {
     pub last_dropped_chunks: usize,
     pub last_deferred_chunks: usize,
     pub last_deferred_buffers: usize,
+    /// Exact heap accounting snapshot after the last collection: live
+    /// objects/envs, page/slot counts, property/string/array/env bytes and
+    /// the deferred-release queue. Peak fields are high-water marks for the
+    /// runtime (since creation), not just the last cycle.
+    pub last_memory: perf::HeapMemoryStats,
 }
 
 pub struct JsRuntime {
@@ -331,6 +337,9 @@ pub struct JsRuntime {
     pub node_iterators: Vec<crate::dom_traversal_range::NodeIteratorState>,
     pub tree_walkers: Vec<crate::dom_traversal_range::TreeWalkerState>,
     pub ranges: Vec<crate::dom_traversal_range::RangeState>,
+    pub(crate) selections: Vec<crate::selection::SelectionState>,
+    pub(crate) pending_selectionchange: Vec<NodeId>,
+    pub(crate) selectionchange_queued: bool,
     pub(crate) canvas_contexts: FxHashMap<NodeId, (ObjId, &'static str)>,
     pub(crate) canvas_updates: crate::web_apis::bitmap::CanvasUpdates,
     pub canvas2d_map: HashMap<NodeId, Canvas2dContext>,
@@ -484,6 +493,10 @@ pub struct JsRuntime {
     gc_last_time: Option<Instant>,
     gc_last_live: usize,
     gc_stats: GcStats,
+    /// Small property buffers retained inside recycled free slots by the
+    /// last sweep (bounded by RETAINED_FREE_SLOTS); included in the
+    /// accounting `other_bytes` until the next sweep recomputes it.
+    retained_free_prop_bytes: u64,
     rng_state: u64,
     ident_cache: IdentCache,
     /// Annex B.3.3 eligibility per block-level FunctionDeclaration AST.
@@ -834,6 +847,9 @@ impl JsRuntime {
             node_iterators: Vec::new(),
             tree_walkers: Vec::new(),
             ranges: Vec::new(),
+            selections: Vec::new(),
+            pending_selectionchange: Vec::new(),
+            selectionchange_queued: false,
             canvas_contexts: fx_hash_map(),
             canvas_updates: Default::default(),
             canvas2d_map: HashMap::new(),
@@ -955,6 +971,7 @@ impl JsRuntime {
             gc_last_time: None,
             gc_last_live: 0,
             gc_stats: GcStats::default(),
+            retained_free_prop_bytes: 0,
             ident_cache: IdentCache::new(),
             annex_b_functions: HashMap::new(),
             dom_version: 0,
@@ -1837,9 +1854,118 @@ impl JsRuntime {
         )
     }
 
-    /// Snapshot of GC telemetry (pause, live set, swept slots, deferred pages).
+    /// Snapshot of GC telemetry (pause, live set, swept slots, deferred pages,
+    /// and the exact heap-accounting snapshot recorded after the last cycle).
     pub fn gc_stats(&self) -> GcStats {
         self.gc_stats
+    }
+
+    /// Exact current heap accounting (objects, pages/slots, out-of-line
+    /// properties/strings/arrays/envs, deferred queue, owned workers).
+    /// Walks only occupied slots; callers that need it periodically (the
+    /// Performance panel, telemetry probes) should cache between polls.
+    pub fn heap_memory_stats(&self) -> perf::HeapMemoryStats {
+        let arena = self.heap.stats();
+        let mut acc = perf::HeapAccountAcc::default();
+        let mut live_objects = 0usize;
+        self.heap.for_each_live(|_, obj| {
+            live_objects += 1;
+            perf::account_object(obj, &mut acc);
+        });
+        let mut live_envs = 0usize;
+        for env in &self.envs {
+            if env.live {
+                live_envs += 1;
+                perf::account_env(env, &mut acc);
+            }
+        }
+        self.finish_heap_memory_stats(
+            arena,
+            live_objects,
+            live_envs,
+            acc,
+            self.retained_free_prop_bytes,
+        )
+    }
+
+    pub(crate) fn finish_heap_memory_stats(
+        &self,
+        arena: HeapArenaStats,
+        live_objects: usize,
+        live_envs: usize,
+        mut acc: perf::HeapAccountAcc,
+        retained_free_prop_bytes: u64,
+    ) -> perf::HeapMemoryStats {
+        // Buffers retained by swept-free environments live in the env slot
+        // pool, not in reachable bindings.
+        for env in &self.envs {
+            if !env.live {
+                acc.env_bytes = acc
+                    .env_bytes
+                    .saturating_add(env.bindings.accounted_bytes() as u64);
+            }
+        }
+        acc.env_bytes = acc.env_bytes.saturating_add(
+            (self.envs.capacity() * std::mem::size_of::<LexEnv>()
+                + self.retained_scopes.capacity() * std::mem::size_of::<bool>()
+                + self.free_envs.capacity() * std::mem::size_of::<usize>()) as u64,
+        );
+        acc.other_bytes = acc.other_bytes.saturating_add(retained_free_prop_bytes);
+        for &id in self.buffer_objects.values() {
+            if let Some(obj) = self.heap.get(id.0)
+                && obj.alive
+                && let ObjectKind::ArrayBuffer(buf) = &obj.kind
+            {
+                acc.other_bytes = acc.other_bytes.saturating_add(buf.len() as u64);
+            }
+        }
+        for c in self.canvas2d_map.values() {
+            acc.other_bytes = acc
+                .other_bytes
+                .saturating_add((c.surface.data.len() as u64) * 2);
+        }
+        for c in self.webgl_map.values() {
+            acc.other_bytes = acc
+                .other_bytes
+                .saturating_add((c.color_buffer.len() as u64) * 3);
+        }
+        acc.other_bytes = acc
+            .other_bytes
+            .saturating_add(self.v2.heap.accounted_bytes() as u64);
+        let deferred_buffers = self.gc_reclaim.pending_buffers();
+        let deferred_pages = self.gc_reclaim.pending_chunks();
+        let deferred_bytes = self.gc_reclaim.pending_bytes();
+        let (worker_objects, worker_bytes) = self.workers.heap_totals();
+        let total_bytes = arena
+            .page_bytes
+            .saturating_add(acc.prop_bytes)
+            .saturating_add(acc.string_bytes)
+            .saturating_add(acc.array_bytes)
+            .saturating_add(acc.env_bytes)
+            .saturating_add(acc.other_bytes)
+            .saturating_add(deferred_bytes)
+            .saturating_add(worker_bytes);
+        perf::HeapMemoryStats {
+            live_objects,
+            live_envs,
+            heap_pages: arena.pages,
+            heap_slots: arena.slots,
+            heap_span_slots: arena.span_slots,
+            peak_live_objects: arena.peak_live_slots,
+            peak_heap_pages: arena.peak_pages,
+            object_bytes: arena.page_bytes,
+            prop_bytes: acc.prop_bytes,
+            string_bytes: acc.string_bytes,
+            array_bytes: acc.array_bytes,
+            env_bytes: acc.env_bytes,
+            other_bytes: acc.other_bytes,
+            deferred_bytes,
+            deferred_buffers,
+            deferred_pages,
+            worker_objects,
+            worker_bytes,
+            total_bytes,
+        }
     }
 
     /// Marks the popup handle associated with `popup_id` as closed by the host
@@ -2267,6 +2393,14 @@ impl JsRuntime {
                     visit(range.end_container);
                 }
             }
+            ObjectKind::Selection(index) => {
+                if let Some(state) = self.selections.get(*index)
+                    && let Some(range) = state.range_idx.and_then(|i| self.ranges.get(i))
+                {
+                    visit(range.start_container);
+                    visit(range.end_container);
+                }
+            }
             ObjectKind::TreeWalker(index) => {
                 if let Some(walker) = self.tree_walkers.get(*index) {
                     visit(walker.root);
@@ -2307,6 +2441,12 @@ impl JsRuntime {
 
     fn collect_garbage_mode(&mut self, automatic: bool) {
         if self.call_depth > 0 {
+            // Root-set audit (T-006): active call environments are not
+            // mark roots (call_scopes is untraced), the AST and quick
+            // interpreters keep intermediate JsVals in Rust locals/`frame`
+            // and native builtins hold unrooted ObjIds/borrows. A collection
+            // here would sweep live values, so it stays forbidden until
+            // precise stack maps or an explicit shadow root stack exist.
             return;
         }
         self.with_perf_stage(
@@ -2321,6 +2461,7 @@ impl JsRuntime {
     fn collect_garbage_inner(&mut self, automatic: bool) {
         let gc_start = Instant::now();
         let sample = ferrum_media::trace_start().map(|_| (Instant::now(), self.gc_live_counts()));
+        let mut heap_acc = perf::HeapAccountAcc::default();
         if !automatic {
             // Explicit collection retains its synchronous release guarantee.
             self.gc_reclaim = reclaim::Queue::default();
@@ -2622,7 +2763,7 @@ impl JsRuntime {
                     }
                     continue;
                 },
-                Job::Mutations=>continue,
+                Job::Mutations|Job::SelectionChange=>continue,
             };
             if let Some(h) = mt.handler {
                 mark_obj(h, &mut obj_marked, &mut obj_work);
@@ -2759,6 +2900,10 @@ impl JsRuntime {
                     }
                 }
                 let obj = &self.heap[oid.0];
+                perf::account_object_header(obj, &mut heap_acc);
+                if !matches!(obj.kind, ObjectKind::Array(_)) {
+                    perf::account_kind_extra(&obj.kind, &mut heap_acc);
+                }
                 let obj_realm = obj.realm as usize;
                 if obj_realm < realm_marked.len() && !realm_marked[obj_realm] {
                     realm_marked[obj_realm] = true;
@@ -2800,7 +2945,9 @@ impl JsRuntime {
                 if let Some(p) = obj.proto {
                     mark_obj(p, &mut obj_marked, &mut obj_work);
                 }
-                obj.props.for_each_value(|slot| {
+                obj.props.for_each_entry(|key, slot| {
+                    heap_acc.add_string(key);
+                    perf::account_value(&slot.value, &mut heap_acc);
                     if let JsVal::Object(v) = slot.value {
                         mark_obj(v, &mut obj_marked, &mut obj_work);
                     }
@@ -2884,7 +3031,11 @@ impl JsRuntime {
                         for id in p.roots() { mark_obj(id, &mut obj_marked, &mut obj_work); }
                     }
                     ObjectKind::Array(items) => {
+                        heap_acc.array_bytes = heap_acc.array_bytes.saturating_add(
+                            (items.capacity() * std::mem::size_of::<JsVal>()) as u64,
+                        );
                         for item in items {
+                            perf::account_value(item, &mut heap_acc);
                             if let JsVal::Object(v) = *item {
                                 mark_obj(v, &mut obj_marked, &mut obj_work);
                             }
@@ -2997,13 +3148,18 @@ impl JsRuntime {
 
             while let Some(eid) = env_work.pop() {
                 let env = &self.envs[eid.0];
+                heap_acc.env_bytes = heap_acc
+                    .env_bytes
+                    .saturating_add(env.bindings.accounted_bytes() as u64);
                 if let Some(p) = env.parent {
                     mark_env(p, &mut env_marked, &mut env_work);
                 }
                 if let Some(id)=env.resources {
                     mark_obj(id,&mut obj_marked,&mut obj_work);
                 }
-                env.bindings.for_each_value(|entry| {
+                env.bindings.for_each_entry(|key, entry| {
+                    heap_acc.add_string(key);
+                    perf::account_value(&entry.val, &mut heap_acc);
                     if let JsVal::Object(v) = entry.val {
                         mark_obj(v, &mut obj_marked, &mut obj_work);
                     }
@@ -3038,6 +3194,7 @@ impl JsRuntime {
         self.custom.sweep_realms(&realm_marked);
         self.modules.sweep_realms(&realm_marked);
         self.realms.sweep(&realm_marked, &mut self.doc, &mut self.open_doc_buffers);
+        crate::selection::sweep(self, &obj_marked);
         self.events.sweep(&obj_marked);
         self.trusted.sweep(&obj_marked);
         self.classes.sweep(&obj_marked);
@@ -3091,6 +3248,7 @@ impl JsRuntime {
         let mut live_objs = 0usize;
         let mut swept_slots = 0usize;
         let mut recycled_slots = 0usize;
+        let mut retained_free_prop_bytes = 0u64;
         for cid in 0..chunk_count {
             if chunk_live[cid] == 0 {
                 if let Some(chunk) = self.heap.take_dead_chunk(cid) {
@@ -3130,6 +3288,10 @@ impl JsRuntime {
                             chunk.slots[off].recycle(keep_buf);
                         } else {
                             chunk.slots[off].props.reset_for_pool(keep_buf, 8);
+                        }
+                        if keep_buf {
+                            retained_free_prop_bytes = retained_free_prop_bytes
+                                .saturating_add(chunk.slots[off].props.accounted_bytes() as u64);
                         }
                     }
                 }
@@ -3186,6 +3348,14 @@ impl JsRuntime {
         Self::shrink_scratch(&mut env_work, new_env_len / 4, 4096);
 
         let pause_us = gc_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        self.retained_free_prop_bytes = retained_free_prop_bytes;
+        let last_memory = self.finish_heap_memory_stats(
+            self.heap.stats(),
+            live_objs,
+            live_envs,
+            heap_acc,
+            retained_free_prop_bytes,
+        );
         self.gc_stats = GcStats {
             collections: self.gc_stats.collections + 1,
             last_pause_us: pause_us,
@@ -3196,6 +3366,7 @@ impl JsRuntime {
             last_dropped_chunks: if defer_chunks { 0 } else { dead_chunks },
             last_deferred_chunks: if defer_chunks { dead_chunks } else { 0 },
             last_deferred_buffers: self.gc_reclaim.pending_buffers(),
+            last_memory,
         };
         self.allocs_since_gc = 0;
         self.gc_last_live = live_objs + live_envs;
@@ -3207,13 +3378,19 @@ impl JsRuntime {
         self.gc_env_work = env_work;
         if let Some((start, (objects, envs))) = sample {
             ferrum_media::trace(format_args!(
-                "event=js_gc js_ms={:.3} duration_us={} before_objects={objects} before_envs={envs} after_objects={live_objs} after_envs={live_envs} heap_capacity={} swept_slots={} dropped_chunks={} deferred_chunks={}",
+                "event=js_gc js_ms={:.3} duration_us={} before_objects={objects} before_envs={envs} after_objects={live_objs} after_envs={live_envs} heap_capacity={} swept_slots={} dropped_chunks={} deferred_chunks={} heap_pages={} heap_bytes={} prop_bytes={} string_bytes={} array_bytes={} deferred_bytes={}",
                 self.now_ms(),
                 start.elapsed().as_micros(),
                 self.heap.capacity(),
                 self.gc_stats.last_swept_slots,
                 self.gc_stats.last_dropped_chunks,
-                self.gc_stats.last_deferred_chunks
+                self.gc_stats.last_deferred_chunks,
+                last_memory.heap_pages,
+                last_memory.total_bytes,
+                last_memory.prop_bytes,
+                last_memory.string_bytes,
+                last_memory.array_bytes,
+                last_memory.deferred_bytes
             ));
         }
     }
@@ -3241,6 +3418,11 @@ impl JsRuntime {
         for state in &self.ranges {
             live.insert(state.start_container);
             live.insert(state.end_container);
+        }
+        for state in &self.selections {
+            if let Some(doc_root) = state.doc_root {
+                live.insert(doc_root);
+            }
         }
         self.doc.mutations.trace_nodes(|node| {
             live.insert(node);
@@ -3397,6 +3579,8 @@ impl JsRuntime {
         // pages (e.g. YouTube playback) while keeping the threshold small for
         // lightweight documents, and avoid back-to-back GC pause storms.
         if self.call_depth != 0 {
+            // See collect_garbage_mode: no provably safe collection point
+            // with active JS frames exists (root-set audit, T-006).
             return;
         }
         // Defer routine stop-the-world GC pauses during an active scroll frame
@@ -4744,6 +4928,17 @@ impl JsRuntime {
         if self.doc.mutations.schedule() { self.microtasks.push_back(Job::Mutations); }
     }
 
+    pub(crate) fn queue_selectionchange(&mut self, doc_root: NodeId) {
+        if !self.pending_selectionchange.contains(&doc_root) {
+            self.pending_selectionchange.push(doc_root);
+        }
+        if !self.selectionchange_queued {
+            self.selectionchange_queued = true;
+            self.microtasks.push_back(Job::SelectionChange);
+            self.mark_pending_microtasks();
+        }
+    }
+
     fn enqueue_microtask(&mut self, task: Microtask) {
         self.flush_mutations();
         self.microtasks.push_back(Job::Promise(task));
@@ -5006,6 +5201,12 @@ impl JsRuntime {
                     *ran_any = true;
                     self.granted_catch_grace = false;
                     crate::mutations::notify(self);
+                }
+                Some(Job::SelectionChange) => {
+                    *jobs_left -= 1;
+                    *ran_any = true;
+                    self.granted_catch_grace = false;
+                    crate::selection::dispatch_pending(self);
                 }
                 None => {
                     // A slotchange listener can enqueue promises or cause
