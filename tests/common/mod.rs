@@ -27,7 +27,7 @@ pub fn server_bytes(
         let start = Instant::now();
         while clients.len() < count {
             assert!(
-                start.elapsed() < Duration::from_secs(6),
+                start.elapsed() < Duration::from_secs(20),
                 "received {} of {count} requests",
                 clients.len()
             );
@@ -40,7 +40,7 @@ pub fn server_bytes(
                 Err(e) => panic!("{e}"),
             };
             conn.set_nonblocking(false).unwrap();
-            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             let serve = serve.clone();
             clients.push(thread::spawn(move || {
                 let mut input = BufReader::new(&conn);

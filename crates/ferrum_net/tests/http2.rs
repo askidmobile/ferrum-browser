@@ -78,12 +78,15 @@ fn handshake(listener: &TcpListener) -> TcpStream {
     write_frame(&mut c, 4, 0, 0, &[]);
     c
 }
-fn finish_server_socket(mut c: TcpStream) {
+fn finish_server_socket(c: TcpStream) {
+    finish_server_socket_for(c, Duration::from_millis(50));
+}
+fn finish_server_socket_for(mut c: TcpStream, timeout: Duration) {
     // Graceful half-close so unread client SETTINGS ACK frames do not cause
     // Windows TCP to emit RST and wipe in-flight server responses.
     let _ = c.shutdown(std::net::Shutdown::Write);
-    let _ = c.set_read_timeout(Some(Duration::from_millis(50)));
-    let mut drain = [0u8; 256];
+    let _ = c.set_read_timeout(Some(timeout));
+    let mut drain = [0u8; 4096];
     while let Ok(n) = c.read(&mut drain) {
         if n == 0 {
             break;
@@ -144,6 +147,7 @@ fn abandoned_stream_after_headers_sends_cancel_without_interrupting_another_requ
         }
         write_frame(&mut socket, 1, 4, second, &[0x88]);
         write_frame(&mut socket, 0, 1, second, b"ok");
+        finish_server_socket(socket);
     });
     let client = client();
     let origin = Url::parse(&base).unwrap();
@@ -191,6 +195,7 @@ fn sequential_requests_reuse_the_idle_session() {
             assert_eq!(id, i * 2 + 1);
             write_frame(&mut socket, 1, 5, id, &[0x88]);
         }
+        finish_server_socket(socket);
     });
     let http = client();
     let start = std::time::Instant::now();
@@ -285,6 +290,7 @@ fn fragmented_download_keeps_exact_bytes_when_the_consumer_falls_behind() {
         }
         write_frame(&mut socket, 0, 1, id, b"");
         released.send(()).unwrap();
+        finish_server_socket(socket);
     });
     let gate = Mutex::new(gate);
     let collected = Arc::new(Mutex::new(Vec::new()));
@@ -332,6 +338,9 @@ fn no_http2_session_is_shared_across_top_level_sites() {
             assert_eq!(id, 1);
             write_frame(&mut socket, 1, 5, id, &[0x88]);
             sessions.push(socket);
+        }
+        for socket in sessions {
+            finish_server_socket(socket);
         }
     });
     let http = client();
@@ -432,6 +441,7 @@ fn interleaved_streams_share_connection_but_not_bytes_or_resets() {
         }
         write_frame(&mut c, 0, 0, a, b"B");
         write_frame(&mut c, 1, 5, a, &[0, 1, b't', 1, b'1']);
+        finish_server_socket(c);
     });
     let client = client();
     let go = |name: &str| {
@@ -505,7 +515,7 @@ fn request_and_response_cross_initial_flow_control_window() {
                 stream_window |= s == id;
             }
         }
-        thread::sleep(Duration::from_millis(30));
+        finish_server_socket(c);
     });
     let response = client()
         .send(HttpRequest::post(
@@ -634,6 +644,7 @@ fn streaming_headers_allow_another_request_on_the_same_connection_before_data() 
         write_frame(&mut c, 0, 0, first, b"abc");
         gate.recv_timeout(Duration::from_secs(3)).unwrap();
         write_frame(&mut c, 0, 1, first, b"def");
+        finish_server_socket(c);
     });
     let c = client();
     let other = c.clone();
@@ -1092,7 +1103,13 @@ fn large_upload_receives_early_413_with_large_peer_windows() {
                 // Intentionally hold the socket open without draining the remaining
                 // 16 MiB upload body to reproduce early-response upload stall!
                 thread::sleep(Duration::from_millis(500));
-                break;
+                // Then half-close and drain gracefully: dropping a socket with
+                // unread upload bytes makes Windows emit RST, which can wipe the
+                // in-flight 413 before the client finishes reading it under load.
+                // Keep reading through the client's cancellation instead of
+                // relying on a short idle timeout while it may be descheduled.
+                finish_server_socket_for(s, Duration::from_secs(2));
+                return;
             }
         }
     });

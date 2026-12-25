@@ -18,6 +18,7 @@ mod character_data;
 mod children;
 mod components;
 mod selection;
+pub mod content_editable;
 pub mod collections;
 mod date;
 pub(crate) mod errors;

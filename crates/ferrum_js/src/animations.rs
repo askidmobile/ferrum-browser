@@ -178,7 +178,11 @@ impl JsRuntime {
             return None;
         }
         let origin = std::time::Instant::now();
-        let now = self.now_ms();
+        let now = self
+            .animations
+            .sample_time_ms
+            .get()
+            .unwrap_or_else(|| self.now_ms());
         let mut base = HashMap::new();
         let mut tracks = Vec::new();
         let mut excluded = HashSet::new();
@@ -234,6 +238,10 @@ impl JsRuntime {
 pub(crate) struct State {
     css: css::Tracks,
     dirty: bool,
+    /// `now_ms()` timestamp used to sample the styles of the latest frame.
+    /// The compositor captures its tracks at this instant so its local replay
+    /// matches the committed pixels instead of sampling ahead of them.
+    sample_time_ms: std::cell::Cell<Option<f64>>,
     underlying: HashMap<NodeId, ComputedStyle>,
     compositable: bool,
     timeline: Option<ObjId>,
@@ -2474,6 +2482,7 @@ impl JsRuntime {
         let mut style = base.clone();
         let mut matched = false;
         let time = self.now_ms();
+        self.animations.sample_time_ms.set(Some(time));
         for &id in &self.animations.active {
             let Some(anim) = animation(self, id) else {
                 continue;
@@ -2537,6 +2546,7 @@ impl JsRuntime {
 
     fn apply_effects_for_node(&self, target: NodeId, styles: &mut HashMap<NodeId, ComputedStyle>) {
         let time = self.now_ms();
+        self.animations.sample_time_ms.set(Some(time));
         for &id in &self.animations.active {
             let Some(anim) = animation(self, id) else {
                 continue;
@@ -2587,6 +2597,7 @@ impl JsRuntime {
     ) -> bool {
         let mut layers = true;
         let time = self.now_ms();
+        self.animations.sample_time_ms.set(Some(time));
         for &id in &self.animations.active {
             if !include_culled && self.animations.culled.contains(&id) {
                 continue;

@@ -3,9 +3,9 @@
 //! Google legacy fixtures (`tools/perf_fixtures/google/legacy_{light,dark}.html`)
 //! are checked against Chrome 159.0.8154.113 measured at viewport 1308x748,
 //! DPR 1 (`Emulation.setDeviceMetricsOverride`, local fixture server). Geometry
-//! tolerance is ±1 px; computed-style values must match exactly after
-//! normalizing Blink's legacy `text-align` aliases (`-webkit-center` →
-//! `center`, `-webkit-left`/`start` → `left`).
+//! tolerance is ±1 px; computed-style values match exactly, including Blink's
+//! legacy `-webkit-center`/`-webkit-left` `text-align` aliases produced by
+//! presentational attributes and `<center>`.
 //!
 //! SmartCaptcha `TaskImage` (`tools/visual_fixtures/smartcaptcha_task_image.html`)
 //! exercises the full image → canvas → `source-in` → computed CSS-variable
@@ -129,9 +129,14 @@ const GOOGLE_PROBE_JS: &str = r#"
     m('tia','img[src*="tia"]'),
     m('ds','form .ds'),
     m('table','form table'),
+    m('tdcenter','form table td:nth-child(2)'),
+    m('tdright','form table td:nth-child(3)'),
     m('btnG','input[name=btnG]'),
     m('btnI','input[name=btnI]'),
-    m('lsbb','.lsbb')
+    m('lsbb','.lsbb'),
+    m('adv','form a[href*="advanced_search"]'),
+    m('body','body'),
+    m('center','center')
   ].join('\n');
 })()
 "#;
@@ -168,21 +173,8 @@ fn parse_google_metrics(raw: &str) -> std::collections::HashMap<String, ElementM
     out
 }
 
-fn normalize_text_align(value: &str) -> &str {
-    match value {
-        "-webkit-center" => "center",
-        "-webkit-left" | "start" => "left",
-        other => other,
-    }
-}
-
-fn style_field(metrics: &ElementMetrics, name: &str, index: usize) -> String {
-    let value = &metrics.styles[index];
-    if name == "text-align" {
-        normalize_text_align(value).to_string()
-    } else {
-        value.clone()
-    }
+fn style_field(metrics: &ElementMetrics, index: usize) -> String {
+    metrics.styles[index].clone()
 }
 
 const STYLE_NAMES: [&str; 24] = [
@@ -219,8 +211,7 @@ struct ExpectedElement {
     y: f32,
     w: Option<f32>,
     h: f32,
-    /// Expected computed values in `STYLE_NAMES` order; `*` skips a field
-    /// (used only for the documented table-margin residual below).
+    /// Expected computed values in `STYLE_NAMES` order. Every field is pinned.
     styles: [&'static str; 24],
 }
 
@@ -265,11 +256,8 @@ fn assert_element(
         expected.h,
     );
     for (index, expected_value) in expected.styles.iter().enumerate() {
-        if *expected_value == "*" {
-            continue;
-        }
         let field = STYLE_NAMES[index];
-        let actual = style_field(got, field, index);
+        let actual = style_field(got, index);
         assert_eq!(
             actual, *expected_value,
             "{fixture} {} computed {field}",
@@ -295,7 +283,7 @@ fn google_legacy_fixtures_match_chrome_geometry_and_styles() {
             h: 34.0,
             styles: [
                 "content-box", "5px", "38px", "0px", "6px", "2px", "2px", "2px", "2px",
-                "inset", "0px", "18px", "normal", "left", "inline-block", "static",
+                "inset", "0px", "18px", "normal", "start", "inline-block", "static",
                 "rgb(255, 255, 255)", "rgb(31, 31, 31)", "top", "0px", "0px", "0px", "0px",
                 "sans-serif",
             ],
@@ -308,7 +296,7 @@ fn google_legacy_fixtures_match_chrome_geometry_and_styles() {
             h: 23.0,
             styles: [
                 "content-box", "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
-                "none", "0px", "16px", "12.8px", "center", "block", "absolute",
+                "none", "0px", "16px", "12.8px", "-webkit-center", "block", "absolute",
                 "rgba(0, 0, 0, 0)", "rgb(31, 31, 31)", "baseline", "0px", "0px", "0px",
                 "0px", "sans-serif",
             ],
@@ -321,25 +309,47 @@ fn google_legacy_fixtures_match_chrome_geometry_and_styles() {
             h: 32.0,
             styles: [
                 "content-box", "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
-                "none", "0px", "16px", "12.8px", "center", "inline-block", "static",
+                "none", "0px", "16px", "12.8px", "-webkit-center", "inline-block", "static",
                 "rgba(0, 0, 0, 0)", "rgb(31, 31, 31)", "baseline", "4px", "0px", "4px",
                 "0px", "sans-serif",
             ],
         },
         ExpectedElement {
             name: "table",
-            rel_x: None,
+            rel_x: Some(-253.0),
             y: 234.0,
-            w: None,
+            w: Some(1012.0),
             h: 79.0,
-            // Width (Chrome 1012 px), table margin (Chrome 0px, Ferrum reports
-            // the used auto margin) and percentage-column sizing are tracked
-            // as a documented residual in the task report; height and computed
-            // styles are pinned here.
             styles: [
                 "border-box", "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
-                "none", "0px", "16px", "normal", "left", "table", "static",
-                "rgba(0, 0, 0, 0)", "rgb(31, 31, 31)", "baseline", "*", "*", "*", "*",
+                "none", "0px", "16px", "normal", "start", "table", "static",
+                "rgba(0, 0, 0, 0)", "rgb(31, 31, 31)", "baseline", "0px", "0px", "0px", "0px",
+                "sans-serif",
+            ],
+        },
+        ExpectedElement {
+            name: "tdcenter",
+            rel_x: Some(0.0),
+            y: 234.0,
+            w: Some(506.0),
+            h: 79.0,
+            styles: [
+                "content-box", "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
+                "none", "0px", "16px", "12.8px", "-webkit-center", "table-cell", "static",
+                "rgba(0, 0, 0, 0)", "rgb(31, 31, 31)", "top", "0px", "0px", "0px", "0px",
+                "sans-serif",
+            ],
+        },
+        ExpectedElement {
+            name: "tdright",
+            rel_x: Some(506.0),
+            y: 234.0,
+            w: Some(253.0),
+            h: 79.0,
+            styles: [
+                "content-box", "5px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
+                "none", "0px", "16px", "12.8px", "-webkit-left", "table-cell", "static",
+                "rgba(0, 0, 0, 0)", "rgb(31, 31, 31)", "top", "0px", "0px", "0px", "0px",
                 "sans-serif",
             ],
         },
@@ -377,8 +387,47 @@ fn google_legacy_fixtures_match_chrome_geometry_and_styles() {
             h: 32.0,
             styles: [
                 "content-box", "0px", "0px", "0px", "0px", "1px", "1px", "1px", "1px",
-                "solid", "0px", "16px", "12.8px", "center", "block", "static",
+                "solid", "0px", "16px", "12.8px", "-webkit-center", "block", "static",
                 "rgb(243, 245, 246)", "rgb(31, 31, 31)", "baseline", "0px", "0px", "0px",
+                "0px", "sans-serif",
+            ],
+        },
+        ExpectedElement {
+            name: "adv",
+            rel_x: Some(519.0),
+            y: 241.0,
+            w: Some(240.0),
+            h: 12.8,
+            styles: [
+                "content-box", "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
+                "none", "0px", "11px", "12.8px", "-webkit-left", "block", "static",
+                "rgba(0, 0, 0, 0)", "rgb(21, 88, 214)", "baseline", "2px", "0px", "2px",
+                "13px", "sans-serif",
+            ],
+        },
+        ExpectedElement {
+            name: "body",
+            rel_x: None,
+            y: 0.0,
+            w: None,
+            h: 444.47,
+            styles: [
+                "content-box", "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
+                "none", "0px", "16px", "normal", "start", "block", "static",
+                "rgb(255, 255, 255)", "rgb(31, 31, 31)", "baseline", "0px", "0px", "0px",
+                "0px", "sans-serif",
+            ],
+        },
+        ExpectedElement {
+            name: "center",
+            rel_x: None,
+            y: 60.0,
+            w: None,
+            h: 384.47,
+            styles: [
+                "content-box", "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
+                "none", "0px", "16px", "normal", "-webkit-center", "block", "static",
+                "rgba(0, 0, 0, 0)", "rgb(31, 31, 31)", "baseline", "0px", "0px", "0px",
                 "0px", "sans-serif",
             ],
         },
@@ -392,7 +441,7 @@ fn google_legacy_fixtures_match_chrome_geometry_and_styles() {
             h: 30.0,
             styles: [
                 "content-box", "5px", "38px", "0px", "6px", "0px", "0px", "0px", "0px",
-                "none", "8px", "18px", "normal", "left", "inline-block", "static",
+                "none", "8px", "18px", "normal", "start", "inline-block", "static",
                 "rgb(54, 56, 64)", "rgb(232, 232, 232)", "top", "0px", "0px", "0px", "0px",
                 "sans-serif",
             ],
@@ -405,7 +454,7 @@ fn google_legacy_fixtures_match_chrome_geometry_and_styles() {
             h: 23.0,
             styles: [
                 "content-box", "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
-                "none", "0px", "16px", "12.8px", "center", "block", "absolute",
+                "none", "0px", "16px", "12.8px", "-webkit-center", "block", "absolute",
                 "rgba(0, 0, 0, 0)", "rgb(232, 232, 232)", "baseline", "0px", "0px", "0px",
                 "0px", "sans-serif",
             ],
@@ -418,21 +467,47 @@ fn google_legacy_fixtures_match_chrome_geometry_and_styles() {
             h: 32.0,
             styles: [
                 "content-box", "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
-                "none", "0px", "16px", "12.8px", "center", "inline-block", "static",
+                "none", "0px", "16px", "12.8px", "-webkit-center", "inline-block", "static",
                 "rgba(0, 0, 0, 0)", "rgb(232, 232, 232)", "baseline", "4px", "0px", "4px",
                 "0px", "sans-serif",
             ],
         },
         ExpectedElement {
             name: "table",
-            rel_x: None,
+            rel_x: Some(-251.0),
             y: 234.0,
-            w: None,
+            w: Some(1004.0),
             h: 77.0,
             styles: [
                 "border-box", "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
-                "none", "0px", "16px", "normal", "left", "table", "static",
-                "rgba(0, 0, 0, 0)", "rgb(232, 232, 232)", "baseline", "*", "*", "*", "*",
+                "none", "0px", "16px", "normal", "start", "table", "static",
+                "rgba(0, 0, 0, 0)", "rgb(232, 232, 232)", "baseline", "0px", "0px", "0px", "0px",
+                "sans-serif",
+            ],
+        },
+        ExpectedElement {
+            name: "tdcenter",
+            rel_x: Some(0.0),
+            y: 234.0,
+            w: Some(502.0),
+            h: 77.0,
+            styles: [
+                "content-box", "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
+                "none", "0px", "16px", "12.8px", "-webkit-center", "table-cell", "static",
+                "rgba(0, 0, 0, 0)", "rgb(232, 232, 232)", "top", "0px", "0px", "0px", "0px",
+                "sans-serif",
+            ],
+        },
+        ExpectedElement {
+            name: "tdright",
+            rel_x: Some(502.0),
+            y: 234.0,
+            w: Some(251.0),
+            h: 77.0,
+            styles: [
+                "content-box", "5px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
+                "none", "0px", "16px", "12.8px", "-webkit-left", "table-cell", "static",
+                "rgba(0, 0, 0, 0)", "rgb(232, 232, 232)", "top", "0px", "0px", "0px", "0px",
                 "sans-serif",
             ],
         },
@@ -470,7 +545,46 @@ fn google_legacy_fixtures_match_chrome_geometry_and_styles() {
             h: 30.0,
             styles: [
                 "content-box", "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
-                "none", "0px", "16px", "12.8px", "center", "block", "static",
+                "none", "0px", "16px", "12.8px", "-webkit-center", "block", "static",
+                "rgba(0, 0, 0, 0)", "rgb(232, 232, 232)", "baseline", "0px", "0px", "0px",
+                "0px", "sans-serif",
+            ],
+        },
+        ExpectedElement {
+            name: "adv",
+            rel_x: Some(515.0),
+            y: 241.0,
+            w: Some(238.0),
+            h: 12.8,
+            styles: [
+                "content-box", "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
+                "none", "0px", "11px", "12.8px", "-webkit-left", "block", "static",
+                "rgba(0, 0, 0, 0)", "rgb(153, 195, 255)", "baseline", "2px", "0px", "2px",
+                "13px", "sans-serif",
+            ],
+        },
+        ExpectedElement {
+            name: "body",
+            rel_x: None,
+            y: 0.0,
+            w: None,
+            h: 442.47,
+            styles: [
+                "content-box", "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
+                "none", "0px", "16px", "normal", "start", "block", "static",
+                "rgb(34, 36, 42)", "rgb(232, 232, 232)", "baseline", "0px", "0px", "0px",
+                "0px", "sans-serif",
+            ],
+        },
+        ExpectedElement {
+            name: "center",
+            rel_x: None,
+            y: 60.0,
+            w: None,
+            h: 382.47,
+            styles: [
+                "content-box", "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
+                "none", "0px", "16px", "normal", "-webkit-center", "block", "static",
                 "rgba(0, 0, 0, 0)", "rgb(232, 232, 232)", "baseline", "0px", "0px", "0px",
                 "0px", "sans-serif",
             ],
@@ -496,8 +610,8 @@ fn google_legacy_fixtures_match_chrome_geometry_and_styles() {
         for element in expected {
             assert_element(file, &metrics, q, element);
         }
-        // The table is centered in the page in both browsers even though its
-        // auto width with percentage columns is still a documented residual.
+        // The table centers in the page from the legacy `-webkit-center`
+        // alignment (not from auto margins): computed margins stay 0px.
         let table = &metrics["table"];
         assert_close(
             &format!("{file} table horizontal center vs input[name=q]"),

@@ -30,6 +30,8 @@ pub struct PaintWebpageParams<'a> {
     pub zoom: f32,
     pub focused_node: Option<NodeId>,
     pub caret_visible: bool,
+    /// Page-space caret rectangle for a focused contenteditable editing host.
+    pub caret_rect: Option<Rect>,
     pub search_matches: &'a [SearchMatch],
     pub active_match_idx: Option<usize>,
     pub selection_rects: &'a [Rect],
@@ -662,6 +664,21 @@ fn paint_placed_clip(
             sr.height * z,
             [2.0; 4],
             [59, 130, 246, 95],
+        );
+    }
+
+    // 5b. Paint the focused contenteditable caret
+    if params.caret_visible
+        && let Some(caret) = params.caret_rect
+    {
+        let sx = vp.x + caret.x * z - params.scroll_x;
+        let sy = vp.y + caret.y * z - params.scroll_y;
+        painter.fill_rect(
+            sx,
+            sy,
+            (caret.width * z).max(1.5),
+            caret.height * z,
+            [30, 30, 30, 255],
         );
     }
 
