@@ -1249,6 +1249,9 @@ pub(crate) fn focus_dom_node(rt: &mut JsRuntime, nid: NodeId) {
             }
         });
     }
+    if rt.focused_node == Some(nid) && crate::content_editable::is_editing_host(rt, nid) {
+        crate::content_editable::ensure_caret_in_host(rt, nid);
+    }
 }
 
 pub(crate) fn blur_dom_node(rt: &mut JsRuntime, nid: NodeId) {
@@ -6749,7 +6752,7 @@ fn contenteditable_state(rt: &JsRuntime, nid: NodeId) -> ContentEditableState {
 /// makes every connected element editable; otherwise the nearest
 /// `contenteditable` attribute with a true/false state decides, including
 /// across detached parent chains.
-fn is_content_editable(rt: &JsRuntime, nid: NodeId) -> bool {
+pub(crate) fn is_content_editable(rt: &JsRuntime, nid: NodeId) -> bool {
     let mut root = Some(nid);
     let mut doc = None;
     while let Some(id) = root {
