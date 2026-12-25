@@ -20,6 +20,7 @@ mod clipboard_events;
 mod components;
 mod editing;
 mod selection;
+pub mod content_editable;
 pub mod collections;
 mod date;
 pub(crate) mod errors;

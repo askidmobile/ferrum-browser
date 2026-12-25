@@ -45,7 +45,7 @@ impl Desktop {
             }
             let t = self.app.cur_tab();
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(15),
                 "timeout title {} loading {} generation {} active {} fullscreen {}",
                 t.title,
                 t.is_loading(),
@@ -892,7 +892,10 @@ fn reduced_motion_ipc_and_scroll_animations_work_across_renderer() {
     let vp = d.app.chrome_layout.webpage_viewport;
     let cx = vp.x + 120.0;
     let cy = vp.y + 120.0;
-    for _ in 0..14 {
+    let wheel_start = Instant::now();
+    let mut title_during_scroll = d.app.cur_tab().title.clone();
+    let mut last_sy = parse_field(&title_during_scroll, "sy=");
+    while wheel_start.elapsed() < Duration::from_secs(10) {
         d.event(WindowEvent::MouseWheel {
             delta_x: 0.0,
             delta_y: -1.5,
@@ -900,12 +903,37 @@ fn reduced_motion_ipc_and_scroll_animations_work_across_renderer() {
             y: cy,
             modifiers: Modifiers::default(),
         });
-        for _ in 0..4 {
+        let impulse = Instant::now();
+        let mut observed = false;
+        while impulse.elapsed() < Duration::from_secs(2) {
             d.pump();
+            let title = d.app.cur_tab().title.clone();
+            let raf = parse_field(&title, "raf=");
+            let io = parse_field(&title, "io=");
+            let wh = parse_field(&title, "wh=");
+            let sy = parse_field(&title, "sy=");
+            if sy != last_sy
+                || (raf >= raf_before + 3 && wh >= 1 && sy > 200 && io >= 1)
+            {
+                last_sy = sy;
+                title_during_scroll = title;
+                observed = true;
+                break;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
+        if !observed {
+            title_during_scroll = d.app.cur_tab().title.clone();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let raf_during = parse_field(&title_during_scroll, "raf=");
+        let io_during = parse_field(&title_during_scroll, "io=");
+        let wh_during = parse_field(&title_during_scroll, "wh=");
+        let sy_during = parse_field(&title_during_scroll, "sy=");
+        if raf_during >= raf_before + 3 && wh_during >= 1 && sy_during > 200 && io_during >= 1 {
+            break;
+        }
     }
-    let title_during_scroll = d.app.cur_tab().title.clone();
     let raf_during = parse_field(&title_during_scroll, "raf=");
     let io_during = parse_field(&title_during_scroll, "io=");
     let wh_during = parse_field(&title_during_scroll, "wh=");

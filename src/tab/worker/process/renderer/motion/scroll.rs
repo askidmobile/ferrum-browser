@@ -177,6 +177,7 @@ impl Scroll {
         }
         let rows = travel.unsigned_abs() as usize;
         let edge_y = if travel > 0 { bottom - rows } else { top };
+        let caret_rect = ferrum_js::content_editable::focused_caret_rect(js, layout, z);
         let strip = Rect {
             x: left as f32,
             y: edge_y as f32,
@@ -204,6 +205,7 @@ impl Scroll {
                 zoom: z,
                 focused_node: tab.interaction.focused,
                 caret_visible: caret,
+                caret_rect,
                 search_matches: &[],
                 active_match_idx: None,
                 selection_rects: &[],

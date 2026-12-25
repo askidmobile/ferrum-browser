@@ -415,7 +415,28 @@ impl Tab {
         let Some(id) = self.interaction.focused else {
             return false;
         };
+        if let Some(host) = self
+            .js
+            .as_ref()
+            .and_then(|js| ferrum_js::content_editable::editing_host(js, id))
+        {
+            return self.edit_contenteditable(host, "insertText", ch.encode_utf8(&mut [0; 4]), false);
+        }
         self.edit(id, "insertText", ch.encode_utf8(&mut [0; 4]), false)
+    }
+
+    fn edit_contenteditable(&mut self, host: NodeId, kind: &str, insert: &str, word: bool) -> bool {
+        let Some(js) = &mut self.js else {
+            return false;
+        };
+        let changed = self.frames.with_children(js, |js| {
+            ferrum_js::content_editable::apply_input(js, host, kind, insert, word)
+        });
+        self.sync_input();
+        if changed {
+            self.needs_repaint = true;
+        }
+        true
     }
 
     fn has_hidden_or_inert_ancestor(doc: &Document, id: NodeId) -> bool {
@@ -536,7 +557,8 @@ impl Tab {
                 let focusable = matches!(
                     el.tag_name.as_str(),
                     "input" | "textarea" | "button" | "select" | "summary"
-                ) || (el.tag_name == "a" && el.get_attr("href").is_some());
+                ) || (el.tag_name == "a" && el.get_attr("href").is_some())
+                    || ferrum_js::content_editable::is_editing_host(js, id);
                 if !focusable && index.is_none() {
                     continue;
                 }
@@ -659,6 +681,9 @@ impl Tab {
         };
         if let Some(js) = &mut self.js {
             move_focus(js, Some(next_id), &mut self.edited_field);
+            if ferrum_js::content_editable::is_editing_host(js, next_id) {
+                ferrum_js::content_editable::select_start(js, next_id);
+            }
             js.doc.mark_dirty();
         }
         self.sync_input();
@@ -801,8 +826,19 @@ impl Tab {
         if let Some(id) = self.interaction.focused
             && let Some(js) = &mut self.js
             && !ferrum_js::forms::disabled(&js.doc, id)
-            && let Some(el) = js.doc.as_element_mut(id)
         {
+            if key != Key::Escape
+                && let Some(host) = ferrum_js::content_editable::editing_host(js, id)
+                && ferrum_js::content_editable::is_editing_host(js, host)
+                && self.frames.with_children(js, |js| {
+                    ferrum_js::content_editable::handle_key(js, host, key, mods, repeat)
+                })
+            {
+                self.sync_input();
+                self.needs_repaint = true;
+                return true;
+            }
+            if let Some(el) = js.doc.as_element_mut(id) {
             if key == Key::Escape {
                 self.frames.with_children(js, |js| {
                     move_focus(js, None, &mut self.edited_field);
@@ -1035,6 +1071,7 @@ impl Tab {
                     return true;
                 }
             }
+            }
         }
         if mods.ctrl && !mods.alt && matches!(key, Key::Char('c' | 'x' | 'v')) {
             let fallback = self.selected_text_str().to_owned();
@@ -1202,6 +1239,12 @@ impl Tab {
             return false;
         };
         let handled = (|| {
+            if ferrum_js::content_editable::is_editing_host(js, id) {
+                let changed =
+                    ferrum_js::content_editable::apply_input(js, id, kind, insert, word);
+                js.doc.mark_tree_mutated(id);
+                return (true, changed);
+            }
             let Some(el) = js.doc.as_element(id).filter(|el| el.can_edit()) else {
                 return (false, false);
             };
@@ -1394,6 +1437,16 @@ impl Tab {
             let _ = self.sync_focus_from_js();
             self.needs_repaint = true;
             return true;
+        }
+        if ferrum_js::content_editable::is_editing_host(js, id) {
+            let handled = ferrum_js::content_editable::handle_key(js, id, key, mods, repeat);
+            if handled {
+                js.doc.mark_dirty();
+                js.leave_realm(prev);
+                self.sync_input();
+                self.needs_repaint = true;
+                return true;
+            }
         }
         let control_info = js.doc.as_element(id).map(|el| {
             (

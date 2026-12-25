@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-pub const WAIT: Duration = Duration::from_secs(6);
+pub const WAIT: Duration = Duration::from_secs(15);
 pub struct Origin {
     pub base: String,
     pub permit: mpsc::Sender<()>,

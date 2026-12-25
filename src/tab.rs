@@ -9948,6 +9948,11 @@ impl Tab {
         let eff_caret = caret_visible && self.interaction.focused.is_some();
 
         if let (Some(js), Some(layout)) = (&mut self.js, &self.layout) {
+            let content_editable_caret = if eff_caret {
+                ferrum_js::content_editable::focused_caret_rect(js, layout, self.zoom)
+            } else {
+                None
+            };
             let doc_dirty_gen = js.doc.visual_generation;
             let canvas_gen = js.doc.canvas_generation;
             let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
@@ -9995,7 +10000,11 @@ impl Tab {
                 && self.search_matches.is_empty()
                 && self.sel_rects.is_empty()
                 && self.inspected_node.is_none()
-                && self.select_popup.is_none();
+                && self.select_popup.is_none()
+                && !self
+                    .interaction
+                    .focused
+                    .is_some_and(|f| ferrum_js::content_editable::is_editing_host(js, f));
             let slot = if scroll_blit_eligible {
                 self.retained_scroll_bufs.iter().position(|e| {
                     e.buf_ptr == buf_ptr
@@ -10134,6 +10143,7 @@ impl Tab {
                                     zoom: self.zoom,
                                     focused_node: self.interaction.focused,
                                     caret_visible: eff_caret,
+                                    caret_rect: content_editable_caret,
                                     search_matches: &self.search_matches,
                                     active_match_idx: self.active_match,
                                     selection_rects: &self.sel_rects,
@@ -10473,6 +10483,7 @@ impl Tab {
                                                 zoom: self.zoom,
                                                 focused_node: self.interaction.focused,
                                                 caret_visible: eff_caret,
+                                                caret_rect: content_editable_caret,
                                                 search_matches: &self.search_matches,
                                                 active_match_idx: self.active_match,
                                                 selection_rects: &self.sel_rects,
@@ -10600,6 +10611,7 @@ impl Tab {
                                 zoom: self.zoom,
                                 focused_node: self.interaction.focused,
                                 caret_visible: eff_caret,
+                                caret_rect: content_editable_caret,
                                 search_matches: &self.search_matches,
                                 active_match_idx: self.active_match,
                                 selection_rects: &self.sel_rects,
@@ -10891,6 +10903,7 @@ impl Tab {
                                         zoom: self.zoom,
                                         focused_node: self.interaction.focused,
                                         caret_visible: eff_caret,
+                                        caret_rect: content_editable_caret,
                                         search_matches: &self.search_matches,
                                         active_match_idx: self.active_match,
                                         selection_rects: &self.sel_rects,
@@ -10951,6 +10964,7 @@ impl Tab {
                     zoom: self.zoom,
                     focused_node: self.interaction.focused,
                     caret_visible,
+                    caret_rect: content_editable_caret,
                     search_matches: &self.search_matches,
                     active_match_idx: self.active_match,
                     selection_rects: &self.sel_rects,
@@ -11828,6 +11842,10 @@ impl Tab {
                 {
                     cursor = CursorIcon::Text;
                 }
+            } else if let Some(js) = &self.js
+                && ferrum_js::content_editable::editing_host(js, h.node).is_some()
+            {
+                cursor = CursorIcon::Text;
             }
         }
         (cursor, hit)
@@ -11986,9 +12004,14 @@ impl Tab {
                 .as_ref()
                 .and_then(|h| self.js.as_ref()?.doc.as_element(h.node))
                 .is_some_and(|e| e.tag_name == "canvas");
+            let is_editable = self.js.as_ref().is_some_and(|js| {
+                hit.as_ref()
+                    .is_some_and(|h| ferrum_js::content_editable::editing_host(js, h.node).is_some())
+            });
             let is_interactive = hit
                 .as_ref()
-                .is_some_and(|h| h.form_input.is_some() || h.link_href.is_some() || is_canvas || h.media_action.is_some());
+                .is_some_and(|h| h.form_input.is_some() || h.link_href.is_some() || is_canvas || h.media_action.is_some())
+                || is_editable;
             if !is_interactive && !outer_capturing {
                 let page_pt = (
                     (sx - vp_rect.x + self.scroll_x) / self.zoom.max(0.1),
@@ -12080,6 +12103,12 @@ impl Tab {
                     },
                 );
                 if !pointer_cancelled && !mouse_cancelled && button == MouseButton::Left && !js.focus_changed {
+                    let editable_host = if captured.is_none() {
+                        hit.as_ref()
+                            .and_then(|h| ferrum_js::content_editable::editing_host(js, h.node))
+                    } else {
+                        None
+                    };
                     let next = if let Some(cap) = captured {
                         std::iter::once(cap)
                             .chain(js.doc.ancestors(cap))
@@ -12091,12 +12120,21 @@ impl Tab {
                                 })
                             })
                     } else {
-                        hit.as_ref().and_then(|h| h.form_input.or_else(|| {
-                            std::iter::once(h.node).chain(js.doc.ancestors(h.node)).find(|&n| {
-                                js.doc.as_element(n).is_some_and(|e| e.get_attr("tabindex").is_some()
-                                    || (e.tag_name == "a" && e.get_attr("href").is_some()))
-                            })
-                        }))
+                        hit.as_ref().and_then(|h| {
+                            h.form_input
+                                .or_else(|| {
+                                    std::iter::once(h.node)
+                                        .chain(js.doc.ancestors(h.node))
+                                        .find(|&n| {
+                                            js.doc.as_element(n).is_some_and(|e| {
+                                                e.get_attr("tabindex").is_some()
+                                                    || (e.tag_name == "a"
+                                                        && e.get_attr("href").is_some())
+                                            })
+                                        })
+                                })
+                                .or(editable_host)
+                        })
                     }
                     .filter(|&n| js.doc.as_element(n).is_some_and(|e| !e.disabled));
                     if captured.is_none()
@@ -12108,6 +12146,20 @@ impl Tab {
                     {
                         let start = if mods.shift { el.selection_ends().0 } else { pos };
                         el.selection = Some((start, pos));
+                    }
+                    if captured.is_none()
+                        && let Some(host) = editable_host
+                        && next == Some(host)
+                        && let Some(layout) = &self.layout
+                    {
+                        let page = (
+                            (sx - vp_rect.x + self.scroll_x) / self.zoom.max(0.1),
+                            (sy - vp_rect.y + self.scroll_y) / self.zoom.max(0.1),
+                        );
+                        let pos = ferrum_layout::content_editable_offset(
+                            layout, &mut js.fonts, &js.doc, host, page, self.zoom,
+                        );
+                        ferrum_js::content_editable::place_caret(js, host, pos, mods.shift);
                     }
                     input::move_focus(js, next, &mut self.edited_field);
                 }
