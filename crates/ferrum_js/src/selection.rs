@@ -1,0 +1,721 @@
+//! W3C Selection API backed by live DOM ranges.
+//!
+//! Each document owns at most one live `Selection` object (a singleton per
+//! document/realm). Its range is stored in `JsRuntime::ranges`, so the existing
+//! live-range mutation hooks update it automatically when DOM nodes move or
+//! character data changes.
+
+use crate::dom_traversal_range::{
+    RangeState, compare_points, node_length, range_to_string, wrap_range_index,
+};
+use crate::value::{JsVal, ObjId, ObjectKind};
+use crate::vm::JsRuntime;
+use crate::web_apis::{
+    DomEventInit, dispatch_dom_event, throw_dom_exception, unwrap_dom_node, wrap_dom_node,
+};
+use ferrum_html::{NodeId, NodeKind};
+
+#[derive(Debug, Clone)]
+pub struct SelectionState {
+    pub doc_root: Option<NodeId>,
+    pub range_idx: Option<usize>,
+    /// True when `range_idx` was allocated by the selection itself and may be
+    /// updated in place while no JS Range wrapper has been handed out for it.
+    pub owns_range: bool,
+    pub backward: bool,
+    pub wrapper: Option<ObjId>,
+}
+
+impl SelectionState {
+    fn empty(doc_root: Option<NodeId>) -> Self {
+        Self {
+            doc_root,
+            range_idx: None,
+            owns_range: false,
+            backward: false,
+            wrapper: None,
+        }
+    }
+}
+
+fn node_exists(rt: &JsRuntime, node: NodeId) -> bool {
+    rt.doc.nodes.get(node.0).is_some()
+}
+
+fn state_doc_root(rt: &JsRuntime, idx: usize) -> Option<NodeId> {
+    rt.selections.get(idx)?.doc_root
+}
+
+fn state_range(rt: &JsRuntime, idx: usize) -> Option<RangeState> {
+    let st = rt.selections.get(idx)?;
+    let r = st.range_idx.and_then(|ri| rt.ranges.get(ri))?;
+    if !node_exists(rt, r.start_container) || !node_exists(rt, r.end_container) {
+        return None;
+    }
+    Some(r.clone())
+}
+
+fn anchor_focus(rt: &JsRuntime, idx: usize) -> Option<((NodeId, usize), (NodeId, usize))> {
+    let st = rt.selections.get(idx)?;
+    let r = state_range(rt, idx)?;
+    if st.backward {
+        Some(((r.end_container, r.end_offset), (r.start_container, r.start_offset)))
+    } else {
+        Some(((r.start_container, r.start_offset), (r.end_container, r.end_offset)))
+    }
+}
+
+fn node_bounds(rt: &JsRuntime, node: NodeId) -> ((NodeId, usize), (NodeId, usize)) {
+    ((node, 0), (node, node_length(&rt.doc, node)))
+}
+
+/// Boundary points of the selection in (anchor, focus) order.
+fn selection_points(rt: &JsRuntime, idx: usize) -> Option<((NodeId, usize), (NodeId, usize))> {
+    anchor_focus(rt, idx)
+}
+
+fn selection_index(rt: &JsRuntime, this: &JsVal) -> Option<usize> {
+    let JsVal::Object(oid) = this else {
+        return None;
+    };
+    let ObjectKind::Selection(idx) = rt.heap.get(oid.0)?.kind else {
+        return None;
+    };
+    rt.selections
+        .get(idx)
+        .is_some_and(|s| s.doc_root.is_some())
+        .then_some(idx)
+}
+
+fn require_selection(rt: &mut JsRuntime, this: &JsVal) -> Result<usize, JsVal> {
+    selection_index(rt, this).ok_or_else(|| rt.throw_str("TypeError: Illegal invocation"))
+}
+
+fn selection_obj(rt: &JsRuntime, idx: usize) -> Option<ObjId> {
+    let oid = rt.selections.get(idx)?.wrapper?;
+    matches!(
+        rt.heap.get(oid.0).map(|o| &o.kind),
+        Some(ObjectKind::Selection(i)) if *i == idx
+    )
+    .then_some(oid)
+}
+
+fn ensure_slot(rt: &mut JsRuntime, doc_root: NodeId) -> usize {
+    if let Some(idx) = rt
+        .selections
+        .iter()
+        .position(|s| s.doc_root == Some(doc_root))
+    {
+        return idx;
+    }
+    if let Some(idx) = rt.selections.iter().position(|s| s.doc_root.is_none()) {
+        rt.selections[idx] = SelectionState::empty(Some(doc_root));
+        return idx;
+    }
+    let idx = rt.selections.len();
+    rt.selections.push(SelectionState::empty(Some(doc_root)));
+    idx
+}
+
+/// Returns the live Selection object associated with `doc_root`.
+pub(crate) fn get_selection(rt: &mut JsRuntime, doc_root: NodeId) -> JsVal {
+    let idx = ensure_slot(rt, doc_root);
+    if let Some(oid) = selection_obj(rt, idx)
+        && rt.heap.get(oid.0).is_some_and(|o| o.alive)
+    {
+        return JsVal::Object(oid);
+    }
+    let target_realm = rt
+        .realms
+        .realm_for_doc(doc_root)
+        .unwrap_or(rt.realms.current);
+    let oid = rt.with_realm(target_realm, |rt| {
+        let proto = rt
+            .dom_interfaces
+            .get("Selection")
+            .copied()
+            .unwrap_or(rt.object_proto);
+        rt.alloc_obj(Some(proto), ObjectKind::Selection(idx))
+    });
+    rt.selections[idx].wrapper = Some(oid);
+    if let JsVal::Object(doc_obj) = wrap_dom_node(rt, doc_root) {
+        rt.set_hidden(doc_obj, "@@selection", JsVal::Object(oid));
+    }
+    JsVal::Object(oid)
+}
+
+fn window_doc_root(rt: &JsRuntime, this: &JsVal) -> NodeId {
+    if let JsVal::Object(oid) = this
+        && let Some(realm) = rt.realms.realm_for_global(*oid)
+        && let Some(meta) = rt.realms.meta(realm)
+    {
+        return meta.document_root;
+    }
+    rt.current_doc_root()
+}
+
+pub(crate) fn window_get_selection(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    _: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let doc_root = window_doc_root(rt, &this);
+    Ok(get_selection(rt, doc_root))
+}
+
+pub(crate) fn document_get_selection(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    _: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let Some(doc_root) = unwrap_dom_node(rt, &this)
+        .filter(|&id| matches!(rt.doc.nodes.get(id.0).map(|n| &n.kind), Some(NodeKind::Document)))
+    else {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    };
+    Ok(get_selection(rt, doc_root))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Snapshot {
+    range: Option<(NodeId, usize, NodeId, usize, bool)>,
+}
+
+fn snapshot(rt: &JsRuntime, idx: usize) -> Snapshot {
+    let st = match rt.selections.get(idx) {
+        Some(st) => st,
+        None => return Snapshot { range: None },
+    };
+    let range = st.range_idx.and_then(|ri| rt.ranges.get(ri)).map(|r| {
+        (
+            r.start_container,
+            r.start_offset,
+            r.end_container,
+            r.end_offset,
+            st.backward,
+        )
+    });
+    Snapshot { range }
+}
+
+fn queue_if_changed(rt: &mut JsRuntime, idx: usize, before: Snapshot) {
+    if snapshot(rt, idx) != before {
+        if let Some(doc_root) = state_doc_root(rt, idx) {
+            rt.queue_selectionchange(doc_root);
+        }
+    }
+}
+
+fn clear_range_hidden(rt: &mut JsRuntime, idx: usize) {
+    if let Some(oid) = selection_obj(rt, idx) {
+        rt.heap[oid.0].props.remove("@@range");
+    }
+}
+
+fn set_range(
+    rt: &mut JsRuntime,
+    idx: usize,
+    start_container: NodeId,
+    start_offset: usize,
+    end_container: NodeId,
+    end_offset: usize,
+    backward: bool,
+) {
+    let before = snapshot(rt, idx);
+    let old = rt.selections[idx].range_idx;
+    let owns = rt.selections[idx].owns_range;
+    let wrapper = rt.selections[idx].wrapper;
+    let exposed = wrapper
+        .and_then(|oid| rt.get_hidden(oid, "@@range"))
+        .is_some();
+    let reusable = old.filter(|&ri| owns && !exposed && ri < rt.ranges.len());
+    let new_idx = match reusable {
+        Some(ri) => ri,
+        None => {
+            let ri = rt.ranges.len();
+            rt.ranges.push(RangeState {
+                start_container,
+                start_offset,
+                end_container,
+                end_offset,
+            });
+            ri
+        }
+    };
+    rt.ranges[new_idx] = RangeState {
+        start_container,
+        start_offset,
+        end_container,
+        end_offset,
+    };
+    if old != Some(new_idx) {
+        clear_range_hidden(rt, idx);
+    }
+    rt.selections[idx].range_idx = Some(new_idx);
+    rt.selections[idx].owns_range = true;
+    rt.selections[idx].backward = backward;
+    queue_if_changed(rt, idx, before);
+}
+
+fn clear_range(rt: &mut JsRuntime, idx: usize) {
+    let before = snapshot(rt, idx);
+    clear_range_hidden(rt, idx);
+    rt.selections[idx].range_idx = None;
+    rt.selections[idx].owns_range = false;
+    rt.selections[idx].backward = false;
+    queue_if_changed(rt, idx, before);
+}
+
+/// Validates a document tree root check shared by selection operations.
+fn in_document_tree(rt: &JsRuntime, doc_root: NodeId, node: NodeId) -> bool {
+    node_exists(rt, node) && rt.doc.tree_root(node) == doc_root
+}
+
+fn in_shadow_including_document(rt: &JsRuntime, doc_root: NodeId, node: NodeId) -> bool {
+    node_exists(rt, node) && rt.doc.composed_root(node) == doc_root
+}
+
+fn anchor_getter(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    Ok(anchor_focus(rt, idx)
+        .map(|(anchor, _)| wrap_dom_node(rt, anchor.0))
+        .unwrap_or(JsVal::Null))
+}
+
+fn anchor_offset_getter(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    Ok(JsVal::Number(
+        anchor_focus(rt, idx).map(|(anchor, _)| anchor.1 as f64).unwrap_or(0.0),
+    ))
+}
+
+fn focus_getter(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    Ok(anchor_focus(rt, idx)
+        .map(|(_, focus)| wrap_dom_node(rt, focus.0))
+        .unwrap_or(JsVal::Null))
+}
+
+fn focus_offset_getter(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    Ok(JsVal::Number(
+        anchor_focus(rt, idx).map(|(_, focus)| focus.1 as f64).unwrap_or(0.0),
+    ))
+}
+
+fn is_collapsed_getter(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    let collapsed = state_range(rt, idx)
+        .map(|r| r.start_container == r.end_container && r.start_offset == r.end_offset)
+        .unwrap_or(true);
+    Ok(JsVal::Bool(collapsed))
+}
+
+fn range_count_getter(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    Ok(JsVal::Number(if state_range(rt, idx).is_some() { 1.0 } else { 0.0 }))
+}
+
+fn type_getter(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    let ty = match state_range(rt, idx) {
+        None => "None",
+        Some(r) if r.start_container == r.end_container && r.start_offset == r.end_offset => {
+            "Caret"
+        }
+        Some(_) => "Range",
+    };
+    Ok(JsVal::str(ty))
+}
+
+fn to_string_method(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    let text = state_range(rt, idx)
+        .map(|r| range_to_string(&rt.doc, &r))
+        .unwrap_or_default();
+    Ok(JsVal::str(text))
+}
+
+fn remove_all_ranges(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    clear_range(rt, idx);
+    Ok(JsVal::Undefined)
+}
+
+fn add_range(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    let Some(JsVal::Object(range_oid)) = args.first() else {
+        return Err(rt.throw_str("TypeError: expected Range"));
+    };
+    let range_oid = *range_oid;
+    let Some(&ObjectKind::DomRange(range_idx)) =
+        rt.heap.get(range_oid.0).map(|o| &o.kind)
+    else {
+        return Err(rt.throw_str("TypeError: expected Range"));
+    };
+    let Some(doc_root) = state_doc_root(rt, idx) else {
+        return Ok(JsVal::Undefined);
+    };
+    if state_range(rt, idx).is_some() {
+        return Ok(JsVal::Undefined);
+    }
+    let Some(range) = rt.ranges.get(range_idx).cloned() else {
+        return Ok(JsVal::Undefined);
+    };
+    if !in_document_tree(rt, doc_root, range.start_container)
+        || !in_document_tree(rt, doc_root, range.end_container)
+    {
+        return Ok(JsVal::Undefined);
+    }
+    let before = snapshot(rt, idx);
+    rt.selections[idx].range_idx = Some(range_idx);
+    rt.selections[idx].owns_range = false;
+    rt.selections[idx].backward = false;
+    if let JsVal::Object(sel_oid) = this {
+        rt.set_hidden(sel_oid, "@@range", JsVal::Object(range_oid));
+    }
+    queue_if_changed(rt, idx, before);
+    Ok(JsVal::Undefined)
+}
+
+fn remove_range(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    let Some(JsVal::Object(range_oid)) = args.first() else {
+        return Err(rt.throw_str("TypeError: expected Range"));
+    };
+    let Some(&ObjectKind::DomRange(range_idx)) =
+        rt.heap.get(range_oid.0).map(|o| &o.kind)
+    else {
+        return Err(rt.throw_str("TypeError: expected Range"));
+    };
+    if rt.selections[idx].range_idx == Some(range_idx) {
+        clear_range(rt, idx);
+        Ok(JsVal::Undefined)
+    } else {
+        Err(throw_dom_exception(rt, 8, "NotFoundError"))
+    }
+}
+
+fn collapse_method(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    let Some(node_arg) = args.first() else {
+        return Err(rt.throw_str("TypeError: 1 argument required"));
+    };
+    let node = match node_arg {
+        JsVal::Null | JsVal::Undefined => {
+            clear_range(rt, idx);
+            return Ok(JsVal::Undefined);
+        }
+        v => unwrap_dom_node(rt, v)
+            .ok_or_else(|| rt.throw_str("TypeError: expected Node"))?,
+    };
+    if matches!(rt.doc.nodes[node.0].kind, NodeKind::Doctype(_)) {
+        return Err(throw_dom_exception(rt, 24, "InvalidNodeTypeError"));
+    }
+    let offset = args.get(1).map(JsVal::to_u32).unwrap_or(0) as usize;
+    if offset > node_length(&rt.doc, node) {
+        return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+    }
+    let Some(doc_root) = state_doc_root(rt, idx) else {
+        return Ok(JsVal::Undefined);
+    };
+    if !in_shadow_including_document(rt, doc_root, node) {
+        return Ok(JsVal::Undefined);
+    }
+    set_range(rt, idx, node, offset, node, offset, false);
+    Ok(JsVal::Undefined)
+}
+
+fn collapse_to_start(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    let Some(r) = state_range(rt, idx) else {
+        return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+    };
+    set_range(rt, idx, r.start_container, r.start_offset, r.start_container, r.start_offset, false);
+    Ok(JsVal::Undefined)
+}
+
+fn collapse_to_end(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    let Some(r) = state_range(rt, idx) else {
+        return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+    };
+    set_range(rt, idx, r.end_container, r.end_offset, r.end_container, r.end_offset, false);
+    Ok(JsVal::Undefined)
+}
+
+fn select_all_children(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    let Some(node) = args.first().and_then(|v| unwrap_dom_node(rt, v)) else {
+        return Err(rt.throw_str("TypeError: expected Node"));
+    };
+    if matches!(rt.doc.nodes[node.0].kind, NodeKind::Doctype(_)) {
+        return Err(throw_dom_exception(rt, 24, "InvalidNodeTypeError"));
+    }
+    let Some(doc_root) = state_doc_root(rt, idx) else {
+        return Ok(JsVal::Undefined);
+    };
+    if !in_document_tree(rt, doc_root, node) {
+        return Ok(JsVal::Undefined);
+    }
+    let end = node_length(&rt.doc, node);
+    set_range(rt, idx, node, 0, node, end, false);
+    Ok(JsVal::Undefined)
+}
+
+fn contains_node(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    let Some(node) = args.first().and_then(|v| unwrap_dom_node(rt, v)) else {
+        return Err(rt.throw_str("TypeError: expected Node"));
+    };
+    let Some(doc_root) = state_doc_root(rt, idx) else {
+        return Ok(JsVal::Bool(false));
+    };
+    let Some(r) = state_range(rt, idx) else {
+        return Ok(JsVal::Bool(false));
+    };
+    if !in_document_tree(rt, doc_root, node) {
+        return Ok(JsVal::Bool(false));
+    }
+    let partial = args.get(1).is_some_and(JsVal::to_bool);
+    let (first, last) = node_bounds(rt, node);
+    let start = (r.start_container, r.start_offset);
+    let end = (r.end_container, r.end_offset);
+    let Some(start_first) = compare_points(&rt.doc, start.0, start.1, first.0, first.1) else {
+        return Ok(JsVal::Bool(false));
+    };
+    let Some(end_last) = compare_points(&rt.doc, end.0, end.1, last.0, last.1) else {
+        return Ok(JsVal::Bool(false));
+    };
+    if partial {
+        let Some(start_last) = compare_points(&rt.doc, start.0, start.1, last.0, last.1) else {
+            return Ok(JsVal::Bool(false));
+        };
+        let Some(end_first) = compare_points(&rt.doc, end.0, end.1, first.0, first.1) else {
+            return Ok(JsVal::Bool(false));
+        };
+        Ok(JsVal::Bool(start_last <= 0 && end_first >= 0))
+    } else {
+        Ok(JsVal::Bool(start_first <= 0 && end_last >= 0))
+    }
+}
+
+fn extend_method(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    let Some(node) = args.first().and_then(|v| unwrap_dom_node(rt, v)) else {
+        return Err(rt.throw_str("TypeError: expected Node"));
+    };
+    let offset = args.get(1).map(JsVal::to_u32).unwrap_or(0) as usize;
+    if matches!(rt.doc.nodes[node.0].kind, NodeKind::Doctype(_)) {
+        return Err(throw_dom_exception(rt, 24, "InvalidNodeTypeError"));
+    }
+    if offset > node_length(&rt.doc, node) {
+        return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+    }
+    let Some(doc_root) = state_doc_root(rt, idx) else {
+        return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+    };
+    if !in_shadow_including_document(rt, doc_root, node) {
+        return Ok(JsVal::Undefined);
+    }
+    let Some(((anchor_node, anchor_offset), _)) = selection_points(rt, idx) else {
+        return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+    };
+    let Some(r) = state_range(rt, idx) else {
+        return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+    };
+    if rt.doc.tree_root(node) != rt.doc.tree_root(r.start_container) {
+        set_range(rt, idx, node, offset, node, offset, false);
+        return Ok(JsVal::Undefined);
+    }
+    let cmp = compare_points(&rt.doc, anchor_node, anchor_offset, node, offset).unwrap_or(0);
+    if cmp <= 0 {
+        set_range(rt, idx, anchor_node, anchor_offset, node, offset, false);
+    } else {
+        set_range(rt, idx, node, offset, anchor_node, anchor_offset, true);
+    }
+    Ok(JsVal::Undefined)
+}
+
+fn set_base_and_extent(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    if args.len() < 4 {
+        return Err(rt.throw_str("TypeError: 4 arguments required"));
+    }
+    let Some(anchor_node) = unwrap_dom_node(rt, &args[0]) else {
+        return Err(rt.throw_str("TypeError: anchorNode must be a Node"));
+    };
+    let Some(focus_node) = unwrap_dom_node(rt, &args[2]) else {
+        return Err(rt.throw_str("TypeError: focusNode must be a Node"));
+    };
+    let anchor_offset = args[1].to_u32() as usize;
+    let focus_offset = args[3].to_u32() as usize;
+    if anchor_offset > node_length(&rt.doc, anchor_node)
+        || focus_offset > node_length(&rt.doc, focus_node)
+    {
+        return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+    }
+    let Some(doc_root) = state_doc_root(rt, idx) else {
+        return Ok(JsVal::Undefined);
+    };
+    if !in_shadow_including_document(rt, doc_root, anchor_node)
+        || !in_shadow_including_document(rt, doc_root, focus_node)
+    {
+        return Ok(JsVal::Undefined);
+    }
+    match compare_points(&rt.doc, anchor_node, anchor_offset, focus_node, focus_offset) {
+        Some(cmp) if cmp < 0 => {
+            set_range(rt, idx, anchor_node, anchor_offset, focus_node, focus_offset, false);
+        }
+        Some(cmp) if cmp > 0 => {
+            set_range(rt, idx, focus_node, focus_offset, anchor_node, anchor_offset, true);
+        }
+        Some(_) => {
+            set_range(rt, idx, anchor_node, anchor_offset, focus_node, focus_offset, false);
+        }
+        None => {
+            // Shadow-including points in different trees have no linear order;
+            // keep the selection valid by collapsing at the anchor.
+            set_range(rt, idx, anchor_node, anchor_offset, anchor_node, anchor_offset, false);
+        }
+    }
+    Ok(JsVal::Undefined)
+}
+
+fn get_range_at(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = require_selection(rt, &this)?;
+    let Some(index) = args.first() else {
+        return Err(rt.throw_str("TypeError: 1 argument required"));
+    };
+    if index.to_u32() != 0 {
+        return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+    }
+    if state_range(rt, idx).is_none() {
+        return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+    }
+    let Some(doc_root) = state_doc_root(rt, idx) else {
+        return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+    };
+    let Some(((anchor_node, _), (focus_node, _))) = selection_points(rt, idx) else {
+        return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+    };
+    if !in_document_tree(rt, doc_root, anchor_node)
+        || !in_document_tree(rt, doc_root, focus_node)
+    {
+        return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+    }
+    let Some(range_idx) = rt.selections[idx].range_idx else {
+        return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+    };
+    let sel_oid = match this {
+        JsVal::Object(oid) => oid,
+        _ => unreachable!(),
+    };
+    if let Some(JsVal::Object(cached)) = rt.get_hidden(sel_oid, "@@range")
+        && rt.heap.get(cached.0).is_some_and(|o| o.alive)
+        && matches!(
+            rt.heap.get(cached.0).map(|o| &o.kind),
+            Some(ObjectKind::DomRange(ri)) if *ri == range_idx
+        )
+    {
+        return Ok(JsVal::Object(cached));
+    }
+    let realm = rt.heap[sel_oid.0].realm;
+    let value = rt.with_realm(realm, |rt| wrap_range_index(rt, range_idx));
+    rt.set_hidden(sel_oid, "@@range", value.clone());
+    Ok(value)
+}
+
+pub(crate) fn install(rt: &mut JsRuntime) {
+    let Some(proto) = rt.dom_interfaces.get("Selection").copied() else {
+        return;
+    };
+    macro_rules! accessor {
+        ($key:literal, $name:literal, $f:ident) => {{
+            let getter = rt.alloc_native_fn($name, $f);
+            rt.heap[getter.0].constructible = false;
+            rt.heap[proto.0].accessor($key, getter, true, true);
+        }};
+    }
+    accessor!("anchorNode", "get anchorNode", anchor_getter);
+    accessor!("anchorOffset", "get anchorOffset", anchor_offset_getter);
+    accessor!("focusNode", "get focusNode", focus_getter);
+    accessor!("focusOffset", "get focusOffset", focus_offset_getter);
+    accessor!("isCollapsed", "get isCollapsed", is_collapsed_getter);
+    accessor!("rangeCount", "get rangeCount", range_count_getter);
+    accessor!("type", "get type", type_getter);
+
+    rt.set_native_method(proto, "toString", to_string_method);
+    rt.set_native_method(proto, "removeAllRanges", remove_all_ranges);
+    rt.set_native_method(proto, "empty", remove_all_ranges);
+    rt.set_native_method(proto, "addRange", add_range);
+    rt.set_native_method(proto, "removeRange", remove_range);
+    rt.set_native_method(proto, "collapse", collapse_method);
+    rt.set_native_method(proto, "setPosition", collapse_method);
+    rt.set_native_method(proto, "collapseToStart", collapse_to_start);
+    rt.set_native_method(proto, "collapseToEnd", collapse_to_end);
+    rt.set_native_method(proto, "selectAllChildren", select_all_children);
+    rt.set_native_method(proto, "containsNode", contains_node);
+    rt.set_native_method(proto, "extend", extend_method);
+    rt.set_native_method(proto, "setBaseAndExtent", set_base_and_extent);
+    rt.set_native_method(proto, "getRangeAt", get_range_at);
+}
+
+/// Called by the live-range hooks when a range's boundary points changed.
+pub(crate) fn notify_range_changed(rt: &mut JsRuntime, range_idx: usize) {
+    let mut docs = Vec::new();
+    for st in &rt.selections {
+        if st.range_idx == Some(range_idx)
+            && let Some(doc_root) = st.doc_root
+            && !docs.contains(&doc_root)
+        {
+            docs.push(doc_root);
+        }
+    }
+    for doc_root in docs {
+        rt.queue_selectionchange(doc_root);
+    }
+}
+
+/// Dispatches queued `selectionchange` events (one per document) as a microtask.
+pub(crate) fn dispatch_pending(rt: &mut JsRuntime) {
+    rt.selectionchange_queued = false;
+    let docs = std::mem::take(&mut rt.pending_selectionchange);
+    for doc_root in docs {
+        if !rt
+            .doc
+            .nodes
+            .get(doc_root.0)
+            .is_some_and(|n| matches!(n.kind, NodeKind::Document))
+        {
+            continue;
+        }
+        dispatch_dom_event(
+            rt,
+            Some(doc_root),
+            DomEventInit {
+                event_type: String::from("selectionchange"),
+                bubbles: false,
+                cancelable: false,
+                synthetic: false,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+/// Drops selection state whose live JS object did not survive GC.
+pub(crate) fn sweep(rt: &mut JsRuntime, marked: &[bool]) {
+    for st in &mut rt.selections {
+        let wrapper_alive = st
+            .wrapper
+            .is_some_and(|id| marked.get(id.0).copied().unwrap_or(false));
+        if !wrapper_alive {
+            *st = SelectionState::empty(None);
+        } else if let Some(doc_root) = st.doc_root
+            && !rt.doc.nodes.get(doc_root.0).is_some()
+        {
+            *st = SelectionState::empty(None);
+        }
+    }
+}

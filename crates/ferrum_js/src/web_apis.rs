@@ -4167,6 +4167,8 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     rt.set_global("Node", JsVal::Object(node_global));
 
     crate::interfaces::install(rt, node_global);
+    crate::character_data::install(rt);
+    crate::selection::install(rt);
     crate::components::install(rt);
     crate::view::install_document(rt);
     crate::forms::install(rt);
@@ -4233,7 +4235,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     rt.set_prop_raw(fonts, "ready", JsVal::Object(fonts_ready));
     rt.set_prop_raw(doc_obj, "fonts", JsVal::Object(fonts));
     // W3C Selection API (`window.getSelection()` / `Document.prototype.getSelection()`)
-    let get_sel_fn = rt.alloc_native_fn("getSelection", make_empty_selection);
+    let get_sel_fn = rt.alloc_native_fn("getSelection", crate::selection::window_get_selection);
     rt.set_global("getSelection", JsVal::Object(get_sel_fn));
 
     // Global `NodeFilter` constants
@@ -4263,31 +4265,6 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     rt.set_hidden(doc_obj, "@@impl", JsVal::Object(impl_obj));
 
     rt.set_global("document", JsVal::Object(doc_obj));
-}
-
-fn make_empty_selection(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
-    let sel = rt.alloc_plain_obj();
-    rt.set_prop_raw(sel, "anchorNode", JsVal::Null);
-    rt.set_prop_raw(sel, "anchorOffset", JsVal::Number(0.0));
-    rt.set_prop_raw(sel, "focusNode", JsVal::Null);
-    rt.set_prop_raw(sel, "focusOffset", JsVal::Number(0.0));
-    rt.set_prop_raw(sel, "isCollapsed", JsVal::Bool(true));
-    rt.set_prop_raw(sel, "rangeCount", JsVal::Number(0.0));
-    rt.set_prop_raw(sel, "type", JsVal::str("None"));
-    rt.set_native_method(sel, "toString", |_, _, _| Ok(JsVal::str("")));
-    rt.set_native_method(sel, "removeAllRanges", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(sel, "empty", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(sel, "addRange", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(sel, "collapse", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(sel, "collapseToStart", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(sel, "collapseToEnd", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(sel, "selectAllChildren", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(sel, "containsNode", |_, _, _| Ok(JsVal::Bool(false)));
-    rt.set_native_method(sel, "getRangeAt", |rt, _, _| {
-        let root = rt.current_doc_root();
-        Ok(crate::dom_traversal_range::create_range(rt, root))
-    });
-    Ok(JsVal::Object(sel))
 }
 
 fn write_insert_target(rt: &JsRuntime, sid: NodeId) -> Option<(NodeId, Option<NodeId>)> {
@@ -4610,7 +4587,7 @@ pub(crate) fn install_document_prototype_methods(
     doc_proto: ObjId,
     el_proto: ObjId,
 ) {
-    rt.set_native_method(doc_proto, "getSelection", make_empty_selection);
+    rt.set_native_method(doc_proto, "getSelection", crate::selection::document_get_selection);
     rt.set_native_method(doc_proto, "getElementById", selectors::get_by_id);
     rt.set_native_method(doc_proto, "getElementsByName", |rt, this, args| {
         let root = require_document_this(rt, &this)?;
@@ -7951,6 +7928,12 @@ pub fn set_dom_node_prop(
                 return Ok(true);
             }
             let s = crate::trusted::script_text(rt, nid, key, &val)?;
+            if matches!(rt.doc.nodes[nid.0].kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
+                let len = crate::dom_traversal_range::node_length(&rt.doc, nid);
+                crate::character_data::replace_data_with_mirror(rt, nid, 0, len, &s)?;
+                rt.dom_mutated = true;
+                return Ok(true);
+            }
             for c in rt.doc.children(nid) {
                 crate::realms::detach_subtree(rt, c);
             }
@@ -7965,11 +7948,14 @@ pub fn set_dom_node_prop(
                 return Ok(key=="nodeValue");
             }
             let s = rt.val_to_string(&val);
+            if matches!(rt.doc.nodes[nid.0].kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
+                let data = if matches!(val, JsVal::Null) { String::new() } else { s };
+                let len = crate::dom_traversal_range::node_length(&rt.doc, nid);
+                crate::character_data::replace_data_with_mirror(rt, nid, 0, len, &data)?;
+                rt.dom_mutated = true;
+                return Ok(true);
+            }
             match &mut rt.doc.nodes[nid.0].kind {
-                NodeKind::Text(_) | NodeKind::Comment(_) => {
-                    rt.doc.set_character_data(nid, if matches!(val, JsVal::Null) {String::new()} else {s});
-                    rt.dom_mutated = true;
-                }
                 NodeKind::Element(el) if key == "data" && el.tag_name == "object" => {
                     rt.doc.set_attribute(nid, "data", &s);
                     rt.dom_mutated = true;
