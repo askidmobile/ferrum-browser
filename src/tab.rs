@@ -1202,7 +1202,7 @@ fn try_incremental_layout(
     js: &mut JsRuntime,
     layout: &mut Option<Rc<LayoutTree>>,
     prev_styles: &Rc<HashMap<NodeId, ComputedStyle>>,
-    styles: &Rc<HashMap<NodeId, ComputedStyle>>,
+    styles: &mut Rc<HashMap<NodeId, ComputedStyle>>,
     images: &HashMap<String, ImageResource>,
     interaction: &InteractionState,
     sheets: &[Rc<Stylesheet>],
@@ -1214,35 +1214,41 @@ fn try_incremental_layout(
     // The script snapshot pins the tree; drop it so `make_mut` mutates in
     // place instead of deep-cloning.
     js.view.layout = None;
-    let fp = layout_fingerprint(js, styles, images, interaction, sheets, css_vp);
-    // Plan while the tree is still shared: an ineligible pass must not pay
-    // for the `Rc::make_mut` deep clone.
-    let plan = match ferrum_layout::plan_update(
-        &rc,
-        &LayoutContext {
-            doc: &js.doc,
-            styles,
-            fonts: &mut js.fonts,
-            images,
-            viewport_w: css_vp.width,
-            viewport_h: css_vp.height,
-        },
-        &fp,
-        Some(prev_styles.as_ref()),
-    ) {
-        Ok(p) => p,
-        Err(_) => {
-            *layout = Some(rc);
-            return None;
-        }
-    };
-    let updated = {
+    let mut prev_layout_styles = Rc::clone(prev_styles);
+    let mut applied = 0u32;
+    let mut failed = false;
+    // Container queries feed measured contents back into the cascade: repeat
+    // the incremental pass for changed container sizes instead of rebuilding
+    // the whole tree.
+    for round in 0..=8u32 {
+        let fp = layout_fingerprint(js, styles, images, interaction, sheets, css_vp);
+        // Plan while the tree is still shared: an ineligible pass must not pay
+        // for the `Rc::make_mut` deep clone.
+        let plan = match ferrum_layout::plan_update(
+            &rc,
+            &LayoutContext {
+                doc: &js.doc,
+                styles: &**styles,
+                fonts: &mut js.fonts,
+                images,
+                viewport_w: css_vp.width,
+                viewport_h: css_vp.height,
+            },
+            &fp,
+            Some(prev_layout_styles.as_ref()),
+        ) {
+            Ok(p) => p,
+            Err(_) => {
+                failed = true;
+                break;
+            }
+        };
         let tree = Rc::make_mut(&mut rc);
         ferrum_layout::apply_update(
             tree,
             LayoutContext {
                 doc: &js.doc,
-                styles,
+                styles: &**styles,
                 fonts: &mut js.fonts,
                 images,
                 viewport_w: css_vp.width,
@@ -1251,20 +1257,41 @@ fn try_incremental_layout(
             Some(&mut js.view.text_layout),
             plan,
         );
+        tree.fingerprint = Some(fp);
         // Dropped subtrees' text-cache entries must go: cache keys are
         // text-node ids, and dead entries accumulate toward the limits.
         js.view.text_layout.remove_entries(&tree.pruned_dom_ids);
-        true
-    };
-    if updated {
-        if let Some(t) = Rc::get_mut(&mut rc) {
-            t.fingerprint = Some(fp);
+        applied += 1;
+        if round >= 8
+            || !(js.view.cascade.has_sizes() || js.view.cascade.has_container_type())
+        {
+            break;
         }
-        Some(rc)
-    } else {
-        *layout = Some(rc);
-        None
+        let sizes = rc.container_sizes();
+        if !js.view.cascade.update_sizes(sizes) {
+            break;
+        }
+        let mut next = js.view.cascade.compute(
+            &js.doc,
+            sheets,
+            css_vp,
+            &js.view.sources.interaction,
+        );
+        js.settle_styles(&mut next, sheets);
+        prev_layout_styles = Rc::clone(styles);
+        *styles = Rc::new(next);
     }
+    if failed {
+        if applied == 0 {
+            *layout = Some(rc);
+        }
+        return None;
+    }
+    if applied == 0 {
+        *layout = Some(rc);
+        return None;
+    }
+    Some(rc)
 }
 
 impl Tab {
@@ -7055,6 +7082,14 @@ impl Tab {
             js.acknowledge_animation();
             return true;
         }
+        if !paint_only
+            && (js.view.cascade.has_sizes() || js.view.cascade.has_container_type())
+        {
+            // Container-query sizes must be re-measured after a geometry
+            // animation; let the host's full ensure_layout path run the
+            // incremental cascade/layout loop instead of a full rebuild here.
+            return false;
+        }
         // Detect animated inline `<svg>` roots (or animated descendants inside
         // `<svg>`) so `svg_cache` never serves stale rasters across animation
         // ticks without `ensure_layout`.
@@ -7593,6 +7628,12 @@ impl Tab {
                 need_full = true;
                 break;
             }
+            if tree.has_typographic_pseudo_runs()
+                && old_st.own_text_props != new_st.own_text_props
+            {
+                need_full = true;
+                break;
+            }
             if old_st.has_active_motion() || new_st.has_active_motion() {
                 needs_motion_sync = true;
             }
@@ -7620,6 +7661,12 @@ impl Tab {
                     continue;
                 }
                 if !ferrum_layout::is_paint_or_layer_only_change(old_st, new_st) {
+                    need_full = true;
+                    break;
+                }
+                if tree.has_typographic_pseudo_runs()
+                    && old_st.own_text_props != new_st.own_text_props
+                {
                     need_full = true;
                     break;
                 }
@@ -8007,14 +8054,44 @@ impl Tab {
             style_elapsed_us = style_elapsed_us
                 .saturating_add(lh_t0.elapsed().as_micros().min(u32::MAX as u128) as u32);
             if js.view.cascade.has_sizes() || js.view.cascade.has_container_type() {
-                // Select background and mask resources from the *matching*
-                // container rules, not a provisional viewport-only style.
-                let lay_t0 = std::time::Instant::now();
-                measured = Some(js.layout_with_containers(
-                    &mut self.styles, &combined_sheets, css_vp, Some(&self.images),
-                ));
-                layout_elapsed_us = layout_elapsed_us
-                    .saturating_add(lay_t0.elapsed().as_micros().min(u32::MAX as u128) as u32);
+                let paint_only_candidate = self.layout.is_some()
+                    && js.paint_only_layout_candidate(
+                        &self.layout,
+                        prev_styles.as_ref(),
+                        &self.styles,
+                        &combined_sheets,
+                        &self.interaction,
+                        css_vp,
+                    );
+                if !paint_only_candidate {
+                    // Select background and mask resources from the *matching*
+                    // container rules, not a provisional viewport-only style.
+                    // Paint-only passes can skip the eager full loop: container
+                    // sizes cannot change, and the retained tree is patched
+                    // after resource selection.
+                    let lay_t0 = std::time::Instant::now();
+                    if self.layout.is_some()
+                        && let Some(tree) = try_incremental_layout(
+                            js,
+                            &mut self.layout,
+                            &prev_styles,
+                            &mut self.styles,
+                            &self.images,
+                            &self.interaction,
+                            &combined_sheets,
+                            css_vp,
+                        )
+                    {
+                        measured = Some(tree);
+                    } else {
+                        measured = Some(js.layout_with_containers(
+                            &mut self.styles, &combined_sheets, css_vp, Some(&self.images),
+                        ));
+                    }
+                    layout_elapsed_us = layout_elapsed_us.saturating_add(
+                        lay_t0.elapsed().as_micros().min(u32::MAX as u128) as u32,
+                    );
+                }
             }
         }
 
@@ -8363,7 +8440,7 @@ impl Tab {
         // paint properties (colors, backgrounds, shadows, opacity, custom
         // properties feeding them) must not run layout or rebuild boxes.
         // The script-side tree is patched in place and geometry stays valid.
-        if measured.is_none() {
+        if measured.is_none() && !paint_only_applied {
             paint_only_applied = js.try_apply_paint_only_layout(
                 &mut self.layout,
                 prev_styles.as_ref(),
@@ -8382,7 +8459,7 @@ impl Tab {
             ),
             None => {
                 if let Some(updated) = try_incremental_layout(
-                    js, &mut self.layout, &prev_styles, &self.styles, &self.images,
+                    js, &mut self.layout, &prev_styles, &mut self.styles, &self.images,
                     &self.interaction, &combined_sheets, css_vp,
                 ) {
                     updated
@@ -16191,6 +16268,139 @@ mod scroll_blit_tests {
             layout_ptr,
             "layout transition layers must update the tree incrementally"
         );
+        tab.paint(&mut painter, &mut fonts, vp, false);
+    }
+
+    #[test]
+    fn transition_layout_on_float_and_inline_relative_page_reuses_tree() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff;}
+            #fl{float:left;width:40px;height:120px;background:#ccf;}
+            #rel{position:relative;display:inline;top:2px;left:3px;}
+            #probe{width:120px;max-height:300px;overflow:hidden;background:#2563eb;
+                   transition:max-height 200ms linear;}
+            body.flip #probe{max-height:100px;}
+            #probe div{height:400px;}
+            #tail{clear:both;height:20px;background:#eee;}
+        </style></head><body><div id="fl"></div>
+            <p id="para">text <span id="rel">mid</span> end</p>
+            <div id="probe"><div></div></div><div id="tail"></div></body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/transition-float-rel").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 240.0, height: 360.0 };
+        let mut tab = Tab::empty(84, url.clone(), http, &storage, vp.width, vp.height);
+        tab.reduced_motion = false;
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(240, 360);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        let probe = tab.doc().unwrap().get_element_by_id("probe").unwrap();
+        let fl = tab.doc().unwrap().get_element_by_id("fl").unwrap();
+        assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&probe].height, 300.0);
+        assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&fl].width, 40.0);
+        assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&fl].height, 120.0);
+
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("document.body.classList.add('flip');")
+            .unwrap();
+        tab.needs_style_and_layout = true;
+        tab.ensure_layout(&mut fonts);
+        let layout_ptr = Rc::as_ptr(tab.layout.as_ref().unwrap());
+        let layout_passes = tab.telemetry.layout_passes;
+
+        std::thread::sleep(std::time::Duration::from_millis(70));
+        let _ = tab.js.as_mut().unwrap().tick_timers_and_raf();
+        tab.ensure_layout(&mut fonts);
+        let height = tab.layout.as_ref().unwrap().node_bounds[&probe].height;
+        assert!(
+            height < 300.0 && height > 100.0,
+            "transition must produce an intermediate max-height, got {height}"
+        );
+        assert_eq!(
+            Rc::as_ptr(tab.layout.as_ref().unwrap()),
+            layout_ptr,
+            "geometry transition must update the tree incrementally even with float/inline-relative present"
+        );
+        assert!(
+            tab.telemetry.layout_passes > layout_passes,
+            "geometry transition must be attributed as a layout pass"
+        );
+        assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&fl].width, 40.0);
+        assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&fl].height, 120.0);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+    }
+
+    #[test]
+    fn container_query_layout_updates_incrementally_and_paint_only_skips_layout() {
+        let html = r#"<!doctype html><html><head><style>
+            html,body{margin:0;padding:0;background:#ffffff;}
+            #c{container-type:inline-size;width:200px;height:60px;background:#eee;}
+            #child{width:50px;height:20px;background:#123456;}
+            @container (min-width:300px){#child{width:150px;height:30px;}}
+            #child.hot{color:#c00;background:#fee;}
+            #tail{height:14px;background:#ddd;}
+        </style></head><body><div id="c"><div id="child">x</div></div><div id="tail">tail</div></body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/container-incremental").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 420.0, height: 320.0 };
+        let mut tab = Tab::empty(85, url.clone(), http, &storage, vp.width, vp.height);
+        tab.reduced_motion = false;
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(420, 320);
+        let _ = tab.tick(&mut storage);
+        tab.ensure_layout(&mut fonts);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        let child = tab.doc().unwrap().get_element_by_id("child").unwrap();
+        assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&child].width, 50.0);
+        assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&child].height, 20.0);
+        let layout_ptr = Rc::as_ptr(tab.layout.as_ref().unwrap());
+        let passes_before = tab.telemetry.layout_passes;
+
+        // Paint-only class toggle on a @container page: zero layout passes.
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("document.getElementById('child').classList.add('hot');")
+            .unwrap();
+        tab.needs_style_and_layout = true;
+        tab.ensure_layout(&mut fonts);
+        assert_eq!(
+            tab.telemetry.layout_passes, passes_before,
+            "paint-only change on a @container page must not run layout"
+        );
+        assert_eq!(
+            Rc::as_ptr(tab.layout.as_ref().unwrap()),
+            layout_ptr,
+            "paint-only container update must keep the retained tree"
+        );
+        assert_eq!(tab.styles[&child].color, ferrum_css::CssColor::rgb(204, 0, 0));
+        assert_eq!(tab.telemetry.layout_us, 0);
+
+        // Resizing the container feeds sizes back into the cascade and relayouts
+        // incrementally (same Rc tree, updated descendant geometry).
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("document.getElementById('c').style.width='400px';")
+            .unwrap();
+        tab.needs_style_and_layout = true;
+        tab.ensure_layout(&mut fonts);
+        assert!(
+            tab.telemetry.layout_passes > passes_before,
+            "container resize must run a layout pass"
+        );
+        assert_eq!(
+            Rc::as_ptr(tab.layout.as_ref().unwrap()),
+            layout_ptr,
+            "container query feedback must update the retained tree in place"
+        );
+        assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&child].width, 150.0);
+        assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&child].height, 30.0);
         tab.paint(&mut painter, &mut fonts, vp, false);
     }
 

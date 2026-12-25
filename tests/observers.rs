@@ -1,5 +1,5 @@
 use ferrum_html::parse_html;
-use ferrum_js::JsRuntime;
+use ferrum_js::{JsRuntime, JsVal};
 use ferrum_net::{HttpClient, Url};
 
 fn runtime() -> JsRuntime {
@@ -388,4 +388,77 @@ fn a_resize_chain_yields_between_layout_passes_without_losing_observations() {
         rt.tick_timers_and_raf();
     }
     assert_eq!(eval(&mut rt, "changes.join()"), "a,b,c,d");
+}
+
+#[test]
+fn observer_storm_fits_frame_budget_and_settles_without_repeating_entries() {
+    let mut html = String::from(
+        r#"<!doctype html><style>
+        body { margin: 0; }
+        .card { width: 40px; height: 12px; background: rgb(255,255,255); }
+        .card.hi { background: rgb(230,240,255); }
+        </style><div id="host">"#,
+    );
+    for i in 0..60 {
+        html.push_str(&format!("<div class='card' id='c{i}'></div>"));
+    }
+    html.push_str("</div>");
+    let doc = parse_html(&html);
+    let mut rt = JsRuntime::new(
+        doc,
+        Url::parse("https://example.test/").unwrap(),
+        HttpClient::new(),
+    );
+    rt.set_global_fn("advanceClockMs", |rt, _, args| {
+        let ms = match args.first() {
+            Some(JsVal::Number(n)) => n.clamp(0.0, 1000.0),
+            _ => 1.0,
+        };
+        rt.start_instant -= std::time::Duration::from_secs_f64(ms / 1000.0);
+        Ok(JsVal::Undefined)
+    });
+    eval(
+        &mut rt,
+        r#"
+        window.__entries = 0;
+        window.__runs = 0;
+        for (let i = 0; i < 60; i++) {
+            const card = document.getElementById('c' + i);
+            new ResizeObserver(entries => {
+                window.__runs++;
+                window.__entries += entries.length;
+                for (const e of entries) e.target.classList.toggle('hi');
+                advanceClockMs(1);
+            }).observe(card);
+        }
+        "#,
+    );
+    // One tick must not drain the whole observer queue: callbacks share the
+    // frame budget between themselves.
+    rt.tick_timers_and_raf();
+    let first_runs: usize = eval(&mut rt, "String(window.__runs)").parse().unwrap();
+    assert!(
+        first_runs > 0 && first_runs < 60,
+        "one observer tick must share the budget, ran {first_runs}/60"
+    );
+    // Every queued callback still reaches the page on later frames.
+    for _ in 0..16 {
+        if eval(&mut rt, "String(window.__entries)") == "60" {
+            break;
+        }
+        rt.tick_timers_and_raf();
+    }
+    assert_eq!(eval(&mut rt, "String(window.__entries)"), "60");
+    assert_eq!(eval(&mut rt, "String(window.__runs)"), "60");
+    assert_eq!(
+        eval(&mut rt, "String(document.querySelectorAll('.card.hi').length)"),
+        "60"
+    );
+    // The toggles are paint-only, so no new size change may keep the storm
+    // alive: callbacks stop after the initial batch.
+    for _ in 0..4 {
+        rt.tick_timers_and_raf();
+    }
+    assert_eq!(eval(&mut rt, "String(window.__runs)"), "60");
+    assert_eq!(eval(&mut rt, "String(window.__entries)"), "60");
 }

@@ -180,6 +180,10 @@ pub(crate) struct ReuseCtx {
     pub cb_h_bits: u32,
     pub cb_h_definite: bool,
     pub ordinal: u32,
+    /// The box was laid out when no enclosing/sibling float overlapped its
+    /// slot. Reuse is refused once the float environment changes, because
+    /// line boxes and BFC narrowing keep the old float geometry otherwise.
+    pub floats_clear: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -241,6 +245,10 @@ pub struct LayoutNode {
     /// depend on list ordinals of siblings outside the subtree, which reuse
     /// cannot re-derive.
     pub(crate) has_list_item: bool,
+    /// The subtree contains a flattened relative-positioned inline ancestor
+    /// whose offset is applied to text runs during placement. Re-running
+    /// placement on a reused subtree would apply that offset twice.
+    pub(crate) has_inline_relative: bool,
     /// Layout epoch in which this box was last laid out from scratch (not
     /// wholesale-reused). Used by the incremental CSSOM capture path.
     pub(crate) fresh_epoch: u64,
@@ -291,6 +299,7 @@ impl LayoutNode {
             has_oof: false,
             has_float: false,
             has_list_item: false,
+            has_inline_relative: false,
             fresh_epoch: 0,
         }
     }
@@ -528,7 +537,9 @@ pub struct LayoutTree {
     /// whose `node_bounds` entries must be refreshed on a delta capture.
     pub(crate) capture_updated: Vec<NodeId>,
     /// Lazily built per-band paint candidate index, cleared whenever
-    /// placements or node paint styles are invalidated.
+    /// tree structure, geometry, stacking or band classification changes.
+    /// Pure paint-only style patches keep it: step indices, y ranges and
+    /// simplicity flags stay valid while paint reads the fresh node styles.
     pub(crate) paint_bands: std::cell::RefCell<Option<crate::stacking::PaintBandCache>>,
 }
 

@@ -300,6 +300,9 @@ pub struct JsRuntime {
     /// Optional tight frame deadline (in `now_ms()` units) active while
     /// servicing a scroll frame so microtask/observer/passive-wheel drains stay bounded.
     pub(crate) scroll_deadline: Option<f64>,
+    /// Deadline (in `now_ms()` units) of the current host frame turn shared by
+    /// timers, rAF, microtask checkpoints, observers and idle callbacks.
+    pub(crate) turn_deadline: Option<f64>,
     pub node_bounds: HashMap<NodeId, (f32, f32, f32, f32)>,
     pub viewport_size: (f32, f32),
     /// Physical screen size and work area (`width`, `height`, `availWidth`, `availHeight`).
@@ -801,6 +804,7 @@ impl JsRuntime {
             dom_queries: Default::default(),
             suppress_idle: false,
             scroll_deadline: None,
+            turn_deadline: None,
             node_bounds: HashMap::new(),
             viewport_size: (1280.0, 720.0),
             screen_size: ferrum_platform::screen_metrics()
@@ -4274,14 +4278,29 @@ impl JsRuntime {
         if crate::interrupt::requested() {
             return false;
         }
+        let now = self.now_ms();
+        let frame_cap = now + 4.0;
+        let prev_deadline = self.scroll_deadline;
+        self.scroll_deadline = Some(prev_deadline.map_or(frame_cap, |p| p.min(frame_cap)));
+        let frame_deadline = self.frame_deadline(now);
+        let prev_turn_deadline = self.turn_deadline.replace(frame_deadline);
+        let ran = self.tick_scroll_frame_body(presentation_only, now, frame_cap, prev_deadline);
+        self.scroll_deadline = prev_deadline;
+        self.turn_deadline = prev_turn_deadline;
+        ran
+    }
+
+    fn tick_scroll_frame_body(
+        &mut self,
+        presentation_only: bool,
+        now: f64,
+        frame_cap: f64,
+        prev_deadline: Option<f64>,
+    ) -> bool {
         self.begin_task();
         self.view.begin_tick();
         self.requests.begin_delivery_window();
-        let now = self.now_ms();
         let previous_gc = self.gc_last_time;
-        let prev_deadline = self.scroll_deadline;
-        let frame_cap = now + 4.0;
-        self.scroll_deadline = Some(prev_deadline.map_or(frame_cap, |p| p.min(frame_cap)));
         let mut ran_any = self.agent_checkpoint_pending()
             || !self.microtasks.is_empty()
             || self.doc.mutations.busy();
@@ -4461,6 +4480,7 @@ impl JsRuntime {
         let now = self.now_ms();
         let previous_gc = self.gc_last_time;
         let frame_deadline = self.frame_deadline(now);
+        let prev_turn_deadline = self.turn_deadline.replace(frame_deadline);
         // A bounded checkpoint can yield to the host for input or painting,
         // but later tasks must not overtake its remaining Promise jobs across
         // this runtime or any linked same-origin frames in the agent.
@@ -4484,6 +4504,7 @@ impl JsRuntime {
         if previous_gc == self.gc_last_time || self.gc_reclaim.has_pending_chunks() {
             self.reclaim_slice(false);
         }
+        self.turn_deadline = prev_turn_deadline;
         ran_any
     }
 
@@ -4589,7 +4610,7 @@ impl JsRuntime {
             return true;
         }
         if !crate::interrupt::yield_requested() {
-            dispatch!(self.run_idle(now));
+            dispatch!(self.run_idle(now, frame_deadline));
         }
         if !crate::interrupt::requested() && !crate::interrupt::yield_requested() {
             ran_any |= timers::pump_ready_tasks(self, now, frame_deadline);
@@ -4855,6 +4876,10 @@ impl JsRuntime {
         let has_work = !self.microtasks.is_empty()
             || self.doc.mutations.busy()
             || crate::frames::live::any_child_microtasks_pending(self);
+        // Host frame turns set `turn_deadline`, so every checkpoint in the
+        // turn shares the remaining frame budget with timers, rAF, observers
+        // and idle work. Synchronous top-level script evaluation keeps its
+        // unbounded checkpoint when the page has no rendering demand.
         let mut time_budget_ms = if self.checkpoint_unbounded {
             f64::INFINITY
         } else if has_work {
